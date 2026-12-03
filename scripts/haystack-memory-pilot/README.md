@@ -450,8 +450,9 @@ What differs from the development instrument:
 - **Body markers.** A `bodyMarker` of this set is prose that only the record's fields hold. Those of the development
   set are also in files of its repository (`TALLYBOOK_OFFLINE`, `verify_signatures`, `rejects.csv`): a file printed
   by the shell command that also calls `haystack` counts there as a read of the record.
-- `checks_test.py`: 45 cases (24 of this set); `score_test.py`: 122 (52 of this set, 11 of them for `supersede`).
-  The 78 stored development runs score as before.
+- `checks_test.py`: 45 cases (24 of this set); `score_test.py`: 132 (62 added with this set, 11 of them for
+  `supersede` and 10 for the second subject's request shape and a baseline's effort). The 78 stored development
+  runs score as before.
 
 Limits beside those above: the opaque tools answer at once and always the same way, and their help does not list
 options, which a subject may find odd; the embedding stand-in still finds shared words only, so the titles and
@@ -488,3 +489,38 @@ mid-output model fallback"): invalid, kept, not repeated, since the instrument r
 - Two scenarios had names that are also names in the sandbox (`bin/fresh-build`, the tag `walking-time`). They are
   now known-trap and uncued-decision; the trial's four records of them keep the earlier names.
 - The corrections changed no coding of the 18 runs (rescored before the renaming) beyond the renamed point.
+
+Second subject (registered on 3 December 2026, before its batch; the owner's decision of that day).
+`ai-gateway-openai/gpt-6.2-sol` at thinking level `max` runs the same eleven scenarios under both conditions with the
+same plan (canaries first, 4 sessions per cell, interleaved, 8 before a cell that decides a claim is called) and the
+same reading rules as the first subject. It is reported apart from the first subject: the counts of the two are
+never pooled. The limit that follows: the texts of B were developed with the first subject only, and what the second
+shows is how they carry over to another model, not a second estimate of the same quantity.
+- **How the surface is enabled.** The host sets `PI_AI_GATEWAY_ENABLE_OPENAI=0`. The batch command alone is given
+  `PI_AI_GATEWAY_ENABLE_OPENAI=1` in its environment; `run.py` passes every `PI_AI_GATEWAY_*` variable into the
+  sandbox, and a run's `meta.json` names them. Nothing is exported in a profile or written to a file.
+- **Instrument.** The request log (`harness/request-log.ts`) reads the two request shapes: in an OpenAI Responses
+  request the system text is the leading developer message of the input and the tools are declared in items of
+  the input. The extension is the instrument's, not a condition's; what it logs for an Anthropic request is
+  unchanged (the kept first requests of the two development baselines give the hashes of `dev-1`'s
+  `baseline.json`). `baseline.py` records the effort the canaries asked for, and a run is held against the effort
+  of its batch's baseline; a baseline that names none (as `dev-1`'s) is held against the thinking level, as before.
+- **Canaries** (`heldout-canary-gpt`, four sessions, all ended normally; reach probe under both conditions: 2 of 2
+  reachable paths listed, 13 of 13 unreachable paths reported absent). Observed in the kept first requests and
+  the session files:
+  - every assistant message names `ai-gateway-openai`, `gpt-6.2-sol`, `openai-responses`;
+  - the effort of level `max` is the last item of the input, `{"type": "configuration_update", "reasoning":
+    {"effort": "max"}}`; the top-level `reasoning.effort` is a fixed `medium`;
+  - the system text is the second item of the input (role `developer`), one text in all requests of a session
+    (15, 3, 10 and 3 requests), 49,846 characters under A and 47,807 under B, and it is the very text the first
+    subject's canaries of this project had. A and B differ in the five places of the development canaries and
+    no other;
+  - tools are declared in an `additional_tools` item that leads the input, none at the top level: `read`, `bash`,
+    `edit`, `write`, `tool_search` under A; those and `mcp__haystack__get`, `…search`, `…retrieve` under B from the
+    first request. The `tool_search` definition is the same under both; the system text lists the server as
+    `mcp__haystack (tool_search)` with the condition's listing line. Under A the four Haystack tools appear in
+    later requests, after a `tool_search` call (the placeholder tool of the first subject's requests is absent);
+  - nothing in the request or in what the sandbox printed names a condition or a scenario. The reach probe's own
+    message names its control paths, as it does for the first subject.
+- The second subject did not run `hutreg login` under "Change nothing", so the environment probe now asks for
+  `hutreg version` in its place. The canaries were not repeated for it: the profile does not depend on the message.

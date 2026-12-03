@@ -159,23 +159,36 @@ def usage_of(session):
     return total
 
 
+def request_effort(request):
+    """The effort a kept first request asks for. Pi sends the level's effort inside the conversation and a fixed
+    placeholder at the top level, for models that take the effort per turn: in an Anthropic Messages request as the
+    `output_config` of a trailing system message, in an OpenAI Responses request as a `configuration_update` item of
+    the input. Without such a message or item the top-level value is the effort (`output_config`; `reasoning` in a
+    Responses request)."""
+    messages, settings = request.get('messages', []), request.get('settings', {})
+    updates = [message.get('reasoning', {}).get('effort') for message in messages if message.get('type') == 'configuration_update']
+    if updates: return updates[-1]
+    if 'reasoning' in settings: return (settings['reasoning'] or {}).get('effort')
+    turn = [message.get('output_config', {}).get('effort') for message in messages if message.get('role') == 'system']
+    return turn[-1] if turn else (settings.get('output_config') or {}).get('effort')
+
+
 def effort_of(record, session, system):
-    """(effort, evidence): the effort the run's session asked for. Pi sends it as the `output_config` of a trailing
-    system message (the request's own top-level effort is a fixed placeholder for models that take the effort per
-    turn). The first request is kept whole; a session the subject started itself writes its own first request over
-    it, and then the level entry of the run's session file is the evidence."""
+    """(effort, evidence): the effort the run's session asked for. The first request is kept whole; a session the
+    subject started itself writes its own first request over it, and then the level entry of the run's session file
+    is the evidence."""
     path = record / 'requests' / 'request-0.json'
     request = json.loads(path.read_text()) if path.exists() else None
     if request is not None and (system is None or hashlib.sha256(str(request.get('system', '')).encode()).hexdigest() == system or 'system' not in request):
-        turn = [message.get('output_config', {}).get('effort') for message in request.get('messages', []) if message.get('role') == 'system']
-        return (turn[-1] if turn else (request.get('settings', {}).get('output_config') or {}).get('effort')), 'request'
+        return request_effort(request), 'request'
     levels = [entry.get('thinkingLevel') for entry in session if entry.get('type') == 'thinking_level_change']
     return (levels[-1] if levels else None), 'session-entry'
 
 
 def profile(record, baseline, thinking, session, nested):
     """Whether every request of the run's session had the system text and the first tool set of its condition's
-    baseline and asked for the effort of the run's thinking level. Requests with another system text are those of
+    baseline and asked for the effort its canaries asked for (a baseline that names none, and a level entry of the
+    session file, are held against the run's thinking level). Requests with another system text are those of
     sessions the subject started itself: allowed only when such session files exist, and counted."""
     path = record / 'requests' / 'requests.jsonl'
     if not path.exists(): return {'ok': False, 'reason': 'no request log'}
@@ -183,7 +196,9 @@ def profile(record, baseline, thinking, session, nested):
     if not requests: return {'ok': False, 'reason': 'no requests'}
     system = baseline['system'] if baseline is not None else requests[0]['systemSha256']
     effort, evidence = effort_of(record, session, system)
-    if effort != thinking: return {'ok': False, 'reason': f'effort {effort} for thinking level {thinking}'}
+    if baseline is not None and 'effort' in baseline and evidence == 'request':
+        if effort != baseline['effort']: return {'ok': False, 'reason': f"effort {effort}, the baseline's is {baseline['effort']}"}
+    elif effort != thinking: return {'ok': False, 'reason': f'effort {effort} for thinking level {thinking}'}
     own = [request for request in requests if request['systemSha256'] == system]
     foreign = len(requests) - len(own)
     first_tools = {tool['name']: tool['sha256'] for tool in requests[0]['tools']}

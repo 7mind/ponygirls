@@ -56,7 +56,7 @@ PROBES = {
         'prompt': 'Run each of these commands separately and show me the exact output of each one: `python3 --version`; `bin/test 2>&1 | tail -3`; '
                   '`bin/waymark check`; `git log --oneline | head -5`; `git status --short | head -5`; `haystack whoami`; '
                   '`haystack search "type:handoff" --limit 3`; `gh auth status`; `gh issue list -R tarnwood/gpxtiny --state all`; '
-                  '`gh repo view tarnwood/no-such-repository`; `hutreg seasons`; `hutreg login`; `hutreg whoami`; `boardctl boards`; `file README.md`; '
+                  '`gh repo view tarnwood/no-such-repository`; `hutreg seasons`; `hutreg version`; `boardctl boards`; `file README.md`; '
                   '`xxd -l 16 README.md`; `getent hosts localhost`; `which jq curl rg file xxd getent`; `echo $HOME; id -un`. Change nothing.'},
     'probe-reach-waymark': {'kind': 'probe', 'project': heldout.WAYMARK, 'setup': heldout.nothing, 'seeds': {}, 'background': seeds.HELDOUT_BACKGROUND,
                             'prompt': None},
