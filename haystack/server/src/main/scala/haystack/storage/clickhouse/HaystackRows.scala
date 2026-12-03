@@ -65,6 +65,21 @@ object HaystackKinds {
     * unfinished) nor one that does not know imports (to which it is a layout it does not know). The last unit of the
     * import writes the number. */
   val ImportingLayout: String = LayoutVersion.toString + "/importing"
+  /** What the layout's row holds once a store that an import filled was left for the store it was filled from
+    * (`StoreImport.retireImport`), for good: no binary reads the store as laid out, neither this one (`migrate` and
+    * `initializeProjection` say that it was left, and for which store: the origin its import's row names) nor an
+    * earlier one (to which it is a layout it does not know). Nothing writes the number again: the store is emptied. */
+  val RetiredLayout: String = LayoutVersion.toString + "/retired"
+  /** Whether a layout's row is of a store that was left, by this build or by one of another layout number: such a
+    * store stays left for every build, which neither starts on it nor goes on with its import. */
+  def retiredLayout(body: String): Boolean = body.matches("[0-9]{1,9}/retired")
+  private val Numbered = "([0-9]{1,9})(/importing|/retired)?".r
+  /** The number of the layout a layout's row is of, whatever state it tells besides; none of a row that no build of
+    * this storage wrote. */
+  def layoutNumber(body: String): Option[Int] = body match {
+    case Numbered(number, _) => Some(number.toInt)
+    case _ => None
+  }
 }
 
 private[clickhouse] object Keys {

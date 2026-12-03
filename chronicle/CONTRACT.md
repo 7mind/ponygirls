@@ -45,7 +45,7 @@ Authenticated settings/use refreshes cookie persistence. No account response/rec
 ## WS operations
 `Hello`, `Ping`, `Pong`, `Whoami`; reads `Search(SearchQuery)`, `GetSession`, `GetChunks(offset,limit)` (Result.Chunks: chunks,total,offset), `GetMessages(offset,limit)`, `GetRaw`, `Related(limit)`, `Facets(filter)`, `IngestStatus(offset,limit)`; browser-only mutations `RetryJob`, `MintToken`, `RevokeToken`, `CreateGroup`, `Invite`, `AcceptInvite(confirmSharing=true)`, `RemoveMember`, `LeaveGroup`, `DeleteGroup`, `Purge`, `Logout` (a token with OperateJobs reaches `RetryJob` and `ApplyRetryFailed` only through `POST /api/jobs/v1`); management `ListTokens`, `ListGroups`, `Receipt(mutationId)`. Result ADT branches are defined in model. Every request has UUID requestId; mutating receipts bind requestId to operation payload, changed replay conflicts. Mint returns secret exactly once; receipt lookup/replay returns token metadata with null secret (revoke/remint after uncertain outcome). Scopes `Ingest`, `Read`, `Raw`; Raw requires Read. Groups grant direct nontransitive read-only sharing. Owner must delete group rather than leave. Missing/unauthorized IDs indistinguishable. Search modes never silently degrade. Offset >=0, limits 1..100, transcript message page <=100 and cut by its byte bound (see "Oversize guards"); all results bounded. Receipt is Result.Mutation; errors Result.Error(Failure(code,message)).
 
-MCP tools: `search_sessions` (query,mode lexical|semantic|hybrid, project/gitBranch/after/before/tags, limit/offset), `get_session` (sessionId), `get_chunks` (sessionId,offset,limit), `get_messages` (sessionId,offset,limit), `read_message_context` (sessionId,view,anchor,beforeBytes,afterBytes), `related_sessions` (sessionId,limit), `list_facets` (same filters), `search_tags` (required query; same filters; limit/afterTag), `ingest_status` (offset,limit), `whoami` (no arguments). Outputs share application generated result codecs inside MCP text content. `search_tags` reuses `Result.Facets` with only `tags` populated; its empty `projects` and `branches` arrays are intentional, not evidence those values are absent. The tag catalog itself requires no additional browser operation or model version.
+MCP tools: `search_sessions` (query,mode lexical|semantic|hybrid, project/gitBranch/after/before/tags, sessionIds/producerSessionIds, limit/offset), `get_session` (sessionId or producerSessionId), `get_chunks` (sessionId or producerSessionId,offset,limit), `get_messages` (sessionId or producerSessionId,offset,limit), `read_message_context` (sessionId,view,anchor,beforeBytes,afterBytes), `related_sessions` (sessionId,limit), `list_facets` (same filters and scope), `search_tags` (required query; same filters and scope; limit/afterTag), `ingest_status` (offset,limit), `whoami` (no arguments). Outputs share application generated result codecs inside MCP text content. `search_tags` reuses `Result.Facets` with only `tags` populated; its empty `projects` and `branches` arrays are intentional, not evidence those values are absent. The tag catalog itself requires no additional browser operation or model version.
 
 ## Ingestion
 Source key = authenticated owner + collectorNamespace + discoveryRootId + format + producerSessionId + nullable subagentId; namespace persistent across collector restarts, discoveryRootId stable across root rescans. Owner is NEVER supplied. expectedRevision=0 for new source; CAS increments by one. Revisions are 32-bit: a source at revision 2,147,483,647 takes no further one, and `/api/ingest` or a part-upload open on it is 413 `too-large` before anything is written. requestId persists through retries; same payload same receipt, changed payload conflict. digest is SHA256 over UTF-8 file contents concatenated in files order (each file separately has sha256); files are relative logical paths, exact permitted JSONL UTF-8 bytes. Max defaults: 8MiB HTTP body, 16 files, 4MiB/file, 10000 messages. Messages preserve parent IDs, role and recordIndex referring to original JSONL record; display text follows the NUL projection below. Completion is Quiescent or Closed (not assistant-turn completion). Metadata missing fields null. No real source content in development tests. Upload acknowledgement means raw revision+durable job committed, not searchable yet. A newer archive head terminalizes unfinished older jobs as Failed/error `superseded-revision` and fences their workers, except a job that is Running with a valid lease: it keeps its claim (renewal, checkpoints, progress) and may publish the generation of its own revision; every other authority check (live owner, target/profile/epoch, live source, immutable revision binding, job/run/fence/lease) still applies. One job per source and profile runs at a time: the head job is not claimable while an older job is Running, becomes claimable when that job ends, and the next claim terminalizes an older job whose lease ended as `superseded-revision`. A job of an older revision never returns to the queue: a retryable failure or a large-job deferral that would requeue it ends it `superseded-revision`. Publication is monotonic: a job never replaces the published generation of a newer revision (it ends `superseded-revision` and its publication rolls back), so the default view is the newest published revision. A server start terminalizes every unfinished older job, Running ones included: their leases belong to the previous process. Older Complete jobs/generations remain available to pinned views. RetryJob for a superseded revision or obsolete model profile returns conflict, never a receipt for work that cannot run. Current-head AND current target-profile eligibility are checked under owner/target→source→job locks. A retained target that is not executable by this deployment rejects NEW ingestion and retry with `unavailable` before mutation; it is never silently queued under the new model's identity. A freshly authorized, payload-bound committed ingest receipt remains observable without an executable target. Collectors retain/retry pending uploads until a fresh confirmed owner rebuild establishes the current target. Startup preserves existing targets (including opaque targets inherited from pre-owner-target archives); only genuinely new configured owners seed current.
@@ -200,6 +200,60 @@ Pages contain 1..100 maximum requested entries (`limit`, default20), ordered by 
 Every page reevaluates current published revisions, structured filters and live authorization; unpublished heads, superseded generations and unauthorized sessions do not contribute. Shared source/generated tags count once per session, not per annotation. Returned counts retain the generated `Facet.count` signed-i32 contract; out-of-range counts fail explicitly rather than wrap. Read scope suffices; Raw/browser privileges and model/embedding readiness are not required. The in-dashboard model adapter uses the same parser and query with source-byte admission before selected payload decoding, bounded to the requested page; ordinary public MCP retains its existing request/response policy. Existing argument/read budgets can reject oversized requests or pages explicitly—no truncation or silent omission. The row bound does not bound aggregate SQL work. Pages are live, not snapshot-pinned: complete enumeration assumes a stable authorized dataset; concurrent inserts before a position may be missed and counts or visibility may change.
 
 Example: `tools/call` with `{"name":"search_tags","arguments":{"query":"postgres","limit":20,"project":"ponygirls"}}` returns generated `Facets.result.tags` entries such as `{"value":"PostgreSQL","count":3}`. Nonempty returned values of at most128 UTF-16 units can be used unchanged in `search_sessions.tags`; that existing filter still rejects empty or longer historical values even though the catalog exposes them. Pass the last value, without truncation, as `afterTag` with the same query/filters to continue. `list_facets` remains the separate top100/popularity tool.
+
+## Session scope (additive in 1.9.0)
+
+A search, the facets and the tag catalog can be confined to sessions, and a session can be read by the id its producing
+tool gave it. Nothing of an existing request or answer changes: `SearchFilter`, `SearchQuery`, `Search` and `Facets`
+keep their members (the generated decoder refuses a member that is missing and ignores one it does not know, so the
+scope is not a member of the filter), and a call without the new arguments is answered as before, byte for byte.
+
+- **The scope** is two lists: `sessionIds`, Chronicle's ids (`session.id` of a hit), and `producerSessionIds`, ids as
+  producers gave them (`session.source.producerSessionId`; Pi: the environment variable `PI_SESSION_ID` of the running
+  session; Claude Code and Codex: the session id of the transcript). 1 to 100 ids each; the scope is the union of the
+  sessions they name and holds together with every filter (AND). It applies as authorization and the filters do:
+  before ranking, counting and each candidate limit. A scope may name at most 1,000 sessions the caller may read
+  (both lists together, after the rule of names below; unreadable sessions do not count): one that names more is
+  refused `invalid`, "session scope names more than 1000 sessions; name fewer sessions", never cut to the bound; so
+  is a read by a producer's id that names more. The resolution of a scope to its sessions is not charged.
+- **What a producer's id names** for a caller: the caller's own sessions that carry it; when the caller owns none,
+  the sessions shared with the caller that carry it. All of them: a producer that gives a session and its subagents
+  one id (Claude Code) is scoped with them. The names are taken among the sessions the caller may read, indexed or
+  not: an own upload that is not indexed yet keeps the name, and the scope then holds no searchable session.
+- **Authorization.** A scope is resolved to the sessions the caller may read before any statement of the read ranks,
+  counts or limits. An id that names nothing and an id of a session the caller may not read are the same: they add no
+  session and are not reported, and a scope that names no searchable session is answered as an empty corpus is (no
+  hit, `total` 0, the mode's `countScope` and `rankingLimit`; empty facets; an empty tag page).
+- **Semantic and hybrid under a scope** rank the scope's pieces exactly (no vector-index pass): the window is complete
+  whatever the archive holds beside the scope, and `semantic candidates incomplete` of an index scan does not occur.
+  The ranking is linear in the pieces of the scope's sessions; when the statement deadline ends it the answer is
+  `unavailable`, "semantic candidates incomplete: the pieces of the scope's sessions could not be ranked within the
+  statement deadline; name fewer sessions or use lexical mode", never a partial window. `countScope`,
+  `rankingLimit` and the offset bound are those of the mode.
+- **MCP.** `search_sessions`, `list_facets` and `search_tags` take `sessionIds` and `producerSessionIds`; a list that
+  is given holds 1 to 100 ids (an empty one, a 101st id, a `sessionIds` entry that is no UUID, a producer's id that is
+  empty or longer than 256 characters: JSON-RPC `-32602`, as any malformed argument). `get_session`, `get_chunks` and
+  `get_messages` take `producerSessionId` in the place of `sessionId` (exactly one of the two; `sessionId` is no longer
+  listed as `required` in their schemas): of the sessions the id names, the only one; of several, the only one whose
+  source has no `subagentId`; otherwise `conflict`, "producer session id names N sessions; read one by sessionId: …"
+  with at most five ids, all readable by the caller; none: `not-found`, "session not found", the answer of an unknown
+  `sessionId`. The lookup is a read of its own before the session's read, which authorizes again. The result of a read
+  named by the producer's id carries Chronicle's id of the session that was read as `_meta.sessionId` (both response
+  formats; a read by `sessionId` has no `_meta`, as before): its text is rendered of that session, and the MCP
+  tester's projection for its model takes the id from there.
+- **WebSocket.** `data SearchScope { sessionIds: lst[uid] producerSessionIds: lst[str] }` and the operations
+  `ScopedSearch { query: SearchQuery scope: SearchScope }` → `Result.Search` and `ScopedFacets { filter: SearchFilter
+  scope: SearchScope }` → `Result.Facets`, Read scope, authorized as `Search` and `Facets`. A scoped operation names
+  at least one id (`invalid` otherwise, as a 101st). A server before this change answers them `invalid` ("invalid
+  payload"): it never answers a scoped request unscoped. The tag catalog stays MCP-only.
+- **CLI.** `search`, `facets` and `tags` take `--session UUID` and `--producer-session ID`, each repeatable. Without
+  them `search` and `facets` send `Search` and `Facets` as before; with one, the scoped operation (session mode) or
+  the tool's arguments (token mode).
+- **Cost.** `sessionIds` cost one lookup of a session by its key each. `producerSessionIds` cost one statement over
+  the caller's readable sessions (no index holds the producer's id): 142 to 155 ms measured over 200,000 sessions
+  with 600,000 revisions; the same work whether or not a session the caller may not read carries the id.
+- **Not here.** "This session and the subagents it started" for producers whose subagents have ids of their own
+  (Pi): the archive does not record who started a session. A lookup tool, and the dashboard's expression language.
 
 ## Ingestion and provenance
 

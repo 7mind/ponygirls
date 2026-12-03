@@ -238,4 +238,53 @@ final class PostgresAccountSuite extends AccountContract {
       }
     }
   }
+
+  // ---- what PostgreSQL alone can show of the operations of slice L2: the statements ----
+
+  test("PostgreSQL: pin is a lock on the credential's row, for writing on a session and shared on a token, and endSession the pin and the delete, without an advisory lock; a rotation names neither the row's owner nor its creation time; a sweeping installation with managed tokens that finds nothing to change is one read each of the fingerprints, the sessions and the tokens under the directory's lock") {
+    recorded { (c, traced, statements) =>
+      val derived = DerivedBefore.signIn("synthetic-account-password", users.flatMap(_.passwordHash).head)
+      val plain = new Accounts(new PostgresAccounts(c))
+      val session = plain.login(users, "alice", "synthetic-account-password", derived)
+      val issued = plain.issue(users, session.credential, "Synthetic client")
+      val bearer = plain.bearer(users, issued.secret).getOrElse(fail("the token does not authenticate"))
+      val accounts = new Accounts(new PostgresAccounts(traced), java.time.Clock.systemUTC(), AccountRules.standard.copy(installation = AccountInstallation.Sweeping))
+      def sent(work: => Any): Vector[String] = { statements.clear(); work; statements.toVector }
+      val fingerprint = "SELECT * FROM ponygirls_account_users WHERE id=?"
+      val advisory = "SELECT pg_advisory_xact_lock(hashtextextended(?,71393723))"
+      val readings = Vector("SELECT * FROM ponygirls_account_users", "SELECT * FROM ponygirls_account_sessions", "SELECT * FROM ponygirls_account_tokens")
+      assertEquals(sent(assert(accounts.pin(users, session.credential))), Vector("SELECT * FROM ponygirls_account_sessions WHERE digest=? FOR UPDATE", fingerprint))
+      assertEquals(sent(assert(accounts.pin(users, bearer))), Vector("SELECT * FROM ponygirls_account_tokens WHERE digest=? FOR SHARE", fingerprint))
+      val listed = Vector(ManagedToken("cfg-a", "alice", Secrets.digest("synthetic-managed"), "Managed", Vector("api")))
+      // The first installation of the list: the owner's lock, the tokens again under it, the insert.
+      assertEquals(sent(accounts.install(users, Some(users), Some(listed), false)), (advisory +: readings) ++ Vector(advisory, "SELECT * FROM ponygirls_account_tokens",
+        "SELECT * FROM ponygirls_account_sessions", "INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,revoked,scopes,managed) VALUES(?,?,?,?,?::timestamptz,?,?,?)"))
+      // Nothing to change: no owner's lock and no write; and no lock statement at all for a caller that holds the directory's.
+      assertEquals(sent(accounts.install(users, Some(users), Some(listed), false)), advisory +: readings)
+      assertEquals(sent(accounts.install(users, Some(users), Some(listed), true)), readings)
+      val rotated = sent(accounts.install(users, Some(users), Some(listed.map(_.copy(digest = Secrets.digest("synthetic-rotated")))), true))
+      assertEquals(rotated.filterNot(_.startsWith("SELECT")), Vector("UPDATE ponygirls_account_tokens SET digest=?,name=?,scopes=?,revoked=false WHERE id=?"))
+      assertEquals(sent(accounts.endSession(users, session.credential)), Vector("SELECT * FROM ponygirls_account_sessions WHERE digest=? FOR UPDATE", fingerprint,
+        "DELETE FROM ponygirls_account_sessions WHERE digest=?"))
+    }
+  }
+
+  test("PostgreSQL: under the standard rules and without managed tokens the store's install sends the statements of installDeclared with reconcile, for a directory that is installed and for one that changes it") {
+    recorded { (c, traced, statements) =>
+      ImperativeAccountSql.initialize(c)
+      val derived = DerivedBefore.signIn("synthetic-account-password", users.flatMap(_.passwordHash).head)
+      val session = new Accounts(new PostgresAccounts(c)).login(users, "bob", "synthetic-account-password", derived)
+      AccountSql.issue(c, users, session.credential, "Synthetic client")
+      def sent(work: => Any): Vector[String] = { statements.clear(); work; statements.toVector }
+      Vector(users, users.filterNot(_.id == "bob")).foreach { installing =>
+        val declared = DeclaredDirectory(installing, Set.empty)
+        val point = c.setSavepoint()
+        val before = sent(ImperativeAccountSql.installDeclared(traced, declared)(AccountSql.reconcile(traced, installing)))
+        c.rollback(point)
+        assertEquals(sent(AccountSql.install(traced, None, declared, installing, None)), before)
+        c.rollback(point)
+        assert(before.size >= 3, before)
+      }
+    }
+  }
 }

@@ -34,6 +34,17 @@ final class FilesystemBehavior(bridge: PosixNative, childCommand: Vector[String]
         paths.iterator().asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_))
       }
 
+  /** Raw native setup and observation: string names cannot express every name a directory holds. */
+  private def raw[A](directory: Path)(body: Int => A): A =
+    val fd = bridge.openRoot(bytes(directory.toString))
+    try body(fd)
+    finally bridge.close(fd)
+  private def rawFiles(directory: Path, names: Array[Byte]*): Unit =
+    raw(directory)(fd => names.foreach(leaf => bridge.close(bridge.createFile(fd, leaf))))
+  private def hex(value: Array[Byte]): String = value.map(b => f"${b & 0xff}%02x").mkString
+  private def rawNames(directory: Path): Set[String] = raw(directory)(fd => bridge.entries(fd, 1000).map(hex).toSet)
+  private def hexNames(names: String*): Set[String] = names.map(leaf => hex(bytes(leaf))).toSet
+
   test("literal names reject all traversal syntax without normalization") {
     Vector("", "/a", "a/", "a//b", ".", "..", "a/../b", "a/./b", "a\\b", "a\u0000b", "\ud800", "x\udfff").foreach { invalid =>
       intercept[IllegalArgumentException](name(invalid))
@@ -621,6 +632,135 @@ if sys.argv[2] == 'hold':
         finally readonly.close()
         intercept[java.nio.channels.ClosedChannelException](readonly.size())
         intercept[java.nio.channels.ClosedChannelException](readonly.truncate(0))
+      }
+    }
+  }
+
+  test("orphan cleanup keeps a name for exactly its bytes: prefixes, extensions and last-byte neighbours are removed") {
+    fixture { temp =>
+      val tree = Files.createDirectory(temp.resolve("tree"))
+      val id = "0123456789abcdef0123456789abcde" // an artifact id without its last digit
+      val longest = "n" * 254 // NAME_MAX is 255 bytes
+      val kept = Vector("ab", id + "0", id + "0.json", longest + "0")
+      val orphans = Vector("a", "abc", id, id + "1", id + "0.jso", id + "0.tmp", id + "1.json", longest, longest + "1")
+      (kept ++ orphans).foreach { leaf =>
+        Files.createDirectory(tree.resolve(leaf))
+        Files.writeString(tree.resolve(leaf).resolve("file"), "payload")
+      }
+      Using.resource(ConfinedDirectory.open(temp, bridge)) { directory =>
+        assertEquals(directory.cleanupChildren(name("tree"), kept.toSet, 100, 10), orphans.size)
+        assertEquals(rawNames(tree), hexNames(kept*))
+        kept.foreach(leaf => assertEquals(Files.readString(tree.resolve(leaf).resolve("file")), "payload"))
+        assertEquals(directory.cleanupChildren(name("tree"), kept.toSet, 100, 10), 0)
+        assertEquals(rawNames(tree), hexNames(kept*))
+      }
+    }
+  }
+
+  test("orphan cleanup compares raw bytes: an invalid-UTF8 entry is no kept name, whatever a decoder makes of it") {
+    fixture { temp =>
+      val tree = Files.createDirectory(temp.resolve("tree"))
+      // Kept beside "x": "x" + U+FFFD, which a replacing decoder makes of the first two names below, and
+      // "x" + U+00FF, whose ISO-8859-1 bytes are the first of them.
+      val kept = Vector("x", "x\ufffd", "x\u00ff")
+      kept.foreach(leaf => Files.writeString(tree.resolve(leaf), "kept"))
+      val lone = Array('x'.toByte, 0xff.toByte) // no UTF-8 sequence holds FF
+      val truncated = Array('x'.toByte, 0xef.toByte, 0xbf.toByte) // "x" + U+FFFD without its last byte
+      val overlong = Array(0xc1.toByte, 0xb8.toByte) // "x" in two bytes, which UTF-8 forbids
+      rawFiles(tree, lone, truncated)
+      raw(tree) { fd =>
+        bridge.mkdir(fd, overlong)
+        val inside = bridge.openDirectory(fd, overlong)
+        try bridge.close(bridge.createFile(inside, lone))
+        finally bridge.close(inside)
+      }
+      Using.resource(ConfinedDirectory.open(temp, bridge)) { directory =>
+        assertEquals(rawNames(tree), hexNames(kept*) ++ Set(lone, truncated, overlong).map(hex))
+        assertEquals(directory.cleanupChildren(name("tree"), kept.toSet, 100, 10), 3)
+        assertEquals(rawNames(tree), hexNames(kept*))
+        kept.foreach(leaf => assertEquals(Files.readString(tree.resolve(leaf)), "kept"))
+      }
+    }
+  }
+
+  test("orphan cleanup decides by the name, never by a hash of it: names with one hash code are different names") {
+    fixture { temp =>
+      val tree = Files.createDirectory(temp.resolve("tree"))
+      // One hash code as strings and as byte arrays: 31 * 'A' + 'a' = 31 * 'B' + 'B' = 31 * 'C' + '#'.
+      val colliding = Vector("Aa", "BB", "C#")
+      assertEquals(colliding.map(_.hashCode).distinct.size, 1)
+      assertEquals(colliding.map(leaf => java.util.Arrays.hashCode(bytes(leaf))).distinct.size, 1)
+      val others = Vector("k1", "k2", "k3", "k4", "k5", "k6")
+      (colliding ++ others).foreach(leaf => Files.writeString(tree.resolve(leaf), leaf))
+      Using.resource(ConfinedDirectory.open(temp, bridge)) { directory =>
+        assertEquals(directory.cleanupChildren(name("tree"), (others ++ Vector("Aa", "BB")).toSet, 100, 10), 1)
+        assertEquals(rawNames(tree), hexNames((others ++ Vector("Aa", "BB"))*))
+        assertEquals(directory.cleanupChildren(name("tree"), (others :+ "Aa").toSet, 100, 10), 1)
+        assertEquals(rawNames(tree), hexNames((others :+ "Aa")*))
+        assertEquals(Files.readString(tree.resolve("Aa")), "Aa")
+      }
+    }
+  }
+
+  test("orphan cleanup with a kept name given twice, kept names no entry has, a kept name no directory can hold, and none") {
+    fixture { temp =>
+      val tree = Files.createDirectory(temp.resolve("tree"))
+      def populate(): Unit =
+        Files.createDirectories(tree.resolve("kept/nested"))
+        Files.writeString(tree.resolve("kept/nested/file"), "payload")
+        Files.writeString(tree.resolve("orphan"), "orphan")
+      Using.resource(ConfinedDirectory.open(temp, bridge)) { directory =>
+        populate()
+        // No lawful Set holds a name twice; this one's iteration gives it twice, as a list of names would.
+        val twice = new scala.collection.immutable.AbstractSet[String]:
+          def iterator: Iterator[String] = Iterator("kept", "kept")
+          def contains(elem: String): Boolean = elem == "kept"
+          def incl(elem: String): Set[String] = throw new UnsupportedOperationException
+          def excl(elem: String): Set[String] = throw new UnsupportedOperationException
+        assertEquals(directory.cleanupChildren(name("tree"), twice, 100, 10), 1)
+        assertEquals(rawNames(tree), hexNames("kept"))
+        assertEquals(Files.readString(tree.resolve("kept/nested/file")), "payload")
+
+        // Kept names that no entry has keep nothing else, however near the orphan's name they are.
+        populate()
+        assertEquals(directory.cleanupChildren(name("tree"), Set("kept", "absent", "orpha", "orphans"), 100, 10), 1)
+        assertEquals(rawNames(tree), hexNames("kept"))
+        assertEquals(directory.cleanupChildren(name("tree"), Set("kept", "absent"), 100, 10), 0)
+        assertEquals(rawNames(tree), hexNames("kept"))
+
+        // A kept name no directory can hold (a NUL; a lone surrogate, which has no UTF-8 form) is refused
+        // before anything is removed.
+        populate()
+        intercept[IllegalArgumentException](directory.cleanupChildren(name("tree"), Set("kept", "a\u0000b"), 100, 10))
+        intercept[IllegalArgumentException](directory.cleanupChildren(name("tree"), Set("kept", "\ud800"), 100, 10))
+        assertEquals(rawNames(tree), hexNames("kept", "orphan"))
+
+        // No kept name: every entry goes with its tree, whatever its name; the directory itself stays.
+        rawFiles(tree, Array(0xff.toByte))
+        assertEquals(directory.cleanupChildren(name("tree"), Set.empty, 100, 10), 3)
+        assertEquals(rawNames(tree), Set.empty[String])
+        assert(Files.isDirectory(tree))
+        assertEquals(directory.cleanupChildren(name("tree"), Set("kept"), 100, 10), 0)
+      }
+    }
+  }
+
+  test("orphan cleanup's entry bound counts the directory's entries, is inclusive and fails before anything is removed") {
+    fixture { temp =>
+      val tree = Files.createDirectory(temp.resolve("tree"))
+      val entries = Vector("entry1", "entry2", "entry3", "entry4")
+      entries.foreach(leaf => Files.writeString(tree.resolve(leaf), "data"))
+      Using.resource(ConfinedDirectory.open(temp, bridge)) { directory =>
+        // One entry beyond the bound is the pass's own failure; more overflow the enumeration itself.
+        assertEquals(intercept[IOException](directory.cleanupChildren(name("tree"), Set.empty, 3, 10)).getMessage,
+          "cleanup bound exceeded")
+        intercept[IOException](directory.cleanupChildren(name("tree"), Set.empty, 2, 10))
+        // Kept entries count too: the bound is on what is enumerated, not on what is removed.
+        assertEquals(intercept[IOException](directory.cleanupChildren(name("tree"), entries.toSet, 3, 10)).getMessage,
+          "cleanup bound exceeded")
+        assertEquals(rawNames(tree), hexNames(entries*))
+        assertEquals(directory.cleanupChildren(name("tree"), Set("entry1"), 4, 10), 3)
+        assertEquals(rawNames(tree), hexNames("entry1"))
       }
     }
   }

@@ -3,7 +3,7 @@ package haystack.storage.postgres
 import cats.effect.IO
 import cats.effect.std.Dispatcher
 import haystack.domain.*
-import haystack.storage.{CommitSuccess, ExportPiece, ExportView, PieceBounds, RecordedWrite, RevisionSnapshot, TransferRefusal, TransferRefused}
+import haystack.storage.{CommitSuccess, ExportPiece, ExportView, PieceBounds, RecordedWrite, Retirement, RevisionSnapshot, TransferRefusal, TransferRefused}
 import io.circe.Json
 import io.circe.parser.parse
 import java.sql.{Connection, SQLException}
@@ -25,7 +25,7 @@ import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
   * write envelope is `SourceUnreadable`; a revision without its item, an item without its revisions, revisions that
   * are not 1 to the item's current one, and a current revision that is not the item's own row are
   * `SourceInconsistent`. Nothing of such a piece is passed on. */
-private[postgres] final class PostgresExport(c: Connection, bounds: PieceBounds, val origin: String, val activityProject: String,
+private[postgres] final class PostgresExport(c: Connection, bounds: PieceBounds, val origin: String, val activityProject: String, val retirement: Option[Retirement],
     outcome: String => Either[Fault, CommitSuccess]) extends ExportView {
   import PostgresExport.*
 
@@ -112,10 +112,19 @@ private[postgres] object PostgresExport {
     case failure: SQLException => throw JdbcFailure("database-unavailable", Option(failure.getSQLState).filter(_.matches("[A-Z0-9]{5}")))
   }
 
+  /** The store itself: the cluster, the database in it, and the instant its first migration was applied. None of a
+    * database whose ledger does not hold that migration. */
+  def origin(c: Connection): Option[String] = {
+    val parts = Sql.rows(c, """SELECT (SELECT system_identifier::text FROM pg_control_system()),(SELECT oid::text FROM pg_database WHERE datname=current_database()),
+            (SELECT (extract(epoch FROM applied_at)*1000000)::bigint::text FROM schema_migrations WHERE version='0001-initial')""")(r => Vector(r.getString(1), r.getString(2), r.getString(3))).head
+    Option.when(parts.forall(_ != null))(parts.mkString("postgresql/", "/", ""))
+  }
+
   /** `work` over an export of the database, inside one transaction of it: the transaction's first statement makes it
     * one that only reads at one snapshot; the layout is then checked (the migrations of this binary, all of them and
-    * no other, and the account tables at the account library's versions: `SourceNotCurrent` otherwise, and nothing is
-    * changed), and the store's identity and activity project are read. The effects of `work` run to their end before the transaction does. */
+    * no other but the row that retires the store, and the account tables at the account library's versions:
+    * `SourceNotCurrent` otherwise, and nothing is changed), and the store's identity and activity project are read.
+    * A retired store is exported as any other; the view says for what it was retired. The effects of `work` run to their end before the transaction does. */
   def open[A](database: JdbcDatabase, bounds: PieceBounds, outcome: String => Either[Fault, CommitSuccess])(work: ExportView => IO[A]): IO[A] =
     Dispatcher.sequential[IO].use { dispatcher =>
       database.transaction { c =>
@@ -123,12 +132,19 @@ private[postgres] object PostgresExport {
           Sql.update(c, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
           def notCurrent(): Nothing = throw TransferRefused(TransferRefusal.SourceNotCurrent)
           if (!Sql.rows(c, "SELECT to_regclass('schema_migrations') IS NOT NULL AND to_regclass('store_metadata') IS NOT NULL")(_.getBoolean(1)).head) notCurrent()
-          if (Sql.rows(c, "SELECT version FROM schema_migrations")(_.getString(1)).toSet != Migrations.current || !AccountExportSql.current(c)) notCurrent()
+          // The ledger as the transaction's snapshot has it: this binary's migrations, and whether the store is retired.
+          // A store that is retired and not laid out as this binary reads it was retired by an earlier build: `migrate`
+          // would refuse it, so it is told as that, with the one command that takes it.
+          def retiredEarlier(): Nothing = throw TransferRefused(TransferRefusal.SourceRetiredEarlier)
+          val applied = Sql.rows(c, "SELECT version FROM schema_migrations")(_.getString(1)).toSet
+          val retirement = Migrations.laidOut(applied).getOrElse(if (Migrations.retiredEarlier(applied)) retiredEarlier() else notCurrent())
+          // Account tables that are not this binary's: below its version an earlier build's, above it a later build's.
+          if (!AccountExportSql.current(c)) {
+            if (retirement.isEmpty) notCurrent() else if (Migrations.accountsLater(c)) throw TransferRefused(TransferRefusal.RetiredByLater) else retiredEarlier()
+          }
           val activity = Sql.rows(c, "SELECT activity_project_id FROM store_metadata WHERE id=1")(_.getString(1)).headOption.getOrElse(notCurrent())
           // The store itself: the cluster, the database in it, and the instant its first migration was applied.
-          val origin = Sql.rows(c, """SELECT (SELECT system_identifier::text FROM pg_control_system()),(SELECT oid::text FROM pg_database WHERE datname=current_database()),
-            (SELECT (extract(epoch FROM applied_at)*1000000)::bigint::text FROM schema_migrations WHERE version='0001-initial')""")(r => Vector(r.getString(1), r.getString(2), r.getString(3))).head
-          new PostgresExport(c, bounds, origin.mkString("postgresql/", "/", ""), activity, outcome)
+          new PostgresExport(c, bounds, origin(c).getOrElse(notCurrent()), activity, retirement, outcome)
         }
         dispatcher.unsafeRunSync(work(view))
       }
