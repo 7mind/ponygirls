@@ -293,6 +293,34 @@ class JobOperationsHttpTest extends munit.FunSuite {
     } finally Fixtures.initialize(f.config)
   }}
 
+  // The token a job mutation acts by is held until the mutation's unit ends (the shared account library's `pin`: the
+  // token's row, shared; before the tokens moved, `FOR SHARE` on the row of ch_tokens): nothing revokes, rewrites or
+  // removes it meanwhile, whoever tries. The mutation is held behind a lock on the jobs' table, which it reaches after
+  // it has judged its token; a barrier in PostgreSQL, no timing.
+  test("a job mutation holds its token's row until it ends: while the mutation waits behind a lock on the jobs' table the row cannot be taken for writing, and once the mutation has ended it can") { withFixture { f =>
+    val job=f.failed("a","a1")
+    val (secret,id)=f.operator("a")
+    val authenticated=f.auth.bearer(secret)
+    def taken(): Option[String] = f.services.database.transaction { c =>
+      try { Sql.rows(c,"SELECT 1 FROM ponygirls_account_tokens WHERE id=? FOR UPDATE NOWAIT",id.toString)(_ => ()); None } catch { case failure: java.sql.SQLException => Some(failure.getSQLState) }
+    }
+    assertEquals(taken(),None,"nothing holds the row before the mutation")
+    val holder=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
+    try {
+      holder.setAutoCommit(false)
+      Sql.exec(holder,"LOCK TABLE ch_jobs IN ACCESS EXCLUSIVE MODE")
+      val pid=Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
+      val retry=ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job))
+      val mutation=scala.concurrent.Future(f.auth.operateJob(authenticated,retry))(scala.concurrent.ExecutionContext.global)
+      McpTestFixtures.await(IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1).unsafeRunSync()
+      assertEquals(taken(),Some("55P03"),"the token's row is held by the mutation that waits")
+      holder.commit()
+      val receipted=scala.concurrent.Await.result(mutation,scala.concurrent.duration.Duration(30,"s"))
+      assertEquals((receipted.result,receipted.actor),(Result.Mutation(MutationReceipt(retry.requestId,"RetryJob",Some(job))),Some(id)))
+      assertEquals((taken(),f.job(job)),(None,("Queued",8L)))
+    } finally { try holder.rollback() finally holder.close() }
+  }}
+
   test("R-f S6: each operation's budget per owner and window is charged before any effect, replays are free, browser sessions are not counted") { withFixture { f =>
     val job=f.failed("a","a1")
     val browser=f.auth.browser(f.login("a"))
