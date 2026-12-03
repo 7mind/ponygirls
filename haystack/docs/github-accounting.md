@@ -58,14 +58,20 @@ ID derive the same key.)
 
 The members of the record as agents are told to write them, beside the other
 record types and the members shared by all: [record types](record-types.md).
+Records written before the layout of this section and of section 4 exist in
+both shapes, the earlier one and this one.
 
 - `type: github-issue|github-pr`, `status: actual`,
   `human-attention: required` (on first write), importance from evidence
   (not default-high).
-- `fields.github`: canonical HTTPS URL (display/provenance only — strip
-  tracking/fragments, validate host/path), kind, node ID, identity-format
-  version (`github-artifact-v1`), sanitized public title/summary, affected
-  version/commit, external state/time when known. Memory archive status ≠
+- `fields.github`: `identity_format` (`github-artifact-v1`), `host`, `kind`,
+  `node_id`, `repository`, `number`, `url` (canonical HTTPS URL,
+  display/provenance only — strip tracking/fragments, validate host/path),
+  `state` and `state_observed_at` (external state/time when known),
+  `author_login`; a pull request adds `head_sha` and `base_ref`. Beside
+  `fields.github`, not inside it: `relation` (`agent-filed` or `referenced`),
+  `relation_evidence`, `account` (`login`, `node_id`) and the sanitized public
+  `summary` (title, affected version/commit). Memory archive status ≠
   GitHub open/closed state.
 - On existing key: verify stored kind/node ID first. Different/missing
   identity = collision fault — never overwrite. Preserve human edits and
@@ -86,8 +92,10 @@ Same namespace + deterministic keys: `skill-draft-<name>` under
 `fields.skill` as `{"type":"md","content":"<complete proposed SKILL.md>"}`,
 including frontmatter. Keep `fields.skill_name` and `fields.triggers` as
 siblings of that typed node, together with
-`fields.rationale` (motivation, evidence incl. observed-vs-hypothetical
-recurrence, alternatives, limits, benefit, overlap analysis).
+`fields.rationale` (motivation, alternatives) and, beside it,
+`fields.evidence` (`observed`, `hypothesis`, `recurrence`), `fields.benefit`,
+`fields.boundaries` (limits), `fields.overlap` (overlap analysis) and
+`fields.review` (who analysed and who reviewed).
 See [field presentation](field-presentation.md) for typed snippets and
 rendering rules.
 Same-key CAS converges; semantic overlap across names is best-effort:

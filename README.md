@@ -918,7 +918,11 @@ Haystack and Manure.
   systemd user collector; it is also included in `dev-llm`. With MCP access
   it contributes an AGENTS.md section, the skill `recall-sessions` and the
   line Pi lists the server by, so outside `dev-llm` it needs the options of
-  that module's `tools.nix` and `pi.nix`.
+  that module's `tools.nix` and `pi.nix`. In Pi the server's Authorization
+  header falls back to the configured `tokenFile` when no runtime
+  `CHRONICLE_TOKEN` is set, so a direct `pi` launch connects without
+  `chronicle-run`; Claude Code and Codex still take the token from their
+  environment (`chronicle-run`, yolo).
 
 - **`nixosModules.podman`** — a dedicated rootless Podman service account
   (`podsvc-llm`) with a group-restricted Docker-compatible socket at

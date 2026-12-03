@@ -134,7 +134,12 @@ assert linux.smind.hm.dev.llm.assetBundles == [ {
   context = [ (builtins.readFile ../hm/chronicle/context.md) ];
   skills.recall-sessions = builtins.readFile ../hm/chronicle/skills/recall-sessions.md;
 } ];
-assert linux.smind.hm.dev.llm.pi.mcpServerOverrides == { chronicle.description = lib.removeSuffix "\n" (builtins.readFile ../hm/chronicle/listing.txt); };
+assert builtins.attrNames linux.smind.hm.dev.llm.pi.mcpServerOverrides == [ "chronicle" ];
+assert linux.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.description == lib.removeSuffix "\n" (builtins.readFile ../hm/chronicle/listing.txt);
+# Pi reads the token file through the runtime-token helper; without a configured file its entry keeps the registry's placeholder.
+assert lib.hasPrefix "!printf 'Bearer %s' " linux.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.headers.Authorization;
+assert lib.hasSuffix "-runtime-token CHRONICLE_TOKEN /run/secrets/chronicle-agent)\"" linux.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.headers.Authorization;
+assert builtins.attrNames missing.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle == [ "description" ];
 assert lib.all (cfg: cfg.smind.hm.dev.llm.assetBundles == [ ] && cfg.smind.hm.dev.llm.pi.mcpServerOverrides == { }) [ collectorOnly disabled ];
 assert linux.programs.codex.settings.mcp_servers.chronicle.bearer_token_env_var == "CHRONICLE_TOKEN";
 assert linux.smind.hm.dev.llm.yolo.validatedSessionVariables.CHRONICLE_TOKEN == "/run/secrets/chronicle-agent";
