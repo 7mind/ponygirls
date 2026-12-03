@@ -1470,10 +1470,10 @@ review approved S2-B1 with one advisory, to be corrected before a configuration 
 which that document is one JSON string, doubles its backslash: seven bytes; and nothing else of a row was counted.
 With bodies above about 37 KB a page of consecutive bodies of control characters, which any participant that may post
 can store, was beyond the answer (ten rows of 1 MiB: 70 MiB against 64), and every pull behind them, the room list
-above them, a history and the projection at start then failed `store-unavailable` at every attempt, where PostgreSQL
-answers. Reproduced by a case of `ClickHouseStorageSuite` that failed on the base (the review's example: answers of
-1 MiB, bodies of 16 384 bytes, ten posts through the service; five reads, each `store-unavailable`) and passed there
-with the engine's bound alone at 64 MiB.
+of everyone with a mark below them, a history and the projection at start then failed `store-unavailable` at every
+attempt, where PostgreSQL answers. Reproduced by a case of `ClickHouseStorageSuite` that failed on the base (the
+review's example: answers of 1 MiB, bodies of 16 384 bytes, ten posts through the service; five reads, each
+`store-unavailable`) and passed there with the engine's bound alone at 64 MiB.
 
 *What changed.* A page is the answer bound over the weight of the heaviest row the limits admit in an answer, at most
 256 (`MessageWeight`: counted on the row as the codec encodes it, every text at the longest `Syntax` admits: 2 070
