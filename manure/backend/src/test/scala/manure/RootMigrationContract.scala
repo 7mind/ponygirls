@@ -18,7 +18,6 @@ private final case class RootPayloadFingerprint(path: String,sha256: String)
   * what the store holds is read through the port's observation.
   */
 abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
-  private def postgres: Boolean = !leg.memory
   protected val originalVolume="computedisk-original"
   protected val originalPod="11111111-1111-4111-8111-111111111111"
   private val payload=Exact.utf8("portable\u0000資料 payload")

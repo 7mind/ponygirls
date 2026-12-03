@@ -30,7 +30,6 @@ import scala.jdk.CollectionConverters.*
   * observe the database itself are in [[AccountHttpPostgresSuite]].
   */
 abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
-  private def postgres: Boolean = !leg.memory
   protected val Origin = "http://127.0.0.1:47329"
   protected val Root = "/api/account/v1"
   private val Renewed = "; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000"

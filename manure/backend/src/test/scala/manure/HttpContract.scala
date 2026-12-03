@@ -19,7 +19,6 @@ import munit.FunSuite
   * additional suites, not substituted by these controlled request tests.
   */
 abstract class HttpContract(leg: StoreLeg) extends FunSuite:
-  private def postgres: Boolean = !leg.memory
   private def request(method: Method,path: String,token: Option[String] = None,origin: Option[String] = None): Request[IO] =
     var r = Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
     token.foreach(v => r = r.putHeaders(Header.Raw(CIString("Authorization"),"Bearer " + v)))

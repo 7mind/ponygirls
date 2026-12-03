@@ -12,7 +12,6 @@ import manure.{api => wire}
   * PostgreSQL uses the real least-privilege runtime role and exact bytea SQL.
   */
 abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
-  private def postgres: Boolean = !leg.memory
   private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
   private def query(sort: wire.CatalogueSort = wire.CatalogueSort.Name,direction: wire.SortDirection = wire.SortDirection.Asc): wire.CatalogueQuery =
     wire.CatalogueQuery("",true,None,None,sort,direction,3,None,Nil,None,None)
