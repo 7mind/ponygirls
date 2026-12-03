@@ -1240,9 +1240,11 @@ profile; loads 29 to 40):
   and the halving ends at a part of 32 or more. What it costs: a pass of the sweep (`retention.sweepIntervalMs`) for each
   halving, during which the room's due messages stay readable and their jobs stay in the worker's queue, and each
   refused unit's reads in the writers' queue. A start forgets it, as it forgets where the parts stopped. (One
-  message's purge alone is within every bound at the most a configuration admits: 100 000 rows of accepted vectors
-  are 70.7 MB of a unit's 256 MiB, and its publication's row is 3.9 MB. The halving does not bring a room of such
-  sources there, as the next item says.)
+  message's purge alone is within two of the three bounds at the most a configuration admits: what a unit may
+  change, where 100 000 rows of accepted vectors are 70.7 MB of a unit's 256 MiB, and its publication's row in one
+  answer, 3.9 MB of 64 MiB. The third, the range of accepted rows, weighs the same for a part of one message as
+  for a part of 256: a part of one is no floor there. The halving does not bring a room of such sources there, as
+  the next item says.)
 - **Where an answer is beyond the client's bound, retention of the store stops: not bounded here.** In the second
   and the third case above the unit fails at a read, as an unavailable store (`store-unavailable`) and without a
   class, before a commit could refuse it. **The room's part is not halved**: the storage lowers a part after

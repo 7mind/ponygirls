@@ -1870,7 +1870,9 @@ start over 10 000 deleted rows 40 ms. A batch of 256 of the largest bodies at th
 49.9 s of the unit's 60 at a load of 38 to 41. An expired message's job stays in the worker's
 queue until the retention part that deletes the message: one `retention.sweepIntervalMs` at the most (an hour in
 the example, 24 hours at the most admitted), plus the pass's way to its room, plus an interval for each pass in which
-the room's unit is refused; the part's `purgeAll` frees it and nothing else does.
+the room's unit is refused or which a failure of the store ends; the part's `purgeAll` frees it and nothing else does.
+In the two cases of "Needed of `shared/`" below, where a read of the part is beyond the client's bound, that is
+every pass, for that room and every later one: there the stay has no bound.
 
 **PostgreSQL's statements**, by the method of 9.5 (`trace/`): `PostgresChatSuite` (without the three cases this
 slice added to `SearchContract`), `PostgresSearchSuite` and `PostgresIndexingPreferenceSuite`, one traced sbt run each
@@ -1942,8 +1944,11 @@ state before this slice: on it the case of a start's statements fails as it does
 **Proposed amendments of the design**: 13.6 with the three rules and its measured gain; 5 and 2.3 with two units a
 room, nine statements a part, and the figures at 100 000; 4.5 with the batch of the largest bodies; 14 with the
 figures through an account-controlled index, 256 as the part measured with a profile on messages of one chunk, the
-statements of a part as a function of what its sources hold, and the bound of a unit in rows of accepted vectors
-with the storage's halving; "three units" of the worker are six, three of which write.
+statements of a part as a function of what its sources hold, the bound of a unit in rows of accepted vectors
+with the storage's halving, the band in which the halving holds (from about 1 482 to about 6 700 accepted batches a
+message for a part of 256), and the two reads that are beyond the client's bound without regard to the part (a
+part's publications in one answer; the range of accepted rows); "three units" of the worker are six, three of
+which write.
 
 **Left of the two PostgreSQL suites of search by meaning** on this leg: the README names the cases ("Tests", "Not on
 that leg yet"); what those suites hold of PostgreSQL's own (the schema's role, a query's plan, a preference change's
