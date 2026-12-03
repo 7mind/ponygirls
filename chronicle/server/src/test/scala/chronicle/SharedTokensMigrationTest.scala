@@ -180,6 +180,15 @@ FOR EACH ROW WHEN (
     (ran.exit,ran.out.linesIterator.toList)
   }
   private def down(config: Config,variables: (String,String)*): (Int,List[String]) = psql(script,config,variables*)
+  /** The statement of the way back's header that names the rows of tokens.refused.row_not_carriable, as the header has
+    * it: the predicate said of the library's columns. */
+  private lazy val naming: String = {
+    val lines=Files.readString(script).linesIterator.toList
+    val from=lines.indexWhere(_.startsWith("--   SELECT t.id FROM public.ponygirls_account_tokens t WHERE t.name = ''"))
+    val until=lines.indexWhere(_.endsWith("ELSE true END;"),from)
+    Check(from>=0 && until>=from,"test","the header's statement was not found")
+    lines.slice(from,until+1).map(_.stripPrefix("--")).mkString(" ").trim.stripSuffix(";")
+  }
   private def printed(lines: List[String]): Map[String,String] = lines.map(_.split('|')).collect { case Array(key,value) => key->value }.toMap
   /** The preflight and then the apply with the preflight's plan, of the script `file` whose lines begin with `prefix`. */
   private def applied(file: Path,prefix: String,config: Config): Map[String,String] = {
@@ -1020,14 +1029,6 @@ FOR EACH ROW WHEN (
     val database=OwnedDatabase.name(config)
     val modes=List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0"))
     def state()=db.transaction(c => (under(c),ledger(c),Sql.rows(c,"SELECT id||' '||name||' '||scopes::text||' '||revoked||' '||managed FROM ponygirls_account_tokens ORDER BY id")(_.getString(1))))
-    /** The statement of the script's header that names the rows of the count, as the header has it. */
-    val naming: String = {
-      val lines=Files.readString(script).linesIterator.toList
-      val from=lines.indexWhere(_.startsWith("--   SELECT t.id FROM public.ponygirls_account_tokens t WHERE t.name = ''"))
-      val until=lines.indexWhere(_.endsWith("ELSE true END;"),from)
-      Check(from>=0 && until>=from,"test","the header's statement was not found")
-      lines.slice(from,until+1).map(_.stripPrefix("--")).mkString(" ").trim.stripSuffix(";")
-    }
     def named(): List[String] = db.transaction(c => Sql.rows(c,naming)(_.getString(1)))
     def byHand(name: String,scopes: String): String = { val id=UUID.randomUUID().toString
       db.transaction { c => Sql.exec(c,s"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,'a',?,$name,now(),$scopes)",id,Wire.hash(Wire.secret())); () }
@@ -1063,6 +1064,36 @@ FOR EACH ROW WHEN (
     assertEquals(db.transaction(c => (under(c)._1,Sql.rows(c,"SELECT name||': '||cardinality(scopes)||' scopes, the last '||scopes[cardinality(scopes)] FROM ponygirls_account_tokens ORDER BY 1")(_.getString(1)))),
       (Some("v"),List("fifteen and the right: 16 scopes, the last OperateJobs","kept: 1 scopes, the last Read","sixteen: 16 scopes, the last s16","the right twice: 2 scopes, the last OperateJobs")))
     assertEquals(bearer(auth,kept.secret.get).map(_._2),Right(Some(kept.token.id)))
+  }}}
+
+  // A time before year 1 is written without its era. Its text has step 2's form and names another instant, so that
+  // only the year's count refuses it, but for one day: 29 February of a leap year before year 1 is written as a day that
+  // the year of that number does not have. Such a token is counted under both keys, and the header's statement names
+  // it. Within the years 0001 to 9999 the text names the instant that PostgreSQL holds, a leap day's too.
+  test("down-035 counts a token of 29 February of 1 BC under tokens.refused.created_before_year_1 and under tokens.refused.row_not_carriable, since its time as written names no time, and the header's statement names it; a leap day within the years is taken back and moved again with the same instant") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize()
+    val database=OwnedDatabase.name(config)
+    def byHand(time: String): String = { val id=UUID.randomUUID().toString
+      db.transaction { c => Sql.exec(c,s"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,'a',?,'by hand',$time,'{Read}')",id,Wire.hash(Wire.secret())); () }
+      id }
+    def written(id: String): Option[String] = db.transaction(c => Sql.one(c,"SELECT w.text||' '||pg_input_is_valid(w.text,'timestamptz') FROM (SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS text FROM ponygirls_account_tokens WHERE id=?) w",id)(_.getString(1)))
+    val leap=byHand("'0001-02-29 00:00:00+00 BC'"); val inside=byHand("'0004-02-29T00:00:00Z'")
+    assertEquals((written(leap),written(inside)),(Some("0001-02-29T00:00:00Z false"),Some("0004-02-29T00:00:00Z true")))
+    def state()=db.transaction(c => (under(c),ledger(c),held(c).map(row => (row.id,row.created))))
+    val before=state()
+    List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0")).foreach { variables =>
+      val (exit,lines)=down(config,variables*)
+      assertEquals((exit,lines),(3,List(s"DOWN035.database|$database","DOWN035.tokens.held|2","DOWN035.tokens.refused.id_no_uuid|0","DOWN035.tokens.refused.owner_without_user|0",
+        "DOWN035.tokens.refused.created_before_year_1|1","DOWN035.tokens.refused.created_after_year_9999|0","DOWN035.tokens.refused.row_not_carriable|1","DOWN035.result|refused-tokens")),variables.toString)
+      assertEquals(state(),before,s"$variables: nothing changed")
+    }
+    assertEquals(db.transaction(c => Sql.rows(c,naming)(_.getString(1))),List(leap))
+    db.transaction(c => assertEquals(Sql.exec(c,"DELETE FROM ponygirls_account_tokens WHERE id=?",leap),1))
+    assertEquals(db.transaction(c => Sql.rows(c,naming)(_.getString(1))),Nil)
+    assertEquals(applied(script,"DOWN035",config)("DOWN035.tokens.copied_back"),"1")
+    assertEquals(db.transaction(c => Sql.one(c,"SELECT info->>'createdAt' FROM ch_tokens WHERE id=?::uuid",inside)(_.getString(1))),Some("0004-02-29T00:00:00Z"))
+    db.initialize()
+    assertEquals(db.transaction(c => Sql.one(c,"SELECT (created_at=timestamptz '0004-02-29T00:00:00Z')::text FROM ponygirls_account_tokens WHERE id=?",inside)(_.getString(1))),Some("true"))
   }}}
 
   // Step 2's predicate is one text in three places: the migration, the check script that an operator runs before the

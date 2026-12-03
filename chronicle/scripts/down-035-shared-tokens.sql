@@ -37,14 +37,18 @@
 --   the time's text is this script's.
 -- Each count is of its own condition, and a token is counted under every one it meets: a time at or after year 10000,
 -- or one that is not finite, under its year's key and under tokens.refused.row_not_carriable, since its text is not in
--- step 2's form; a time before year 1 under its year's key alone, since its text has the form and names another
--- instant.
+-- step 2's form. A time before year 1 is written without its era: its text has the form and, but for one day, names
+-- another instant, and it is counted under its year's key alone. The one day is 29 February of a leap year before
+-- year 1 (1 BC, 5 BC, ...): the year of that number after it has no such day, so the text names no time and the token
+-- is counted under tokens.refused.row_not_carriable as well. No time within the years 0001 to 9999 has a text that
+-- names no time: the script prints the day and the time that PostgreSQL holds, in UTC.
 -- Which they are, for the first four counts: SELECT id FROM public.ponygirls_account_tokens t WHERE t.id !~
 -- '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' OR NOT EXISTS (SELECT 1 FROM public.ch_users u WHERE u.id = t.owner)
 -- OR t.created_at < '0001-01-01T00:00:00Z' OR t.created_at >= '10000-01-01T00:00:00Z'. And for the last, the predicate
 -- said of the library's columns (SharedTokensMigrationTest runs this statement beside the script):
 --   SELECT t.id FROM public.ponygirls_account_tokens t WHERE t.name = '' OR t.digest !~ '^[0-9a-f]{64}$'
 --     OR NOT isfinite(t.created_at) OR t.created_at >= '10000-01-01T00:00:00Z'
+--     OR NOT pg_input_is_valid(to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), 'timestamptz')
 --     OR CASE WHEN array_ndims(t.scopes) = 1 THEN
 --       cardinality(array_remove(t.scopes, 'OperateJobs')) NOT BETWEEN 1 AND CASE WHEN 'OperateJobs' = ANY (t.scopes) THEN 15 ELSE 16 END
 --       OR EXISTS (SELECT 1 FROM unnest(array_remove(t.scopes, 'OperateJobs')) s(scope) GROUP BY s.scope
