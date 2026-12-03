@@ -14,7 +14,8 @@ import java.time.Clock
   *  - [[store]]: the [[AccountStore]] of the unit under the service's rules, with its effects and its identity
   *    history. Through it the library's own sessions as an object to pass calls on to (`AccountStore.sessions`) and
   *    the imperative core over the sessions a service gives (`AccountStore.imperativeOver`);
-  *  - [[reads]]: the [[AccountReads]] of the rows, for a unit that only reads.
+  *  - [[reads]]: the [[AccountReads]] of the rows, for a unit that only reads;
+  *  - [[holdsNothing]]: whether the rows are as they were made, for a store that says whether it is pristine.
   *
   * '''What the caller keeps.''' One unit at a time: the rows are not safe for two threads at once and take no lock,
   * so the service runs every use of them under the one lock of its composition ([[MemoryMonitor]]), a unit that only
@@ -40,4 +41,9 @@ final class MemoryAccountRows(clock: Clock) {
     new RepositoryAccountStore(accounts, imperativeUsers, preferences.store, clock, history, rules, effects)
   /** The reads of the rows under the service's rules: the view of a unit that only reads has no call that writes. */
   def reads(rules: AccountRules): AccountReads = new RepositoryAccountReads(accounts, imperativeUsers, clock, rules)
+  /** Whether the rows hold nothing: no fingerprint, session, token, imperative user, enrollment or preference was
+    * ever kept, or all of them are gone. Of the rows as they are when it is asked: under the caller's lock, as every
+    * use of them. */
+  def holdsNothing: Boolean = accounts.allUsers.isEmpty && accounts.sessions.isEmpty && accounts.allTokens.isEmpty && imperativeUsers.users.isEmpty &&
+    imperativeUsers.enrollments.isEmpty && preferences.isEmpty
 }
