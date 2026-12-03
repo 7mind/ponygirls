@@ -28,6 +28,9 @@ private[postgres] object Jdbc {
   def rows[A](c: Connection,sql: String,args: Value*)(read: ResultSet => A): List[A] = Using.resource(c.prepareStatement(sql)) { p => bind(p,args); Using.resource(p.executeQuery()) { r => val out=List.newBuilder[A]; while(r.next()) out+=read(r); out.result() } }
   def one[A](c: Connection,sql: String,args: Value*)(read: ResultSet => A): Option[A] = rows(c,sql,args*)(read).headOption
   def key(value: String): String = Base64.getUrlEncoder.withoutPadding.encodeToString(bytes(value))
+  /** The key of a source id that a caller names: `invalid` for an id beyond its bound ([[RetrievalChecks.sourceId]]) or
+    * one that cannot be encoded, before any statement holds it. */
+  def sourceKey(id: String): String = { RetrievalChecks.sourceId(id); key(id) }
   def unkey(value: String): String = new String(Base64.getUrlDecoder.decode(value),UTF_8)
   def bytes(value: String): Array[Byte] = { RetrievalChecks(UTF_8.newEncoder().canEncode(value),"invalid","invalid Unicode retrieval value"); value.getBytes(UTF_8) }
 }
@@ -142,7 +145,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
     RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
     source.expiresAt.foreach(EpochSeconds.check)
-    val id=key(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
+    val id=sourceKey(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
     // Creates or locks the row in one statement: a row deleted (purged) between finding and locking it is inserted afresh.
     // Assigning the key column takes the FOR UPDATE lock strength of a locking read.
     val old=one(c,"""INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,head_generation) VALUES(?,?,?,?,?,?)
@@ -178,7 +181,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
     RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
     source.expiresAt.foreach(EpochSeconds.check)
-    val id=key(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
+    val id=sourceKey(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
     val owners=if(controlsIndexing) encodedOwners(source.owners) else ""
     val allowance=indexing.fold("true")(_ => if(owners.isEmpty) "false" else allowed("owner_keys"))
     one(c,s"""SELECT version,input_digest,target_profile,epoch,head_generation,array_to_string(owner_keys,','),head_parked,eligible,archived,
@@ -199,7 +202,8 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     RetrievalChecks(sources.map(_.id).distinct.size==sources.size,"invalid","a source is asked for once")
     val projection=sources.filterNot(settled(c,_))
     val attribution=if(!controlsIndexing) Nil else sources.filter { source =>
-      UTF_8.newEncoder().canEncode(source.id) && one(c,"""SELECT 1 FROM pony_retrieval_sources s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published
+      // No statement for an id that is none of the port's: beyond its bound, or not encodable.
+      RetrievalChecks.idWithinBound(source.id) && UTF_8.newEncoder().canEncode(source.id) && one(c,"""SELECT 1 FROM pony_retrieval_sources s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published
         WHERE s.namespace=? AND s.id=? AND cardinality(g.owner_keys)=0""",ns,key(source.id))(_ => true).nonEmpty
     }
     Outstanding(projection.map(_.id).toSet,attribution.map(_.id).toSet)
@@ -209,7 +213,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   def backfillPublishedOwners(c: Connection,id: String)(ownersForVersion: String => Set[String]): Unit = {
     transaction(c)
     if(controlsIndexing) {
-      val encoded=key(id)
+      val encoded=sourceKey(id)
       val publication=one(c,"""SELECT g.id,g.version FROM pony_retrieval_sources s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published
         WHERE s.namespace=? AND s.id=? AND cardinality(g.owner_keys)=0 FOR UPDATE OF s""",ns,encoded)(r => (r.getString(1),unkey(r.getString(2))))
       publication.foreach { (generation,version) =>
@@ -225,7 +229,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   def remove(c: Connection,id: String): Unit = {
     transaction(c)
-    one(c,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,key(id))(_.getString(1)).foreach { encoded =>
+    one(c,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,sourceKey(id))(_.getString(1)).foreach { encoded =>
       exec(c,"UPDATE pony_retrieval_jobs SET state='Superseded',fence=fence+1 WHERE namespace=? AND source_id=?",ns,encoded)
       exec(c,"UPDATE pony_retrieval_sources SET eligible=false,epoch=epoch+1,published=NULL,head_generation='',head_parked=false WHERE namespace=? AND id=?",ns,encoded)
       exec(c,"DELETE FROM pony_retrieval_audience WHERE namespace=? AND source_id=?",ns,encoded)
@@ -241,7 +245,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     * Afterwards a projection of the same id is a new source: nothing binds its version to earlier content. */
   def purge(c: Connection,id: String): Unit = {
     transaction(c)
-    one(c,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,key(id))(_.getString(1)).foreach { encoded =>
+    one(c,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,sourceKey(id))(_.getString(1)).foreach { encoded =>
       exec(c,"DELETE FROM pony_retrieval_accepted a USING pony_retrieval_jobs j WHERE a.namespace=? AND j.namespace=a.namespace AND j.id=a.job_id AND j.source_id=?",ns,encoded)
       exec(c,"DELETE FROM pony_retrieval_jobs WHERE namespace=? AND source_id=?",ns,encoded)
       exec(c,"DELETE FROM pony_retrieval_chunks WHERE namespace=? AND (source_id=? OR generation IN (SELECT id FROM pony_retrieval_generations WHERE namespace=? AND source_id=?))",ns,encoded,ns,encoded)
@@ -275,7 +279,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   private def current(c: Connection,claim: WorkClaim): Boolean = {
     transaction(c)
-    val id=key(claim.sourceId)
+    val id=sourceKey(claim.sourceId)
     val owners=one(c,"""SELECT array_to_string(owner_keys,',') FROM pony_retrieval_sources WHERE namespace=? AND id=? AND epoch=? AND target_profile=? AND eligible
       AND version=? AND input_digest=? AND (expires_at IS NULL OR expires_at>?) FOR UPDATE""",ns,id,claim.epoch,claim.profile,key(claim.version),inputDigest(claim.chunks),EpochSeconds.fromInstant(Instant.now()).value)(_.getString(1))
     owners.exists(keys => lockedPreferenceEpoch(c,id,keys).contains(claim.preferenceEpoch)) &&
@@ -307,7 +311,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   def publish(c: Connection,claim: WorkClaim): String = {
     transaction(c)
-    val id=key(claim.sourceId)
+    val id=sourceKey(claim.sourceId)
     val lock=if(controlsIndexing) " FOR UPDATE OF s" else ""
     val completed=one(c,s"""SELECT s.published,array_to_string(s.owner_keys,',') FROM pony_retrieval_sources s JOIN pony_retrieval_jobs j ON j.namespace=s.namespace AND j.source_id=s.id
       WHERE s.namespace=? AND s.id=? AND s.epoch=? AND s.version=? AND s.input_digest=? AND s.target_profile=? AND s.eligible
@@ -440,7 +444,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   private def visibleSource(c: Connection,query: RetrievalQuery,id: String,hit: Option[RetrievalHit]): Boolean = {
     transaction(c); Principals.check(query.principals); val (scope,args)=authorization(query)
     def scoped(extra: String,extraArgs: List[Value]): Boolean =
-      one(c,s"SELECT 1 FROM pony_retrieval_sources s WHERE $scope AND s.id=?$extra",(args++List[Value](key(id))++extraArgs)*)(_ => true).contains(true)
+      one(c,s"SELECT 1 FROM pony_retrieval_sources s WHERE $scope AND s.id=?$extra",(args++List[Value](sourceKey(id))++extraArgs)*)(_ => true).contains(true)
     if(!controlsIndexing) scoped("",Nil)
     else if(query.mode==RetrievalMode.Lexical) {
       val head=s" AND ${allowed("s.owner_keys")}"
