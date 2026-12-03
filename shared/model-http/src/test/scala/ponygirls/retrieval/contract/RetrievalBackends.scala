@@ -65,6 +65,16 @@ private[retrieval] final class MemoryBackend extends Backend {
   }
   def endLeases(namespace: String): Unit = synchronized { ahead=ahead.plusSeconds(RetrievalUnit.MaxLeaseSeconds+1L) }
 }
+/** How a case claims a job in a unit of work of its own: the two ways a caller of the port has. The parameter of the
+  * contract's cases of a claim: a case that makes such a claim is registered once for each way
+  * ([[BackendSuite.claimCase]]) and makes it through [[IndexUnderTest.claim]]. A claim among other calls of one unit
+  * of work is that unit's, and has one way. */
+private[retrieval] enum Claiming {
+  /** A unit of work of the caller that makes the call and no other: `store.unit(_.claim(leaseSeconds,now))`. */
+  case InUnit
+  /** The store's own call, `store.claim(leaseSeconds,now)`: the indexing worker's poll. */
+  case ByCall
+}
 /** An index through the production seam, with the calls the cases repeat. */
 private[retrieval] final class IndexUnderTest(val store: RetrievalStore) {
   def namespace: String = store.namespace
@@ -73,15 +83,22 @@ private[retrieval] final class IndexUnderTest(val store: RetrievalStore) {
   def put(source: SourceProjection): Unit = unit(_.put(source))
   def remove(id: String): Unit = unit(_.remove(id))
   def purge(id: String): Unit = unit(_.purge(id))
-  def claim(): Option[WorkClaim] = unit(_.claim(30,Instant.now()))
-  /** Embeds every due job with the fixtures' vector and publishes it, each call a unit of work as a worker's are. */
+  /** A claim in a unit of work of its own, made the way the case that runs claims ([[Claiming]]). */
+  def claim(leaseSeconds: Int,now: Instant)(using claiming: Claiming): Option[WorkClaim] = claiming match {
+    case Claiming.InUnit => unit(_.claim(leaseSeconds,now))
+    case Claiming.ByCall => store.claim(leaseSeconds,now).unsafeRunSync()
+  }
+  def claim()(using Claiming): Option[WorkClaim] = claim(30,Instant.now())
+  /** Embeds every due job with the fixtures' vector and publishes it, each call a unit of work of the caller: the
+    * claims too, whatever the way the case that runs claims. */
   def publishAll(): Unit = {
-    var next=claim()
+    def due(): Option[WorkClaim] = unit(_.claim(30,Instant.now()))
+    var next=due()
     while(next.nonEmpty) {
       val work=next.get
       if(work.chunks.nonEmpty) unit(_.accept(work,0,List.fill(work.chunks.size)(ControlledFixtures.vector)))
       unit(_.publish(work))
-      next=claim()
+      next=due()
     }
   }
   /** As a service's queries read: in a unit of work that only reads. */
@@ -101,7 +118,8 @@ private[retrieval] enum FailurePoint {
   * [[StorageFailure]] of the class, refused or after its commit. `refuse`: of the units of work that make `call`,
   * counted from 1, those that `which` names are refused with the class, and `refused` then runs with the unit's
   * number, after the unit and outside it. Only an unknown outcome can follow a commit: the other classes say that
-  * nothing of the unit exists. A unit that `work` itself fails is not refused. Every other unit is the inner store's. */
+  * nothing of the unit exists. A unit that `work` itself fails is not refused. Every other unit is the inner store's,
+  * and so is its own `claim`, failed as a unit that makes [[IndexCall.Claim]] (its Scaladoc says how). */
 private[retrieval] final class FailingStore(inner: RetrievalStore) extends RetrievalStore {
   private final class Plan(val call: IndexCall,val failureClass: StorageFailureClass,val point: FailurePoint,val which: Int => Boolean,val refused: Int => Unit) {
     val units=new AtomicInteger
@@ -166,6 +184,22 @@ private[retrieval] final class FailingStore(inner: RetrievalStore) extends Retri
   }
   def unit[A](work: RetrievalUnit => A): IO[A] = failing[A]((made,ended) => inner.unit(view => ended(work(new Whole(view,made)))))
   def read[A](work: RetrievalReads => A): IO[A] = failing[A]((made,ended) => inner.read(view => ended(work(new Reads(view,made)))))
+  /** The store's own claim, failed as a unit of work that makes [[IndexCall.Claim]] is, and counted among them.
+    * Refused, it is a unit of the inner store that claims and is then refused inside it, as every refused unit of
+    * this store is: the inner store ran the claim and is to keep nothing of it, which the cases hold by the job's
+    * next claim. Otherwise it is the inner store's own call, whatever units that is made of: after a commit, that
+    * call has ended, claim and all, and the caller is told the failure instead. */
+  def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = IO.defer {
+    val taken=armed.get.filter(_.call==IndexCall.Claim).flatMap { plan => val number=plan.units.incrementAndGet(); Option.when(plan.which(number))((plan,number)) }
+    taken match {
+      case Some((plan,number)) if plan.point==FailurePoint.Refused =>
+        val failure=StorageFailure(plan.failureClass,None)
+        // What the claim itself throws comes first, as in every unit: only a unit whose work returned is refused.
+        inner.unit[Option[WorkClaim]] { view => view.claim(leaseSeconds,now); throw failure }.recoverWith { case `failure` => IO.blocking(plan.refused(number)) *> IO.raiseError(failure) }
+      case Some((plan,_)) => inner.claim(leaseSeconds,now) *> IO.raiseError(StorageFailure(plan.failureClass,None))
+      case None => inner.claim(leaseSeconds,now)
+    }
+  }
 }
 /** One namespace of a backend for one case. `index`: as a service without account control opens it. */
 private[retrieval] final class IndexFixture(val backend: Backend,val profile: Option[RetrievalProfile],val candidatesPerLeg: Int) {
@@ -184,6 +218,19 @@ private[retrieval] abstract class BackendSuite extends munit.FunSuite {
   protected def fixture(profile: Option[RetrievalProfile],candidatesPerLeg: Int): IndexFixture = new IndexFixture(backend(),profile,candidatesPerLeg)
   protected def fixture(profile: Option[RetrievalProfile]): IndexFixture = fixture(profile,CandidatePolicy.candidatesPerLeg)
   protected def fixture(): IndexFixture = fixture(Some(ControlledFixtures.profile))
+  /** A case of a claim: one that claims a job in a unit of work of its own, through [[IndexUnderTest.claim]], which
+    * takes the way from the case. Registered once for each way ([[Claiming]]): under `name` with the claim in a unit
+    * of the caller, as the case ran before the store had a call of its own, and under `name` and
+    * [[BackendSuite.ByCall]] with the store's own call. `test` cannot register such a case: outside this
+    * registration the claim has no way. */
+  protected def claimCase(name: String)(body: Claiming ?=> Any)(implicit location: munit.Location): Unit = {
+    test(name)(body(using Claiming.InUnit))
+    test(name+BackendSuite.ByCall)(body(using Claiming.ByCall))
+  }
+}
+private[retrieval] object BackendSuite {
+  /** What follows the name of a case of a claim where it claims by the store's own call. */
+  val ByCall=" [claimed by the store's own call]"
 }
 private[retrieval] trait OnMemory extends BackendSuite {
   protected def backend(): Backend = new MemoryBackend
