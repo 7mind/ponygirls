@@ -2,6 +2,8 @@ package chronicle.storage.clickhouse
 
 import cats.effect.IO
 import cats.effect.unsafe.IORuntime
+import chronicle.{MessageContextPolicy, MessageSearchCursors, SessionMessageSearchPolicy, TextFold}
+import chronicle.api.{MessageContextResult, MessageSearchHit, SessionMessageSearchResult, Span}
 import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, ArchiveDeclaration, ArchiveLifecycle, Check, CheckpointKey, Claim, ClaimLane, ClaimOrderReseed, ClaimOutcome,
   ClaimScope, Config, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
   ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
@@ -386,6 +388,45 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       val position = Content.locate(view, Content.Held(source.owner, revision), messageId).getOrElse(throw DomainError("not-found", "message not found"))
       MessageLocation(selected, position, revision.messages) -> epoch
     }
+  }
+  /** Find and the context of a message end their statements at the admitted read's bound whatever the caller's
+    * budget, as PostgreSQL's adapters give theirs five seconds, and answer a statement that was ended so as those
+    * adapters do: `deadline`, never an empty or a partial answer. */
+  private def ended[A](what: String)(read: => A): A =
+    try read catch { case error: Throwable if StorageFailure.classOf(error).contains(StorageFailureClass.DeadlineExceeded) => throw DomainError("deadline", s"$what statement deadline exceeded") }
+  /** The cursors of Find: of this storage's instance, as PostgreSQL's reader has its own; a restart invalidates them. */
+  private val searchCursors = new MessageSearchCursors
+  /** Find within a session (`MessageSearchReader`). After the view and the extent of its revision, and the cursor: one
+    * statement over the folds of the revision's messages past the cursor's position ([[Find.matches]]), which answers
+    * the positions of a page and of its lookahead, each with the cost of its locator row. The locators are bounded
+    * and charged by those costs, the lookahead's among them; then the ids of the page are fetched ([[Find.ids]]). */
+  def searchSessionMessages(reader: String, id: UUID, selector: ContentView, literal: String, cursor: Option[String], limit: Int, budget: ReadBudget): SessionMessageSearchResult = {
+    SessionMessageSearchPolicy.validate(literal, cursor, limit)
+    val statement = Some(limits.admittedStatement)
+    ended("message search")(answered(selector.generationId.nonEmpty) { view =>
+      val (source, selected, revision, epoch) = paged(view, reader, id, Some(selector), budget)
+      val after = searchCursors.decode(reader, id, selected, literal, cursor)
+      val held = Content.Held(source.owner, revision)
+      val found = Find.matches(view, held, TextFold.fold(SnapshotProjection.text(literal)), after, limit + 1, statement)
+      val bytes = found.iterator.map(_._2).foldLeft(0L)(Math.addExact)
+      SessionMessageSearchPolicy.locatorBytes(bytes)
+      budget.admit(bytes)
+      val page = found.take(limit).map(_._1)
+      val ids = Find.ids(view, held, page, statement)
+      val hits = page.map(position => MessageSearchHit(ids(position), position)).toList
+      val next = if (found.size > limit) hits.lastOption.map(hit => searchCursors.encode(reader, id, selected, literal, hit.position)) else None
+      SessionMessageSearchResult(selected, hits, next) -> epoch
+    })
+  }
+  /** The context of a message (`ContextReader`), under the budget of a context read, which the session's view is
+    * charged first: [[Find.context]]. */
+  def readMessageContext(reader: String, id: UUID, selector: ContentView, anchor: Span, beforeBytes: Int, afterBytes: Int, budget: ReadBudget): MessageContextResult = {
+    MessageContextPolicy.validate(anchor, beforeBytes, afterBytes)
+    val bounded = MessageContextPolicy.budget(budget)
+    ended("context")(answered(selector.generationId.nonEmpty) { view =>
+      val (source, selected, revision, epoch) = paged(view, reader, id, Some(selector), bounded)
+      Find.context(view, Content.Held(source.owner, revision), id, selected, anchor, beforeBytes, afterBytes, bounded, Some(limits.admittedStatement)) -> epoch
+    })
   }
   /** The jobs of the reader's own sources, while the reader is an enabled user (the sources of the owners that share a
     * group with the reader come with groups, slice A5), each as the store keeps it, but a Running job that its
