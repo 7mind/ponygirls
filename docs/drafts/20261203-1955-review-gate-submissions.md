@@ -1,6 +1,7 @@
 # The review gate of ponygirls-subagents: what a reviewer's submission may carry, and what the gate keeps of it
 
-Status: 2026-12-03. Section 2 (unit G) implemented, results in 4.1; section 3 (unit R) in work.
+Status: 2026-12-03. Both units implemented: section 2 (unit G), results in 4.1; section 3 (unit R),
+results in 4.2.
 
 ## 1. What happened and what was read
 
@@ -210,3 +211,72 @@ change. The gate that runs reviews is the installed one; it changes when the fla
 the consumer's lock is updated and the sessions are restarted. The path from the tool call to the
 function is the same for every form of the list (read: the supervisor hands the arguments to
 `submitDecision` unchanged; the refusal of the day shows that an empty list arrives as one).
+Shown since, with a scripted reviewer in a real process: runs X0 and X1 of 4.2.
+
+### 4.2 Unit R (2026-12-03)
+
+Commits: `30de558db` (the contract, section 3), `80dce1aae` (the change: the type
+`GateDecisionInput` and the function `validateGateDecision` in `src/gate.ts`, one type assertion in
+`src/supervisor.ts`, 14 tests, documentation), approved by its review gate in one round with no
+blocking finding and one recorded one; `4914dfb03` (a row in a test and a sentence of section 3
+that hold the reading of a null list, the recorded finding, added by the coordinator after the
+review).
+
+- **Before the change.** The writer's new tests on the unchanged `src/gate.ts` (the log is older
+  than the commit): 9 fail for their reason (the text or the list is `undefined` where it is
+  expected; `accepted` where a refusal is expected; the reviews view does not hold the revision's
+  text, after the assertions on the repair message had passed), 4 pass, the ones that section 3
+  says hold already (a submission that carries neither field, for an approval and a revision and
+  for a blocked verdict; records of the old form; the messages of today's refusals). A test of a
+  text of more than 100,000 characters was added after the writer's own cut of the text had
+  survived; it fails on the unchanged code too.
+- **The suite.** The extension's flake check at `4914dfb03`: 927 tests pass, none fails, none is
+  skipped (913 at the base).
+- **Outside the planned files.** One type assertion in `src/supervisor.ts`, in the literal for
+  records that have no `verdict`. Without it the type check fails (measured: `TS2352` at that
+  literal); with it the literal has the same keys and values.
+- **Single mutations**, 14 entries fixed before the code (one per sentence of section 3, with three
+  at places the unit does not touch: the reading of the journal twice, the repair message) and a
+  named control, patterns filled in from the candidate's source before its tests were read: 14 of 14
+  and the control killed on `80dce1aae`, and again on `4914dfb03`.
+- **The recorded finding.** A blocked verdict with `advisories: null` is read as one without the
+  list, as beside an approval and a revision; a null `reason` beside those two is refused. No test
+  held the first reading: a change that refuses a null list survived on `80dce1aae`; on `4914dfb03`
+  the new row notices it.
+- **Every submission of the day, replayed.** The 14 reviewer submissions of the session (the 13 of
+  4.1 and this unit's own review) through the function. Before the unit: none of the 13 texts and
+  none of the blocked verdict's four advisories is in a recorded verdict. At `80dce1aae` and at
+  `4914dfb03`: all 14 accepted; each recorded verdict without the kept field equals the journal's
+  record of the day (13; the submission refused on the day has no record); the kept `reason`
+  strictly equals the text sent (2,559 to 8,870 characters), as the last key; the blocked verdict
+  holds its four advisories. The expected result was in the script before the candidate existed,
+  and on the tree before the unit the script fails for its reason.
+- **Repeated runs.** The three test files 12 times at `4914dfb03`: 12 times 47 tests pass, none
+  fails, none is skipped.
+- **In a real process.** Five runs of the Pi binary with the extension of a named tree, a scripted
+  provider and a private terminal: the governing session spawns a reader under a gate of one round;
+  the scripted reviewer submits through its worker's tool layer; the governing session calls
+  `read_agent view=reviews`, and what that call returned is read from its next request.
+
+  | run | extension tree | the reviewer submits | task | the reviews view |
+  |---|---|---|---|---|
+  | X0 | `15da60641`, before both units | an approval, `blockers: []`, one advisory, an answer text | `gate_error` | `Review failed: GATE_PROTOCOL_ERROR: approve must not carry blockers` |
+  | X1 | `dedecf818`, after unit G | the same | `passed` | the approval with its advisory; no `blockers`, no `reason` |
+  | X2 | `4914dfb03` | the same | `passed` | the approval with its advisory and a `reason` strictly equal to the text sent |
+  | X3 | `dedecf818` | a blocked verdict with a reason, a prerequisite, two advisories | `gate_blocked` | the reason and the prerequisite; no `advisories` |
+  | X4 | `4914dfb03` | the same | `gate_blocked` | the same and the two advisories as sent |
+
+  The answer text of these runs has several lines, a tab, quotation marks, characters outside ASCII
+  and a line that imitates a section heading. In every run the processes Pi had started were gone
+  after its exit. The provider is scripted: the runs show the path of a submission and of the view,
+  not what a reviewer model writes.
+- **Flake.** At `4914dfb03` against the base `30de558db` (whose 135 check derivations equal those
+  verified in 4.1): 135 checks evaluate; the 21 whose derivation differs build; `nix flake check
+  --no-build` passes; all 75 members of `verify-all` are in the store.
+- **The other flake** that copies and patches this tree, with its input overridden to `4914dfb03`
+  (nothing written to it): its check of the patched copy passes (20 and 10 tests).
+
+Not shown: a review of a reviewer model through an installed gate with the change (see 4.1 for
+when the installed gate changes), and a governing session that reads a journal written by the new
+gate with an older extension (read: that reader passes a stored verdict through as it is, so the
+added keys are printed and nothing else reads them).
