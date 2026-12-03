@@ -212,7 +212,10 @@ scope is not a member of the filter), and a call without the new arguments is an
   producers gave them (`session.source.producerSessionId`; Pi: the environment variable `PI_SESSION_ID` of the running
   session; Claude Code and Codex: the session id of the transcript). 1 to 100 ids each; the scope is the union of the
   sessions they name and holds together with every filter (AND). It applies as authorization and the filters do:
-  before ranking, counting and each candidate limit.
+  before ranking, counting and each candidate limit. A scope may name at most 1,000 sessions the caller may read
+  (both lists together, after the rule of names below; unreadable sessions do not count): one that names more is
+  refused `invalid`, "session scope names more than 1000 sessions; name fewer sessions", never cut to the bound; so
+  is a read by a producer's id that names more. The resolution of a scope to its sessions is not charged.
 - **What a producer's id names** for a caller: the caller's own sessions that carry it; when the caller owns none,
   the sessions shared with the caller that carry it. All of them: a producer that gives a session and its subagents
   one id (Claude Code) is scoped with them. The names are taken among the sessions the caller may read, indexed or

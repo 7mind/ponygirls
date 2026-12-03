@@ -95,7 +95,7 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
   private def answers(s: ContractStore): List[String] = List("a","b","c").flatMap { reader =>
     val searches=for(mode <- SearchMode.all; text <- List("","question")) yield
       answer(s"$reader search $mode '$text'")(s.search.search(reader,SearchQuery(text,mode,none,100,0),Option.when(mode!=SearchMode.Lexical)(east)))
-    val catalog=answer(s"$reader tags")(Iterator.unfold(Option.empty[String]) { after => val page=s.search.tags(reader,TagSearchQuery("",none,after,2)); page.lastOption.map(last => page -> Some(last.value)) }.flatten.toList)
+    val catalog=answer(s"$reader tags")(Iterator.unfold(Option.empty[String]) { after => val page=s.search.tags(reader,TagSearchQuery("",none,after,2,SessionScope.none)); page.lastOption.map(last => page -> Some(last.value)) }.flatten.toList)
     val archive=for(expression <- List("","mode:lexical question","mode:semantic question","mode:hybrid (question OR status:failed)","tag:synthetic AND NOT status:queued")) yield {
       val parsed=ArchiveExpression.parse(expression); val vectors=if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,east))
       val query=ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,10,false)
@@ -189,7 +189,7 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
     // c has no session of its own and reads a's and b's.
     s.share("a","c"); s.share("b","c")
     def hits(reader: String): Set[UUID] = { val result=s.search.search(reader,SearchQuery("",SearchMode.Lexical,none,100,0),None); assertEquals(result.total,result.hits.size); result.hits.map(_.session.id).toSet }
-    def tags(reader: String): Set[String] = { val page=s.search.tags(reader,TagSearchQuery("",none,None,100)).map(_.value).toSet; assertEquals(s.search.facets(reader,none).tags.map(_.value).toSet,page); page }
+    def tags(reader: String): Set[String] = { val page=s.search.tags(reader,TagSearchQuery("",none,None,100,SessionScope.none)).map(_.value).toSet; assertEquals(s.search.facets(reader,none).tags.map(_.value).toSet,page); page }
     def rows(reader: String): Set[UUID] = { val result=s.archiveIndex.browse(reader,ArchiveQuery("",ArchiveSort.Title,SortDirection.Asc,None,100,false),ArchiveExpression.parse(""),Nil); assertEquals(result.total,result.rows.size.toLong); result.rows.map(_.head.id).toSet }
     assertEquals((hits("c"),rows("c")),(Set(kept,replaced.sessionId,planted),Set(kept,replaced.sessionId,planted,stopped)))
     assertEquals(tags("c"),Set("synthetic","kept-tag","replacing-tag","planted-tag"))
@@ -213,7 +213,7 @@ abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.Fu
       "search" -> (budget => s.search.search("a",SearchQuery("",SearchMode.Lexical,none,10,0),None,budget)),
       "semantic search" -> (budget => s.search.search("a",SearchQuery("",SearchMode.Semantic,none,10,0),Some(east),budget)),
       "facets" -> (budget => s.search.facets("a",none,budget)),
-      "tags" -> (budget => s.search.tags("a",TagSearchQuery("",none,None,10),budget)),
+      "tags" -> (budget => s.search.tags("a",TagSearchQuery("",none,None,10,SessionScope.none),budget)),
       "sourceSearch" -> (budget => s.archiveIndex.sourceSearch("a",ArchiveQuery(expression,ArchiveSort.Title,SortDirection.Asc,None,10,false),ArchiveExpression.parse(expression),Nil,budget)))
     var planted=0L
     // In this order for each read: c's indexing is on before the first change and on again after the last.
