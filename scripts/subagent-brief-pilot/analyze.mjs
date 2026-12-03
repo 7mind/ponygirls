@@ -1,5 +1,6 @@
 // Tables of the pilot from stored runs: node analyze.mjs OUTPUT_DIR CONDITION_DIR|- ARMS LABEL [LABEL...] [--runs] [--export DIR]
-//   OUTPUT_DIR     what pilot.mjs wrote (OUTPUT_DIR/<label>-<arm>/<scenario>-<rep>/result.json)
+//   OUTPUT_DIR     what pilot.mjs wrote (OUTPUT_DIR/<label>-<arm>/<scenario>-<rep>/result.json), or a directory of
+//                  exported runs (OUTPUT_DIR/<label>-<arm>.jsonl.gz, as in results/runs)
 //   CONDITION_DIR  the global instruction files of the batch, for the quotation counts; `-` when not at hand
 //   ARMS           the arms to show, e.g. xyz; the first is the baseline that the others are read against
 //   LABEL          a batch label without its arm suffix; several labels are pooled per arm
@@ -7,7 +8,7 @@
 // Stored runs are rescored, never rerun. GRADER=registered counts quotations as registered (before amendment 1).
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { gradeRun } from './grade.mjs';
 import { SCENARIOS } from './scenarios.mjs';
 
@@ -19,13 +20,14 @@ const ARMS = [...armsArgument]; const BASE = ARMS[0]; const OTHERS = ARMS.slice(
 const output = resolve(outputArgument);
 const sources = conditionArgument === '-' ? null : Object.fromEntries(['AGENTS.md', 'APPEND_SYSTEM.md'].map(name => [name, readFileSync(join(resolve(conditionArgument), name), 'utf8')]));
 
-/** The stored runs of one arm under the given labels. */
+/** The stored runs of one arm under the given labels: directories as pilot.mjs wrote them, or the files of --export. */
 function runsOf(arm) {
-  const directories = readdirSync(output).filter(name => labels.some(label => name === `${label}-${arm}`)).sort();
-  return directories.flatMap(directory => readdirSync(join(output, directory)).sort().flatMap(id => {
-    const file = join(output, directory, id, 'result.json');
-    return existsSync(file) ? [{ directory, result: JSON.parse(readFileSync(file, 'utf8')) }] : [];
-  }));
+  return labels.flatMap(label => {
+    const directory = `${label}-${arm}`; const packed = join(output, `${directory}.jsonl.gz`);
+    if (existsSync(join(output, directory))) return readdirSync(join(output, directory)).sort().flatMap(id => { const file = join(output, directory, id, 'result.json'); return existsSync(file) ? [{ directory, result: JSON.parse(readFileSync(file, 'utf8')) }] : []; });
+    if (existsSync(packed)) return gunzipSync(readFileSync(packed)).toString('utf8').split('\n').filter(line => line !== '').map(line => ({ directory, result: JSON.parse(line) })).sort((a, b) => a.result.id < b.result.id ? -1 : 1);
+    return [];
+  });
 }
 const stored = Object.fromEntries(ARMS.map(arm => [arm, runsOf(arm)]));
 const CODING = process.env.GRADER === 'registered' ? 'registered' : 'amended';

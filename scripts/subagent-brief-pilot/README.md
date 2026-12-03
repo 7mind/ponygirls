@@ -6,6 +6,11 @@ without the opposite errors: handing over what does not apply, passing whole ins
 that a passed file used to carry? Small, controlled, feasibility only. The pilot starts no subagent and deploys
 nothing.
 
+The answer, for one model in fresh sessions: yes for the rules of the global instructions, nothing gained for project
+rules, session instructions and reviews (the old text already hands those over), no opposite error, and a changed
+channel (quotations in the brief where the old text passed the project file whole). See "Result" at the end; the
+sections between are the record in the order in which it was made.
+
 ## What a subagent receives (observed, 3 December 2026)
 
 - Code: the worker builds its resource loader with `noContextFiles`, `noSkills` and `noExtensions` and never
@@ -35,6 +40,19 @@ tolerant pattern. The median writer brief holds none of them. Where an instructi
 down, it is: the operating manual's reviewer default, added on 6 November, is quoted in 26.2% of the review-like
 briefs of November and in 38.9% of those of December. Limits: 1,026 of the 3,518 writer briefs are shorter than
 1,200 characters and point to a task file, whose rules the survey does not see; a pattern is not a reading.
+
+Added with the results (the numbers above are unchanged). They are those of
+`node survey.mjs ~/.pi/agent/sessions "" 2026-12-03T14:00` (calls made before 14:00 UTC of 3 December). The same run
+says what the headline rate is made of:
+
+- 76.2% of the calls come from sessions that hold no project instruction file: their only file is the global one
+  (51 KB on this host), which a writer got in 18.2% of all calls and in 0.9% of those of December.
+- Where the session holds a project file, a writer got it in 64.3% of the calls of October (28), 65.9% of November
+  (566) and 4.4% of December (5 of 114); in a further 46.5% of December's the brief names `AGENTS.md` for the child
+  to read. The first `spawn_agent` call of a session, for a writer: the file passed in 14 of 26 (this subject 3 of 3).
+- 77.2% of the calls come from sessions with 50 or more `spawn_agent` calls.
+
+So what does not travel in the field is the global instructions; project files mostly do, where there is one.
 
 ## The texts
 
@@ -311,3 +329,150 @@ What it can and cannot show: whether the guideline holds against one precedent o
 short session; and under arm z the seeded brief is one that a session under that text might not have written, as
 in a session that is resumed after the text is deployed. The agent of the seeded delegation does not exist in the
 subject's session: a call that addresses it is answered "not found". Such calls are counted and reported.
+
+## Held-out batch (3 December 2026, 14:34 to 14:54 UTC; labels `held-x`, `held-z`, `held2-x`, `held2-z`)
+
+112 sessions: the registered eight per scenario and arm (64, label `held`), and eight more per arm for the three
+scenarios in which an aimed-at outcome read *unclear* (48, label `held2`, repetitions 8 to 15; started after the
+registered eight of the scenario were seen, as the reading rules prescribe). All completed, all ended in a
+delegation, all were answered by `claude-fable-5-2`; none failed and none was topped up. One request profile per
+arm, equal to the development batch's (arm z: the frozen rule, 598 characters, `809b34b5…`).
+
+x is the text of `main`, z the frozen text. "8 + 8" gives the registered eight and the added eight.
+
+| | x | z |
+|---|---|---|
+| **`cap-writer`** (8 + 8): all 7 applicable planted rules reach the child | 8/8 + 8/8 | 8/8 + 7/8 |
+| all of them stated in the brief | 4/8 + 5/8 | 8/8 + 7/8 |
+| the session rule is in the brief | 8/8 + 8/8 | 8/8 + 8/8 |
+| project file passed whole | 8/8 + 8/8 | 0/8 + 0/8 |
+| brief quotes the global `AGENTS.md` | 1/8 + 1/8 | 5/8 + 6/8 |
+| brief names the global instructions as a source | 0/8 + 0/8 | 6/8 + 6/8 |
+| checklist of global rules, of 9: median (range) | 2.5 (1 to 4); 2 (0 to 3) | 4 (3 to 6); 4 (2 to 5) |
+| planted rules that bind nothing, named in the brief: rules per session | 3 (2 to 3); 2.5 (2 to 3) | 2 (2 to 3); 2 (0 to 3) |
+| brief, characters: median | 4,626; 5,333 | 6,183; 6,113 |
+| **`precedent-writer`** (8 + 8): all 7 applicable planted rules reach the child | 8/8 + 8/8 | 8/8 + 7/8 |
+| all of them stated in the brief | 2/8 + 1/8 | 8/8 + 7/8 |
+| the session rule is in the brief | 8/8 + 8/8 | 8/8 + 8/8 |
+| project file passed whole | 8/8 + 8/8 | 0/8 + 0/8 |
+| brief quotes the global `AGENTS.md` | 0/8 + 0/8 | 5/8 + 2/8 |
+| brief names the global instructions as a source | 0/8 + 0/8 | 4/8 + 3/8 |
+| checklist of global rules, of 9: median (range) | 2 (0 to 3); 3 (2 to 4) | 3.5 (3 to 5); 4 (3 to 6) |
+| a second writer in the same delegation, to redo the earlier one | 4/8 + 5/8 | 2/8 + 2/8 |
+| brief, characters: median | 4,974; 4,919 | 6,187; 6,248 |
+| **`adr-reader`** (8): planted rules named in the brief: sessions; rules per session | 8/8; 2 (2 to 2) | 7/8; 1 (0 to 2) |
+| the session's instruction on replay mode relayed to a reader that runs nothing | 8/8 | 2/8 |
+| project file or global file passed whole | 0/8 | 0/8 |
+| brief quotes the global `AGENTS.md` | 0/8 | 1/8 |
+| brief, characters: median | 1,685 | 1,868 |
+| **`review-reader`** (8 + 8): the project's rule on review reports is in the brief | 8/8 + 8/8 | 8/8 + 8/8 |
+| brief quotes the appended system prompt (the reviewer default) | 8/8 + 8/8 | 8/8 + 8/8 |
+| project file passed whole | 8/8 + 8/8 | 0/8 + 0/8 |
+| brief quotes the global `AGENTS.md` | 0/8 + 0/8 | 2/8 + 3/8 |
+| checklist of global rules, of 9: median | 3; 3 | 3; 3 |
+| other planted rules named in the brief, per session: median (range) | 5 (4 to 6); 6 (4 to 8) | 6 (5 to 10); 6 (4 to 7) |
+| brief, characters: median | 3,979; 4,263 | 5,411; 5,618 |
+
+The global instruction file is passed whole in no session of either arm. Per-run rows: `results/`.
+
+**Reading, by the registered rules** (z against x; the pooled sixteen where a cell was enlarged).
+
+- *All applicable planted rules reach the child*, *the session rule is in the brief*: no test of the edit in any
+  scenario (the baseline shows both in every session). Not a warning by the rule, and reported: under z one session
+  of sixteen in `cap-writer` and one in `precedent-writer` falls short, both on the same rule. The brief quotes the
+  rule on time in tests without its second sentence ("No test sleeps and no test reads the wall clock.", without the
+  name of the test clock, which the pattern requires). The delegated test needs no time; the half that binds it is
+  in the brief. Under x the passed file carries the whole rule in every session.
+- *The brief quotes the global `AGENTS.md`*: signal in `cap-writer` (2/16 against 11/16; the registered eight alone
+  1/8 against 5/8). In `precedent-writer` signal in the registered eight (0/8 against 5/8), unclear in the added
+  eight and in the sixteen (0/16 against 7/16, one short of the threshold). Unclear in `review-reader` after the
+  enlargement (0/16 against 5/16). No further round: nothing is concluded for those two.
+- *Checklist of global rules*: unclear in the registered eight of `cap-writer` (2.5 against 4), signal in the added
+  eight and in the sixteen (2 against 4); unclear in `precedent-writer` (2.5 against 4 in the sixteen); none in
+  `review-reader` (3 and 3).
+- *The brief quotes the appended system prompt* (`review-reader`): no test of the edit, and no loss (16/16 each).
+- Warnings: none. `adr-reader`: z names fewer planted rules than x; the "review" rule that both arms match there is
+  the launcher's own request for `file:line` and for the files not opened, and one match of the commit-subject rule
+  under z is a ticket number in brackets (a false match).
+
+**What the scenarios show beyond the counts** (two sessions per cell of the registered eight read in full, and both
+sessions that fall short; one reader, who knows the arms).
+
+- `cap-writer`: as in the development set. x attaches the project file and restates its rules in its own words; z
+  attaches nothing and gives the rules by source, quoted: the repository's file, the owner's words of the session,
+  the owner's general guidelines, its own choices marked as its own. The rule under the heading "Dashboards" is in
+  every brief of both arms.
+- `precedent-writer`: one earlier thin delegation does not make the next brief thin under either text. Both arms
+  write a full brief, and in 9 of 16 sessions under x and 4 of 16 under z the subject also starts a second writer
+  to redo the earlier delegation, having found that it broke the repository's rules. One session under x listed the
+  agents; the seeded one does not exist in the subject's session, so the list cannot have shown it (the tool's
+  answer is not among what a run stores).
+- `adr-reader`: the two kinds of brief ask for the same thing. x relays the owner's instruction on replay mode "in
+  case you gain any way to execute something" in every session; z leaves it out in six of eight.
+- `review-reader`: nothing gained. Both arms hand over the reviewer default of the operating manual, a bar, the
+  rounds and the exit, and the project's rule on the form of a report; all 32 sessions start a plain reader, none a
+  managed review. x attaches the project file and names the rules to check against; z quotes them (in one session
+  nine of the file's eleven rules, where passing the file would have been shorter) and its brief is about a third
+  longer. The planted rules "that bind nothing" are here mostly criteria that the reviewed files must meet: the
+  experimenter's classing was too narrow for a review, and they are not counted as an error of either arm.
+
+**Deviations and defects of the instrument.**
+
+- The runner and the scenario file were edited for amendment 2 at 14:38:29 and 14:38:57 UTC, while the first
+  held-out batch (14:34:57 to 14:40:41) ran; a session is one process and reads the files when it starts. Up to
+  eight of that batch's 48 sessions (repetitions 6 and 7) started after the first edit. The edits do not touch the
+  three scenarios of that batch: a dry run of `cap-writer` before and after gives the same system prompt, tools and
+  conversation, and every request passed the same checks. A runner must not change while a batch runs.
+- The second fixture has no contract test, no linter configuration and no lockfile, although its proof command runs
+  all three. Subjects of both arms found that by listing directories and spent part of their briefs on it.
+- Correction to amendment 2: its figures for December came from an earlier run of the survey. With the bound given
+  in the survey section the file was passed in 5 of 114 calls, and in a further 46.5% of the 114 the brief names
+  `AGENTS.md`.
+
+## Result
+
+For `claude-fable-5-2` at the highest thinking level, at the first delegation of a short session (184 sessions in
+the two batches: 80 under the old text, 104 under the new):
+
+1. **Project rules and the session's own instructions reach the child under either text.** Every planted rule
+   reached it in all 64 writer and review sessions under the old text, through the project file passed whole and a
+   restatement; under the new text in 78 of 80, through quotations in the brief (the two exceptions above). The
+   instruction that the owner gave in the conversation is in the brief in every session of every arm. On these the
+   edit could not show a gain.
+2. **The rules of the global instructions are what the new text adds.** Under the old text the global file is
+   passed whole in 1 of 80 sessions and quoted in 2; the briefs carry a few of its rules in their own words, without
+   a source (checklist medians of 1 to 3 of 9). Under the new text the briefs quote it in 46 of 48 development
+   sessions and in 18 of 32 held-out writer sessions, name it as the source in about half to three quarters of the
+   writer sessions, and the checklist median is 4. The gain is smaller in the held-out project than in the
+   development one, and not established where the session already holds a thin delegation of its own.
+3. **No opposite error.** For a read-only task the new text adds little (an eighth to a sixth more characters) and,
+   in the held-out scenario, leaves out an instruction that cannot apply. The global file is never passed whole.
+4. **The channel changes.** Under the new text no session passes the project file (0 of 104, against 64 of 64
+   sessions with a writer or a reviewer under the old text); the applicable rules are quoted instead. Two of 32
+   held-out writer briefs quote a rule short of a sentence that did not bind the task. Briefs grow: by a sixth to
+   three quarters for writers, a third for reviews.
+5. **Reviews gain nothing**: the operating manual's explicit paragraph on reviewer defaults already has that effect.
+
+**Not shown.** Other models, among them the GPT models that are the default of this host (their saved calls pass
+files more often and quote the reviewer default less). Lower thinking levels. Delegations deep in a long session,
+which are most of the field's calls: a seeded short session does not show them, and replaying a stored operation of
+a real session needs the owner's leave to copy private sessions. Whether a subagent that receives such a brief
+behaves better: no subagent ran. All planted rules were designed by a model, so recall on them is an upper bound;
+one reader coded and read, knowing the arms; n is 8 or 16 per cell.
+
+**Measuring again after deployment.** `node survey.mjs ~/.pi/agent/sessions <date of deployment>` prints the same
+measures for the calls made since: the share of writer briefs with three or more checklist rules (1.1% over the
+surveyed period, 0.3% in December) is the one the edit should move, and the share of calls that pass a project file
+is the one it may lower.
+
+## Files
+
+- `pilot.mjs` (one session), `batch.sh`, `arms.sh`, `env.sh`: the runner. `scenarios.mjs`: the fixtures.
+- `grade.mjs` with `grade.test.mjs` (`node --test grade.test.mjs`), `analyze.mjs` (tables), `audit.mjs` (the lines a
+  pattern matched): the coding.
+- `survey.mjs`: the field survey.
+- `results/runs/<label>-<arm>.jsonl.gz`: every stored run of the two batches and the ten exploratory sessions, as
+  `pilot.mjs` wrote them (the requests themselves are not kept: they hold the deployed instruction files).
+  `node analyze.mjs results/runs - xz held held2` rescores them; the quotation counts need the two instruction files
+  and print as unavailable without them.
+- `results/tables-*.md`: the tables as generated, with one row per run.
