@@ -10,7 +10,7 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export type SummaryThinking = ThinkingLevel | "session";
 
 /** Pi's built-in values; a value of `settings.json` equal to them counts as the default. */
-export const PI_DEFAULT_RESERVE_TOKENS = 16384;
+export { PI_DEFAULT_RESERVE_TOKENS } from "../../compaction-defaults.ts";
 export const PI_DEFAULT_KEEP_RECENT_TOKENS = 20000;
 /** Estimate Pi uses for a summary's size: characters per token. */
 export const CHARS_PER_TOKEN = 4;

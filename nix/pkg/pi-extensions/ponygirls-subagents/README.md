@@ -47,6 +47,13 @@ genuine limitations.
 - `src/worker.ts` — SDK worker process (native child session, proxy tools)
 - `src/worker-launch.ts` — supervisor-side transport (fork, handshake, guard)
 - `src/parent-models.ts` — selected parent provider metadata and private request-auth bridge
+- `src/parent-compaction.ts` — the governing session's compaction settings for a
+  worker's model, read at each launch (`settings.json` through Pi's own
+  settings manager, the defaults file)
+- `src/worker-compaction.ts` — what a worker hands to Pi of them, and the check
+  that its Pi can take it
+- `../compaction-defaults.ts` — the defaults file's format and the threshold
+  rule, shared with `ponygirls-compaction`
 - `src/backend-contract.ts`, `src/backends.ts` — provider-neutral backend registration, revocable sessions, trusted worker adapters and usage ownership
 - `src/gate.ts` — optional validation gate controller + decision schema
 - `src/ui.ts` — border badge, headless projection, the `/agents` screen
@@ -151,6 +158,68 @@ task into the brief, each quoted with its source, to leave out the rest,
 and to pass a whole file with `context_files` only when most of it applies
 to the child. The survey of saved sessions and the live comparison behind
 that wording are in `scripts/subagent-brief-pilot/` (repository root).
+
+## Compaction settings of children
+
+A child's pi session runs on an agent directory of its own
+(`worker-agent-dirs/<agent id>` under the root store) and loads no
+extensions, so by itself it would compact with Pi's built-in settings
+(reserve 16384, no summary limit) whatever the governing session uses.
+The supervisor therefore gives every worker process it launches the
+governing session's compaction settings for the worker's model. They are
+read again at each launch: a new agent, a reload of an unloaded one, a
+restore, a gate reviewer.
+
+What a worker is given:
+
+- the `compaction` block of `settings.json` as Pi itself resolves it for
+  the worker's model: `reserveTokens` and `keepRecentTokens`, and
+  `summaryTokens` and `thinkingLevel` when set. The files are the agent
+  directory's `settings.json` and, when the governing session trusts its
+  project, `<cwd>/.pi/settings.json`; `compaction.modelOverrides` applies
+  for the worker's `provider/id`;
+- the threshold of `~/.pi/agent/compaction-defaults.json` for the worker's
+  model id, when the file has one (`{ "version": 1, "compactAtTokens":
+  { "<model id>": 750000 } }`; the file `ponygirls-compaction` reads).
+
+Both files are read in the agent directory as Pi resolves it (a leading
+`~` of `PI_CODING_AGENT_DIR` expanded, a relative value taken from the
+process's working directory): where the governing session's own Pi and the
+compaction extension read them.
+
+The values travel in the initialize payload. The worker hands them to Pi
+from a `compaction_settings` handler of an in-process extension, so they
+replace what the worker's own settings give for those fields at every
+resolution and survive saves of the worker's settings. A threshold becomes
+a reserve in the worker, with the context window of its own model: it
+applies when the window is known and holds it with Pi's built-in reserve
+left (threshold ≤ window − 16384), and the reserve is then window −
+threshold; otherwise the given reserve stands.
+
+What a worker is not given: `compaction.enabled` (a worker has no user who
+could compact by hand), and anything `/compaction` set in the governing
+session (the compaction extension's session, project and global values).
+A field that is not given (`summaryTokens`, `thinkingLevel` when
+`settings.json` sets none) stays as the worker's own settings have it,
+which includes a `.pi/settings.json` of its working directory.
+
+Faults fail the launch; no worker runs on other settings:
+
+- a `settings.json` that cannot be read or parsed, a compaction block Pi
+  refuses, or a defaults file that cannot be decoded: the start fails with
+  the file's path and the reason, before a worker process exists;
+- a `settings.json` that cannot be locked: Pi reads each existing settings
+  file under a lock (a directory `settings.json.lock` beside it). A lock
+  another process holds beyond Pi's ten retries of 20 ms, a lock left by a
+  killed process (it counts as held for up to 10 s), or a directory in
+  which the lock cannot be made fails the start with the file's path and
+  the lock's error;
+- a worker whose Pi cannot take the settings (no `compaction_settings`
+  event, a value its check refuses) refuses to initialize with the reason.
+
+A change of either file reaches a loaded worker with its next launch, not
+while it runs. A supervisor built without a source for these settings
+(`SupervisorOptions.workerCompaction`) gives nothing.
 
 ## Configure
 

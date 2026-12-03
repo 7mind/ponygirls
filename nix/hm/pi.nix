@@ -564,10 +564,15 @@ in
         below the extension's global, project and session values. A value
         applies to a model only when its window holds it with Pi's built-in
         reserve left (value <= window - 16384); otherwise settings.json
-        decides for that model. Only a Pi process that loads the extension
-        reads the file. Subagent workers read neither it nor this module's
-        settings.json: each runs on an agent directory of its own and keeps
-        Pi's built-in compaction settings. A model that is not in the pinned
+        decides for that model. The file has two readers: a Pi process that
+        loads the extension, and the ponygirls-subagents supervisor. Subagent
+        workers load no extensions and run on agent directories of their own;
+        at each launch of a worker the supervisor reads the file and this
+        module's settings.json and gives the worker the value for its model
+        id together with the compaction block of settings.json as Pi resolves
+        it for that model. The worker applies the value under the same rule
+        with its own model's window. The extension's own values (/compaction)
+        are not given to workers. A model that is not in the pinned
         catalogue keeps the reserve of settings.json, until the catalogue is
         refreshed with a Pi upgrade or the model is named here. The empty set
         leaves the file unmanaged.
@@ -939,9 +944,12 @@ in
             # Size limit of a compaction summary in estimated tokens of 4
             # characters (120k characters), stated in the summary prompt. Holds
             # in every Pi process that reads this settings.json, with or without
-            # the compaction extension. Subagent workers do not read it: each
-            # runs on an agent directory of its own with Pi's built-in
-            # compaction settings (reserve 16384, no summary limit).
+            # the compaction extension. Subagent workers run on agent
+            # directories of their own and do not read this file; the
+            # ponygirls-subagents supervisor reads it at each launch of a
+            # worker and gives the worker this block as Pi resolves it for the
+            # worker's model (reserve, keep-recent and this limit; not
+            # `enabled`).
             # No thinkingLevel: summaries think at the session's level.
             summaryTokens = 30000;
           };
