@@ -152,17 +152,59 @@ rec {
   # The migration between the stores and the way back as units of the service's module (Haystack: `haystack-server
   # migrate-store` and `revert-store`, haystack/server/README.md, "Migrating a PostgreSQL store to ClickHouse").
   # `transfers`: those units by what follows the service's name in theirs: the command, what stands after the
-  # configuration file on its command line, how a refusal names the run, the unit's description, and whether the run
-  # needs the ClickHouse side. The word `--target-unreachable` is given by starting the unit that has it, and by
-  # nothing else.
+  # configuration file on its command line, how a refusal names the run, the unit's description, whether the run
+  # needs the ClickHouse side, and what follows the service's name in the unit's mark (below). The word
+  # `--target-unreachable` is given by starting the unit that has it, and by nothing else.
   transfers = {
-    migrate-store = { command = "migrate-store"; options = [ ]; run = "the migration"; needsTarget = true; summary = "store migration from PostgreSQL to ClickHouse"; };
-    revert-store = { command = "revert-store"; options = [ ]; run = "going back"; needsTarget = true; summary = "return from ClickHouse to the PostgreSQL store it was migrated from"; };
+    migrate-store = { command = "migrate-store"; options = [ ]; run = "the migration"; needsTarget = true; mark = "migrating"; summary = "store migration from PostgreSQL to ClickHouse"; };
+    revert-store = { command = "revert-store"; options = [ ]; run = "going back"; needsTarget = true; mark = "reverting"; summary = "return from ClickHouse to the PostgreSQL store it was migrated from"; };
     revert-store-target-unreachable = {
-      command = "revert-store"; options = [ "--target-unreachable" ]; run = "going back"; needsTarget = false;
+      command = "revert-store"; options = [ "--target-unreachable" ]; run = "going back"; needsTarget = false; mark = "reverting-target-unreachable";
       summary = "return to the PostgreSQL store it was migrated from, also without the ClickHouse server (--target-unreachable)";
     };
   };
+  # THE INTERLOCK. The server's unit and the three of `transfers` never run two at a time. Each of the four has a mark
+  # of its own: a runtime directory that systemd makes when the unit starts, before its first command, and removes
+  # when the unit has ended, and that the end of no other unit touches. Each asserts that the marks it must not run
+  # beside are absent (the manager tests that when the start is taken up, before anything of the unit exists), and
+  # each of the three asks the manager, after its mark was made and before its command, that the server's unit and
+  # the other two are stopped (`transferCheck`).
+  #
+  # The argument, for two of the three, A and B. Say both ran their commands at one time. A passed its question: when
+  # A asked, B's start had not been taken up (a B that had ended by then is no overlap). A's mark was made before A
+  # asked and stands until A has ended, so B's start, taken up later, found it: B's assertion refused it, and nothing
+  # of B ran. So one of the two is always refused: by its assertion if its start was taken up after the other's mark
+  # was made, by its question if before (a unit is `activating` from the moment its start is taken up). Between the
+  # server and one of the three the same holds with the server's `ExecCondition` in the place of its assertion at an
+  # automatic restart, where the manager tests none, and with the server's mark kept over its restarts.
+  #
+  # Three starts in any order are three such pairs, and the argument asks nothing of the third unit: the two marks of
+  # a pair are removed by their own units' ends alone. That is what one mark shared by the three did not give (the
+  # review's interleaving, `shared-mark-late-start`: two started together, one refused by its question, and a third
+  # start taken up before the survivor's last test, which made the shared mark anew; the late unit's end then removed
+  # the mark under the survivor's command). With a mark each, a late start finds the survivor's mark and is refused
+  # by its assertion; one taken up before that mark was made is refused by its question, and its end removes its own
+  # mark and no other.
+  #
+  # Each of the three asserts its own mark absent too. A unit's own mark that stands while the unit is down is none
+  # of the manager's making (made by hand, or left by a manager that was lost with its units): the unit does not
+  # start over it. Nothing but the four units makes or holds a mark: `migrate-store` and `revert-store` have no way
+  # of running under the modules beside these units (the unit named for an unreachable target also starts without
+  # the file of the ClickHouse password, `absentPassword` below, so that no run by hand stands in for it).
+  #
+  # A mark that is left behind. None by the end of one of the three, whatever ended it (a failure, a kill): the
+  # directory is removed when the unit has stopped, and the three keep nothing over a restart. None over a boot: the
+  # directories are under /run, or under the user's runtime directory. What stays is the server's mark in the one
+  # case the README names (a restart whose start does not come), and a mark made by hand, until it is removed by hand.
+  transferMarks = map (transfer: transfer.mark) (builtins.attrValues transfers);
+  # What the unit named for an unreachable target is given in the place of the ClickHouse password where a module
+  # loads that as a systemd credential and its file is gone (`SetCredential=` beside `LoadCredential=`: the manager
+  # takes it only when the file cannot be read; without it a credential that cannot be loaded keeps the unit from
+  # starting, and the file can well have gone with the server). It is no password: of two lines, which no credential
+  # file may hold, so the command builds no request with it and takes the target at once as not reached
+  # (`target not reached code=credential-file`), as it does with a password file that is absent. The other two
+  # units need the target and get no such default.
+  absentPassword = "absent\\nThe file of the ClickHouse password was not there when this unit started. This is no password, and revert-store takes it as a target that was not reached.";
   # The readiness units such a unit is ordered after and brings up if they are down: both stores', PostgreSQL's
   # first. The unit that is named for an unreachable target has PostgreSQL's alone: it neither starts nor waits for
   # anything of the ClickHouse side, whose readiness unit can take long to give up or never does (the managed
@@ -199,19 +241,19 @@ rec {
         server that is lost or cannot be reached: it goes on without the target, which then has to be emptied before
         it is ever started. The word is given by starting that unit and by nothing else. That unit is ordered after
         PostgreSQL's readiness unit alone: it neither starts nor waits for anything of the ClickHouse side, which
-        the other two bring up and wait for.
+        the other two bring up and wait for; and it starts also where the file of the ClickHouse password is gone,
+        which it then takes as a target that was not reached.
 
         None of the three runs beside ${server}. A start of one is refused while ${server} runs or waits for an
         automatic restart, and ${server} is not started while one of them runs: a start by hand or by an activation
         is refused, an automatic restart is skipped. Of two starts asked for together one is refused or skipped (in
         the check's run the migration ran and the server was skipped); a
-        server whose start was skipped stays down until it is started. (The server's unit has a runtime directory
-        and the three have one between them; each side tests the other's, the server's is kept over its restarts,
-        and each of the three also asks the service manager for the server's state before its command.) No two of
-        the three run beside each other either: a start of one while another runs is refused, and of two asked for
-        together at most one runs (they share the directory, which the one that ended first would take from under
-        the other: each asserts that it is absent, asks the service manager that the other two are stopped, and
-        then looks that the directory stands).
+        server whose start was skipped stays down until it is started. No two of the three run beside each other
+        either: a start of one while another runs is refused, and of two asked for together at most one runs.
+        (Each of the four units has a runtime directory of its own, which the end of no other unit removes. The
+        server's unit tests the three others', and keeps its own over its restarts; each of the three asserts that
+        the server's and the three's are absent and, before its command, asks the service manager that the server's
+        unit and the other two are stopped.)
 
         The procedure is the operator's: (a) deploy this option with both sections, `storage` still "postgresql";
         (b) stop ${server}, start ${unit "migrate-store"} and read its result; (c) deploy `storage = "clickhouse"`.
@@ -222,19 +264,15 @@ rec {
       '';
     };
   };
-  # What each of those units runs before its command (ExecStartPre), with the place of the mark the three share as
-  # its argument. It asks the service manager for the state of the server's unit and refuses unless that unit is
-  # stopped. The manager's answer covers what a mark in a directory cannot: a server that waits for its automatic
-  # restart or is being started (`activating`), one that runs without its mark, and a start of both units at once
-  # (the unit's own mark exists before this runs, and the server's unit is `activating` from the moment its start is
-  # taken up: one of the two sees the other). A manager that cannot be asked refuses too.
-  # Then the other two units of `transfers`. The three have one mark, which systemd removes whenever one of them has
-  # ended: two of them up together, and the one that ends first takes the mark from under the other, which the
-  # server's unit then no longer sees. A start while another runs is refused by the unit's assertion on the mark,
-  # before anything of the unit exists. Of starts taken up in the same moment each finds the mark absent: here each
-  # asks that the others are stopped, and one that passes (every other has ended, and with its end the mark was
-  # removed, if it was there) looks that the mark stands: it is then its own, made after the others ended, and
-  # nothing takes it away while the unit runs.
+  # What each of those units runs before its command (ExecStartPre), with the place of the unit's own mark as its
+  # argument: the question of the interlock (above). It asks the service manager for the state of the server's unit
+  # and refuses unless that unit is stopped. The manager's answer covers what a mark in a directory cannot: a server
+  # that waits for its automatic restart or is being started (`activating`), one that runs without its mark, and a
+  # start of both units at once (the unit's own mark exists before this runs, and the server's unit is `activating`
+  # from the moment its start is taken up: one of the two sees the other). A manager that cannot be asked refuses
+  # too. Then the same question about the other two units of `transfers`. Last it looks that the unit's own mark
+  # stands: no unit's end removes it, so it does unless something outside the units took it away, and a command
+  # does not begin without the mark that holds the server's unit off.
   # `systemctl` is the command for the units' manager, `name` the unit's name in `transfers`, `unit` a function from
   # such a name to the unit, `server` the server's unit.
   transferCheck = { pkgs, systemctl, name, server, unit }:
@@ -253,7 +291,7 @@ rec {
         esac
       done
       if [ ! -d "$1" ]; then
-        echo "${transfer.command} refused: the mark $1 was taken away by the end of another of those units: start this unit again" >&2
+        echo "${transfer.command} refused: this unit's mark $1 is gone, and no unit's end removes it: something else did; start this unit again" >&2
         exit 1
       fi
     '';

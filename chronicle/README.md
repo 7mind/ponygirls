@@ -373,8 +373,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     taken and ended nothing, and is made again by its caller. No unit holds a job against another, so no candidate
     is passed and no claim ends `Contended`. The claimed revision's row (the envelope) is read before the take's
     unit, outside the writers' queue: it never changes. A job whose lease ends between a claim's units is found by
-    the claim's last unit only, which ends it superseded in its own block, with the take, where the port names a
-    unit of its own; a claim that then fails has ended nothing of it, and a later claim does.
+    the claim's last unit only, which ends it superseded in its own block, with the take, as the port allows; a
+    claim that then fails has ended nothing of it, and a later claim does.
   - **The claim's authority** (`Authority`, `Standing`): every operation of a claim reads, in one statement with
     whatever else it compares, the four rows the claim's standing is judged by, the job, its source, the owner's user
     row and the owner's target, and judges them by the unit's stamp: the claim is *current* while the owner is
@@ -492,19 +492,19 @@ on a shared host whose 1-minute load was 33 to 37: they show the order and no mo
 | `messages`, a page of 100 (112 KiB) of the default view; of a pinned view | 2; 1, reading | 6: the opening read, the source, the extent of the view's revision, the costs, the values, the last step; 5 for a view without a generation, which has no last step | 97 ms; 193 ms (load 57) |
 | `locateMessage` | 1, reading | 4: the opening read, the source, the extent of the view's revision, one statement over the revision's message ids | 39 ms (load 57) |
 | `statuses`; admitted | 2, reading | 4: the opening read, the reader and the indexing epoch, the count and the page in one statement, the last step; 5 (the costs first, then the jobs) | 32 ms; 43 ms |
-| `claim`, `claimInLane`: a poll that finds no job | 1, reading; **no block** | 3: the opening read, the users and their targets (two keys for one owner), the claim's statement over the queue's index | 123 ms |
-| `claim`: a job taken | 1 reading, 1 writing | 11: the poll's 3, the rows of the selected jobs and of their sources, the claimed revision's row; then the unit: its opening read, the same 3 reads at its own head, the block of 4 rows (the job under its three keys and its row of the queue), its read-back | 256 ms |
-| `claim`: an older revision's job ended superseded first | 1 reading, 2 writing | 18: 4; a unit of 7 (one statement more for the windows' rows of a job that kept a part); the take's unit of 7 (with the revision's row, which the read did not know to fetch) | 335 ms |
-| `renew`, `progress`, `defer`, `fail`, `holdTransient`, `holdProvider` | 1, writing | 4: the opening read, the claim's authority (the job, the source, the user, the target) in one statement, the block of 4 rows, its read-back; 2 where the claim is no longer current | 65 ms (`renew`) |
-| `authorizeModelDispatch`; `windowWork` or `checkpoint` on a miss | 1, reading | 2: the opening read, the authority with the rows at the key's coordinates | 26 ms |
-| `checkpoint`, `windowWork`: the run's own work read | 1, reading | 3: the 2, the value from its stage (4 through a reference: the checkpoint it names) | 37 ms |
-| `reserveAnnotation`, `rejectAnnotation`, `discardPartial` | 1, writing | 4: the authority with the window's ledger and its row of kept parts in one statement; the block of 1 row | 54 ms |
-| `checkpoint` (write); `acceptAnnotation` | 1, writing | 5: the staged `INSERT` of the value, then 4; the block is the checkpoint and its content hash's row, and with an acceptance the ledger's row | 92 ms; 59 ms |
-| `checkpoint` (write) of an embedding part, 16 pieces of 1 024 dimensions (190 KiB of text) | 1, writing | 5 | 88 ms |
-| `continueAnnotation` | 1, writing | 5; the block is the ledger's row and the window's row, and with a job's first kept parts the job's 4 rows | 68 ms |
-| `loadPartial`, a partial found | 1, reading | 3: the 2, the kept parts from their stage | 45 ms |
-| `windowWork` that takes another run's work by reference | 1 reading, 1 writing | 9: 4 (the authority with the content hash's rows, the checkpoint the newest names, its value); a unit of 5 that decides again (the value is not read twice) and puts the reference | 109 ms |
-| `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 8: 2 and each part's value, held to its hash outside the writers' queue; a unit of 4 | 107 ms |
+| `claim`, `claimInLane`: a poll that finds no job | 1, reading; **no block** | 3: the opening read, the users and their targets (two keys for one owner), the claim's statement over the queue's index | 123 ms (load 95) |
+| `claim`: a job taken | 1 reading, 1 writing | 11: the poll's 3, the rows of the selected jobs and of their sources, the claimed revision's row; then the unit: its opening read, the same 3 reads at its own head, the block of 4 rows (the job under its three keys and its row of the queue), its read-back | 256 ms (load 95) |
+| `claim`: an older revision's job ended superseded first | 1 reading, 2 writing | 18: 4; a unit of 7 (one statement more for the windows' rows of a job that kept a part); the take's unit of 7 (with the revision's row, which the read did not know to fetch) | 335 ms (load 95) |
+| `renew`, `progress`, `defer`, `fail`, `holdTransient`, `holdProvider` | 1, writing | 4: the opening read, the claim's authority (the job, the source, the user, the target) in one statement, the block of 4 rows, its read-back; 2 where the claim is no longer current | 65 ms (`renew`) (load 95) |
+| `authorizeModelDispatch`; `windowWork` or `checkpoint` on a miss | 1, reading | 2: the opening read, the authority with the rows at the key's coordinates | 26 ms (load 95) |
+| `checkpoint`, `windowWork`: the run's own work read | 1, reading | 3: the 2, the value from its stage (4 through a reference: the checkpoint it names) | 37 ms (load 95) |
+| `reserveAnnotation`, `rejectAnnotation`, `discardPartial` | 1, writing | 4: the authority with the window's ledger and its row of kept parts in one statement; the block of 1 row | 54 ms (load 95) |
+| `checkpoint` (write); `acceptAnnotation` | 1, writing | 5: the staged `INSERT` of the value, then 4; the block is the checkpoint and its content hash's row, and with an acceptance the ledger's row | 92 ms; 59 ms (load 95) |
+| `checkpoint` (write) of an embedding part, 16 pieces of 1 024 dimensions (190 KiB of text) | 1, writing | 5 | 88 ms (load 95) |
+| `continueAnnotation` | 1, writing | 5; the block is the ledger's row and the window's row, and with a job's first kept parts the job's 4 rows | 68 ms (load 95) |
+| `loadPartial`, a partial found | 1, reading | 3: the 2, the kept parts from their stage | 45 ms (load 95) |
+| `windowWork` that takes another run's work by reference | 1 reading, 1 writing | 9: 4 (the authority with the content hash's rows, the checkpoint the newest names, its value); a unit of 5 that decides again (the value is not read twice) and puts the reference | 109 ms (load 95) |
+| `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 8: 2 and each part's value, held to its hash outside the writers' queue; a unit of 4 | 107 ms (load 95) |
 | a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 24: 3 × 2, 4 × 4, 2 staged values; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
 | `publicationParent`: nothing published; a published root without a cut; a parent | 1, reading | 2: the opening read, the source's key; 3 with the generation's key; 4 with one statement for the extents of the two revisions | 14 ms; 21 ms |
 | `publishProblems`, a root of one part in each phase (3 passages, 12 pieces) | 4, writing | 21: the start's unit of 4 (the authority, the job's staged generations and the security epoch in one statement; a block of 1 row); 3 staged `INSERT`s (passages, spans, Context spans) and the record's unit of 4 (a block of 5 rows: three recorded parts, the generation's row, the staged generation); 2 staged `INSERT`s (pieces, vectors) and a unit of 4 (2 rows); the switch's unit of 4, a block of 12 rows whatever the generation holds (four segments, the version, the generation, the source, the staged generation deleted, the job under its four keys) | 279 ms; its units 42, 46, 54 and 39 ms |
