@@ -10,7 +10,9 @@
 # The suites run in groups, side by side: one owned server and one forked test JVM a group, the suites of a group one
 # after the other on its server. CHRONICLE_CLICKHOUSE_TEST_GROUPS is the number of groups (1: the serial lane); without
 # it there are as many as processors (NIX_BUILD_CORES, else nproc), at most max_groups. Which suites share a group is
-# sbt's (chronicleClickHouseGroupingSettings in build.sbt).
+# sbt's, and so is the one group that runs while no other does, after the others have ended: the group of the suite
+# whose case races the leases it gives (chronicleClickHouseSerialSuites in build.sbt). The servers of the groups that
+# have ended stay, idle, until the lane ends.
 #
 # A server is one run of the fixture (nix/tests/with-owned-clickhouse.py): it starts the server, gives it to one command
 # and removes it when that command has ended, after it has stopped whatever the command left running. This script
