@@ -1550,7 +1550,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
 
   // ---- A finish that finds its artifact publishing, at the route (slice M-R1, owner decision Q354). ----
 
-  test("a finish that finds its artifact publishing and whose recovery the store fails is answered 503 unavailable with Retry-After 5, whatever the class, and the artifact stays publishing; the finish made again completes it and is answered the conflict, and the one after it the ready artifact") { leg.resource.use { f => failingApp(f).flatMap { (faults,h) =>
+  test("a finish that finds its artifact publishing and whose recovery the store fails, or its admission refuses, is answered 503 unavailable with Retry-After 5, whatever the class and the refusal, and the artifact stays publishing; the finish made again completes it and is answered the conflict, and the one after it the ready artifact") { leg.resource.use { f => failingApp(f).flatMap { (faults,h) =>
     val content = Exact.utf8("left publishing")
     def finish(id: String): Request[IO] = command(wire.Command.FinishUpload(id),Some(f.token))
     /** The status, the failure's code and the Retry-After of a finish of `id`. */
@@ -1573,7 +1573,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       first <- left
       units <- faults.units *> h.app.run(finish(first)).flatMap(_.body.compile.drain) *> faults.units.map(_.count(_.startsWith("metadata.")))
       _ <- IO(assert(units >= 3,s"a recovering finish's units: $units"))
-      _ <- StoreFaults.classes.traverse_ { cause => for
+      admission = Vector("admission-full","admission-timeout","runtime-closed").map(code => ponygirls.runtime.RuntimeFailure(code))
+      _ <- (StoreFaults.classes ++ admission).traverse_ { cause => for
         id <- left
         _ <- faults.fail("metadata",cause,FaultPoint.Refused,units-1)
         refused <- answered(id)

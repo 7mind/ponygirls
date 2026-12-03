@@ -990,7 +990,7 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     def publish(a: Artifact,fault: String => Unit): Unit = next match
       case Some(error) => next = None; throw error
       case None => underlying.publish(a,fault)
-  test("a finish that finds the artifact publishing answers by what became of its recovery: the conflict when the recovery succeeded, and when it failed with a file error, a refusal that is not the store's or a defect; the store's failure when the recovery failed with one, also behind a lost answer; the finish made again completes the artifact") { run { f => Semaphore[IO](1L).flatMap { gate =>
+  test("a finish that finds the artifact publishing answers by what became of its recovery: the conflict when the recovery succeeded, and when it failed with a file error, a refusal that is neither the store's nor its admission's or a defect; the store's failure when the recovery failed with one, also behind a lost answer, and the admission's refusal when the admission refused the recovery's unit; the finish made again completes the artifact") { run { f => Semaphore[IO](1L).flatMap { gate =>
     val faults = new StoreFaults
     val payloads = new FailingPublication(f.payloads)
     val service = new Artifacts(faults.metadata(f.metadata),payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults)
@@ -1006,7 +1006,8 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
       _ <- IO { assert(conflict(succeeded._1),succeeded._1.toString); assertEquals((succeeded._2,succeeded._3),(Option(UploadState.Ready),true)) }
       // The recovery failed, and not for the store's sake: the conflict, as it always was, and the artifact is left.
       others = Vector[(String,Throwable)]("a file error" -> new java.io.IOException("the tree cannot be published"),
-        "a refusal that is not the store's" -> DomainError("unavailable"),"a defect" -> new IllegalStateException("a defect"))
+        "a refusal that is not the store's" -> DomainError("unavailable"),"a defect" -> new IllegalStateException("a defect"),
+        "a refusal of the runtime that is no admission's" -> ponygirls.runtime.RuntimeFailure("credential-file"))
       _ <- others.traverse_ { (name,error) => for
         a <- leftPublishing(f)
         _ <- IO { payloads.next = Some(error) }
@@ -1020,8 +1021,10 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
           assertEquals((again._2,done.state),(Option(UploadState.Ready),UploadState.Ready),name)
         }
       yield () }
-      // The store refused the recovery's unit: its failure, as it gave it. Nothing of the unit exists.
-      _ <- StoreFaults.classes.traverse_ { cause => for
+      // The store refused the recovery's unit, or its admission did before the unit began (owner decision Q373):
+      // the failure, as it was raised. Nothing of the unit exists.
+      admission = Vector("admission-full","admission-timeout","runtime-closed").map(code => ponygirls.runtime.RuntimeFailure(code))
+      _ <- (StoreFaults.classes ++ admission).traverse_ { cause => for
         a <- leftPublishing(f)
         _ <- faults.fail("metadata",cause,FaultPoint.Refused,1)
         refused <- recovering(a)
