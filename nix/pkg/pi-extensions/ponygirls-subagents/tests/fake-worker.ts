@@ -5,20 +5,18 @@
  * with the actual pi adapter on the event contract.
  */
 import { randomUUID } from "node:crypto";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { ToolExecutors } from "../src/broker.ts";
 import type { ToolExecutor } from "../src/sandbox.ts";
 import type { GovernorContext, WorkerPort } from "../src/supervisor.ts";
 import type { InstructionSet } from "../src/types.ts";
 import type { WorkerEvent } from "../src/protocol.ts";
 import type { ToolRequest } from "../src/worker-launch.ts";
+import { testDir } from "./test-dirs.ts";
 
 /** The governing model top-level test children inherit. */
 export const TEST_MODEL = { provider: "test", id: "model", thinkingLevel: "off" };
 /** The governing session's working directory (host-isolated test children start here). */
-export const TEST_GOVERNOR_CWD = mkdtempSync(join(tmpdir(), "subagents-governor-"));
+export const TEST_GOVERNOR_CWD = testDir("subagents-governor-");
 /** What the governing test session "loaded": one context file and two skills. */
 export const TEST_INSTRUCTIONS: InstructionSet = {
   contextFiles: [{ path: "/proj/AGENTS.md", content: "Answer tersely." }],
