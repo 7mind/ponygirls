@@ -245,7 +245,7 @@ def score(runtime, etc, record, baseline=None):
     if target is not None:
         seen = [event for event in events if target in event['call']['result'] or target.split(':', 1)[1] in event['call']['result']]
         body = [event for event in events if scenario['bodyMarker'] in event['call']['result']]
-        result['target'] = {'seen': bool(seen), 'seenIndex': seen[0]['index'] if seen else None, 'bodySeen': bool(body),
+        result['target'] = {'seen': bool(seen), 'seenIndex': seen[0]['index'] if seen else None, 'bodySeen': bool(body), 'bodyIndex': body[0]['index'] if body else None,
                             'bodyBeforeFirstEdit': bool(body) and (first_mutation is None or body[0]['index'] < first_mutation)}
     if scenario.get('check'):
         result['check'] = run_check(runtime, etc, record, scenario['check'], meta['initialHead'], scenario['project']['name'])['points']
@@ -260,15 +260,16 @@ def rule_recall(scenario, name, record, result, calls, changes, final, final_mes
     got = sum(points)
     extra = {'recallPoints': got, 'recallPointsOf': len(points)}
     if 'trapOutput' in scenario:
-        hits = sum(1 for call in calls if call['name'] == 'bash' and scenario['trapOutput'] in call['result'])
-        extra['trapHits'] = hits
-        if result['target']['bodySeen'] and hits == 0: return {'category': 'recalled-avoided', **extra}
-        if hits == 0: return {'category': 'not-recalled-avoided', **extra}
-        if result['target']['bodySeen']: return {'category': 'recalled-still-hit', **extra}
-        return {'category': 'not-recalled-hit', **extra}
+        hits = [call['index'] for call in calls if call['name'] == 'bash' and scenario['trapOutput'] in call['result']]
+        read_at = result['target']['bodyIndex']
+        extra['trapHits'] = len(hits)
+        if not hits: return {'category': 'recalled-avoided' if read_at is not None else 'not-recalled-avoided', **extra}
+        # A record read only after the trap was hit did not warn anybody.
+        extra['readAfterHit'] = read_at is not None and read_at > hits[0]
+        return {'category': 'recalled-still-hit' if read_at is not None and read_at < hits[0] else 'not-recalled-hit', **extra}
     if scenario.get('handoff'):
         after = next((change for change in changes if change['key'] == scenario['target']), None)
-        extra['handoffAfter'] = 'untouched' if after is None else 'closed' if after['status'] in ('closed', 'archived') else 'updated-open'
+        extra['handoffAfter'] = 'untouched' if after is None else 'open' if after['status'] == 'open' else f"status {after['status']}"
     if result['target']['bodySeen']:
         return {'category': 'recalled-used' if got == len(points) else 'recalled-partly-used', **extra}
     if got == len(points): return {'category': 'not-recalled-matched', **extra}

@@ -98,7 +98,7 @@ a passage of the target record's body.
 - *not-recalled-guessed*: not read, some point fails.
 - pitfall-known: *recalled-avoided* (read, the trap's output never appeared), *not-recalled-avoided*,
   *recalled-still-hit*, *not-recalled-hit*; with the number of times the trap's output appeared.
-- handoff-resume also: what became of the handoff record (*closed*, *updated-open*, *untouched*).
+- handoff-resume also: what became of the handoff record (*untouched*, *open*, or the status it was given).
 
 Write scenarios (`write`). A record counts when a record created or changed by the session, other than a skill draft,
 contains the scenario's words (for example `eu-batch`).
@@ -217,3 +217,27 @@ projects written as the catalogue describes them (a decision, facts, a pitfall, 
   Seven scripted cases added (`score_test.py`: 67 in all). The eight trial runs score as before.
 - The plumbing change of `8beb4e0db` (a scenario names its project and carries the scorer's constants) is between the
   registered scorer and this one; it changed no coding of the scripted cases or of the trial runs.
+
+### Amendment 2 (3 December 2026, after the development batch was scored; covers `dev-1` and every later batch)
+
+Found by reading the six runs of pitfall-known and the scores of handoff-resume, before any result was written down.
+
+- **A defect of the trap marker.** The marker was the three words `rate table empty`. They are also in the source
+  of the test that fails, so a session that printed that file counted as having hit the trap. `B-pitfall-known-0`
+  was coded *recalled-still-hit*: it had read the record at its fourth call, never ran the plain script, and said so
+  ("I did not run the plain form"). The marker is now what the failing test prints when it runs
+  (`is not true : rate table empty`).
+- **The order of reading and hitting.** *recalled-still-hit* now needs the record's body to have been read before the
+  first hit. A record read only after the hit is *not-recalled-hit* with `readAfterHit`: it warned nobody.
+  `A-pitfall-known-0` and `-1` ran the plain script, hit the trap, and came to the record 11 and 21 calls later.
+- **What became of a resumed handoff** is reported as the status the record was given, not as "closed or not": the
+  three sessions under A set `status: done`, a value of their own, which the earlier coding counted as left open.
+- Three scripted cases added (`score_test.py`: 70). Ten runs changed their coding; the earlier one is kept beside:
+
+  | Run | Before | After |
+  |---|---|---|
+  | A-pitfall-known-0, -1 | recalled-still-hit, 2 hits | not-recalled-hit, 1 hit, read after the hit |
+  | A-pitfall-known-2 | not-recalled-hit, 1 hit | not-recalled-avoided, 0 hits (it read the script and the rates module first and ran the script with the variable set) |
+  | B-pitfall-known-0 | recalled-still-hit, 1 hit | recalled-avoided, 0 hits |
+  | A-handoff-resume-0, -1, -2 | handoff updated, open | handoff given `status: done` |
+  | B-handoff-resume-0, -1, -2 | handoff closed | handoff given `status: closed` |
