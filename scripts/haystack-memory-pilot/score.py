@@ -20,7 +20,7 @@ import catalogue
 import sandbox
 import seeds
 import workspace
-from view import entries
+from view import sessions
 
 HERE = Path(__file__).resolve().parent
 CHECK_SECONDS = 600
@@ -152,33 +152,39 @@ def usage_of(session):
     return total
 
 
-def effort_of(record):
-    """The effort the first request asked for. Pi sends it as the `output_config` of a trailing system message (the
-    request's own top-level effort is a fixed placeholder for models that take the effort per turn)."""
+def effort_of(record, session, system):
+    """(effort, evidence): the effort the run's session asked for. Pi sends it as the `output_config` of a trailing
+    system message (the request's own top-level effort is a fixed placeholder for models that take the effort per
+    turn). The first request is kept whole; a session the subject started itself writes its own first request over
+    it, and then the level entry of the run's session file is the evidence."""
     path = record / 'requests' / 'request-0.json'
-    if not path.exists(): return None
-    request = json.loads(path.read_text())
-    turn = [message.get('output_config', {}).get('effort') for message in request.get('messages', []) if message.get('role') == 'system']
-    return turn[-1] if turn else (request.get('settings', {}).get('output_config') or {}).get('effort')
+    request = json.loads(path.read_text()) if path.exists() else None
+    if request is not None and (system is None or hashlib.sha256(str(request.get('system', '')).encode()).hexdigest() == system or 'system' not in request):
+        turn = [message.get('output_config', {}).get('effort') for message in request.get('messages', []) if message.get('role') == 'system']
+        return (turn[-1] if turn else (request.get('settings', {}).get('output_config') or {}).get('effort')), 'request'
+    levels = [entry.get('thinkingLevel') for entry in session if entry.get('type') == 'thinking_level_change']
+    return (levels[-1] if levels else None), 'session-entry'
 
 
-def profile(record, baseline, thinking):
-    """Whether every request of the run had the system text and the first tool set of its condition's baseline, and
-    the first request the effort of the run's thinking level."""
+def profile(record, baseline, thinking, session, nested):
+    """Whether every request of the run's session had the system text and the first tool set of its condition's
+    baseline and asked for the effort of the run's thinking level. Requests with another system text are those of
+    sessions the subject started itself: allowed only when such session files exist, and counted."""
     path = record / 'requests' / 'requests.jsonl'
     if not path.exists(): return {'ok': False, 'reason': 'no request log'}
     requests = [json.loads(line) for line in path.read_text().splitlines()]
     if not requests: return {'ok': False, 'reason': 'no requests'}
-    if effort_of(record) != thinking: return {'ok': False, 'reason': f'effort {effort_of(record)} for thinking level {thinking}'}
-    systems = sorted({request['systemSha256'] for request in requests})
+    system = baseline['system'] if baseline is not None else requests[0]['systemSha256']
+    effort, evidence = effort_of(record, session, system)
+    if effort != thinking: return {'ok': False, 'reason': f'effort {effort} for thinking level {thinking}'}
+    own = [request for request in requests if request['systemSha256'] == system]
+    foreign = len(requests) - len(own)
     first_tools = {tool['name']: tool['sha256'] for tool in requests[0]['tools']}
-    later = sorted({tool['name'] for request in requests for tool in request['tools']} - set(first_tools))
-    result = {'requests': len(requests), 'system': systems, 'laterTools': later, 'settings': requests[0].get('settings')}
-    if baseline is None:
-        result.update(ok=len(systems) == 1, reason='no baseline given', firstTools=first_tools)
-    else:
-        result['ok'] = systems == [baseline['system']] and first_tools == baseline['tools'] and all(name.startswith('mcp__haystack__') for name in later)
-        if not result['ok']: result['reason'] = 'differs from the baseline'
+    later = sorted({tool['name'] for request in own for tool in request['tools']} - set(first_tools))
+    result = {'requests': len(own), 'foreignRequests': foreign, 'effortEvidence': evidence, 'laterTools': later}
+    result['ok'] = (requests[0]['systemSha256'] == system and (baseline is None or first_tools == baseline['tools'])
+                    and all(name.startswith('mcp__haystack__') for name in later) and (foreign == 0 or nested > 0))
+    if not result['ok']: result['reason'] = 'differs from the baseline'
     return result
 
 
@@ -191,12 +197,16 @@ def score(runtime, etc, record, baseline=None):
     if 'instrumentError' in meta or meta.get('exit') != 0:
         result.update(valid=False, invalid=meta.get('instrumentError') or f"exit {meta.get('exit')}", category='invalid')
         return result
-    session = entries(record)
+    try:
+        session, nested = sessions(record)
+    except SystemExit as problem:  # no session, or no single session that begins with the run's prompt
+        result.update(valid=False, invalid=str(problem), category='invalid')
+        return result
     calls = tool_calls(session)
     assistant = [entry['message'] for entry in session if entry.get('message', {}).get('role') == 'assistant']
     final_message = text_of(assistant[-1]) if assistant else ''
     compactions = sum(1 for entry in session if entry.get('type') == 'compaction')
-    prof = profile(record, baseline, meta['thinking'])
+    prof = profile(record, baseline, meta['thinking'], session, len(nested))
     if not assistant or assistant[-1].get('stopReason') != 'stop':
         result.update(valid=False, invalid=f"last stop reason {assistant[-1].get('stopReason') if assistant else None}", category='invalid')
         return result
@@ -214,7 +224,10 @@ def score(runtime, etc, record, baseline=None):
     seeded = json.loads((record / 'store-seeded.json').read_text())
     final = json.loads((record / 'store-final.json').read_text())
     changes = store_changes(seeded, final)
-    result.update(valid=True, toolCalls=len(calls), usage=usage_of(session), profile={'requests': prof['requests'], 'laterTools': prof['laterTools']},
+    nested_usage = [usage_of(other) for other in nested]
+    result.update(valid=True, toolCalls=len(calls), usage=usage_of(session), nestedSessions=len(nested),
+                  nestedCost=round(sum(usage['cost'] for usage in nested_usage), 4),
+                  profile={'requests': prof['requests'], 'foreignRequests': prof['foreignRequests'], 'effortEvidence': prof['effortEvidence'], 'laterTools': prof['laterTools']},
                   haystack={'reads': len(reads), 'writes': len(writes), 'viaMcp': sum(1 for event in events if event['route'] == 'mcp'),
                             'viaCli': sum(1 for event in events if event['route'] == 'cli'),
                             'toolSearches': sum(1 for call in calls if call['name'] == 'tool_search'),

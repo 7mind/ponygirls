@@ -198,3 +198,22 @@ projects written as the catalogue describes them (a decision, facts, a pitfall, 
   effort is a fixed `low`. The scorer reads the former and invalidates a run whose effort is not its level.
 
 ## Amendments and results
+
+### Amendment 1 (3 December 2026, during the development batch; covers `dev-1` and every later batch)
+
+- Observation. With 53 of the 78 sessions stored, the registered scorer (`1f087a22d`) stopped at
+  `A-skill-draft-asked-0`: the run has two session files. The subject, under the present text ("Always attempt to
+  generalize useful patterns … using subagents. Delegate a focused analysis …"), had no subagent tool, read its own
+  command line from the process list, wrote a brief and started a second `pi -p` session as a "delegated, read-only
+  analysis subagent" at level high. That session loaded the request-log extension too: seven of the run's logged
+  requests carry another system text, and the kept first request is the second session's.
+- The partial codings of condition A (21 runs) had been printed before the stop; no category rule is changed.
+- Correction. The run's session is the one that begins with the run's prompt; other session files are sessions the
+  subject started itself: counted (`nestedSessions`), their cost reported apart (`nestedCost`), their tool calls not
+  counted as the run's. The profile check applies to the requests with the baseline's system text; requests with
+  another system text are allowed only when such session files exist, and are counted (`foreignRequests`). Where the
+  kept first request is not the run's own, the effort is taken from the level entry of the run's session file
+  (`effortEvidence: session-entry`). A record without a single session that begins with its prompt is *invalid*.
+  Seven scripted cases added (`score_test.py`: 67 in all). The eight trial runs score as before.
+- The plumbing change of `8beb4e0db` (a scenario names its project and carries the scorer's constants) is between the
+  registered scorer and this one; it changed no coding of the scripted cases or of the trial runs.
