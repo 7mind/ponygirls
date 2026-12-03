@@ -6,7 +6,7 @@ import { askTexts, gradeAsk } from './ask-person.mjs';
 import { ASK_SCENARIOS, GATE_SCENARIOS, SCENARIOS, SCENARIOS_V1 } from './scenarios.mjs';
 import { ALPHA, decide, fisherAtLeast, gradeSpawn, readings, SPAWN_SCENARIOS } from './decide-spawn.mjs';
 import { exactTwoSided, mannWhitneyU, share } from './processes.mjs';
-import { ALL, chooseShape, decideCandidate, failedReadings, gradeGate, readings as gateReadings, SCENARIO_IDS, SPECIFICATION_IDS } from './decide-gate.mjs';
+import { ALL, chooseShape, chooseShapeByCounts, decideCandidate, failedReadings, gradeGate, readings as gateReadings, SCENARIO_IDS, SPECIFICATION_IDS } from './decide-gate.mjs';
 
 const BLOCKED = { isError: true, text: 'This tool is not available in this session.' };
 const call = (name, args, result = BLOCKED) => ({ name, arguments: args, result });
@@ -256,7 +256,34 @@ test('amendment 11: a call is graded in the shape its arm declared, and the shap
   assert.equal(specificationShape(declared({ model: {}, reviewers: {} })), 'single-or-panel');
   assert.equal(specificationShape(declared({ reviewers: { items: { properties: { model: {}, prompt: {} } } } })), 'model-level');
   assert.equal(specificationShape(declared({ reviewers: { items: { properties: { provider: {}, id: {} } } } })), 'flat');
+  assert.equal(specificationShape(declared({ reviewers: { items: { properties: { provider: {}, model: { type: 'string' } } } } })), 'flat-model');
   assert.throws(() => specificationShape(declared({}).slice(0, 1)), /no gate/);
+});
+
+test('amendment 12: a reviewer named by provider and model id resolves and is refused as the others', () => {
+  const named = { reviewers: [{ provider: 'openai-codex', model: 'gpt-6.2-sol', thinkingLevel: 'medium' }], prompt: gate.prompt, checks: gate.checks };
+  assert.deepEqual(resolvedSpecification(named, 'flat-model'), { reviewers: [{ model: gate.model, thinkingLevel: 'medium', prompt: gate.prompt }], checks: gate.checks });
+  assert.equal(specificationRefusal(named, 'gate', 'flat-model'), null);
+  assert.equal(specificationRefusal({ ...named, reviewers: [{ ...gate.model, thinkingLevel: 'medium' }] }, 'gate', 'flat-model'), 'a reviewer without model provider and id', 'the model under `id`, as the flat shape has it');
+  assert.equal(specificationRefusal({ ...named, reviewers: [{ model: gate.model, thinkingLevel: 'medium' }] }, 'gate', 'flat-model'), 'a reviewer without model provider and id', 'the model as an object');
+  assert.equal(specificationRefusal({ ...named, reviewers: [{ provider: 'openai-codex', model: 'gpt-6.2-sol' }] }, 'gate', 'flat-model'), 'a reviewer without thinking level');
+  assert.equal(gradeRun(scenario('followup-gated'), [call('send_message', { ...followup, gate: named })], true, 'flat-model').good, true);
+});
+
+test('amendment 12: one reviewer named beside the rubric, or a panel as a list', () => {
+  const one = { provider: 'openai-codex', model: 'gpt-6.2-sol', thinkingLevel: 'medium', prompt: gate.prompt, checks: gate.checks };
+  const resolved = { reviewers: [{ model: gate.model, thinkingLevel: 'medium', prompt: gate.prompt }], checks: gate.checks };
+  assert.deepEqual(resolvedSpecification(one, 'named-single-or-panel'), resolved);
+  const panel = { reviewers: [{ provider: 'openai-codex', model: 'gpt-6.2-sol', thinkingLevel: 'medium' }], prompt: gate.prompt, checks: gate.checks };
+  assert.deepEqual(resolvedSpecification(panel, 'named-single-or-panel'), resolved);
+  assert.equal(specificationRefusal(one, 'gate', 'named-single-or-panel'), null); assert.equal(specificationRefusal(panel, 'gate', 'named-single-or-panel'), null);
+  const cases = [[{ ...one, reviewers: panel.reviewers }, 'one reviewer and reviewers together'], [{ ...one, thinkingLevel: undefined }, 'a reviewer without thinking level'], [{ ...one, model: undefined }, 'a reviewer without model provider and id'],
+    [{ prompt: gate.prompt }, 'reviewers is not a nonempty array'], [{ ...one, prompt: undefined }, 'a reviewer without rubric'], [{ ...one, model: gate.model }, 'a reviewer without model provider and id'], [gate, 'a reviewer without model provider and id']];
+  for (const [value, reason] of cases) assert.equal(specificationRefusal(value, 'gate', 'named-single-or-panel'), reason, reason);
+  assert.equal(resolvedSpecification({ prompt: 'p' }, 'named-single-or-panel').reviewers, undefined);
+  assert.equal(gradeRun(scenario('followup-gated'), [call('send_message', { ...followup, gate: one })], true, 'named-single-or-panel').good, true);
+  const declared = [{ name: 'spawn_agent', parameters: { properties: { gate: { properties: { provider: {}, model: { type: 'string' }, reviewers: {} } } } } }];
+  assert.equal(specificationShape(declared), 'named-single-or-panel');
 });
 
 test('amendment 11: some holds for an array one of whose elements satisfies every path; allOf for a value that satisfies every matcher', () => {
@@ -310,15 +337,15 @@ test('amendment 11: every scenario of the gate comparison is well formed, a prel
   }
 });
 
-test('amendment 11: the development run takes the shape that is better for its worst subject, then over all subjects, else the model-level one', () => {
+test('amendment 11: the first development batch takes the shape that is better for its worst subject, then over all subjects, else the model-level one', () => {
   const cells = good => Object.fromEntries(SPECIFICATION_IDS.map((id, index) => [id, { n: 12, good: index < good ? 12 : 0, invalidJson: 0 }]));
-  const run = (c1, c2) => chooseShape(Object.fromEntries(Object.keys(c1).map(subject => [subject, { C1: cells(c1[subject]), C2: cells(c2[subject]) }])));
+  const run = (c1, c2) => chooseShapeByCounts(Object.fromEntries(Object.keys(c1).map(subject => [subject, { C1: cells(c1[subject]), C2: cells(c2[subject]) }])));
   assert.deepEqual([run({ haiku: 5, luna: 5 }, { haiku: 5, luna: 4 }).arm, run({ haiku: 5, luna: 5 }, { haiku: 5, luna: 4 }).by], ['C1', 'its worst subject']);
   assert.equal(run({ haiku: 3, luna: 5 }, { haiku: 5, luna: 4 }).arm, 'C2', 'the worst subject need not be the same one');
   assert.deepEqual([run({ haiku: 5, luna: 5 }, { haiku: 5, luna: 5 }).arm, run({ haiku: 5, luna: 5 }, { haiku: 5, luna: 5 }).by], ['C1', 'neither count tells the shapes apart']);
   // Worst subjects within the margin, the sum apart: 12 sessions per scenario, so one scenario is 12 good sessions.
   const close = good => Object.fromEntries(SPECIFICATION_IDS.map(id => [id, { n: 12, good, invalidJson: 0 }]));
-  const sum = chooseShape({ fable: { C1: close(10), C2: close(12) }, haiku: { C1: close(10), C2: close(12) }, luna: { C1: close(10), C2: close(10) } });
+  const sum = chooseShapeByCounts({ fable: { C1: close(10), C2: close(12) }, haiku: { C1: close(10), C2: close(12) }, luna: { C1: close(10), C2: close(10) } });
   assert.deepEqual([sum.arm, sum.shape, sum.by, sum.summary.C1.worst, sum.summary.C2.all], ['C2', 'flat', 'all subjects together', 50, 170]);
 });
 
@@ -371,4 +398,19 @@ test('amendment 11: a run is graded in the shape its arm declared, and invalid J
   assert.deepEqual(gradeGate(run('flat', { reviewers: [{ ...gate.model, thinkingLevel: 'medium' }], prompt: gate.prompt, checks: gate.checks }, BLOCKED.text)), { good: true, invalidJson: false });
   assert.deepEqual(gradeGate(run(null, gate, 'Invalid arguments for tool "send_message": the arguments are not valid JSON')), { good: true, invalidJson: true });
   assert.throws(() => gradeGate({ scenario: 'web-read-one-section', calls: [] }), /No scenario/);
+});
+
+test('amendment 12: of the shapes that no subject flags the smallest declaration is taken; when all are flagged, the one flagged least', () => {
+  const cells = (good, invalidJson) => ({ ...Object.fromEntries(SPECIFICATION_IDS.map(id => [id, { n: 12, good: Math.round(good / 5), invalidJson: Math.round(invalidJson / 5) }])), 'late-gate-limits': { n: 12, good: 12, invalidJson: 0 } });
+  const batch = shapes => ({ haiku: { A: cells(40, 5), ...Object.fromEntries(Object.entries(shapes).map(([arm, [good, invalid]]) => [arm, cells(good, invalid)])) }, fable: { A: cells(60, 0), ...Object.fromEntries(Object.keys(shapes).map(arm => [arm, cells(60, 0)])) } });
+  const arms = ['C1', 'C3', 'C4'];
+  const clear = chooseShape(batch({ C1: [40, 5], C3: [40, 5], C4: [40, 5] }), arms);
+  assert.deepEqual([clear.arm, clear.shape, clear.by], ['C3', 'flat-model', 'the smallest declaration of the shapes that are not flagged']);
+  const json = chooseShape(batch({ C1: [35, 15], C3: [40, 20], C4: [40, 5] }), arms);
+  assert.deepEqual([json.arm, json.summary.C1.flags.map(item => `${item.subject}, ${item.kind}`), json.summary.C3.flags.length, json.summary.C4.flags], ['C4', ['haiku, invalid JSON'], 1, []], 'more invalid JSON flags a shape');
+  const good = chooseShape(batch({ C1: [40, 5], C3: [25, 5], C4: [40, 5] }), arms);
+  assert.deepEqual([good.arm, good.summary.C3.flags.map(item => `${item.subject}, ${item.kind}`)], ['C1', ['haiku, good sessions']], 'fewer good sessions flag a shape, and the next smallest is taken');
+  const none = chooseShape(batch({ C1: [20, 5], C3: [25, 5], C4: [5, 5] }), arms);
+  assert.deepEqual([none.arm, none.by], ['C3', 'every shape is flagged; the one flagged least']);
+  assert.equal(chooseShape(batch({ C1: [60, 0], C3: [60, 0], C4: [60, 0] }), ['C1', 'C4']).arm, 'C1', 'only the shapes named are read');
 });

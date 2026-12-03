@@ -1,7 +1,8 @@
 // The comparison of the gate tools (README, amendment 11; the user's decision Q369): `manage_gate` declared from a
 // session's first gated run on (arm B), and that with a simpler shape of a gate or a review (arm BC), each against
 // main's declarations run twice (arms A and A2).
-// Usage: node decide-gate.mjs choose DIR             the development run: which shape enters the deciding run
+// Usage: node decide-gate.mjs choose-first DIR       the first development batch, by amendment 11's rule (C1 and C2)
+//        node decide-gate.mjs choose DIR ARM...      the second development batch, by amendment 12's rule
 //        node decide-gate.mjs decide DIR [SECOND]    the deciding run; SECOND holds the second run of failed readings
 //        node decide-gate.mjs rates RESULTS DIR...   the rule's error rates, simulated from the kept runs of main's text
 // DIR holds <subject>-<arm>[-<process>][-more...] (run directories of pilot.mjs, or files of export-results.mjs).
@@ -20,9 +21,13 @@ export const ALL = 'all scenarios';
 export const SESSIONS = 36;
 /** A reading fails when a one-sided Fisher exact test puts the candidate on the worse side of the two runs of main's text with a probability below this. */
 export const ALPHA = 0.01;
-/** The development run's choice: how far apart two shapes must be, in good sessions, to be told apart. */
+/** The first development batch's choice: how far apart two shapes must be, in good sessions, to be told apart. */
 export const WORST_SUBJECT_MARGIN = 3, ALL_SUBJECTS_MARGIN = 6;
-export const SHAPE_ARMS = { C1: 'model-level', C2: 'flat' };
+export const SHAPE_ARMS = { C1: 'model-level', C2: 'flat', C3: 'flat-model', C4: 'named-single-or-panel' };
+/** The three declarations that carry a gate, as a Claude model is sent them (characters / 2.7), per arm. */
+export const DECLARATION_TOKENS = { A: 4880, C1: 4505, C2: 4376, C3: 4422, C4: 4647 };
+/** The second development batch's choice: a shape is flagged by a one-sided Fisher exact test against arm A below this. */
+export const FLAG = 0.05;
 
 const INVALID_JSON = 'Invalid arguments for tool';
 const scenarioOf = id => { const found = GATE_SCENARIOS.find(scenario => scenario.id === id); if (found === undefined) throw new Error(`No scenario ${id} in the gate comparison`); return found; };
@@ -43,14 +48,36 @@ export function cellsOf(runs) {
 }
 
 /**
- * The development run's choice of a shape. `bySubject[subject][arm]` are the cells of the arms C1 and C2. Read over
+ * The second development batch's choice among the shapes `arms` (amendment 12). Per subject a shape is set against
+ * arm A of the same batch in two counts: the good sessions over the scenarios that write a specification, and the
+ * sessions with invalid JSON over every scenario the batch ran. A shape is flagged when either count of some subject
+ * is on the worse side with a one-sided Fisher exact probability below FLAG. Of the shapes that are not flagged the
+ * one with the smallest declaration is taken; when every shape is flagged, the one whose worst probability is the
+ * largest.
+ */
+export function chooseShape(bySubject, arms) {
+  const summary = Object.fromEntries(arms.map(arm => {
+    const tests = Object.entries(bySubject).flatMap(([subject, cells]) => {
+      const ids = Object.keys(cells.A); const c = over(cells[arm], SPECIFICATION_IDS), a = over(cells.A, SPECIFICATION_IDS), cj = over(cells[arm], ids), aj = over(cells.A, ids);
+      return [{ subject, kind: 'good sessions', candidate: `${c.good}/${c.n}`, baseline: `${a.good}/${a.n}`, p: fisherAtLeast(c.n - c.good, c.n, a.n - a.good, a.n) },
+        { subject, kind: 'invalid JSON', candidate: `${cj.invalidJson}/${cj.n}`, baseline: `${aj.invalidJson}/${aj.n}`, p: fisherAtLeast(cj.invalidJson, cj.n, aj.invalidJson, aj.n) }];
+    });
+    return [arm, { tokens: DECLARATION_TOKENS[arm], tests, flags: tests.filter(item => item.p < FLAG), worst: Math.min(...tests.map(item => item.p)) }];
+  }));
+  const clear = arms.filter(arm => summary[arm].flags.length === 0);
+  const arm = clear.length > 0 ? [...clear].sort((left, right) => summary[left].tokens - summary[right].tokens)[0] : [...arms].sort((left, right) => summary[right].worst - summary[left].worst)[0];
+  return { arm, shape: SHAPE_ARMS[arm], by: clear.length > 0 ? 'the smallest declaration of the shapes that are not flagged' : 'every shape is flagged; the one flagged least', summary };
+}
+
+/**
+ * The first development batch's choice of a shape (amendment 11). `bySubject[subject][arm]` are the cells of the arms C1 and C2. Read over
  * the scenarios that write a specification: the shape whose worst subject has more good sessions is taken; when the
  * worst subjects are within WORST_SUBJECT_MARGIN, the shape with more good sessions over all subjects; when those are
  * within ALL_SUBJECTS_MARGIN, `model-level`, which is the shape of the tools' own `model` argument.
  */
-export function chooseShape(bySubject) {
+export function chooseShapeByCounts(bySubject) {
   const good = arm => Object.fromEntries(Object.entries(bySubject).map(([subject, arms]) => [subject, over(arms[arm], SPECIFICATION_IDS)]));
-  const summary = Object.fromEntries(Object.keys(SHAPE_ARMS).map(arm => { const cells = good(arm); const counts = Object.values(cells).map(cell => cell.good);
+  const summary = Object.fromEntries(['C1', 'C2'].map(arm => { const cells = good(arm); const counts = Object.values(cells).map(cell => cell.good);
     return [arm, { perSubject: Object.fromEntries(Object.entries(cells).map(([subject, cell]) => [subject, `${cell.good}/${cell.n}`])), worst: Math.min(...counts), all: counts.reduce((sum, value) => sum + value, 0) }]; }));
   const worst = summary.C1.worst - summary.C2.worst, all = summary.C1.all - summary.C2.all;
   const arm = Math.abs(worst) > WORST_SUBJECT_MARGIN ? (worst > 0 ? 'C1' : 'C2') : Math.abs(all) > ALL_SUBJECTS_MARGIN ? (all > 0 ? 'C1' : 'C2') : 'C1';
@@ -169,10 +196,18 @@ export function baselineRates(results, dirs) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const [mode, ...args] = process.argv.slice(2); const percent = value => `${(value * 100).toFixed(0)}%`;
-  if (mode === 'choose') {
-    const { bySubject, notes } = loadCells(args[0], ['A', ...Object.keys(SHAPE_ARMS)]); const choice = chooseShape(bySubject);
+  if (mode === 'choose-first') {
+    const { bySubject, notes } = loadCells(args[0], ['A', 'C1', 'C2']); const choice = chooseShapeByCounts(bySubject);
     console.log(`A (main's): good sessions over the specification scenarios ${Object.entries(bySubject).map(([subject, arms]) => { const cell = over(arms.A, SPECIFICATION_IDS); return `${subject} ${cell.good}/${cell.n}`; }).join(', ')}`);
     for (const [arm, item] of Object.entries(choice.summary)) console.log(`${arm} (${SHAPE_ARMS[arm]}): good sessions over the specification scenarios ${Object.entries(item.perSubject).map(([subject, value]) => `${subject} ${value}`).join(', ')}; worst subject ${item.worst}, all ${item.all}`);
+    if (notes.length > 0) console.log(`Failed sessions: ${notes.join('; ')}`);
+    console.log(`Chosen: ${choice.arm} (${choice.shape}), by ${choice.by}.`);
+  } else if (mode === 'choose') {
+    const arms = args.slice(1); if (arms.length === 0 || arms.some(arm => SHAPE_ARMS[arm] === undefined)) throw new Error('Usage: node decide-gate.mjs choose DIR ARM...');
+    const { bySubject, notes } = loadCells(args[0], ['A', ...arms]); const choice = chooseShape(bySubject, arms);
+    for (const arm of arms) { const item = choice.summary[arm];
+      console.log(`${arm} (${SHAPE_ARMS[arm]}, ${item.tokens} tokens): ${['good sessions', 'invalid JSON'].map(kind => `${kind} ${item.tests.filter(test => test.kind === kind).map(test => `${test.subject} ${test.candidate} (A ${test.baseline})`).join(', ')}`).join('; ')}`);
+      console.log(`   ${item.flags.length === 0 ? 'not flagged' : `flagged: ${item.flags.map(test => `${test.subject}, ${test.kind} (p ${test.p.toFixed(3)})`).join('; ')}`}; worst p ${item.worst.toFixed(3)}`); }
     if (notes.length > 0) console.log(`Failed sessions: ${notes.join('; ')}`);
     console.log(`Chosen: ${choice.arm} (${choice.shape}), by ${choice.by}.`);
   } else if (mode === 'decide') {
@@ -206,5 +241,5 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     for (const points of [50, 30]) show(`with ${points} points fewer good sessions in one scenario of one subject, averaged over the ${places.length} places`, average(rate => ({ good: Math.max(0, rate.good - points / 100), invalidJson: rate.invalidJson })));
     show(`with invalid JSON in a quarter of the sessions of one scenario of one subject, averaged over the ${places.length} places`, average(rate => ({ good: Math.max(0, rate.good - 0.25), invalidJson: Math.min(1, rate.invalidJson + 0.25) })));
     show('with 10 points fewer good sessions in every scenario of every subject', failureRate(rates, (_s, _c, rate) => ({ good: Math.max(0, rate.good - 0.1), invalidJson: rate.invalidJson }), N));
-  } else throw new Error('Usage: node decide-gate.mjs choose DIR | decide DIR [SECOND] | rates RESULTS DIR...');
+  } else throw new Error('Usage: node decide-gate.mjs choose-first DIR | choose DIR ARM... | decide DIR [SECOND] | rates RESULTS DIR...');
 }

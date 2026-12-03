@@ -741,6 +741,43 @@ a two-turn scenario, whose second request follows at once and whose spawn is ans
 written by the experimenter, who then also read the flagged calls. A subject sees one shape per session, so nothing
 is learned about a model that has seen main's shape in an earlier session's transcript.
 
+## Amendment 12 (2026-12-03, while the first development batch was read; before the second)
+
+Observation, exploratory. The first development batch was read for the five subjects that had finished (the sixth
+was at about half, with no failed session). Good sessions over the five specification scenarios, of 60: main's shape
+60, 54, 40, 59 and 42 for `claude-fable-5-2`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `gpt-6.2-sol` and
+`gpt-6-luna`; `model-level` 60, 55, 35, 57 and 41; `flat` 60, 56, 23, 57 and 41. Two things showed in the stored
+calls of `claude-haiku-5-5`:
+
+- Its arguments were not valid JSON in 5 of 84 sessions with main's shape, in 15 with `model-level` and in 9 with
+  `flat`. The faults are closing brackets that do not balance. One reviewer, which is what 240 of 297 saved gates
+  name, sits two levels below the gate in main's shape, four in `model-level` and three in `flat`.
+- With `flat` it took a reviewer's `id` for a name of the reviewer (`"id": "crash-safety"`,
+  `"id": "claude-opus-5-high"`) in about a dozen sessions: without `model` around it the key is ambiguous. `flat` is
+  a defect of the experimenter's design and is dropped.
+
+**Two more shapes**, each with main's descriptions where they still apply:
+
+- `flat-model` (arm C3, `0ee8b8104`): a list of reviewers only, a reviewer being
+  `{ provider, model, thinkingLevel, prompt? }` with `model` the model's id. 4,422 tokens for the three declarations.
+- `named-single-or-panel` (arm C4, `1bdd1e960`): one reviewer is named beside the rubric, as `provider`, `model` and
+  `thinkingLevel` of the gate itself, one level deep; a panel is a list of `{ provider, model, thinkingLevel,
+  prompt? }`. `spawn_agent`'s description is main's. 4,647 tokens (main's 4,880, `model-level` 4,505).
+
+**Second development batch** (exploratory, as the first). Arms A, C1, C3 and C4 at the same time; the same seven
+scenarios; 12 sessions per scenario, arm and subject; the six subjects.
+
+**Choice** (`node decide-gate.mjs choose DIR C1 C3 C4`; it replaces the rule of amendment 11, which was written for
+two shapes and did not read invalid JSON). Per subject a shape is set against arm A of this batch in two counts: the
+good sessions over the five specification scenarios, and the sessions with invalid JSON over the seven scenarios. A
+shape is flagged when either count of some subject is on the worse side with a one-sided Fisher exact probability
+below 0.05. Of the shapes that are not flagged, the one with the smallest declaration enters the deciding run; when
+every shape is flagged, the one whose worst probability is the largest. With 36 tests per batch a harmless shape is
+flagged by chance fairly often; the rule only orders the candidates, and the deciding run decides.
+
+The first batch read by amendment 11's rule, for the record: `node decide-gate.mjs choose-first`, in the results
+below.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
