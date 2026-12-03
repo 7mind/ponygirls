@@ -32,13 +32,11 @@ haystack get corporate-activity:example --json
   default. `--allow-http` is an explicit per-invocation cleartext opt-in for an
   owned loopback test or a trusted encrypted private overlay; it is not TLS.
   The `haystack` wrapper that the Home Manager client module generates passes
-  the flag by itself when the module's URL is spelled `http://127.0.0.1`,
+  the flag by itself only when the module's URL is spelled `http://127.0.0.1`,
   `http://localhost` or `http://[::1]` (lower case), with or without a port
   and with or without a trailing slash (no other spelling of a loopback
-  origin), and that URL is the one in effect. An explicit
-  `--url` (whatever its value) or a runtime `HAYSTACK_URL` that is
-  not the configured string gets no flag from the wrapper, so the caller
-  passes `--allow-http` as before; a flag the caller gives is not doubled.
+  origin), and that URL is the one in effect; a flag the caller gives is not
+  doubled.
 - Data commands select bearer if nonempty `HAYSTACK_TOKEN` or
   `HAYSTACK_TOKEN_FILE`/`--token-file` is configured, otherwise the origin's
   password session. `--auth token|session` selects explicitly. In bearer mode,

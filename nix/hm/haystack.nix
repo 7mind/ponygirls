@@ -70,7 +70,7 @@ let
 
   # The CLI refuses an http: URL without --allow-http, and the URL of a host that runs the service is a loopback
   # http: one. The wrapper passes the flag for such a configured URL while that URL is the one in effect: not beside
-  # a HAYSTACK_URL that is another string or beside any --url (cleartext elsewhere stays the caller's explicit
+  # a nonempty HAYSTACK_URL that is another string or beside any --url (cleartext elsewhere stays the caller's explicit
   # choice), and not a second time (the CLI refuses a repeated option). The flag goes first, so that a literal
   # `--` does not swallow it.
   loopbackHttpUrl = "http://(127\\.0\\.0\\.1|localhost|\\[::1])(:[0-9]+)?/?";
@@ -125,13 +125,10 @@ in
       description = ''
         Haystack server base URL (native Streamable HTTP at /mcp).
         Defaults to the NixOS service loopback URL when enabled there.
-        For a value spelled `http://127.0.0.1`, `http://localhost` or
+        Only for a value spelled `http://127.0.0.1`, `http://localhost` or
         `http://[::1]` (lower case), with or without a port and with or
-        without a trailing slash, the generated
-        `haystack` wrapper passes `--allow-http`, which the CLI requires for
-        an `http:` URL. An explicit `--url` or a runtime `HAYSTACK_URL` that
-        is not this string gets no flag from the wrapper: the caller passes
-        `--allow-http` as before.
+        without a trailing slash, does the generated `haystack` wrapper pass
+        `--allow-http`, which the CLI requires for an `http:` URL.
       '';
     };
     tokenFile = lib.mkOption {
