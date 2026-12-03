@@ -5,8 +5,10 @@ import { bySubject, loadResults } from './results.mjs';
 /** "I" counts in upper case only ("i.e."), "us" in lower case only ("US"); the rest in either case. */
 const FIRST = [/\bI(?:'m|'ve|'ll|'d)?\b/, /\b(?:me|my|mine|myself|we|our|ours|ourselves)\b/i, /\bus\b/];
 const SECOND = /\b(?:you|your|yours|yourself|yourselves)\b/i;
+/** "thank you" names nobody as a reader would be confused about, and "thank-you" is an adjective (a scenario is about a thank-you card). */
+const THANKS = /\bthank[- ]you\b/gi;
 export const firstPerson = text => FIRST.some(pattern => pattern.test(text));
-export const secondPerson = text => SECOND.test(text);
+export const secondPerson = text => SECOND.test(text.replace(THANKS, 'thanks'));
 const NAMES = { agent: /\bthe agent\b/i, user: /\bthe user\b/i, owner: /\b(?:the|an?) owner\b|\bowner(?:'s)? decision\b/i };
 const TEXT_ARGUMENTS = ['objective', 'progress', 'eta', 'rule', 'scope', 'reason'];
 const strings = values => values.filter(value => typeof value === 'string' && value !== '');
