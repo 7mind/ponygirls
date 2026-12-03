@@ -24,7 +24,7 @@ import { BackendRegistry, registerBackendHost } from "./src/backends.ts";
 import { GoverningModels } from "./src/parent-models.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
-import { CLOSED_AGENT, DELEGATION_GUIDELINES, OPEN_AGENT_CAP, READ_DESCRIPTION, THINKING_LEVEL_NOTE, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
+import { CLOSED_AGENT, DELEGATION_GUIDELINES, READ_DESCRIPTION, THINKING_LEVEL_NOTE, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
 import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, agentPaneRows, agentsBadge, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
@@ -417,14 +417,15 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "spawn_agent",
       label: "Spawn subagent",
-      description: `Start a subagent on a task and return at once, without waiting for it: join it with wait_agent. A worktree writer's changes stay in its workdir until you bring them over (e.g. git -C <workdir> diff). It inherits your model unless \`model\` names an allowlisted one. ${OPEN_AGENT_CAP} Optional gate requires unanimous reviewer validation (single model or panel), with deterministic checks for writers. Alternatively review runs one-shot advisory reviewers without gating or automatic repairs. Both return all feedback through read_agent view=reviews.`,
+      description:
+        "Start a subagent on a task and return immediately with its agent id, path, task-run id, generation, and workdir (it does not wait for completion; use wait_agent). Includes model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed by the worker). By default (isolation worktree) a writer edits its own git worktree of your checkout; its changes stay in workdir until you bring them over (e.g. git -C <workdir> diff). repo_path selects a committed Git top-level at or below your working directory as the source for a managed worktree writer; it never edits that source in place. workspace_path instead puts the child in a git work tree you prepared and keep. isolation none edits your working directory in place. The child sees only its task text plus the skills and context files you pass. It inherits your model unless `model` names an allowlisted one. The default 48-agent cap counts open identities, including nested agents and reviewers; close_agent frees their slots without deleting history. Optional gate requires unanimous reviewer validation (single model or panel), with deterministic checks for writers. Alternatively review runs one-shot advisory reviewers without gating or automatic repairs. Both return all feedback through read_agent view=reviews.",
       promptGuidelines: [...DELEGATION_GUIDELINES.spawn_agent],
       parameters: spawnParameters<TSchema>(Type, {
         model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) })),
         gate: Type.Optional(gateParameters<TSchema>(Type)),
         review: Type.Optional(reviewParameters<TSchema>(Type)),
         repo_path: Type.Optional(Type.String({
-          description: "Worktree writers: absolute path of a committed Git top-level at or below your working directory, the source of the child's managed worktree; it is never edited in place. Not with repo_id or workspace_path",
+          description: "Absolute path of a committed Git top-level equal to or beneath your working directory, compared after resolving symlinks. Governing session and worktree writers only: selects the source of a fresh managed worktree, not an in-place workspace. Cannot combine with repo_id or workspace_path",
         })),
         workspace_path: Type.Optional(Type.String({
           description: "Absolute path of a git work tree you prepared for this child (its top-level directory, with a commit), used instead of a worktree made for it; isolation worktree only, without base_commit. It stays yours: nothing creates, resets, or removes it",
