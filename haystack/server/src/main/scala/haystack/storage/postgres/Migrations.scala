@@ -21,7 +21,8 @@ object Migrations {
   /** A migration is named by its number and words, and so is every row of the ledger that a build's start wrote.
     * Every build refuses a database whose ledger holds any other row (`unknown database migration`, below, since the
     * first Scala server): that is what retires a store. */
-  require(versions.forall(_.matches("[0-9]{4}-[a-z0-9-]+")), "invalid migration name")
+  private val Named = "[0-9]{4}-[a-z0-9-]+"
+  require(versions.forall(_.matches(Named)), "invalid migration name")
   /** The row that retires a store ([[haystack.storage.StoreRetirement]]): the one row of the ledger that is no
     * migration. Its version names the store this one was left for and the digest of what was carried there; its
     * `applied_at` is when. No migration of any build can be named so, so every build refuses the database, a later one
@@ -52,6 +53,15 @@ object Migrations {
   private[postgres] def accountsLater(c: Connection): Boolean = !AccountExportSql.current(c) && AccountVersions.exists { (table, own) =>
     Sql.rows(c,"SELECT to_regclass(?) IS NOT NULL",Seq(table))(_.getBoolean(1)).head && Sql.rows(c,s"SELECT version FROM $table")(_.getInt(1)).exists(_ > own)
   }
+  /** For what a later build retired the database, as far as the ledger tells: it holds exactly one row of the
+    * retirement's form and, besides this binary's migrations, rows named as migrations are that this binary does
+    * not have, at least one, and no row of any other form. A later build laid the database out and retired it: this
+    * binary neither starts on it nor exports it nor takes it back, and says so. A row of neither form, and a second
+    * row of the retirement's form, are of no build: such a ledger stays unknown. */
+  private[postgres] def retiredByLater(applied: Set[String]): Option[Retirement] = (applied -- versions).toList.partition(_.matches(Named)) match {
+    case (later, List(Retired(successor, content))) if later.nonEmpty => Some(Retirement(successor, content))
+    case _ => None
+  }
   /** Whether the recorded versions are of a database that is retired and that this binary does not export: an
     * earlier build laid it out and retired it. */
   private[postgres] def retiredEarlier(applied: Set[String]): Boolean = known(applied).exists(_.nonEmpty)
@@ -60,7 +70,8 @@ object Migrations {
   def standing(database: JdbcDatabase): IO[StoreStanding] = database.transaction { c =>
     def notCurrent(): Nothing = throw TransferRefused(TransferRefusal.SourceNotCurrent)
     if (!Sql.rows(c,"SELECT to_regclass('schema_migrations') IS NOT NULL")(_.getBoolean(1)).head) notCurrent()
-    val retirement = known(recorded(c)).getOrElse(notCurrent())
+    val applied = recorded(c)
+    val retirement = known(applied).getOrElse(if (retiredByLater(applied).nonEmpty) throw TransferRefused(TransferRefusal.RetiredByLater) else notCurrent())
     // A build takes back only what it can read: a retired store whose account tables a later build wrote is not this binary's.
     if (retirement.nonEmpty && accountsLater(c)) throw TransferRefused(TransferRefusal.RetiredByLater)
     StoreStanding(PostgresExport.origin(c).getOrElse(notCurrent()),retirement)
@@ -68,11 +79,17 @@ object Migrations {
   /** Why a start refuses a ledger that holds `unknown` besides this binary's migrations. A store the migration tool
     * retired is told as that, with the row's time read from the ledger once more; every other row as a build always
     * told it. */
-  private def refusal(c: Connection, unknown: Set[String]): Fault = unknown.toList match {
-    case List(text @ Retired(successor, _)) =>
-      val at = Sql.rows(c,"SELECT applied_at FROM schema_migrations WHERE version=?",Seq(text))(_.getTimestamp(1).toInstant).head
-      Fault("config",s"the store was migrated to $successor at ${at.truncatedTo(ChronoUnit.SECONDS)} and retired: start the server on that store, or go back with revert-store")
-    case _ => Fault("config","unknown database migration")
+  private def refusal(c: Connection, unknown: Set[String]): Fault = {
+    def at(row: String): String = Sql.rows(c,"SELECT applied_at FROM schema_migrations WHERE version=?",Seq(row))(_.getTimestamp(1).toInstant).head.truncatedTo(ChronoUnit.SECONDS).toString
+    unknown.toList match {
+      case List(text @ Retired(successor, _)) =>
+        Fault("config",s"the store was migrated to $successor at ${at(text)} and retired: start the server on that store, or go back with revert-store")
+      // Retired by a later build ([[retiredByLater]]): told as that, with the row's time and the build to use.
+      case rows => retiredByLater(unknown ++ versions).flatMap(_ => rows.collectFirst { case text @ Retired(successor, _) => successor -> at(text) }) match {
+        case Some((successor, time)) => Fault("config",s"the store was migrated to $successor at $time and retired by a later build of this server than this binary: use that build or a later one")
+        case None => Fault("config","unknown database migration")
+      }
+    }
   }
   private def recorded(c: Connection): Set[String] = Sql.rows(c,"SELECT version FROM schema_migrations")(_.getString(1)).toSet
   /** Retires the database for `retirement.successor`: the one row, in one transaction under the schema lock a start
@@ -98,13 +115,14 @@ object Migrations {
     * [[standing]], since this binary's start would refuse the database it took back. */
   def restore(database: JdbcDatabase, retirement: Retirement): IO[Unit] = IO(row(retirement)).flatMap(text => database.transaction { c =>
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
-    known(recorded(c)) match {
+    val applied = recorded(c)
+    known(applied) match {
       case Some(Some(held)) if held == retirement =>
         if (accountsLater(c)) throw TransferRefused(TransferRefusal.RetiredByLater)
         Sql.update(c,"DELETE FROM schema_migrations WHERE version=?",text)
       case Some(None) => ()
       case Some(Some(_)) => throw TransferRefused(TransferRefusal.SourceRetired)
-      case None => throw TransferRefused(TransferRefusal.SourceNotCurrent)
+      case None => throw TransferRefused(if (retiredByLater(applied).nonEmpty) TransferRefusal.RetiredByLater else TransferRefusal.SourceNotCurrent)
     }
     ()
   })

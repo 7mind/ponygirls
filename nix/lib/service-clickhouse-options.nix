@@ -55,6 +55,9 @@ let
       if reference != null then ipv6 (builtins.head reference) && portOf reference 3
       else named != null && builtins.match "(${ipv4}|${hostname})" (builtins.head named) != null && portOf named 2);
   runtimePath = path: lib.hasPrefix "/" path && path != builtins.storeDir && !(lib.hasPrefix "${builtins.storeDir}/" path);
+  managedKey = prefix: unit:
+    if unit == null || !(lib.hasPrefix prefix unit && lib.hasSuffix ".service" unit) then null
+    else lib.removeSuffix ".service" (lib.removePrefix prefix unit);
 in
 rec {
   inherit postgresql clickhouse;
@@ -116,6 +119,12 @@ rec {
   readiness = cfg:
     let section = if selected cfg then cfg.clickhouse else cfg.database;
     in lib.optional (section != null && section.readinessUnit != null) section.readinessUnit;
+  # Both stores' readiness units, PostgreSQL's first, for what reads both sections (the migration between the stores).
+  bothReadiness = cfg: lib.concatMap (section: lib.optional (section != null && section.readinessUnit != null) section.readinessUnit) [ cfg.database cfg.clickhouse ];
+  # The key of the managed provider that a readiness unit names (ponygirls.servicePostgres, ponygirls.serviceClickhouse),
+  # or null for a unit of another name.
+  postgresqlKey = unit: managedKey "ponygirls-database-" unit;
+  clickhouseKey = unit: managedKey "ponygirls-clickhouse-database-" unit;
   url = {
     admits = urlAdmitted;
     message = context: "${context}: clickhouse.url must be http://HOST[:PORT] or https://HOST[:PORT] (a host name or an address, a port from 1 to ${toString maxPort}) without user information, path, query or fragment: the password comes from clickhouse.passwordFile, never from the URL.";
@@ -140,6 +149,135 @@ rec {
       message = "${context}: clickhouse.passwordFile must be an absolute runtime path outside the Nix store, never a password.";
     }
   ];
+  # The migration between the stores and the way back as units of the service's module (Haystack: `haystack-server
+  # migrate-store` and `revert-store`, haystack/server/README.md, "Migrating a PostgreSQL store to ClickHouse").
+  # `transfers`: those units by what follows the service's name in theirs: the command, what stands after the
+  # configuration file on its command line, how a refusal names the run, the unit's description, and whether the run
+  # needs the ClickHouse side. The word `--target-unreachable` is given by starting the unit that has it, and by
+  # nothing else.
+  transfers = {
+    migrate-store = { command = "migrate-store"; options = [ ]; run = "the migration"; needsTarget = true; summary = "store migration from PostgreSQL to ClickHouse"; };
+    revert-store = { command = "revert-store"; options = [ ]; run = "going back"; needsTarget = true; summary = "return from ClickHouse to the PostgreSQL store it was migrated from"; };
+    revert-store-target-unreachable = {
+      command = "revert-store"; options = [ "--target-unreachable" ]; run = "going back"; needsTarget = false;
+      summary = "return to the PostgreSQL store it was migrated from, also without the ClickHouse server (--target-unreachable)";
+    };
+  };
+  # The readiness units such a unit is ordered after and brings up if they are down: both stores', PostgreSQL's
+  # first. The unit that is named for an unreachable target has PostgreSQL's alone: it neither starts nor waits for
+  # anything of the ClickHouse side, whose readiness unit can take long to give up or never does (the managed
+  # provider's key unit has 180 s, and it is ordered after a server unit whose start has no bound of time and is
+  # tried again every 5 s). The command's own wait for the server (`clickhouse.startWaitMs`) is then the only one.
+  transferReadiness = name: cfg: if transfers.${name}.needsTarget then bothReadiness cfg
+    else lib.optional (cfg.database != null && cfg.database.readinessUnit != null) cfg.database.readinessUnit;
+  # `unit`: one of those units by its name in `transfers`, as the module family names it (a function); `server`: the
+  # service's own unit.
+  migrateStoreOptions = { unit, server }: {
+    enable = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Create the units of the migration between the stores and of the way back, which run `migrate-store` and
+        `revert-store` on the service's configuration file as the service's user, with both stores' passwords. Both
+        options must be given (`database`, `clickhouse`); `storage` may select either. Only an operator starts them:
+        no target wants them, an activation neither starts nor restarts them, and the option changes neither
+        `storage` nor the store ${server} serves on. Each ends with its command's exit status, and the command's
+        lines are in its journal.
+
+        ${unit "migrate-store"} carries everything primary of the PostgreSQL store (`database`) into the ClickHouse
+        database (`clickhouse`), which must hold nothing. Started again after a failure it goes on where the run
+        stopped, and on a completed target it ends `target-complete`. A run that verified its copy writes one row
+        into PostgreSQL's ledger of schema migrations, which retires that store, before it completes the target:
+        from then on `migrate` and `serve` on PostgreSQL end with a line that names the ClickHouse store and
+        `revert-store`, so at an activation or a boot of a generation with `storage = "postgresql"` the unit that
+        runs `migrate` before ${server} fails, and ${server} is not started. Nothing else of PostgreSQL is changed.
+
+        ${unit "revert-store"} goes back: it marks the ClickHouse store as left for PostgreSQL, so that no server
+        starts on it again, and then removes exactly that row; PostgreSQL starts again as it was when it was
+        migrated. It carries nothing: what was written on ClickHouse since the migration is not on PostgreSQL.
+        ${unit "revert-store-target-unreachable"} is the same command with `--target-unreachable`, for a ClickHouse
+        server that is lost or cannot be reached: it goes on without the target, which then has to be emptied before
+        it is ever started. The word is given by starting that unit and by nothing else. That unit is ordered after
+        PostgreSQL's readiness unit alone: it neither starts nor waits for anything of the ClickHouse side, which
+        the other two bring up and wait for.
+
+        None of the three runs beside ${server}. A start of one is refused while ${server} runs or waits for an
+        automatic restart, and ${server} is not started while one of them runs: a start by hand or by an activation
+        is refused, an automatic restart is skipped. Of two starts asked for together one is refused or skipped (in
+        the check's run the migration ran and the server was skipped); a
+        server whose start was skipped stays down until it is started. (The server's unit has a runtime directory
+        and the three have one between them; each side tests the other's, the server's is kept over its restarts,
+        and each of the three also asks the service manager for the server's state before its command.) No two of
+        the three run beside each other either: a start of one while another runs is refused, and of two asked for
+        together at most one runs (they share the directory, which the one that ended first would take from under
+        the other: each asserts that it is absent, asks the service manager that the other two are stopped, and
+        then looks that the directory stands).
+
+        The procedure is the operator's: (a) deploy this option with both sections, `storage` still "postgresql";
+        (b) stop ${server}, start ${unit "migrate-store"} and read its result; (c) deploy `storage = "clickhouse"`.
+        After a completed run ${server} does not start on PostgreSQL any more, by hand, at a boot or by a generation
+        that selects it: go on to (c), or go back. To go back: stop ${server}, start ${unit "revert-store"} and read
+        its three lines, then deploy `storage = "postgresql"`. haystack/server/README.md ("Through the Nix modules")
+        says what each step's failure leaves.
+      '';
+    };
+  };
+  # What each of those units runs before its command (ExecStartPre), with the place of the mark the three share as
+  # its argument. It asks the service manager for the state of the server's unit and refuses unless that unit is
+  # stopped. The manager's answer covers what a mark in a directory cannot: a server that waits for its automatic
+  # restart or is being started (`activating`), one that runs without its mark, and a start of both units at once
+  # (the unit's own mark exists before this runs, and the server's unit is `activating` from the moment its start is
+  # taken up: one of the two sees the other). A manager that cannot be asked refuses too.
+  # Then the other two units of `transfers`. The three have one mark, which systemd removes whenever one of them has
+  # ended: two of them up together, and the one that ends first takes the mark from under the other, which the
+  # server's unit then no longer sees. A start while another runs is refused by the unit's assertion on the mark,
+  # before anything of the unit exists. Of starts taken up in the same moment each finds the mark absent: here each
+  # asks that the others are stopped, and one that passes (every other has ended, and with its end the mark was
+  # removed, if it was there) looks that the mark stands: it is then its own, made after the others ended, and
+  # nothing takes it away while the unit runs.
+  # `systemctl` is the command for the units' manager, `name` the unit's name in `transfers`, `unit` a function from
+  # such a name to the unit, `server` the server's unit.
+  transferCheck = { pkgs, systemctl, name, server, unit }:
+    let transfer = transfers.${name};
+    in pkgs.writeShellScript "${name}-while-the-server-is-stopped" ''
+      state="$(${systemctl} show -P ActiveState ${server})" || state=unknown
+      case "$state" in inactive | failed) ;; *)
+        echo "${transfer.command} refused: ${server} is $state, and ${transfer.run} runs only while the server's unit is stopped (inactive or failed)" >&2
+        exit 1 ;;
+      esac
+      for other in ${lib.concatMapStringsSep " " unit (lib.remove name (builtins.attrNames transfers))}; do
+        state="$(${systemctl} show -P ActiveState "$other")" || state=unknown
+        case "$state" in inactive | failed) ;; *)
+          echo "${transfer.command} refused: $other is $state, and the units of migrate-store and revert-store never run beside each other" >&2
+          exit 1 ;;
+        esac
+      done
+      if [ ! -d "$1" ]; then
+        echo "${transfer.command} refused: the mark $1 was taken away by the end of another of those units: start this unit again" >&2
+        exit 1
+      fi
+    '';
+  # `cfg` holds `migrateStore`, `database` and `clickhouse`.
+  migrateStoreAssertions = context: cfg: [
+    {
+      assertion = !cfg.migrateStore.enable || (cfg.database != null && cfg.clickhouse != null);
+      message = "${context}: migrateStore.enable requires both stores' options, database (the PostgreSQL store that is carried) and clickhouse (the ClickHouse database that takes it): migrate-store reads both sections of the configuration.";
+    }
+  ];
+  # A managed key is one service's, under both providers: a `clickhouse` section that names the key another service's
+  # own store section names would give this service, and its migration, a database provisioned for the other.
+  # `others`: a service's name to the readiness unit its store section names (null when it names none).
+  ownKeyAssertions = context: cfg: others:
+    let
+      key = if cfg.clickhouse == null then null else clickhouseKey cfg.clickhouse.readinessUnit;
+      keyOf = unit: let named = [ (postgresqlKey unit) (clickhouseKey unit) ]; in lib.findFirst (found: found != null) null named;
+      owners = builtins.attrNames (lib.filterAttrs (_: unit: key != null && keyOf unit == key) others);
+    in [
+      {
+        assertion = owners == [ ];
+        message = "${context}: clickhouse.readinessUnit names the managed ClickHouse key \"${toString key}\", the key of ${lib.concatStringsSep " and " owners} (whose store section names the same key): a key is one service's under both providers, and this service, and its migrate-store, would be given a database provisioned for another. Give it a key of its own (ponygirls.serviceClickhouse.databases.<key>).";
+      }
+    ];
   # The members a service's configuration gains, as haystack.Config reads them: `storage` and the section `clickhouse`
   # (the endpoint's members, the optional ones only when set, and no other: the server refuses a member it does not
   # know). Nothing while PostgreSQL is selected and no `clickhouse` is given, so that such a configuration is rendered
