@@ -1408,7 +1408,7 @@ is merged.
 - **2.5, what a claim ends on its way.** A job that becomes endable after the claim's read (its lease ends between
   the claim's units) is ended superseded with the take, in the take's block, or by a later claim when the take
   fails; PostgreSQL ends it in a unit of its own. The port's sentence is reworded to state the guarantee and not the
-  unit (A2-2; the wording is recorded here with its merge).
+  unit (A2-2; the wording is in "From A2-2" below).
 - **2.5, no claim ends `Contended` on this store**: no unit holds a job against another; between engines the second
   is refused `conflict-with-writer` and is made again.
 - **Until A5:** every owner's indexing is the configuration's default in epoch 0; `bulkWork(job)` is
@@ -1419,8 +1419,8 @@ is merged.
 - **The suites' bounds.** A contract case's bound is a value of the leg (Q323: 5 minutes on ClickHouse). One case
   has a bound of its own there (Q328): `ClaimOrderLargeContract` "T11 (25 Nov restart), flag off…", 20 minutes. **That
   case is limited by its own leases, not by the bound**: its first assertion fails once its 700 claims take longer
-  than the 300 s those leases last (about 123 s at 176 ms a claim, a margin of about 2.4), so a failure of it under
-  load is to be diagnosed as load first.
+  than the 300 s those leases last (derived here as about 123 s; **measured by A2-2 as 151.7 s, a margin of about
+  2.0: see "From A2-2" below**), so a failure of it under load is to be diagnosed as load first.
 - **Row A2 of section 7, as built.** 25 suites and 164 cases on the leg. Ten contracts gained a leg. Waiting, by
   part: Publications 78 registrations, Accounts 45, Find 6, Context 4. The seven worker contracts of the row
   (`TransientRecordContract`, `ProviderHoldContract`, `ProviderBackoffContract`, `ProviderCoolDownContract`,
@@ -1441,3 +1441,25 @@ is merged.
 - **Found, not changed:** a claim's statement evaluates the queue's index once more than before the narrowed read
   (the subquery of its third condition); no difference beyond the host's noise was measured (168, 213, 176 ms at
   loads of 51 to 89). One pass with a window function would spare it.
+
+**From A2-2 (the five advisories of A2's review, merged 2026-12-03).** Where "From A2" above differs, this holds.
+
+- **2.5, what a claim ends on its way, as the port now says it** (`JobClaims`, "What it ends on its way"; record of
+  ports 10.8): "A job that is such when the claim begins is ended before the claim's take and stays ended whatever
+  becomes of the take. One that becomes such only while the claim is under way (its lease ends, or its source's head
+  moves on, after the claim began) is ended by this claim or left to a later one: a store may end it in the unit of
+  the claim's take, where a claim that fails has not ended it." On this store: a unit of its own where the claim's
+  read found a job to end, then the take's unit; a job endable only after the claim's last read before the take ends
+  in the take's block, or by a later claim when that unit fails. PostgreSQL commits its supersession before the
+  take's transaction and leaves a job that becomes endable later to a later claim. Until it is ended, such a job is
+  the same to a caller on both stores.
+- **A start that ends older unfinished jobs clears the stage of a last failure**, as PostgreSQL does
+  (`010_index_checkpoints.sql` at every start): on this store and in the in-memory archive, with a case of
+  `ArchiveLifecycleContract` on three legs. (The first form kept the stage: `(Failed, superseded-revision,
+  Some(Embedding))` where PostgreSQL has `None`.)
+- **The T11 case, measured** (replacing the derived figure above): its queue takes 80.8 s and its 700 claims 151.7 s
+  (217 ms a claim) of the case's 237 s, at a load of 35 to 61. The claims must end within the 300 s their leases
+  last, so **the margin is about 2.0 when the case runs alone and less inside the lane**; the 20 minutes of Q328 are
+  not what limits it.
+- `ClickHouseClaimRuleTest` keeps the leg's 5 minutes (its two cases take about a minute each). The job rows of the
+  README's cost table state their load (95).
