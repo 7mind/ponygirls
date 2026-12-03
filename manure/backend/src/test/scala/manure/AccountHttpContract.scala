@@ -1032,11 +1032,12 @@ final class AccountHttpPostgresSuite extends AccountHttpContract(true):
         onRead <- count(on,withCookie(request(Method.GET,Root),onCookie))
         _ <- IO {
           // A declared sign-in sends the statements of its two transactions. The one that ends for want of its password's
-          // verification sends 4 (the reset of its connection, the metadata lock, the reads of the fingerprints and of the
-          // imperative users) and is rolled back; the one that commits sends those and the owner lock, the read of the
-          // owner's fingerprint and the session's INSERT.
+          // verification sends 3 (the reset of its connection, the metadata lock and the read of the imperative users: it
+          // holds no derivation and does not reconcile, owner decision Q304) and is rolled back; the one that commits sends
+          // 7: those, the read of the fingerprints before the read of the imperative users, the owner lock, the read of
+          // the owner's fingerprint and the session's INSERT.
           assertEquals((Vector(declaredLogin,read,issue,revoke,whoamiBearer,whoamiCookie,indexing,indexingSet,logout),Vector(onDeclaredLogin,profile,onRead)),
-            (Vector((200,11),(200,7),(200,17),(200,20),(200,10),(200,12),(200,13),(200,17),(200,20)),Vector((200,11),(200,12),(200,7))))
+            (Vector((200,10),(200,7),(200,17),(200,20),(200,10),(200,12),(200,13),(200,17),(200,20)),Vector((200,10),(200,12),(200,7))))
         }
       yield ()
     }}

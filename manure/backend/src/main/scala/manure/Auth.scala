@@ -94,6 +94,9 @@ final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig]):
     val snapshot = accountUsers
     tx.reconcile(snapshot)
     tx.directory(imperative,declared(snapshot))
+  /** The merged directory as the files and the store give it now, without the reconciliation: what names the hash a
+    * declared sign-in is checked against, and nothing a credential is judged by (owner decision Q304). */
+  def named(tx: AuthTxn): Vector[AccountUser] = tx.directory(imperative,declared(accountUsers))
   def identity(credential: AccountCredential): Identity =
     Identity(credential.userId,credential.userType,credential.tokenId,credential.digest)
   def bearer(tx: AuthTxn,secret: String): Option[Identity] =
@@ -239,10 +242,16 @@ final class Accounts(metadata: Metadata,auth: Auth):
   /** One transaction per unit of the sign-in (`PasswordDerivations.deriving`). The first names the hash to check, of the
     * user the login selects in the directory it reads or the dummy hash, and ends `DerivationRequired`, which rolls it
     * back; the password is then verified with no transaction open; the next one finds the result made for exactly that
-    * hash and decides, on the directory and the sessions as they are then, and it alone commits. */
+    * hash and decides, on the directory and the sessions as they are then, and it alone commits.
+    *
+    * The unit that holds no derivation does not reconcile the declared directory (owner decision Q304): it reads what
+    * names the hash and nothing else ([[Auth.named]]), and decides nothing, since a sign-in without a derivation ends
+    * `DerivationRequired` or is refused for its form before any lock and any write. Every unit that holds a derivation
+    * reconciles first, as every other unit of the accounts does: the one that decides, and one before it that asks for a
+    * second derivation (the hash was replaced under the sign-in) and is rolled back. */
   private def signIn(login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] = derivations.deriving { derived =>
     metadata.transaction { tx =>
-      val users = auth.current(tx.accounts)
+      val users = if derived.isEmpty then auth.named(tx.accounts) else auth.current(tx.accounts)
       val result = tx.accounts.loginReplacing(users,login,password,derived,previous)
       result.replaced.foreach(prior => tx.revokeCredential(prior.userId,prior.tokenId))
       (users.find(_.id == result.session.credential.userId).getOrElse(throw DomainError("unavailable")),result.session)
