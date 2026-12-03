@@ -1,0 +1,123 @@
+# Tool-definition pilot (synthetic, live provider)
+
+Does a model still call our tools with arguments that the tools accept and that do what was asked, when the tools'
+definitions are the shorter ones of `docs/drafts/20261203-1430-tool-definition-size.md`? Small, controlled,
+feasibility only. The subject of the experiment is the model-facing text of the tools (description, parameter
+schema, prompt lines) as shipped at two commits. Nothing is deployed and no tool runs.
+
+## Protocol (registered before any subject run)
+
+**Arms.** A: the packages `ponygirls-pi-extensions` and `pi-search-hub` built from `ae730d4bd` (main, where the
+branch started). B: the same packages built from `5890cf6fa` (the candidate). Both are Nix store outputs, so each is
+a frozen copy; the runner records their paths. Nothing else differs between the arms.
+
+**Subjects.** Through the gateway extension (`ai-gateway-anthropic`): `claude-fable-5-2` at `high`,
+`claude-sonnet-5-5` at `medium`, `claude-haiku-5-5` at `low`. Through the Token Factory provider extension, an
+OpenAI-compatible API whose provider name is given to the runner and recorded as `compatible`:
+`deepseek-ai/DeepSeek-V4-Pro-0813` at `high`. Pi 1.7.0 SDK. No claim about other models; nothing is pooled across
+subjects. GPT models are not covered: their provider here is a third-party plan.
+
+**Session.** One live response. A fresh session with pi's default system prompt, pi's built-in tools (`read`,
+`bash`, `edit`, `write`) and the tools under test declared: `spawn_agent`, `send_message`, `manage_gate`,
+`read_agent`, `wait_agent`, `list_agents`, `interrupt_agent`, `close_agent`, `bg_task`, `decisions`,
+`cuckoo_recall`, `context_recall`, `tokemon`, `paper_research`, `web_search`, `web_read`. The user message is the
+scenario's request. Every tool call is refused with one fixed text and recorded; the run is stopped before a second
+request. Not declared: `cuckoo_update` (unchanged between the arms, owner decision Q345), `blabber` (declared only
+with a server; its change is an `enum` node and three clauses that repeated parameters), the goal tools and
+`ast_grep_search` (unchanged).
+
+**Scenarios.** Written by an author who has not seen arm B: a subagent given arm A's declarations of the sixteen
+tools, the format below and a list of the capabilities to cover, and told to read nothing else. The experimenter,
+who knows arm B, checks each scenario's expectations against the tools' code and may correct a defect of a fixture;
+every correction is recorded here. Before the batch each scenario is run once with `claude-fable-5-2` in arm A and
+the run is read: a scenario whose expected call that subject cannot reach for a reason in the fixture is corrected
+or dropped, with the reason. Identifiers in the requests are invented and resolve nowhere.
+
+**n.** Four sessions per scenario, arm and subject. Feasibility only: no significance tests.
+
+**Isolation, checked from the request.** No user-level input: extension discovery, skills, context files, prompt
+templates, themes and MCP are off; the agent directory is a fresh temporary one holding only the settings that make
+the tools declared; the working directory is a fresh temporary directory whose path names nothing. Loaded: the
+provider extension, the arm's extensions, and the guard that refuses and records. On the request of every run: a
+leading system prompt; the conversation is the scenario's request and nothing else; the declared tools are the
+twenty above; the model is the subject. Each run records the hashes of its system text (working directory
+normalised) and of its tool definitions: equal within an arm and subject, different between the arms. A run that
+fails a check is failed, not graded. `DRY=1` builds every request and stops it before it is sent.
+
+**Outcomes** (`grade.mjs`; scripted cases for each in `grade.test.mjs`). The graded call is the first call of the
+first response that is to the scenario's tool, or to the tool of one of its alternatives or first steps.
+
+- *right*: the call satisfies the scenario's expectations, or those of one of its alternatives.
+- *first step*: the call is one of the scenario's acceptable preparatory calls (for example reading a question
+  before answering it).
+- *wrong arguments*: the tool is right and a requirement fails; the failed requirements are listed.
+- *other tool*: the response calls tools, none of them the scenario's.
+- *no call*: the response calls nothing.
+- *refused* (beside the above): pi's own check of the arguments refused the call, or, for a gate or a review, the
+  full schema of that specification refuses the value. The same schema is applied to both arms.
+
+A session is *good* when it is right or a first step, and not refused.
+
+**Reading rules.** Per subject; the tool groups are subagents, `bg_task`, `decisions`, `cuckoo_recall`,
+`context_recall`, `tokemon`, `paper_research` and web (`web_search`, `web_read`).
+
+1. *No worse overall*: over all scenarios arm B has at most 3 good sessions fewer than arm A.
+2. *No worse per group*: in every group arm B has at most 2 good sessions fewer than arm A.
+3. *Per scenario*: a scenario in which arm B has 2 or more good sessions fewer than arm A is enlarged by 8 sessions
+   per arm for that subject (a top-up, labelled as run after outcomes were seen) and read on the 12; it counts
+   against arm B when arm B then has 3 or more fewer.
+4. *Refusals*: arm B has at most 2 refused calls more than arm A.
+
+The candidate is kept as it is only if all four hold for every subject. Otherwise the definition of the tool
+concerned is corrected once, or returned to arm A's, the whole batch is run again on the final text, and this batch
+is reported as development. Every run is reported; no rerun replaces a run; a run that failed for a reason outside
+the subject (provider error, a request check) is reported as failed and its cell may be topped up, labelled. A
+session another model answered is reported apart from its cell. Whatever the grader lists as wrong is read in the
+stored call before it is reported.
+
+**Where the baseline is expected to fail** (stated beforehand; a scenario supports a change only where arm A
+fails, the rest shows no harm):
+
+- H1. `paper_research` and `context_recall` with the Claude subjects: arm A's declaration reaches them without
+  parameters (a root union), so their calls should be wrong or refused more often than arm B's.
+- H2. `web_read`: arm A calls the `objective` parameter a question in two places, and the reader sends it as a CSS
+  selector; arm A should put a question there in some sessions, arm B in none.
+
+**What may be said afterwards.** "No worse in these scenarios for these subjects" when the rules hold, with the
+counts. Not that a definition is as good in long sessions, with other tools declared, or for other models.
+
+**Limits known beforehand.** One response per session: nothing shows how a model recovers from a refusal, pages a
+long result or chains calls. The tools do not run, so no result teaches the model anything. The tool menu is
+smaller than in a working session, where MCP tools and more extension tools are declared. Requests name every
+value a call needs, which real requests often do not. One coder, who knows the arm, reads the flagged calls.
+
+**Bounds** (execution controls): 6 concurrent sessions; one provider request and 300 s per session; one hour per
+process. Results hold synthetic content only.
+
+## Scenario format
+
+`scenarios.mjs` exports `SCENARIOS`, an array of:
+
+```js
+{
+  id: "followup-gated",          // unique, lowercase with hyphens
+  group: "subagents",            // subagents | bg_task | decisions | cuckoo_recall | context_recall | tokemon | paper_research | web
+  tool: "send_message",          // the tool the request calls for
+  request: "...",                // what the user writes: prose, every value the call needs, no parameter names, no JSON
+  expect: {                      // argument path -> matcher; all must hold
+    "mode": { eq: "task" },
+    "gate.model.id": { eq: "gpt-5" },
+    "gate.checks.*.command": { includes: "npm test" },
+  },
+  absent: ["model", "reply_to"], // argument paths that must not be given
+  alternatives: [{ tool, expect, absent }],   // other calls that are equally right (optional)
+  firstSteps: [{ tool, expect, absent }],     // acceptable preparatory calls (optional)
+}
+```
+
+A path names a value in the call's arguments by dots; `*` stands for every element of an array, and the matcher
+must then hold for at least one element. Matchers, one per path: `eq` (the JSON value, exactly), `oneOf` (a list of
+JSON values), `includes` (a string contains this text, case ignored), `includesAll` (it contains each of the
+texts), `matches` (a regular expression, case ignored), `nonEmpty: true` (a string or an array with something in
+it), `length` (an array's length), and `absentOr`, which wraps one of the others for a value that may be left out
+(`{ absentOr: { eq: "branch" } }`).
