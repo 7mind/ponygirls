@@ -1543,6 +1543,41 @@ layout end a start `code=internal` unless the owner has them named; 4.3's 3 % fo
 `purgeAll`, the semantic suite (S2-B3); the reads in few statements (S2-B4); the native lanes, the module's options
 and the provider's check (S2-B6); the migration and its refusals (S2-BM).
 
+### 9.15 Follow-up of the review of S2-B5 (slice S2-B5-2, 2026-12-03)
+
+The review approved `288d2f7a2` and left four advisories; each is built as it was decided. No sentence of a port and
+no route's answer changed; nothing under `shared/` or `nix/` changed. Evidence:
+`.local/storage-ports/evidence/blabber-store-selection/followup-1/`.
+
+- **A1, the reverse isolation.** `ConfigSuite` has one case more (62): `migrate` through `Main.run` with no `storage`
+  (and with `"postgresql"`), the database away for a `startWaitMs` of 1000 and a `clickhouse` section beside it ends
+  with PostgreSQL's two lines alone, as without the section; at an address where the case listens nobody connects.
+  Mutation, reverted: `Main` waiting for the file's `clickhouse` section on a PostgreSQL start fails it
+  (`clickhouse-unreachable` in place of `jdbc-08001`). Its limit: without a server it cannot show what a start does
+  after PostgreSQL has answered.
+- **A2, account rows and an index of another layout.** Reproduced first: the layout case of `ClickHouseMainSuite`
+  gained two arrangements (its one existing arrangement and assertions as they were), each a database with the row
+  `account.layout`, or `retrieval.layout` of the namespace, under another number, and ended `blabber failure
+  stage=migrate code=internal error=AccountFailure|RetrievalError message="unexpected failure"`. Then the mapping, on
+  the ClickHouse branch of `Main`'s `opened` alone: `code=config error=ConfigFault message="the account rows are of
+  another layout"` and `… "the index is of another layout"`, nothing written. Haystack in the same two states, read
+  in its `Main.known` and its storage's `migrate` and not run (no case of Haystack's arranges them): `haystack
+  failure stage=migrate code=config error=AccountFailure message="config"` and `… error=RetrievalError
+  message="config"`. PostgreSQL's branch passes its storage's `migrate` as it is.
+- **A3, the README.** The two ranges are those of the kept report (`migrate` 0.11 to 0.12 s where it finds the store
+  laid out; `accounts` after the first installation measured on the store with messages only); a database's name
+  does not begin with a digit.
+- **A4, the server away under a serving process.** A seventh case of `ClickHouseMainSuite`, with the fixture's `kill`
+  and `start` (started again in the case's own `finally`): `503` `unavailable` while it is away; the reload's two
+  lines, once each; the same process serving again; the first write after the return refused once more and then
+  stored. The README's sentences are of that case or marked as read.
+
+**Found, not changed.** While the reload of the accounts is refused a request is answered before its body is read,
+and the listener then closes the connection although the answer says `Connection: keep-alive` (seen with a raw
+socket that sends its headers first; with the JDK's client the next request on that connection ended `HTTP/1.1
+header parser received no bytes` twice). It is the listener's handling of an unread body and not the store's; a
+client has to connect again. Whether an answer given before the body should say `Connection: close` is open.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of

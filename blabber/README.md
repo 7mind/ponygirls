@@ -761,7 +761,7 @@ beside the other keys of the configuration, where a PostgreSQL deployment has `"
 (or `"storage": "postgresql"`).
 
 - `url`: the HTTP interface of the server, `http` or `https`, a host and optionally a port, nothing else.
-  `database`: a name of letters, digits and `_`, at most 64. `user`: at most 128 characters, no control character and
+  `database`: a name of letters, digits and `_`, not beginning with a digit, at most 64. `user`: at most 128 characters, no control character and
   nothing beyond U+00FF, since it travels as an HTTP header. `passwordFile`: optional (a user without a password), an
   absolute path, read for every statement; a password that cannot be the value of an HTTP header is refused when it
   is read, as an unreadable file is, and no line or failure holds it. `startWaitMs`: optional, 1 000 to 3 600 000,
@@ -797,7 +797,7 @@ are this store's. `Main`'s `StartFailure.Known` takes the engine's names from `C
 | `config`, `web-root` | as for PostgreSQL | `code=config` |
 | `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `blabber database-wait code=<code>` once and `blabber database-wait ready seconds=<n>` after a wait | at the bound `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure message="database-wait-timeout"` (the code is what the last attempt met). At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-194` a password the server refuses, `clickhouse-81` no such database (both held by `ClickHouseMainSuite`), `clickhouse-516` a user the server does not know (the engine's README). At once too, `code=credential-file error=RuntimeFailure`: the password file cannot be read |
 | `database` | the process's one engine is made (`ClickHouseEngine.resource(EngineConfig.production(endpoint))`); it sends nothing before its first statement | |
-| `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout of the chat kinds with the size of a bucket (1 024), the layout of the account kinds, the index's. A second `migrate` writes nothing | `blabber failure stage=migrate code=config error=ConfigFault message="unknown database migration"` for chat rows of another layout; `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
+| `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout of the chat kinds with the size of a bucket (1 024), the layout of the account kinds, the index's. A second `migrate` writes nothing | `blabber failure stage=migrate code=config error=ConfigFault message="unknown database migration"` for chat rows of another layout, `… message="the account rows are of another layout"` and `… message="the index is of another layout"` for those two (all three held by `ClickHouseMainSuite`); `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
 | `accounts` | the installation of the declared directory with the record of declared ids, one unit | the engine's codes; a refused declaration as on PostgreSQL |
 | `projection` | `reproject`: every retained message through the index, before the server binds (the cost is below) | the engine's codes |
 | `wiring`, `bind` | as for PostgreSQL | |
@@ -805,10 +805,36 @@ are this store's. `Main`'s `StartFailure.Known` takes the engine's names from `C
 
 So `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure
 message="database-wait-timeout"` is this store's `… code=jdbc-08001 error=JdbcFailure message="database-wait-timeout"`.
-No line carries the URL, a name, a password or a text of the server. One refusal is not named on either store: a
-failure of the account library or of the index at a start (`AccountFailure`, `RetrievalError`: on this store account
-rows of another layout) ends it `code=internal … message="unexpected failure"`, as on PostgreSQL; Haystack names
-these by their codes (Q274), and naming them here changes a line of PostgreSQL's start, which is the owner's.
+No line carries the URL, a name, a password or a text of the server. Account rows and an index of another layout are
+refused by the shared adapters with failures of their own (`AccountFailure`, `RetrievalError`), which this start
+names on the ClickHouse branch alone, as Haystack's start names them `code=config`; before, they ended
+`code=internal … message="unexpected failure"`. Every other failure of the account library or of the index at a
+start still ends so, on either store: naming those changes a line of PostgreSQL's start, which is the owner's.
+
+**While the ClickHouse server is away, and after it is back** (each sentence held by `ClickHouseMainSuite`, which
+kills and starts the suites' server under a serving process, unless it says otherwise):
+
+- Every request is answered `503` `unavailable`, and the request log says `blabber failure route=<route>
+  error=ClickHouseFailure`. The answer carries `Retry-After: 5`, the account protocol's wait (read in `Http.scala`
+  and seen in the diagnosis, not asserted).
+- The next reload of the accounts (every `authReloadMs`) meets the store away and is published as refused: the
+  server says once `blabber: accounts: configuration reload refused: ClickHouseFailure`, however many reloads
+  follow, and until a reload succeeds every account decision fails closed, so requests stay `503`.
+- **The process needs no restart.** Once the server answers again the next reload is applied (`blabber: accounts:
+  configuration reload applied`, once) and the same process serves again: a history holds what was stored before.
+- **The first write after the server's return is answered `503` once more and writes nothing** (the engine's writer
+  was registered with the server that died, and registers again); the same request sent again is stored, under the
+  next sequence and not as a replay. The case shows it for a post. A pull is a unit that may write on this store, so
+  a pull's acknowledgement can be that first write (read from the code, not shown).
+- **A connection does not survive an answer that came before the request's body was read.** While the reload is
+  refused a request is answered before its body arrives, and the listener then closes the connection although the
+  answer says `Connection: keep-alive`: a client that sends its next request on it at once meets a closed
+  connection and has to connect again. Seen with a raw socket that sends its headers first
+  (`followup-1/a4-diagnosis-split.log` in the slice's evidence); no case asserts it, and the suite's requests travel
+  on connections of their own from the kill on. Where the body arrives with the headers the connection stays open.
+  Nothing of this is the store's: by the listener's rule for an unread body it would hold for every refusal at
+  admission, on PostgreSQL too (inferred, not run).
+- What the engine's own fault does is the row `serve` above: that process ends, by itself.
 
 **What is not there yet: not for production.**
 
@@ -836,8 +862,8 @@ load is given with each figure; each start once or twice, the stages timed insid
 | `config`, `web-root` | 0.3 to 0.4 s, 7 ms | 0.4 s, 8 ms |
 | `database-wait` | 0.26 to 0.32 s | 0.30 s |
 | `database` | 0.05 to 0.08 s | 0.07 s |
-| `migrate` | 0.19 to 0.25 s where it lays the store out, 0.10 to 0.12 s where it finds it laid out | 0.18 to 0.20 s |
-| `accounts` | 0.25 to 0.34 s (the first installation), 0.12 to 0.15 s after it | 0.15 s |
+| `migrate` | 0.19 to 0.25 s where it lays the store out, 0.11 to 0.12 s where it finds it laid out | 0.18 to 0.20 s |
+| `accounts` | 0.25 to 0.34 s (the first installation on a store; a later one was measured on the store with messages only) | 0.15 s |
 | `wiring` before the projection | 0.4 to 0.5 s | 0.6 to 0.7 s |
 | `projection` | 0.07 to 0.10 s | **24.5 and 25.8 s: 12 to 13 ms a message** |
 | `bind` to `ready` | 0.4 to 0.5 s | 0.4 to 0.5 s |
@@ -961,7 +987,7 @@ pulls leave are read by every read of a room's participants.
   five minutes if the case then fits.** 1 001 posts one after another with two room lists and a read mark ("unread
   counts stop at 1000") take 116 to 141 s at loads of 53 to 140, where the design had counted 75 to 95 s. No other
   case is above 91 s. The lane as a whole is 13 to 17 minutes for those 13 suites;
-  `ClickHouseMainSuite`, the fourteenth, adds 46 to 48 s (six cases, loads of 75 to 123).
+  `ClickHouseMainSuite`, the fourteenth, adds about a minute (seven cases, 67 s at a load of 47 to 49).
 
   | The accounts' route table, where run | The fixture's read of the account rows | Load of the host | Seconds |
   |---|---|---|---|
@@ -1133,10 +1159,13 @@ starts a ClickHouse server of the pinned build on loopback ports with its data i
 afterwards; the check `blabber-clickhouse-jvm` is that lane in the sandbox. `ClickHouseMainSuite` is in it: `Main` in
 a child JVM, as deployed, from a configuration that selects ClickHouse and has no `database` section, on a database of
 the case's own (`serve` on a database that holds nothing and on the store it left, with an attach, a post and a
-history through HTTP; `check-config` and `migrate` as commands; the engine's fault under a serving process; a server
-that does not answer within `clickhouse.startWaitMs`, with a `database` section beside that is not asked; a refused
-password and a database the server does not have; chat rows of another layout). The selector's and the section's
-cases, which need no server, are `ConfigSuite`'s (the PostgreSQL lane). Inner loop on the host:
+history through HTTP; `check-config` and `migrate` as commands; the engine's fault under a serving process; the
+server killed under a serving process and started again; a server that does not answer within
+`clickhouse.startWaitMs`, with a `database` section beside that is not asked; a refused password and a database the
+server does not have; chat rows, account rows and an index of another layout). The selector's and the section's
+cases, which need no server, are `ConfigSuite`'s (the PostgreSQL lane), with the reverse isolation: a start on
+PostgreSQL that asks nothing of a `clickhouse` section beside it, as far as a case without a server shows it (the
+database away; what a start does once PostgreSQL has answered has no case with that section). Inner loop on the host:
 
 ```bash
 nix develop .#backend --command bash blabber/scripts/test-clickhouse.sh
