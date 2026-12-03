@@ -2297,13 +2297,13 @@ store's code and gives the worker no job.
 
 | Double | Its `claim` | Why |
 |---|---|---|
-| `FailingStore` (the contract's) | the inner store's call, failed as a unit that makes `IndexCall.Claim` is and counted among those units: refused, the inner store is not asked; after a commit, the inner call has ended and the caller is told the failure | it exists to fail units; the worker's cases that fail a claim arm it, and the claim they fail is the store's call now. A refusal cannot fall inside a unit of a call whose units are the inner store's own |
+| `FailingStore` (the contract's) | failed as a unit that makes `IndexCall.Claim` is and counted among those units: refused, a unit of the inner store that claims and is then refused inside it (13.11); after a commit, the inner store's own call has ended and the caller is told the failure | it exists to fail units; the worker's cases that fail a claim arm it, and the claim they fail is the store's call now. Refused inside the inner store's unit, the case holds that the store keeps nothing of the claim |
 | the worker cases' counting store (`IndexingWorkerTest.counted`) | the inner store's call, in progress from before it begins until it has ended | it counts units in progress, so that no embedding call is made inside one; the poll is counted as one |
 | the recording store of the worker's new case | the inner store's call, recorded as `claim` with its lease and instant | it exists to tell the store's own claim from a unit that the worker opens |
 | `ClickHouseRetrievalSuite`'s racing store | the inner store's call | its race is armed by an embedding call, which no claim follows before the acceptance |
 | Manure's `MemoryMetadata.indexing` | its own unit with a claim | as the unit |
 | Haystack's `HeldIndex` (`HttpAuthorityLifetimeTest`) | its own unit with a claim, which waits at the barrier as every unit of it | as the unit |
-| Haystack's failing storage (`FailingStorage`) | the inner store's call under the armed failure of the index's unit operation, by `StoreFailures.call`: refused, the store is not asked | it exists to fail operations; a claim is a unit of the index to a case that arms one |
+| Haystack's failing storage (`FailingStorage`) | under the armed failure of the index's unit operation: refused, a unit of the store that claims and then fails inside the store (13.11); otherwise the store's own call | it exists to fail operations; a claim is a unit of the index to a case that arms one |
 | Haystack's counted index (`TestSupport.counted`) | the inner store's call, counted as one call of a member of the storage | it counts calls at the ports |
 
 ### 13.4 The contract's parameter, and the cases
@@ -2440,6 +2440,11 @@ Seven, each applied to a copy of the slice's tree at `501a9dedb`, run against th
 - **An instant that 64 bits of microseconds do not hold** is `invalid` on ClickHouse in an index with a profile,
   for a claim in a unit as before and for the look; `RetrievalUnit.claim` states no bound of `now`, and the other
   two stores were not asked.
+- **Two sentences of Haystack still say that each poll of its worker is a unit in the queue of units that write**,
+  also one that finds no job: `haystack/server/README.md` (line 422 at `07201f463`) and the Scaladoc of
+  `haystack/server/src/main/scala/haystack/storage/clickhouse/ClickHouseStorage.scala` (line 41). Since this slice
+  the worker polls by `background.claim`, which on ClickHouse is a look outside that queue and a unit only for a job
+  found due. The slice changes nothing of a service but test doubles: both are to be amended by Haystack's next slice.
 - **The unchanged case "caller-owned page limits above 100 …" took 72.7 s on ClickHouse** in the slice's complete
   run, at a load of 41 to 65, where its declared bound's note says 41 to 47 s on a quiet host. Its claims are made
   in units of the caller as before (`publishAll`); the bound is 5 minutes.
@@ -2500,3 +2505,16 @@ statements taken again, and the verification on the final commit, the Nix check 
 
 This section was written as section 12 and is 13 since the merge of the integration branch at `9fe90c41e`, where the
 section of slice G3+ keeps 12: the slice's commits before that merge name it by the earlier number.
+
+**Second round of the review (2026-12-03).** One more revision, of the same kind as the bound: the index's object
+also remembered that a unit had found the namespace laid out, and a look that had opened in a state of layout 1, asked
+to go on after `migrate` ran and a later poll found layout 2, skipped its own check, found no row of the queue at its
+state and answered None where a claim there is refused `config`. The layout is now kept with the head it was found
+at (`ClickHouseRetrieval.verifiedAt(view.head)`, with the argument there), and a unit that wrote a job's row before
+it checked leaves none. `ClickHousePollSuite` has nine cases: the eighth orders the first poll's opening read, the
+migration and the second poll's look by the same effect inside the look, and failed with None before the
+correction; the ninth holds the rule that a unit which took a row out of the queue before it claimed leaves no
+bound (the first reviewer's advisory: a poll that opened at that unit's head finds the job its state holds, and its
+unit claims the next). Two mutations, each taken back: the layout taken whatever state it was found at fails the
+eighth case, a bound kept from such a unit the ninth. The table of 13.3 says what the two failing doubles do since
+13.11, and 13.9 names two sentences of Haystack that the slice may not change. Evidence under `followup-2/`.
