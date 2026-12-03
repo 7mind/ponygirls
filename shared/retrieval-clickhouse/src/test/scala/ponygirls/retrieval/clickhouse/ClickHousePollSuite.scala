@@ -257,6 +257,33 @@ final class ClickHousePollSuite extends ServerSuite with SentStatements {
     })
   }
 
+  store.test("a unit that purged the job of the layout before the queue and then claimed leaves the index no layout: a poll whose look opened at the head of that unit, before it, is refused config at its own state, which holds that job") { db =>
+    val shared = index("layout-of-a-unit-that-wrote")
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(shared.tables)).use { engine =>
+      val plain = shared.units(engine)
+      val (opened, resume) = (new CountDownLatch(1), new CountDownLatch(1))
+      val first = new Polled(shared, engine, IO.unit, () => { opened.countDown(); Engines.await(resume) }).store
+      (for {
+        _ <- plain.unit(_.put(one("one")))
+        // As a binary of layout 1 left it: the due job names no row of the queue, and there is none; no layout row.
+        _ <- engine.write { view =>
+          ClickHouseBackend.all(view, Names.Due, shared.statements.prefix).foreach(row => view.delete(Names.Due, row.key))
+          view.get(Names.Job, shared.statements.key(Names.base64("one"))).foreach(row => view.put(row.copy(body = io.circe.parser.parse(row.body).toOption.get.mapObject(_.remove(JobRow.QueueField)).noSpaces)))
+        }
+        early <- first.claim(30, t0).attempt.start
+        _ <- IO.blocking(Engines.await(opened))
+        // At the head the look opened at: a unit of the same store purges the job's source and then claims. Its own
+        // state holds no job of layout 1, so its check of the layout passes; the committed state at its head holds one.
+        found <- plain.unit { unit => unit.purge("one"); unit.claim(30, t0) }
+        _ <- IO(resume.countDown())
+        refused <- early.joinWithNever
+      } yield {
+        assertEquals(found, None)
+        assertEquals(refused.left.map { case error: RetrievalError => (error.code, error.detail) }, Left(("config", ClickHouseRetrieval.EarlierLayout)), "the poll checks the layout of its own state: the unit that wrote a job's row before it checked left the index none")
+      }).guarantee(IO(resume.countDown()))
+    })
+  }
+
   store.test("two workers that poll one index through two engines never hold the same claim: where both looks found the same job due, one unit claims it and the other is refused conflict-with-writer or decides again; asked again as a worker asks, the two claim every due job once") { db =>
     val shared = index("two-pollers")
     val engines = for {
