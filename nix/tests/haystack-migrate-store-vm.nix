@@ -13,11 +13,12 @@
 # back are refused while the server runs; with the server stopped `haystack-revert-store.service` runs `revert-store`
 # (its three lines); a start by hand on the store it left is refused by the executable; the generation on PostgreSQL
 # serves what it held before the migration, without the write made on ClickHouse; the unit that is named for an
-# unreachable target is not started where the ClickHouse password's file is gone and runs the executable with its
-# word where it is there; the generation on ClickHouse is refused as a store that was left. Then the target is
-# emptied as the provider's administrator, a second migration retires PostgreSQL again, and the README's line by
-# hand, with that file gone, takes PostgreSQL back past a target it does not reach (the same line is refused while
-# the server serves). Each of the three units has a mark of its own, which the server's unit tests. The executable runs under
+# unreachable target starts also where the ClickHouse password's file is gone, where the plain unit does not, and
+# runs the executable with its word; the generation on ClickHouse is refused as a store that was left. Then the
+# target is emptied as the provider's administrator and a second migration retires PostgreSQL again; with the
+# ClickHouse server's unit stopped the unit named for an unreachable target waits for the server, its mark standing
+# and a start of the server refused, and is stopped; with the password's file gone too it takes PostgreSQL back
+# past a target it does not reach. Each of the three units has a mark of its own, which the server's unit tests. The executable runs under
 # a heap bound (maxHeapMb) in the last two generations. The API token, the stores' passwords and the browser's password
 # are generated inside the VM and never printed. No host activation, store/dir/socket sharing or network.
 { pkgs, haystackModule, haystackPackage }:
