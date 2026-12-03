@@ -1831,3 +1831,21 @@ final commit with the integration branch merged: the figures are in the evidence
 - **The contract's ids at the bound are kept by PostgreSQL because they repeat.** An id of 8 192 bytes of words, or
   of percent-encoded text, is refused by its indexes (4 784 and 4 128 bytes for an entry of 2 704): on PostgreSQL the
   bound is reached only by keys that compress to a third or less.
+
+### 11.7 Follow-up of the review, and the merge of the sixth landing (2026-12-02)
+
+The review found nothing to revise. Its two advisories are decided, and neither changes the code.
+
+- **The calls of many measure an id when its turn comes.** `purgeAll` of a held id and then one beyond the bound
+  purges the held source in the unit and then refuses, in memory and on PostgreSQL, where ClickHouse measures every id
+  first; `putAll` alike. Accepted as the port's sentence "the first refusal in the order" of the ids or the sources:
+  the refusal is the same on every store and nothing of an abandoned unit exists. `putAll`'s and `purgeAll`'s
+  Scaladoc say so now, in a sentence each.
+- **ClickHouse's `outstanding` and `putAll` compute no key for a text that cannot be encoded** (11.3). Accepted as a
+  correction of that store toward the other two; the contract's case of `outstanding` holds it on three stores.
+
+The merge of the integration branch at `4431f90c` met the slice in two files. In
+`shared/retrieval-postgres/src/test/.../RetrievalContractTest.scala` H9 gave `PostgresRetrievalContractTest` a
+declared bound for a case (`CaseBound`, 120 s, decision Q319) where the slice added its two PostgreSQL cases: both are
+kept, the bound of the class as H9 wrote it and the cases unchanged. In this file S2-PC1-2 appended 10.7 where the
+slice appended section 11: both are kept, in that order.

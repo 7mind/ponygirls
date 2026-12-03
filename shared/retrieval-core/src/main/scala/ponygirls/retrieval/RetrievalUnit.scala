@@ -186,7 +186,10 @@ trait RetrievalUnit extends RetrievalReads {
   def put(source: SourceProjection): Unit
   /** `put` of each of `sources`, in their order, as one call: the heads, jobs and refusals of the calls made one after
     * another, and nothing else. A store may read what the projections need together instead of source by source. The
-    * first refusal in the order of `sources` is the call's, and the unit is to be abandoned as after any failed call. */
+    * first refusal in the order of `sources` is the call's, and the unit is to be abandoned as after any failed call.
+    * A store may refuse when the refused source's turn comes, with the sources before it projected in the unit (the
+    * in-memory index and PostgreSQL, which measure an id at its turn), or before it projects any (ClickHouse, for
+    * sources each given once): the refusal is the same, and nothing of an abandoned unit exists either way. */
   def putAll(sources: Seq[SourceProjection]): Unit
   /** Account-controlled indexes only (nothing otherwise, whatever the id): attributes the source's publication when
     * it has no owners, as one written before the index was bound to preferences. `ownersForVersion` gets the version
@@ -207,7 +210,10 @@ trait RetrievalUnit extends RetrievalReads {
   /** `purge` of each of `ids`, in their order, as one call: what the calls made one after another delete, and nothing
     * else. A store may read what the purges need together instead of source by source. An id given twice is purged
     * once and an unknown id is nothing, as for `purge`. The first refusal in the order of `ids` is the call's, and the
-    * unit is to be abandoned as after any failed call. */
+    * unit is to be abandoned as after any failed call. A store may refuse when the refused id's turn comes, with the
+    * ids before it purged in the unit (the in-memory index and PostgreSQL, which measure an id at its turn), or
+    * before it purges any (ClickHouse, which measures every id first): the refusal is the same, and nothing of an
+    * abandoned unit exists either way. */
   def purgeAll(ids: Seq[String]): Unit
   /** Claims the due job of the first source by id, for `leaseSeconds` (1 to [[RetrievalUnit.MaxLeaseSeconds]], else
     * `invalid`) from now on the store's clock; None when no job is due or the index has no profile. A job is due
