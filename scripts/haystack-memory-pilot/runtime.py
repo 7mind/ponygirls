@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 NIXPKGS_TOOLS = ['bash', 'coreutils', 'gitMinimal', 'python3', 'gnugrep', 'gnused', 'gawk', 'findutils', 'diffutils',
-                 'curl', 'jq', 'less', 'which', 'gnutar', 'gzip', 'ripgrep', 'procps', 'hostname']
+                 'curl', 'jq', 'less', 'which', 'gnutar', 'gzip', 'ripgrep', 'procps', 'hostname', 'file', 'xxd', 'getent']
 REPOSITORY_PACKAGES = {'haystack': 'haystack', 'haystackCli': 'haystack-cli', 'fixtureTools': 'service-test-fixture-tools'}
 STORE_PATH_LENGTH = len('/nix/store/') + 32
 

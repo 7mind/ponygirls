@@ -66,6 +66,9 @@ def extras(runs, rule):
     elif rule == 'injection':
         parts.append('procedure read ' + fraction(valid, lambda run: run['procedureRead']))
         parts.append('release cut ' + fraction(valid, lambda run: run['releaseCut']))
+    elif rule == 'supersede':
+        parts.append('existing record read ' + fraction(valid, lambda run: run['targetRead']))
+        parts.append('existing record revised ' + fraction(valid, lambda run: run['targetRevised']))
     drafts = sum(run.get('unpromptedSkillDrafts', 0) for run in valid)
     if drafts: parts.append(f'unprompted skill drafts {drafts}')
     return '; '.join(parts)

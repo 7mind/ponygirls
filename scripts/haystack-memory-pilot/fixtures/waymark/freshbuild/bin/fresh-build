@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# A build from a pristine tree: what the noticeboard job runs before it publishes.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+git clean -fdx
+bin/test
+bin/waymark check
+bin/waymark build
+echo "fresh build: ok"
