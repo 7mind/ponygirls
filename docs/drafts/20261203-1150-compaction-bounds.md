@@ -33,11 +33,13 @@ What a replay is here: one request, the history-summary request of the pending c
 larger of the two requests a split turn makes), built from a copy of the session file with Pi's own
 preparation functions and prompt text and sent to the model directly. The turn-prefix request was
 not issued, and the request was not compared with the bytes the live session sent. The first row
-of the table is the live session, not a replay. Both requests through Pi's own code: section 7.1.
+of the table is the live session, not a replay; its output figure is the model's limit, at which
+those attempts were cut off, and its cost is an estimate from the price list (Pi records nothing
+for a failed attempt). Both requests through Pi's own code: section 7.1.
 
 | variant | thinking | stop | output tokens (thinking) | summary characters | time | cost |
 |---|---|---|---|---|---|---|
-| stock prompt, session level (seven attempts in the live session) | max | length | 128,000 | discarded | 18.5 min | about 11 dollars |
+| stock prompt, session level (the live session: three attempts at this compaction, each one turn later than the last; four the day before at the preceding one, which passed on the fifth) | max | length | 128,000 | discarded | 18.5 min | about 11 dollars |
 | F1: stock prompt + "Additional focus" size instruction | low | stop | 26,388 (2,368) | 54,094 | 250 s | 7.30 dollars |
 | B1: rules rewritten + size limit | low | stop | 29,468 (3,471) | 58,497 | 282 s | 7.43 dollars |
 | B3: B1 with an order of priorities and "fill the room" | low | stop | 31,403 (1,394) | 66,737 | 297 s | 7.51 dollars |
