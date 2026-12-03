@@ -4,6 +4,10 @@ import chronicle.api.*
 import java.nio.file.{Files,Path}
 import java.sql.{Connection,SQLException}
 import java.util.UUID
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import scala.concurrent.{Await,Future}
+import scala.concurrent.duration.*
 
 /** Migration 034 and its way back (slice C2a of the credential store's move onto the shared account library;
   * docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.1 to 4.4, 6.1 and 6.7): the browser sessions
@@ -78,9 +82,12 @@ FOR EACH ROW WHEN (
   private def refused(auth: Auth,secret: String): Boolean = try { auth.browser(secret); false } catch { case d: DomainError => d.code=="unauthorized" }
   /** What is under the name `ch_sessions`: its kind in the catalog, and for a view the text of its one row. */
   private def under(c: Connection): (Option[String],Option[String]) = {
-    val kind=Sql.one(c,"SELECT c.relkind::text FROM pg_class c WHERE c.relname='ch_sessions' AND c.relnamespace=current_schema()::regnamespace")(_.getString(1))
+    val kind=kindUnder(c)
     (kind,if(kind.contains("v")) Sql.one(c,"SELECT moved FROM ch_sessions")(_.getString(1)) else None)
   }
+  /** The kind alone: also of a view that has no column `moved`. */
+  private def kindUnder(c: Connection): Option[String] =
+    Sql.one(c,"SELECT c.relkind::text FROM pg_class c WHERE c.relname='ch_sessions' AND c.relnamespace=current_schema()::regnamespace")(_.getString(1))
   private def ledger(c: Connection): Boolean = Sql.one(c,"SELECT 1 FROM ch_schema_migrations WHERE version=34")(_ => true).nonEmpty
   /** The triggers of a table by name, each with its id in the catalog: a trigger made again has another. */
   private def triggersOf(c: Connection,table: String): List[(String,Long)] =
@@ -387,4 +394,49 @@ FOR EACH ROW WHEN (
     val (exit,lines)=down(config)
     assertEquals((exit,lines.takeRight(2)),(3,List("DOWN034.missing|public.ponygirls_account_sessions","DOWN034.result|refused-missing-objects")),lines.mkString("\n"))
   }}
+
+  test("down-034 takes back only the view that migration 034 left: another view under the name, with every table of the move there, is refused in every mode with exit 3 before a plan is offered, and nothing changes: a view of other columns, one with the column and another text, one with the text and a second column; a view put there between the preflight and the apply's lock is refused inside the apply's transaction and stays, with the sessions, the triggers and the ledger row") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    assert(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2.nonEmpty)
+    val database=OwnedDatabase.name(config)
+    /** What the script must leave alone: what is under the name with its columns, the ledger row, Chronicle's triggers on
+      * the library's table and its sessions, and that no table of the earlier release is there. */
+    def state()=db.transaction(c => (kindUnder(c),Sql.rows(c,"SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid='ch_sessions'::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum")(_.getString(1)),
+      ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1),Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1))))
+    assertEquals(state(),(Some("v"),List("moved"),true,triggers,Some(1)))
+    assertEquals(down(config)._2.last,"DOWN034.result|preflight-complete")
+    val modes=List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0"))
+    List("CREATE VIEW ch_sessions AS SELECT 'x'::text AS other" -> List("other"),
+      "CREATE VIEW ch_sessions AS SELECT 'x'::text AS moved" -> List("moved"),
+      s"CREATE VIEW ch_sessions AS SELECT '$view'::text AS moved, 1 AS more" -> List("moved","more")).foreach { (another,columns) =>
+      db.transaction(c => exec(c,"DROP VIEW ch_sessions",another))
+      assertEquals(state(),(Some("v"),columns,true,triggers,Some(1)))
+      modes.foreach { variables =>
+        val (exit,lines)=down(config,variables*)
+        assertEquals((exit,lines),(3,List(s"DOWN034.database|$database","DOWN034.result|refused-another-view")),s"$another $variables")
+        assertEquals(state(),(Some("v"),columns,true,triggers,Some(1)),s"$another $variables")
+      }
+    }
+    // The view of 034 again, as its migration leaves it; its preflight offers a plan.
+    db.transaction { c => exec(c,"DROP VIEW ch_sessions"); migrate(c) }
+    val (preflightExit,preflight)=down(config)
+    assertEquals((preflightExit,preflight.last,db.transaction(under)),(0,"DOWN034.result|preflight-complete",(Some("v"),Some(view))),preflight.mkString("\n"))
+    // Between that preflight and the apply's lock another view is put under the name. A barrier in PostgreSQL, no
+    // timing: this connection holds the view shared, the apply's own first check passes beside it, its transaction
+    // waits for the view behind this lock, and only then is the view replaced here and the lock released.
+    val holder=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+    try {
+      holder.setAutoCommit(false)
+      exec(holder,"LOCK TABLE ch_sessions IN ACCESS SHARE MODE")
+      val pid=Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
+      val applying=Future(down(config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN034.plan")))(scala.concurrent.ExecutionContext.global)
+      McpTestFixtures.await(IO.blocking(db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1).unsafeRunSync()
+      exec(holder,"DROP VIEW ch_sessions","CREATE VIEW ch_sessions AS SELECT 'x'::text AS other")
+      holder.commit()
+      val (exit,lines)=Await.result(applying,30.seconds)
+      assertEquals((exit,lines.last),(3,"DOWN034.result|refused-another-view"),lines.mkString("\n"))
+      assertEquals(state(),(Some("v"),List("other"),true,triggers,Some(1)))
+    } finally { try holder.rollback() finally holder.close() }
+  }}}
 }

@@ -11,13 +11,17 @@
 -- take it for valid). The shared account tables, their fingerprints and their columns stay: the earlier release does not
 -- read them. Because ponygirls_account_sessions is left empty and the ledger row is gone, nothing waits there to come
 -- back: a later start of this release moves the sessions that the earlier release holds then, those copied back among them.
+-- It addresses every object in the schema public, as the other down scripts do.
 --   psql -X -q -v ON_ERROR_STOP=1 [-v mode=preflight] -f chronicle/scripts/down-034-shared-sessions.sql    (read-only; prints the plan)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=dry-run -f …    (every change, then ROLLBACK)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> -v expect_plan=<token> -f …
 -- Prints `DOWN034.<key>|<value>` lines, which carry counts and never a row, an owner or a digest; the last line is
--- `DOWN034.result|<outcome>`. `absent`: ch_sessions is not the view of migration 034 (the move has not run here, or the
--- earlier release's table is there), nothing to do. Any refusal happens before the first change and exits 3. One
--- transaction: a cut run changed nothing; run the preflight again.
+-- `DOWN034.result|<outcome>`. `absent`: there is no view under the name ch_sessions (the move has not run here, or the
+-- earlier release's table is there), nothing to do. `refused-another-view`: a view is there that migration 034 did not
+-- leave (the view of 034 has the one text column `moved`, and its row begins with the text 034 writes); the script takes
+-- back that view alone, and checks it before it offers a plan and again inside its transaction, once it holds the view.
+-- Any refusal happens before the first change and exits 3. One transaction: a cut run changed nothing; run the preflight
+-- again.
 -- Tested by chronicle/server/src/test/scala/chronicle/SharedSessionsMigrationTest.scala.
 \set ON_ERROR_STOP on
 \pset pager off
@@ -66,12 +70,42 @@ SELECT :'d_missing' <> '' AS d_incomplete \gset
 \echo DOWN034.result|refused-missing-objects
 DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: a table that the move of migration 034 stands on is missing'; END $$;
 \endif
+-- The view of migration 034 and no other: its one column, then its row. Before a plan is offered.
+SELECT coalesce((SELECT array_agg(a.attname::text || ' ' || format_type(a.atttypid, a.atttypmod) ORDER BY a.attnum) FROM pg_attribute a
+  WHERE a.attrelid = 'public.ch_sessions'::regclass AND a.attnum > 0 AND NOT a.attisdropped) = ARRAY['moved text'], false) AS d_columns \gset
+\if :d_columns
+SELECT count(*) = 1 AND coalesce(bool_and(starts_with(moved, 'moved to ponygirls_account_sessions by migration 034;')), false) AS d_view FROM public.ch_sessions \gset
+\else
+\set d_view false
+\endif
+\if :d_view
+\else
+\echo DOWN034.result|refused-another-view
+DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: the view under the name ch_sessions is not the one that migration 034 leaves'; END $$;
+\endif
 \if :d_preflight
 BEGIN TRANSACTION READ ONLY ISOLATION LEVEL REPEATABLE READ;
 \else
 BEGIN;
+LOCK TABLE public.ch_sessions IN ACCESS EXCLUSIVE MODE;
 LOCK TABLE public.ch_users IN SHARE MODE;
 LOCK TABLE public.ponygirls_account_sessions IN ACCESS EXCLUSIVE MODE;
+\endif
+-- The same check again, in the transaction that changes: what is under the name now, which nothing replaces while this
+-- transaction holds it. (In the preflight: at its snapshot.)
+SELECT coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclass('public.ch_sessions')), false)
+  AND coalesce((SELECT array_agg(a.attname::text || ' ' || format_type(a.atttypid, a.atttypmod) ORDER BY a.attnum) FROM pg_attribute a
+    WHERE a.attrelid = to_regclass('public.ch_sessions') AND a.attnum > 0 AND NOT a.attisdropped) = ARRAY['moved text'], false) AS d_columns \gset
+\if :d_columns
+SELECT count(*) = 1 AND coalesce(bool_and(starts_with(moved, 'moved to ponygirls_account_sessions by migration 034;')), false) AS d_view FROM public.ch_sessions \gset
+\else
+\set d_view false
+\endif
+\if :d_view
+\else
+ROLLBACK;
+\echo DOWN034.result|refused-another-view
+DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: the view under the name ch_sessions is not the one that migration 034 leaves'; END $$;
 \endif
 WITH judged AS (
   SELECT s.id, coalesce(u.enabled, false) AS enabled,
