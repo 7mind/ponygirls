@@ -228,6 +228,26 @@ answer to the mock-up question.
 - Replays of pending compactions on copies of two sessions with the patched Pi and the chosen
   settings: stop reason, output tokens, summary size, what was dropped.
 
+### 7.1 Results for the patch (2026-12-03)
+
+- Source tree: the compaction test set went from 278 passed (baseline) to 394 passed, 15 skipped in
+  both; the tests of the cut-off retry and of the back-off failed on the baseline for their reason
+  (one request where two are expected; the summariser called three times at an unchanged size).
+- `nix build` of `pi-coding-agent` at `4cbc2dcbe`: coding agent 705 tests passed, 10 skipped; pi-ai
+  187 passed; install check passed.
+- End to end, through the built package's own `prepareCompaction()` and `compact()` on copies of
+  sessions, `summaryTokens` 30000, thinking max, real model:
+
+| build | session | previous summary | result | requests | output tokens (thinking) | model text | Pi's lists | time | cost |
+|---|---|---|---|---|---|---|---|---|---|
+| round 1 (`cd3bec12f`) | eng-4811, the stuck one | 222,046 | ok, no retry | 2 (split turn) | 71,277 (27,787) | 98,944 | 10,690 | 666 s | 9.12 dollars |
+| final (`4cbc2dcbe`) | scann-cd, kept out of the tuning | 147,006, a quarter of it a copied list | ok, no retry | 2 (split turn) | 64,101 (19,113) | 99,618 | 37,225 | 559 s | 3.95 dollars |
+
+  In the second, the new summary holds Pi's lists once and no copy by the model.
+- Not exercised against the real model: the retry of a cut-off summary (unit tests only; a run
+  needs a cut-off first, about 20 dollars and 25 minutes), the back-off in a live session, and the
+  `compaction_settings` event with a real extension (unit E).
+
 ## 8. Prompt wording and measurements
 
 Wording in force (variant B3 of section 2; replaced on 2026-12-03 11:57 UTC, the earlier text was
