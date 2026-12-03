@@ -32,7 +32,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   /** The kind and the key of the row that holds the chat data's layout, and the row as this binary writes it in
     * production: as they are in the store, not as the storage's code names them. */
   private val Layout = "blabber.layout"
-  private val LayoutRow = "version" -> """{"layout":1,"bucket":1024}"""
+  private val LayoutRow = "version" -> """{"layout":3,"bucket":1024,"bodyBytes":8192}"""
   /** The kind and the key of the layout row of the account rows and of the index of the namespace `blabber`, as they
     * are in the store; this binary writes `2` under each. */
   private val AccountLayout = "account.layout" -> "version"
@@ -266,6 +266,21 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         (1, List("blabber failure stage=migrate code=config error=ConfigFault message=\"unknown database migration\""), ""), command)
     }
     assertEquals((held(db, Layout), committed(db)), (Vector(other), 1L))
+    // The refusal is of the number, not of a member that the row above lacks: a row with every member this binary
+    // writes, under a later number, on a database of its own.
+    val later = new TestDatabase(OwnedServer.required)
+    try {
+      val complete = "version" -> """{"layout":4,"bucket":1024,"bodyBytes":8192}"""
+      val laterPath = configuration(Files.createDirectory(dir.resolve("later")), section(later), freePort())
+      ClickHouseEngine.resource(EngineConfig.production(later.endpoint)).use { engine =>
+        engine.createTables(Nil) *> engine.write(_.put(Row(Layout, complete._1, complete._2, Columns.empty)))
+      }.unsafeRunSync()
+      Vector("migrate", "serve").foreach { command =>
+        assertEquals(MainChild.run(dir, ExitBound, command, laterPath),
+          (1, List("blabber failure stage=migrate code=config error=ConfigFault message=\"unknown database migration\""), ""), s"later $command")
+      }
+      assertEquals((held(later, Layout), committed(later)), (Vector(complete), 1L))
+    } finally later.close()
     // The account rows and the index have a layout row each. What this binary lays out, on a database of its own:
     val laid = new TestDatabase(OwnedServer.required)
     try {
