@@ -174,6 +174,7 @@ private[clickhouse] object Units {
   val Checkpoint = "checkpoint"
   val WindowWork = "windowWork"
   val DiscardCheckpoints = "discardCheckpoints"
+  val CollectorReport = "collectorReport"
 }
 /** A case's place around the units of a claimed job's operations (tests; production's changes nothing). `unit` is
   * given the work of the unit that an operation is about to make, under the operation's name ([[Units]]), and

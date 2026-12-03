@@ -108,7 +108,7 @@ object ClickHouseFixture {
   private def statement(text: String): String = {
     val select = text.indexOf(") SELECT ")
     val selected = if (select < 0) text else text.substring(select + 2)
-    val what = if (selected.contains("position(fold, {needle:String})")) "find" else if (selected.startsWith("SELECT ordinal, message_id FROM ch_messages WHERE")) "ids of a page"
+    val what = if (selected.startsWith("SELECT count() AS collectors FROM c")) "collectors of an owner" else if (selected.contains("position(fold, {needle:String})")) "find" else if (selected.startsWith("SELECT ordinal, message_id FROM ch_messages WHERE")) "ids of a page"
       else if (selected.contains(" AS valid, ")) "the anchor's message" else if (selected.contains(" AS remaining ")) "messages beside the anchor"
       else if (selected.contains(" AS excerpt FROM ")) (if (selected.contains(" AS cost FROM (")) "costs of excerpts" else "excerpts")
       else if (selected.startsWith("SELECT body FROM jobs WHERE n1 IN")) "unfinished jobs" else if (selected.contains(" FROM q WHERE n1 = 1")) "candidates"
@@ -362,7 +362,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def search: SearchIndex = later("SearchIndex", "A4b")
   def archiveIndex: ArchiveIndex = later("ArchiveIndex", "A4b")
   def searchRows: SearchRows = later("SearchIndex", "A4b")
-  def collectors: CollectorProgressStore = later("CollectorProgressStore", "A4a")
+  val collectors: CollectorProgressStore = new ClickHouseCollectorProgress(storage)
   def activity(view: ActivityClaimOrderView, clock: Clock): ActivityIndex = later("ActivityIndex", "A4a")
   def activityOf(catalog: IndexProfileCatalog)(run: ((ActivityClaimOrderView, Clock) => ActivityIndex) => Unit): Unit = later("ActivityIndex", "A4a")
   // The account plane and the owner's mutations (A5).

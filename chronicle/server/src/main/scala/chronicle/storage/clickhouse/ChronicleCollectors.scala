@@ -1,0 +1,75 @@
+package chronicle.storage.clickhouse
+
+import chronicle.{Check, CollectorProgress, CollectorProgressStore, Wire}
+import chronicle.api.{CollectorProgressAck, CollectorProgressUpdate}
+import io.circe.Json
+import java.time.Instant
+import ponygirls.clickhouse.{Columns, ReadView, Row, SnapshotQuery, SnapshotTable}
+
+/** A collector's last report as an owner's store keeps it ([[ChronicleKinds.Collector]]): the report as it came, and
+  * when it was received; the sequence in `n1`. */
+private[clickhouse] final case class StoredReport(owner: String, report: CollectorProgressUpdate, received: Instant)
+private[clickhouse] object CollectorRow extends RowCodec[StoredReport] {
+  import Stored.*
+  val kind: Kind = ChronicleKinds.Collector
+  def row(value: StoredReport): Row = Row(kind.name, kind.key(value.owner, value.report.collectorId),
+    Json.obj("report" -> Wire.encode(CollectorProgressUpdate.codecJson, value.report), "received" -> Json.fromString(value.received.toString)).noSpaces, Columns.empty.copy(n1 = value.report.sequence))
+  def value(row: Row): StoredReport = {
+    val body = fields(kind, row.body)
+    val report = try Wire.decode(CollectorProgressUpdate.codecJson, body.json(kind, "report")) catch { case _: chronicle.DomainError => broken(kind) }
+    val received = try Instant.parse(body.text(kind, "received")) catch { case _: java.time.format.DateTimeParseException => broken(kind) }
+    if (report.sequence != row.columns.n1) broken(kind)
+    StoredReport(text(kind, parts(kind, row.key).head), report, received)
+  }
+}
+
+/** The collectors' progress of an owner, for the statements of a unit. */
+private[clickhouse] object Collectors {
+  import ChronicleKinds.Collector
+  /** An owner has at most `CollectorProgress.maxCollectors` collectors, each a row of at most
+    * `CollectorProgress.maxBodyBytes` of report: a page is fetched in ranges of this many rows. */
+  val PageRows = 25
+  /** How many collectors the owner has in the unit's state: one statement, which answers a number. */
+  def count(view: ReadView, owner: String): Long =
+    view.select(SnapshotQuery("SELECT count() AS collectors FROM c", List(SnapshotTable("c", Collector.name, Collector.prefix(owner))), Nil, None))(_.whole("collectors")).head
+  /** The owner's collectors with their last reports, in the order of their ids (the order of the keys, which is the
+    * order of an id's bytes): ranges of [[PageRows]] rows. */
+  def of(view: ReadView, owner: String): List[StoredReport] = {
+    val rows = List.newBuilder[Row]
+    var last = view.range(Collector.page(owner)(None, PageRows))
+    rows ++= last
+    while (last.size == PageRows) { last = view.range(Collector.page(owner)(Some(last.last.key), PageRows)); rows ++= last }
+    rows.result().map(CollectorRow.value)
+  }
+}
+
+/** `CollectorProgressStore` on the ClickHouse storage (slice A4a of the design): `ch.collector`, a row for each of an
+  * owner's collectors, written by the unit of a report that is newer than the one the row holds.
+  *
+  * A report is one unit that may write. It reads the owner's user row and the collector's row in one statement, and
+  * decides at its own head: `unauthorized` unless the owner is an enabled user; a report whose sequence is not above
+  * the kept one is acknowledged with the kept sequence and writes nothing, so the unit sends no block; a collector the
+  * owner does not have yet is counted in (one statement more, which answers a number) and refused `invalid` beyond
+  * `CollectorProgress.maxCollectors`. The count and the row are of one head: of two reports that would each make an
+  * owner's hundredth collector, in one process the second finds a hundred, and between processes the second is
+  * refused `conflict-with-writer` and, made again, finds a hundred. What Activity shows of a collector is this row,
+  * read in the unit of Activity's read: no other unit writes it. */
+final class ClickHouseCollectorProgress private[clickhouse] (storage: ClickHouseStorage) extends CollectorProgressStore {
+  import ChronicleKinds.{Collector, User}
+  def update(owner: String, report: CollectorProgressUpdate, receivedAt: Instant): CollectorProgressAck = {
+    Check(Keys.fits(owner), "unauthorized", "owner disabled")
+    storage.unit(Units.CollectorReport) { view =>
+      val found = view.getAll(Vector(User.name -> User.key(owner), Collector.name -> Collector.key(owner, report.collectorId)), Nil).rows
+      Check(found(0).map(UserRow.value).exists(_.enabled), "unauthorized", "owner disabled")
+      val kept = found(1).map(CollectorRow.value)
+      if (kept.exists(_.report.sequence >= report.sequence)) CollectorProgressAck(kept.get.report.sequence, false)
+      else {
+        if (kept.isEmpty) Check(Collectors.count(view, owner) < CollectorProgress.maxCollectors, "invalid", "collector identity limit")
+        view.put(CollectorRow.row(StoredReport(owner, report, receivedAt)))
+        CollectorProgressAck(report.sequence, true)
+      }
+    }
+  }
+  def status(owner: String): List[(CollectorProgressUpdate, Instant)] =
+    if (!Keys.fits(owner)) Nil else storage.reading(view => Collectors.of(view, owner).map(kept => kept.report -> kept.received))
+}
