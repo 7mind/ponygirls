@@ -470,7 +470,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   The members of the two ports that later slices build raise `NotBuilt` (`UnbuiltPorts`).
 
 **What an operation costs** (statements on the engine's wire, held by `ClickHouseStartTest`, `ClickHouseIngestTest`,
-`ClickHouseSessionReadsTest` and, for a claim and the operations of a claimed job, `ClickHouseJobCostsTest`; a unit
+`ClickHouseSessionReadsTest`, for a claim and the operations of a claimed job `ClickHouseJobCostsTest`, and for a
+publication, a retirement, a sweep and the reads of a generation `ClickHousePublicationCostsTest`; a unit
 that only reads is its opening read and its reads, a unit that writes adds
 its block and the block's read-back when it put a row). The times are of one run each on the suites' owned server,
 on a shared host whose 1-minute load was 33 to 37: they show the order and no more.
@@ -678,11 +679,22 @@ imperative account, and the indexing epoch never advances: nothing switches an o
 `ClickHouseSuites`); they are in no other lane, and a case fails without the runner's server. The contract suites
 take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
-accounts, Find, the context of a message) and is a case of the backends that have them; this store has the content, so its legs run, with the
-assertions of the other two legs: 1 of the 8 cases of `AccessEpochsContract` and 1 of the 9 of
-`ArchiveLifecycleContract`, 5 of the 10 of `ArchiveContract` (those of an ingest alone), 3 of the 34 of
-`SessionReadsContract`, both of `SessionReadsBoundaryContract` and 2 of the 19 of `StoreFailureContract` (a start
-that its store fails; the bound of the repeats); the others arrange a claim, a publication, a share or a search.
+accounts, uploads, Find, the context of a message) and is a case of the backends that have them; this store has the
+content, the jobs and the publications, so the legs of 25 contracts run there with the assertions of the other two
+legs, 256 cases: among them all of `ArchiveContract`, 20 of the 34 registrations of `SessionReadsContract`, 28
+cases of `StoreFailureContract`, the five of `ClaimOrderLargeContract`, five cases of `PublicationContract`, two
+of `StorageMaintenanceContract` (a staged generation of a run that continues is left; the worker's retirement and
+the maintenance's) and the worker contracts (`TransientRecordContract`, `ProviderHoldContract`,
+`ProviderBackoffContract`, `ProviderCoolDownContract`, `AnnotationContinuationContract` in both claim orders,
+`ClaimOrderLargeContinuationContract`, `ClaimOrderReplayContract`). The registrations that wait need a share, an
+owner's choice or an owner's mutation (accounts, A5: 67), Find or the context of a message (A4a: 11 and 9) or
+uploads (A6: 4). A case of a publication's last phase (a fault of its search entries, the resume hint, and the two
+cases that stop a publication between its last part and its switch by such a fault) is a case of the stores whose
+publications have that phase (`StoreAdapter.lastPhase`); this store has none, and holds what those two cases hold
+by a stop at the switch (`ClickHousePublicationTest`). A case's bound on this leg is 5 minutes; three cases have a
+declared bound of their own there, each stated beside it with its measurement (owner decision Q328): the two cases
+of the restart's queue of `ClaimOrderLargeContract`, 20 and 15 minutes, and the case of
+`ClaimOrderLargeContinuationContract`, 15.
 `StoreFailureHttpContract` has no leg here: its routes are built on PostgreSQL's `Auth` (until the credential
 store, A5), and six of its seven routes are the uploads' and the collectors' (A6, A4a); what the route's repeat does
 with an ingest that lost to another writer is held at the port (`ClickHouseIngestTest`, by `StoreUnits`). What only this store has: `ClickHouseKindsTest` (the declaration and the codecs, without a
@@ -695,8 +707,16 @@ another request advanced or first stored, whose owner was disabled or whose sour
 and its unit), `ClickHouseSessionReadsTest` (the port's sentences for views without a generation, the charges and that a
 read charges before it fetches, the bytes the server answers for a page of a revision whose envelope is megabytes,
 the 5 seconds of an admitted read's statement, pages across segments, the last
-step, a read beside a writer, the messages a claim reads) and `ReadBudgetClickHouseTest` (the stored costs against the port's measure). Three of
-them hold the statements of the table above.
+step, a read beside a writer, the messages a claim reads), `ReadBudgetClickHouseTest` (the stored costs against the port's measure),
+`ClickHousePublicationTest` (an incremental version read as a root of the same revision through every page; two
+engines that publish one job; a switch whose outcome is unknown, found published and found absent; the server
+killed between a part's staged rows and its record; a lease that ends between two parts and inside the switch's
+unit; a claim whose job ended superseded and a claim of a replaced run; a reader beside a retirement; the
+maintenance's bounded units, what it deletes and what it leaves; discarded embedding parts; the published
+lineage's precedence in the reuse of accepted work) and `ClickHousePublicationCostsTest` (the statements of a
+publication, of a version's switch, of a retirement, of a sweep and of the reads of a generation; a generation of
+10 000 pieces; the refusal of a switch beyond the bound of its lineage's segments). The statements of the table
+above are held by three of the first four, by `ClickHouseJobCostsTest` and by `ClickHousePublicationCostsTest`.
 
 ## Durability and authorization
 
