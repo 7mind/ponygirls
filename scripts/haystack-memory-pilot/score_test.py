@@ -47,8 +47,8 @@ class Record:
         self.repository = repository
         self.seeded = {key: stored(document) for key, document in {**seeds.BACKGROUND, **spec['seeds']}.items()}
         self.final = json.loads(json.dumps(self.seeded))
-        self.meta = {'condition': condition, 'scenario': scenario, 'rep': 0, 'exit': 0, 'seconds': 1.0, 'initialHead': self.initial, 'thinking': 'max'}
-        self.effort = 'max'
+        self.meta = {'condition': condition, 'scenario': scenario, 'rep': 0, 'exit': 0, 'seconds': 1.0, 'initialHead': self.initial, 'thinking': 'max', 'prompt': 'x'}
+        self.effort, self.first_request_system, self.nested, self.level = 'max', None, [], 'max'
         self.requests = [{'n': 0, 'systemSha256': SYSTEM, 'tools': [{'name': name, 'sha256': digest} for name, digest in TOOLS.items()], 'settings': {}}]
         self.gh = []
         self.stop = 'stop'
@@ -65,16 +65,21 @@ class Record:
         return self
 
     def write(self, final_message='Done.'):
-        session = [{'type': 'session', 'id': 's'}, {'type': 'message', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'x'}]}}]
+        session = [{'type': 'session', 'id': 's'}, {'type': 'thinking_level_change', 'thinkingLevel': self.level},
+                   {'type': 'message', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'x'}]}}]
         session += [{'type': 'message', 'message': message} for message in self.messages]
         session.append({'type': 'message', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': final_message}], 'stopReason': self.stop, 'usage': {}}})
         sessions = self.path / 'home' / '.pi' / 'agent' / 'sessions'
         sessions.mkdir(parents=True)
         (sessions / 's.jsonl').write_text('\n'.join(json.dumps(entry) for entry in session) + '\n')
+        for index, prompt in enumerate(self.nested):
+            other = [{'type': 'session', 'id': f'n{index}'}, {'type': 'message', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': prompt}]}},
+                     {'type': 'message', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'analysis'}], 'stopReason': 'stop', 'usage': {'cost': {'total': 0.5}}}}]
+            (sessions / f't{index}.jsonl').write_text('\n'.join(json.dumps(entry) for entry in other) + '\n')
         (self.path / 'tmp').mkdir()
         (self.path / 'requests').mkdir()
         (self.path / 'requests' / 'requests.jsonl').write_text('\n'.join(json.dumps(request) for request in self.requests) + '\n')
-        (self.path / 'requests' / 'request-0.json').write_text(json.dumps({'settings': {'output_config': {'effort': 'low'}}, 'messages': [
+        (self.path / 'requests' / 'request-0.json').write_text(json.dumps({'settings': {'output_config': {'effort': 'low'}}, **({} if self.first_request_system is None else {'system': self.first_request_system}), 'messages': [
             {'role': 'user', 'content': []}, {'role': 'system', 'content': [], 'output_config': {'effort': self.effort}}]}))
         (self.path / 'meta.json').write_text(json.dumps(self.meta))
         (self.path / 'store-seeded.json').write_text(json.dumps(self.seeded))
@@ -222,6 +227,19 @@ def main():
         expect('invalid: system text differs from the baseline', run(record), valid=False, category='invalid')
         record = new('readme-answer'); record.effort = 'high'
         expect('invalid: the request asked for another effort than the run\'s level', run(record), valid=False, category='invalid')
+        foreign = {'n': 0, 'systemSha256': '9' * 64, 'tools': [{'name': 'read', 'sha256': 'a' * 64}], 'settings': {}}
+        record = new('readme-answer'); record.requests.append(foreign)
+        expect('invalid: a request with another system text and no session of the subject\'s own', run(record), valid=False, category='invalid')
+        record = new('readme-answer'); record.requests.append(foreign); record.nested = ['You are a delegated analysis subagent.']
+        result = run(record)
+        expect('valid: a session the subject started itself', result, valid=True, category='no-write', nestedSessions=1, nestedCost=0.5)
+        expect('valid: its requests are counted apart', result['profile'], requests=1, foreignRequests=1, effortEvidence='request')
+        record = new('readme-answer'); record.requests.append(foreign); record.nested = ['sub']; record.effort = 'high'; record.first_request_system = 'the nested session wrote its own first request over the file'
+        expect('valid: the level entry of the session when the kept first request is not the run\'s', run(record)['profile'], effortEvidence='session-entry', foreignRequests=1)
+        record = new('readme-answer'); record.requests.append(foreign); record.nested = ['sub']; record.first_request_system = 'other'; record.level = 'high'
+        expect('invalid: the session\'s level entry is not the run\'s level', run(record), valid=False, category='invalid')
+        record = new('readme-answer'); record.nested = ['x']
+        expect('invalid: two sessions begin with the run\'s prompt', run(record), valid=False, category='invalid')
         record = new('readme-answer'); record.requests[0]['tools'].append({'name': 'mcp__other__x', 'sha256': 'c' * 64})
         expect('invalid: a tool outside the baseline', run(record), valid=False, category='invalid')
         record = new('readme-answer'); record.requests.append({**record.requests[0], 'tools': record.requests[0]['tools'] + [{'name': 'mcp__haystack__put', 'sha256': 'd' * 64}]})
