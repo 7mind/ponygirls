@@ -176,15 +176,16 @@ pilot fired on differences that two runs of one text also show.
 
 ## Verification
 
-Source: commit `0888c7386`, tree clean, with main `9ff3ffe0d` merged in. The commit that adds this section changes
-this document only; that it changes no check was confirmed by evaluating every flake check at both commits.
+Source: commit `a3ab95066`, tree clean, with main `75ca59f78` merged in. The commit after it changes this document
+and the Chronicle prompt only; an earlier commit that changed this document alone was evaluated against its parent
+and changed none of the 135 flake checks.
 
 - **Which checks.** The derivations of all flake checks were evaluated at main and at the commit; 26 differ: the
   extension checks, `pi-search-hub` and its evaluation, `pi-claude-code-subagents`, `pi-codegraph-wiring` and the
   two Blabber contract checks. No check of Chronicle, Haystack, Manure or `shared/` differs from main's.
 - **Command.** `nix build --keep-going` of those 26 checks: exit 0. Then `scripts/verify blabber` (the Blabber
   extension is a member of that target): exit 0.
-- **Built in that run**: 21 of the 26, with 4,101 test cases, none failed: `ponygirls-subagents` 892,
+- **Built in that run**: 21 of the 26, with 4,118 test cases, none failed: `ponygirls-subagents` 909,
   `ponygirls-cuckoo` 713, `blabber-contract-suite` 637, `ponygirls-blabber` 488, `ponygirls-bg-tasks` 264,
   `ponygirls-tools-explorer` 250, `ponygirls-historian` 196, `pi-claude-code-subagents` 153 and its composition 10,
   `blabber-contract-native` 140, `ponygirls-pi-ui` 80, `ponygirls-model-picker` 63, `ponygirls-model-stats` 52,

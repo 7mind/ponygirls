@@ -97,6 +97,11 @@ confirmation; its README has the protocol, the amendments and the counts, and
 5. On reading such a comparison: at 4 to 36 sessions per scenario, two runs of one text differed by as much as two
    texts did (4 and 9 of 24; 22 and 13 of 36). Run the old text twice in the same batch and read every difference
    against that pair; a rule's rate of rejecting an unchanged text belongs beside the rule before the runs.
+6. From the last two runs of that pilot: the rate of one fault with one text moved between the hours of a day (1 of
+   20, later 20 of 72), so compare only arms that run at the same time, and when a difference is small count
+   processes, not sessions. And a change in one tool's text showed in the calls of another: two phrases about a CSS
+   selector in a web reader's description doubled the invalid JSON one model wrote into a delegation tool's
+   arguments (30% against 15%, eight processes of 72 sessions each).
 
 ## Suggested unit of work
 
