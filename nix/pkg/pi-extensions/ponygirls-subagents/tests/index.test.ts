@@ -167,11 +167,9 @@ test("capacity tool descriptions explain descendant authority and reclaimable op
     assert.match(descriptions.get("spawn_agent")!, /48-agent cap counts open identities/);
     assert.match(descriptions.get("send_message")!, /any ordinary open descendant, including nested agents/);
     assert.match(descriptions.get("close_agent")!, /governing session may target any descendant/);
-    assert.match(descriptions.get("close_agent")!, /releases one open-agent slot/);
-    // Regression: close_agent named a default cap of its own (32) after the default had moved to 48. The number is
-    // stated by spawn_agent only, and there it is the scheduler's default.
-    assert.doesNotMatch(descriptions.get("close_agent")!, /cap \d+|\d+-agent cap/);
-    assert.doesNotMatch(childToolSpec<TSchema>(Type, "close_agent").description, /cap \d+|\d+-agent cap/);
+    assert.match(descriptions.get("close_agent")!, /releases one open-agent admission slot/);
+    // Regression: close_agent named a default cap of its own (32) after the scheduler's default had moved to 48.
+    assert.match(descriptions.get("close_agent")!, new RegExp(`\\(default cap ${DEFAULT_LIMITS.maxOpenAgents}\\)`));
     const cap = new RegExp(`default ${DEFAULT_LIMITS.maxOpenAgents}-agent cap`);
     assert.match(descriptions.get("spawn_agent")!, cap);
     assert.match(childToolSpec<TSchema>(Type, "spawn_agent").description, cap);

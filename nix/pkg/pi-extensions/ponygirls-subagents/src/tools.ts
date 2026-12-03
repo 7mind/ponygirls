@@ -191,9 +191,9 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
         parameters: waitParameters(T),
       };
     case "list_agents":
-      return { description: `List the agents visible to you (your parent and your subtree) with their state and model, and the capacity in use, which the whole tree shares. ${THINKING_LEVEL_NOTE}`, parameters: T.Object({}) };
+      return { description: "List the agents visible to you (your parent and your subtree), including model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed), and the shared runnable/resident/open capacity.", parameters: T.Object({}) };
     case "read_agent":
-      return { description: READ_DESCRIPTION, parameters: readParameters(T) };
+      return { description: "Read status, a result, all reviewer feedback (view=reviews after task settlement), or bounded events. Status includes model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed). Result/review text is paged with offset and nextOffset.", parameters: readParameters(T) };
     case "spawn_agent":
       return {
         description: "Delegate a task to a new child agent in your subtree. Returns immediately with its id, task-run id, model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed); use wait_agent to join it. You must wait for (or close) your children before finishing. The default 48-agent cap counts open identities, including nested agents and reviewers; close_agent releases slots. A child is never less isolated than you; it can receive only skills and context files you have.",
@@ -202,20 +202,11 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
     case "interrupt_agent":
       return { description: "Interrupt a descendant's active task run (and its descendants).", parameters: T.Object({ target: T.String() }) };
     case "close_agent":
-      return { description: `Permanently close a descendant with its subtree, interrupting active work first. ${CLOSED_AGENT}`, parameters: T.Object({ target: T.String() }) };
+      return { description: "Permanently close any descendant subtree after interruption/cleanup and release each closed identity's open-agent admission slot. Closed identities cannot resume. Sessions, results, worktrees, and cumulative usage are preserved; closing does not resolve uncertain external effects.", parameters: T.Object({ target: T.String() }) };
     default:
       throw err("INVALID", `no child tool named ${name}`);
   }
 }
-
-/** What closing does to an agent, as both close_agent descriptions state it. */
-export const CLOSED_AGENT = "Each closed agent releases one open-agent slot and cannot resume. Sessions, results, worktrees and cumulative usage are preserved; closing neither deletes retained files nor resolves uncertain external effects.";
-
-/** The one place a tool description explains the two thinking levels of a status. */
-export const THINKING_LEVEL_NOTE = "thinkingLevel is the effective level, unresolved until the worker confirms it.";
-
-/** What read_agent reads; the parameters say which view takes which of them. */
-export const READ_DESCRIPTION = "Read one agent. View status: its state. result: the final text of a task run. reviews: every review and reviewer error of a gated or reviewed run, in panel order across all rounds, once the run has settled. events: a bounded page of its events. Result and reviews text is paged: continue with offset = nextOffset until nextOffset is null.";
 
 /** spawn_agent arguments shared by the governing tool and child delegation. */
 export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>): S {
@@ -289,13 +280,12 @@ export function waitParameters<S>(T: TypeBuilder<S>): S {
 export function readParameters<S>(T: TypeBuilder<S>): S {
   return T.Object({
     target: T.String(),
-    // One `enum` node: a union of literals says the same in about twice the characters.
-    view: T.String({ enum: ["status", "result", "reviews", "events"] }),
-    task_run_id: T.Optional(T.String({ description: "result, reviews: an earlier task run (default: the latest)" })),
-    offset: T.Optional(T.Integer({ minimum: 0, description: "result, reviews: character offset into the text (default 0)" })),
-    length: T.Optional(T.Integer({ minimum: 1, description: "result, reviews: at most this many characters (default: as many as fit one reply)" })),
-    cursor: T.Optional(T.Integer({ minimum: 0, description: "events: after this cursor (default 0)" })),
-    limit: T.Optional(T.Integer({ minimum: 1, maximum: 100, description: "events: page size (default 20)" })),
+    view: T.Union([T.Literal("status"), T.Literal("result"), T.Literal("reviews"), T.Literal("events")]),
+    task_run_id: T.Optional(T.String({ description: "result/reviews view: a specific earlier task run (default: the latest)" })),
+    offset: T.Optional(T.Integer({ minimum: 0, description: "result/reviews view: character offset into the text (default 0); continue with nextOffset until null" })),
+    length: T.Optional(T.Integer({ minimum: 1, description: "result/reviews view: at most this many characters (default: as many as fit one reply)" })),
+    cursor: T.Optional(T.Integer({ minimum: 0 })),
+    limit: T.Optional(T.Integer({ minimum: 1, maximum: 100 })),
   });
 }
 
