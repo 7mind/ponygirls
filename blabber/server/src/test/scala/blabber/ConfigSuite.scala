@@ -23,6 +23,8 @@ final class ConfigSuite extends munit.FunSuite {
     value.fold(parent.downField(path.last).delete)(replacement => parent.withFocus(_.mapObject(_.add(path.last, replacement)))).top.getOrElse(fail("no such member: " + path))
   }
   private def refused(json: Json): String = intercept[ConfigFault](Config.load(write(json))).message
+  /** The section `database` of a configuration that has it. */
+  private def postgresql(config: Config): PostgresqlConfig = config.postgresql.getOrElse(fail("the section database"))
 
   test("the example configuration loads and carries the production values") {
     val config = Config.load(example)
@@ -37,9 +39,9 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(config.authReload, 1000.millis)
     assertEquals(config.retrieval, RetrievalConfig(blabber.retrieval.ProjectionPolicy(8192), None, maxConcurrent = 2, maxQueued = 8, batchSize = 4,
       leaseSeconds = 120, pollInterval = 500.millis))
-    assertEquals(config.database.limits.maxConnections, 12)
-    assertEquals(config.databasePool, JdbcPoolSizing.partitioned(config.database.limits, None, None, 0).toOption.get)
-    assertEquals(config.databaseStartWait, 120.seconds)
+    assertEquals(postgresql(config).database.limits.maxConnections, 12)
+    assertEquals(postgresql(config).pool, JdbcPoolSizing.partitioned(postgresql(config).database.limits, None, None, 0).toOption.get)
+    assertEquals(postgresql(config).startWait, 120.seconds)
     // Design 4.2 and 4.10: the operator, a person and an administrator with a login and no token; a service account with a token.
     assertEquals(config.auth.users, Vector(
       DeclaredUserConfig("operator", "human", "Operator", Vector.empty, Some("operator"), Some("/var/lib/blabber/credentials/operator.pbkdf2"), enabled = true, admin = true),
@@ -282,8 +284,130 @@ final class ConfigSuite extends munit.FunSuite {
     val limits = exampleJson.hcursor.downField("database").downField("limits")
     val sized = limits.withFocus(_.mapObject(_.add("startWaitMs", Json.fromInt(5000)).add("requestConnections", Json.fromInt(6)).add("backgroundConnections", Json.fromInt(2)))).top.get
     val config = Config.load(write(sized))
-    assertEquals(config.databaseStartWait, 5.seconds)
-    assertEquals((config.databasePool.request, config.databasePool.background), (6, 2))
+    assertEquals(postgresql(config).startWait, 5.seconds)
+    assertEquals((postgresql(config).pool.request, postgresql(config).pool.background), (6, 2))
+  }
+
+  /** The section `clickhouse` of a server that nothing listens for; `members` are added to it or replace its own. */
+  private def clickhouse(members: (String, Json)*): Json = Json.fromFields(Vector("url" -> Json.fromString("http://127.0.0.1:1"),
+    "database" -> Json.fromString("blabber_synthetic"), "user" -> Json.fromString("synthetic")) ++ members)
+  /** `json` as a configuration that selects ClickHouse, with the given section. */
+  private def onClickHouse(json: Json, section: Json): Json = json.mapObject(_.add("storage", Json.fromString("clickhouse")).add("clickhouse", section))
+  private def beside(json: Json, section: Json): Json = json.mapObject(_.add("clickhouse", section))
+  private def storage(json: Json, value: Json): Json = json.mapObject(_.add("storage", value))
+  private def without(json: Json, member: String): Json = json.mapObject(_.remove(member))
+  private def clickhouseOf(config: Config): ClickHouseConfig = config.clickhouse.getOrElse(fail("the section clickhouse"))
+  private def endpoint(url: String, database: String, user: String, passwordFile: Option[String]): ponygirls.clickhouse.Endpoint =
+    ponygirls.clickhouse.Endpoint(java.net.URI.create(url), database, user, passwordFile.map(Path.of(_)))
+  private val PasswordFile = "/var/lib/blabber/credentials/clickhouse-password"
+
+  test("a configuration without the key storage selects PostgreSQL, as storage postgresql does; a clickhouse section beside it is read and not selected") {
+    val loaded = Config.load(example)
+    assertEquals((loaded.store, loaded.clickhouse), (StoreConfig.Postgresql(postgresql(loaded)), None))
+    assertEquals(Config.load(write(storage(exampleJson, Json.fromString("postgresql")))), loaded)
+    val both = Config.load(write(beside(exampleJson, clickhouse("passwordFile" -> Json.fromString(PasswordFile)))))
+    assertEquals((both.store, both.postgresql), (loaded.store, loaded.postgresql))
+    assertEquals(both.clickhouse, Some(ClickHouseConfig(endpoint("http://127.0.0.1:1", "blabber_synthetic", "synthetic", Some(PasswordFile)), 120.seconds)))
+    assertEquals(both.copy(clickhouse = None), loaded)
+  }
+
+  test("storage clickhouse selects the clickhouse section: the endpoint, its password file if it names one, and a start wait of 120 seconds unless it configures one; the database section may be absent, and beside it is read and not selected") {
+    val selected = Config.load(write(onClickHouse(exampleJson, clickhouse("passwordFile" -> Json.fromString(PasswordFile)))))
+    assertEquals((selected.store, clickhouseOf(selected).startWait, ponygirls.clickhouse.ClickHouseWait.defaultBound), (StoreConfig.ClickHouse(clickhouseOf(selected)), 120.seconds, 120.seconds))
+    assertEquals(clickhouseOf(selected).endpoint, endpoint("http://127.0.0.1:1", "blabber_synthetic", "synthetic", Some(PasswordFile)))
+    assertEquals(selected.postgresql, Config.load(example).postgresql)
+    assertEquals(clickhouseOf(Config.load(write(onClickHouse(exampleJson, clickhouse("startWaitMs" -> Json.fromInt(1000)))))).startWait, 1.second)
+    val alone = Config.load(write(onClickHouse(without(exampleJson, "database"), clickhouse("url" -> Json.fromString("https://clickhouse.test:8443/")))))
+    assertEquals((alone.postgresql, alone.store), (None, StoreConfig.ClickHouse(ClickHouseConfig(endpoint("https://clickhouse.test:8443/", "blabber_synthetic", "synthetic", None), 120.seconds))))
+    // Nothing but the store differs from the example's configuration.
+    assertEquals(alone.copy(store = selected.store, postgresql = selected.postgresql, clickhouse = selected.clickhouse), selected)
+    assertEquals(selected.copy(store = Config.load(example).store, clickhouse = None), Config.load(example))
+  }
+
+  test("the clickhouse section admits what the engine's endpoint admits, and a start wait of a second to an hour") {
+    def admitted(members: (String, Json)*): ClickHouseConfig = clickhouseOf(Config.load(write(onClickHouse(without(exampleJson, "database"), clickhouse(members*)))))
+    Vector("http://clickhouse.test", "http://127.0.0.1:8123/", "https://[::1]:8443", "http://127.0.0.1:65535").foreach { url =>
+      assertEquals(admitted("url" -> Json.fromString(url)).endpoint.uri, java.net.URI.create(url))
+    }
+    Vector("_", "B_1", "a" * 64).foreach(name => assertEquals(admitted("database" -> Json.fromString(name)).endpoint.database, name))
+    Vector("blabber", "b l", "blabber\u00ff", "u" * 128).foreach(name => assertEquals(admitted("user" -> Json.fromString(name)).endpoint.user, name))
+    assertEquals(admitted("passwordFile" -> Json.fromString("/p")).endpoint.passwordFile, Some(Path.of("/p")))
+    assertEquals(admitted().endpoint.passwordFile, None)
+    assertEquals((admitted("startWaitMs" -> Json.fromInt(1000)).startWait, admitted("startWaitMs" -> Json.fromInt(3600000)).startWait), (1.second, 1.hour))
+  }
+
+  Vector[(String, Json => Json, String)](
+    ("storage names no store this server has", storage(_, Json.fromString("mysql")), "storage"),
+    ("storage in another spelling", storage(_, Json.fromString("ClickHouse")), "storage"),
+    ("storage empty", storage(_, Json.fromString("")), "storage"),
+    ("storage null", storage(_, Json.Null), "storage"),
+    ("storage not a string", storage(_, Json.True), "storage"),
+    ("storage clickhouse without the clickhouse section", storage(_, Json.fromString("clickhouse")), "clickhouse"),
+    ("storage postgresql without the database section", json => without(storage(json, Json.fromString("postgresql")), "database"), "database"),
+    ("no storage and no database section", without(_, "database"), "database"),
+    ("no storage, no database section and a clickhouse section", json => beside(without(json, "database"), clickhouse()), "database")
+  ).foreach { (name, change, member) =>
+    test(s"a configuration is refused as a configuration fault that names the member, at check-config too: $name") {
+      val json = change(exampleJson)
+      assertEquals(refused(json), "invalid configuration: " + member)
+      assertEquals(startFailure("check-config", write(json).toString),
+        (cats.effect.ExitCode.Error, s"blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: $member\"\n"))
+    }
+  }
+
+  private val Secret = "sentinel-value-that-must-not-be-printed"
+  Vector[(String, Json, String)](
+    ("not an object", Json.fromString("http://127.0.0.1:8123"), ""),
+    ("null", Json.Null, ""),
+    ("without url", without(clickhouse(), "url"), "url"),
+    ("without database", without(clickhouse(), "database"), "database"),
+    ("without user", without(clickhouse(), "user"), "user"),
+    ("url not a string", clickhouse("url" -> Json.fromInt(8123)), "url"),
+    ("url that is no URL", clickhouse("url" -> Json.fromString("not a url " + Secret)), "url"),
+    ("url without a scheme", clickhouse("url" -> Json.fromString("127.0.0.1:8123")), "url"),
+    ("url of another scheme", clickhouse("url" -> Json.fromString("jdbc:clickhouse://127.0.0.1:8123")), "url"),
+    ("url without a host", clickhouse("url" -> Json.fromString("http:///blabber")), "url"),
+    ("url with credentials", clickhouse("url" -> Json.fromString(s"http://user:$Secret@127.0.0.1:8123")), "url"),
+    ("url with a path", clickhouse("url" -> Json.fromString("http://127.0.0.1:8123/blabber")), "url"),
+    ("url with a query", clickhouse("url" -> Json.fromString("http://127.0.0.1:8123/?database=blabber")), "url"),
+    ("url with a fragment", clickhouse("url" -> Json.fromString("http://127.0.0.1:8123/#blabber")), "url"),
+    ("url with port 0", clickhouse("url" -> Json.fromString("http://127.0.0.1:0")), "url"),
+    ("url with a port beyond 65535", clickhouse("url" -> Json.fromString("http://127.0.0.1:65536")), "url"),
+    ("database that is no name", clickhouse("database" -> Json.fromString("blabber-production")), "database"),
+    ("database of 65 characters", clickhouse("database" -> Json.fromString("a" * 65)), "database"),
+    ("database empty", clickhouse("database" -> Json.fromString("")), "database"),
+    ("database not a string", clickhouse("database" -> Json.fromInt(1)), "database"),
+    ("user empty", clickhouse("user" -> Json.fromString("")), "user"),
+    ("user not a string", clickhouse("user" -> Json.fromInt(1)), "user"),
+    ("user of 129 characters", clickhouse("user" -> Json.fromString("u" * 129)), "user"),
+    ("user with a control character", clickhouse("user" -> Json.fromString("blabber\u0001")), "user"),
+    ("user with a character no HTTP header carries", clickhouse("user" -> Json.fromString("пользователь")), "user"),
+    ("password file that is not absolute", clickhouse("passwordFile" -> Json.fromString("clickhouse.password")), "passwordFile"),
+    ("password file null", clickhouse("passwordFile" -> Json.Null), "passwordFile"),
+    ("password file not a string", clickhouse("passwordFile" -> Json.fromInt(1)), "passwordFile"),
+    ("start wait below a second", clickhouse("startWaitMs" -> Json.fromInt(999)), "startWaitMs"),
+    ("start wait beyond an hour", clickhouse("startWaitMs" -> Json.fromInt(3600001)), "startWaitMs"),
+    ("start wait not a number", clickhouse("startWaitMs" -> Json.fromString("1000")), "startWaitMs"),
+    ("start wait null", clickhouse("startWaitMs" -> Json.Null), "startWaitMs"),
+    ("a member the section does not have", clickhouse("passwordFiel" -> Json.fromString("/run/secrets/" + Secret)), "(unknown member)"),
+    ("a limit of the engine", clickhouse("limits" -> Json.obj("unitSeconds" -> Json.fromInt(120))), "(unknown member)")
+  ).foreach { (name, section, member) =>
+    test(s"a clickhouse section is refused as a configuration fault that names the member and no value, at check-config too, whichever store is selected: $name") {
+      Vector(onClickHouse(exampleJson, section), onClickHouse(without(exampleJson, "database"), section), beside(exampleJson, section)).foreach { json =>
+        assertEquals(refused(json), "invalid configuration: clickhouse." + member)
+        assertEquals(startFailure("check-config", write(json).toString),
+          (cats.effect.ExitCode.Error, s"blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: clickhouse.$member\"\n"))
+      }
+    }
+  }
+
+  test("a database section beside storage clickhouse is validated as it is when it is selected") {
+    Vector[(List[String], Json)](List("database", "jdbcUrl") -> Json.fromString("jdbc:postgresql://secret:password@localhost/test"),
+      List("database", "limits", "maxConnections") -> Json.fromInt(0), List("database", "limits", "startWaitMs") -> Json.fromInt(999),
+      List("database", "limits", "extra") -> Json.fromInt(1), List("database", "limits") -> Json.Null, List("database") -> Json.Null).foreach { (path, value) =>
+      val changed = change(path, Some(value))
+      assertEquals(refused(onClickHouse(changed, clickhouse())), refused(changed), path.mkString("."))
+    }
   }
 
   /** What a start that fails prints: one line on standard error. */
@@ -323,6 +447,51 @@ final class ConfigSuite extends munit.FunSuite {
       (cats.effect.ExitCode.Error, "blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: listenHost\"\n"))
     val (missingCode, missingLine) = startFailure("check-config", write(change(List("limits", "bodyBytes"), None)).toString)
     assertEquals((missingCode, missingLine), (cats.effect.ExitCode.Error, "blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: limits.bodyBytes\"\n"))
+  }
+
+  test("check-config accepts a configuration that selects ClickHouse, with and without a database section, and reaches no store: nothing listens at either endpoint") {
+    val credentials = blabber.support.Credentials.create(temp)
+    val password = credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")
+    val digest = credentials.file("ci.sha256", credentials.digestHex(credentials.token()) + "\n")
+    val credentialed = exampleJson.hcursor.downField("auth").downField("users").downArray.downField("passwordHashFile").set(Json.fromString(password)).up.up
+      .downN(1).downField("tokens").downArray.downField("hashFile").set(Json.fromString(digest)).top.get
+    val unreachable = change(List("database", "jdbcUrl"), Some(Json.fromString("jdbc:postgresql://127.0.0.1:1/blabber_synthetic"))).hcursor.downField("database").focus.get
+    Vector(onClickHouse(credentialed.mapObject(_.add("database", unreachable)), clickhouse()), onClickHouse(without(credentialed, "database"), clickhouse())).foreach { json =>
+      assertEquals(startFailure("check-config", write(json).toString), (cats.effect.ExitCode.Success, ""))
+    }
+  }
+
+  // Real time: the start wait of the configuration, given short.
+  test("a start on PostgreSQL asks nothing of a clickhouse section beside it: with the database away for database.limits.startWaitMs, migrate ends with PostgreSQL's two lines alone, whether nothing listens at the section's address or a listener of the case's own counts who connects") {
+    val credentials = blabber.support.Credentials.create(temp)
+    val password = credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")
+    val digest = credentials.file("ci.sha256", credentials.digestHex(credentials.token()) + "\n")
+    val credentialed = exampleJson.hcursor.downField("auth").downField("users").downArray.downField("passwordHashFile").set(Json.fromString(password)).up.up
+      .downN(1).downField("tokens").downArray.downField("hashFile").set(Json.fromString(digest)).top.get
+    // A PostgreSQL server that is not there, asked as a user whose password file is readable, and waited for a second.
+    val away = credentialed.hcursor.downField("database").withFocus(_.mapObject(_.add("jdbcUrl", Json.fromString("jdbc:postgresql://127.0.0.1:1/blabber_synthetic"))
+      .add("passwordFile", Json.fromString(credentials.file("database.password", "synthetic-not-a-secret")))))
+      .downField("limits").withFocus(_.mapObject(_.add("startWaitMs", Json.fromInt(1000)))).top.get
+    val PostgresLines = "blabber database-wait code=jdbc-08001\nblabber failure stage=database-wait code=jdbc-08001 error=JdbcFailure message=\"database-wait-timeout\"\n"
+    def started(json: Json): Unit = {
+      val began = System.nanoTime()
+      val (exit, lines) = startFailure("migrate", write(json).toString)
+      assertEquals((exit, lines), (cats.effect.ExitCode.Error, PostgresLines))
+      assert(!lines.toLowerCase.contains("clickhouse"), lines)
+      assert((System.nanoTime() - began).nanos >= 1.second)
+    }
+    // The file without the section, then with it: a start that asked the section would end within its own second, with
+    // lines of its own.
+    started(away)
+    val unheard = clickhouse("startWaitMs" -> Json.fromInt(1000))
+    started(beside(away, unheard))
+    started(storage(beside(away, unheard), Json.fromString("postgresql")))
+    // At an address where the case listens, nobody connects.
+    scala.util.Using.resource(new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))) { listener =>
+      listener.setSoTimeout(250)
+      started(beside(away, clickhouse("url" -> Json.fromString(s"http://127.0.0.1:${listener.getLocalPort}"), "startWaitMs" -> Json.fromInt(1000))))
+      intercept[java.net.SocketTimeoutException](listener.accept())
+    }
   }
 
   test("check-config reads the web root as serve does: a symbolic link inside it is refused, named relative to it") {
