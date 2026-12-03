@@ -1,7 +1,7 @@
 # Compaction that terminates on long sessions: Pi patch, settings, extension
 
-Status: implemented on 2026-12-03 as designed below; results in section 7. It takes effect with a
-Home Manager switch and a restart of each Pi session. Owner's direction (Q336, verbatim): "I think we could do A+B and even
+Status: implemented on 2026-12-03 as designed below, the workers' settings of 5.4 included; results
+in section 7. It takes effect with a Home Manager switch and a restart of each Pi session. Owner's direction (Q336, verbatim): "I think we could do A+B and even
 modify the threshold (C). Let me explain: we could bake Pi patch but also an extension which would
 allow us to see compaction stats and modify settings on the fly using our session-project-global
 pattern".
@@ -580,6 +580,59 @@ Recorded and not changed, with the reason:
   there first after the Home Manager switch); the launchers' sharing of the defaults file on a
   real named profile (their profile tests cover the lists).
 - Outside the change: subagent workers (5.3).
+
+### 7.3 Results for the workers' settings (2026-12-03, sections 5.4 and 5.5)
+
+- Unit W: two candidates, each approved by its reviewer with recorded findings only (`762ff37d9`;
+  `5663815d5` after the corrections of 5.5). The first review of the first candidate was blocked by
+  the coordinator's own acceptance script, not by a finding: the script took its test counts from
+  the output of its `nix build` and failed on an empty output when every check was already built.
+  It was corrected (the verdict is the exit status of `nix build`; counts come from the stored
+  build logs), shown to pass on the candidate and to fail on a planted failing assertion, and the
+  same candidate was reviewed again.
+- Tests: `ponygirls-subagents` 865 → 892, `ponygirls-compaction` 89 → 90; none skipped.
+- Single mutations: a list of 25, written from 5.4 before the first candidate existed, on a
+  snapshot of it: 25 killed, each by a named test. Three entries added for the corrections before
+  they existed; on a snapshot of the corrected candidate all 28 killed. Positive control: the first
+  one (the payload check's refusal of an unknown profile) survived, because the base has no test
+  of that refusal; a second one, which an existing test asserts, was killed. The snapshots' hash
+  manifests were equal before and after each run.
+- Repeated runs of the unit's test files that start real worker processes, 12 runs on a snapshot,
+  each with a temporary directory of its own: before the corrections 11 of 12 left the test's
+  directory behind, and in 2 of 5 earlier runs the test failed and the test process hung (5.5,
+  correction 1); after them 12 of 12 exit 0, leave nothing of their own and no worker process.
+  The flake check had passed three times in a row on the defective test.
+- Merged with main `ae090e53c` (head `15d8aa7b1`): all 135 flake checks evaluate; the 22 whose
+  derivation differs from main's build; `nix flake check --no-build` passes; every member of
+  `verify-all` is in the store.
+- The consumer flake that copies the extension tree and patches it by exact text, evaluated and
+  built read-only with this repository's input overridden to the head: its check of the patched
+  tree passes at the unit's base and at the head (20 tests of its own and 10 of this tree's
+  `parent-model.test.ts`), and the owner's home configuration evaluates with no failed assertion.
+- In the real host: a real `pi` process in a private terminal, a scripted provider, a disposable
+  agent directory. The parent spawns one reader and gives it two tasks; the worker's second answer
+  reports a context of 150,000 tokens on a window of 200,000. Runs differ in one thing each:
+
+| run | extension tree | the parent's files | the worker |
+|---|---|---|---|
+| A | main `ae090e53c` | `settings.json`: reserve 100000, keep recent 1, summary limit 250 | no summary request, no compaction |
+| B | head `15d8aa7b1` | the same | compacts: two summary requests, the history one states 1000 characters (the turn-prefix request states none, as in Pi) |
+| C | the consumer flake's patched tree of that head | the same | as B |
+| D0 | head | `settings.json`: reserve 16384, keep recent 1 | no summary request, no compaction |
+| D | head | as D0, and a defaults file giving the worker's model id 120000 | compacts; no limit stated |
+| E | head | a defaults file of version 2 | no worker process and no worker request: the spawn fails with "Invalid compaction defaults in <path>: Expected version 1", and the second task's reload fails with the same cause |
+
+  In every run the worker's own `settings.json` held only the cache-warming line, `pi` exited
+  with status 0 and no process it had started was left. Scripts and evidence: `tui-unit-w/` in
+  the debug notes of 2026-12-03.
+- Not exercised: a real model; a project the governing session does not trust (the fixture
+  trusts always; the reading's use of trust is unit-tested); a lock held by another Pi process
+  (unit test); a gate reviewer and a restore in the real host (the port is called in the one
+  function every launch goes through).
+- Recorded by the second review and left: the wiring test gives a relative agent directory only,
+  so replacing Pi's resolution by a plain `resolve` of the environment value would pass it (a
+  literal `~` would then be looked for under the working directory); a failing teardown replaces
+  the failed assertion in a test's report.
 
 ## 8. Prompt wording and measurements
 
