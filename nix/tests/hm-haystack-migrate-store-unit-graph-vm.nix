@@ -6,10 +6,12 @@
 # stands before the command; and the refusals where no start is asked for by hand: while the server waits for its
 # automatic restart after a failed exit, at that restart itself, for a server without its mark, and for both units
 # started in one request. And the two units of the way back (revert-store; the same with --target-unreachable), which
-# stand in that interlock with the migration's mark: that nothing starts them and no switch touches them, that none
-# of the three runs beside the server or beside another of the three (one started while another runs, and two or
-# three started in one request: a command never runs without the mark), what each asks its executable, and that the
-# unit named for an unreachable target runs without the ClickHouse store's readiness unit, which the other waits for.
+# stand in that interlock, each of the three with a mark of its own that the server's unit tests: that nothing starts
+# them and no switch touches them, that none of the three runs beside the server or beside another of the three (one
+# started while another runs; two or three started in one request; a late start beside a runner, and the end of a
+# refused unit, which leaves the runner's mark; a unit that is killed, which leaves none), what each asks its
+# executable, and that the unit named for an unreachable target runs without the ClickHouse store's readiness unit,
+# which the other waits for.
 # The unit graph only: the server's executable and the two readiness units are explicitly synthetic (no store is
 # reached; the cut-over and the way back themselves, with the native server and both stores, are
 # haystack-migrate-store-vm, of the NixOS module). The crawler, the search engine and the proxy are not this check's
