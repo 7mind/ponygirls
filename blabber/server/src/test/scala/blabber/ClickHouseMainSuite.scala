@@ -55,7 +55,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     * `port` whose own origin is the allowed one, credential files of the case, and the accounts reloaded five times a
     * second. `beside`: the example's section `database` stays beside it (a PostgreSQL server that nothing in a case
     * provides). */
-  private def configuration(dir: Path, section: Json, port: Int, beside: Boolean = false): String = {
+  private def configuration(dir: Path, section: Json, port: Int, beside: Boolean = false, change: Json => Json = identity): String = {
     def file(name: String, content: String): Json = Json.fromString(Files.writeString(dir.resolve(name), content).toString)
     val example = io.circe.parser.parse(Files.readString(Path.of("..", "docs", "config.example.json"))).fold(throw _, identity)
     val origin = Json.arr(Json.fromString(s"http://127.0.0.1:$port"))
@@ -64,8 +64,8 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       .downN(1).downField("tokens").downArray.downField("hashFile").set(file("ci.sha256", ponygirls.auth.Secrets.digest(token) + "\n")).top.get
     val auth = credentialed.hcursor.downField("auth").withFocus(_.mapObject(_.add("cookieSecure", Json.False).add("allowedHosts", Json.arr(Json.fromString("127.0.0.1")))
       .add("allowedOrigins", origin).add("insecureHttpOrigins", origin))).top.get
-    Files.writeString(dir.resolve("blabber.json"), auth.mapObject(_.filterKeys(key => beside || key != "database").add("storage", Json.fromString("clickhouse")).add("clickhouse", section)
-      .add("listenPort", Json.fromInt(port)).add("authReloadMs", Json.fromInt(200))).noSpaces).toString
+    Files.writeString(dir.resolve("blabber.json"), change(auth.mapObject(_.filterKeys(key => beside || key != "database").add("storage", Json.fromString("clickhouse")).add("clickhouse", section)
+      .add("listenPort", Json.fromInt(port)).add("authReloadMs", Json.fromInt(200)))).noSpaces).toString
   }
   /** The rows of a kind as the ClickHouse server holds them: key and body of every version, in key order. */
   private def held(db: TestDatabase, kind: String): Vector[(String, String)] =
@@ -98,8 +98,8 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   }
   private val Room = "selection"
   private val Session = "pi:m1"
-  private def attach(port: Int): Int = post(port, "attach", Wire.encode(api.AttachRequest.codecJson,
-    api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1", "anthropic/claude-sonnet-4-5", "medium"), "main", "", api.Accept.Room, None)))._1
+  private def attach(port: Int, session: String = Session, nick: String = "main"): Int = post(port, "attach", Wire.encode(api.AttachRequest.codecJson,
+    api.AttachRequest(Room, session, api.AgentInfo("tester", "host-1.example", "pi", session.stripPrefix("pi:"), "anthropic/claude-sonnet-4-5", "medium"), nick, "", api.Accept.Room, None)))._1
   /** A post of the attached session: the status, and of an answered one the sequence and whether it was a replay. */
   private def say(port: Int, body: String, requestId: String, via: HttpClient = client): (Int, Option[(Int, Boolean)]) = {
     val answer = post(port, "post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, body, None, requestId)), via)
@@ -176,6 +176,81 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       assertEquals(server.exited(ExitBound), Some(1))
       assertEquals(server.errors(Serving), List("blabber failure stage=serve code=store-fault error=ClickHouseFailure message=\"store-fault\""))
     } finally server.close()
+  }
+
+  /** `json` with `limits.bodyBytes` of `bytes`. */
+  private def bodies(bytes: Int)(json: Json): Json = json.hcursor.downField("limits").withFocus(_.mapObject(_.add("bodyBytes", Json.fromInt(bytes)))).top.get
+  /** The layout row of a store whose record of the largest body is `bytes`. */
+  private def recorded(bytes: Int): (String, String) = "version" -> s"""{"layout":3,"bucket":1024,"bodyBytes":$bytes}"""
+  /** A body of `bytes` bytes that is as heavy in an answer of the store as a body of that size can be: control
+    * characters, which a JSON document writes in six characters each and an answer of the engine in seven. The first
+    * tells the body `n` from the others (a sender's body is not stored twice within the duplicate window) and weighs
+    * what the others weigh. */
+  private def heaviest(bytes: Int, n: Int): String = (0x0E + n).toChar.toString + "\u0001" * (bytes - 1)
+  /** A request whose answer may be tens of megabytes: the status and the answer's bytes, not decoded. */
+  private def heavy(port: Int, operation: String, body: Json): (Int, Array[Byte]) = {
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(120))
+      .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
+    val answer = client.send(request, HttpResponse.BodyHandlers.ofByteArray())
+    answer.statusCode -> answer.body
+  }
+  /** How often `bytes` holds the six characters by which a JSON document writes U+0001. */
+  private def controls(bytes: Array[Byte]): Long = {
+    val mark = ("\\" + "u0001").getBytes(java.nio.charset.StandardCharsets.US_ASCII)
+    var (count, at) = (0L, 0)
+    while (at <= bytes.length - mark.length) {
+      if ((0 until mark.length).forall(offset => bytes(at + offset) == mark(offset))) { count += 1; at += mark.length } else at += 1
+    }
+    count
+  }
+  /** The room list as the token's account reads it: the status and the body. */
+  private def rooms(port: Int): (Int, String) = {
+    val answer = client.send(HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/rooms")).timeout(JavaDuration.ofSeconds(60))
+      .header("Authorization", "Bearer " + token).GET().build(), HttpResponse.BodyHandlers.ofString())
+    answer.statusCode -> answer.body
+  }
+  /** `work` beside a server that serves the configuration `path` and is then stopped as a supervisor stops it. */
+  private def serving[A](dir: Path, path: String)(work: => A): A = {
+    val server = MainChild.start(dir, "serve", path)
+    try {
+      ready(server)
+      val result = work
+      server.terminate()
+      assertEquals((server.exited(ExitBound), server.errors(Serving)), (Some(0), Nil))
+      result
+    } finally server.close()
+  }
+
+  // Ten bodies of a megabyte travel through HTTP, in and out twice: the case's time is theirs.
+  store.test("the store's record of the largest body over three starts of one database: a start with a larger limits.bodyBytes raises the record in its own migrate stage and stores bodies of that size; a start with the smaller limit again leaves the record, and a history, a pull and the room list answer what was stored under the larger one: more of the heaviest bodies than one answer of the store holds") { case (dir, db) =>
+    val port = freePort()
+    val (small, large, heavyBodies) = (8192, blabber.domain.Limits.MaxBodyBytes, 10)
+    val Reader = "pi:m2"
+    def limited(name: String, bytes: Int): String = configuration(Files.createDirectory(dir.resolve(name)), section(db), port, change = bodies(bytes))
+    // The first start lays the store out under the example's limit of a body.
+    serving(dir, limited("first", small))(assertEquals(held(db, Layout), Vector(recorded(small))))
+    // A start with a larger limit: its own migrate stage has raised the record before it serves, and it stores bodies
+    // of that size. Ten of the heaviest: a page of such rows is 8, and ten are beyond one answer of the store.
+    serving(dir, limited("second", large)) {
+      assertEquals(held(db, Layout), Vector(recorded(small), recorded(large)))
+      // A second session of the room is there when they are stored: a pull delivers a session what others posted.
+      assertEquals((attach(port), attach(port, Reader, "reader")), (200, 200))
+      (0 until heavyBodies).foreach(n => assertEquals(say(port, heaviest(large, n), s"heavy-$n")._1, 200, s"the heavy post $n"))
+    }
+    // A start with the smaller limit again: nothing lowers the record, and what was stored under the larger limit is
+    // read by the page that the record counts, where the limit alone would ask for all ten rows in one statement.
+    serving(dir, limited("third", small)) {
+      assertEquals(held(db, Layout), Vector(recorded(small), recorded(large)))
+      val history = heavy(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
+      assertEquals((history._1, controls(history._2)), (200, heavyBodies.toLong * (large - 1)))
+      val pull = heavy(port, "pull", Wire.encode(api.PullRequest.codecJson, api.PullRequest(Room, Reader, 0, 50, 0, api.Activity.Idle)))
+      assertEquals((pull._1, controls(pull._2)), (200, heavyBodies.toLong * (large - 1)))
+      val listed = rooms(port)
+      assert(listed._1 == 200 && listed._2.contains("\"" + Room + "\""), s"the room list: ${listed._1}")
+      // What this start stores is bounded by its own limit.
+      assertEquals(say(port, heaviest(small, 0), "small")._1, 200)
+      assertEquals(held(db, Layout), Vector(recorded(small), recorded(large)))
+    }
   }
 
   /** A request that failed: the status and the failure's code. */
