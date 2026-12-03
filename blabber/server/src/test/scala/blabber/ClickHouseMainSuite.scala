@@ -38,8 +38,8 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   private val AccountLayout = "account.layout" -> "version"
   private val IndexLayout = "retrieval.layout" -> "YmxhYmJlcg"
   /** What a start says of a store whose account rows, and whose index, are of another layout. */
-  private val AccountsOfAnotherLayout = "blabber failure stage=migrate code=internal error=AccountFailure message=\"unexpected failure\""
-  private val IndexOfAnotherLayout = "blabber failure stage=migrate code=internal error=RetrievalError message=\"unexpected failure\""
+  private val AccountsOfAnotherLayout = "blabber failure stage=migrate code=config error=ConfigFault message=\"the account rows are of another layout\""
+  private val IndexOfAnotherLayout = "blabber failure stage=migrate code=config error=ConfigFault message=\"the index is of another layout\""
 
   /** A directory and a database of the case's own. */
   private val store = FunFixture[(Path, TestDatabase)](

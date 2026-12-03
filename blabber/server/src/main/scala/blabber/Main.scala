@@ -15,9 +15,10 @@ import fs2.io.net.Network
 import java.nio.file.Path
 import java.time.{Clock, Duration}
 import org.http4s.ember.server.EmberServerBuilder
-import ponygirls.auth.{ImperativeRuntime, PasswordHasher}
+import ponygirls.auth.{AccountFailure, ImperativeRuntime, PasswordHasher}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ClickHouseStart, ClickHouseWait, EngineConfig}
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.{CandidatePolicy, RetrievalError}
+import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.runtime.{CatsIOInjector, DatabaseWait, JdbcDatabase, JdbcPoolSizing, StartFailure}
 import scala.concurrent.duration.*
 
@@ -38,7 +39,7 @@ object Main extends IOApp {
           // account layer publishes every reload into it.
           val published = new PublishedAuth(auth)
           opened(config, new Standing(() => published.current), address.nonEmpty).use { store =>
-            stage("migrate", store.storage.migrate) *> address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, store, _))
+            stage("migrate", store.migrate) *> address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, store, _))
           }
         }
         }
@@ -50,11 +51,17 @@ object Main extends IOApp {
   /** Names the start step that failed; the innermost stage wins, a failure outside every stage is `start`. */
   private def staged(name: String, port: Option[Int] = None): PartialFunction[Throwable, Throwable] = { case error if !error.isInstanceOf[StageFailure] => StageFailure(name, port, error) }
   private def stage[A](name: String, work: => IO[A], port: Option[Int] = None): IO[A] = IO.defer(work).adaptError(staged(name, port))
-  /** The storage of the selected store, and what ends a serving process from below the ports: `fault` fails when the
-    * store can no longer be continued from. The ClickHouse engine says so when its log contradicts itself or when it
-    * cannot tell what became of a unit whose block it sent (`store-fault`: every unit fails from then on, and the
-    * service must stop); PostgreSQL has no such state, and its `fault` never ends. */
-  private final class Opened(val storage: BlabberStorage, val fault: IO[Nothing])
+  /** The storage of the selected store; its layout step as a start runs it; and what ends a serving process from
+    * below the ports. `migrate` is the storage's, and on ClickHouse it names two refusals that the shared adapters
+    * make by failures of their own. `fault` fails when the store can no longer be continued from. The ClickHouse engine
+    * says so when its log contradicts itself or when it cannot tell what became of a unit whose block it sent
+    * (`store-fault`: every unit fails from then on, and the service must stop); PostgreSQL has no such state, and its
+    * `fault` never ends. */
+  private final class Opened(val storage: BlabberStorage, val migrate: IO[Unit], val fault: IO[Nothing])
+  /** What a start on ClickHouse says of a store whose account rows, and whose index, are of a layout this binary does
+    * not know: fixed text, nothing of a row. */
+  private val AccountsOfAnotherLayout = "the account rows are of another layout"
+  private val IndexOfAnotherLayout = "the index is of another layout"
   /** The one place that names a backend: the storage of the store the configuration selects, opened for the process;
     * everything after it knows the storage's ports only. Either store is first waited for, bounded (stage
     * `database-wait`), and then opened (stage `database`): PostgreSQL as the process's one pool, ClickHouse as the
@@ -70,15 +77,28 @@ object Main extends IOApp {
       case StoreConfig.Postgresql(section) =>
         Resource.eval(stage("database-wait", IO.interruptibleMany(DatabaseWait.await(section.database, section.startWait, waitLine)))) *>
           JdbcDatabase.service(section.database, poolSizing(section, serving)).adaptError(staged("database"))
-            .map(database => new Opened(PostgresBlabberStorage(database, config.retrieval.policy, space, config.indexing, standing), IO.never))
+            .map { database =>
+              val storage = PostgresBlabberStorage(database, config.retrieval.policy, space, config.indexing, standing)
+              new Opened(storage, storage.migrate, IO.never)
+            }
       case StoreConfig.ClickHouse(section) =>
         // The engine's bounds are its production values: the readers' and the writers' admission are not derived from
         // `maxConnections` here. The store's shape is production's for the engine's answer bound and the body limit.
-        val engine = EngineConfig.production(section.endpoint)
+        val bounds = EngineConfig.production(section.endpoint)
         Resource.eval(stage("database-wait", IO.interruptibleMany(ClickHouseWait.await(section.endpoint, section.startWait, waitLine)))) *>
-          ClickHouseEngine.resource(engine).adaptError(staged("database"))
-            .map(opened => new Opened(ClickHouseBlabberStorage(opened, config.retrieval.policy, space, config.indexing, standing,
-              StoreShape.production(engine.maxAnswerBytes, config.limits.bodyBytes)), opened.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault))))
+          ClickHouseEngine.resource(bounds).adaptError(staged("database")).map { engine =>
+            val storage = ClickHouseBlabberStorage(engine, config.retrieval.policy, space, config.indexing, standing,
+              StoreShape.production(bounds.maxAnswerBytes, config.limits.bodyBytes))
+            // The account adapter and the index refuse rows of a layout this binary does not know by failures of their
+            // own (`ClickHouseAccounts.initialize`; `ClickHouseRetrieval.OtherLayout`), which a start would call
+            // `internal`. Here each is named as chat rows of another layout are: a fault of the configuration. On this
+            // branch alone: no line of a start on PostgreSQL changes by it.
+            val migrate = storage.migrate.adaptError {
+              case AccountFailure("config") => ConfigFault(AccountsOfAnotherLayout)
+              case RetrievalError("config", ClickHouseRetrieval.OtherLayout, _) => ConfigFault(IndexOfAnotherLayout)
+            }
+            new Opened(storage, migrate, engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault)))
+          }
     }
   }
   /** A configuration fault's text is fixed text and member names. The ClickHouse engine's own failures and its start
