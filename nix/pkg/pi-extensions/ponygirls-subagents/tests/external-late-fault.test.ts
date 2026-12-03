@@ -41,10 +41,8 @@ test("L2 late-hook commit fault still totals after restart via durable receipt",
     execute: (() => new Promise((resolve: (v: unknown) => void) => { release = resolve as never; })),
   };
   const reg = () => ({ isActive: () => true, listHandles: () => [slow], getHandle: () => slow, baseCtx: () => ({}) });
-  const { mkdtempSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const dir = mkdtempSync(join(tmpdir(), "subagents-late-fault-"));
+  const { testDir } = await import("./test-dirs.ts");
+  const dir = testDir("subagents-late-fault-");
   const store1: RunStore = new FlakyStore(dir, "root-late-fault");
   const first = mkSup({ dir, store: store1, policy: (p) => { p.allowedTools = [CG]; } });
   (first.sup as unknown as { opts: { governingRegistry?: unknown } }).opts.governingRegistry = reg;
