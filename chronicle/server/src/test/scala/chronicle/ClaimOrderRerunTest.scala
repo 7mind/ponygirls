@@ -16,6 +16,8 @@ import scala.concurrent.duration.*
   * failed attempt and an ended lease are under today's order, JobHoldsContract states on both stores. */
 abstract class ClaimOrderRerunContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   import ClaimOrderFixtures.*
   /** How a case reads a job: its state and the code of its last failure. */
   protected type JobRead = UUID => (JobState,Option[String])
@@ -29,7 +31,7 @@ abstract class ClaimOrderRerunContract(adapter: StoreAdapter) extends munit.FunS
   private def revise(a: SessionArchive,request: IngestRequest,head: Int): IngestReceipt = a.ingest("a",request.copy(requestId=UUID.randomUUID(),expectedRevision=head))
   protected def any(c: Config,a: SessionArchive,lease: Int = 300): Option[Claim] = claimAs(c,a,Set(c.profile),ClaimScope.AllOwners,lease)
 
-  test("T7 (TransientPublicationTest A2): a held job, the oldest of all, is claimed by no lane until its time has come, then by its lane's order") { rerun { (s,_) =>
+  on(StorePart.Content,StorePart.Jobs)("T7 (TransientPublicationTest A2): a held job, the oldest of all, is claimed by no lane until its time has come, then by its lane's order") { rerun { (s,_) =>
     val a=s.archive
     val held=ClaimOrderFixtures.job(s,"a",0,false)
     val first=claimed(claim(a,freshLane))
@@ -44,7 +46,7 @@ abstract class ClaimOrderRerunContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(taken(a,freshLane),held)
   }}
 
-  test("T7 (PostgresBehaviorTest): resumed heads terminalize superseded Queued jobs") { rerun { (s,job) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T7 (PostgresBehaviorTest): resumed heads terminalize superseded Queued jobs") { rerun { (s,job) =>
     val c=s.config; val a=s.archive
     val request=Fixtures.snapshot(); val old=a.ingest("a",request)
     revise(a,request,1)
@@ -54,7 +56,7 @@ abstract class ClaimOrderRerunContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(job(current.jobId),(JobState.Complete,None))
   }}
 
-  test("T7 (PostgresBehaviorTest): a Running job with a valid lease survives newer heads and publishes its revision; the head job waits for it") { rerun { (s,job) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T7 (PostgresBehaviorTest): a Running job with a valid lease survives newer heads and publishes its revision; the head job waits for it") { rerun { (s,job) =>
     val c=s.config; val a=s.archive
     val request=Fixtures.snapshot(); val first=a.ingest("a",request)
     val running=any(c,a).get
@@ -70,7 +72,7 @@ abstract class ClaimOrderRerunContract(adapter: StoreAdapter) extends munit.FunS
     assert(a.publish(head,Nil)); assertEquals(a.session("a",first.sessionId).indexedRevision,Some(3))
   }}
 
-  test("T7 (PostgresBehaviorTest): five failed attempts fail the job; no lane claims it again; a retry queues it afresh") { rerun { (s,job) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("T7 (PostgresBehaviorTest): five failed attempts fail the job; no lane claims it again; a retry queues it afresh") { rerun { (s,job) =>
     val a=s.archive
     val out=a.ingest("a",Fixtures.snapshot())
     (1 to 5).foreach(n => a.fail(claimed(claim(a,if(n%2==0) lane0 else freshLane)),"model-http"))
@@ -81,7 +83,7 @@ abstract class ClaimOrderRerunContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(taken(a,freshLane),out.jobId)
   }}
 
-  test("T7 (PostgresBehaviorTest): expired leases fence old workers; the final crashed attempt becomes a visible lease-exhausted failure") { rerun { (s,job) =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("T7 (PostgresBehaviorTest): expired leases fence old workers; the final crashed attempt becomes a visible lease-exhausted failure") { rerun { (s,job) =>
     val c=s.config; val a=s.archive
     val out=a.ingest("a",Fixtures.snapshot())
     val old=any(c,a,0).get
@@ -121,3 +123,4 @@ final class ClaimOrderRerunTest extends ClaimOrderRerunContract(PostgresAdapter)
     assertEquals(taken(a,freshLane),fourth.jobId)
   }}
 }
+final class ClaimOrderRerunClickHouseTest extends ClaimOrderRerunContract(chronicle.storage.clickhouse.ClickHouseAdapter)

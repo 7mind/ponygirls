@@ -31,6 +31,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock) {
   import AccountOutcome.{Completed, Rejected}
   import AccountRejection.*
+  import ImperativeAccounts.accountUser
   import ImperativePolicy.*
 
   private final case class Actor(user: AccountUser, row: Option[StoredImperativeUser], admin: Boolean)
@@ -41,8 +42,6 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
   private def outcome[A](checked: Checked[A]): AccountOutcome[A] = checked.fold(identity, Completed(_))
   private def whenOn[A](body: ImperativeSettings => AccountOutcome[A]): AccountOutcome[A] =
     settings.fold[AccountOutcome[A]](refuse(NotFound))(body)
-  private def accountUser(row: StoredImperativeUser): AccountUser =
-    AccountUser(row.id, "human", row.id, Some(row.id), Some(row.passwordHash), row.status == AccountStatus.Active, AccountOrigin.Imperative)
   private def store(row: StoredImperativeUser, at: Instant): StoredImperativeUser = {
     val saved = row.copy(updatedAt = at)
     repository.updateUser(saved)
@@ -53,11 +52,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     * disabled imperative id equal to a declared id or login (ASCII case-insensitively) is a configuration
     * fault with the switch on or off; a pending application never is.
     */
-  def directory: Vector[AccountUser] = {
-    val rows = repository.users
-    if (rows.exists(row => row.status != AccountStatus.Pending && declared.claims(row.id))) throw AccountFailure("config")
-    if (settings.isEmpty) declared.users else declared.users ++ rows.filter(_.status == AccountStatus.Active).map(accountUser)
-  }
+  def directory: Vector[AccountUser] = ImperativeAccounts.directory(repository, settings.nonEmpty, declared)
 
   // ---- locks, proofs ----
 
@@ -637,4 +632,15 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
 private[auth] object ImperativeAccounts {
   /** `totp_last_step` of a secret that has accepted no step yet. */
   val NoStep: Long = -1L
+  private def accountUser(row: StoredImperativeUser): AccountUser =
+    AccountUser(row.id, "human", row.id, Some(row.id), Some(row.passwordHash), row.status == AccountStatus.Active, AccountOrigin.Imperative)
+  /** The core's `directory` over the imperative users of `repository`, read once, given whether the imperative
+    * accounts are on: the switch is all the directory asks of their settings. For a caller that knows the switch and
+    * holds no settings: an installation of the declared directory (`AccountStore.install`), which is made without
+    * the key file of the second factors. */
+  def directory(repository: ImperativeUserRepository, imperativeAccountsOn: Boolean, declared: DeclaredDirectory): Vector[AccountUser] = {
+    val rows = repository.users
+    if (rows.exists(row => row.status != AccountStatus.Pending && declared.claims(row.id))) throw AccountFailure("config")
+    if (imperativeAccountsOn) declared.users ++ rows.filter(_.status == AccountStatus.Active).map(accountUser) else declared.users
+  }
 }

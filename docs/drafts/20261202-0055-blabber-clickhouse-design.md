@@ -1502,3 +1502,52 @@ this section holds.
   step; it would turn the rule above into a refusal.
 - **A source id's length (section 14's last item but one) is decided:** the port bounds a source id and a query's
   id prefix at 8 192 UTF-8 bytes (Q307; slice R3). Blabber's ids are 69 bytes at the most.
+
+## 16. What slice S2-B1 built and left (added by the integrator, 2026-12-03; binding on S2-B1-2 to S2-B6 and S2-BM)
+
+S2-B1 (the storage, correct and not yet fast) is merged on the integration branch at `4234fbc7`: the package
+`blabber.storage.clickhouse`, every contract suite on a ClickHouse leg (13 suites, 263 cases), the lane
+`blabber/scripts/test-clickhouse.sh` and the check `blabber-clickhouse-jvm`. What it built, where it differs from
+the sections above and what it found are section 9.13 of the record of ports
+(`docs/drafts/20261130-2100-ports-for-second-store.md`) and `blabber/README.md`. Where a section above says
+otherwise, this section holds.
+
+- **Its amendments of sections 1 to 6, accepted.** A bucket's digits in a key follow the bucket's size (2.1: seven
+  hold only at a bucket of 1 024). `blabber.due` also has `s2` (a word exactly when the post had a request id) and
+  `n2` (the part of the creation time below its millisecond) (2.2). `blabber.identity` is written for a recipient's
+  owner too, as PostgreSQL's `owns` reads it (2.2). `lockOrCreateRoom`'s statement also reads the creator's
+  identity row (2.3). The lane is 13 to 17 minutes, not half an hour (6.5). 1.3's table gains the three contracts
+  of B2 and `BlabberStorageContract` on the ClickHouse leg; `exclusive` on this store refuses a second unit of the
+  same kind and not a reading unit begun inside a writing one, and that a chat unit makes none is held by
+  `ClickHouseStorageSuite`.
+- **Retention as S2-B1 left it (13.6).** The adapter keeps no memory of the last due key it deleted; the part is 8
+  and each message's source is purged by the index's `purge`. S2-B3 builds the memory and the part over `purgeAll`.
+- **The bounds of the suites (6.6), as decided.** A case's bound is a value of the leg (Q297: 60 s on the three legs
+  of before, 5 minutes on ClickHouse). The heaviest case of the Scala leg is not the 1 001 posts (113 to 141 s) but
+  `AccountsContract`'s route table (192 to 301 s by the host's load): it has 15 minutes on this leg alone (Q327),
+  **to be measured again after S2-B4 and brought back to the leg's bound if it then fits**. For any other unchanged
+  contract case that does not fit a ClickHouse leg's bound, the owner's standing rule applies (Q328): three times
+  its time measured at a load of about 50, rounded up to a multiple of 5 minutes, declared beside the case with the
+  measurement, only for a case seen to pass on that leg when run to its end; anything else is asked.
+- **B9 is corrected by S2-B1-2, before anything can select the store.** S2-B1's review found that a page of
+  messages is not bounded by weight as B9 says: `messagePage = maxAnswerBytes / (6 x bodyBytes)` counts six bytes
+  for a byte of a body, but a C0 control character other than `\b \t \n \f \r` (or DEL) travels as seven (`\u00XX`
+  in the row's JSON document, its backslash doubled inside the answer's JSON string), and nothing else of a row is
+  counted (the outlooks, the recipients). Safe at the default `bodyBytes` of 8 192; at 1 MiB bodies and the 64 MiB
+  answer bound a page of ten such bodies is 70 MiB, the read ends `store-unavailable`, and it fails the same way
+  for ever (pulls, the room list, history, the start's re-projection), where PostgreSQL answers. **S2-B5's merge
+  follows S2-B1-2's.** B9's wording is replaced by what S2-B1-2 builds (recorded here when it is merged).
+- **Found by S2-B1 and not changed, with the slice that takes each.** (i) No case of the port asks a store to refuse
+  a second message of one sender and request id (PostgreSQL's unique key; the service finds the first post before
+  it stores): held for this store by `ClickHouseStorageSuite` alone. (ii) The contract's legs cross neither a page
+  of participants with a count nor the count statement of `pending`: likewise. S2-B2, which changes the pull and
+  writes the count `n2` of a participant's description, says for (i) and (ii) whether the port states the sentence
+  and, where it does, adds the contract case on every leg. (iii) A room's participants are read by `getAll`, whose
+  ranges read every version under the room's prefix whatever the limit: a room with many participants that left,
+  or many acknowledgements since the last collection, costs every unit that takes the room more (0.1 to 0.2 s at
+  1 000 left): the engine's collection (X1b), and S2-B4's measurement. (iv) A request by a browser session
+  identifies its caller in two units of the account storage before the unit that serves it, on every store; on
+  this store each is a round of statements: S2-B4 measures it with the reads in few statements.
+- **A name used twice.** Section 15 calls a fence for layout steps "X9". Since 2026-12-02 the plan's X9 is the
+  engine's combined tree (the collection floor checked by every read, with the close's reading and the stage
+  floor); the fence for layout steps has no slice yet and is listed in the plan under its description.
