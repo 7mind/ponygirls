@@ -24,18 +24,37 @@ in the main checkout (ignored by Git).
 
 ## 2. Measured before the design (2026-12-03, one stuck session's pending compaction, replayed on a copy)
 
-Input: 1361 messages, 1.47M characters of serialised conversation, previous summary 222,046
-characters; 781k input tokens. Limit stated in the prompt: 120,000 characters.
+Input: 1374 messages, 1.48M characters of serialised conversation, previous summary 222,046
+characters; 781k input tokens. Limit stated in the prompt: 120,000 characters. One run per variant:
+differences between variants of the same thinking level are within what one run can show.
 
 | variant | thinking | stop | output tokens (thinking) | summary characters | time | cost |
 |---|---|---|---|---|---|---|
 | stock prompt, session level (seven attempts in the live session) | max | length | 128,000 | discarded | 18.5 min | about 11 dollars |
-| stock prompt + "Additional focus" size instruction | low | stop | 26,388 (2,368) | 54,094 | 250 s | 7.30 dollars |
-| rules rewritten + size limit | low | stop | 29,468 (3,471) | 58,497 | 282 s | 7.43 dollars |
+| F1: stock prompt + "Additional focus" size instruction | low | stop | 26,388 (2,368) | 54,094 | 250 s | 7.30 dollars |
+| B1: rules rewritten + size limit | low | stop | 29,468 (3,471) | 58,497 | 282 s | 7.43 dollars |
+| B3: B1 with an order of priorities and "fill the room" | low | stop | 31,403 (1,394) | 66,737 | 297 s | 7.51 dollars |
+| B2: B1 at the session's level | max | stop | 66,404 (25,377) | 94,051 | 624 s | 8.90 dollars |
+| B4: B3 at the session's level | max | stop | 61,628 (23,816) | 86,580 | 579 s | 8.71 dollars |
 
-Fable keeps to a stated limit, and undershoots it by half. Further variants (a priority order with
-"fill the room"; the session's thinking level) and a second session are recorded in section 8 when
-they finish; the prompt wording of section 3.2 follows them.
+Fable keeps to a stated limit in every variant. At thinking level low it undershoots by half; at
+the session's level it uses 78% of the room and keeps more: of the identifier-like tokens (paths,
+hashes, ticket and rule numbers) in the previous summary's "Constraints & Preferences", 46% reappear
+in B1, 64% in B3 and 75% in B2 (a crude measure: the 1361 new messages also change what is still in
+force). With a limit in place the thinking level no longer endangers the output limit (B2 used 52%
+of it), so the summary's thinking level is a choice between time and retention, not a safety
+setting. The wording of section 8 is B3's: better than B1's at low (64% against 46%), no different
+from it at max within one run each (72% in B4 against 75% in B2).
+
+Two sessions kept out of the tuning, same wording, thinking max, same limit:
+
+| session | new messages | previous summary | stop | output tokens (thinking) | summary characters | time | cost |
+|---|---|---|---|---|---|---|---|
+| scann-cd | 44 (59k characters) | 147,006 | stop | 61,751 (24,416) | 83,711 | 542 s | 3.27 dollars |
+| great-unification | 1250 (1.22M characters) | 186,261 | stop | 64,019 (21,068) | 100,153 | 597 s | 7.69 dollars |
+
+All seven replays with a size instruction ended with `stop`: 54k to 100k characters against the
+limit of 120,000, and at most 52% of the model's output limit.
 
 ## 3. Pi patch `compaction-summary-bounds.patch`
 
@@ -150,24 +169,24 @@ answer to the mock-up question.
 
 ## 8. Prompt wording and measurements
 
-Wording in force (the variant "rules rewritten + size limit" of section 2). It may be replaced when
-the remaining measurements finish; tests therefore assert the limit, the previous size and the
-absence of the PRESERVE rule, not whole sentences. `{limit}` is `summaryTokens * 4`, `{previous}`
+Wording in force (variant B3 of section 2; replaced on 2026-12-03 11:57 UTC, the earlier text was
+B1's). It may be replaced again when the remaining measurements finish; tests therefore assert the
+limit, the previous size and the absence of the PRESERVE rule, not whole sentences. `{limit}` is `summaryTokens * 4`, `{previous}`
 the previous summary's length in characters.
 
 Repeated compaction, in `UPDATE_SUMMARIZATION_INSTRUCTIONS`:
 
 - the rule `- PRESERVE all existing information from the previous summary` becomes
-  `- KEEP everything still needed to continue the work: goals, constraints and preferences still in force, work in progress, blockers, decisions that still bind, next steps and the data they need`
+  `- KEEP in full what is still needed to continue the work: goals, constraints and preferences still in force, work in progress, blockers, next steps and the data they need`
 - the rule `- If something is no longer relevant, you may remove it` becomes
   `- CONDENSE finished work: one line per outcome; merge related items; drop intermediate steps, superseded plans, resolved problems and details that no later step needs`
 - before `Use this EXACT format:` a paragraph is inserted:
-  `SIZE LIMIT: the updated summary must not exceed {limit} characters. The previous summary has {previous} characters. When the limit is tight, condense the oldest finished work first; never drop constraints and preferences still in force, work in progress or next steps.`
+  `SIZE: the updated summary may use up to {limit} characters and must not exceed that. The previous summary has {previous} characters. Spend the room in this order: (1) goals, constraints and preferences still in force, work in progress, blockers and next steps, kept in full; (2) the data those need; (3) finished work and past decisions, condensed, oldest first. Do not shorten or drop items of (1) to save room while items of (3) can still be condensed. When (1) and (2) fit, fill the remaining room with (3) instead of dropping it.`
   When the previous summary is over the limit, its second sentence ends
   `, which is over the limit: shorten it while updating.`
 
 First compaction, in `SUMMARIZATION_PROMPT`: before `Use this EXACT format:` the paragraph
-`SIZE LIMIT: the summary must not exceed {limit} characters.`
+`SIZE: the summary may use up to {limit} characters and must not exceed that.`
 
 Retry note of 3.4, appended to the prompt of the second request (after any "Additional focus"):
 `The previous attempt was cut off at the output limit and discarded. Write a shorter summary: it must not exceed {retryLimit} characters. Condense finished work further before anything else.`
