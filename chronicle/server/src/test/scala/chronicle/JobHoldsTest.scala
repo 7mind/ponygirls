@@ -15,6 +15,8 @@ import scala.concurrent.duration.*
   * choice turned off while a call runs: the worker's record parks the job), beside PostgreSQL's OwnerIndexingJobsTest. */
 abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   private val lease=300
   /** What a case leaves of a hold when it states that the job is not claimable yet: PostgreSQL's clock runs on while the
     * case's statements run. */
@@ -45,7 +47,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(held(f.archive.holdTransient(claim(f).get,None,deadline))._1,n); f.advance(delay(n))
   }
 
-  test("a transient failure holds its job: Queued with the transient code and its stage, the attempt refunded, the count 1, the hold's end the first delay after the store's clock; no claim takes the job before that end, and the first claim after it does, with a new fence and an attempt charged") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a transient failure holds its job: Queued with the transient code and its stage, the attempt refunded, the count 1, the hold's end the first delay after the store's clock; no claim takes the job before that end, and the first claim after it does, with a new fence and an attempt charged") { withStore { f =>
     val id=ingest(f); val first=claim(f).get
     assertEquals(f.job(id).copy(until=None),JobRecord(JobState.Running,1,None,None,0,None))
     val before=f.now; val (count,end)=held(f.archive.holdTransient(first,Some(stage),deadline)); val after=f.now
@@ -58,7 +60,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals((next.jobId,next.fence,next.runId),(id,first.fence+1,first.runId))
     assertEquals(f.job(id).copy(until=None),JobRecord(JobState.Running,1,Some(Jobs.transientCode),Some(stage),1,None),"the claim charges its attempt and keeps the job's last failure and count")
   }}
-  test("a claim passes a held job by: it takes the owner's other job, nothing while that one is held too, and each at its hold's end") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a claim passes a held job by: it takes the owner's other job, nothing while that one is held too, and each at its hold's end") { withStore { f =>
     val first=ingest(f); val second=ingest(f)
     val one=claim(f).get; held(f.archive.holdTransient(one,None,deadline))
     val other=claim(f).get; assertEquals(Set(one.jobId,other.jobId),Set(first,second),"the held job is passed by")
@@ -67,7 +69,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     f.advance(delay(1))
     assertEquals(Set(claim(f).get.jobId,claim(f).get.jobId),Set(first,second)); assertEquals(claim(f),None)
   }}
-  test("each further failure in a row is held longer (1, 2, 4, 8, then 15 minutes), a transient and a provider failure counting alike; a failure of an attempt that committed progress starts the count again at 1, and a renewal of such an attempt returns it to 0") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("each further failure in a row is held longer (1, 2, 4, 8, then 15 minutes), a transient and a provider failure counting alike; a failure of an attempt that committed progress starts the count again at 1, and a renewal of such an attempt returns it to 0") { withStore { f =>
     val id=ingest(f)
     (1 to 6).foreach { n =>
       val current=claim(f).get; val before=f.now
@@ -84,7 +86,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     f.archive.checkpoint(renewing,key(renewing,1),accepted)
     assert(f.archive.renew(renewing,lease)); assertEquals(f.job(id).consecutive,0)
   }}
-  test("the tenth transient failure in a row fails the job with the transient code, its attempt refunded like the nine before it; no claim takes the job, and the owner's retry queues it anew with the count 0") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("the tenth transient failure in a row fails the job with the transient code, its attempt refunded like the nine before it; no claim takes the job, and the owner's retry queues it anew with the count 0") { withStore { f =>
     val id=ingest(f); failTransiently(f,Jobs.transientBackoff.limit-1)
     assertEquals(f.archive.holdTransient(claim(f).get,None,deadline),TransientOutcome.Exhausted(Jobs.transientBackoff.limit))
     assertEquals(f.job(id),JobRecord(JobState.Failed,0,Some(Jobs.transientCode),None,Jobs.transientBackoff.limit,None))
@@ -100,7 +102,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(f.archive.holdProvider(stale,charged.copy(reservation=Some(AnnotationAttempts.reservationLimit)),deadline),ProviderOutcome.Ended)
     f.archive.fail(stale,"model-timeout",IndexingStage.Annotation); f.archive.fail(stale,AnnotationAttempts.exhaustedCode)
   }
-  test("a record of a claim whose lease ended changes nothing, and neither does it once another claim has the job under a new fence") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a record of a claim whose lease ended changes nothing, and neither does it once another claim has the job under a new fence") { withStore { f =>
     val id=ingest(f); val first=claim(f).get
     f.advance((lease+1).seconds)
     val ended=f.job(id); assertEquals(ended.copy(until=None),JobRecord(JobState.Running,1,None,None,0,None))
@@ -110,17 +112,17 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     records(f,first); assertEquals(f.job(id),taken,"another claim's fence")
     assertEquals(held(f.archive.holdTransient(second,Some(stage),deadline))._1,1,"the current claim's record is taken")
   }}
-  test("a record of a claim changes nothing once its owner's target moved") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a record of a claim changes nothing once its owner's target moved") { withStore { f =>
     val id=ingest(f); val first=claim(f).get; val running=f.job(id)
     f.retarget("a",f.config.profile)
     records(f,first); assertEquals(f.job(id),running)
   }}
-  test("a record of a claim changes nothing once its owner is disabled") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a record of a claim changes nothing once its owner is disabled") { withStore { f =>
     val id=ingest(f); val first=claim(f).get; val running=f.job(id)
     f.disable("a")
     records(f,first); assertEquals(f.job(id),running)
   }}
-  test("a record repeated with its claim is answered with the record and not written again; a record of another kind finds none of its own") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a record repeated with its claim is answered with the record and not written again; a record of another kind finds none of its own") { withStore { f =>
     val id=ingest(f)
     val first=claim(f).get; val transient=f.archive.holdTransient(first,Some(stage),deadline); val left=f.job(id)
     assertEquals(transient,TransientOutcome.Held(1,left.until.get))
@@ -137,7 +139,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     val failed=f.job(id); assertEquals(failed,JobRecord(JobState.Failed,1,Some("model-http"),Some(IndexingStage.Annotation),3,None))
     assertEquals(f.archive.holdProvider(third,last,deadline),ProviderOutcome.Failed(3,None)); assertEquals(f.job(id),failed)
   }}
-  test("the terminal transient record repeated with its claim is answered Exhausted again") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("the terminal transient record repeated with its claim is answered Exhausted again") { withStore { f =>
     val id=ingest(f); failTransiently(f,Jobs.transientBackoff.limit-1)
     val last=claim(f).get; val exhausted=TransientOutcome.Exhausted(Jobs.transientBackoff.limit)
     assertEquals(f.archive.holdTransient(last,Some(stage),deadline),exhausted); val failed=f.job(id)
@@ -163,7 +165,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     ("a provider's refusal of its last attempt, which would be held, ends it superseded",Jobs.attemptLimit,(a,c) => a.holdProvider(c,refused,deadline),ProviderOutcome.Ended,superseded(Jobs.attemptLimit)),
     ("a transient failure of its last attempt ends it superseded",Jobs.attemptLimit,(a,c) => a.holdTransient(c,Some(stage),deadline),TransientOutcome.Ended,superseded(Jobs.attemptLimit))
   ).foreach { (name,attempts,record,outcome,left) =>
-    test(s"a job of an older revision is never held nor queued again: $name, and the head's job is claimed next") { withStore { f =>
+    on(StorePart.Content,StorePart.Jobs)(s"a job of an older revision is never held nor queued again: $name, and the head's job is claimed next") { withStore { f =>
       val request=Fixtures.snapshot(); val older=f.archive.ingest("a",request); charge(f,attempts-1); val first=claim(f).get
       val head=f.archive.ingest("a",request.copy(requestId=UUID.randomUUID(),expectedRevision=1))
       assertEquals((f.job(older.jobId).state,f.job(older.jobId).attempts),(JobState.Running,attempts),"a Running job with a valid lease keeps its claim under a newer head")
@@ -172,7 +174,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
       assertEquals(claim(f).map(_.jobId),Some(head.jobId))
     }}
   }
-  test("a provider's refusal gives the claim's attempt back and a charged failure keeps it; either holds the job with the failure's code and stage") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a provider's refusal gives the claim's attempt back and a charged failure keeps it; either holds the job with the failure's code and stage") { withStore { f =>
     val id=ingest(f)
     val (_,first)=held(f.archive.holdProvider(claim(f).get,refused,deadline))
     assertEquals(f.job(id),JobRecord(JobState.Queued,0,Some("model-http"),Some(IndexingStage.Annotation),1,Some(first)))
@@ -182,7 +184,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(claim(f),None); f.advance(delay(2)-margin); assertEquals(claim(f),None,"held until its end")
     f.advance(margin); assertEquals(f.job(claim(f).get.jobId).attempts,2)
   }}
-  test("a provider failure of the job's last attempt fails the job with the failure's code when it is charged, and is held, the attempt refunded, when it is a refusal") {
+  on(StorePart.Content,StorePart.Jobs)("a provider failure of the job's last attempt fails the job with the failure's code when it is charged, and is held, the attempt refunded, when it is a refusal") {
     withStore { f =>
       val id=ingest(f); charge(f,Jobs.attemptLimit-1)
       assertEquals(f.archive.holdProvider(claim(f).get,charged,deadline),ProviderOutcome.Failed(1,Some(ProviderTerminal.AttemptLimit)))
@@ -194,12 +196,12 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
       assertEquals(f.job(id),JobRecord(JobState.Queued,Jobs.attemptLimit-1,Some("model-http"),Some(IndexingStage.Annotation),count,Some(end)))
     }
   }
-  test("the tenth failure in a row fails the job with a provider failure's code as well, and a refusal's attempt is given back all the same") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("the tenth failure in a row fails the job with a provider failure's code as well, and a refusal's attempt is given back all the same") { withStore { f =>
     val id=ingest(f); failTransiently(f,Jobs.transientBackoff.limit-1)
     assertEquals(f.archive.holdProvider(claim(f).get,refused,deadline),ProviderOutcome.Failed(Jobs.transientBackoff.limit,Some(ProviderTerminal.ConsecutiveLimit)))
     assertEquals(f.job(id),JobRecord(JobState.Failed,0,Some("model-http"),Some(IndexingStage.Annotation),Jobs.transientBackoff.limit,None)); assertEquals(claim(f),None)
   }}
-  test("a charged failure queues the job again at once with its code and stage, the attempt kept and the count of consecutive failures back at 0; the failure of the fifth attempt fails the job") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a charged failure queues the job again at once with its code and stage, the attempt kept and the count of consecutive failures back at 0; the failure of the fifth attempt fails the job") { withStore { f =>
     val id=ingest(f); failTransiently(f,1)
     f.archive.fail(claim(f).get,"model-timeout",IndexingStage.Embedding)
     assertEquals(f.job(id),JobRecord(JobState.Queued,1,Some("model-timeout"),Some(IndexingStage.Embedding),0,None))
@@ -211,19 +213,19 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(f.job(id),JobRecord(JobState.Failed,Jobs.attemptLimit,Some("model-timeout"),Some(IndexingStage.Annotation),0,None)); assertEquals(claim(f),None)
   }}
   List(AnnotationAttempts.exhaustedCode,AnnotationAttempts.reservationExhaustedCode,AnnotationAttempts.inputChangedCode,IndexingBudget.exceededCode).foreach { code =>
-    test(s"a failure with the terminal code $code fails the job at its first attempt") { withStore { f =>
+    on(StorePart.Content,StorePart.Jobs)(s"a failure with the terminal code $code fails the job at its first attempt") { withStore { f =>
       val id=ingest(f); f.archive.fail(claim(f).get,code,IndexingStage.Annotation)
       assertEquals(f.job(id),JobRecord(JobState.Failed,1,Some(code),Some(IndexingStage.Annotation),0,None)); assertEquals(claim(f),None)
     }}
   }
-  test("a hold is the store's: an archive opened on the store afterwards takes the held job at its end and not before") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a hold is the store's: an archive opened on the store afterwards takes the held job at its end and not before") { withStore { f =>
     val id=ingest(f); held(f.archive.holdTransient(claim(f).get,Some(stage),deadline))
     val opened=f.opened()
     def taken: Option[UUID] = opened.claim(opened.knownProfiles,ClaimScope.Owner("a"),lease).map(_.jobId)
     assertEquals(taken,None); f.advance(delay(1)-margin); assertEquals(taken,None)
     f.advance(margin); assertEquals(taken,Some(id))
   }}
-  test("before its end a hold ends with the owner's retry and with a rebuild, which queue the job anew at once with the count 0, and with a newer revision of the source, which ends the held job superseded") {
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("before its end a hold ends with the owner's retry and with a rebuild, which queue the job anew at once with the count 0, and with a newer revision of the source, which ends the held job superseded") {
     withStore { f =>
       val id=ingest(f); held(f.archive.holdTransient(claim(f).get,Some(stage),deadline))
       f.retry(id)
@@ -242,7 +244,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
       assertEquals(claim(f).map(_.jobId),Some(head.jobId)); f.advance(delay(1)); assertEquals(claim(f),None)
     }
   }
-  test("a record whose deadline has passed is not tried: it fails Unavailable and writes nothing, and the same record is taken afterwards") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs)("a record whose deadline has passed is not tried: it fails Unavailable and writes nothing, and the same record is taken afterwards") { withStore { f =>
     val id=ingest(f); val current=claim(f).get; val running=f.job(id)
     def passed: Deadline = Deadline.now-1.second
     assertEquals(intercept[StorageFailure](f.archive.holdTransient(current,Some(stage),passed)).failureClass,StorageFailureClass.Unavailable)
@@ -254,7 +256,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     ("transient",StoreOperation.HoldTransient,(a,c) => a.holdTransient(c,Some(stage),deadline)),
     ("provider",StoreOperation.HoldProvider,(a,c) => a.holdProvider(c,refused,deadline))
   ).foreach { (kind,operation,record) =>
-    test(s"a $kind record that the store refuses leaves the job with its claim, and the same record is taken afterwards") { withStore { f =>
+    on(StorePart.Content,StorePart.Jobs)(s"a $kind record that the store refuses leaves the job with its claim, and the same record is taken afterwards") { withStore { f =>
       val id=ingest(f); val current=claim(f).get; val running=f.job(id)
       f.failing(StoreFault(operation,StorageFailureClass.LockTimeout,FaultEffect.Refused,1)); val archive=f.opened()
       assertEquals(intercept[StorageFailure](record(archive,current)).failureClass,StorageFailureClass.LockTimeout)
@@ -262,7 +264,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
       val (count,end)=held(record(archive,current))
       assertEquals((count,f.job(id).state,f.job(id).until),(1,JobState.Queued,Some(end)))
     }}
-    test(s"a $kind record that took effect although its caller was told that it failed is answered by the same call and not written again") { withStore { f =>
+    on(StorePart.Content,StorePart.Jobs)(s"a $kind record that took effect although its caller was told that it failed is answered by the same call and not written again") { withStore { f =>
       val id=ingest(f); val current=claim(f).get
       f.failing(StoreFault(operation,StorageFailureClass.Unavailable,FaultEffect.Lost,1)); val archive=f.opened()
       assertEquals(intercept[StorageFailure](record(archive,current)).failureClass,StorageFailureClass.Unavailable)
@@ -270,7 +272,7 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
       assertEquals(held(record(archive,current)),(1,left.until.get)); assertEquals(f.job(id),left)
     }}
   }
-  test("a claim that its owner's indexing no longer admits is parked by `fail` and by a provider's record, whatever its lease: Queued at once under a new fence with the attempt given back, or ended superseded under a newer head; a transient record writes nothing for it; an owner whose indexing is off is claimed for by no one") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("a claim that its owner's indexing no longer admits is parked by `fail` and by a provider's record, whatever its lease: Queued at once under a new fence with the attempt given back, or ended superseded under a newer head; a transient record writes nothing for it; an owner whose indexing is off is claimed for by no one") { withStore { f =>
     def row(id: UUID) = { val r=f.queueRow(id); (r.state,r.attempts,r.fence,r.until.nonEmpty,r.error) }
     val request=Fixtures.snapshot(); val first=f.archive.ingest("a",request).jobId
     val failed=claim(f).get
@@ -304,3 +306,4 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
 }
 final class JobHoldsDummyTest extends JobHoldsContract(MemoryAdapter)
 final class JobHoldsPostgresTest extends JobHoldsContract(PostgresAdapter)
+final class JobHoldsClickHouseTest extends JobHoldsContract(chronicle.storage.clickhouse.ClickHouseAdapter)
