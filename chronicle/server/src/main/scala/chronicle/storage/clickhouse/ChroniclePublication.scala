@@ -25,6 +25,18 @@ enum StagedPart {
   * | discarded pieces | the same, and the recorded parts of the pieces, a bounded number | those parts deleted; with the last of them the step of the pieces back at 0 |
   * | switch | the claim's authority (with it the source and what it has published), the run's staged generation, the generation's row; for a version the lineage's latest version and its open segments from this version's ranges on | the generation published, its segments and its version, the source's published generation, the job Complete, the staged generation deleted; for a root the replaced lineage's retirement |
   *
+  * '''The staged generation as the call holds it.''' The engine orders units; it does not order what a call
+  * computes between two of them. A call holds the staged generation's row as its start read it and as each of its
+  * own units left it; it forms a part from that row, stages the part, and the unit that records it (a part of the
+  * passages, a part of the pieces, a removal of discarded pieces) writes only while the row at its head is that row,
+  * whole ([[held]]): a difference is another call of the claim or discarded embedding parts in between, and the
+  * unit stops before it has recorded a stage or put a row, as for a staged generation its run no longer owns
+  * ([[Stale]]). The switch takes the staged generation by the same comparison. Discarded embedding parts advance
+  * the row's `invalidations` ([[invalidate]]), so that the removal of the discarded pieces cannot leave the very row
+  * that a call held before them: where it finds no recorded part to remove, nothing else of the row would tell.
+  * No caller makes two calls of one claim at once (a worker makes one, and a repeat follows the call that failed);
+  * the comparison is what the units themselves keep of it.
+  *
   * '''Authority.''' The start and the switch need a claim that is current and that its owner's indexing admits
   * ([[Standing.current]]). A part's record, and each read of a part's rows, needs what the port asks of a part: the
   * owner's indexing admits the claim, the job is Running under the claim's fence and run with its lease not ended by
@@ -49,12 +61,18 @@ private[clickhouse] object Publication {
   import GenerationRows.Kind as RowKind
   import Points.Point
   /** The claim's run no longer owns the staged generation, or its job is no longer Running under the claim with a
-    * lease that has not ended: the publication stops at the part and answers false. */
+    * lease that has not ended, or the staged generation is no longer the row that the call holds: the publication
+    * stops at the part and answers false. */
   final class Stale extends RuntimeException("stale staged generation", null, false, false)
 
-  /** What a part is written under: the claim's job and the run's staged generation `generation`. */
+  /** What a part's rows are read under: the claim's job and the run's staged generation `generation`. */
   def owned(standing: Standing, staged: Option[Row], generation: UUID): (StoredJob, StoredStaging) =
     (for { job <- standing.leased if standing.admitted; staging <- staged.map(SGenRow.value) if staging.generation == generation && !staging.abandoned } yield (job, staging))
+      .getOrElse(throw new Stale)
+  /** What a unit of a call writes under: the claim's job, and the run's staged generation while the row at the
+    * unit's head is `call`, the row that the call holds, whole. */
+  def held(standing: Standing, staged: Option[Row], call: StoredStaging): (StoredJob, StoredStaging) =
+    (for { job <- standing.leased if standing.admitted; staging <- staged.map(SGenRow.value) if !staging.abandoned && SGenRow.same(staging, call) } yield (job, staging))
       .getOrElse(throw new Stale)
 
   /** The deletion of a staged generation: its row, its generation's row if that is written, and, where it has
@@ -84,7 +102,8 @@ private[clickhouse] object Publication {
       val staging = continued.getOrElse {
         val generation = UUID.randomUUID()
         val created = StoredStaging(claim.jobId, claim.runId, generation, claim.sessionId, parent.fold(generation)(_.lineage), parent.map(_.generation), horizon, StagedPhase.Passages, 0, None,
-          invalid = false, Map.empty, parent.toVector.flatMap(_.cut.state.open.map(open => open.passage.id -> open.passage.ordinal)), Vector.empty, 0, described = false, abandoned = false)
+          invalid = false, Map.empty, parent.toVector.flatMap(_.cut.state.open.map(open => open.passage.id -> open.passage.ordinal)), Vector.empty, 0, described = false, abandoned = false,
+          invalidations = 0)
         view.put(SGenRow.row(created))
         created
       }
@@ -150,9 +169,12 @@ private[clickhouse] object Publication {
     }
   }
   /** What discarded embedding parts undo of the run's staged generation (`PassageStorage.invalidatePieces`): where
-    * its pieces are being staged, they are written again from the first step. */
-  def invalidate(view: WriteView, staged: Option[Row]): Unit = staged.map(SGenRow.value).filter(staging => staging.phase == StagedPhase.Pieces && !staging.abandoned && !(staging.invalid && staging.step == 0))
-    .foreach(staging => view.put(SGenRow.row(staging.copy(step = 0, invalid = true))))
+    * its pieces are being staged, they are written again from the first step, and the revision of their staging
+    * advances, each time (also where they are invalid already: a call that removes the discarded pieces meanwhile
+    * does not go on to write pieces it formed before this). While the passages are being staged no piece is, and
+    * nothing is undone. */
+  def invalidate(view: WriteView, staged: Option[Row]): Unit = staged.map(SGenRow.value).filter(staging => staging.phase == StagedPhase.Pieces && !staging.abandoned)
+    .foreach(staging => view.put(SGenRow.row(staging.copy(step = 0, invalid = true, invalidations = staging.invalidations + 1))))
 
   /** The newest version of `lineage` in the unit's state. */
   def latest(view: ReadView, lineage: UUID): Option[StoredVersion] = view.range(LVerRow.latest(lineage)).headOption.map(LVerRow.value)
@@ -199,17 +221,21 @@ private[clickhouse] object Publication {
     }
   }
   /** The switch: what `PublicationRules.switch` says of the claim's authority, the source's published generation and
-    * the publication's parent, all read at the unit's head. `staged`: the run's staged generation; `described`: the
-    * row of the generation `generation`. A completed one writes the generation published, as version 0 of its own
-    * lineage or as the next version of its parent's, the source's published generation, the job Complete, and
-    * deletes the staged generation; a root that replaces a published generation of another lineage leaves that
-    * lineage's retirement. */
-  def switch(view: WriteView, standing: Standing, staged: Option[StoredStaging], described: Option[StoredGeneration], generation: UUID, parent: Option[PublicationParent],
+    * the publication's parent, all read at the unit's head. `staged`: the run's staged generation at the unit's
+    * head; `call`: the row of it that the call holds; `described`: the row of its generation. The staged generation
+    * is the call's to switch to, or to abandon, only while `staged` is `call`, whole: any other row is as one its
+    * run no longer owns, and nothing is published. (A job that a published generation of a newer revision
+    * supersedes ends so whatever is staged: that is the claim's and the source's to decide, and no part's.) A
+    * completed switch writes the generation published, as version 0 of its own lineage or as the next version of
+    * its parent's, the source's published generation, the job Complete, and deletes the staged generation; a root
+    * that replaces a published generation of another lineage leaves that lineage's retirement. */
+  def switch(view: WriteView, standing: Standing, staged: Option[StoredStaging], described: Option[StoredGeneration], call: StoredStaging, parent: Option[PublicationParent],
     segments: Int): Boolean = {
     val claim = standing.claim
     val current = standing.current
     val published = standing.source.flatMap(_.published)
-    val own = staged.filter(staging => staging.generation == generation && !staging.abandoned)
+    val generation = call.generation
+    val own = staged.filter(staging => !staging.abandoned && SGenRow.same(staging, call))
     PublicationRules.switch(current.nonEmpty, current.nonEmpty && published.exists(_.revision > claim.revision), published.map(_.generation), parent) match {
       case PublicationRules.Switch.Refused => false
       case PublicationRules.Switch.Superseded =>
@@ -264,11 +290,11 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
         if (deleted > 0) retiring.left(claim.sessionId, RetireRow.Staged)
         val written = if (staging.phase == StagedPhase.Passages) writePassages(claim, staging, rows) else staging
         val counts = written.counts.getOrElse(throw DomainError("internal", "staged generation without its counts"))
-        val pieces = if (written.invalid) rewritePieces(claim, written) else written
-        if (pieces.step < counts.steps) writePieces(claim, pieces, counts, rows)
+        val valid = if (written.invalid) rewritePieces(claim, written) else written
+        val whole = if (valid.step < counts.steps) writePieces(claim, valid, counts, rows) else valid
         leased(false)(unit(Units.PublishSwitch) { view =>
-          val (found, read, _) = standing(view, claim, Vector(staged(claim), Gen.name -> GenRow.key(claim.sessionId, staging.generation)))
-          Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), staging.generation, rows.parent, storageLimits.lineageSegments)
+          val (found, read, _) = standing(view, claim, Vector(staged(claim), Gen.name -> GenRow.key(claim.sessionId, whole.generation)))
+          Publication.switch(view, found, read(0).map(SGenRow.value), read(1).map(GenRow.value), whole, rows.parent, storageLimits.lineageSegments)
         })
     }
   } catch { case _: Publication.Stale => false }
@@ -280,11 +306,13 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
     Publication.start(view, found, ranges(0), read(0), parent, deployment.indexing.metadataHorizonWindows)
   })
 
-  /** The unit of a part: the claim's authority and the run's staged generation at its head, then `write`. */
-  private def part(claim: Claim, generation: UUID, name: String, told: Option[StagedPart])(write: (WriteView, StoredStaging) => StoredStaging): StoredStaging =
+  /** A unit of the call that holds the staged generation as `call`: the claim's authority and the run's staged
+    * generation at its head, which must be that row, whole ([[Publication.held]]), then `write`. What it answers is
+    * the row as the unit leaves it: the row that the call holds from then on. */
+  private def part(claim: Claim, call: StoredStaging, name: String, told: Option[StagedPart])(write: (WriteView, StoredStaging) => StoredStaging): StoredStaging =
     leased[StoredStaging](throw new Publication.Stale)(unit(name) { view =>
       val (found, read, _) = standing(view, claim, Vector(staged(claim)))
-      val (job, staging) = Publication.owned(found, read(0), generation)
+      val (job, staging) = Publication.held(found, read(0), call)
       told.foreach(refusing)
       Authority.rely(view, job)
       write(view, staging)
@@ -319,7 +347,7 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
           stage(ChronicleTables.Context, context.map(Generations.contextRow)))
       }
       val open = known.iterator.filterNot((id, _) => closedAt.contains(id)).toVector.sortBy(_._2)
-      current = part(claim, current.generation, Units.PublishPassages, Some(StagedPart.Passages(batch.flatMap(row => (row.opened ++ row.closed).map(_.ordinal)).toSet))) { (view, staging) =>
+      current = part(claim, current, Units.PublishPassages, Some(StagedPart.Passages(batch.flatMap(row => (row.opened ++ row.closed).map(_.ordinal)).toSet))) { (view, staging) =>
         Publication.passages(view, claim, staging, step, closed.map(passage => (0, passage.ordinal.toLong)), spans.map((passage, span) => (passage, span.ordinal)),
           context.map((ordinal, _) => (0, ordinal)), stages, open, last)
       }
@@ -347,12 +375,12 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
     * pieces are then written again from the first step. */
   private def rewritePieces(claim: Claim, start: StoredStaging): StoredStaging = {
     var current = start
-    while (current.invalid) current = part(claim, current.generation, Units.PublishRewrite, None)((view, staging) =>
-      if (staging.invalid) Publication.rewrite(view, staging, storageLimits.maintenanceRows) else staging)
+    while (current.invalid) current = part(claim, current, Units.PublishRewrite, None)((view, staging) => Publication.rewrite(view, staging, storageLimits.maintenanceRows))
     current
   }
 
-  private def writePieces(claim: Claim, start: StoredStaging, counts: ProblemRows.Counts, rows: ProblemRows): Unit = {
+  /** The parts of the pieces from the step of `start` on; the staged generation as the last of them leaves it. */
+  private def writePieces(claim: Claim, start: StoredStaging, counts: ProblemRows.Counts, rows: ProblemRows): StoredStaging = {
     var current = start
     val dimensions = deployment.embedding.dimensions
     val stored = new ProblemRows.Stored {
@@ -387,13 +415,14 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
         vectors.insert(batch.map(Generations.vectorRow))
         (pieces, vectors)
       })
-      current = part(claim, current.generation, Units.PublishPieces, Some(StagedPart.Pieces(batch.map(_.ordinal).toSet)))((view, staging) =>
+      current = part(claim, current, Units.PublishPieces, Some(StagedPart.Pieces(batch.map(_.ordinal).toSet)))((view, staging) =>
         Publication.pieces(view, staging, step, batch.map(_.ordinal.toLong), stages, rows.parent))
       ClickHouseAttempt.of(claim).advance()
     }
     val batches = new PublicationRules.Batches[ProblemRows.Piece](PublicationRules.pieceBytes, (batch, step) => record(batch, step))
     rows.pieces(start.step, stored) { (step, pieces) => pieces.foreach(batches.add(step, _)) }
     record(batches.drain(), counts.steps)
+    current
   }
 
   /** A read of one unit: the source and what it has published, the published generation's row, and the extents of

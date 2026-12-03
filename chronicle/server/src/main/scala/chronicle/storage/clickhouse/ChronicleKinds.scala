@@ -219,7 +219,7 @@ object ChronicleKinds {
     * start, rewritten by each recorded part, deleted by the switch; one that no run continues is marked abandoned
     * and deleted by its job's next start or by the maintenance, which is the deletion of a generation. */
   val SGen: Kind = kind("sgen", List(Id("job"), Id("run")),
-    "generation, source, lineage, parent, horizon, phase, the step it resumes at, counts, for each kind of row the last point a recorded part added, the passages open at that step, the rewritten windows, abandoned",
+    "generation, source, lineage, parent, horizon, phase, the step it resumes at, counts, for each kind of row the last point a recorded part added, the passages open at that step, the rewritten windows, abandoned, how often its pieces were invalidated",
     "", "ch_staged_generations", "A3")
   /** A recorded part of a publication, one row for each kind of row the part adds: the stage that holds them and
     * the range of points it adds, those above the last one that a recorded part of the run added (the design's 2.4,
@@ -286,7 +286,13 @@ object ChronicleKinds {
     * sources, revisions, jobs and accepted work, all of which this code would read as they are, no generation, and
     * the three staged tables without those columns, which a start does not change (its statements leave an existing
     * table as it is): a publication's first part would fail there. No upgrade is built, since nothing deployed is of
-    * layout 4, and a start refuses such a store as it refuses any other layout. */
+    * layout 4, and a start refuses such a store as it refuses any other layout.
+    *
+    * Still 5, since no store of layout 5 was ever written outside this slice's own suites (the slice was not merged
+    * when its review asked for it): a staged generation's row (`ch.sgen`) holds, beside where its publication
+    * continues, `invalidations`, the revision of its pieces' staging, which every invalidation by discarded
+    * embedding parts advances. A unit of a publication writes only while that row, whole, is the row its call
+    * holds ([[StoredStaging]]). */
   val LayoutVersion = 5
 }
 
