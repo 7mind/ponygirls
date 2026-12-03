@@ -67,6 +67,16 @@ private[clickhouse] object Reads {
   /** What the stored members of a revision's description cost ([[RevRow.described]]), read without the revision's
     * body: an admitted read charges the description before it fetches it. `bound`: the statement's own time bound. */
   def described(view: ReadView, id: UUID, revision: Int, bound: Option[FiniteDuration]): Long = columns(view, id, revision, "n2 AS described", bound)((_, record) => record.whole("described"))
+  /** The extents of several revisions of a source, by one statement over the typed columns of their rows: each
+    * revision the source has. */
+  def extents(view: ReadView, id: UUID, revisions: List[Int]): Map[Int, RevisionExtent] = if (revisions.isEmpty) Map.empty else {
+    val keys = revisions.map(RevRow.key(id, _))
+    view.select(SnapshotQuery("SELECT key, s1 AS epoch, s2 AS segments, n1 AS messages FROM revs WHERE position({of:String}, key) > 0", List(SnapshotTable("revs", Rev.name, keys.head, keys.tail)),
+      List("of" -> Parameter.Text(keys.mkString(" "))))){ record =>
+      val key = record.text("key")
+      Stored.number(Rev, Stored.parts(Rev, key)(1), 10) -> RevRow.extent(key, record.text("epoch"), record.text("segments"), record.whole("messages"))
+    }.toMap
+  }
   def info(source: StoredSource, view: ContentView, revision: StoredRevision): SessionInfo = {
     val stored = revision.request
     SessionInfo(view, source.id, source.owner, source.head, None, stored.metadata, stored.source, stored.completion, stored.redacted)
