@@ -27,6 +27,18 @@ and its database set stay enabled independently of application flags. There is n
 > without `CREATE TABLE`): **put on one server only services that may read each other's data.** PostgreSQL's
 > provider (`nix/postgres`) is not affected.
 
+> **Also open, found 2026-12-03: a key's user can make the server's process open network connections.** With the
+> five privileges below, and no grant on any source, statements of a key's own make the server connect to a host,
+> port and path of the key's choosing, loopback included, where the same source asked directly is refused for want
+> of a grant; the beginning of what is answered comes back to the user. Reproduced on 26.10.4.207 with a user of
+> exactly those privileges and a listener on loopback. Files are not reached this way: file forms stay within the
+> server's `user_files` directory, and local disks and programs are refused.
+>
+> So whoever holds a key's password reaches, through the server, what the server's process can reach on the
+> network. The closure is being built with the rework of this provider (no remote host allowed in the written
+> configuration, the paths for user files emptied, and on NixOS the unit confined to loopback). **Until it lands,
+> run this provider only where every holder of a key's password may make connections from the server's host.**
+
 ```nix
 # Home Manager                                             # NixOS
 ponygirls.serviceClickhouse = {                            ponygirls.serviceClickhouse = {
