@@ -11,10 +11,16 @@ import { GLOBAL_CHECKLIST } from './grade.mjs';
 
 const root = process.argv[2] ?? join(homedir(), '.pi', 'agent', 'sessions'); const since = process.argv[3] ?? ''; const until = process.argv[4] ?? '9999';
 function* files(directory) { for (const entry of readdirSync(directory, { withFileTypes: true })) { const path = join(directory, entry.name); if (entry.isDirectory()) yield* files(path); else if (entry.name.endsWith('.jsonl')) yield path; } }
+const isGlobal = path => path.endsWith('/.pi/agent/AGENTS.md');
 const calls = []; let scanned = 0;
 for (const file of files(root)) {
   scanned++;
+  let held = null;
   for await (const line of createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity })) {
+    // The instruction files the session itself holds, from the first system record that lists them.
+    if (held === null && line.includes('"project_context"')) {
+      try { const context = JSON.parse(line)?.message?.sections?.project_context; if (typeof context === 'string') held = [...context.matchAll(/<project_instructions path="([^"]+)">/g)].map(match => match[1]); } catch { /* not a system record */ }
+    }
     if (!line.includes('"spawn_agent"') || !line.includes('"toolCall"')) continue;
     let entry; try { entry = JSON.parse(line); } catch { continue; }
     const message = entry?.message; if (message?.role !== 'assistant' || !Array.isArray(message.content)) continue;
@@ -22,8 +28,9 @@ for (const file of files(root)) {
     for (const part of message.content) {
       if (part?.type !== 'toolCall' || part.name !== 'spawn_agent') continue;
       const given = part.arguments ?? {}; const brief = typeof given.message === 'string' ? given.message : ''; const passed = Array.isArray(given.context_files) ? given.context_files : [];
-      calls.push({ file, month: at.slice(0, 7), model: `${message.provider}/${message.model}`, writer: given.profile === 'writer', brief,
-        anyFile: given.all_context_files === true || passed.length > 0, globalFile: given.all_context_files === true || passed.some(path => String(path).endsWith('/.pi/agent/AGENTS.md')),
+      calls.push({ file, at, month: at.slice(0, 7), model: `${message.provider}/${message.model}`, writer: given.profile === 'writer', brief,
+        holdsProjectFile: (held ?? []).some(path => !isGlobal(path)), projectFile: given.all_context_files === true || passed.some(path => !isGlobal(String(path))),
+        anyFile: given.all_context_files === true || passed.length > 0, globalFile: given.all_context_files === true || passed.some(path => isGlobal(String(path))),
         skills: given.all_skills === true || (Array.isArray(given.skills) && given.skills.length > 0) });
     }
   }
@@ -44,4 +51,14 @@ const line = (name, items) => {
 line('all', calls);
 for (const month of [...new Set(calls.map(call => call.month))].sort()) line(month, calls.filter(call => call.month === month));
 for (const model of [...new Set(calls.map(call => call.model))].sort()) if (calls.filter(call => call.model === model).length >= 100) line(model, calls.filter(call => call.model === model));
+// Which sessions the calls come from, and what happens to a project instruction file that the session holds.
+const perSession = new Map(); for (const call of calls) perSession.set(call.file, (perSession.get(call.file) ?? 0) + 1);
+console.log(`calls from sessions with 50 or more spawn_agent calls: ${share(calls, call => perSession.get(call.file) >= 50)}; calls from sessions that hold no project instruction file: ${share(calls, call => !call.holdsProjectFile)}`);
+for (const month of [...new Set(calls.map(call => call.month))].sort()) {
+  const writers = calls.filter(call => call.month === month && call.writer && call.holdsProjectFile);
+  console.log(`${month}, writers of sessions that hold a project file (${writers.length}): the file passed ${share(writers, call => call.projectFile)}; not passed and AGENTS.md named in the brief ${share(writers, call => !call.projectFile && /AGENTS\.md/.test(call.brief))}`);
+}
+const first = new Map(); for (const call of calls) { const seen = first.get(call.file); if (seen === undefined || call.at < seen.at) first.set(call.file, call); }
+const firstWriters = [...first.values()].filter(call => call.writer && call.holdsProjectFile);
+console.log(`first spawn_agent call of a session, a writer, the session holds a project file (${firstWriters.length}): the file passed ${share(firstWriters, call => call.projectFile)}; by model: ${[...new Set(firstWriters.map(call => call.model))].sort().map(model => { const mine = firstWriters.filter(call => call.model === model); return `${model} ${mine.filter(call => call.projectFile).length}/${mine.length}`; }).join(', ')}`);
 console.log(`writer briefs under 1,200 characters that point to a file: ${calls.filter(call => call.writer && pointer(call)).length} of ${calls.filter(call => call.writer).length}`);
