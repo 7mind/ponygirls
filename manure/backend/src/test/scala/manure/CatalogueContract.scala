@@ -11,7 +11,8 @@ import manure.{api => wire}
 /** Specified-origin dual behavioral contract. Memory is a handwritten dummy;
   * PostgreSQL uses the real least-privilege runtime role and exact bytea SQL.
   */
-abstract class CatalogueContract(postgres: Boolean) extends FunSuite:
+abstract class CatalogueContract(leg: StoreLeg) extends FunSuite:
+  private def postgres: Boolean = !leg.memory
   private def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(postgres).use(body).unsafeRunSync()
   private def query(sort: wire.CatalogueSort = wire.CatalogueSort.Name,direction: wire.SortDirection = wire.SortDirection.Asc): wire.CatalogueQuery =
     wire.CatalogueQuery("",true,None,None,sort,direction,3,None,Nil,None,None)
@@ -286,5 +287,5 @@ abstract class CatalogueContract(postgres: Boolean) extends FunSuite:
     }
   }}
 
-final class MemoryCatalogueSuite extends CatalogueContract(false)
-final class PostgresCatalogueSuite extends CatalogueContract(true)
+final class MemoryCatalogueSuite extends CatalogueContract(MemoryLeg)
+final class PostgresCatalogueSuite extends CatalogueContract(PostgresLeg)

@@ -18,7 +18,8 @@ import munit.FunSuite
 /** Actual http4s adapter + real FS, over the in-memory store and over real PG; target-process/socket/browser legs are
   * additional suites, not substituted by these controlled request tests.
   */
-abstract class HttpContract(postgres: Boolean) extends FunSuite:
+abstract class HttpContract(leg: StoreLeg) extends FunSuite:
+  private def postgres: Boolean = !leg.memory
   private def request(method: Method,path: String,token: Option[String] = None,origin: Option[String] = None): Request[IO] =
     var r = Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
     token.foreach(v => r = r.putHeaders(Header.Raw(CIString("Authorization"),"Bearer " + v)))
@@ -1549,5 +1550,5 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
     yield ()
   }}.unsafeRunSync() }
 
-final class HttpMemorySuite extends HttpContract(false)
-final class HttpPostgresSuite extends HttpContract(true)
+final class HttpMemorySuite extends HttpContract(MemoryLeg)
+final class HttpPostgresSuite extends HttpContract(PostgresLeg)

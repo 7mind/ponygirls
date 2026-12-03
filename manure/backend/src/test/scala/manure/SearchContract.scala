@@ -17,7 +17,8 @@ import scala.concurrent.duration.*
   * with what pinned metadata and which are pending; never a lexical score or the order of equal scores, which are each
   * store's own.
   */
-abstract class SearchContract(postgres: Boolean) extends FunSuite:
+abstract class SearchContract(leg: StoreLeg) extends FunSuite:
+  private def postgres: Boolean = !leg.memory
   private def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(postgres).use(body).unsafeRunSync()
   /** `config` with an embedding model: its space names the index's profile; its endpoint is never called. */
   private def modelled(config: Config): Config = config.copy(embedding=Some(EmbeddingSettings(
@@ -414,5 +415,5 @@ abstract class SearchContract(postgres: Boolean) extends FunSuite:
     yield ()
   }}
 
-final class SearchMemorySuite extends SearchContract(false)
-final class SearchPostgresSuite extends SearchContract(true)
+final class SearchMemorySuite extends SearchContract(MemoryLeg)
+final class SearchPostgresSuite extends SearchContract(PostgresLeg)

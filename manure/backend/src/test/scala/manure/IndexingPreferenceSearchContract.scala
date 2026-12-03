@@ -19,7 +19,8 @@ import scala.concurrent.duration.*
   * and an owned database, in memory the same services over one `MemoryStore`), with a loopback scripted embedding
   * provider (behavior, not relevance quality).
   */
-abstract class IndexingPreferenceSearchContract(postgres: Boolean) extends FunSuite:
+abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
+  private def postgres: Boolean = !leg.memory
   protected val keyword = "prefneedle"
   private val filePath = "file.txt"
   private val payload = Exact.utf8("payload is never embedded\n")
@@ -133,8 +134,8 @@ abstract class IndexingPreferenceSearchContract(postgres: Boolean) extends FunSu
     yield ()
   }}
 
-final class IndexingPreferenceSearchMemorySuite extends IndexingPreferenceSearchContract(false)
-final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSearchContract(true):
+final class IndexingPreferenceSearchMemorySuite extends IndexingPreferenceSearchContract(MemoryLeg)
+final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSearchContract(PostgresLeg):
   // PostgreSQL only: the rows of a deployment from before attribution existed are written with SQL (legacy data).
   test("startup restores exact creator attribution to a historical semantic publication without replacing it") { fixture { (config,start,producer,reader,_) =>
     val disabled = config.copy(indexingPolicy=config.indexingPolicy.copy(defaultEnabled=false))

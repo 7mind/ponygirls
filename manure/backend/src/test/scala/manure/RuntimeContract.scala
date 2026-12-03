@@ -12,7 +12,8 @@ import munit.FunSuite
   * production distage graph and its lifecycle), the same root claims and `Main.startup` over one `MemoryStore` in
   * memory. What history or an administrator did to the store is arranged by the fixture.
   */
-abstract class RuntimeContract(postgres: Boolean) extends FunSuite:
+abstract class RuntimeContract(leg: StoreLeg) extends FunSuite:
+  private def postgres: Boolean = !leg.memory
   protected def run(body: Deployment => IO[Unit]): Unit = BackendFixture.deployment(postgres).use(body).unsafeRunSync()
   private def refused(deployment: Deployment,config: Config): IO[Option[String]] =
     deployment.start(config).use(_ => IO.unit).attempt.map(_.left.toOption.collect { case e: DomainError => e.code })
@@ -209,12 +210,12 @@ abstract class RuntimeContract(postgres: Boolean) extends FunSuite:
     }
   }
 
-final class RuntimeMemorySuite extends RuntimeContract(false)
+final class RuntimeMemorySuite extends RuntimeContract(MemoryLeg)
 
 /** PostgreSQL only, beyond the contract: the production plugin graph against the migration ledger, and rows and
   * columns of earlier schemas, which are written and read with SQL.
   */
-final class RuntimePostgresSuite extends RuntimeContract(true):
+final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
   test("production plugin graph acquires, migrates, reopens same physical root and releases claim") {
     BackendFixture.configuration.use { (config,token,_) =>
       def initialize = Main.resources(config).use { services => for

@@ -9,7 +9,8 @@ import java.nio.file.Path
   * root-identity commands build them over a deployment's store, a real payload root and its lease. A failure of the
   * store itself is asserted as a failure that is no [[DomainError]], whatever its class is on that store.
   */
-abstract class RootBindingContract(postgres: Boolean) extends munit.FunSuite:
+abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
+  private def postgres: Boolean = !leg.memory
   private val empty = RootOwnershipState(None,None,true,None)
   private val other = PhysicalRootBinding(0x1234L,0x5678L)
   private val volume = RootVolumeWitness(RootVolume("storage.example.test","computedisk-original"),"pod","claim","volume",Path.of("/data"))
@@ -270,5 +271,5 @@ abstract class RootBindingContract(postgres: Boolean) extends munit.FunSuite:
     }
   }
 
-final class RootBindingMemorySuite extends RootBindingContract(false)
-final class RootBindingPostgresSuite extends RootBindingContract(true)
+final class RootBindingMemorySuite extends RootBindingContract(MemoryLeg)
+final class RootBindingPostgresSuite extends RootBindingContract(PostgresLeg)
