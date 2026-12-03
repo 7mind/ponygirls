@@ -4,6 +4,8 @@ import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.*
 import ponygirls.storage.StorageFailure
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 import java.sql.{Connection,SQLException}
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
@@ -92,7 +94,7 @@ class PostgresRetrievalContractTest extends RetrievalContractTest with OnPostgre
     val controlled=new PostgresRetrieval(index.namespace,Some(profile),PostgresBackend.service,IndexingPolicy(defaultEnabled=true,allowOptIn=true,allowOptOut=true))
     fixture.tx(controlled.initialize)
     fixture.store.put(source("held","alpha",Set("reader")))
-    val claim=fixture.store.claim().get
+    val claim=fixture.store.claim()(using Claiming.InUnit).get
     val hit=fixture.store.search(query(RetrievalMode.Lexical)).hits.head
     val id="a"*(RetrievalChecks.MaxSourceIdBytes+1)
     val (named,elsewhere)=(source(id,"alpha",Set("reader")),claim.copy(sourceId=id))
@@ -121,6 +123,44 @@ class PostgresRetrievalContractTest extends RetrievalContractTest with OnPostgre
       assertEquals(controlled.outstanding(counted,List(source("absent","alpha",Set("reader")).copy(owners=Set("owner")))),Outstanding(Set("absent"),Set.empty))
       assertEquals(sent.get,3)
     }
+  }
+
+  test("PostgreSQL only: the store's own claim is one transaction, that of a unit of work with a claim, and as many statements: where nothing is due, where a job is due, and for a lease outside its bounds; the worker's poll is that transaction") {
+    import ControlledFixtures.*
+    val fixture=new PgFixture(Some(profile)); val index=fixture.index
+    val (transactions,statements)=(new AtomicInteger,new AtomicInteger)
+    // The index as a store whose transactions are counted, with the statements each is asked for.
+    val store=index.units(new RetrievalTransactions {
+      def transaction[A](run: Connection => A): IO[A] = IO.blocking(fixture.tx { c => transactions.incrementAndGet(); run(counting(c,statements)) })
+    })
+    /** What `made` answered, in how many transactions and statements. */
+    def counted[A](made: IO[A]): (Either[String,A],Int,Int) = {
+      val before=(transactions.get,statements.get)
+      val answered=made.attempt.unsafeRunSync().left.map(refusal)
+      (answered,transactions.get-before._1,statements.get-before._2)
+    }
+    val t0=Instant.parse("2030-01-01T00:00:00Z")
+    def inUnit(lease: Int): (Either[String,Option[String]],Int,Int) = counted(store.unit(_.claim(lease,t0)).map(_.map(_.sourceId)))
+    def byCall(lease: Int): (Either[String,Option[String]],Int,Int) = counted(store.claim(lease,t0).map(_.map(_.sourceId)))
+    val idle=new EmbeddingClient {
+      def documents(text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("nothing is claimed"))
+      def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
+    }
+    val worker=new IndexingWorker(store,idle,1,30,100.millis,IO.pure(t0),_ => IO.unit)
+    // Nothing is due: one transaction with the one statement that looks for a due job and locks its source.
+    val nothing=inUnit(30)
+    assertEquals(nothing,(Right(None),1,1))
+    assertEquals(byCall(30),nothing)
+    assertEquals(counted(worker.once),(Right(false),1,1))
+    // A lease outside its bounds: one transaction, which is rolled back before any statement.
+    assertEquals(List(inUnit(0),byCall(0)),List.fill(2)((Left("invalid"),1,0)))
+    // A job is due: the claim in a unit of the caller takes the first, the store's own claim the second, alike.
+    List("a","b").foreach(id => fixture.store.put(source(id,"alpha",Set("reader"))))
+    assertEquals(List(inUnit(0),byCall(0)),List.fill(2)((Left("invalid"),1,0)))
+    val first=inUnit(30)
+    assertEquals((first._1,first._2,first._3>1),(Right(Some("a")),1,true))
+    assertEquals(byCall(30),(Right(Some("b")),1,first._3))
+    assertEquals(byCall(30),nothing)
   }
 }
 object PostgresRetrievalContractTest {

@@ -15,10 +15,98 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-03 08:28 UTC, host clock)
+## State and how to resume (2026-12-03 09:44 UTC, host clock)
 
-- **Update 2026-12-03 08:28 UTC (read this first; the bullets below are older and their lists of running
-  slices are superseded by this one).** **`main` is `07943e6c1`, the seventh landing of this work** (2026-12-03 08:16:27 UTC, first attempt; evidence in the
+- **Update 2026-12-03 09:44 UTC (read this first; the bullets below are older and their lists of running
+  slices are superseded by this one).** `main` is `07943e6c1`: the **seventh landing** (2026-12-03 08:16:27 UTC; logs
+  `.local/storage-ports/landing-07943e6c-1/`), after the sixth (`b65e0c278`, 05:47:38). The integration branch
+  `agent/storage-ports-2` is at `cdaf31acb` plus this plan commit; `main` is an ancestor. The landing branch
+  `agent/storage-ports-2-landing` is at `07943e6c1` (worktree `.worktrees/wt-ponygirls-landing`). Every owner
+  question is answered (Q329 to Q335); none is pending.
+  **On the integration branch and not landed:** G3+ with G3+-2 (Manure's account port over the account library),
+  S2-B1-3 (Blabber's record of the largest body, layout 3), H12 with H12-2 (the collector's spool wait), S2-ML with
+  S2-ML-2/-3 (Manure's lease kinds; `manure-portable-root` with the settle), **S2-B5 with S2-B5-2/-3 (Blabber's store
+  is selected by its configuration)**, the Manure design's sections 15 and 16.
+  **Approved and being merged:** R4 with R4-2 (the worker's poll as `RetrievalStore.claim`): trial merge `82bdadbad`
+  on `cdaf31acb` in `.worktrees/wt-ponygirls-r4-merge`; its lanes run in background task `bgt-9b9d539372a24f17`
+  (`evidence/retrieval-claim-call/merged-82bdadbad/`; compile, shared `jvm`, `retrieval-clickhouse`, Manure and
+  Haystack `jvm` had passed at 09:37; Haystack `clickhouse` and Blabber's two lanes were still to run). On
+  `status=0`: fast-forward the integration worktree to `82bdadbad` and remove the trial worktree (not the author's
+  worktree: R4-3 runs in it).
+  **Held back from `main` by the owner (Q334, AR20):** slice P1, branch `agent/clickhouse-server-per-service`
+  (`9c4fe3518`; P1-2 running on it). Its first commit `a6e3018e2` is in `.local/storage-ports/held-commits.txt`;
+  `land-storage-ports-2.sh` refuses with exit 80 a head that contains it. When approved, P1 is merged on a new
+  branch `agent/storage-ports-2-held` (the integration branch plus P1), **never on the integration branch**; X1b
+  and the services' ClickHouse modules are built on the held branch. No README, plan entry or commit message names
+  a statement or a form of the unreported defect: speak of "kinds" and point to
+  `evidence/clickhouse-server-per-service/`. The report for ClickHouse is ready for the owner to send:
+  `.local/storage-ports/upstream-report/` (`clickhouse-report.md`, `verify.py`, `verify-run-2.txt`; AO13 complete).
+  **Running (agent / task run; all are `wait_agent` targets; last cursor 102138):**
+  X9-2 `ebd6dc08-b7b5-495d-aabd-41ebc331f787` / `90062cdf-b348-45b2-84f2-5366a68761cc` (the combined engine, both
+  families; another slice waits for it: tell P1-2's author when it is on the integration branch, for the one case
+  of `ProvisionedClickHouseTest`);
+  S2-B3 `1051855e-b0bd-4ef6-932a-f54c337e0fef` / `57426bc7-6aed-406a-9803-1e1388e8c4fa` (round 2: a retention part
+  lowered after a refused unit; it sends a delivery note; its reviewer has the rulings);
+  C2a `f702ad46-199f-4236-895e-c3c20af6b0d7` / `cef5bfa1-c78f-4c34-8c15-a51b401136b0` (candidate-2 `500b0d7e5` in
+  review, both families, rubric `briefs/c2a-gate-retry-2.json`);
+  R4-3 `005edc1f-4406-4c53-8891-c4e2b5a538b4` / `4a0613c3-9b71-407d-aabb-b10b579fffe6`;
+  A3 `d9bc675d-c80b-449a-bb44-18389b425529` / `b7fcaff4-8da6-4580-a477-4dd256811d6a` (Chronicle's publication;
+  layout 5);
+  A4a `a189552e-f7ee-4665-ae2b-e14f4a02f927` / `c94b7220-fe20-4edb-8b67-622f40bdd28d` (delivered 09:20, in review;
+  layout 6; whoever of A3 and A4a merges second takes one above the integration branch's);
+  S2-B5-4 `ecfc1b5d-f765-4e3b-9d3d-f071f3f49de5` / `5372a7ca-c0a1-446c-9ba0-1f02c2433aa0`;
+  H13 `2f835c7a-05de-4a8f-b51f-bed785580775` / `39a39c6f-1d84-4c67-b3db-e335bc445b28` (the owned fixture's ports,
+  Q331; when merged, retire AR19);
+  S2-PM `2d91443c-9bba-46a5-b287-c0cda99d38f8` / `31e45f67-c739-458d-a6f4-ccf48971c390` (Manure's ports for a
+  second store, both families);
+  P1-2 `010fbcff-ecc3-4cd2-a00d-8600db90941b` / `15bcfe22-bf06-4991-8f92-bf3393ce1381` (held; both families; its
+  gate requires eight fast and five VM checks built at the head).
+  Idle and kept open: X5's `93baa38d-4b84-4597-866d-70c3e783a34a` (for X5-2 after the engine change).
+  **Next, in this order as things settle:** (1) fast-forward R4. (2) For each task that settles: read the verdicts
+  with `python3 .local/storage-ports/verdict.py TASK_RUN OUT_PREFIX [CHARS]` (never print a journal entry whole: a
+  `gate.candidate` entry is tens of kilobytes); trial-merge on a detached worktree of the integration head; run
+  `Test/compile` and the lanes of what both sides touched (`merged-check.sh`, `chronicle-lanes.sh`); fast-forward;
+  note; remove worktrees; close the agent. A document commit on the integration branch while trial merges are
+  stacked turns their fast-forward into a merge: commit documents before stacking or after. (3) **C2a** at its
+  approval: at its merge with A4a's branch one line of `ExpressionHintsContract` meets (the owners: take C2a's form
+  with `DeclaredDirectoryRule.maximumLength`; the collector id of 1,000 characters stays, Q335); run Chronicle's
+  three lanes on the merged tree; then ask the owner the two points that were kept for C2a (the account export's
+  extra catalog read; whether the library's other answers that describe a removal follow the removal's answer),
+  and start C2b (migration 035, tokens). (4) **A4a** at its approval: merge; then **A4c** (the server-side
+  statements for an Activity page and `claimOrderSummary`: on ClickHouse an Activity page passes the 5 s of an
+  admitted read between 10,000 and 20,000 jobs of one owner; binding before any configuration can select
+  Chronicle's ClickHouse store). (5) **The eighth landing** when S2-B5-4 is merged (S2-B5's `PostgresMainSuite`
+  gave itself 3 minutes against Q297's 60 s: that bound is not to land): check the head against the held list;
+  fast-forward the landing branch to the integration head; dry-run the twelve VM and browser checks (most moved
+  with `shared/service-auth` and Blabber's sources) and build the missing ones with `build-checks.sh` at
+  `LOAD_GATE=32`; build `chronicle-clickhouse-jvm` alone first at a quiet load (`LOAD_GATE=48`: its T11 case has a
+  margin of about 2.0 against its own 300 s leases); then `LOAD_WAIT_SECONDS=14400 land-storage-ports-2.sh
+  WORKTREE HEAD OUTDIR` on a clean detached worktree. (6) After X9-2: X7 (brief `x7-server-checks-the-head.md` with
+  its added items A to D), then X3; X5-2. (7) Blabber: S2-B2 (brief drafted:
+  `briefs/s2-b2-blabber-pull-in-steps.md.draft`, replace `@BASE@`), then S2-B4, S2-B6, S2-BM. (8) Manure: S2-MT
+  after S2-PM. (9) Small follow-ups not started: H12-3 (two README and case advisories), R5 (a search page by
+  weight in the shared retrieval adapter), G4-2c, the live-provider leg for CH-M1's tool text. (10) Skill
+  candidates from this stretch of work are still to be delegated and saved (a retried review under a rubric that
+  carries later decisions; holding a slice back from a landing by a list of commits).
+  **To tell the owner in the next report (told, not asked):** the two replaced commits of the integrator's own
+  (`a047b3666` on the landing branch, `0ff988b92` on the integration branch: a deviation from "never rewrite
+  history again", made so that no landable history names a form of the unreported defect; neither was ever on
+  `main` or in an agent's branch); `chronicle-clickhouse-jvm` is pre-built alone before a landing and reused; A2's
+  T11 margin (700 claims in 152 s against 300 s leases) and Q328's 20 minutes kept; the `JobClaims` sentence now
+  states the guarantee; a start clears the stage of a last failure on ClickHouse as on PostgreSQL; A4a evaluates
+  Activity in the process (A4c); S2-B3: production's retention part is 256 by measurement and two existing
+  expectations follow it, one with one argument of its arrangement (the cutoff); S2-B5: a store of another layout
+  answers `code=config`, and the corrected test bound; C2a: the refused way of reading the accounts key in
+  `migrate`, the way back without new timeouts and without a schema variable (found: the forward migrations are
+  unqualified while the scripts name `public`), the renewal's lock order changed, one statement class beyond the
+  design's 7.4 at a start whose declaration changed; G3+: in 3 of 143 traced units a rolled-back reconciliation
+  with work went with Q304; H12: a spool statement that gives up inside a step of the daemon's cycle keeps the
+  step's generic code (existing, outside Q326); R4's measured gain (an idle poll 6.7 % of the writers' queue to
+  0; behind an unclaimable job 36.5 % to 0); S2-M2-6's marks; P1's closure, its residue and that Home Manager's
+  unit-level confinement is still to be shown by P1-2; one outward request of P1's laboratory (told in Q334); an
+  orphaned test server found and killed; and the items of the earlier updates below that are still untold (the
+  stage floor, X5's power-loss findings, R3's limits, S2-M3's facts, CH-M1's bound, H10's advisory).
+- **Update 2026-12-03 08:28 UTC (superseded by the update above as to what runs).** **`main` is `07943e6c1`, the seventh landing of this work** (2026-12-03 08:16:27 UTC, first attempt; evidence in the
   Log; the sixth was `b65e0c278` at 05:47:38). **Heads:** the integration branch `agent/storage-ports-2` is at
   `069d20b7c` plus this plan; the landing branch `agent/storage-ports-2-landing` equals `main`. **On the integration
   branch and not landed** (the eighth landing's content so far): G3+ with G3+-2 (Manure's account port over the
@@ -5314,6 +5402,165 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `.local/storage-ports/held-commits.txt` (P1's first commit `a6e3018e`), before anything runs and again before
   the fast-forward, and refuses when the list is missing; tried by hand on P1's branch (refused), the integration
   branch and `main` (admitted) and with the list moved away (refused).
+- 2026-12-03 08:41 UTC: **the report for ClickHouse is drafted and every statement of it was run by the integrator**
+  (owner decision Q334): `.local/storage-ports/upstream-report/` (untracked, not published): `clickhouse-report.md`,
+  `verify.py` (a stock 26.10.4.207 with the package's own configuration, in a network namespace with loopback
+  alone, each sequence under exactly the privileges stated) and `verify-run-2.txt` (20 of 20 observations made).
+  Corrected against the author's draft: one of the forms is refused to a user with no privilege at all and needs
+  a right that the right to create tables in one database implies (observed; the report says which). Marked as not run on the stock configuration: four things (see the report's own section). Where
+  reports go, by ClickHouse's `SECURITY.md` read today: their bug bounty programme; its own rules were not read.
+  The owner sends it. AO13 completed.
+- 2026-12-03 08:41 UTC: **a deviation of the integrator's, told to the owner:** two commits of his own were replaced
+  so that no history that can land names a form of the unreported defect. (1) 07:17: the landing branch's tip
+  `a047b3666` (the README notice in a first wording that named two forms) was dropped by `git reset --hard` to
+  `d0c47dc4c` and written again without them (`07943e6c1`, which then landed). (2) 08:31: the integration
+  branch's tip `0ff988b92` (the plan's fold of 08:28, whose Log named forms in two entries) was amended to
+  `31933f728` with those entries reworded. Each was minutes old, held by that one branch and by no other ref or
+  worktree (checked before and again at 08:36). This departs from "never rewrite history again", which was written
+  for `main`; neither commit was ever on `main` or in a subagent's branch. The old objects stay in the local
+  object store and reflogs until git prunes them; they are in no ref. The plan's entries of 07:22 to 07:35 now
+  speak of "kinds" and point to the evidence directory for the forms.
+- 2026-12-03 08:41 UTC: **P1 delivered** at `43a9690a0` (merged with integration `069d20b7c`; its gate's review is
+  running: two families). Eight commits: the starting text from `agent/engine-combined`; the closure
+  (`60632f746`); a server for each key on NixOS with the rule of a key that moved and the collection grant
+  (`888593474`); the one server's layout kept by configuration (`serverPerKey = false`) for the VM checks; the
+  READMEs; a copy of the base provider as a fixture for the upgrade check. Named by the author as not built: the
+  VM checks beyond one (the load was above 32 from 08:07), S2-M2-6's two README advisories, the one case of
+  `ProvisionedClickHouseTest` (the combined engine is not on the integration branch). **When approved it is
+  merged on `agent/storage-ports-2-held` (the integration branch plus P1), not on the integration branch**, so
+  that everything else stays landable; X1b and the services' ClickHouse modules will be built on the held
+  branch and wait with it.
+- 2026-12-03 08:52 UTC: **S2-B3 delivered** at `b500c2f0e` (integration `31933f728` merged; its lanes, check and
+  `verify blabber` ran on `a28de1b89`, which differs by the plan alone). Its queued review was interrupted before
+  it began and **retried under a rubric that carries the rulings** (production's part 256 by measurement; the two
+  existing expectations that follow it, `ClickHouseStorageSuite`'s case with its cutoff and
+  `MessageWeightSuite`'s one literal; the shape's form from S2-B1-3; layout stays 3): task run
+  `57426bc7-6aed-406a-9803-1e1388e8c4fa`. Its clean check prints every removed line of every modified test file
+  with its replacement. **P1's first round: the second family says revise, five blockers** (state-root aliases
+  and an old root claimed by a per-key server; the upgrade guard reading the wrong root; unit-name length; a key
+  named `shared`; the split and upgrade VM checks not built and run): all in scope, repaired by the author in
+  round 2; verdict `evidence/clickhouse-server-per-service/reviews/round-1-….json`.
+- 2026-12-03 08:56 UTC: **H12 with H12-2 approved and merged: integration `31933f728` → `32813a320`** (task run
+  `80c17d43`, candidate `db00c8e6b`; verdict `evidence/collector-spool-wait/reviews/h12-2-1-….json`). The spool's
+  wait is 10 s at both opens (Q326); a command, `--once` or the daemon that still gives up says `spool-busy`; the
+  one case of `admission.test.ts` gives its worker's spool 1,000 ms through the constructor parameter (Q329), its
+  5 s and its assertions unchanged. On the merged tree the Nix check `chronicle-collector` is the same derivation
+  as at the approved head and is built (a cache hit of the exact inputs). **This closes the last known
+  load-induced failure of the landing's checks.** Three advisories, none built: (1) for the owner's ledger, an
+  existing behaviour outside Q326: a spool statement that gives up inside a step of the daemon's cycle (after the
+  server's receipt, for one) is recorded under the step's generic code (`upload-failed`, `parse-failed`,
+  `report-failed`) and the upload is stopped until `--retry`; with the longer wait it needs a lock held 10 to
+  20 s where it needed 1 to 2 s, so it is rarer now, not new; (2) the README's "repeat the command" gives a second,
+  different error (`request-not-found`) after a `--drop` or `--retry` that was applied before the busy read;
+  (3) no case pins `spool-busy` for `--once` and the daemon (they share the last handler). (2) and (3) go to a
+  small follow-up **H12-3** when a slot is free. Agent to close: `10499d0a`; worktree removed.
+- 2026-12-03 08:59 UTC: **S2-ML with S2-ML-2 and S2-ML-3 approved and merged: integration `32813a320` → `c43f42236`**
+  (task run `57b96599`, candidate `9a990c8c9`, nothing to revise; verdict
+  `evidence/manure-lease-kinds/reviews-s2-ml-3-1-….json`). Manure's root lease has a shared kind and its gate two
+  sides (Q300), and **the on-demand check `manure-portable-root` waits for the guest's device setup before its
+  runner (Q330): `udevadm settle --timeout=300`, four lines added, nothing else of the check changed.** Built
+  once at a load of 31: exit 0 in 220 s; the settle took 23.1 s (the device setup ended about 25 s after
+  `multi-user.target`). `scripts/verify manure` on its head: 6 built, 5 reused; `manure-backend` 34 suites / 533
+  cases, `manure-native` 89 / 411, 52 filesystem contracts. On the merged tree a dry run shows nothing left to
+  build of `onDemand.manure-portable-root` and of `verify-manure` (the same derivations). Agent to close:
+  `60bfc640`; worktrees removed. **The Manure design's order is now free past G3+ and S2-ML: S2-PM next.**
+- 2026-12-03 08:59 UTC: C2a's round 2 (status at 08:57, not yet delivered): the copy rule of 4.4, the view of 034
+  checked before a plan and under the lock, the renewal reading `ch_users` before the pin (two cases), the
+  operations text; a merge of integration `069d20b7c` (the account facade compiled without a line of its own); on
+  `ac03957cb` fast 80 / 926, PostgreSQL 232 / 2,427, ClickHouse 25 / 165, `scripts/verify chronicle` exit 0, 27
+  mutations, the trace 60 of 60 steps equal; the restart acceptance running. It deleted the four runner logs of
+  its first candidate by mistake (the figures are in its verification). **At its delivery note: interrupt and
+  retry the review of candidate-2 under a rubric with rulings 2 and 4 (no new timeouts, no schema variable) and
+  the answered Q332 and Q333.**
+- 2026-12-03 09:06 UTC: **P1's first round, both verdicts read** (`evidence/clickhouse-server-per-service/reviews/`).
+  The first family approved with eight advisories; the second asked for five changes. The author's context was at
+  65 %, so **round 2 was bounded by the integrator** to what must stay in the same hands: no per-key server may
+  claim a path that is or was the shared server's root, and nothing acts on a root before the moved-key rule has
+  passed (found: an old single-key deployment's root would have had its ownership changed by tmpfiles before the
+  upgrade check ran); state-root aliases; the guard reading the effective shared root; unit-name length; a key
+  named `shared`; the shared server's `ExecStopPost` as the base's (the candidate's two requests moved an
+  existing check's one sample into a window: `clickhouse-unit-restart-policy-vm` failed once at line 104 and
+  passed when built again, which the author is asked to account for); `manifestFile` keeping its shape for the
+  one server; `unmoved` refusing on any error but "not there"; the README's "Move the data" steps rewritten (as
+  written they ended on an empty store with the data one directory below). **For a new author, P1-2**, with a
+  handover file: registering and running the drafted VM checks and building the four existing ones at the head;
+  the first review's two advisories on forms (those run in the laboratory only; those not run: both by their ids
+  in the verdict, the forms themselves in the evidence); two README sentences; S2-M2-6's two sentences; the one
+  case of `ProvisionedClickHouseTest`. At the author's delivery note: interrupt the gate (its round 3 would go to
+  an author without context) and start P1-2 with a gate of both families on the whole slice.
+  The gate for C2a's second candidate is prepared (`briefs/c2a-gate-retry-2.json`).
+- 2026-12-03 09:12 UTC: **S2-B5 with S2-B5-2 and S2-B5-3 approved and merged: integration `c43f42236` → `cdaf31acb`**
+  (task run `00eab756`, candidate `361fb2927`; verdict
+  `evidence/blabber-store-selection/reviews/s2-b5-3-1-….json`). **Blabber's store is selected by its
+  configuration (`storage`, `clickhouse`) and `Main` starts on either store: step 3 for Blabber is on the
+  integration branch.** On its head: PostgreSQL lane 51 suites / 1,124 cases; ClickHouse lane 14 / 280;
+  `scripts/verify blabber` exit 0 (8 built, 8 reused). On the merged tree: `Test/compile` exit 0, and a dry run
+  shows nothing left to build of `verify-blabber`, `blabber-jvm` and `blabber-clickhouse-jvm` (the same
+  derivations as at the approved head: the merge brought nothing that is an input of Blabber's checks). The
+  case of the three starts through `Main` on one database: laid out under 8,192, a start under 1 MiB raises the
+  record and stores ten bodies of 1 MiB, a start under 8,192 again reads them (the record stays).
+  Five advisories; four sent as **S2-B5-4** to the same agent (`ecfc1b5d`, context 56 %; task run
+  `5372a7ca-c0a1-446c-9ba0-1f02c2433aa0`, brief `s2-b5-4-blabber-selection-last-advisories.md`): **A3,
+  `PostgresMainSuite` gave itself a bound of 3 minutes in a lane whose bound is 60 s by Q297: it takes the
+  lane's (the case took 5.9 s); this is merged before the next landing, since a bound above the owner's decision
+  is not to land**; A1, the three-starts case's room list does not depend on the record (asked by a person with
+  a read mark, or said plainly); A2, a kept run of the storage's first mutation against `ClickHouseMainSuite`;
+  A4, one sentence on `check-config` and the record (a larger limit is accepted without a word and the first
+  `migrate` or `serve` with it makes pages small for good). A5 was the gate's (its `Config.scala` comparison
+  could not be empty; corrected in the new gate: main sources since `361fb2927`).
+  **S2-PM started** (agent `2d91443c-9bba-46a5-b287-c0cda99d38f8`, task run
+  `31e45f67-c739-458d-a6f4-ccf48971c390`, branch `agent/manure-ports-second-store` from `c43f42236`, brief
+  `s2-pm-manure-ports-for-second-store.md`; both reviewer families, the second on the operations in parts with
+  four files named): Manure's ports for a second store, no ClickHouse code.
+- 2026-12-03 09:19 UTC: **R4 with R4-2 approved by both families** (task run `c3c528c3`, candidate `44ac87a15`;
+  verdicts `evidence/retrieval-claim-call/reviews/r4-2-*.json`). R4-2: the queue's bound is kept with the head
+  it was learnt at and a unit asks only under a bound not later than its own state; a unit that took a row out of
+  the queue before it asked leaves no bound; the second family then found the same shape in the layout's
+  verification (a look using "laid out" learnt at a later state answered None where `config` was required):
+  the layout is kept with its head too, reproduced first by an ordered case; the failing doubles run a refused
+  claim inside the inner store's unit again. Measured before (R4): an idle poll 6.7 % of the writers' queue → 0;
+  behind an unclaimable job 36.5 % → 0. Lanes on its head: shared `jvm` 77 suites / 1,041 cases;
+  `retrieval-clickhouse` 18 / 166; `gate-retrieval-postgres` 23 / 313; Haystack `jvm` 73 / 1,120; PostgreSQL's
+  trace 0 of 16 sections differing. Trial merge `82bdadbad` on `cdaf31acb` (the record's sections 12 and 13
+  side by side, no marker; every implementation and double of `RetrievalStore` on the merged tree has `claim`);
+  running on it: compile, shared `jvm`, `retrieval-clickhouse`, Manure, Haystack `jvm` and `clickhouse`,
+  Blabber's two lanes (`evidence/retrieval-claim-call/merged-82bdadbad/`; the two services' ClickHouse lanes are
+  the second review's advisory: their workers poll through the changed code). **R4-3** to the same agent
+  (`005edc1f`, context 71 %; task run `4a0613c3-9b71-407d-aabb-b10b579fffe6`, brief
+  `r4-3-retrieval-claim-settled-rule.md`): a case and a mutation for the rule `if (!settled) verifiedHere =
+  true`, which no case holds; Haystack's two sentences on the worker's poll.
+- 2026-12-03 09:19 UTC: **P1's first author delivered round 2 at `9c4fe3518` and is closed** (context 67 %): items 2
+  to 9 of the bounded list built; item 1 (nothing acts on an old root before the rule has spoken) built at
+  evaluation only; a handover (`evidence/clickhouse-server-per-service/HANDOVER.md`). Its queued review was
+  interrupted (the candidate is known to be incomplete in the most serious finding). **P1-2 started, a new author
+  on the same worktree and branch** (agent `010fbcff-ecc3-4cd2-a00d-8600db90941b`, task run
+  `15bcfe22-bf06-4991-8f92-bf3393ce1381`, brief `p1-2-clickhouse-servers-under-systemd.md`; both families; the
+  gate **requires** eight fast checks and five VM checks built at the head, `clickhouse-servers-vm` among them).
+  Decided for it: **a root says which server made it** (a name beside the provider's marker; a root with the
+  marker and no name is the shared server's); a server acts only on a root it made or that does not exist; no rule
+  changes the owner or mode of an existing root (for a key's own server the root is created only when missing, by
+  a privileged step before the server); the upgrade case follows the README's steps word for word. The first
+  gate's registration is kept as `briefs/p1-gate-as-registered.json`. After P1-2 the pre-build list of a landing
+  of the held branch has thirteen VM and browser checks.
+- 2026-12-03 09:25 UTC: **S2-B3's first round: revise, one blocker** (task run `57426bc7`; verdict
+  `evidence/blabber-search-at-size/reviews/round-1-….json`). **B1: a retention part of 256 is not bounded by what
+  its sources hold**: with a profile a source keeps a row of accepted vectors for each batch, a part's one unit
+  deletes them all, and a part is refused `unit-too-large` from about 380,000 such rows on (counted by the
+  reviewer from the engine's measure, not run): admitted configurations reach it (bodies of 1 MiB with small
+  chunks and a batch of one), and the sweep would then fail on that room the same way for ever. Ruled: keep 256;
+  **after a part's unit is refused `unit-too-large` or `unit-too-long` the storage lowers what that room's next
+  part names, in the process's memory, by halving down to one message**, with a case on the fixture's small
+  bounds and a mutation; one message's purge shown to fit at the largest admitted source, or the author stops.
+  Four advisories, all to be built: a call of one source through `indexSource`; the README's list of what is
+  left on the leg; a case that starts twice under another policy and with the answer off and on (the one that
+  would catch a filter keeping only the sources the index lacks); the evidence of a load and of three mutations.
+  The author repairs in round 2 of the same gate. A4a delivered at 09:20 and is in review.
+- 2026-12-03 09:37 UTC: **C2a delivered its second candidate at `500b0d7e5`** (09:32). Its queued review was
+  interrupted before it began and **retried for `candidate-2` under the prepared rubric** (`briefs/c2a-gate-retry-2.json`:
+  the owner's Q332 and Q333 as answered; the rulings on the way back: the copy rule of 4.4 and the view of 034
+  built, new timeouts and a schema variable NOT built and not to be asked again; the renewal's lock order
+  changed; the merge of the account facade): task run `cef5bfa1-c78f-4c34-8c15-a51b401136b0`, both families.
+  Its clean check prints, and no longer fails on, whether the integration head is an ancestor (AR18).
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 

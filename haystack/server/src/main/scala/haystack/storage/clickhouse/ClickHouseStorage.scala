@@ -38,8 +38,9 @@ private final class HaystackIdentityHistory(view: ReadView, fingerprints: Identi
   * read the same head, whatever they name, one commits and the other fails `conflict-with-writer` and writes nothing.
   *
   * '''Capacity.''' There is one queue of units that write, so `background` is `index`: a request waits behind the
-  * worker's units in progress and no more, as the port states for a store of one capacity. Every claim of the worker,
-  * also one that finds no job, is a unit in that queue.
+  * worker's units in progress and no more, as the port states for a store of one capacity. The worker polls by
+  * `background.claim`, the store's own claim: a look for a due job in a unit that only reads, outside that queue, and
+  * a unit in it only for a job the look found due. A poll that finds no job holds the queue for nothing.
   *
   * '''Failures of the store''' are the engine's, passed on as they are. The four classes are
   * `ponygirls.storage.StorageFailure`s: after `conflict-with-writer`, `unit-too-long` (a unit lasts at most the

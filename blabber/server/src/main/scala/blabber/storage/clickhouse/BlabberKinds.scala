@@ -124,7 +124,9 @@ object StoreShape {
 /** What a process knows of its store's layout row: the layout's number, the size of a bucket, and the store's record
   * of the largest body, which is the largest `limits.bodyBytes` a `migrate` of the store was given. A process reads
   * the row once, with the first unit that needs a message's key or a page of messages, or learns it from its own
-  * `migrate`; the row never changes under a serving process (a migration runs with the server stopped).
+  * `migrate`, and keeps what it learned. A `migrate` beside a serving process may raise the record under it: the
+  * serving process keeps the page it counted, which stays sufficient, because it stores no body above its own limit
+  * and one process serves a database (owner decision Q293).
   *
   * '''The record of the largest body''' is what keeps a page of messages within an answer over starts. A store that
   * was served with bodies of 1 MiB holds heavy rows, and a start with a lower limit must go on reading them: the
