@@ -1261,6 +1261,206 @@ evidence in `followup-3/`; merged with the integration branch at `d2786be9`).
   `serveOwned` takes its indexer from `Main.messageIndexer` is read in `Main`, not held by a case: no suite of the
   JVM starts the server.
 
+### 9.13 Blabber's storage on ClickHouse, correct and not yet fast (slice S2-B1, 2026-12-02)
+
+Branch `agent/blabber-clickhouse-storage`, base `5fe711e7b`. The specification is the Blabber ClickHouse design
+(`docs/drafts/20261202-0055-blabber-clickhouse-design.md`), its section 2 with the amendments of sections 13 to 15.
+No configuration key selects the store, nothing of `Main` reaches it, and no statement of PostgreSQL changed.
+Evidence: `.local/storage-ports/evidence/blabber-clickhouse-storage/` (`verification.txt` is its index).
+
+**Built.** `blabber.storage.clickhouse` (`blabber/server/src/main/scala/blabber/storage/clickhouse/`): the kinds of
+2.2 with their keys and codec (`BlabberKinds`, `Keys`, `BlabberRows`), the layout row and the store's own values
+(`StoreLayout`, `StoreShape`), what a unit remembers and a room's participants in pages (`ChatUnit`: B3, B4, 13.2),
+every primitive of `ChatReads` and `ChatTransaction` (`ClickHouseChatReads`, `ClickHouseChatWrites`), the chat store
+with a pull as one unit that may write (`ClickHouseChatStore`: `PullRule.asUnit`), and the composition with the
+account and retrieval adapters (`ClickHouseBlabberStorage`: the standing over the unit's view, the retained
+identities, the record of declared ids in the installing unit, `migrate`). The suites' fourth leg
+(`support.ClickHouseAdapter`, `support.ClickHouseLeg`), `ClickHouseStorageSuite`, the lane
+`blabber/scripts/test-clickhouse.sh` and the check `blabber-clickhouse-jvm`, a member of `verify-blabber` and
+`verify-all` with the checks of the engine and the two shared adapters. `build.sbt`: `blabberServer` depends on the
+engine (compile and test) and the two shared adapters and has the configuration `ClickHouseSuites`, as the other two
+services' servers have; no other definition of the build changed.
+
+**One sentence of a port changed** (owner decision Q294). `BlabberStorage.accounts` said that the identities chat
+data retains are "true exactly while a room (its creator, whoever archived it), a participant (its owner), a message
+(its account) or a recipient names the id". It says now: *retained at least while* such a row names the id, *read in
+the unit of work that asks. A caller relies on that sentence alone. What becomes of an id once retention has deleted
+the last message and participant that named it, and no room names it, is the store's: the in-memory composition and
+PostgreSQL retain it no longer; the ClickHouse storage records each id that chat data names once and keeps it for the
+life of the store. Where a store keeps such a name, a sign-up under it is refused, and so is an installation that
+declares it as an id new to the record, until `auth.reinstatedIds` lists it.* `DeclaredIdRecords.ownsChatData` says
+the same. `ChatService` says that `background` is the admission reserved for work no request waits for "where the
+store has one" (the design's 3.3): on this store `background` is `chat`.
+
+**The one case whose expectation follows the leg.** `ChatIdentitiesContract`, "what retention removed is retained no
+longer: a sign-up under the name of a deleted session's owner, of a deleted message's account and of its recipient
+succeeds". Old form: one case on every leg, three sign-ups answered `200`. New form: `StorageLeg.keepsIdentities`
+(false on the in-memory composition and on PostgreSQL, true on ClickHouse) chooses between that case, word for word,
+on the stores that release a name, and, on the store that keeps it, "what retention removed stays retained on a
+store that keeps every name chat data has held": the same arrangement, the three sign-ups answered `409
+username-unavailable`, a reload that declares `owner2` as an id new to the record refused with the rule's message and
+recording nothing, and the same reload with `auth.reinstatedIds` installed. The other two cases of the contract
+("each of the five places retains the id", "a room's creator, and who archived it, stay retained when retention has
+emptied the room") assert the direction "retained while named" unchanged on all three legs.
+
+**The bound of a case is a value of the leg** (owner decision Q297). `ChatSuite.RunBound` (60 s) became
+`ChatSuite.bound`, which is `ChatSuite.Bound` (60 s) unless the suite's leg states another; `StoreAdapter`,
+`StorageLeg` and `AccountsWorld` have `bound` (60 s), and `ClickHouseAdapter`, `ClickHouseLeg` and
+`ClickHouseAccountsWorld` state five minutes with its cost. Each contract takes its leg's: one line in `ContractBase`,
+`ChatStoreContract`, `ChatPullContract`, `StoreFailureContract`, `StoreFailureHttpContract`, `LiveContract`,
+`AccountsContract`, `StandingContract`, `DeclaredIdsContract`, `ChatIdentitiesContract`. One signature followed the
+leg: `HttpContract(store)` is `HttpContract(store, leg = MemoryLeg)`, and its two places that built routes on the
+in-memory backend take the leg's backend (the same construction on the two legs of today). No case, arrangement or
+assertion changed otherwise; `eventually`'s 30 s and every bound inside a case are as they were.
+
+**One case has a bound of its own on one leg** (owner decision Q327, taken on 2026-12-02 after this slice had
+begun, on the measurements above): "This one case gets a declared bound of 15 minutes on the ClickHouse leg, stated
+beside it with this table; every other case of the leg keeps Q297's 5 minutes. The README says it is to be measured
+again after S2-B4 and the bound brought back if the case then fits." Built by the suite's own means:
+
+- *The value.* `ClickHouseAccountsWorld.RouteTableBound`, 15 minutes, with the owner's sentence and the table in its
+  Scaladoc; the leg declares it under the contract's name of the case (`AccountsWorld.bounds`, empty on every other
+  leg; `AccountsContract.RouteTable` is that name, which the case's declaration now takes from there, its text as
+  it was).
+- *How it is applied.* `ChatSuite` already bounded a case where its body runs: `run` cuts the case's program, because
+  a body blocks its thread and munit's own timer cannot interrupt it. `run` now takes the bound of *the case that is
+  running*: a transform of every test of a `ChatSuite` (`munitTestTransforms`, the outermost) sets the test's name on
+  entering its body and clears it on leaving, and `ChatSuite.boundOf(name)` is the leg's bound unless the suite's
+  contract finds the name declared (`AccountsContract`: the test whose name is exactly the declared case's with the
+  leg's label). munit's timer (`munitTimeout`, the bound and 30 s) follows the same value: munit 1.3.6 reads it
+  inside the test's body each time the body is called (`BaseFunSuite.waitForCompletion`, read in the class file), so
+  behind the transform.
+- *Why it is sound.* Initialisation: the transform, `boundOf` and the value that holds now are methods that read
+  fields only while a test runs, after every constructor has ended; the name's field belongs to `ChatSuite`, which
+  is constructed before any subclass registers a test; the leg's `bounds` is a value of an object, declared after
+  the value it names. A failure leaves the leg's bound: no name set, a name that no leg declared, or a declared
+  name that no longer equals the case's, all give `bound`, five minutes on this leg. It cannot reach another case
+  or leg: the declaration is a member of the one leg's object and matches a test's whole name, label included; each
+  test sets its own name before anything else of its body and clears it in a `finally`; the cases of a suite run
+  one after another.
+- *Shown, and reverted* (`q327/`: a change of `AccountsContract.check` that makes one case wait six minutes before
+  it begins, applied, run and taken back each time). The route table on the ClickHouse leg: not cut at five
+  minutes, nor by munit at five and a half; it passed in 584 s. The same case with the same wait on the in-memory
+  leg: cut at 60 s ("the test did not end within 60 seconds", 60.5 s). Another case of the ClickHouse leg ("two
+  credentials pass the transport rule first") with the same wait: cut at five minutes ("the test did not end within
+  5 minutes", 300.6 s).
+
+**Where the design and the code or the build differed.**
+
+- *The retained identities* (2.2, Q-B3): the port's code said "exactly while"; changed as above by Q294.
+- *Whose identity a message records* (2.2 says "creator, archiver, owner or actor"): PostgreSQL's `owns` reads the
+  recipients' owners too, and the contract asserts it; the adapter records a recipient's owner as well.
+- *A bucket's digits in a key* (2.1 says 7): seven hold the buckets of the largest sequence only at a bucket of
+  1 024. The key has as many digits as the bucket of the largest sequence has at the store's bucket (7 at 1 024, 9
+  at the suites' 16), so that keys order by sequence at every bucket size.
+- *`blabber.due`* (2.2: no body, `n1`, `s1`): it also has `s2`, a word exactly when the post had a request id (an
+  empty request id is a request id through the port), and `n2`, the part of the creation time below its millisecond,
+  so that the row decides a cutoff exactly as the message's own time does; the key keeps milliseconds.
+- *`lockOrCreateRoom`'s statement* (2.3) also reads the creator's identity row, which the attach that follows needs.
+- *Retention* (13.6): the adapter keeps no memory of the last due key it deleted; the README states the cost of a
+  backlog (about N²/8 row versions read for N due messages of a room) and the part stays 8, each message's source
+  purged by the index's `purge` (2.8, item 6: `purgeAll` is S2-B3's).
+- *`exclusive`* (`StandingContract`: a backend on which no second unit can begin while one is open): the engine has
+  a place for a unit that only reads apart from its one place for a unit that may write, so the leg can refuse a
+  second unit of the same kind and not a reading unit begun inside a writing one. That a chat unit makes none is
+  held by `ClickHouseStorageSuite`, which counts the engine's opening reads (mutation m06 passes the contract's case
+  and fails that one).
+- *What S2-B1 leaves as section 2 says for later slices*: `searchIndex` is the index's query alone and
+  `indexSources` the index's `put` of each source (S2-B3); the room list and `members` are ranges a room (S2-B4);
+  the count `n2` of a participant's description is written and read by nothing yet (S2-B2).
+- *The lane's time* (6.5: "about half an hour in all"): 13 to 17 minutes. *The suites' bounds* (6.6) counted the
+  1 001 posts as the case that exceeds 60 s; the accounts' route table is heavier (below).
+
+**The contract suites on the leg**: twelve legs of the contracts with 248 cases, and `ClickHouseStorageSuite`'s 15:
+13 suites and 263 cases, none failing (on `61f75e1ea`: exit 0, 1,001 s, the load 58 at the start and 70 to 140
+during). **The longest case is not the one the design's 6.6 counted.** `AccountsContract`'s table of every route
+against every kind of caller (476 requests over a real listener, each with a reading of the whole chat and of the
+account rows before and after: about 50 statements a request) took 240 s at a load of 55, 289 s at a load of 70 to
+140, and more than the leg's 300 s once, in the sandbox at a load of 100 to 230, which failed the first build of the
+check `blabber-clickhouse-jvm`. Twenty-two of those statements were this slice's own fixture reading the account
+rows a kind a statement; read in one statement, the case is 200 s at a load of 42 to 56. What is left is the
+contract's own reading of the chat around each request and the request's units: at a moderate load the case takes
+two thirds of the leg's bound, and under a heavy one it fails by it. The owner then gave this one case a bound of
+its own on this leg (Q327, below). "unread counts stop at 1000" is 116 to 141 s (the design: 75 to 95 s); no other
+case is above 91 s. The table that 6.6 lacks:
+
+| The accounts' route table, where run | Load of the host | Seconds | The bound |
+|---|---|---|---|
+| the lane on the host (`2319db5a5`), the fixture reading the account rows a kind a statement | 53 to 58 | 238 (the suite's 266 less its other cases' 28) | 300 |
+| the same lane (`61f75e1ea`) | 58 at its start, 70 to 140 during | 289 | 300 |
+| the check `blabber-clickhouse-jvm` in the sandbox, its first build (`61f75e1ea`) | 46 at its start, 100 to 230 during | 301: beyond the bound, the check failed | 300 |
+| the suite alone on the host, the fixture reading the account rows in one statement | 42 to 56 | 200 | 300 |
+| the check in the sandbox, its second build (`e6284bc5f`), the fixture reading them in one statement: passed | 62 at its start, up to 284 during | 204 | 300 |
+| on PostgreSQL, the whole suite of 17 cases | 26 to 80 | 41 to 51 | 60 a case |
+
+**`ClickHouseStorageSuite`** (15 cases): what PostgreSQL's unique keys refuse; the layout; two processes creating one
+room, posting on one head, and a pull against a detach (one commits, the other fails `conflict-with-writer` and
+leaves nothing); a unit that only reads held after its first read; a writing unit held in one process; a post whose
+outcome is unknown, sent again under its request id; the server killed before a post's block is whole; the two
+bounds of a unit; production's bucket across its boundary (1 030 messages in one unit); participants in pages;
+retention in the adapter's parts; the statements of an attach, a post, a pull and a history; a caller judged in the
+unit that serves it.
+
+**Pinned statement counts, and what they depend on.** `ClickHouseStorageSuite` pins the *forms* of the adapter's own
+reads of an operation (how many `getAll` statements, point reads and ranges of `blabber.*` kinds an attach, a post, a
+pull, a history and a room of ten participants in pages of three send), one opening read, one block and one
+read-back a unit, and three account reads in the unit that judges a browser session. The names are recognised by
+the engine's statement texts and parameter names (`ClickHouseStorageSuite.named`); the counts of "opening read",
+"block" and "read-back" are the engine's own statements a unit, and the three account reads are the account
+adapter's. A read statement that the engine adds to every unit, or sends beside each read, would change these
+pinned lists; a condition added inside the engine's existing statements would not.
+
+**PostgreSQL's statements**, by the method of 9.5 (`trace/`): the eleven PostgreSQL suites whose files this slice
+touched (`PostgresChatSuite`, `PostgresChatStoreSuite`, `PostgresChatPullSuite`, `PostgresStoreFailureSuite`,
+`PostgresStoreFailureHttpSuite`, `PostgresLiveSuite`, `PostgresAccountsSuite`, `PostgresStandingSuite`,
+`PostgresDeclaredIdsSuite`, `PostgresChatIdentitiesSuite`, `PostgresBlabberStorageSuite`), one traced sbt run each on
+the base and on the slice's tree, about 150,000 statements a tree. Every suite has the same unit shapes before and
+after. Six are identical in their counts too (`PostgresChatSuite` 14,672 units in 113 shapes, `PostgresAccountsSuite`
+9,194 in 94, `PostgresChatIdentitiesSuite` 178 in 22: its one case that follows the leg sends what it sent); the
+five whose cases race or loop on time (`ChatPull`, `ChatStore`, `Live`, `Standing`, `DeclaredIds`) differ in counts
+as two runs of the base differ (`compare-before-before2`). The PostgreSQL lane runs no suite of the ClickHouse
+configuration: its count of suites and cases is the base's (`verification.txt`).
+
+**Mutations** (`mutations/summary.txt`; 11, each applied alone and reverted, each failing a case on the ClickHouse
+leg): the request row not read before a message is stored (uniqueness is a read at the head: fails the suite's case
+of the unique keys; no case of the contract failed it, which is why the suite has that case); a pull whose
+acknowledgement is written in a later unit than its answer, with the cursor as asked and nothing checked (fails "a
+pull and an attach of its session at the same time…" and "beside posts, a pull whose cursor is beyond the head…");
+a page of participants that drops its last row (fails the suite's case of pages only: no case of the contract has a
+room of more participants than a page with an assertion that counts them); retention leaving the row that makes a
+deleted participant's owner a member; the record of declared ids written in a unit of its own before the
+installation (fails "a refused installation leaves the record and the directory as they were"); the standing read
+in a second unit (above); a read mark not bounded by the head; the identity of a message's account and recipient
+not recorded; the count over the buckets' typed columns counting the wrong messages (fails the suite's case of
+production's bucket only: no pull of the contract has more than a page above its cursor with a limit below it);
+retention never answering `more`; a reattach that leaves the acknowledged state.
+
+**Found, not changed.** (i) Through the port, no case of any leg asks a store to refuse a second message of one
+sender and request id (PostgreSQL's unique key; `PostgresSemanticsSuite` holds it for PostgreSQL): the service
+finds the first post before it stores. `ClickHouseStorageSuite` has the case for this store; `ChatStoreContract`
+does not. (ii) The contract's legs cross neither a page of participants with a count nor the count statement of
+`pending` (mutations m03, m09): on this store both are held by `ClickHouseStorageSuite` alone. (iii) A room's
+participants are read by `getAll`, whose ranges read every version under the room's prefix beyond the page's bound
+whatever the limit (the engine's README): a room with many participants that left, or many acknowledgements since
+the last collection, costs every unit that takes the room more (the README's table: 0.1 to 0.2 s at 1 000 left).
+(iv) The route of a request by a browser session identifies its caller in two units of the account storage before
+the unit that serves it (seen in the statements of a `say`); on every store.
+
+**Proposed amendments of the design**: a bucket's digits follow the bucket's size (2.1); `blabber.due` has `s2` and
+`n2` (2.2); `blabber.identity` is written for a recipient's owner too (2.2); `lockOrCreateRoom` reads the creator's
+identity (2.3); 13.6's second option was taken, with its cost; 6.5's "half an hour" is 13 to 17 minutes; 6.6's table gains the
+accounts' route table, the heaviest case of the Scala leg, with its 200 to 290 s and the 15 minutes that Q327 gave
+it on this leg until it is measured again after S2-B4; 1.3's table gains
+the three contracts of B2 and `BlabberStorageContract` on the ClickHouse leg, and the sentence on what `exclusive`
+is there.
+
+**Left for the slices that follow**: the pull at a snapshot with its steps, the admissions, and the suites of the
+test store with the adapter's steps held (S2-B2); `indexSources` over `outstanding` and `putAll`, the scope hint, a
+retention part over `purgeAll` with the memory of the last deleted key, the semantic suite (S2-B3); the room list
+and `members` as statements of the adapter, the report (S2-B4); selection in `Config` and `Main` (S2-B5); the native
+lanes and the module (S2-B6); the migration (S2-BM). The counterparts of `PostgresSearchSuite`,
+`PostgresIndexingPreferenceSuite` and `PostgresAccountRacesSuite` on this store are not built.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of

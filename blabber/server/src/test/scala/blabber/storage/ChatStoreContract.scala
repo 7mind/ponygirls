@@ -16,6 +16,8 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
   * cannot make a unit wait may fail it `conflict-with-writer`: the cases on exclusion accept that outcome and then
   * require that nothing of the unit exists. Neither store of today fails a unit so. */
 abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = adapter.bound
   private def check(name: String)(body: ChatStore => IO[Unit]): Unit = test(s"$name [${adapter.label}]") { run(adapter.store.use(body)) }
   private val Racers = 12
 
@@ -369,3 +371,4 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
 final class MemoryChatStoreSuite extends ChatStoreContract(MemoryAdapter)
 final class PostgresChatStoreSuite extends ChatStoreContract(PostgresAdapter)
 final class BatchingChatStoreSuite extends ChatStoreContract(BatchingAdapter)
+final class ClickHouseChatStoreSuite extends ChatStoreContract(blabber.support.ClickHouseAdapter)

@@ -23,7 +23,8 @@ trait DeclaredIdRecords {
   def remove(id: String): Unit
   /** Whether chat data names the account id (design 4.7), as this unit reads it: a room it created or archived, a
     * participant, a message it posted or caused, a recipient. Chat data is attributed by account id, so such an id
-    * names a principal. */
+    * names a principal. True at least while such a row exists; a store may go on answering true once retention has
+    * deleted the last of them (`blabber.storage.BlabberStorage.accounts`). */
   def ownsChatData(id: String): Boolean
 }
 

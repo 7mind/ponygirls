@@ -28,6 +28,11 @@ final class AccountsFixture(val routes: Routes, val hooks: HookedStore, val acco
   * caller's check on the chat transaction's connection). */
 trait AccountsWorld {
   def label: String
+  /** How long one case on this leg may run (owner decision Q297). */
+  def bound: scala.concurrent.duration.FiniteDuration = blabber.support.ChatSuite.Bound
+  /** The cases of the contract for which this leg declares a bound of their own, each under the contract's name of the
+    * case (owner decision Q327): none, unless the leg states one with its cost beside it. */
+  def bounds: Map[String, scala.concurrent.duration.FiniteDuration] = Map.empty
   def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture]
 }
 /** The in-memory chat store and the shared module's in-memory account store. `store`: the chat store the routes get,
@@ -66,6 +71,42 @@ object PostgresAccountsWorld extends AccountsWorld {
   }
 }
 
+/** One owned ClickHouse database for the chat rows and the accounts: the account adapter's rows, Blabber's record of
+  * declared ids in the installing unit, the caller judged from the account rows of the chat unit's view. */
+object ClickHouseAccountsWorld extends AccountsWorld {
+  val label = "clickhouse"
+  override val bound: scala.concurrent.duration.FiniteDuration = blabber.support.ClickHouseAdapter.bound
+  /** The bound of the contract's table of every route against every kind of caller ([[AccountsContract.RouteTable]])
+    * on this leg, and of no other case and no other leg. Owner decision Q327 (2026-12-02): "This one case gets a
+    * declared bound of 15 minutes on the ClickHouse leg, stated beside it with this table; every other case of the leg
+    * keeps Q297's 5 minutes. The README says it is to be measured again after S2-B4 and the bound brought back if the
+    * case then fits."
+    *
+    * The case is 476 requests over a real listener, each with a reading of the whole chat and of the account rows
+    * before and after: about 50 statements a request on this store, where the same suite on PostgreSQL is under a
+    * minute in all. What it took, against the leg's five minutes (300 s) before this value:
+    *
+    * {{{
+    * where run                                                   the fixture's read of the account rows   load of the host                   seconds
+    * the lane on the host                                        a statement a kind (before the change)   53 to 58                           238
+    * the lane on the host                                        a statement a kind (before the change)   58 at its start, 70 to 140 during  289
+    * the check blabber-clickhouse-jvm in the sandbox, 1st build  a statement a kind (before the change)   46 at its start, 100 to 230 during 301: beyond 300, the check failed
+    * the suite alone on the host                                 one statement (after the change)         42 to 56                           200
+    * the check blabber-clickhouse-jvm in the sandbox, 2nd build  one statement (after the change)         62 at its start, up to 284 during  204
+    * }}}
+    *
+    * To be measured again after the slice that reads in few statements (S2-B4), and brought back to the leg's bound
+    * if the case then fits it (`blabber/README.md`, "The storage on ClickHouse"). */
+  val RouteTableBound: scala.concurrent.duration.FiniteDuration = 15.minutes
+  override val bounds: Map[String, scala.concurrent.duration.FiniteDuration] = Map(AccountsContract.RouteTable -> RouteTableBound)
+  def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture] = blabber.support.ClickHouseAdapter.database.flatMap { database =>
+    blabber.support.ClickHouseAdapter.engine(database).flatMap { engine =>
+      Routes.over(Fixtures.limits, chat => new HookedStore(chat), live, blabber.support.ClickHouseAdapter.backend(engine), told, SearchSetup.lexical, None)
+        .map((routes, hooks) => new AccountsFixture(routes, hooks, blabber.support.ClickHouseAdapter.accountRows(engine)))
+    }
+  }
+}
+
 /** Accounts in the server (unit U8) over HTTP, written once and run on both account stores: every route, the live
   * upgrade and the account plane's routes against every kind of caller, the administrator's power on a browser session
   * only, bearer secrets refused as passwords, the login guard's `Retry-After`, and what a revocation, a sign-out, a
@@ -74,6 +115,12 @@ object PostgresAccountsWorld extends AccountsWorld {
   * behind barriers, never by polling. No assertion shows a body, a cookie or a credential: replies print their status
   * only, and the clues are fixed text, routes and codes. */
 abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = world.bound
+  /** A case that the leg declares a bound for has that bound (owner decision Q327): the test whose name is that case's
+    * with this leg's label, and no other. Every other case has the leg's. */
+  override protected def boundOf(name: String): scala.concurrent.duration.FiniteDuration =
+    world.bounds.collectFirst { case (declared, own) if name == s"$declared [${world.label}]" => own }.getOrElse(world.bound)
   private def check(name: String, told: Boolean = true)(body: AccountsFixture => IO[Unit]): Unit =
     test(s"$name [${world.label}]") { run(world.fixture(Fixtures.live, told).use(body)) }
   /** The reply of `what` is 200; on failure its status and code, nothing else. */
@@ -337,7 +384,7 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
       s"$kind, $route: expected $expected, got ${got.fold(identity, _.toString)}${if (!unchanged) " (and it wrote)" else ""}"
   }
 
-  check("every route, the live upgrade and the account plane against every kind of caller: the status, code and reason, the socket's close code and cookie; a refusal and a socket write nothing") { f =>
+  check(AccountsContract.RouteTable) { f =>
     val routes = f.routes
     EmberServerBuilder.default[IO](using IO.asyncForIO, routes.connections.network(Network[IO])).withHost(Host.fromString("127.0.0.1").get)
       .withPort(Port.fromInt(0).get).withShutdownTimeout(1.second).withHttpWebSocketApp(routes.http.app).build.use { server =>
@@ -776,6 +823,12 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
   }
 }
 
+object AccountsContract {
+  /** The contract's name of its heaviest case: every route, the live upgrade and the account plane against every kind
+    * of caller. A leg that declares a bound of its own for this case names it by this value (`AccountsWorld.bounds`). */
+  val RouteTable = "every route, the live upgrade and the account plane against every kind of caller: the status, code and reason, the socket's close code and cookie; a refusal and a socket write nothing"
+}
 final class MemoryAccountsSuite extends AccountsContract(MemoryAccountsWorld)
 final class PostgresAccountsSuite extends AccountsContract(PostgresAccountsWorld)
 final class BatchingAccountsSuite extends AccountsContract(BatchingAccountsWorld)
+final class ClickHouseAccountsSuite extends AccountsContract(ClickHouseAccountsWorld)
