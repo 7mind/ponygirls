@@ -2951,7 +2951,7 @@ in parts.
 
 ### 14.8 Cases, existing test files, mutations
 
-Manure's backend lane: 34 suites and 533 cases before, 46 and 848 after (the eleven shared legs, `GateSuite`, and
+Manure's backend lane: 34 suites and 533 cases before, 46 and 854 after (the eleven shared legs, `GateSuite`, and
 the cases of 14.1 to 14.6 on each leg; the cases of a later part are the in-memory legs' alone). In the suite files that existed, five lines of the base are gone: one
 import of `AccountHttpContract`, and the four signatures of `PostgresAdmissionSuite`'s `SweepTrace` that answer
 `Boolean` now. Everything else there is added: the cases, and one member, `read`, in each double that implements
@@ -2959,10 +2959,12 @@ import of `AccountHttpContract`, and the four signatures of `PostgresAdmissionSu
 `AccountHttpContract`, one of `HttpContract`, `SweepTrace`), delegating to that double's `transaction`, so that
 what a case counts or observes is what it counted. `SweepTrace` also answers `ids` and `due`; its `due` observes
 the page through `artifacts`, the statement PostgreSQL's `due` sends, since its cases assert the page's artifacts.
-No case's arrangement or assertion changed. 37 mutations of main sources, each failing a case and taken back: 27
+No case's arrangement or assertion changed. 40 mutations of main sources, each failing a case and taken back: 27
 of the first delivery (5 of 14.1, 7 of 14.2, 6 of 14.4, 3 of 14.5, 6 of 14.6) and 10 of the first round's repair
 (the cutoff, the later part's line and what it discards, the wiring's failure type, a later unit made again in
-place, and the three behaviours pinned as designed) (`mutations/summary.txt`).
+place, and the three behaviours pinned as designed) and 3 of the second's (a reader served a file after its
+artifact's expiry, a replacing sign-in whose later parts ask for the new session's grants, a recovering finish
+that raises what its recovery raised) (`mutations/summary.txt`).
 
 ### 14.9 Found, and not changed
 
