@@ -112,7 +112,7 @@ Output and exit status:
   ```
 
 - A runtime failure exits 1 with `{"code":"…"}` on stderr, for example `{"code":"config-read-failed"}` or `{"code":"collector-already-running"}`.
-- `{"code":"spool-busy"}` is the failure of a command whose statement waited 10 seconds for the state database while another process kept it locked. The daemon and the commands hold it for short transactions, and each waits for the other's instead of failing. Repeat the command: a change is one transaction, applied whole or not at all, and applying it twice does no harm; `--status` shows the state. The daemon can end the same way; the Home Manager unit starts it again, and what it had queued stays queued.
+- `{"code":"spool-busy"}`: a statement waited 10 seconds for the state database while another process kept it locked. The daemon and the commands hold the database for short transactions, and each waits for the other's instead of failing; a control command, `--once` or the daemon that ends on a database held longer than that prints this code. Repeat the command: a change is one transaction, applied whole or not at all, and applying it twice does no harm; `--status` shows the state. The daemon is started again by the Home Manager unit, and what it had queued stays queued.
 
 ## Discovery and identity
 
