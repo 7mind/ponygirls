@@ -51,7 +51,10 @@ object Main extends IOApp:
     case _: java.nio.file.FileSystemException => ("filesystem","file system failure")
     case _: java.io.IOException => ("io","input/output failure")
     case _: IllegalArgumentException => ("configuration","invalid configuration")
-  private def safeFailure(error: Throwable): IO[ExitCode] =
+  /** The cause a failed command reports and the one line it ends with: the stage that failed and the code of the
+    * cause. A failure of the store itself keeps its own code at every stage: the JDBC runtime's, or the class's code
+    * of a classified failure (`unit-too-long`, `unit-too-large`, `conflict-with-writer`, `outcome-unknown`). */
+  private[manure] def failureLine(error: Throwable): (Throwable,String) =
     val (label,port,cause) = error match
       // The other unstaged database work is start-up's initialization unit of work after `schema`; its domain
       // refusals stay raw for Main.resources callers, its own failures are the database's.
@@ -60,7 +63,10 @@ object Main extends IOApp:
     val classified = StartFailure.classify(cause,category)
     val failure = if classified.code == StartFailure.Internal && cause.getClass.getName.startsWith("izumi.") then classified.copy(code = "wiring") else classified
     // Enumerated stage/category and fixed text ONLY. No stack/cause/SQL/path/provider detail.
-    IO { unobserved.settle(Some(cause)); System.err.println(StartFailure.line("manure",label,failure,port)) }.as(ExitCode.Error)
+    (cause,StartFailure.line("manure",label,failure,port))
+  private def safeFailure(error: Throwable): IO[ExitCode] =
+    val (cause,line) = failureLine(error)
+    IO { unobserved.settle(Some(cause)); System.err.println(line) }.as(ExitCode.Error)
   /** IOApp's default prints the stack trace of a failure no fiber observed; one sanitized `background` line instead. */
   private val unobserved = StartFailure.Unobserved(error => System.err.println(StartFailure.line("manure","background",StartFailure.classify(error,category),None)))
   override protected def reportFailure(error: Throwable): IO[Unit] = IO(unobserved.report(error))
@@ -78,7 +84,7 @@ object Main extends IOApp:
   def resources(config: Config): Resource[IO,RuntimeServices] = buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes))
   private[manure] def resourcesWithAuthority(config: Config,provider: RootAuthorityProvider): Resource[IO,RuntimeServices] = buildResources(config,true,Some(provider))
   private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider]): Resource[IO,RuntimeServices] = for
-    files <- RootDirectories.resource(config,recover)
+    files <- RootDirectories.resource(config,recover,StorageWiring.lease)
     directory=files.payload
     lease=files.lease
     _ <- Resource.eval(stage("database-wait",StorageWiring.await(config)))
@@ -106,7 +112,15 @@ object Main extends IOApp:
     * against it, the schema, the binding, recovery. Every start goes through it, whichever store the wiring picked.
     */
   private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
-    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore): IO[Unit] = for
+    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore): IO[Unit] =
+    startup(config,recover,provider,files,store,accounts,artifacts,search,line => IO(System.err.println(line)))
+  /** The line of a start whose recovery passed artifacts by because the store ended their unit of work as too long:
+    * how many were left as they are, and the code ([[Artifacts.reconcile]]). */
+  private[manure] def passedByLine(left: Int): String =
+    s"manure warning stage=reconcile left=$left code=${ponygirls.storage.StorageFailureClass.UnitTooLong.code}"
+  /** That start-up, with the lines it writes beside its failure given to `lines`: the process's standard error. */
+  private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
+    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,lines: String => IO[Unit]): IO[Unit] = for
     // Read-only observation: no root-owner adoption or artifact mutation may
     // precede complete imported payload verification.
     observation <- store.observe().adaptError(firstUse)
@@ -150,7 +164,8 @@ object Main extends IOApp:
         }
     }
     _ <- stage("auth",if recover then accounts.initialize() else IO.unit)
-    _ <- stage("reconcile",if recover then artifacts.initialize() else IO.unit)
+    passedBy <- stage("reconcile",if recover then artifacts.initialize() else IO.pure(0))
+    _ <- if passedBy > 0 then lines(passedByLine(passedBy)) else IO.unit
     _ <- stage("projection",if recover then search.reproject() else IO.unit)
   yield ()
   /** A configured asset directory that does not exist would answer every request that needs it with a JSON not-found, so `serve`
