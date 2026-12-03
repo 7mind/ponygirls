@@ -33,7 +33,7 @@ printf 'x\n' > "$FAKE_HOME/.codex/prompts/cq:plan.md"
 printf 'x\n' > "$FAKE_HOME/.pi/agent/APPEND_SYSTEM.md"
 printf 'x\n' > "$FAKE_HOME/.pi/agent/integration-agents/reviewer.md"
 printf 'x\n' > "$FAKE_HOME/.pi/agent/prompts/cq:plan.md"
-PI_CONFIG_FIXTURES=(models.json keybindings.json subagents-policy.json historian-defaults.json historian-chronicle-defaults.json blabber.json)
+PI_CONFIG_FIXTURES=(models.json keybindings.json subagents-policy.json historian-defaults.json historian-chronicle-defaults.json compaction-defaults.json blabber.json)
 for asset in "${PI_CONFIG_FIXTURES[@]}"; do
   printf '{"fixture":"%s"}\n' "$asset" > "$FAKE_HOME/.pi/agent/$asset"
 done

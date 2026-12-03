@@ -241,6 +241,18 @@
             latestModelsOptOut = evalWorktree { subagentsAllowAllModels = false; subagentsLatestModelsOnly = false; };
             observerExtensions = builtins.filter (name: builtins.elem name [ "ponygirls-subagents" "ponygirls-historian" ])
               (map builtins.baseNameOf limitsDefault.programs.pi.settings.extensions);
+            # Compaction: the summary limit of settings.json, and the thresholds the
+            # compaction extension reads by model id (750000 for every model of the
+            # pinned catalogue with a window of at least 1M tokens, and no other).
+            compactionSettings = limitsDefault.programs.pi.settings.compaction;
+            compactionDefaultsPath = "/home/alice/.pi/agent/compaction-defaults.json";
+            compactionDefaults = builtins.fromJSON limitsDefault.home.file.${compactionDefaultsPath}.text;
+            compactionCatalogModels = nixpkgs.lib.concatMap builtins.attrValues
+              (builtins.attrValues (builtins.fromJSON (builtins.readFile ./nix/pkg/pi-coding-agent/model-data/anthropic.json)));
+            compactionWideModelIds = nixpkgs.lib.unique (map (model: model.id) (builtins.filter (model: model.contextWindow >= 1000000) compactionCatalogModels));
+            compactionNarrowModelIds = map (model: model.id) (builtins.filter (model: model.contextWindow < 1000000) compactionCatalogModels);
+            compactionUnmanaged = evalPiWithModules [ { programs.pi.compaction.compactAtTokens = { }; } ] { } { };
+            compactionCustom = evalPiWithModules [ { programs.pi.compaction.compactAtTokens = { fixture-model = 500000; }; } ] { } { };
             limitsCustom = evalWorktree { subagentsMaxRunnable = 8; subagentsMaxResidentWorkers = 12; };
             limitsMisordered = evalWorktree { subagentsMaxRunnable = 25; };
             failedLimitAssertion = assertions: builtins.any (a: !a.assertion && builtins.match ".*subagentsMaxRunnable.*" a.message != null) assertions;
@@ -332,6 +344,15 @@
           assert limitsCustom.home.file ? "/home/alice/.pi/agent/subagents-policy.json";
           assert observerExtensions == [ "ponygirls-subagents" "ponygirls-historian" ];
           assert builtins.elem "ponygirls-cuckoo" (map builtins.baseNameOf limitsDefault.programs.pi.settings.extensions);
+          assert builtins.elem "ponygirls-compaction" (map builtins.baseNameOf limitsDefault.programs.pi.settings.extensions);
+          assert compactionSettings == { enabled = true; reserveTokens = 100000; keepRecentTokens = 20000; summaryTokens = 30000; };
+          assert builtins.attrNames compactionDefaults == [ "compactAtTokens" "version" ] && compactionDefaults.version == 1;
+          assert compactionDefaults.compactAtTokens.claude-fable-5-2 == 750000;
+          assert compactionDefaults.compactAtTokens == nixpkgs.lib.genAttrs compactionWideModelIds (_: 750000);
+          assert compactionNarrowModelIds != [ ] && builtins.all (id: !(compactionDefaults.compactAtTokens ? ${id})) compactionNarrowModelIds;
+          assert !(compactionUnmanaged.home.file ? ${compactionDefaultsPath});
+          assert builtins.fromJSON compactionCustom.home.file.${compactionDefaultsPath}.text == { version = 1; compactAtTokens = { fixture-model = 500000; }; };
+          assert !(limitsDefault.home.file ? "/home/alice/.pi/agent/compaction.json");
           assert !(limitsDefault.home.file ? "/home/alice/.pi/agent/cuckoo.json");
           assert !(limitsDefault.home.file ? "/home/alice/.pi/agent/historian.json");
           assert builtins.fromJSON limitsDefault.home.file."/home/alice/.pi/agent/historian-defaults.json".text == { version = 1; journalRoot = null; model = historianDefaultModel; };
@@ -1083,6 +1104,30 @@
             cp -r ${./nix/pkg/pi-extensions/ponygirls-context-archive} context-archive
             chmod -R u+w context-archive
             cd context-archive
+            mkdir -p node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            mkdir -p node_modules/@earendil-works
+            ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$sdk/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$sdk/node_modules/typebox" node_modules/typebox
+            ln -s "$sdk/node_modules/@types" node_modules/@types
+            tsc -p tsconfig.json
+            node --test tests/*.test.mjs
+            touch $out
+          '';
+          ponygirls-compaction = pkgs.runCommand "ponygirls-compaction-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-compaction} compaction
+            chmod -R u+w compaction
+            cd compaction
             mkdir -p node_modules/@ponygirls
             ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
             ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
