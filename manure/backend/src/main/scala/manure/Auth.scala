@@ -188,7 +188,10 @@ private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit
   def initialize(): Unit = bringUp()
   def reconcile(users: Vector[AccountUser]): Unit = store.reconcile(keyed(users))
   def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = store.directory(settings,declared)
-  def installDeclared(declared: DeclaredDirectory,users: Vector[AccountUser]): Unit = store.installDeclared(declared,keyed(users))
+  /** The ids are given their keys where the reconciliation judges them, after the directory's exclusion and the check
+    * against the imperative accounts: a declaration that collides with an account is `config` whatever its ids are,
+    * and an id without a key fails the start after both, on every store. */
+  def installDeclared(declared: DeclaredDirectory,users: Vector[AccountUser]): Unit = store.installDeclared(declared)(keyed(users))
   def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,derived: Derived,clock: java.time.Clock): ImperativeAccounts =
     val sessions = store.sessions(() => directory(settings,declared),key)
     val history = new IdentityHistory:
