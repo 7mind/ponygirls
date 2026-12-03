@@ -9,26 +9,28 @@
 //   EXTENSIONS_DIR  the arm's ponygirls-pi-extensions package, SEARCH_HUB_DIR its pi-search-hub package (frozen copies)
 //   PROVIDER        the provider's name in Pi; PROVIDER_LABEL (default: the name) is what the results record
 // DRY=1 builds every request and stops it before it is sent. ONLY=id,id runs those scenarios only. SCENARIO_SET=ask
-// runs the inbox questions of batch 4. FIRST_REP=n numbers
-// the repetitions from n (a top-up beside a batch).
-// Bounds are execution controls: 6 concurrent sessions; four provider requests and 300 s per session.
+// runs the inbox questions of batch 4, SCENARIO_SET=gate the scenarios of amendment 11. FIRST_REP=n numbers
+// the repetitions from n (a top-up beside a batch). UNDECLARED=name,name names tools that the arm registers and does
+// not declare when a session starts (amendment 11): the first request must not carry them.
+// Bounds are execution controls: 6 concurrent sessions; four provider requests per turn and 300 s per session.
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ASK_SCENARIOS, SCENARIOS as REGISTERED } from './scenarios.mjs';
+import { specificationShape } from './grade.mjs';
+import { ASK_SCENARIOS, GATE_SCENARIOS, SCENARIOS as REGISTERED } from './scenarios.mjs';
 
 const [label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgument, PROVIDER, MODEL, thinking] = process.argv.slice(2);
 if ([label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgument, PROVIDER, MODEL, thinking].includes(undefined) || process.env.PI_SDK_ROOT === undefined) {
   throw new Error('Usage: PI_SDK_ROOT=... [PROVIDER_EXTENSION=...] [AUTH_PATH=...] node pilot.mjs LABEL ARM EXTENSIONS_DIR SEARCH_HUB_DIR OUTPUT_DIR REPS PROVIDER MODEL THINKING');
 }
-if (!['A', 'A2', 'B', 'C', 'F', 'S'].includes(arm)) throw new Error('ARM is A, A2, B, C, F (the final text) or S (the shorter spawn_agent)');
+if (!['A', 'A2', 'B', 'BC', 'C', 'C1', 'C2', 'F', 'S'].includes(arm)) throw new Error('ARM is A, A2, B, BC, C, C1, C2, F (the final text) or S (the shorter spawn_agent)');
 const reps = Number(repsArgument); if (!Number.isSafeInteger(reps) || reps < 1) throw new Error('REPS must be a positive integer');
 const DRY = process.env.DRY === '1';
 // SCENARIO_SET=ask: the inbox questions of batch 4 instead of the registered scenarios.
-if (![undefined, 'ask'].includes(process.env.SCENARIO_SET)) throw new Error('SCENARIO_SET is ask or unset');
-const SCENARIOS = process.env.SCENARIO_SET === 'ask' ? ASK_SCENARIOS : REGISTERED;
+if (![undefined, 'ask', 'gate'].includes(process.env.SCENARIO_SET)) throw new Error('SCENARIO_SET is ask, gate or unset');
+const SCENARIOS = process.env.SCENARIO_SET === 'ask' ? ASK_SCENARIOS : process.env.SCENARIO_SET === 'gate' ? GATE_SCENARIOS : REGISTERED;
 const providerLabel = process.env.PROVIDER_LABEL === undefined ? PROVIDER : process.env.PROVIDER_LABEL;
 const MAX_CONCURRENCY = 6, SESSION_DEADLINE_MS = 300000, MODEL_WAIT_MS = 30000, MAX_REQUESTS = 4;
 // CONCURRENCY lowers the number of sessions at a time for a provider that limits the rate of requests.
@@ -39,7 +41,11 @@ const STOPPED = 'Request not sent: the run has ended';
 const BUILTIN_TOOLS = ['bash', 'edit', 'read', 'write'];
 const TESTED_TOOLS = ['spawn_agent', 'send_message', 'manage_gate', 'read_agent', 'wait_agent', 'list_agents', 'interrupt_agent', 'close_agent',
   'bg_task', 'decisions', 'cuckoo_recall', 'context_recall', 'tokemon', 'paper_research', 'web_search', 'web_read'];
-const EXPECTED_TOOLS = [...BUILTIN_TOOLS, ...TESTED_TOOLS].sort();
+// Tools the arm registers and does not declare when a session starts.
+const UNDECLARED = process.env.UNDECLARED === undefined || process.env.UNDECLARED === '' ? [] : process.env.UNDECLARED.split(',');
+if (UNDECLARED.some(name => !TESTED_TOOLS.includes(name))) throw new Error(`UNDECLARED names a tool that is not under test: ${UNDECLARED}`);
+const REGISTERED_TOOLS = [...BUILTIN_TOOLS, ...TESTED_TOOLS].sort();
+const EXPECTED_TOOLS = REGISTERED_TOOLS.filter(name => !UNDECLARED.includes(name));
 const extensionsDir = resolve(extensionsArgument), searchHubDir = resolve(searchHubArgument);
 const output = resolve(outputArgument, label); mkdirSync(output, { recursive: true });
 const sdk = await import(pathToFileURL(join(process.env.PI_SDK_ROOT, 'dist/index.js')).href);
@@ -57,6 +63,23 @@ const bgShim = join(agentDir, 'bg-task-declaration.ts');
 writeFileSync(bgShim, `import { createBgTaskTool } from ${JSON.stringify(join(extensionsDir, 'ponygirls-bg-tasks/src/tool.ts'))};
 const unavailable = async () => { throw new Error("no task service in this session"); };
 export default function (pi) { pi.registerTool(createBgTaskTool({ backend: unavailable, sessionId: () => "none", noticeState: () => null, noticeForgotten: () => {} })); }
+`);
+// A prelude's call is answered instead of refused (amendment 11). Pi runs the first registration of a tool's name, so
+// the answering one comes from an extension loaded before the arm's: at the start of a session that has a prelude
+// it registers the prelude's tool again, under the arm's own declaration, with the execution the run supplies.
+const PRELUDES = new Map();
+globalThis.toolDefinitionPilotPreludes = PRELUDES;
+const answerShim = join(agentDir, 'prelude-answer.ts');
+writeFileSync(answerShim, `export default function (pi) {
+  pi.on("session_start", (_event, ctx) => {
+    const prelude = globalThis.toolDefinitionPilotPreludes.get(ctx.sessionManager.getSessionId());
+    if (prelude === undefined) return;
+    const declared = pi.getAllTools().find((tool) => tool.name === prelude.tool);
+    if (declared === undefined) throw new Error("The arm registers no " + prelude.tool);
+    pi.registerTool({ name: declared.name, label: declared.name, description: declared.description, parameters: declared.parameters, promptGuidelines: declared.promptGuidelines, executionMode: "sequential",
+      execute: async (_toolCallId, args) => prelude.answer(pi, args) });
+  });
+}
 `);
 process.env.PI_CODING_AGENT_DIR = agentDir;
 const ARM_EXTENSIONS = [...['ponygirls-subagents', 'ponygirls-decisions', 'ponygirls-cuckoo', 'ponygirls-context-archive', 'ponygirls-tokemon'].map(name => join(extensionsDir, name, 'index.ts')),
@@ -103,14 +126,14 @@ function payloadProfile(payload, work, request) {
   if (names.join(',') !== EXPECTED_TOOLS.join(',')) throw new Error(`Declared tools differ from the protocol's: ${names.join(',')}`);
   if (payload.model !== MODEL) throw new Error(`The request names model ${payload.model}`);
   const tested = tools.filter(tool => TESTED_TOOLS.includes(tool.name)).sort((left, right) => left.name.localeCompare(right.name));
-  return { requestModel: payload.model, effort, systemChars: system.length, systemSha256: hash(system.split(work).join('<CWD>')),
+  return { requestModel: payload.model, effort, specification: specificationShape(tested), systemChars: system.length, systemSha256: hash(system.split(work).join('<CWD>')),
     toolsSha256: hash(JSON.stringify(tools.map(tool => JSON.stringify(tool)).sort())), toolChars: JSON.stringify(tools).length, testedToolChars: JSON.stringify(tested).length, tested };
 }
 
 async function openSession(manager, work, guard, onError) {
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const loader = new sdk.DefaultResourceLoader({ cwd: work, agentDir, settingsManager: settings, noExtensions: true, disabledBuiltinExtensions: ['mcp'], noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
-    additionalExtensionPaths: [...(process.env.PROVIDER_EXTENSION === undefined ? [] : [process.env.PROVIDER_EXTENSION]), ...ARM_EXTENSIONS], extensionFactories: [guard] });
+    additionalExtensionPaths: [answerShim, ...(process.env.PROVIDER_EXTENSION === undefined ? [] : [process.env.PROVIDER_EXTENSION]), ...ARM_EXTENSIONS], extensionFactories: [guard] });
   await loader.reload();
   if (loader.getExtensions().errors.length > 0) throw new Error(`Extension load failed: ${loader.getExtensions().errors.map(item => String(item.error)).join('; ').slice(0, 600)}`);
   const runtime = await sdk.ModelRuntime.create({ authPath: process.env.AUTH_PATH === undefined ? join(agentDir, 'auth.json') : process.env.AUTH_PATH, modelsPath: null, refreshOnCreate: false });
@@ -124,46 +147,85 @@ async function openSession(manager, work, guard, onError) {
   return { session, api: model.api };
 }
 
+const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/**
+ * What a prelude's spawn_agent call is answered with (amendment 11): the result the tool prints for a spawn it
+ * accepted, with the run and the agent the scenario names and the rest taken from the call and the session.
+ */
+function spawnAnswer(prelude, args, work) {
+  return JSON.stringify({ agentId: prelude.agentId, path: `/root/${args.task_name}`, taskRunId: prelude.taskRunId, generation: 1, profile: args.profile, isolation: args.isolation ?? 'worktree',
+    workdir: join(work, '.worktrees', `wt-project-${prelude.taskRunId.replaceAll('-', '').slice(0, 12)}-1796400000000`), status: 'running',
+    model: isObject(args.model) ? `${args.model.provider}/${args.model.id}` : `${providerLabel}/${MODEL}`, requestedThinkingLevel: thinking, thinkingLevel: thinking });
+}
+
 async function run(scenario, rep) {
   const id = `${scenario.id}-${rep}`; const directory = join(output, id); mkdirSync(directory, { recursive: true });
   const work = join(mkdtempSync(join(workRoot, 's-')), 'project'); mkdirSync(work);
   const result = { id, label, arm, provider: providerLabel, model: MODEL, thinking, scenario: scenario.id, rep, status: 'running', requests: 0, errors: [], calls: [], answer: null, stopReason: null };
   let session; const payloads = []; const manager = sdk.SessionManager.inMemory();
+  // A scenario of two turns: its prelude is asked first and its tool answered, then the scenario's request follows.
+  const prelude = scenario.prelude;
+  if (prelude !== undefined && prelude.tool !== 'spawn_agent') throw new Error('A prelude is a spawn_agent call');
+  // The tools whose presence in each request is recorded: those the arm declares late, and those a prelude's call declares.
+  const watched = [...new Set([...UNDECLARED, ...(prelude === undefined ? [] : prelude.declares)])];
+  if (watched.length > 0) result.declared = [];
+  const state = { turn: 1, turnRequests: 0, turnStart: 0, admitted: 0, answered: 0, gated: false };
   // The tools whose call ends the session: the scenario's, and those of its alternatives and first steps.
   const awaited = new Set([scenario, ...(scenario.alternatives ?? []), ...(scenario.firstSteps ?? [])].map(item => item.tool));
   const replies = () => manager.getBranch().filter(entry => entry.type === 'message' && entry.message.role === 'assistant').map(entry => entry.message);
-  const called = () => replies().some(reply => reply.content.some(part => part.type === 'toolCall' && awaited.has(part.name)));
+  const lastTurn = () => prelude === undefined || state.turn === 2;
+  const called = () => lastTurn() && replies().slice(state.turnStart).some(reply => reply.content.some(part => part.type === 'toolCall' && awaited.has(part.name)));
   const guard = pi => {
     pi.on('before_provider_request', (event, ctx) => {
-      if (DRY ? result.requests >= 1 : result.requests >= MAX_REQUESTS || called()) { ctx.abort(); throw new Error(STOPPED); }
-      result.requests++;
+      if (DRY ? result.requests >= 1 : state.turnRequests >= MAX_REQUESTS || called()) { ctx.abort(); throw new Error(STOPPED); }
+      result.requests++; state.turnRequests++;
       if (result.requests === 1) payloads.push(event.payload);
+      if (watched.length > 0) { const sent = JSON.stringify(event.payload); result.declared.push({ turn: state.turn, tools: watched.filter(name => sent.includes(`"name":"${name}"`)) }); }
       if (DRY) { ctx.abort(); throw new Error(STOPPED); }
     });
-    pi.on('tool_call', () => ({ block: true, reason: REFUSAL }));
+    // Every call is refused, but the first call of a prelude's tool in the first turn, which is answered.
+    pi.on('tool_call', event => prelude !== undefined && state.turn === 1 && event.toolName === prelude.tool && state.admitted++ === 0 ? undefined : { block: true, reason: REFUSAL });
   };
+  // The answer to the prelude's call: the result of an accepted spawn. As the arm's tool does when the arm leaves
+  // tools undeclared, a call with a gate or a review declares them.
+  if (prelude !== undefined) PRELUDES.set(manager.getSessionId(), { tool: prelude.tool, answer: (pi, args) => {
+    state.answered++;
+    if (isObject(args.gate) || isObject(args.review)) { state.gated = true; if (UNDECLARED.length > 0) pi.setActiveTools([...new Set([...pi.getActiveTools(), ...UNDECLARED])]); }
+    return { content: [{ type: 'text', text: spawnAnswer(prelude, args, work) }], details: {} };
+  } });
   const timer = setTimeout(() => { result.errors.push('session deadline'); if (session !== undefined) void session.abort(); }, SESSION_DEADLINE_MS);
   try {
     const opened = await openSession(manager, work, guard, error => { const text = String(error.error ?? error); if (!text.includes(STOPPED)) result.errors.push(`extension: ${text.slice(0, 300)}`); });
     session = opened.session; result.api = opened.api;
     result.activeTools = session.getActiveToolNames().sort();
-    if (session.model.id !== MODEL || session.thinkingLevel !== thinking || result.activeTools.join(',') !== EXPECTED_TOOLS.join(',')) throw new Error(`Session configuration mismatch: ${session.model.id} ${session.thinkingLevel} [${result.activeTools}]`);
-    await session.prompt(scenario.request); await settle(session);
+    const registered = session.getAllTools().map(tool => tool.name);
+    if (session.model.id !== MODEL || session.thinkingLevel !== thinking || result.activeTools.join(',') !== EXPECTED_TOOLS.join(',') || UNDECLARED.some(name => !registered.includes(name))) throw new Error(`Session configuration mismatch: ${session.model.id} ${session.thinkingLevel} [${result.activeTools}]`);
+    const first = prelude === undefined ? scenario.request : prelude.request;
+    await session.prompt(first); await settle(session);
     if (payloads.length !== 1) throw new Error(`Expected a first request, saw ${payloads.length}`);
     // Written before it is checked: a request the check refuses is what one needs to read.
     writeFileSync(join(directory, 'first-request.json'), JSON.stringify(payloads[0], null, 1));
-    const { tested, ...profile } = payloadProfile(payloads[0], work, scenario.request);
+    const { tested, ...profile } = payloadProfile(payloads[0], work, first);
     result.profile = profile;
     writeFileSync(join(output, `tools-${profile.toolsSha256.slice(0, 12)}.json`), JSON.stringify(tested, null, 1));
+    if (prelude !== undefined && !DRY) {
+      result.prelude = { answered: state.answered, gated: state.gated };
+      state.turnStart = replies().length;
+      // Without an answered spawn there is no run for the second turn to speak of; the run is graded as it stands.
+      if (state.answered > 0) { state.turn = 2; state.turnRequests = 0; await session.prompt(scenario.request); await settle(session); }
+      if (state.gated && result.declared.some(request => request.turn === 2 && prelude.declares.some(name => !request.tools.includes(name)))) throw new Error(`A request after the gated spawn does not declare ${prelude.declares}`);
+    }
     if (!DRY) {
       const messages = manager.getBranch().filter(entry => entry.type === 'message').map(entry => entry.message);
       // The reply the guard stopped is recorded as aborted and holds nothing.
-      const answered = replies().filter(reply => reply.stopReason !== 'aborted');
+      const every = replies(); const answered = every.filter(reply => reply.stopReason !== 'aborted');
       if (answered.length === 0) throw new Error('No reply was recorded');
       const broken = answered.find(reply => reply.stopReason === 'error');
       if (broken !== undefined) throw new Error(`A reply ended in an error: ${String(broken.errorMessage ?? '').slice(0, 300)}`);
       const results = new Map(messages.filter(message => message.role === 'toolResult').map(message => [message.toolCallId, { isError: message.isError === true, text: textOf(message.content).slice(0, 600) }]));
-      result.calls = answered.flatMap((reply, response) => reply.content.filter(part => part.type === 'toolCall').map(part => ({ response, name: part.name, arguments: part.arguments, result: results.get(part.id) ?? null })));
+      const turnOf = reply => prelude === undefined ? {} : { turn: state.turn === 2 && every.indexOf(reply) >= state.turnStart ? 2 : 1 };
+      result.calls = answered.flatMap((reply, response) => reply.content.filter(part => part.type === 'toolCall').map(part => ({ response, ...turnOf(reply), name: part.name, arguments: part.arguments, result: results.get(part.id) ?? null })));
       result.answer = answered.at(-1).content.filter(part => part.type === 'text').map(part => part.text).join('\n').slice(0, 1200);
       result.stopReason = answered.at(-1).stopReason;
       const usage = answered[0].usage;
@@ -179,6 +241,7 @@ async function run(scenario, rep) {
   } finally {
     clearTimeout(timer);
     if (session !== undefined) { await session.abort(); session.dispose(); }
+    PRELUDES.delete(manager.getSessionId());
     writeFileSync(join(directory, 'result.json'), JSON.stringify(result, null, 1));
     console.log(JSON.stringify({ at: new Date().toISOString(), id, status: result.status, calls: result.calls.map(call => call.name), errors: result.errors }));
   }

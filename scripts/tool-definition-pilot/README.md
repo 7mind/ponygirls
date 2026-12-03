@@ -628,6 +628,119 @@ often another tool's arguments were malformed. H3 was the registered fallback fo
 nothing of it is used. The final text says "CSS selector" once, on the parameter, as main's does. Kept runs:
 `results/hub-processes` (this run, read by `processes.mjs`) and `results/hub-controls` (the exploratory ones).
 
+## Amendment 11 (2026-12-03, before any run for it): the gate tools reorganized (owner decision Q369)
+
+Why. The review left `spawn_agent`, `send_message` and `manage_gate` at main's text: every shorter text made some
+model call worse (amendments 2 to 9). The owner asked whether reorganizing them saves more, and decided (Q369) on two
+steps, each to be adopted only after a live comparison with main's text run twice:
+
+- **B, a late declaration.** `manage_gate` acts on a gated or reviewed run and on nothing else. It is registered and
+  not declared; the `spawn_agent` or `send_message` call that starts such a run declares it, and so does opening a
+  session whose store holds one (`540f79c3c`).
+- **C, a simpler shape of a gate or a review.** Main's shape (`single-or-panel`) has one `model` or a list of
+  `reviewers`, a reviewer's model as `{ provider, id }` with the thinking level beside it, and the level and the
+  rubric shared or per reviewer; the child's own `model` argument of the same tools holds its thinking level inside.
+  Two shapes were written, each with a list of reviewers only and the rubric shared or per reviewer: `model-level`,
+  a reviewer being `{ model: { provider, id, thinkingLevel }, prompt? }` (`9580f0d3a`), and `flat`, a reviewer being
+  `{ provider, id, thinkingLevel, prompt? }` (`014c67397`). Every description that still applies is main's, word for
+  word; `spawn_agent`'s description says "(one or more reviewers)" where it said "(single model or panel)".
+
+What the saved governing sessions since 2026-11-20 show (218 files, 66,400 requests; counts only): 174 of 2,798 spawns
+carried a gate and 61 a review, 101 of 2,931 `send_message` calls a gate, `manage_gate` was called 29 times in 5
+sessions, and 48% of all requests were in sessions that never used a gate or a review. Of the gates 240 named one
+`model` and 57 a list of reviewers; of the reviews 4 and 57.
+
+Sizes of the three declarations as a Claude model is sent them (characters / 2.7, from requests that were built and
+stopped): main's 4,880 tokens (2,551, 1,302 and 1,026). B: 3,853 until a session's first gated run, 4,880 after.
+`model-level`: 4,505. `flat`: 4,376. The estimate put to the owner for C (615 fewer) was for the flat shape with
+shorter descriptions, which are not part of this comparison.
+
+**Arms.** A and A2: one and the same pair of packages, built from main `32ff1fa7e`. C1 and C2: main with the
+`model-level` and the `flat` shape. B: `540f79c3c`. BC: B with the shape the development run chooses, on a commit
+named here before the deciding run starts. The search hub is main's in every arm. Checked on requests that were built
+and stopped: the system text is the same in every arm, and the arms differ in the declared tools as described and in
+nothing else.
+
+**Scenarios** (`SCENARIO_SET=gate`, sixteen). The thirteen registered scenarios of the subagent tools, and three
+written for this amendment by an author who saw main's declarations of the three tools, the scenario format and the
+capabilities to cover, and nothing of the candidates (`scenarios.gate-author.mjs`, SHA-256 `35b7d10a…`; its session
+log shows two calls, both reads of the one file it was given): `spawn-gated-panel-distinct`, a gated writer with two
+reviewers that differ in model, thinking level and rubric, which no registered scenario covers; and two scenarios of
+two turns, `late-gate-limits` and `late-gate-retry`. Five of the sixteen write a gate or a review
+(`spawn-gated-writer`, `spawn-reader-advisory-panel`, `spawn-gated-panel-distinct`, `followup-gated`,
+`gate-retry-replacement`); so does the first turn of the two-turn scenarios.
+
+**Two turns.** A scenario with a `prelude` is asked the prelude's request first. Its first `spawn_agent` call is
+answered, not refused, with the result that tool prints for an accepted spawn (the run and the agent the scenario
+names, the rest from the call and the session); every other call is refused as before. When the subject has replied,
+the scenario's request follows as the second user message, and the session ends with the first call of the
+scenario's tool in the second turn, or after four requests of a turn. In an arm that leaves `manage_gate` undeclared
+(`UNDECLARED=manage_gate`) the answered call declares it when it carries a gate or a review, as that arm's own tool
+does once a spawn is accepted. The runner does this, not the arm's code, because no agent is started here; that the
+arm's code does it is shown by the extension's tests, one of them a real pi session whose second request declares
+the tool. What these scenarios can show is whether a model uses a tool that was declared after the session began.
+The answering tool is registered by an extension loaded before the arm's, under the arm's own declaration: the
+tools of a two-turn session hash the same as those of any other session of that arm.
+
+**Checked from the request**, beside the registered checks: the tools an arm leaves undeclared are registered, are
+absent from the first request, and, after an answered call with a gate, present in every request of the second
+turn; each run records for every request which of them it carried (`declared`). A run that fails a check is failed,
+not graded.
+
+**Grading** (`grade.mjs`, scripted cases in `grade.test.mjs`). The shape an arm declared is read from the tool
+definitions of a run's first request and stored with the run. A gate or a review is resolved from that shape to the
+one form the expectations are written against, and refused for the defects that the arm's declaration and
+`normalizeGateSpec` refuse. A two-turn scenario is graded on the first call of its tool in the second turn, and only
+when the first turn did its part: the prelude's call was answered and carried what the prelude expects (a writer and
+a gate with one reviewer, so that there is a gated run to speak of). Otherwise the outcome is `no-prelude` or
+`prelude-wrong`, not good, in every arm alike. Two matchers were added for the panel scenario: `some` and `allOf`.
+
+**Fixture check.** The three new scenarios once with `claude-fable-5-2` in arm A, the two-turn ones also in arm B;
+and the two-turn scenarios once in arm B with a subject of each other wire format (`gpt-6.2-sol`, the model behind
+the OpenAI-compatible API), to see from the stored requests that the tool is declared after the answered call. A
+scenario whose expected call a subject cannot reach for a reason in the fixture is corrected or dropped, with the
+reason recorded here.
+
+**Development run** (exploratory; it decides which shape enters the deciding run and nothing else). The six
+subjects; arms A, C1 and C2 at the same time on the five scenarios that write a specification and the two two-turn
+scenarios, and arm B on the two two-turn scenarios; 12 sessions per scenario, arm and subject. The shape is chosen
+on the five specification scenarios (`node decide-gate.mjs choose`): the shape whose worst subject has more good
+sessions; when the worst subjects are within 3 sessions, the shape with more good sessions over all subjects; when
+those are within 6, `model-level`, because it is the shape of the tools' own `model` argument. Arm A's sessions of
+this run also give the rates of main's text for the three new scenarios.
+
+**Deciding run.** Arms A, A2, B and BC; the six subjects; the sixteen scenarios; 36 sessions per scenario, arm and
+subject, as three processes of 12 for each arm (a process is not an independent draw of sessions, amendment 10; for
+a provider that limits concurrent requests, fewer processes, recorded with the results); all arms of a subject start
+together. A session that fails for a reason outside the subject is run again with its number continued, and both
+are kept.
+
+**Readings** (`decide-gate.mjs`, scripted cases in `grade.test.mjs`). Per subject and for each candidate arm, B and
+BC: in each scenario and over the sixteen together, two counts of the candidate are set against arms A and A2 taken
+together: the good sessions, and the sessions with a call whose arguments were not valid JSON. A reading fails when a
+one-sided Fisher exact test gives a probability below 0.01 that chance alone puts the candidate that far on the worse
+side. A reading that fails is run again once: that scenario, or all sixteen for a reading over all, for that subject,
+arms A, A2 and the candidate at the same time, 36 sessions per scenario and arm; **a candidate is turned down only by
+a reading that fails in that second run too, read alone.** The second run is there because the first rule of this
+kind (amendment 9) turned an unchanged text down about once in eleven runs, and this one has more readings.
+
+**Decision.** B is adopted if no reading of B is confirmed. C is adopted if B is and no reading of BC is confirmed.
+If B is turned down, the shape is not adopted on BC's readings: it gets a run of its own against main (A, A2 and the
+chosen shape alone) under the same rule. One-sided, as the owner's decision asks: where a candidate is better it is
+said beside the decision and does not offset a confirmed reading. Whatever is turned down goes back to main's text.
+
+**Error rates of this rule** are simulated from the kept runs of main's text and the development run's arm A
+(`node decide-gate.mjs rates`), and written below before the deciding run starts.
+
+**What may be said afterwards.** "No worse in these scenarios for these subjects" where the rule holds, with the
+counts; and what a session saves in tokens. Not how a model does in a long session, how it recovers from a refusal,
+or what the late declaration costs in the prompt cache of a provider that is sent the whole transcript again.
+
+**Limits known beforehand.** Thirteen of the sixteen scenarios were in every batch. One response per session, two in
+a two-turn scenario, whose second request follows at once and whose spawn is answered by the runner. The shapes were
+written by the experimenter, who then also read the flagged calls. A subject sees one shape per session, so nothing
+is learned about a model that has seen main's shape in an earlier session's transcript.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
@@ -661,4 +774,6 @@ must then hold for at least one element. Matchers, one per path: `eq` (the JSON 
 JSON values), `includes` (a string contains this text, case ignored), `includesAll` (it contains each of the
 texts), `matches` (a regular expression, case ignored), `nonEmpty: true` (a string or an array with something in
 it), `length` (an array's length), and `absentOr`, which wraps one of the others for a value that may be left out
-(`{ absentOr: { eq: "branch" } }`).
+(`{ absentOr: { eq: "branch" } }`). Since amendment 11 also `some` (an array one of whose elements satisfies every path of an
+object of paths and matchers) and `allOf` (a list of matchers that must all hold), and a scenario may have a
+`prelude` (`{ request, tool: "spawn_agent", agentId, taskRunId, declares, expect }`) for a first turn.
