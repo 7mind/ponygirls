@@ -218,9 +218,10 @@ nix run .#haystack-cli -- --help
 The configured CLI wrappers installed by enabled Home Manager modules supply lazy
 URL/token-file defaults without reading credentials for help or overriding runtime sources. Haystack's wrapper
 also passes `--allow-http` when the configured URL is spelled `http://127.0.0.1`, `http://localhost` or
-`http://[::1]` (lower case, with or without a port), which the CLI refuses without the flag. It does not for any
-other spelling, and an explicit `--url` (whatever its value) or a runtime `HAYSTACK_URL` that is not the configured
-string gets no flag from it: the caller passes `--allow-http` as before. Human account cookies
+`http://[::1]` (lower case), with or without a port and with or without a trailing slash, which the CLI refuses
+without the flag. It does not for any other spelling, and an explicit `--url` (whatever its value) or a runtime
+`HAYSTACK_URL` that is not the configured string gets no flag from it: the caller passes `--allow-http` as
+before. Human account cookies
 are separate from bearer credentials. Chronicle's bearer read/ingest commands use
 explicit `--auth bearer`; Haystack documents its `--auth token|session` selection.
 Private CLI state is not automatically exposed to agent sandboxes: use a separate

@@ -131,7 +131,8 @@ in
         Haystack server base URL (native Streamable HTTP at /mcp).
         Defaults to the NixOS service loopback URL when enabled there.
         For a value spelled `http://127.0.0.1`, `http://localhost` or
-        `http://[::1]` (lower case, with or without a port) the generated
+        `http://[::1]` (lower case), with or without a port and with or
+        without a trailing slash, the generated
         `haystack` wrapper passes `--allow-http`, which the CLI requires for
         an `http:` URL. An explicit `--url` or a runtime `HAYSTACK_URL` that
         is not this string gets no flag from the wrapper: the caller passes

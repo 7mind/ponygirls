@@ -65,8 +65,8 @@ gets `fields.disposition` before it is archived.
 **`importance`**: `low`, `medium`, `high`: the cost to a later session of not knowing the record. (The dashboard's
 editor offers `low`, `normal`, `high`, `critical`; agents write the three values above.)
 
-**`human-attention`**: `required` puts the record into the owner's inbox while it is not archived; otherwise
-`cleared`. The six general types are written `cleared`, and `required` only when the owner must look (a `decision`
+**`human-attention`**: `required` or `cleared`; the owner's inbox shows the `required` records that are not
+archived. The six general types are written `cleared`, and `required` only when the owner must look (a `decision`
 that awaits confirmation, for one), with `fields.attention_reason`. A writer does not set attention that a person
 cleared back to `required` without a new reason.
 
@@ -79,7 +79,7 @@ cleared back to `required` without a new reason.
 | `verified` | `{state, at, how}` | `state` is `observed`, `reproduced`, `inferred` or `reported` |
 | `review_after` | number `yyyymmdd` | when the record should be checked again. A number, because `search` compares numbers only with numbers: `field["/review_after"] <= 20261203` |
 | `disposition` | `{decision, decided_at, decided_by, reason}` | how a record with a lifecycle ended; written before the record is archived |
-| `attention_reason` | string | why the owner must look: given whenever a writer sets `human-attention: required` itself. Records of upstream accounting and skill drafts are set to `required` by their skills and need none |
+| `attention_reason` | string | why the owner must look: given whenever a writer sets `human-attention: required`, except on the first write of an upstream-accounting record or a skill draft, which its skill sets to `required` |
 
 **Typed nodes.** A member directly under `fields` may be a typed node with exactly these members:
 `{"type":"md","content":"…"}`, `{"type":"code","language":"bash","content":"…"}` or `{"type":"text","content":"…"}`;
