@@ -444,7 +444,8 @@ final class ClickHouseStorageSuite extends ChatSuite {
   }
 
   /** The shape of a serving process for a service of `limits`, over an engine that takes answers of `answerBytes`. */
-  private def serving(answerBytes: Long, limits: Limits): StoreShape = StoreShape.production(answerBytes, limits.bodyBytes)
+  private def serving(answerBytes: Long, limits: Limits): StoreShape =
+    StoreShape.production(answerBytes, limits.bodyBytes, limits.participantsPerRoom, limits.recipients)
   /** One process whose engine takes answers of `answerBytes` at the most, its storage of the shape of a serving
     * process for `limits` and laid out. */
   private def answering(answerBytes: Long, limits: Limits): Resource[IO, ClickHouseBlabberStorage] =
