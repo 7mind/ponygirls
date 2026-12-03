@@ -17,6 +17,7 @@ import ponygirls.auth.{IndexingPreferenceSql,IndexingService}
   * PostgreSQL, MemoryActivity with ClaimRule over the queue of the in-memory archive) and, where it shows that the
   * advertised order is the claim's, claims through the archive's port. */
 abstract class ActivityClaimOrderContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   /** A case's store with its observation instant: the store's clock when the case began, in whole seconds (PostgreSQL's is
     * the database's; an in-memory store's stands at its start). Every read of `activity` is judged at it, whatever the
     * store's clock says by then; the real claims some cases make are judged by the store's clock, at it or shortly after. */

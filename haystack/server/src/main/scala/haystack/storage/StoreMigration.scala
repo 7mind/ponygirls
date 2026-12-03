@@ -26,6 +26,26 @@ enum StoreMigrationRefusal(val code: String, val text: String) {
   /** `successor`: the store the source was left for, as its retirement names it. */
   case SourceRetired(successor: String) extends StoreMigrationRefusal("source-retired",
     s"the source was retired by a migration to $successor, which is not the configured target with what the source holds: nothing was done; give the command that store, or go back with revert-store first")
+  /** What going back says of a source that was left for another store than the one it was given. */
+  case RetiredForAnother(successor: String) extends StoreMigrationRefusal("source-retired",
+    s"the source was retired by a migration to $successor, which is not the store of this file's section clickhouse: nothing was done; give the command the file that names that store")
+  /** A target that going back left: it holds an import and takes no other, whatever became of that run. */
+  case TargetRetired extends StoreMigrationRefusal("target-retired",
+    "the target was left for the store it was migrated from and takes no migration: if that store is still retired, finish going back with revert-store; empty the target store before a new migration")
+  /** A target whose import another build's layout holds: this binary takes no piece of it. */
+  case TargetOtherBuild extends StoreMigrationRefusal("target-other-build",
+    "the target holds a migration under the layout of another build of this server: this binary does not go on with it; finish the migration with the build that began it, or go back with revert-store")
+  /** The same of an earlier build's unfinished import when the source is not retired: that build's run ended before
+    * `retire`, and with this binary the way on is a new run on an empty target. */
+  case TargetOtherBuildUnretired extends StoreMigrationRefusal("target-other-build",
+    "the target holds an unfinished migration under the layout of an earlier build of this server, and the source is not retired: this binary does not go on with it; empty the target store and run the command again, or finish the migration with the build that began it")
+  /** The same of a target under a later build's layout when the source is not retired: there is nothing to go back
+    * from, and this binary cannot tell whether that build's import ended (a store that build completed and serves
+    * holds the same row), so the line names that build and not the emptying of the target as the way on. */
+  case TargetLaterBuildUnretired extends StoreMigrationRefusal("target-other-build",
+    "the target is laid out by a later build of this server, and the source is not retired: this binary cannot tell whether that build's migration ended; use the build that laid the target out, and empty the target store only if that build's run is known not to have completed")
+  /** What going back says of a target that a later build laid out: a build takes back only what it can read. */
+  case TargetLaterBuild extends StoreMigrationRefusal("target-later-build", "the target is laid out by a later build of this server than this binary: nothing was done; go back with that build or a later one")
   case SourceNotRetired extends StoreMigrationRefusal("source-not-retired", "the source is not retired: there is nothing to go back from, and nothing was done")
   case TargetNotOfSource extends StoreMigrationRefusal("target-other-source",
     "the target holds something other than the migration this source was retired for: nothing was done; empty the target store and run the command again")
@@ -134,6 +154,17 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
     _ <- report(s"verify answers items=${current.size} revisions=${revisions.sum}")
   } yield ()
 
+  /** A source that an earlier build retired and this binary does not export. What the run can still say truly: for
+    * which store the source was left, when that is not the target; that the target is complete, when it is (the
+    * completed cut-over); and otherwise, the run of the earlier build having ended before its last unit, what this
+    * binary can do, which is to go back. */
+  private def retiredEarlier[A]: IO[A] = source.standing.flatMap { standing =>
+    standing.retirement.filter(_.successor != successor).fold(stage("target", target.importState).flatMap {
+      case ImportState.Complete(_) => stage("target", refuse[A](StoreMigrationRefusal.TargetComplete))
+      case _ => IO.raiseError[A](TransferRefused(TransferRefusal.SourceRetiredEarlier))
+    })(held => refuse[A](StoreMigrationRefusal.SourceRetired(held.successor)))
+  }
+
   def run: IO[Summary] = proceed *> stage("source", source.exporting(bounds) { view =>
     for {
       _ <- IO.raiseWhen(view.activityProject != activityProjectId)(StoreMigrationRefused(StoreMigrationRefusal.OtherProject))
@@ -142,7 +173,14 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
       // A target that takes no import is refused before the source is read through.
       state <- stage("target", target.importState.flatTap {
         case ImportState.Complete(_) => refuse(StoreMigrationRefusal.TargetComplete)
-        case ImportState.Occupied | ImportState.Retired(_) => refuse(StoreMigrationRefusal.TargetOccupied)
+        case ImportState.Occupied => refuse(StoreMigrationRefusal.TargetOccupied)
+        case ImportState.Retired(_) => refuse(StoreMigrationRefusal.TargetRetired)
+        // An import under another build's layout is gone on with by that build alone: refused before a piece is read.
+        // Emptying the target is named only where nothing else holds it: an earlier build's unfinished import of a
+        // source that is not retired. A later build's layout may be a completed store that build serves.
+        case ImportState.OtherBuild(_, false) if view.retirement.isEmpty => refuse(StoreMigrationRefusal.TargetOtherBuildUnretired)
+        case ImportState.OtherBuild(_, true) if view.retirement.isEmpty => refuse(StoreMigrationRefusal.TargetLaterBuildUnretired)
+        case ImportState.OtherBuild(_, _) => refuse(StoreMigrationRefusal.TargetOtherBuild)
         case _ => IO.unit
       })
       carried <- content(view)
@@ -158,7 +196,7 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
       })
       pieces <- stage("copy", copyFrom(view, progress))
     } yield (carried, view.origin, pieces)
-  }).flatMap { (carried, origin, pieces) =>
+  }.recoverWith { case TransferRefused(TransferRefusal.SourceRetiredEarlier) => retiredEarlier }).flatMap { (carried, origin, pieces) =>
     // What the source holds now, outside the export the copy read: anything written since is seen here.
     val unchanged = source.exporting(bounds)(view => content(view).map(_ -> view.origin)).map(_ == (carried, origin))
     stage("verify", for {
@@ -227,28 +265,30 @@ object StoreMigration {
   * source starts again with what it held when it was retired.
   *
   * '''One run''', in this order, so that at no instant both stores take a server:
-  *  1. `source`. The source's export says for what the source was retired: not retired, there is nothing to go back
-  *     from (`SourceNotRetired`); retired for another store than `successor`, the configured target, the run is
-  *     refused (`SourceRetired`, which names that store).
+  *  1. `source`. The source says for what it was retired ([[StoreRetirement.standing]], which also takes a store
+  *     that an earlier build laid out and retired): not retired, there is nothing to go back from
+  *     (`SourceNotRetired`); retired for another store than `successor`, the configured target, the run is refused
+  *     (`RetiredForAnother`, which names that store).
   *  2. `target`. The target is asked in which state it is, and one unit leaves it for the source
   *     (`StoreImport.retireImport`): from here on no server starts on either store. A target that holds the source's
   *     import, ended or not, is left; one that was left for this source already, by a run that died after this step,
   *     is found so; one that holds nothing has nothing to leave. Any other target is refused (`TargetNotOfSource`):
-  *     it is not the store the source was retired for. `target` is opened here, when the source is known to be
+  *     it is not the store the source was retired for. A build takes back only what it can read: a source that a
+  *     later build retired is refused in step 1, as far as the source tells (`StoreRetirement.standing`), and a
+  *     target that a later build laid out here (`TargetLaterBuild`), before it is marked. `target` is opened here, when the source is known to be
   *     retired for it. Without a target (`None`: its server was not reached, and the run was told to go on without
   *     it) nothing is asked and nothing is left: the run says that the target is not retired.
   *  3. `restore`. The source's retirement is removed ([[StoreRetirement.restore]]): a server starts on it again.
   * A run that dies between steps 2 and 3 leaves both stores refused; the next run finds the target left and
   * completes. `report` gets one line for each step; `after` runs when a step has ended, with which one. */
-final class StoreReturn(source: StoreExport & StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, bounds: PieceBounds, report: String => IO[Unit],
-    after: StoreReturn.Step => IO[Unit]) {
+final class StoreReturn(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit]) {
   private def refuse[A](refusal: StoreMigrationRefusal): IO[A] = IO.raiseError(StoreMigrationRefused(refusal))
 
   def run: IO[Unit] = for {
-    found <- stage("source", source.exporting(bounds)(view => IO.pure(view.origin -> view.retirement)).flatMap {
-      case (_, None) => refuse[(String, Retirement)](StoreMigrationRefusal.SourceNotRetired)
-      case (_, Some(held)) if held.successor != successor => refuse[(String, Retirement)](StoreMigrationRefusal.SourceRetired(held.successor))
-      case (origin, Some(held)) => report("source retired").as(origin -> held)
+    found <- stage("source", source.standing.flatMap {
+      case StoreStanding(_, None) => refuse[(String, Retirement)](StoreMigrationRefusal.SourceNotRetired)
+      case StoreStanding(_, Some(held)) if held.successor != successor => refuse[(String, Retirement)](StoreMigrationRefusal.RetiredForAnother(held.successor))
+      case StoreStanding(origin, Some(held)) => report("source retired").as(origin -> held)
     })
     (origin, retirement) = found
     // The import of this source that the source was retired for: its origin, and the content that was carried.
@@ -257,6 +297,9 @@ final class StoreReturn(source: StoreExport & StoreRetirement, target: Resource[
       case ImportState.Retired(from) if mine(from) => report("target retired already")
       case ImportState.Complete(from) if mine(from) => store.retireImport(from) *> report("target retired")
       case ImportState.Unfinished(from, _) if mine(from) => store.retireImport(from) *> report("target retired")
+      // An earlier build's unfinished import is left as this build's own; a later build's layout is not touched.
+      case ImportState.OtherBuild(from, false) if mine(from) => store.retireImport(from) *> report("target retired")
+      case ImportState.OtherBuild(_, true) => refuse[Unit](StoreMigrationRefusal.TargetLaterBuild)
       case ImportState.Empty => report("target empty")
       case _ => refuse[Unit](StoreMigrationRefusal.TargetNotOfSource)
     })))

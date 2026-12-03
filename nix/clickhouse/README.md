@@ -27,6 +27,18 @@ and its database set stay enabled independently of application flags. There is n
 > without `CREATE TABLE`): **put on one server only services that may read each other's data.** PostgreSQL's
 > provider (`nix/postgres`) is not affected.
 
+> **Also open, found 2026-12-03: a key's user can make the server's process open network connections.** With the
+> five privileges below, and no grant on any source, statements of a key's own make the server connect to a host,
+> port and path of the key's choosing, loopback included, where the same source asked directly is refused for want
+> of a grant; the beginning of what is answered comes back to the user. Reproduced on 26.10.4.207 with a user of
+> exactly those privileges and a listener on loopback. Files are not reached this way: file forms stay within the
+> server's `user_files` directory, and local disks and programs are refused.
+>
+> So whoever holds a key's password reaches, through the server, what the server's process can reach on the
+> network. The closure is being built with the rework of this provider (no remote host allowed in the written
+> configuration, the paths for user files emptied, and on NixOS the unit confined to loopback). **Until it lands,
+> run this provider only where every holder of a key's password may make connections from the server's host.**
+
 ```nix
 # Home Manager                                             # NixOS
 ponygirls.serviceClickhouse = {                            ponygirls.serviceClickhouse = {
@@ -334,11 +346,16 @@ The provider's script prints one line on failure, a fixed reason without a value
   the native server and the real ClickHouse server in one VM: the units' order at boot, the API with a token, a
   server that does not answer for a while, its unit's restart and its kill, and a boot whose first start attempt of
   the server fails.
+- `haystack-migrate-store-vm`: the cut-over of a deployment from the managed PostgreSQL to this provider through
+  Haystack's NixOS module (`haystack/server/README.md`, "Through the Nix modules"): the key added by an activation
+  beside a serving PostgreSQL deployment, the migration's unit as the key's restricted user, and the server on the
+  key afterwards; then the way back, after which the key's database is a store that was left and takes no server
+  until it is emptied.
 - `clickhouse-unit-graph-vm`, `hm-clickhouse-unit-graph-vm`: the exported modules' units under real systemd in an owned
   VM, system and user, with explicitly synthetic consumers (the provider's own lifecycle, apart from any service): boot, the
   loaded credential read in its actual unit (NixOS), a consumer's restart, the server's restart, its kill and automatic
   restart, manual stop and start, a replaced password (NixOS), a key added and taken out by a configuration switch
   without a restart of anything else, a state root without its marker.
 
-All are members of `verify-all`, beside the PostgreSQL provider's; the provisioned lane is also a member of
-`verify-haystack`.
+All are members of `verify-all`, beside the PostgreSQL provider's; the provisioned lane and the cut-over are also
+members of `verify-haystack`.

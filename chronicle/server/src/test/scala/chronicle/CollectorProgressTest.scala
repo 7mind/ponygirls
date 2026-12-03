@@ -4,6 +4,7 @@ import java.time.{Clock,Instant,ZoneOffset}
 import java.util.UUID
 
 abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   def withStore(f: CollectorProgressStore => Unit): Unit = adapter.store(Fixtures.config())(store => f(store.collectors))
   val now=Instant.parse("2026-10-26T00:00:00Z")
   def report(id: String,seq: Long): CollectorProgressUpdate = CollectorProgressUpdate(id,seq,UUID.randomUUID(),CollectorPhase.Uploading,now.toString,CollectorCounters(1,1,0,0,0,0,2,0,0,0,0,0,9007199254740993L),10000000000L,9000000000L,Some(1000000000L),None)

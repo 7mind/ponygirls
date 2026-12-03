@@ -106,6 +106,7 @@ export * from './SearchHit.js';
 export * from './SearchMode.js';
 export * from './SearchQuery.js';
 export * from './SearchResult.js';
+export * from './SearchScope.js';
 export * from './ServerEnvelope.js';
 export * from './SessionInfo.js';
 export * from './SessionMessageSearchResult.js';

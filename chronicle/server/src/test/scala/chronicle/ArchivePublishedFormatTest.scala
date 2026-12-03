@@ -20,7 +20,7 @@ class ArchivePublishedFormatTest extends munit.FunSuite {
       () => archive.messages("a",receipt.sessionId,0,100,Some(view)),
       () => search.search("a",lexical,None),
       () => search.facets("a",noFilter),
-      () => search.tags("a",TagSearchQuery("",noFilter,None,100)),
+      () => search.tags("a",TagSearchQuery("",noFilter,None,100,SessionScope.none)),
       () => hints.hints("a",ExpressionHintQuery(ExpressionHintTarget.Archive(),"tag:",4,20)))
     reads.foreach(read => read())
     Fixtures.leftover(db,view.generationId.get) {

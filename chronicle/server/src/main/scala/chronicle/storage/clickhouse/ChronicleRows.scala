@@ -38,7 +38,9 @@ private[clickhouse] object Stored {
 /** How the rows of one kind are written and read: `row` is the row of a value and `value` the value of a stored row,
   * so that `value(row(a)) == a`. A body is one line of JSON with its fields in a fixed order, so equal values have
   * equal rows and a unit can tell an unchanged row by comparing; the typed columns repeat what a statement of the
-  * adapter filters or orders by, and are never read back in place of the body where the body holds the value. */
+  * adapter filters or orders by, and are never read back in place of the body where the body holds the value, but by
+  * a statement that must not fetch the body: a revision's, which holds megabytes ([[RevRow.extent]],
+  * `Reads.described`). */
 private[clickhouse] trait RowCodec[A] {
   def kind: Kind
   def row(value: A): Row
@@ -172,6 +174,11 @@ private[clickhouse] object SourceRow {
   def source(row: Row): UUID = Stored.id(kind, row.body)
 }
 
+/** What a read of a revision's content needs of the revision, and no more: the epoch its content is in, how many of
+  * the epoch's segments it holds, the first that many, and its count of messages. The typed columns of the revision's
+  * row hold it ([[RevRow.extent]]), so that a read which pages or locates a revision's messages asks for it without
+  * the row's body, which holds the envelope. */
+private[clickhouse] final case class RevisionExtent(source: UUID, epoch: UUID, segments: Int, messages: Int)
 /** A raw file of a revision: its path, the digest the request gave for it and its UTF-8 bytes. */
 private[clickhouse] final case class StoredFile(path: String, sha256: String, bytes: Long)
 /** A revision as the store keeps it ([[ChronicleKinds.Rev]]). Put once, by the unit that makes it the head, and never
@@ -192,6 +199,8 @@ private[clickhouse] final case class StoredFile(path: String, sha256: String, by
   * @param envelope the request as it is stored, without messages and files */
 private[clickhouse] final case class StoredRevision(source: UUID, revision: Int, binding: UUID, epoch: UUID, segments: Int, messages: Int, records: Int, messageBytes: Long,
   fragments: Long, files: List[StoredFile], chain: String, rawState: Option[String], messageTime: Option[String], described: Long, envelope: Json) {
+  /** Where the revision's content is and how much of it there is: what its row's typed columns hold. */
+  def extent: RevisionExtent = RevisionExtent(source, epoch, segments, messages)
   /** The envelope as a request without messages and files. */
   def request: IngestRequest = Wire.decode(IngestRequest.codecJson, envelope.deepMerge(Json.obj("messages" -> Json.arr(), "files" -> Json.arr())))
 }
@@ -223,7 +232,15 @@ private[clickhouse] object RevRow extends RowCodec[StoredRevision] {
     "fragments" -> Json.fromLong(value.fragments),
     "files" -> Json.fromValues(value.files.map(file => Json.obj("path" -> Json.fromString(file.path), "sha256" -> Json.fromString(file.sha256), "bytes" -> Json.fromLong(file.bytes)))),
     "chain" -> Json.fromString(value.chain), "rawState" -> maybe(value.rawState), "messageTime" -> maybe(value.messageTime), "described" -> Json.fromLong(value.described),
-    "envelope" -> value.envelope).noSpaces, Columns.empty.copy(s1 = value.epoch.toString, n1 = value.messages.toLong, n2 = value.described))
+    "envelope" -> value.envelope).noSpaces, Columns.empty.copy(s1 = value.epoch.toString, s2 = value.segments.toString, n1 = value.messages.toLong, n2 = value.described))
+  /** The extent of the revision whose row is under `key`, from the row's typed columns as a statement answered them:
+    * `s1` the epoch, `s2` the count of segments in digits, `n1` the count of messages, as [[row]] wrote them. A row
+    * that holds anything else there is a broken row: one of the layout before this one has no count of segments. */
+  def extent(key: String, epoch: String, segments: String, messages: Long): RevisionExtent = {
+    val held = segments.toIntOption.filter(count => count >= 0 && count.toString == segments).getOrElse(broken(kind))
+    if (messages < 0 || !messages.isValidInt) broken(kind)
+    RevisionExtent(id(kind, parts(kind, key)(0)), id(kind, epoch), held, messages.toInt)
+  }
   def value(row: Row): StoredRevision = {
     val key = parts(kind, row.key)
     val body = fields(kind, row.body)
@@ -296,71 +313,110 @@ private[clickhouse] object ReceiptRow {
   }
 }
 
-/** A job as the store keeps it ([[ChronicleKinds.Job]]). Slice A1 writes a job as an ingest leaves it: Queued when its
-  * revision became the head, and ended superseded when a newer one did. What a claim, a renewal and a failure's record
-  * make of it is A2's.
+/** A job as the store keeps it ([[ChronicleKinds.Job]]): queued by the head switch that made its revision the head,
+  * taken by a claim, changed by the operations of its claims, ended by a failure's record, a newer revision or a
+  * publication.
   *
   * @param until the end of its lease while Running and of its hold while Queued, on the store's clock in milliseconds
+  * @param error the code of its last recorded failure, [[JobRows.ErrorChars]] characters at the most
   * @param failureStage the stage recorded with its last failure
-  * @param waitingSince since when it waits, and `bulk` its class (`JobClaims`)
-  * @param consecutive its failures in a row without progress */
+  * @param waitingSince since when it waits, on the store's clock in milliseconds, and `bulk` its class (`JobClaims`);
+  *                     None only for a job that a case planted without them, as an older release would have queued it
+  * @param consecutive its failures in a row without progress
+  * @param retryEpoch the budget epoch of its annotation ledger, which an owner's retry advances (slice A5): the ledger
+  *                   and the kept parts of a window are keyed by it
+  * @param kept whether a unit has written a row of the job under [[ChronicleKinds.Partial]] that no unit has removed
+  *             with the job's rows since: a unit that ends the job reads those rows only then */
 private[clickhouse] final case class StoredJob(id: UUID, source: UUID, owner: String, revision: Int, profile: String, state: JobState, fence: Long, run: UUID, attempts: Int,
-  until: Option[Long], error: Option[String], failureStage: Option[String], completed: Int, total: Option[Int], indexingEpoch: Long, targetEpoch: Long, waitingSince: Long,
-  bulk: Boolean, consecutive: Int) {
+  until: Option[Long], error: Option[String], failureStage: Option[String], completed: Int, total: Option[Int], indexingEpoch: Long, targetEpoch: Long, waitingSince: Option[Long],
+  bulk: Option[Boolean], consecutive: Int, retryEpoch: Long = 0L, kept: Boolean = false) {
   def unfinished: Boolean = state == JobState.Queued || state == JobState.Running
   /** The job as a status page shows a job that is kept as it is shown. */
   def info: JobInfo = JobInfo(id, source, revision, state, attempts, error, completed, total, failureStage.map(stage => IndexingFailureStage.parse(stage).getOrElse(Stored.broken(JobRows.kind))))
+  /** The job as a status page shows a Running job that its owner's indexing no longer admits (`SessionReads.statuses`):
+    * as the record of its attempt will park it, Queued with the attempt given back and its window counts cleared. */
+  def parked: StoredJob = copy(state = JobState.Queued, attempts = math.max(attempts - 1, 0), completed = 0, total = None)
+  /** The job ended superseded (`Jobs.supersede`): Failed under a new fence, without a lease or a hold. Its partial
+    * answers and chain markers are removed by the unit that ends it ([[Partials.superseded]]). */
+  def superseded: StoredJob = copy(state = JobState.Failed, error = Some(chronicle.Jobs.supersededRevision), failureStage = None, fence = fence + 1, until = None)
+  /** The job as the claim's rule reads it (`ClaimRule.Job`). */
+  def ruled: chronicle.ClaimRule.Job = chronicle.ClaimRule.Job(id, source, revision, profile, state, attempts, until.map(java.time.Instant.ofEpochMilli), indexingEpoch, total,
+    waitingSince.map(java.time.Instant.ofEpochMilli), bulk)
 }
 /** The rows of a job: [[ChronicleKinds.Job]] by its id, the same body under its owner ([[ChronicleKinds.JobBy]]) and
   * under its source ([[ChronicleKinds.JobSrc]]), the row that says which job a source's revision has for a profile
   * ([[ChronicleKinds.JobKey]]) and, while it is unfinished, the row a claim selects by ([[ChronicleKinds.JobQ]]). Every
-  * unit that changes a job writes them here, so that they never differ. */
+  * unit that changes a job writes them here, so that they never differ: a job's row of the queue is there exactly
+  * while the job is Queued or Running, and says what the job's own row says.
+  *
+  * '''What a unit reads to keep them correct''' (the design's M7): the job's own row, `ch.job` by its id, at the
+  * unit's head. The unit writes the job whole from that row, so the three bodies and the queue's row follow from one
+  * read; `ch.jobkey` is put once, with the job, by the head switch that read the source's jobs (`ch.jobsrc`). */
 private[clickhouse] object JobRows {
   import Stored.*
   val kind: Kind = ChronicleKinds.Job
+  /** The most characters of a job's error code: what both other stores keep of a failure's code (`code.take(64)`). The
+    * codes this storage writes itself are shorter. So a job's row is bounded by its owner's id and its profile's name,
+    * each within `Keys.MaxText`. */
+  val ErrorChars = 64
   /** The states as `n1` holds them. */
   def state(of: JobState): Long = of match { case JobState.Queued => 0L; case JobState.Running => 1L; case JobState.Failed => 2L; case JobState.Complete => 3L }
   private def whole(value: Option[Int]): Json = value.fold(Json.Null)(Json.fromInt)
-  /** What a job's row costs a status page (`SessionReads.statuses`), of the job as it is kept. */
+  /** What a job's row costs a status page (`SessionReads.statuses`), of the job as it is given. */
   def cost(job: StoredJob): Long = ReadBudget.bytes(Json.obj("id" -> Json.fromString(job.id.toString), "session_id" -> Json.fromString(job.source.toString),
     "revision" -> Json.fromInt(job.revision), "state" -> Json.fromString(job.state.toString), "attempts" -> Json.fromInt(job.attempts), "error" -> maybe(job.error),
     "failure_stage" -> maybe(job.failureStage), "completed_windows" -> Json.fromInt(job.completed), "total_windows" -> whole(job.total)))
-  def body(job: StoredJob): String = Json.obj("id" -> Json.fromString(job.id.toString), "source" -> Json.fromString(job.source.toString), "owner" -> Json.fromString(job.owner),
-    "revision" -> Json.fromInt(job.revision), "profile" -> Json.fromString(job.profile), "state" -> Json.fromString(job.state.toString), "fence" -> Json.fromLong(job.fence),
-    "run" -> Json.fromString(job.run.toString), "attempts" -> Json.fromInt(job.attempts), "until" -> job.until.fold(Json.Null)(Json.fromLong), "error" -> maybe(job.error),
-    "failureStage" -> maybe(job.failureStage), "completed" -> Json.fromInt(job.completed), "total" -> whole(job.total), "indexingEpoch" -> Json.fromLong(job.indexingEpoch),
-    "targetEpoch" -> Json.fromLong(job.targetEpoch), "waitingSince" -> Json.fromLong(job.waitingSince), "bulk" -> Json.fromBoolean(job.bulk),
-    "consecutive" -> Json.fromInt(job.consecutive)).noSpaces
+  def body(job: StoredJob): String = {
+    if (job.error.exists(_.length > ErrorChars)) throw new IllegalArgumentException(s"a job's error code has at most $ErrorChars characters")
+    Json.obj("id" -> Json.fromString(job.id.toString), "source" -> Json.fromString(job.source.toString), "owner" -> Json.fromString(job.owner),
+      "revision" -> Json.fromInt(job.revision), "profile" -> Json.fromString(job.profile), "state" -> Json.fromString(job.state.toString), "fence" -> Json.fromLong(job.fence),
+      "run" -> Json.fromString(job.run.toString), "attempts" -> Json.fromInt(job.attempts), "until" -> job.until.fold(Json.Null)(Json.fromLong), "error" -> maybe(job.error),
+      "failureStage" -> maybe(job.failureStage), "completed" -> Json.fromInt(job.completed), "total" -> whole(job.total), "indexingEpoch" -> Json.fromLong(job.indexingEpoch),
+      "targetEpoch" -> Json.fromLong(job.targetEpoch), "waitingSince" -> job.waitingSince.fold(Json.Null)(Json.fromLong), "bulk" -> job.bulk.fold(Json.Null)(Json.fromBoolean),
+      "consecutive" -> Json.fromInt(job.consecutive), "retryEpoch" -> Json.fromLong(job.retryEpoch), "kept" -> Json.fromBoolean(job.kept)).noSpaces
+  }
   /** The job of a body that [[body]] wrote, whichever of the three kinds holds it. */
   def value(of: Kind, text: String): StoredJob = {
     val body = fields(of, text)
     StoredJob(body.id(of, "id"), body.id(of, "source"), body.text(of, "owner"), body.number(of, "revision"), body.text(of, "profile"),
       JobState.parse(body.text(of, "state")).getOrElse(broken(of)), body.whole(of, "fence"), body.id(of, "run"), body.number(of, "attempts"), body.maybeWhole(of, "until"),
       body.maybeText(of, "error"), body.maybeText(of, "failureStage"), body.number(of, "completed"), body.maybeWhole(of, "total").map(total => if (total.isValidInt) total.toInt else broken(of)),
-      body.whole(of, "indexingEpoch"), body.whole(of, "targetEpoch"), body.whole(of, "waitingSince"), body.flag(of, "bulk"), body.number(of, "consecutive"))
+      body.whole(of, "indexingEpoch"), body.whole(of, "targetEpoch"), body.maybeWhole(of, "waitingSince"),
+      body("bulk").filterNot(_.isNull).map(_.asBoolean.getOrElse(broken(of))), body.number(of, "consecutive"), body.whole(of, "retryEpoch"), body.flag(of, "kept"))
   }
   private val micros = 1000L
   def rows(job: StoredJob): List[Row] = {
     val text = body(job)
     List(Row(kind.name, kind.key(job.id), text, Columns.empty.copy(s1 = job.owner, s2 = job.source.toString, t1 = job.until.fold(0L)(_ * micros))),
-      Row(ChronicleKinds.JobBy.name, ChronicleKinds.JobBy.key(job.owner, job.id), text, Columns.empty.copy(n1 = state(job.state), n2 = cost(job))),
+      Row(ChronicleKinds.JobBy.name, ChronicleKinds.JobBy.key(job.owner, job.id), text, Columns.empty.copy(n1 = state(job.state), n2 = cost(job),
+        a1 = Vector(cost(job.parked).toString, job.indexingEpoch.toString))),
       Row(ChronicleKinds.JobSrc.name, ChronicleKinds.JobSrc.key(job.source, job.id), text, Columns.empty.copy(n1 = state(job.state))))
   }
-  /** The row a claim selects by, of an unfinished job: its owner and profile, its state, its revision, when it is due
-    * (0: at once) and its class with the time it waits since. */
+  /** The class of a job as the queue's row holds it. */
+  def queueClass(bulk: Option[Boolean]): String = bulk.fold("")(if (_) "bulk" else "fresh")
+  /** How the queue's row names the owner and the profile that a claim asks for, in one text of a fixed length: a
+    * claim's statement takes the names of the owners it asks in one parameter. */
+  def pair(owner: String, profile: String): String = Wire.hash(owner + "\u0000" + profile)
+  /** The row a claim selects by, of an unfinished job ([[ChronicleKinds.JobQ]]): what the claim's statement filters and
+    * orders by, in typed columns, the last of them the name of the job's owner and profile ([[pair]]). */
   def queue(job: StoredJob): Row = Row(ChronicleKinds.JobQ.name, ChronicleKinds.JobQ.key(job.id), "", Columns.empty.copy(s1 = job.owner, s2 = job.profile, n1 = state(job.state),
-    n2 = job.revision.toLong, t1 = job.until.fold(0L)(_ * micros), a1 = Vector(if (job.bulk) "bulk" else "fresh", job.waitingSince.toString)))
+    n2 = job.revision.toLong, t1 = job.until.fold(0L)(_ * micros), a1 = Vector(job.source.toString, queueClass(job.bulk), job.waitingSince.fold("")(_.toString),
+      job.total.fold("")(_.toString), job.attempts.toString, job.indexingEpoch.toString, pair(job.owner, job.profile))))
+  /** A job as a unit leaves it: its three rows, and its row of the queue, put while the job is unfinished and deleted
+    * once it has ended. */
+  def put(view: WriteView, job: StoredJob): Unit = {
+    rows(job).foreach(view.put)
+    if (job.unfinished) view.put(queue(job)) else view.delete(ChronicleKinds.JobQ.name, ChronicleKinds.JobQ.key(job.id))
+  }
   /** A job that a head switch queues: every row of it. */
   def queued(view: WriteView, job: StoredJob): Unit = {
     require(job.unfinished, "a queued job is unfinished")
     view.put(Row(ChronicleKinds.JobKey.name, ChronicleKinds.JobKey.key(job.source, job.revision, job.profile), kind.key(job.id), Columns.empty))
-    rows(job).foreach(view.put)
-    view.put(queue(job))
+    put(view, job)
   }
   /** A job that was unfinished and has ended as `job` says: its three rows written, the queue's row deleted. */
   def ended(view: WriteView, job: StoredJob): Unit = {
     require(!job.unfinished, "an ended job is Failed or Complete")
-    rows(job).foreach(view.put)
-    view.delete(ChronicleKinds.JobQ.name, ChronicleKinds.JobQ.key(job.id))
+    put(view, job)
   }
 }

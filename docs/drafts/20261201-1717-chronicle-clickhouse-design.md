@@ -1354,3 +1354,112 @@ A1-2, A2 and every later adapter slice.
   unbounded in the type: A2 bounds it or measures `ch.job`'s row.
 - **Costs as built:** an ingest of a small revision is 11 or 12 statements; its 4 to 6 staged `INSERT`s go one after
   another (10 to 60 ms each under load).
+
+**From A1-2 (what A1's second review left, merged 2026-12-02, `7b1ad9f9`).** Binding on A2 and every later adapter
+slice.
+
+- **2.2, `ch.rev` as built; the layout number is 3.** `s1` the epoch, `s2` how many of the epoch's segments the
+  revision holds (digits), `n1` its messages, `n2` the cost of its description: the revision's *extent*, which a page
+  reads in place of the row. A store of layout 2 is refused at a start (no store of it exists outside tests; nothing
+  upgrades it).
+- **2.4, the reads of a session as built.** Every read begins with one statement that asks nothing of a revision
+  (the source, the reader, the indexing epoch); then the view's charge; then a page reads the revision's extent from
+  the typed columns, and a description reads its cost and then its row. So the envelope is fetched only for a
+  description, and never before the reader's right and the charge are decided. A pinned view costs what the default
+  one does: `messages` 6 statements with the last step (5 without), `locateMessage` 4, `pageChunks` 3, `readSession`
+  of a pinned view 4. **Answered bytes with an envelope of 3 MiB:** a pinned page, a locator or a chunk page for a
+  reader without the right or with a budget of 0: 3,147,805 before, 640 now; a page whose budget refuses it:
+  3,147,910 to 3,147,968 before, 822 now; the owner's page: 3,148,398 before, 1,252 now.
+- **2.6, the staged row's bound** is measured of a message's stored value as it travels, whichever field is long (a
+  short text under a 100,001-digit timestamp was stored before).
+- **"The limits must be the engine's"** is `StorageLimits.of(engineConfig)`: no default and no production constant;
+  an admitted bound beyond the engine's is refused where the storage is built. Still open: an accessor of the
+  engine's configuration on the engine itself, so that a wiring cannot give the storage another engine's (A7).
+- **The unit's second decision has its cases**: through the hook between the staging and the unit, a second ingest
+  with the same request (the other's receipt, one revision), with another request (`conflict`, current = the new
+  head), a first revision by another request (one `ch.source`), the owner disabled, the source tombstoned; each
+  leaves the winner's state and the loser's stages unnamed; with "the unit does not decide again" exactly these five
+  fail.
+- **Left, for the engine (a slice of `shared/clickhouse-runtime`, after the engine's collection and floor
+  slices):** a declared table that leaves out the body. Today a statement over a kind's typed columns is built as
+  `argMax` over all columns of a key, the body's included, so the server still reads the row: 3,150,081 bytes read
+  and about 12 MB of memory for an answer of 77 bytes, at every `messages`, `pageChunks` and `locateMessage` of a
+  session with a large envelope, before the page's charge. **The figures above are bytes answered, not bytes the
+  server read.** A reader without the right is not affected (the statement runs after the right and the view's
+  charge). `Reads.extent` and `Reads.described` move to that table when it exists.
+
+**From A2 (jobs, merged 2026-12-03, `d6083c17`) and its review.** Binding on A3, A4a and every later adapter slice;
+where the body above differs, this holds. A2's follow-up A2-2 (the review's five advisories) is recorded here when it
+is merged.
+
+- **The layout number is 4.**
+- **2.2, keys as built.** `ch.ckhash` is keyed job/run/window/part (the design's ended at the run): one row for each
+  accepted part's content hash, which `windowWork` by reference reads. `ch.att` is keyed job/run/epoch/window/attempt
+  and `ch.partial` job/run/epoch/window (the partial answer and the chain marker in one row), as section 11 "From A0"
+  asked.
+- **2.4, what a claim reads.** The design names "the candidates statement over `ch.jobq`" and no more. As built: of
+  the Queued jobs the first `ClaimRule.maxProbes` of each order; of the Running jobs **only those the rule can act
+  on**: a lease ended by the unit's stamp, an epoch other than the owner's, or two Running jobs of one source and
+  profile. (The first form read every Running job; a contract case of 700 jobs then took 411 s where it takes 225 s
+  now, and that was found only because the case was run to its end under a longer bound.) Every unit of a claim reads
+  owners, queue, jobs and sources again at its own head; only immutable content is carried from the claim's read.
+  The review could construct no interleaving in which two claims hold one job, a job is taken against the order or
+  the lane, an ended job or a disabled owner's job is taken, or a due job is never offered.
+- **2.5, what a claim ends on its way.** A job that becomes endable after the claim's read (its lease ends between
+  the claim's units) is ended superseded with the take, in the take's block, or by a later claim when the take
+  fails; PostgreSQL ends it in a unit of its own. The port's sentence is reworded to state the guarantee and not the
+  unit (A2-2; the wording is in "From A2-2" below).
+- **2.5, no claim ends `Contended` on this store**: no unit holds a job against another; between engines the second
+  is refused `conflict-with-writer` and is made again.
+- **Until A5:** every owner's indexing is the configuration's default in epoch 0; `bulkWork(job)` is
+  `retryEpoch > 0`; a claim's attempt carries the retry epoch and has no resume hint.
+- **Costs as built** (`chronicle/README.md`, "What an operation costs", the job rows at a load of 95): a poll that
+  finds nothing is 3 statements and no block; a claim 11; a renewal 4; a window 24. One queue carries 5.7 claims or
+  27.8 renewals a second (load 71 to 96).
+- **The suites' bounds.** A contract case's bound is a value of the leg (Q323: 5 minutes on ClickHouse). One case
+  has a bound of its own there (Q328): `ClaimOrderLargeContract` "T11 (25 Nov restart), flag off…", 20 minutes. **That
+  case is limited by its own leases, not by the bound**: its first assertion fails once its 700 claims take longer
+  than the 300 s those leases last (derived here as about 123 s; **measured by A2-2 as 151.7 s, a margin of about
+  2.0: see "From A2-2" below**), so a failure of it under load is to be diagnosed as load first.
+- **Row A2 of section 7, as built.** 25 suites and 164 cases on the leg. Ten contracts gained a leg. Waiting, by
+  part: Publications 78 registrations, Accounts 45, Find 6, Context 4. The seven worker contracts of the row
+  (`TransientRecordContract`, `ProviderHoldContract`, `ProviderBackoffContract`, `ProviderCoolDownContract`,
+  `AnnotationContinuationContract`, `ClaimOrderLargeContinuationContract`, `ClaimOrderReplayContract`) drive a worker
+  whose job begins with `publicationParent`: they are **A3's**, with the four cases of `ClaimOrderLargeContract` that
+  drive a worker. `ActivityClaimOrderContract` reads the Activity index: **A4a's**. `ClaimRuleContract`'s two
+  generated cases need the Accounts part: **A5's** (`ClickHouseClaimRuleTest` holds the same over this storage
+  meanwhile).
+- **For A3:** publications and the maintenance; the published lineage's precedence in the reuse of accepted work;
+  what discarded embedding parts undo of a staged publication; `StoreFailureContract`'s registration of its
+  maintenance-pass case (it needs `StorePart.Accounts` today, or it lands after A5: A3 says which). The contracts
+  that have a ClickHouse leg register their cases by part (`on(parts)(name)`), each with the parts its body uses;
+  a case that begins to run on the leg when a part is added and fails `NotBuilt` for another part **had not said
+  which parts it needs**: its registration gains them (as `ArchiveLifecycleContract`'s "a start that its
+  declaration refuses…" did), and the slice lists each.
+- **For A5 and A7:** `ClickHouseStorage`'s start applies the declaration's rule of the accounts design (P6c, P6d)
+  since C2a; the worker's failure lines' spelling of `storageCode=` and `sqlState=` on this store is A7's.
+- **Found, not changed:** a claim's statement evaluates the queue's index once more than before the narrowed read
+  (the subquery of its third condition); no difference beyond the host's noise was measured (168, 213, 176 ms at
+  loads of 51 to 89). One pass with a window function would spare it.
+
+**From A2-2 (the five advisories of A2's review, merged 2026-12-03).** Where "From A2" above differs, this holds.
+
+- **2.5, what a claim ends on its way, as the port now says it** (`JobClaims`, "What it ends on its way"; record of
+  ports 10.8): "A job that is such when the claim begins is ended before the claim's take and stays ended whatever
+  becomes of the take. One that becomes such only while the claim is under way (its lease ends, or its source's head
+  moves on, after the claim began) is ended by this claim or left to a later one: a store may end it in the unit of
+  the claim's take, where a claim that fails has not ended it." On this store: a unit of its own where the claim's
+  read found a job to end, then the take's unit; a job endable only after the claim's last read before the take ends
+  in the take's block, or by a later claim when that unit fails. PostgreSQL commits its supersession before the
+  take's transaction and leaves a job that becomes endable later to a later claim. Until it is ended, such a job is
+  the same to a caller on both stores.
+- **A start that ends older unfinished jobs clears the stage of a last failure**, as PostgreSQL does
+  (`010_index_checkpoints.sql` at every start): on this store and in the in-memory archive, with a case of
+  `ArchiveLifecycleContract` on three legs. (The first form kept the stage: `(Failed, superseded-revision,
+  Some(Embedding))` where PostgreSQL has `None`.)
+- **The T11 case, measured** (replacing the derived figure above): its queue takes 80.8 s and its 700 claims 151.7 s
+  (217 ms a claim) of the case's 237 s, at a load of 35 to 61. The claims must end within the 300 s their leases
+  last, so **the margin is about 2.0 when the case runs alone and less inside the lane**; the 20 minutes of Q328 are
+  not what limits it.
+- `ClickHouseClaimRuleTest` keeps the leg's 5 minutes (its two cases take about a minute each). The job rows of the
+  README's cost table state their load (95).

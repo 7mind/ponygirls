@@ -125,7 +125,27 @@ def source_blocks(text):
     return parse_report(text).blocks
 
 
-def expected_blocks(tool, arguments, result):
+def read_session(event):
+    """The session a read of one session (get_session, get_chunks, get_messages) was of.
+
+    A request names its session by `sessionId` or by `producerSessionId`. For the second the server resolves the
+    session and its result carries the id as `_meta.sessionId`, which the protocol keeps as the event's `sessionId`
+    (live_protocol.mjs). Exactly one argument names the session; a producer-named read without the session its result
+    resolved, and a resolved session beside a `sessionId`, are integrity failures."""
+    arguments = event['arguments']
+    named = 'producerSessionId' in arguments
+    require(named != ('sessionId' in arguments), 'exactly one of sessionId and producerSessionId names the session')
+    if not named:
+        require('sessionId' not in event, 'unexpected resolved session for a read by sessionId')
+        require(type(arguments['sessionId']) is str and bool(arguments['sessionId']), 'sessionId required')
+        return arguments['sessionId']
+    require(type(arguments['producerSessionId']) is str and bool(arguments['producerSessionId']), 'producerSessionId must be a nonempty string')
+    resolved = event.get('sessionId')
+    require(type(resolved) is str and bool(resolved), 'a read named by producerSessionId requires the session its result resolved')
+    return resolved
+
+
+def expected_blocks(tool, arguments, result, session):
     blocks = []
 
     def add(field, kind, session_id, view, metadata, text):
@@ -144,12 +164,12 @@ def expected_blocks(tool, arguments, result):
     elif tool == 'get_session':
         chunks('chunks', result['session']['id'], result['session']['view'], result['chunks'])
     elif tool == 'get_chunks':
-        chunks('chunks', arguments['sessionId'], result['view'], result['chunks'])
+        chunks('chunks', arguments['sessionId'] if session is None else session, result['view'], result['chunks'])
     elif tool == 'get_messages':
         for n, message in enumerate(result['messages']):
             metadata = {'messageId': message['id'], 'parentId': message['parentId'], 'role': message['role'],
                         'timestamp': message['timestamp'], 'recordIndex': message['recordIndex']}
-            add(f'messages[{n}].text', 'message', arguments['sessionId'], result['view'], metadata, message['text'])
+            add(f'messages[{n}].text', 'message', arguments['sessionId'] if session is None else session, result['view'], metadata, message['text'])
     elif tool == 'read_message_context':
         for n, excerpt in enumerate(result['excerpts']):
             add(f'excerpts[{n}].text', 'excerpt', result['sessionId'], result['view'],
@@ -212,7 +232,8 @@ def source_arguments(event):
         parsed = parse_report(text)
         actual = parsed.blocks
         try:
-            expected = () if failed else expected_blocks(event['tool'], arguments, event['result'])
+            expected = () if failed else expected_blocks(event['tool'], arguments, event['result'],
+                                                         read_session(event) if event['tool'] in ('get_chunks', 'get_messages') else None)
         except (KeyError, TypeError) as error:
             raise PresentationIntegrityError('invalid canonical source block data') from error
         require(len(actual) == len(expected), 'visible source block count mismatch')

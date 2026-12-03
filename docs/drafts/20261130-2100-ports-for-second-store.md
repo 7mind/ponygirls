@@ -1261,6 +1261,323 @@ evidence in `followup-3/`; merged with the integration branch at `d2786be9`).
   `serveOwned` takes its indexer from `Main.messageIndexer` is read in `Main`, not held by a case: no suite of the
   JVM starts the server.
 
+### 9.13 Blabber's storage on ClickHouse, correct and not yet fast (slice S2-B1, 2026-12-02)
+
+Branch `agent/blabber-clickhouse-storage`, base `5fe711e7b`. The specification is the Blabber ClickHouse design
+(`docs/drafts/20261202-0055-blabber-clickhouse-design.md`), its section 2 with the amendments of sections 13 to 15.
+No configuration key selects the store, nothing of `Main` reaches it, and no statement of PostgreSQL changed.
+Evidence: `.local/storage-ports/evidence/blabber-clickhouse-storage/` (`verification.txt` is its index).
+
+**Built.** `blabber.storage.clickhouse` (`blabber/server/src/main/scala/blabber/storage/clickhouse/`): the kinds of
+2.2 with their keys and codec (`BlabberKinds`, `Keys`, `BlabberRows`), the layout row and the store's own values
+(`StoreLayout`, `StoreShape`), what a unit remembers and a room's participants in pages (`ChatUnit`: B3, B4, 13.2),
+every primitive of `ChatReads` and `ChatTransaction` (`ClickHouseChatReads`, `ClickHouseChatWrites`), the chat store
+with a pull as one unit that may write (`ClickHouseChatStore`: `PullRule.asUnit`), and the composition with the
+account and retrieval adapters (`ClickHouseBlabberStorage`: the standing over the unit's view, the retained
+identities, the record of declared ids in the installing unit, `migrate`). The suites' fourth leg
+(`support.ClickHouseAdapter`, `support.ClickHouseLeg`), `ClickHouseStorageSuite`, the lane
+`blabber/scripts/test-clickhouse.sh` and the check `blabber-clickhouse-jvm`, a member of `verify-blabber` and
+`verify-all` with the checks of the engine and the two shared adapters. `build.sbt`: `blabberServer` depends on the
+engine (compile and test) and the two shared adapters and has the configuration `ClickHouseSuites`, as the other two
+services' servers have; no other definition of the build changed.
+
+**One sentence of a port changed** (owner decision Q294). `BlabberStorage.accounts` said that the identities chat
+data retains are "true exactly while a room (its creator, whoever archived it), a participant (its owner), a message
+(its account) or a recipient names the id". It says now: *retained at least while* such a row names the id, *read in
+the unit of work that asks. A caller relies on that sentence alone. What becomes of an id once retention has deleted
+the last message and participant that named it, and no room names it, is the store's: the in-memory composition and
+PostgreSQL retain it no longer; the ClickHouse storage records each id that chat data names once and keeps it for the
+life of the store. Where a store keeps such a name, a sign-up under it is refused, and so is an installation that
+declares it as an id new to the record, until `auth.reinstatedIds` lists it.* `DeclaredIdRecords.ownsChatData` says
+the same. `ChatService` says that `background` is the admission reserved for work no request waits for "where the
+store has one" (the design's 3.3): on this store `background` is `chat`.
+
+**The one case whose expectation follows the leg.** `ChatIdentitiesContract`, "what retention removed is retained no
+longer: a sign-up under the name of a deleted session's owner, of a deleted message's account and of its recipient
+succeeds". Old form: one case on every leg, three sign-ups answered `200`. New form: `StorageLeg.keepsIdentities`
+(false on the in-memory composition and on PostgreSQL, true on ClickHouse) chooses between that case, word for word,
+on the stores that release a name, and, on the store that keeps it, "what retention removed stays retained on a
+store that keeps every name chat data has held": the same arrangement, the three sign-ups answered `409
+username-unavailable`, a reload that declares `owner2` as an id new to the record refused with the rule's message and
+recording nothing, and the same reload with `auth.reinstatedIds` installed. The other two cases of the contract
+("each of the five places retains the id", "a room's creator, and who archived it, stay retained when retention has
+emptied the room") assert the direction "retained while named" unchanged on all three legs.
+
+**The bound of a case is a value of the leg** (owner decision Q297). `ChatSuite.RunBound` (60 s) became
+`ChatSuite.bound`, which is `ChatSuite.Bound` (60 s) unless the suite's leg states another; `StoreAdapter`,
+`StorageLeg` and `AccountsWorld` have `bound` (60 s), and `ClickHouseAdapter`, `ClickHouseLeg` and
+`ClickHouseAccountsWorld` state five minutes with its cost. Each contract takes its leg's: one line in `ContractBase`,
+`ChatStoreContract`, `ChatPullContract`, `StoreFailureContract`, `StoreFailureHttpContract`, `LiveContract`,
+`AccountsContract`, `StandingContract`, `DeclaredIdsContract`, `ChatIdentitiesContract`. One signature followed the
+leg: `HttpContract(store)` is `HttpContract(store, leg = MemoryLeg)`, and its two places that built routes on the
+in-memory backend take the leg's backend (the same construction on the two legs of today). No case, arrangement or
+assertion changed otherwise; `eventually`'s 30 s and every bound inside a case are as they were.
+
+**One case has a bound of its own on one leg** (owner decision Q327, taken on 2026-12-02 after this slice had
+begun, on the measurements above): "This one case gets a declared bound of 15 minutes on the ClickHouse leg, stated
+beside it with this table; every other case of the leg keeps Q297's 5 minutes. The README says it is to be measured
+again after S2-B4 and the bound brought back if the case then fits." Built by the suite's own means:
+
+- *The value.* `ClickHouseAccountsWorld.RouteTableBound`, 15 minutes, with the owner's sentence and the table in its
+  Scaladoc; the leg declares it under the contract's name of the case (`AccountsWorld.bounds`, empty on every other
+  leg; `AccountsContract.RouteTable` is that name, which the case's declaration now takes from there, its text as
+  it was).
+- *How it is applied.* `ChatSuite` already bounded a case where its body runs: `run` cuts the case's program, because
+  a body blocks its thread and munit's own timer cannot interrupt it. `run` now takes the bound of *the case that is
+  running*: a transform of every test of a `ChatSuite` (`munitTestTransforms`, the outermost) sets the test's name on
+  entering its body and clears it on leaving, and `ChatSuite.boundOf(name)` is the leg's bound unless the suite's
+  contract finds the name declared (`AccountsContract`: the test whose name is exactly the declared case's with the
+  leg's label). munit's timer (`munitTimeout`, the bound and 30 s) follows the same value: munit 1.3.6 reads it
+  inside the test's body each time the body is called (`BaseFunSuite.waitForCompletion`, read in the class file), so
+  behind the transform.
+- *Why it is sound.* Initialisation: the transform, `boundOf` and the value that holds now are methods that read
+  fields only while a test runs, after every constructor has ended; the name's field belongs to `ChatSuite`, which
+  is constructed before any subclass registers a test; the leg's `bounds` is a value of an object, declared after
+  the value it names. A failure leaves the leg's bound: no name set, a name that no leg declared, or a declared
+  name that no longer equals the case's, all give `bound`, five minutes on this leg. It cannot reach another case
+  or leg: the declaration is a member of the one leg's object and matches a test's whole name, label included; each
+  test sets its own name before anything else of its body and clears it in a `finally`; the cases of a suite run
+  one after another.
+- *Shown, and reverted* (`q327/`: a change of `AccountsContract.check` that makes one case wait six minutes before
+  it begins, applied, run and taken back each time). The route table on the ClickHouse leg: not cut at five
+  minutes, nor by munit at five and a half; it passed in 584 s. The same case with the same wait on the in-memory
+  leg: cut at 60 s ("the test did not end within 60 seconds", 60.5 s). Another case of the ClickHouse leg ("two
+  credentials pass the transport rule first") with the same wait: cut at five minutes ("the test did not end within
+  5 minutes", 300.6 s).
+
+**Where the design and the code or the build differed.**
+
+- *The retained identities* (2.2, Q-B3): the port's code said "exactly while"; changed as above by Q294.
+- *Whose identity a message records* (2.2 says "creator, archiver, owner or actor"): PostgreSQL's `owns` reads the
+  recipients' owners too, and the contract asserts it; the adapter records a recipient's owner as well.
+- *A bucket's digits in a key* (2.1 says 7): seven hold the buckets of the largest sequence only at a bucket of
+  1 024. The key has as many digits as the bucket of the largest sequence has at the store's bucket (7 at 1 024, 9
+  at the suites' 16), so that keys order by sequence at every bucket size.
+- *`blabber.due`* (2.2: no body, `n1`, `s1`): it also has `s2`, a word exactly when the post had a request id (an
+  empty request id is a request id through the port), and `n2`, the part of the creation time below its millisecond,
+  so that the row decides a cutoff exactly as the message's own time does; the key keeps milliseconds.
+- *`lockOrCreateRoom`'s statement* (2.3) also reads the creator's identity row, which the attach that follows needs.
+- *Retention* (13.6): the adapter keeps no memory of the last due key it deleted; the README states the cost of a
+  backlog (about N²/8 row versions read for N due messages of a room) and the part stays 8, each message's source
+  purged by the index's `purge` (2.8, item 6: `purgeAll` is S2-B3's).
+- *`exclusive`* (`StandingContract`: a backend on which no second unit can begin while one is open): the engine has
+  a place for a unit that only reads apart from its one place for a unit that may write, so the leg can refuse a
+  second unit of the same kind and not a reading unit begun inside a writing one. That a chat unit makes none is
+  held by `ClickHouseStorageSuite`, which counts the engine's opening reads (mutation m06 passes the contract's case
+  and fails that one).
+- *What S2-B1 leaves as section 2 says for later slices*: `searchIndex` is the index's query alone and
+  `indexSources` the index's `put` of each source (S2-B3); the room list and `members` are ranges a room (S2-B4);
+  the count `n2` of a participant's description is written and read by nothing yet (S2-B2).
+- *The lane's time* (6.5: "about half an hour in all"): 13 to 17 minutes. *The suites' bounds* (6.6) counted the
+  1 001 posts as the case that exceeds 60 s; the accounts' route table is heavier (below).
+
+**The contract suites on the leg**: twelve legs of the contracts with 248 cases, and `ClickHouseStorageSuite`'s 15:
+13 suites and 263 cases, none failing (on `61f75e1ea`: exit 0, 1,001 s, the load 58 at the start and 70 to 140
+during). **The longest case is not the one the design's 6.6 counted.** `AccountsContract`'s table of every route
+against every kind of caller (476 requests over a real listener, each with a reading of the whole chat and of the
+account rows before and after: about 50 statements a request) took 240 s at a load of 55, 289 s at a load of 70 to
+140, and more than the leg's 300 s once, in the sandbox at a load of 100 to 230, which failed the first build of the
+check `blabber-clickhouse-jvm`. Twenty-two of those statements were this slice's own fixture reading the account
+rows a kind a statement; read in one statement, the case is 200 s at a load of 42 to 56. What is left is the
+contract's own reading of the chat around each request and the request's units: at a moderate load the case takes
+two thirds of the leg's bound, and under a heavy one it fails by it. The owner then gave this one case a bound of
+its own on this leg (Q327, below). "unread counts stop at 1000" is 116 to 141 s (the design: 75 to 95 s); no other
+case is above 91 s. The table that 6.6 lacks:
+
+| The accounts' route table, where run | Load of the host | Seconds | The bound |
+|---|---|---|---|
+| the lane on the host (`2319db5a5`), the fixture reading the account rows a kind a statement | 53 to 58 | 238 (the suite's 266 less its other cases' 28) | 300 |
+| the same lane (`61f75e1ea`) | 58 at its start, 70 to 140 during | 289 | 300 |
+| the check `blabber-clickhouse-jvm` in the sandbox, its first build (`61f75e1ea`) | 46 at its start, 100 to 230 during | 301: beyond the bound, the check failed | 300 |
+| the suite alone on the host, the fixture reading the account rows in one statement | 42 to 56 | 200 | 300 |
+| the check in the sandbox, its second build (`e6284bc5f`), the fixture reading them in one statement: passed | 62 at its start, up to 284 during | 204 | 300 |
+| on PostgreSQL, the whole suite of 17 cases | 26 to 80 | 41 to 51 | 60 a case |
+
+**`ClickHouseStorageSuite`** (15 cases): what PostgreSQL's unique keys refuse; the layout; two processes creating one
+room, posting on one head, and a pull against a detach (one commits, the other fails `conflict-with-writer` and
+leaves nothing); a unit that only reads held after its first read; a writing unit held in one process; a post whose
+outcome is unknown, sent again under its request id; the server killed before a post's block is whole; the two
+bounds of a unit; production's bucket across its boundary (1 030 messages in one unit); participants in pages;
+retention in the adapter's parts; the statements of an attach, a post, a pull and a history; a caller judged in the
+unit that serves it.
+
+**Pinned statement counts, and what they depend on.** `ClickHouseStorageSuite` pins the *forms* of the adapter's own
+reads of an operation (how many `getAll` statements, point reads and ranges of `blabber.*` kinds an attach, a post, a
+pull, a history and a room of ten participants in pages of three send), one opening read, one block and one
+read-back a unit, and three account reads in the unit that judges a browser session. The names are recognised by
+the engine's statement texts and parameter names (`ClickHouseStorageSuite.named`); the counts of "opening read",
+"block" and "read-back" are the engine's own statements a unit, and the three account reads are the account
+adapter's. A read statement that the engine adds to every unit, or sends beside each read, would change these
+pinned lists; a condition added inside the engine's existing statements would not.
+
+**PostgreSQL's statements**, by the method of 9.5 (`trace/`): the eleven PostgreSQL suites whose files this slice
+touched (`PostgresChatSuite`, `PostgresChatStoreSuite`, `PostgresChatPullSuite`, `PostgresStoreFailureSuite`,
+`PostgresStoreFailureHttpSuite`, `PostgresLiveSuite`, `PostgresAccountsSuite`, `PostgresStandingSuite`,
+`PostgresDeclaredIdsSuite`, `PostgresChatIdentitiesSuite`, `PostgresBlabberStorageSuite`), one traced sbt run each on
+the base and on the slice's tree, about 150,000 statements a tree. Every suite has the same unit shapes before and
+after. Six are identical in their counts too (`PostgresChatSuite` 14,672 units in 113 shapes, `PostgresAccountsSuite`
+9,194 in 94, `PostgresChatIdentitiesSuite` 178 in 22: its one case that follows the leg sends what it sent); the
+five whose cases race or loop on time (`ChatPull`, `ChatStore`, `Live`, `Standing`, `DeclaredIds`) differ in counts
+as two runs of the base differ (`compare-before-before2`). The PostgreSQL lane runs no suite of the ClickHouse
+configuration: its count of suites and cases is the base's (`verification.txt`).
+
+**Mutations** (`mutations/summary.txt`; 11, each applied alone and reverted, each failing a case on the ClickHouse
+leg): the request row not read before a message is stored (uniqueness is a read at the head: fails the suite's case
+of the unique keys; no case of the contract failed it, which is why the suite has that case); a pull whose
+acknowledgement is written in a later unit than its answer, with the cursor as asked and nothing checked (fails "a
+pull and an attach of its session at the same time…" and "beside posts, a pull whose cursor is beyond the head…");
+a page of participants that drops its last row (fails the suite's case of pages only: no case of the contract has a
+room of more participants than a page with an assertion that counts them); retention leaving the row that makes a
+deleted participant's owner a member; the record of declared ids written in a unit of its own before the
+installation (fails "a refused installation leaves the record and the directory as they were"); the standing read
+in a second unit (above); a read mark not bounded by the head; the identity of a message's account and recipient
+not recorded; the count over the buckets' typed columns counting the wrong messages (fails the suite's case of
+production's bucket only: no pull of the contract has more than a page above its cursor with a limit below it);
+retention never answering `more`; a reattach that leaves the acknowledged state.
+
+**Found, not changed.** (i) Through the port, no case of any leg asks a store to refuse a second message of one
+sender and request id (PostgreSQL's unique key; `PostgresSemanticsSuite` holds it for PostgreSQL): the service
+finds the first post before it stores. `ClickHouseStorageSuite` has the case for this store; `ChatStoreContract`
+does not. (ii) The contract's legs cross neither a page of participants with a count nor the count statement of
+`pending` (mutations m03, m09): on this store both are held by `ClickHouseStorageSuite` alone. (iii) A room's
+participants are read by `getAll`, whose ranges read every version under the room's prefix beyond the page's bound
+whatever the limit (the engine's README): a room with many participants that left, or many acknowledgements since
+the last collection, costs every unit that takes the room more (the README's table: 0.1 to 0.2 s at 1 000 left).
+(iv) The route of a request by a browser session identifies its caller in two units of the account storage before
+the unit that serves it (seen in the statements of a `say`); on every store.
+
+**Proposed amendments of the design**: a bucket's digits follow the bucket's size (2.1); `blabber.due` has `s2` and
+`n2` (2.2); `blabber.identity` is written for a recipient's owner too (2.2); `lockOrCreateRoom` reads the creator's
+identity (2.3); 13.6's second option was taken, with its cost; 6.5's "half an hour" is 13 to 17 minutes; 6.6's table gains the
+accounts' route table, the heaviest case of the Scala leg, with its 200 to 290 s and the 15 minutes that Q327 gave
+it on this leg until it is measured again after S2-B4; 1.3's table gains
+the three contracts of B2 and `BlabberStorageContract` on the ClickHouse leg, and the sentence on what `exclusive`
+is there.
+
+**Left for the slices that follow**: the pull at a snapshot with its steps, the admissions, and the suites of the
+test store with the adapter's steps held (S2-B2); `indexSources` over `outstanding` and `putAll`, the scope hint, a
+retention part over `purgeAll` with the memory of the last deleted key, the semantic suite (S2-B3); the room list
+and `members` as statements of the adapter, the report (S2-B4); selection in `Config` and `Main` (S2-B5); the native
+lanes and the module (S2-B6); the migration (S2-BM). The counterparts of `PostgresSearchSuite`,
+`PostgresIndexingPreferenceSuite` and `PostgresAccountRacesSuite` on this store are not built.
+
+**Follow-up of the review: a page of messages by weight (slice S2-B1-2, 2026-12-03).** Branch
+`agent/blabber-message-page`, base `3785928dd`; evidence `.local/storage-ports/evidence/blabber-message-page/`. The
+review approved S2-B1 with one advisory, to be corrected before a configuration can select the store.
+
+*What it found.* `StoreShape.messagePage` was the engine's answer bound over six bytes for each byte of
+`limits.bodyBytes`. A control character of a body is six characters of the row's JSON document, and the answer, in
+which that document is one JSON string, doubles its backslash: seven bytes; and nothing else of a row was counted.
+With bodies above about 37 KB a page of consecutive bodies of control characters, which any participant that may post
+can store, was beyond the answer (ten rows of 1 MiB: 70 MiB against 64), and every pull behind them, the room list
+of everyone with a mark below them, a history and the projection at start then failed `store-unavailable` at every
+attempt, where PostgreSQL answers. Reproduced by a case of `ClickHouseStorageSuite` that failed on the base (the
+review's example: answers of 1 MiB, bodies of 16 384 bytes, ten posts through the service; five reads, each
+`store-unavailable`) and passed there with the engine's bound alone at 64 MiB.
+
+*What changed.* A page is the answer bound over the weight of the heaviest row the limits admit in an answer, at most
+256 (`MessageWeight`: counted on the row as the codec encodes it, every text at the longest `Syntax` admits: 2 070
+bytes, the digits of `bodyBytes`, 7 for each byte of the body, 215 for each recipient and 116 for each of
+`participantsPerRoom - 1` outlooks; a topic's 2 765 where bodies are below 52 bytes): 256 rows at the example's limits
+and 8 at bodies of 1 MiB, where it was 10. Limits whose heaviest message one answer cannot hold are refused where the
+shape is built (`ConfigFault` with that weight and the engine's bound). Every range of messages is made in one
+function of the adapter, which refuses more than a page. `StoreShape.production(maxAnswerBytes, bodyBytes)` keeps its
+form and counts the two other limits at the most a configuration admits (`Limits.MaxParticipantsPerRoom`,
+`Limits.MaxRecipients`, from which `Config` now takes its two bounds; no key and no accepted value changed). Of the
+two ways the review left open this is the count: the other, a read that shrinks when its answer is refused, needs a
+refusal of a range's answer that the engine does not have (an answer beyond the bound is a lost answer, which ends
+the unit; `getAll` refuses by weight, and its ranges read every version under their prefix). Held by
+`MessageWeightSuite`, without a server (every character from U+0001 to U+10FFFF in a body, every shape of `Syntax` in
+a message's row, the page, the refusal), and by three more cases of `ClickHouseStorageSuite` (the heaviest row of a
+small and of the largest configuration, 7 515 817 bytes, weighed in the server's answers to the byte; a page of nine
+such rows on an engine whose answer holds nine and not ten); sixteen mutations (`mutations/summary.txt`).
+
+*Found, not changed.* (i) The count holds for the limits the shape is given. A store that was served with a larger
+`limits.bodyBytes` holds rows that a smaller one does not count, and nothing records the limits a store was served
+with or checks them at a start: for S2-B5 (a start refused while the store holds a body above `limits.bodyBytes`,
+which one statement over `n2` finds; or the limits recorded with the layout). (ii) `Keys.due` counts a time's
+nanoseconds in a `Long`: a message created after 2262-04-11 fails with an `ArithmeticException`, below the year 2286
+that its own bound names. (iii) A page of participants is within an answer by the same count (a row of 2 853 bytes at
+the most, 256 of each kind 0.8 MiB); like the adapter's other pages of a fixed number of rows (1 000 rooms, members
+or keys a statement: 1.6 MB at the most) it is held against no engine whose answer is smaller. (iv) Read in the
+shared retrieval adapter and not run: a page of a search holds the text of each hit's chunk, six bytes for a byte of
+a control character, and the adapter states an answer's bound as a limit of the store. Fifty hits of chunks of
+`retrieval.maxChunkBytes` are beyond 64 MiB where that is above 223 696, and `Config` admits 262 144 (75 MiB): for
+S2-B3, or a bound of `Config` where this store is selected (S2-B5).
+
+*The design's B9*, as it should read: "A range of messages is read in pages of at most 256 rows and at most the
+engine's answer bound divided by the weight of the heaviest row the limits admit in an answer: seven bytes for each
+byte of `limits.bodyBytes` (a control character is `\u00XX` in the row's document, and the answer doubles its
+backslash), 215 for each of `limits.recipients`, 116 for each of `limits.participantsPerRoom - 1` outlooks and about
+2 080 for the rest; limits whose heaviest row one answer cannot hold are refused when the store's shape is built. At
+the default 256 rows, at a body limit of 1 MiB eight." 13.5 (ii) then says eight where it says ten.
+
+**Follow-up of that review: a page of messages over starts (slice S2-B1-3, 2026-12-03).** The same branch; evidence
+`.local/storage-ports/evidence/blabber-message-page/followup-1/`. The review of S2-B1-2 approved it with two
+advisories; the integrator decided both, and this slice builds the decisions.
+
+*A2, the page counted from the limits of this start.* The one construction against the count needs two starts: a
+store served with bodies of 1 MiB holds heavy rows, `limits.bodyBytes` is lowered, and the next start counts a larger
+page (105 rows at 64 KiB) over those rows; every read of them then ends `store-unavailable`, where it was answered
+before and PostgreSQL answers ((i) of the first follow-up). Reproduced by a case of `ClickHouseStorageSuite` that
+failed before the change: bodies of 64 KiB on answers of 2 MiB, the storage built again for 8 KiB and migrated again;
+the history before the limit was lowered answered, and afterwards the history, the pull, the room list, the
+projection's read and the projection at start each `store-unavailable`. Decided as the reviewer's second way (a
+refused start would be a behaviour PostgreSQL does not have; bodies always counted at 1 MiB would make a page of
+eight rows for every installation). **The store records the largest `limits.bodyBytes` it was migrated with**, in its
+layout row beside the bucket (`{"layout":3,"bucket":1024,"bodyBytes":8192}`), and a page is counted from the larger
+of the record and the configured limit, where a process learns its layout: once, with its first unit that needs a
+message's key or a page, or from its own `migrate`. `migrate` raises the record where the configuration's limit is
+larger, in its unit, and puts nothing where it is not; nothing lowers it; no start is refused for a lowered limit. A
+process whose limit is above the record and which has not migrated is refused where it first needs the layout ("the
+store's record of limits.bodyBytes is N, below this configuration's: migrate it first"), as one on a store without a
+layout is, so no body above the record is stored. The recipients and the outlooks are not recorded: they are counted
+at the most a configuration admits, whatever the configuration says. **The layout's number is 3.** The first layout
+(1, the bucket alone) is refused and no step brings one over, since nothing was deployed on it; 2 is left out,
+because two suites hold `{"layout":2,…}` as a layout a binary must refuse (`ClickHouseStorageSuite`; S2-B5's
+`ClickHouseMainSuite`) and both stay true so. "A configuration in which one row cannot fit one answer is refused
+when the shape is built" holds for the larger of the two values: for the configured limit in `StoreShape`'s
+constructor ("limits.bodyBytes: a message it admits weighs up to N bytes in an answer of the store, and the store's
+engine takes answers of M bytes"), and for the record where the layout is learned and in `migrate`'s unit, which then
+writes nothing ("the store's record of limits.bodyBytes, R: a message it has admitted weighs up to N bytes …").
+
+*The shape's form, and no default parameter.* `StoreShape` holds the two values a page is counted from:
+`StoreShape(bucket, participantPage, messagePage, expiryPart, maxAnswerBytes, bodyBytes)`. `messagePage` is the most
+rows a statement reads, and `page(recorded)` the page of a store of that record. `StoreShape.production(maxAnswerBytes,
+bodyBytes)` has these two parameters and no other; the two defaulted ones are gone, and `Config`'s two bounds are
+named at the one place that counts a row (`Limits.MaxParticipantsPerRoom`, `Limits.MaxRecipients`). **`Main`'s call
+(S2-B5) stays as it is**, `StoreShape.production(bounds.maxAnswerBytes, config.limits.bodyBytes)`. What followed the
+form: one expected value of an existing case (`ClickHouseStorageSuite`, "production's bucket of 1 024":
+`StoreShape(1024, 256, 256, 8, 64L * 1024 * 1024, Fixtures.limits.bodyBytes)`, where it was `StoreShape(1024, 256,
+256, 8)`), the fixture `ClickHouseAdapter.Shape` (the two values, named), and of S2-B1-2's own: the helpers `serving`
+and `weighs`, the case of a page of the heaviest rows (their recipients and outlooks now at the most a configuration
+admits, as the count takes them), and `MessageWeightSuite`'s cases of the page and of the refusal. S2-B5's
+`ClickHouseMainSuite` pins the layout row a start writes as `{"layout":1,"bucket":1024}`: it becomes
+`{"layout":3,"bucket":1024,"bodyBytes":8192}` (the example's limit); its row of a layout to refuse,
+`{"layout":2,"bucket":1024}`, stays.
+
+*A1, the line of `Config.scala`*: accepted as it is. `ConfigSuite` holds `Limits.MaxRecipients` and
+`Limits.MaxParticipantsPerRoom` to `Config`'s bounds: 256 and 1 024 are admitted, 257 and 1 025 refused.
+
+*Mutations* (`followup-1/mutations/summary.txt`): the page counted from the configured limit alone; `migrate` not
+raising the record; `migrate` lowering it; a process of a larger limit serving without the record raised. *Found, not
+changed*: the page of a search ((iv) above), the shared adapter's: 50 hits of chunks above 223 696 bytes are 75 MiB
+against the 64 MiB of an answer.
+
+*The design's B9*, as it should read now, in two parts (it replaces the wording above): "**A page is bounded by
+weight, over starts.** *The weight of a row.* A range of messages is read in pages of at most 256 rows and at most
+the engine's answer bound divided by the weight of the heaviest row the store may hold in an answer: seven bytes for
+each byte of the body (a control character is `\u00XX` in the row's document, and the answer doubles its
+backslash), 215 for each of 256 recipients and 116 for each of 1 023 outlooks, the most a configuration admits
+whatever the configuration says, and about 2 080 for the rest. *The record over starts.* The body is counted at the
+larger of `limits.bodyBytes` and the store's record of it: the layout row holds the largest `limits.bodyBytes` the
+store was migrated with, `migrate` raises it and nothing lowers it, a process whose limit is above the record and
+which has not migrated is refused ('migrate first'), and no start is refused for a lowered limit. A limit, or a
+record, whose heaviest row one answer cannot hold is refused: the limit when the store's shape is built, the record
+when the layout is learned and at `migrate`. At the default 256 rows; eight for a store that took bodies of 1 MiB,
+whatever its limit is now." 13.5 (ii) then says eight where it says ten, and 2.2's row of `blabber.layout` gains the
+record and the number 3.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
@@ -1661,3 +1978,330 @@ and no source of the product changed with the merge. **Found and not changed:** 
 pass purges a source and reads what the purge left (`purge`, `leftBehind`: slice A5 on that storage) and names
 `Content`, `Jobs` and `Publications` only; it becomes a case of the ClickHouse leg with A3 and needs `Accounts`
 then.
+
+### 10.8 What a claim ends on its way: the guarantee, not the unit (slice A2-2, 2026-12-03)
+
+The review of slice A2 (Chronicle's jobs on ClickHouse) found one sentence of `JobClaims` that the ClickHouse storage
+does not keep to the letter, and no effect by which an observer could tell. Of the Running jobs of older revisions
+that a claim ends superseded the port said: "That is a unit of its own, which stays whatever becomes of the claim."
+On ClickHouse a claim is a read and then units that each decide at their own head. What the read finds is ended by
+a unit of its own, as the sentence said. A job that becomes endable after that read (its lease ends meanwhile) is
+found only by the unit of the take, which ends it in its own block, with the take, and not at all when that unit
+fails. PostgreSQL ends in a transaction of its own what that transaction finds, and leaves a job that becomes
+endable after it to a later claim. Nothing the port promises differs between the two: such a job writes on neither
+store, its head job is offered by neither store in that unit, and the port already said that a later claim ends
+what this one could not. Decided: the port states the guarantee and not the unit.
+
+| Where | Before | Now | Read in the stores |
+|---|---|---|---|
+| `JobClaims`, "What it ends on its way" | "That is a unit of its own, which stays whatever becomes of the claim." | "A job that is such when the claim begins is ended before the claim's take and stays ended whatever becomes of the take. One that becomes such only while the claim is under way (its lease ends, or its source's head moves on, after the claim began) is ended by this claim or left to a later one: a store may end it in the unit of the claim's take, where a claim that fails has not ended it." | PG: `supersedeEndedLeases`, a transaction of its own before the take's; what becomes endable after it waits for a later claim. Memory: under its one monitor the supersession, then the take. ClickHouse: `Claims.supersede` in a unit of its own where the claim's read found a job to end, and once more in the take's unit (`Claims.take`), where it ends what became endable since. `ClaimRuleContract`, "a claim's supersession is a unit of its own: it stays when the store refuses the claim's take, which ends no job lease-exhausted and takes none", holds the first sentence on the three legs; the second allows and asserts nothing |
+
+The other sentences of the paragraph are as they were, word for word: the `lease-exhausted` jobs end in the unit of
+the take, and a claim that finds nothing to end and no candidate writes nothing. No statement of PostgreSQL and no
+code of any store changed with the sentence.
+
+## 11. The bound of a source id (slice R3, 2026-12-02, owner decision Q307)
+
+Branch `agent/retrieval-source-id-bound`, from the integration branch at `827f49b9`. The shared retrieval port
+checked of a source id only that it is not empty, and each store failed in its own way on a long one (measured by
+slice R1): the in-memory index had no bound; PostgreSQL keeps the id in the keys of its indexes and refuses one whose
+key does not fit an entry (SQLSTATE 54000, a failure of the store); ClickHouse's engine refuses a key from about
+98 000 bytes of id on with a bare argument error. The owner decided (Q307, the first option) a bound of 8 192 bytes
+of UTF-8 at the port: it refuses nothing a service builds, and a longer id has one answer on every store.
+PostgreSQL's own refusal of ids within the bound stays what it was, a failure of the store, and is stated.
+
+### 11.1 The sentence and the check
+
+`RetrievalChecks.MaxSourceIdBytes` (8192) with one measure, `RetrievalChecks.idWithinBound`, and one check,
+`RetrievalChecks.sourceId`: the bytes of the UTF-8 form, not the characters (2 731 three-byte characters are 8 193
+bytes and refused). `IdPrefixes.of` measures each prefix of a query the same way: a longer text begins no id. The
+sentence is a paragraph of `RetrievalUnit`'s Scaladoc ("The bound of a source id"), with a clause at `put`,
+`remove`, `purge`, `backfillPublishedOwners`, `visible`, `outstanding`, `search` and `IdPrefixes`, and in the three
+READMEs. Each store makes the check where it already asked whether the id can be encoded, which is before its first
+read or statement by that id: the in-memory index and ClickHouse by one function beside `encodable`, PostgreSQL in
+`Jdbc.sourceKey`, where a caller's id becomes its key.
+
+### 11.2 The calls that take a source id
+
+An empty id is what it was, on every store (read in the code, not changed): `invalid` at `put` and `putAll`, named
+by `outstanding`, and an id the index does not hold everywhere else (nothing, false, `stale-claim`, None).
+
+| Call | A long id before: in memory | PostgreSQL | ClickHouse | An id beyond 8 192 bytes now, on every store |
+|---|---|---|---|---|
+| `put`, `putAll` | an id as any other | kept where the entries of its key fit the indexes, else SQLSTATE 54000 | an id as any other up to about 98 000 bytes, then the engine's `IllegalArgumentException` at the first read of the key | `invalid`, nothing sent for it; in `putAll` the first refusal in the order of the sources, as every refusal of `put` |
+| `outstanding` | as any id | its statements: the source's row and, under account control, its publication | its key in the range that reads the sources' rows; the engine's exception | named in `projection`, never in `attribution`; nothing raised (the refusal is `put`'s to raise: the port's sentence stands, 11.3); nothing sent for it |
+| `backfillPublishedOwners`, account-controlled | as any id | a statement | a read; the engine's exception | `invalid`, nothing sent |
+| `backfillPublishedOwners`, without account control | nothing | nothing | nothing | nothing, whatever the id |
+| `remove`, `purge` | as any id | a statement that finds nothing unless the id is held | a read; the engine's exception | `invalid`, nothing sent |
+| `purgeAll` | as `purge` of each | as `purge` of each | ranges of keys; the engine's exception at the first | `invalid`: in memory and on PostgreSQL at that id, after the purges of the ids before it, in a unit that is to be abandoned as after every refusal; on ClickHouse before any read |
+| both `visible` | as any id | a statement; false unless the id is held | a read; the engine's exception | `invalid`, nothing sent |
+| `requireCurrent`, `renew`, `accepted`, `accept`, `publish` (the claim's source) | as any id | a statement, two for `publish`; `stale-claim` unless the id is held | reads; the engine's exception | `invalid`, nothing sent |
+| `fail` (the claim's source) | as any id | a statement; None | reads; the engine's exception | `invalid`, nothing sent |
+| `search` (the query's id prefixes) | ignored | ignored | beginnings of keys; the namespace's statement where they travel in more than 131 072 bytes | no `IdPrefixes` holds a prefix beyond the bound (`invalid` at `IdPrefixes.of`); for the others as before |
+
+`claim` takes no id. No service calls one of these with an id it did not build or read back from the index, so no
+caller relied on "nothing" for a longer id (11.5).
+
+### 11.3 Where the principle met a sentence of the port
+
+"Too long is `invalid`" is said of a call that looks at the id. Three calls do not, in a mode, and the owner's rule
+for them (asked for the first two, applied to the third): the bound is treated as the call treats today an id that
+cannot be encoded, unless that leaves the stores answering differently or sends the id.
+
+- **`outstanding`.** The port said and says: a source that `put` would refuse is among `projection`, and the refusal
+  is `put`'s to raise. So a source whose id is beyond the bound is named there and never in `attribution`, and
+  nothing is raised. What changed is that nothing is sent for it: PostgreSQL skipped the statement of `attribution`
+  for an id that cannot be encoded and now skips it for one beyond the bound too, and the three statements of the
+  source's row are not reached; ClickHouse read the range of the sources' rows with the key of every text it was
+  given and now asks for the keys of ids only.
+- **`backfillPublishedOwners` in an index without account control.** "Account-controlled indexes only (nothing
+  otherwise)" stands, with "whatever the id": none of the stores looked at the id there, for one that cannot be
+  encoded either, and none does now.
+- **`visible` for a semantic or hybrid query in an account-controlled index without a profile.** No source can be
+  found by vectors there, every store answered false without looking at the id, an id that cannot be encoded
+  included, and does so for one beyond the bound. In every other mode and index the id is looked at, and `invalid`.
+
+One defect was found in the same lines and is corrected with them, on ClickHouse only: `outstanding` computed a key
+for a text that cannot be encoded by replacing what cannot be encoded, read the row of the source that key names, and
+named the text in `attribution` when that other source had a publication without owners (the in-memory index and
+PostgreSQL never did). A text that is no id has no key now; the contract case of `outstanding` holds it on three
+stores.
+
+### 11.4 PostgreSQL
+
+Read before the change: every place where `PostgresRetrieval` turns a caller's source id into its key (`put`, the
+check behind `outstanding`, `backfillPublishedOwners`, `remove`, `purge`, the claim's currency, `publish`, the
+visibility check) and the one statement that `outstanding` guarded for an id that cannot be encoded. The check is
+made there and nowhere else, so for an id within the bound no statement and no parameter differs (11.5), and the
+refusal of a longer one is the slice's one change of behaviour on PostgreSQL, the one the owner decided.
+
+What PostgreSQL holds of an id within the bound depends on how the id's key compresses, because an entry of an index
+has 2 704 bytes after compression: a key without a repetition up to about 2 000 bytes of id, a key that repeats up to
+the bound. `shared/retrieval-postgres/README.md` ("The bound of a source id") has the table, measured on the pinned
+PostgreSQL 18.7 with `pageinspect`, and `PostgresRetrievalContractTest` holds the edge (2 100 bytes of letters and
+digits drawn at random: SQLSTATE 54000, no class, nothing of the unit kept).
+
+### 11.5 Evidence
+
+The evidence is under `.local/storage-ports/evidence/retrieval-source-id-bound/` (untracked; `verification.txt` is
+its index).
+
+**Cases.** No existing case was changed.
+
+- `RetrievalCoreTest`, one case: the constant; ids of exactly 8 192 bytes in characters of one, two, three and four
+  bytes pass; ids of one byte more are `invalid`, 2 731 three-byte characters among them; a prefix alike.
+- `RetrievalContractTest`, three cases, on three stores (the `Memory…`, `Postgres…` and `ClickHouse…` classes). Ids of
+  exactly 8 192 bytes, one character of one to four bytes repeated, through every call: projected alone and among
+  others, claimed in the order of ids, checked, renewed, returned, embedded, published, found in every mode, visible
+  as a source and as a hit, found under itself as a query's id prefix, attributed under account control, removed and
+  purged. Ids of 8 193 bytes, and one of 200 000, `invalid` at every call of 11.2 in a unit that writes and in one
+  that only reads, with nothing changed: what every mode finds, the vector of a held claim, what is left to project,
+  and the claim publishes afterwards. And the three calls of 11.3, for ids beyond the bound and for a text that
+  cannot be encoded.
+- `PostgresRetrievalContractTest`, two cases of PostgreSQL alone: the edge of 11.4; and a connection that counts
+  statements, on which each refused call prepares none and `outstanding` none for such a source.
+- `ClickHouseSourceIdBoundSuite`, one case: on the engine's recorded wire each refused call is the opening read of
+  its unit and nothing else, for an id of 8 193 bytes and for one of 200 000; `putAll` and `outstanding` read the
+  rows of the other sources they are given.
+
+**PostgreSQL's statements are the same for an id within the bound** (the method of the slices before: an owned
+cluster with `log_statement=all`, random ids replaced; `postgres-trace/comparison.txt`). A probe makes every call
+that takes a source id, with and without account control, for ids of 7, 513, 4 609 and 8 192 bytes: 747 statements
+with their parameters, 1 257 lines, of which none differs between the base and the slice once 24 readings of the
+wall clock are replaced. The suites of `shared/retrieval-postgres`: the base twice, 62 620 and 62 627 statements,
+the same 679 distinct, seven counts differing between the two runs; the slice's main sources under the base's test
+sources, 62 621 statements, the same 679 distinct, three counts differing from the base's first run (`COMMIT`,
+`ROLLBACK` and a renewal's `UPDATE`: one renewal by the wall clock that found its claim current where the base's run
+found it published); the slice with its own test sources, 64 182 statements and 681 distinct. The two more are
+the statement by which the new PostgreSQL case reads how a key is stored, and `outstanding`'s statement for a
+projection without owners under account control, which the adapter had and no case had sent (that case's control
+asked it for an id the index does not hold; it now asks as the other cases do).
+
+**Mutations** (`mutations/`), each reverted. The check removed where each store makes it: seven places of the
+in-memory index, nine of PostgreSQL (among them the two halves of `outstanding`, which only the case that counts
+statements holds, as it does `publish`'s), ten of ClickHouse (among them the two reads of rows together, which the
+wire's case holds, and the contract's by the id of 200 000 bytes); the bound in characters instead of bytes; the
+bound one byte less and one byte more; the check of a prefix removed. Thirty of the thirty-one fail one to seven
+cases, of the store they change or of all three. The one that fails none is the in-memory index's own line in
+`publish`: that call goes on to the check of the claim's currency, which measures the id again, so no caller can
+tell; removed together with it, the contract's case fails.
+
+**The services** build no id and no prefix beyond the bound; none of them was changed.
+
+| Service | The id it gives the index | Bytes at the most | Where |
+|---|---|---|---|
+| Manure | an artifact's id: 16 random bytes in hex | 32 | `SecretCodec.artifactId` (`Auth.scala`), the one place an `Artifact` is made (`Artifacts.scala`); `Artifacts.get` refuses any other text before a deletion reaches `remove`; `Search.scala` projects, removes and attributes by `a.id` |
+| Blabber | `SearchSource.id(room, seq)`: 63 digits of the room and 6 of the sequence, ASCII | 69 | `ChatStore.scala` (a room id is at most 63 characters, `Syntax.RoomId`); `MessageProjection.of`, and the retention's `purge` |
+| Haystack | an item's key, `QualifiedId.encodeKey`: two components of at most 256 UTF-16 units, percent-encoded, with `:` between | 4 609 (256 three-byte characters a component); 513 for letters and digits | `QualifiedId.scala`, `ItemKey.qualified`; `ProjectionPolicy.project`, `HaystackRetrieval.attribute`, both storages |
+| Chronicle | none: it uses `CandidateSql`, `CandidatePolicy`, `EmbeddingSpace` and the model client of the shared modules, and no index of the port | | |
+
+No service gives a query id prefixes yet (`RetrievalQuery.under` is set nowhere outside `shared/`), and each calls
+`remove`, `purge`, `visible` and `backfillPublishedOwners` only with an id it built or read back from the index.
+
+**Verification.** The inner-loop runners of the shared modules (the JVM lane with the in-memory and PostgreSQL legs
+of the contract, and the ClickHouse lane of the retrieval adapter), of Haystack, Manure and Blabber, on the branch's
+final commit with the integration branch merged: the figures are in the evidence index and in the slice's report.
+
+### 11.6 Found, and not changed
+
+- **Haystack's longest ids on PostgreSQL.** They are inside the port's bound, and PostgreSQL does not hold all of
+  them, before the slice and after it alike (the table in `shared/retrieval-postgres/README.md`; `id-length/` in the
+  evidence). For an item whose key has two components of 256 different CJK ideographs the source's row is kept with
+  an entry of 2 552 to 2 608 of 2 704 bytes, and the publication's key was refused for one of ten such ids: that
+  source is found by words and each attempt of its job ends in the database's error. For two components of 256
+  different three-byte characters of the whole plane the primary key itself is refused, for each of ten ids: the
+  item's commit fails on PostgreSQL. With 220 such characters a component everything is kept. R1's "Haystack's
+  longest id is kept" was one sample. Whether Haystack bounds a key's encoded form, or names such an item otherwise,
+  is its own slice; the port's bound neither causes nor cures it.
+- **A source under a longer id that a store already holds** (none can come from a service) is still found by a
+  query and its job still claimed, and every call that takes its id refuses it: it cannot be removed through the
+  port.
+- **An empty id** is `invalid` only where a source is projected, and an id the index does not hold everywhere else,
+  on every store, as before.
+- **An existing case of the contract fails by the host's load on the in-memory index**: "a unit of work that only
+  reads sees of a unit that runs beside it everything or nothing" (slice S2-P) asserts that its two readers observed
+  something while a writer made 40 units. In memory those 40 units can end before either reader has made its first
+  read, and then the case fails at `assert(observed.nonEmpty)`. It did so once in the runs of this slice, beside a
+  mutation that does not concern it, at a load of 117; its body run 4 000 times in a loop found the readers empty
+  291 times at a load of 187 (`found-existing-case/` in the evidence). The case is not changed.
+- **The id prefixes of a query are not measured again by an index**, as its principals are: `IdPrefixes` has no way
+  around `of`, and R1 left it so.
+- **The contract's ids at the bound are kept by PostgreSQL because they repeat.** An id of 8 192 bytes of words, or
+  of percent-encoded text, is refused by its indexes (4 784 and 4 128 bytes for an entry of 2 704): on PostgreSQL the
+  bound is reached only by keys that compress to a third or less.
+
+### 11.7 Follow-up of the review, and the merge with the integration branch (2026-12-03)
+
+The review found nothing to revise. Its three advisories are decided, and none changes the code.
+
+- **The calls of many measure an id when its turn comes.** `purgeAll` of a held id and then one beyond the bound
+  purges the held source in the unit and then refuses, in memory and on PostgreSQL, where ClickHouse measures every id
+  first; `putAll` alike. Accepted as the port's sentence "the first refusal in the order" of the ids or the sources:
+  the refusal is the same on every store and nothing of an abandoned unit exists. `putAll`'s and `purgeAll`'s
+  Scaladoc say so now, in a sentence each.
+- **ClickHouse's `outstanding` and `putAll` compute no key for a text that cannot be encoded** (11.3). Accepted as a
+  correction of that store toward the other two; the contract's case of `outstanding` holds it on three stores.
+- **`visible` answers false, not `invalid`, for an id beyond the bound when the query is semantic or hybrid in an
+  account-controlled index without a profile** (11.3). Accepted by the integrator as the rule of that paragraph: no
+  store looks at the id there, an id that cannot be encoded included, and the three stores answer alike. Were
+  `invalid` wanted there, the three stores' `visible` and the expectation of the contract's third case would change
+  together.
+
+The merge of the integration branch at `4431f90c` met the slice in two files. In
+`shared/retrieval-postgres/src/test/.../RetrievalContractTest.scala` H9 gave `PostgresRetrievalContractTest` a
+declared bound for a case (`CaseBound`, 120 s, decision Q319) where the slice added its two PostgreSQL cases: both are
+kept, the bound of the class as H9 wrote it and the cases unchanged. In this file S2-PC1-2 appended 10.7 where the
+slice appended section 11: both are kept, in that order.
+
+## 12. Manure's account port over the account library (slice G3+, 2026-12-03)
+
+`AuthTxn` stays Manure's port and has one implementation, `StoreAuthTxn`, over the account library's store of the
+unit (`ponygirls.auth.AccountStore`), whatever keeps the rows: PostgreSQL gives it `SharedAccountStorage.store` on
+the transaction's connection, the tests `MemoryAccountRows.store`, a ClickHouse adapter `ClickHouseAccounts.writing`.
+The hand-written double (`MemoryAuthTxn`, `MemoryAccountState`, `MemoryAccountRow`) is deleted. Owner decision Q304
+is built with it. The library's side is in `shared/service-auth/README.md`, "The store of a unit under a service's
+own account port"; evidence in `.local/storage-ports/evidence/manure-account-facade/`.
+
+### 12.1 The members, and where the two implementations differed
+
+"PostgreSQL" is `PostgresAuthTxn` as it was, "double" the deleted `MemoryAuthTxn`. Every difference is decided by
+"the in-memory implementation refuses what the tables refuse, and nothing else": the in-memory leg now runs the
+library's logic over rows that refuse what the tables refuse. None of them changes what Manure answers on
+PostgreSQL, and no case of `AccountsContract` or `AccountHttpContract` held a rule of the double: both pass on both
+legs as they were.
+
+| Member | PostgreSQL | Double | Differed in |
+|---|---|---|---|
+| `initialize` | `AccountSql.initialize`, `ImperativeAccountSql.initialize` | nothing | nothing to compare: a schema; now the store's own start-up, given to `StoreAuthTxn` |
+| `reconcile` | `AccountSql.reconcile` over the keyed users | its own scope, sessions and tokens | the double did not refuse a directory the library refuses (`config`: two users under one id or login, an id of more than 128 characters or with U+0000, a hash that is none), had no owner keys, and never removed revoked tokens beyond the newest 100 |
+| `directory`, `installDeclared` | `ImperativeAccountSql.directory`, `installDeclared` | the imperative core over `MemoryImperativeUsers` | none (the same core); `installDeclared` now takes the users it reconciles |
+| `imperative` | `SharedAccountSessions` under the keys, the creators' statement, `ImperativeAccountSql.accounts` | sessions of its own (`MemorySessions`) | `sessionOwner` answered the owner of a session outside the directory; `establish` judged the replaced session against the directory without the user being established; `lockOwners` did not refuse an owner named as declared and imperative at once; no pruning |
+| `indexingPreferences` | `IndexingPreferenceSql.store` | a map by user id | the double did not refuse an id that UTF-8 cannot encode (`invalid`) |
+| `loginReplacing` | `AccountSql.loginReplacing`, the credentials given their public ids back | its own selection and `establish` | the double had no refusal of the form (`invalid`: an empty login or password, more than 128 or 1024 characters), asked for no derivation when the login selects nobody (PostgreSQL: one, against the dummy hash, so one unit more), had none of the rules for a sign-in whose material changed between its units, and did not take the replaced session's owner |
+| `browser`, `bearer`, `live` | `AccountSql.browser`, `bearer`, `live` by owner, id and digest | filters of its rows | the directory's refusals (`config`), as under `reconcile` |
+| `logout` | `AccountSql.logout` | the row removed | none in what is answered |
+| `tokens` | `AccountSql.tokens`: not revoked first, then by creation time, then id | in the order of issue | the order of the list |
+| `issue` | `AccountSql.issue` | its own checks | the class and the order of refusals: a name that is refused was `bad-envelope` after the session was judged (the library: `invalid` before it, a control character included); a credential that is no session `unauthorized` (the library: `forbidden`) |
+| `revoke` | `AccountSql.revoke` | the row marked | a credential that is no session `unauthorized` (the library: `forbidden`); no pruning |
+
+**Manure's own in an account unit.** The owner keys are a function, not rows (`OwnerKeys`: a digest of the user id,
+which refuses an id UTF-8 cannot encode, two users under one key and a stored owner that no user of the directory
+has); they are applied by `StoreAuthTxn` on every store, so the in-memory rows are under the keys PostgreSQL has (the
+double kept the ids as they were). The one row of Manure's own that `AuthTxn` reads is the artifact's creator, for
+the identity history: `SELECT EXISTS(SELECT 1 FROM manure.artifacts WHERE created_by_user=?)` on PostgreSQL, as
+before, and the artifacts of the unit in memory, as the double had it. It is a read and refuses nothing a caller can
+reach (the imperative core asks it only for names of its own pattern). The store's start-up of the account rows is
+the schema on PostgreSQL and nothing in memory.
+
+### 12.2 Q304, and PostgreSQL's statements
+
+`Accounts.signIn` gives the transaction that holds no derivation what names the hash (`Auth.named`: the password
+files and the directory) and does not reconcile in it; every transaction that holds a derivation reconciles first, as
+before. Statement traces of `AccountsPostgresSuite` and `AccountHttpPostgresSuite` (47 cases, each in a database of
+its own, on an owned cluster with `log_statement=all`): two runs of the base are byte-identical; the commit that
+makes `AuthTxn` one implementation, without Q304, is byte-identical to the base; with Q304, 12 cases are identical
+and 35 differ in nothing but the units of a declared sign-in that hold no derivation, which lost their
+reconciliation: 143 units, 189 statements. In 140 of them that is the one read (`SELECT * FROM
+ponygirls_account_users`). In 3 (the first sign-in after the declared users or a password file changed, in three
+cases of `AccountHttpContract`) it is the whole reconciliation that unit made and rolled back before: the
+directory's and the owners' locks, the fingerprints written, the sessions and tokens read and a session ended, 16
+or 17 statements each. A declared sign-in is 10 statements where it was 11.
+
+Two cases were added to `AccountsContract`, on both stores, for what the slice builds; no existing case, arrangement
+or assertion of the two contracts changed, and the one assertion that did is PostgreSQL's count of a sign-in's
+statements in `AccountHttpPostgresSuite` (11 to 10). The added cases: a token's credential judged by owner, id and
+digest against the directory presented with it (`AuthTxn.live`); and a declared sign-in's two transactions at the
+port, the first reading the directory and reconciling nothing, the second reconciling first, for a right password,
+a wrong one and a login that selects nobody (in memory too, where the double answered an unknown login in one).
+
+Mutations, each on the clean tree and reverted: no reconciliation in the deciding unit of a sign-in (3 cases fail in
+memory, 5 on PostgreSQL); `live` by owner, id and digest without the fingerprint (1 and 2 of Manure's, and 2 of the
+library's row-level contract on each of its three stores); Q304 undone (1 in memory, the case at the port, and 2
+on PostgreSQL, with the count); the owner keys swapped for two owners where the directory is keyed (17 and 20);
+the creators' history answering no in memory (1, in memory). The in-memory form of Manure's own account rows has
+no refusal that could be dropped: the mutation of that kind is the last one.
+
+### 12.3 The guard
+
+`AccountsContract` and `AccountHttpContract` now run under `DerivationsOutsideUnits` on both legs, with every unit
+of both ports counted by the fixture. It sees every PBKDF2 computation (the declared sign-in's among them) and
+every hash and check of the planes' test hasher, which both suites pass through `UnitsOpen.hasher` (12.5; as
+delivered first the hasher was given as it is, and the guard saw nothing of it). The guard's two test sources of
+the account module (`UnitsOpen.scala`, `Pbkdf2Probe.scala`) are inputs of Manure's checks for it
+(`manureSharedTestFixtures` in `nix/pkg/chronicle/source.nix`, as Blabber's checks have them): without them the
+first `scripts/verify manure` of the slice failed to compile Manure's test sources.
+
+### 12.4 Found, and not changed
+
+- A declared sign-in still reads the imperative users in the unit that holds no derivation (the directory's read,
+  which also raises a declared id that an imperative account holds). Q304 removes the reconciliation alone.
+- `AccountReads.reconciled` has no caller yet: `AuthReads.reconciled` is slice S2-PM's.
+- The creators' part of the identity history compares the name with `created_by_user` exactly; a declared id is
+  retained under its owner key, so (unlike a service whose owner keys are its ids) a declared `Alice` does not
+  retain the imperative name `alice`. As before on PostgreSQL, and as the double had it.
+
+### 12.5 Follow-up of the review (slice G3+-2, 2026-12-03)
+
+- **The record ended in a merge-conflict marker** (`||||||| 3785928dd`, after 12.4): the resolution of the one
+  conflict of this section's merge had kept the base's marker of a diff3 conflict. Deleted; the file was the
+  integration branch's, then this section, and nothing else.
+- **The guard sees the planes' test hasher.** `AccountHttpContract`'s fixture helper `gatedHttp` passes
+  `FastPasswordHasher` through `UnitsOpen.hasher`, and `AccountsContract` binds the reported hasher once in the class
+  under the name its cases use, so no case's text changed. A mutation in which the account plane hashes with its
+  hasher inside the metadata transaction of each unit of an imperative operation failed no case before (in memory or
+  on PostgreSQL) and fails 2 + 8 cases in memory and 2 + 11 on PostgreSQL now.
+- **A declared id is given its owner key where the reconciliation judges it.** `StoreAuthTxn.installDeclared` mapped
+  the users to their keys before the store took the directory's exclusion and made the check against the imperative
+  accounts; the port before G3+ passed the reconciliation by name, so the mapping ran after both. A start whose
+  declaration holds an id that UTF-8 cannot encode therefore sent PostgreSQL two statements fewer before it failed
+  (the directory's lock and the read of the imperative users), and a declaration that also collided with an account
+  failed by the encoding where it was `config`. Restored on every store: the library's
+  `AccountStore.installDeclared(declared)(users)` asks for the users after the exclusion and the check (on a
+  connection it is `ImperativeAccountSql.installDeclared` with its reconciliation by name, as before), and
+  `StoreAuthTxn` gives it the mapping. The failing start sends the base's statements again, and one case of
+  `AccountsContract` on both stores holds that a declaration with both faults is `config` in either order of its
+  users: it passes on the base and failed on both stores before the change.
+- **Slice L2-3** (the installation is given the switch of the imperative accounts, `imperativeAccountsOn`) met this
+  slice in the library without a textual conflict: `ConnectionAccountStore.install`, which this slice had moved out
+  of `SharedAccountStorage`, takes the switch. `StoreAuthTxn` calls `installDeclared` and `reconcile`, which L2-3
+  did not change.

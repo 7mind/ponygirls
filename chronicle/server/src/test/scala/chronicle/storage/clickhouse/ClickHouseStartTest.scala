@@ -122,6 +122,24 @@ final class ClickHouseStartTest extends munit.FunSuite {
     assertEquals(intercept[StorageFailure](storage.start(base, _ => ())).failureClass, StorageFailureClass.Fault)
   }}
 
+  test("a store of the layout before this one, whose revisions do not hold their extent in typed columns, is refused at a start, migration-required, and nothing is written: no upgrade of it is built") { ClickHouseFixture { fixture =>
+    val storage = fixture.storage()
+    // A store that a start laid out, as the release before left one: under the number before this release's.
+    assertEquals(started(storage, base), filled)
+    val earlier = ChronicleKinds.LayoutVersion - 1
+    assert(earlier >= 2, "the layout before this one is one that a slice wrote: 2 is slice A1's")
+    storage.writing(_.put(LayoutRow.row(earlier)))
+    val before = (state(fixture), slots(fixture))
+    val lines = mutable.ListBuffer.empty[String]
+    val refusal = intercept[DomainError](storage.start(base, line => { lines += line; () }))
+    assertEquals((refusal.code, refusal.detail), ("migration-required",
+      s"this ClickHouse store is of layout $earlier, and this release reads and writes layout ${ChronicleKinds.LayoutVersion}: start the release that wrote it"))
+    assertEquals((state(fixture), slots(fixture), lines.toList), (before._1, before._2, Nil))
+    // Under this release's number the same store starts.
+    storage.writing(_.put(LayoutRow.row(ChronicleKinds.LayoutVersion)))
+    storage.start(base, _ => ())
+  }}
+
   test("a refused start sends no block: a declaration whose users or whose tokens cannot be read, a registered profile or space described otherwise, a login another user holds; the next start does all of it") { ClickHouseFixture { fixture =>
     val storage = fixture.storage()
     assertEquals(started(storage, base), filled)
@@ -255,9 +273,9 @@ final class ClickHouseStartTest extends munit.FunSuite {
     assertEquals(storage.reading(view => view.range(LoginRow.kind.page()(None, 100)).map(LoginRow.value)).toMap, passed.map(_.swap).toMap)
   }}
 
-  test("what the lifecycle does not have yet says so: the reseed and the two counts of imperative accounts") { ClickHouseFixture { fixture =>
+  test("what the lifecycle does not have yet says so: the two counts of imperative accounts") { ClickHouseFixture { fixture =>
     val storage = fixture.storage()
-    List[() => Any](() => storage.reseedClaimOrder(), () => storage.activeImperativeAccounts(), () => storage.imperativeAccountsSealedByAnotherKey("key")).foreach(member => intercept[NotBuilt](member()))
+    List[() => Any](() => storage.activeImperativeAccounts(), () => storage.imperativeAccountsSealedByAnotherKey("key")).foreach(member => intercept[NotBuilt](member()))
   }}
   test("a start refuses a user whose id or login no key of this store can hold, before it puts a row, and takes one at the bound; the owner's keys of an ingest then fit the engine's") { ClickHouseFixture { fixture =>
     val storage = fixture.storage()

@@ -4,6 +4,7 @@ import chronicle.api.*
 import java.util.UUID
 
 abstract class RebuildRetirementContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   protected def withArchive(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private def publish(archive: SessionArchive): Claim = {
     val claim=archive.claim(archive.knownProfiles,ClaimScope.Owner("a"),300).get

@@ -5,6 +5,7 @@ import java.util.UUID
 import java.nio.charset.StandardCharsets.UTF_8
 
 abstract class PassagePersistenceContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import ProblemPublicationFixtures.*
   /** Every case starts after a confirmed rebuild of owner a, made while a's archive is empty: a's claims then carry a target
     * epoch other than the default 0 and a rebuild request without members exists, also in the cases that rebuild nothing. */
