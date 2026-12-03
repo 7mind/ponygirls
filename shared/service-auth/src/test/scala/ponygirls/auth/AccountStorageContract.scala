@@ -453,6 +453,44 @@ abstract class AccountStorageContract extends munit.FunSuite {
     }
   }
 
+  test("installDeclared with the users given by name asks for them once, after the directory's exclusion and the shared check, where the reconciliation judges them: a declaration that an imperative account collides with is config and they are not asked for; without a collision their failure is the unit's and nothing is written; given, they are installed as installDeclared(declared, users) installs them; a view that states nothing of it refuses it") {
+    import AccountTransferSupport.{MovableClock, Ports, Start}
+    final class Unmappable extends RuntimeException("synthetic failure of a service's mapping of its users")
+    withStorage { storage =>
+      val settings = AccountTransferSupport.unwritten(AccountTransferSupport.vault(keys)).settings
+      val clock = new MovableClock(Start)
+      var asked = 0
+      // Given by name, the users are installed as the strict form installs them.
+      storage.transaction(_.installDeclared(declared) { asked += 1; users }).unsafeRunSync()
+      assertEquals((asked, storage.read(_.reconciled(users)).unsafeRunSync()), (1, true))
+      Ports.imperative(storage, settings, declared, clock)(_.signup("ivan", "ivan@example.test",
+        NewCredentials(SyntheticPassword, SecondFactor, Ports.code(SecondFactor, clock.now), requireTotp = false), None)) match {
+        case AccountOutcome.Completed(SignupResult.Active(_)) => ()
+        case other => fail(s"the account was not activated: $other")
+      }
+      // A declaration that claims the account's name: the shared check refuses it, and the users are not asked for.
+      val claiming = DeclaredDirectory(users :+ AccountUser("ivan", "human", "Ivan", Some("ivan-declared"), users.head.passwordHash, true, AccountOrigin.Declarative), Set.empty)
+      refused("config")(storage.transaction(_.installDeclared(claiming) { asked += 1; throw new Unmappable }))
+      assertEquals(asked, 1)
+      // Without a collision they are asked for, once, and their failure ends the unit: the fingerprints stay as they were.
+      val wider = users :+ AccountUser("bob", "human", "Bob", Some("bob"), users.head.passwordHash, true, AccountOrigin.Declarative)
+      intercept[Unmappable](storage.transaction(_.installDeclared(DeclaredDirectory(wider, Set.empty)) { asked += 1; throw new Unmappable }).unsafeRunSync())
+      assertEquals((asked, storage.read(reads => (reads.reconciled(users), reads.reconciled(wider))).unsafeRunSync()), (2, (true, false)))
+      storage.transaction(_.installDeclared(DeclaredDirectory(wider, Set.empty))(wider)).unsafeRunSync()
+      assertEquals(storage.read(reads => (reads.reconciled(users), reads.reconciled(wider))).unsafeRunSync(), (false, true))
+      // A view that wraps a store and states nothing of the operation refuses it: it must pass the call on.
+      val wrapped = storage.transaction { store =>
+        val view = new AccountStore {
+          export store.{directory, activeImperativeUsers, browser, bearer, tokens, administrator, loginReplacing, logout, revoke, imperative, indexing}
+          def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = store.installDeclared(declared, users)
+          def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = store.issue(users, session, name)
+        }
+        scala.util.Try(view.installDeclared(declared)(users)).failed.toOption.map(_.getClass.getSimpleName)
+      }.unsafeRunSync()
+      assertEquals(wrapped, Some("UnsupportedOperationException"))
+    }
+  }
+
   test("sessionEnded is told by the unit that removed the session and by no unit after it: after a sign-out by the credential, a sign-out by the secret finds no session, and a sign-in that presents it, a revocation, an installation and its sweep remove nothing of it and tell nothing; each session is told once, by the unit that removed it") {
     val told = new Told
     withEffects(AccountRules.standard.copy(installation = AccountInstallation.Sweeping), told) { (storage, _) =>

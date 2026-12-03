@@ -332,6 +332,13 @@ trait AccountStore extends AccountReads {
     * `sessionEnded` is told with the owner as the rows have it, the key. The mapping must be one to one over the
     * directory: two users under one key are refused `config` by every operation that is given them. */
   def sessions(directory: () => Vector[AccountUser], ownerKey: String => String): AccountSessions & IdentityHistory = AccountReads.unstated("sessions")
+  /** `installDeclared(declared, users)` with the users it reconciles given by name: for a boundary that derives them
+    * from its own (each under its owner key) by a mapping that can fail. `users` is asked for once, after the
+    * directory's exclusion is taken and the shared check against the imperative accounts is made, where the
+    * reconciliation judges them: a declaration that an imperative account collides with is `config` and `users` is
+    * not asked for; a failure of `users` ends the unit after the exclusion and the check, as a refusal of the
+    * reconciliation does, and nothing of the installation is written. */
+  def installDeclared(declared: DeclaredDirectory)(users: => Vector[AccountUser]): Unit = AccountReads.unstated("installDeclared")
 }
 /** The account storage as units of work, one per call.
   *
@@ -455,6 +462,7 @@ private[auth] final class ConnectionAccountStore private (c: Connection, history
       derived: Derived, clock: Clock): ImperativeAccounts = ImperativeAccountSql.accounts(c, settings, declared, sessions, history, derived, clock)
   override def reconcile(users: Vector[AccountUser]): Unit = sql.reconcile(c, users)
   def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = ImperativeAccountSql.installDeclared(c, declared)(sql.reconcile(c, users))
+  override def installDeclared(declared: DeclaredDirectory)(users: => Vector[AccountUser]): Unit = ImperativeAccountSql.installDeclared(c, declared)(sql.reconcile(c, users))
   def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin =
     sql.loginReplacing(c, users, login, password, derived, previous)
   def logout(users: Vector[AccountUser], secret: String): Unit = sql.logout(c, users, secret)
