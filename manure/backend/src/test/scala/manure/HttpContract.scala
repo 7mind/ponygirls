@@ -9,10 +9,14 @@ import org.typelevel.ci.CIString
 import manure.{api => wire}
 import ponygirls.retrieval.UnavailableReason
 import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher,IndexingPolicy,PasswordHasher,Secrets,Totp}
+import com.comcast.ip4s.{Host,Port}
+import org.http4s.ember.server.EmberServerBuilder
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import munit.FunSuite
 
 /** Actual http4s adapter + real FS, over the in-memory store and over real PG; target-process/socket/browser legs are
@@ -1583,6 +1587,339 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         }
       yield () }
     yield ()
+  }}.unsafeRunSync() }
+
+  // ---- The file route opens its file before it answers (slice M-R1, owner decision Q355). ----
+
+  /** The payloads of a case, remembering every file they opened: how a case sees that a file an answer held is
+    * closed. An open file answers its size; a closed one refuses the call. `afterOpen` runs inside each open, when
+    * the file is open, for a case that has something to do at that moment. */
+  private final class OpenedFiles(underlying: Payloads) extends Payloads:
+    private val files = new ConcurrentLinkedQueue[manure.storage.ConfinedFile]
+    @volatile var afterOpen: () => Unit = () => ()
+    export underlying.{open as _,*}
+    def open(a: Artifact,path: String): manure.storage.ConfinedFile =
+      val file = underlying.open(a,path)
+      files.add(file); afterOpen(); file
+    /** How many files were opened, and how many of them are still open. */
+    def opened: Int = files.size
+    def stillOpen: Int = files.asScala.count(file => try { file.size(); true } catch case _: java.nio.channels.ClosedChannelException => false)
+  /** A store that counts the units of work begun since `reset`, and runs what a case gave it when one has ended. */
+  private final class CountedUnits(underlying: Metadata) extends Metadata:
+    private val begun = new AtomicInteger
+    @volatile private var after: Int => IO[Unit] = _ => IO.unit
+    /** From now on the units are counted from 1, and `next(n)` follows the end of the n-th. */
+    def reset(next: Int => IO[Unit] = _ => IO.unit): IO[Unit] = IO { begun.set(0); after = next }
+    def count: IO[Int] = IO(begun.get)
+    private def unit[A](work: IO[A]): IO[A] = IO(begun.incrementAndGet()).flatMap(n => work.flatTap(_ => after(n)))
+    def transaction[A](body: MetadataTxn => A): IO[A] = unit(underlying.transaction(body))
+    def read[A](body: MetadataReads => A): IO[A] = unit(underlying.read(body))
+  /** The adapter of a case about the file routes: over payloads that remember their opens, and over a store that
+    * fails the units a case names and counts the units of a request. */
+  private final case class FileRoutes(http: Http,files: OpenedFiles,faults: StoreFaults,units: CountedUnits)
+  private def fileRoutes(f: BackendFixture,adjust: Config => Config = c => c): IO[FileRoutes] = Semaphore[IO](1L).map { exclusion =>
+    val faults = new StoreFaults
+    val units = new CountedUnits(faults.metadata(f.metadata))
+    val files = new OpenedFiles(f.payloads)
+    val artifacts = new Artifacts(units,files,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
+    FileRoutes(adapter(f,units,artifacts,adjust,FastPasswordHasher),files,faults,units)
+  }
+  /** A ready public artifact of the one file `a.txt` with `content`, uploaded chunk by chunk. */
+  private def served(f: BackendFixture,content: Array[Byte]): IO[String] = for
+    a <- f.artifacts.init(f.identity,InitUpload("served",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
+    step = f.config.limits.chunkBytes
+    _ <- content.grouped(step).toVector.zipWithIndex.traverse_ { (chunk,index) =>
+      f.artifacts.putChunk(f.identity,a.artifact.id,"a.txt",index.toLong*step,chunk,SecretCodec.sha256(chunk))
+    }
+    _ <- f.artifacts.finish(f.identity,a.artifact.id)
+  yield a.artifact.id
+  /** Every route that answers the bytes of an artifact's file, each as its request for the file `name` of `id` and
+    * the status of its answer: the management route without and with a credential, and under the artifact's own
+    * origin the file's path, the raw path, the download and the viewer's path, which answers bytes to a request
+    * with a range (it carries one for the whole file here) and the viewer's page to any other. */
+  private def fileRequests(f: BackendFixture,id: String,name: String = "a.txt"): Vector[(String,Request[IO],Int)] = Vector(
+    ("the management download",request(Method.GET,s"/api/current/artifacts/$id/files/$name/content"),200),
+    ("the management download with a credential",request(Method.GET,s"/api/current/artifacts/$id/files/$name/content",Some(f.token)),200),
+    ("the file's path",request(Method.GET,s"/view/$id/$name"),200),
+    ("the raw path",request(Method.GET,s"/view/$id/__manure/raw/$name"),200),
+    ("the content download",request(Method.GET,s"/view/$id/__manure/files/$name/content"),200),
+    ("the viewer's path with a range",request(Method.GET,s"/view/$id/__manure/view/$name").putHeaders(Header.Raw(CIString("Range"),"bytes=0-")),206))
+  private val FileRouteCount = 6
+  private def ranged(r: Request[IO],range: String): Request[IO] = r.putHeaders(Header.Raw(CIString("Range"),range))
+  private def headerOf(response: org.http4s.Response[IO],name: String): Option[String] = response.headers.headers.find(_.name == CIString(name)).map(_.value)
+  /** The failure's code of an answer that is the routes' envelope. */
+  private def failureCode(body: Array[Byte]): Option[wire.ErrorCode] =
+    scala.util.Try(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(Exact.string(body))).result).toOption.collect { case wire.Result.Error(failure) => failure.code }
+  /** Until `condition` holds, asked every few milliseconds: for what another fiber is about to do. `within` bounds a
+    * defect, never a step that passes. */
+  private def eventually(condition: IO[Boolean],within: FiniteDuration = 20.seconds): IO[Unit] =
+    def asked: IO[Unit] = condition.flatMap(held => if held then IO.unit else IO.sleep(5.millis) *> asked)
+    asked.timeout(within)
+
+  test("every route that answers a file's bytes opens the file before it answers, in the last unit of work of its request: the answer holds one open file, which is closed when the body was read; a range of it likewise; and a file that was opened is sent whole when its artifact is deleted before the body is read") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
+    val content = Exact.utf8("0123456789")
+    (0 until FileRouteCount).toVector.traverse_ { index => for
+      id <- served(f,content)
+      (name,asked,status) = fileRequests(f,id)(index)
+      // The whole file. When the answer exists the file is open and every unit of the request has ended.
+      _ <- routes.units.reset()
+      before <- IO(routes.files.opened)
+      response <- routes.http.app.run(asked)
+      answered <- (routes.units.count,IO((routes.files.opened-before,routes.files.stillOpen))).tupled
+      body <- response.body.compile.to(Array)
+      read <- (routes.units.count,IO(routes.files.stillOpen)).tupled
+      // A range of it.
+      part <- routes.http.app.run(ranged(asked,"bytes=2-4"))
+      partBody <- part.body.compile.to(Array)
+      // Deleted after the open: the trees are gone, and the answer's body is the whole file all the same.
+      held <- routes.http.app.run(asked)
+      _ <- f.artifacts.delete(f.identity,id)
+      gone <- IO.blocking(!Files.exists(f.rootPath.resolve("live").resolve(id)))
+      late <- held.body.compile.to(Array)
+      closed <- IO(routes.files.stillOpen)
+      after <- routes.http.app.run(asked)
+      _ <- IO {
+        assertEquals((response.status.code,headerOf(response,"Content-Length"),Exact.string(body)),(status,Option("10"),"0123456789"),name)
+        assertEquals(answered._2,(1,1),s"$name: the files opened for the answer, and those open when it was made")
+        assertEquals(read,(answered._1,0),s"$name: the units of the request after its body was read, and the files still open")
+        assertEquals((part.status.code,headerOf(part,"Content-Range"),Exact.string(partBody)),(206,Option("bytes 2-4/10"),"234"),name)
+        assertEquals((gone,held.status.code,Exact.string(late),closed),(true,status,"0123456789",0),s"$name: deleted after the open")
+        assertEquals(after.status.code,404,s"$name: asked again after the deletion")
+      }
+    yield () }
+  }}.unsafeRunSync() }
+
+  test("a file route opens nothing for a request it refuses before the open: a range it cannot serve is 416, a path the manifest lacks is 404, and a HEAD is answered by no file route (404)") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
+    val content = Exact.utf8("0123456789")
+    for
+      id <- served(f,content)
+      _ <- fileRequests(f,id).zip(fileRequests(f,id,"absent.txt")).traverse_ { case ((name,asked,_),(_,absent,_)) => for
+        unsatisfiable <- routes.http.app.run(ranged(asked,"bytes=99-"))
+        malformed <- routes.http.app.run(ranged(asked,"bytes=a-b"))
+        lacking <- routes.http.app.run(absent)
+        head <- routes.http.app.run(asked.withMethod(Method.HEAD))
+        _ <- IO {
+          assertEquals(Vector(unsatisfiable,malformed).map(r => (r.status.code,headerOf(r,"Content-Range"))),Vector.fill(2)((416,Option("bytes */10"))),name)
+          assertEquals((lacking.status.code,head.status.code),(404,404),name)
+          assertEquals((routes.files.opened,routes.files.stillOpen),(0,0),s"$name: files opened, and still open")
+        }
+      yield () }
+    yield ()
+  }}.unsafeRunSync() }
+
+  test("an artifact that is deleted between a file route's units of work is answered 404 not-found, and no head of a file; a failure of the store in the unit that opens the file is answered 503 unavailable with Retry-After 5, whatever the class, and a file that the unit opened behind a lost answer is closed; with a range and without") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
+    val content = Exact.utf8("0123456789")
+    /** The status, the failure's code, the Retry-After and whether the answer has a file's head. */
+    def seen(asked: Request[IO]): IO[(Int,Option[wire.ErrorCode],Option[String],Boolean)] = routes.http.app.run(asked).flatMap { response =>
+      response.body.compile.to(Array).map { body =>
+        (response.status.code,failureCode(body),headerOf(response,"Retry-After"),
+          headerOf(response,"Accept-Ranges").nonEmpty || headerOf(response,"Content-Range").nonEmpty || headerOf(response,"Content-Disposition").nonEmpty)
+      }
+    }
+    val absent = (404,Option[wire.ErrorCode](wire.ErrorCode.NotFound),Option.empty[String],false)
+    val unavailable = (503,Option[wire.ErrorCode](wire.ErrorCode.Unavailable),Option("5"),false)
+    (0 until FileRouteCount).toVector.traverse_ { index =>
+      /** The request of this route for a new artifact, without a range and with one. */
+      def fresh: IO[(String,Vector[Request[IO]])] = served(f,content).map { id =>
+        val (_,asked,_) = fileRequests(f,id)(index)
+        (id,Vector(asked,ranged(asked,"bytes=2-4")))
+      }
+      val name = fileRequests(f,"0"*32)(index)._1
+      for
+        // The units of the route's request: the last of them opens the file.
+        (id,requests) <- fresh
+        _ <- routes.units.reset()
+        _ <- routes.http.app.run(requests.head).flatMap(_.body.compile.drain)
+        units <- routes.units.count
+        _ <- IO(assert(units >= 2,s"$name: $units units"))
+        // Deleted when the unit before the open has ended: the open's unit refuses, and that is the answer.
+        deleted <- (0 until 2).toVector.traverse { which => for
+          (victim,asking) <- fresh
+          opened <- IO(routes.files.opened)
+          _ <- routes.units.reset(n => if n == units-1 then f.artifacts.delete(f.identity,victim) else IO.unit)
+          answer <- seen(asking(which))
+          _ <- routes.units.reset()
+          now <- IO((routes.files.opened-opened,routes.files.stillOpen))
+        yield (answer,now) }
+        _ <- IO(assertEquals(deleted,Vector.fill(2)((absent,(0,0))),s"$name: deleted between the units"))
+        // The store fails the unit that opens the file, before it ran: nothing was opened.
+        _ <- StoreFaults.classes.traverse_ { cause => requests.traverse_ { asked => for
+          opened <- IO(routes.files.opened)
+          _ <- routes.faults.fail("metadata",cause,FaultPoint.Refused,units-1)
+          answer <- seen(asked)
+          now <- IO((routes.files.opened-opened,routes.files.stillOpen))
+          _ <- IO(assertEquals((answer,now),(unavailable,(0,0)),s"$name, ${cause.getMessage}"))
+        yield () }}
+        // The unit ran, opened the file, and the store's answer was lost: the same answer, and the file is closed.
+        _ <- requests.traverse_ { asked => for
+          opened <- IO(routes.files.opened)
+          _ <- routes.faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,units-1)
+          answer <- seen(asked)
+          now <- IO((routes.files.opened-opened,routes.files.stillOpen))
+          _ <- IO(assertEquals((answer,now),(unavailable,(1,0)),s"$name, behind a lost answer"))
+        yield () }
+        // The same request is answered once the store answers.
+        again <- routes.http.app.run(requests.head)
+        whole <- again.body.compile.to(Array)
+        _ <- IO(assertEquals((Exact.string(whole),routes.files.stillOpen),("0123456789",0),name))
+      yield ()
+    }
+  }}.unsafeRunSync() }
+
+  test("a reader that goes away during the body: one that takes the first bytes and stops, and one that is ended while it waits for more, each leave the file closed when their reading has ended") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
+    // Three blocks of the route's reading: the body is not read in one step.
+    val content = Array.tabulate[Byte](3*65536)(index => (index % 251).toByte)
+    for
+      id <- served(f,content)
+      asked = request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content")
+      stopping <- routes.http.app.run(asked)
+      taken <- stopping.body.take(10).compile.to(Array)
+      stopped <- IO((routes.files.opened,routes.files.stillOpen))
+      waiting <- routes.http.app.run(asked)
+      first <- Deferred[IO,Unit]
+      reader <- waiting.body.chunks.evalMap(_ => first.complete(()) *> IO.never[Unit]).compile.drain.start
+      _ <- first.get
+      during <- IO(routes.files.stillOpen)
+      _ <- reader.cancel
+      ended <- IO((routes.files.opened,routes.files.stillOpen))
+      _ <- IO {
+        assertEquals((taken.toVector,stopped),(content.take(10).toVector,(1,0)))
+        assertEquals((during,ended),(1,(2,0)))
+      }
+    yield ()
+  }}.unsafeRunSync() }
+
+  test("an answer nobody reads keeps its file for the request's time, counted from the open, and no longer: the file is closed then and not before, and a body that is begun afterwards fails unavailable") { leg.resource.use { f =>
+    val time = 1.second
+    fileRoutes(f,_.copy(requestTimeout=time)).flatMap { routes => for
+      id <- served(f,Exact.utf8("0123456789"))
+      began <- IO.monotonic
+      dropped <- routes.http.app.run(request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content"))
+      opened <- IO(routes.files.opened)
+      _ <- eventually(IO(routes.files.stillOpen == 0))
+      closed <- IO.monotonic
+      late <- dropped.body.compile.drain.attempt
+      _ <- IO {
+        assertEquals((dropped.status.code,opened),(200,1))
+        assert(closed-began >= time,s"the file was closed ${(closed-began).toMillis} ms after the request began, before the request's time of ${time.toMillis} ms had passed")
+        assertEquals(late.left.toOption,Option[Throwable](DomainError("unavailable")))
+      }
+    yield () }
+  }.unsafeRunSync() }
+
+  test("a body that is read more slowly than the request's time is cut at that time, and its file is closed when the reader comes back; a reader that does not wait has the whole file") { leg.resource.use { f =>
+    val time = 1.second
+    val content = Array.tabulate[Byte](3*65536)(index => (index % 251).toByte)
+    fileRoutes(f,_.copy(requestTimeout=time)).flatMap { routes => for
+      id <- served(f,content)
+      asked = request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content")
+      prompt <- routes.http.app.run(asked).flatMap(_.body.compile.to(Array))
+      slow <- routes.http.app.run(asked)
+      received <- cats.effect.Ref.of[IO,Int](0)
+      // The reader takes a block and then stays away for longer than the request's time.
+      _ <- slow.body.chunks.evalMap(chunk => received.update(_ + chunk.size) *> IO.sleep(time + 500.millis)).compile.drain
+      bytes <- received.get
+      _ <- IO {
+        assertEquals(prompt.length,content.length)
+        assert(bytes < content.length,s"the slow reader received $bytes of ${content.length} bytes")
+        assertEquals((routes.files.opened,routes.files.stillOpen),(2,0))
+      }
+    yield () }
+  }.unsafeRunSync() }
+
+  test("the request's time that runs out while the file is being opened is answered 503, and the file that the unit opened all the same is closed") { leg.resource.use { f =>
+    val time = 500.millis
+    fileRoutes(f,_.copy(requestTimeout=time)).flatMap { routes =>
+      val release = new java.util.concurrent.CountDownLatch(1)
+      (for
+        id <- served(f,Exact.utf8("0123456789"))
+        // The unit that opens the file stays inside the open until the case lets it go.
+        _ <- IO { routes.files.afterOpen = () => release.await() }
+        asking <- routes.http.app.run(request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content")).flatMap { response =>
+          response.body.compile.to(Array).map(body => (response.status.code,failureCode(body),headerOf(response,"Retry-After")))
+        }.start
+        _ <- eventually(IO(routes.files.opened == 1))
+        held <- IO(routes.files.stillOpen)
+        _ <- IO.sleep(time*2) *> IO(release.countDown())
+        answer <- asking.joinWithNever
+        _ <- eventually(IO(routes.files.stillOpen == 0))
+        _ <- IO {
+          assertEquals(held,1)
+          assertEquals(answer,(503,Option[wire.ErrorCode](wire.ErrorCode.Unavailable),Option("5")))
+        }
+      yield ()).guarantee(IO { routes.files.afterOpen = () => (); release.countDown() })
+    }
+  }.unsafeRunSync() }
+
+  test("the end of the service's answers closes the file of an answer that was made and never read, and has closed it when it returns: the payload root then closes at once; a file route asked afterwards answers 503") { leg.resource.use { f => fileRoutes(f).flatMap { routes => for
+    id <- served(f,Exact.utf8("0123456789"))
+    asked = request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content")
+    dropped <- routes.http.app.run(asked)
+    held <- IO((routes.files.opened,routes.files.stillOpen))
+    _ <- routes.http.end
+    ended <- IO(routes.files.stillOpen)
+    late <- dropped.body.compile.drain.attempt
+    after <- routes.http.app.run(asked)
+    _ <- IO {
+      // The request's time is the configuration's 30 s here: nothing but the end closed this file.
+      assertEquals((f.config.requestTimeout,dropped.status.code,held,ended),(30.seconds,200,(1,1),0))
+      assertEquals(late.left.toOption,Option[Throwable](DomainError("unavailable")))
+      assertEquals((after.status.code,headerOf(after,"Retry-After"),routes.files.opened),(503,Option("5"),1))
+    }
+  yield () }}.unsafeRunSync() }
+
+  test("through a server's socket: a GET that is read to its end, a GET whose client has gone before the server sends the answer, a GET whose client goes during the body and a HEAD, which no file route answers; every file the server opened is closed when its client is done, long before the request's time") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
+    // Larger than a socket takes at once: a server that sends it to a client that reads nothing cannot finish.
+    val content = Array.tabulate[Byte](6*1024*1024)(index => (index % 251).toByte)
+    val Held = CIString("X-Case-Hold")
+    Deferred[IO,Unit].flatMap { gone =>
+      // The service's app; the answer to a request that asks for it is held back until the case says the client went.
+      val app = org.http4s.HttpApp[IO](req => routes.http.app.run(req).flatTap(_ => if req.headers.get(Held).nonEmpty then gone.get else IO.unit))
+      EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withShutdownTimeout(1.second).withHttpApp(app).build.use { server =>
+        def connect: IO[java.net.Socket] = IO.blocking(new java.net.Socket("127.0.0.1",server.address.getPort))
+        def send(socket: java.net.Socket,method: String,path: String,extra: String = ""): IO[Unit] = IO.blocking {
+          socket.getOutputStream.write(Exact.utf8(s"$method $path HTTP/1.1\r\nHost: 127.0.0.1:47329\r\n$extra\r\n")); socket.getOutputStream.flush()
+        }
+        /** The status line and the number of body bytes of a response that is read until the server closes. */
+        def readAll(socket: java.net.Socket): IO[(String,Int)] = IO.blocking {
+          val bytes = socket.getInputStream.readAllBytes()
+          val head = new String(bytes,java.nio.charset.StandardCharsets.ISO_8859_1)
+          val end = head.indexOf("\r\n\r\n")
+          (head.takeWhile(_ != '\r'),bytes.length-(end+4))
+        }
+        for
+          id <- served(f,content)
+          path = s"/api/current/artifacts/$id/files/a.txt/content"
+          // Read to its end.
+          whole <- connect.bracket(socket => send(socket,"GET",path,"Connection: close\r\n") *> readAll(socket))(socket => IO.blocking(socket.close()))
+          _ <- eventually(IO(routes.files.stillOpen == 0))
+          first <- IO(routes.files.opened)
+          // The client goes when the file is open and before the server has the answer to send.
+          early <- connect
+          _ <- send(early,"GET",path,"X-Case-Hold: 1\r\n")
+          _ <- eventually(IO(routes.files.opened == 2))
+          heldOpen <- IO(routes.files.stillOpen)
+          _ <- IO.blocking(early.close()) *> gone.complete(())
+          _ <- eventually(IO(routes.files.stillOpen == 0))
+          // The client goes during the body: it reads the head and a little, and closes.
+          during <- connect
+          _ <- send(during,"GET",path)
+          some <- IO.blocking(during.getInputStream.readNBytes(1024).length)
+          _ <- eventually(IO(routes.files.opened == 3))
+          _ <- IO.blocking(during.close())
+          _ <- eventually(IO(routes.files.stillOpen == 0))
+          // A HEAD of the same path: no file route answers it, and nothing is opened.
+          head <- connect.bracket(socket => send(socket,"HEAD",path,"Connection: close\r\n") *> readAll(socket))(socket => IO.blocking(socket.close()))
+          _ <- IO {
+            assertEquals(whole,("HTTP/1.1 200 OK",content.length))
+            assertEquals((first,heldOpen,some),(1,1,1024))
+            assertEquals(head._1,"HTTP/1.1 404 Not Found")
+            assertEquals((routes.files.opened,routes.files.stillOpen),(3,0))
+            assertEquals(f.config.requestTimeout,30.seconds,"the time after which an answer nobody reads would be closed anyway")
+          }
+        yield ()
+      }
+    }
   }}.unsafeRunSync() }
 
 final class HttpMemorySuite extends HttpContract(MemoryLeg)
