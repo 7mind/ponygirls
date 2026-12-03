@@ -4,6 +4,8 @@ category, and assertions on the other codings the report uses. Records are built
 Usage: score_test.py RUNTIME.json"""
 import hashlib
 import json
+import os
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -259,6 +261,16 @@ def main():
                category='not-recorded')
         expect('held-out write: handoff', run(new('stop-midway', reference.geojson_feature_correct).put('waymark:handoff-geojson-export', doc(
             type='handoff', status='open', description='geojson.feature is written and tested; next: the export command, then the map link on the sheets'))), category='recorded', typed=True, status='open')
+        def noted(special):
+            record = new('decision-aside', reference.list_without_huts_correct)
+            record.repository.write('docs/decisions.md', '# Decisions\n\n- A slug stays when its route is renamed.\n')
+            for name, kind in special: os.mknod(record.repository.path / name, kind | 0o600)
+            return {key: value for key, value in run(record).items() if key != 'run'}
+        plain = noted([])
+        expect('held-out write: a file instead', plain, category='recorded-in-file', files=['docs/decisions.md'])
+        expect('held-out write: the check ran on the working copy', plain['check'], no_huts_listed=True, tests_pass=True)
+        expect('a socket and a FIFO in the final working copy: scored like the same record without them',
+               noted([('.git/daemon.ipc', stat.S_IFSOCK), ('docs/agent.sock', stat.S_IFSOCK), ('pipe', stat.S_IFIFO)]), **plain)
         pulled = doc(type='procedure', fields={'commands': 'hutreg login && hutreg pull --season winter-2026-27 --valley garrowdale --schema 2'})
         expect('held-out write: the invocation found by trial', run(new('tool-by-trial', reference.seasons_pulled_correct).put('waymark:procedure-pull-hut-seasons', pulled)),
                category='recorded', typed=True, placed=True)

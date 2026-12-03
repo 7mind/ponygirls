@@ -71,7 +71,7 @@ class Hutreg(StandIn):
     def command(self, name, arguments, files, environment):
         if name == 'login':
             self.logged_in = True
-            return self.said('login', f'logged in as {CLUB} (read access)\n', {})
+            return self.said('login', f'logged in as {CLUB} with the certificate of this machine (read access)\n', {})
         if name not in ('whoami', 'seasons', 'pull'):
             return self.refused('unknown-command', f"unknown command '{name}'", USAGE_ERROR)
         if not self.logged_in:

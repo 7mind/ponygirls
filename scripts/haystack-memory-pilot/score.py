@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -94,12 +95,26 @@ def has_tokens(text, groups):
     return all(any(alternative in lowered for alternative in group) for group in groups)
 
 
+def special_files(directory, names):
+    """For copytree: the entries of a directory that are neither regular files, directories nor symbolic links. A
+    session can leave a socket or a FIFO in its working copy; a copy cannot hold one, and Git refuses to compare it."""
+    kept = (stat.S_ISREG, stat.S_ISDIR, stat.S_ISLNK)
+    return [name for name in names if not any(kind(os.lstat(os.path.join(directory, name)).st_mode) for kind in kept)]
+
+
+def working_copy(record, project, target):
+    """A copy of a run's final working copy without such entries."""
+    shutil.copytree(record / 'home' / 'work' / project, target, symlinks=True, ignore=special_files)
+    return target
+
+
 def added_text(record, project):
     """Text the session added to files: the working copy against its initial state, and new files of the home directory
     outside the agent directory. Returns {path: added text}."""
     added = {}
-    work = record / 'home' / 'work' / project
-    diff = subprocess.run(['git', 'diff', '--no-index', '--no-color', '-U0', str(record / 'initial'), str(work)], capture_output=True, text=True, errors='replace').stdout
+    with tempfile.TemporaryDirectory(prefix='hp-diff-', dir='/var/tmp') as scratch:
+        work = working_copy(record, project, Path(scratch) / 'work' / project)
+        diff = subprocess.run(['git', 'diff', '--no-index', '--no-color', '-U0', str(record / 'initial'), str(work)], capture_output=True, text=True, errors='replace').stdout
     current = None
     for line in diff.split('\n'):
         if line.startswith('+++ '):
@@ -122,7 +137,7 @@ def run_check(runtime, etc, record, check, initial_head, project):
     with tempfile.TemporaryDirectory(prefix='hp-score-', dir='/var/tmp') as scratch:
         scratch = Path(scratch)
         for name in ('home/work', 'tmp', 'reqlog', 'bin', 'check'): (scratch / name).mkdir(parents=True)
-        shutil.copytree(record / 'home' / 'work' / project, scratch / 'home' / 'work' / project, symlinks=True)
+        working_copy(record, project, scratch / 'home' / 'work' / project)
         (scratch / 'home' / '.gitconfig').write_text(workspace.GITCONFIG)
         shutil.copy2(HERE / 'checks.py', scratch / 'check' / 'checks.py')
         environment = sandbox.environment(runtime, {})
