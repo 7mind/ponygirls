@@ -384,7 +384,7 @@ grants the read-only `ast_grep_search` by default,
 `mcp__codegraph__codegraph_explore` only when the
 `codegraph` MCP server is configured, and Haystack's read tools
 (`mcp__haystack__get`, `mcp__haystack__search`, `mcp__haystack__retrieve`)
-only when its client is enabled; that default grant alone manages the
+only when the `haystack` MCP server is configured; that default grant alone manages the
 file), `...WorktreeRoot` (null default keeps
 the home layout; an absolute path pools writer worktrees per session as
 above; setting it manages the file),

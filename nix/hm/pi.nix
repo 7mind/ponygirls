@@ -721,10 +721,10 @@ in
         The default (least privilege) grants `ast_grep_search`, the
         read-only structural search tool this module loads, and, when a
         `codegraph` server exists in {option}`programs.mcp.servers`,
-        `mcp__codegraph__codegraph_explore`. An enabled Haystack client
-        ({option}`smind.hm.dev.llm.haystack.enable`) adds its read tools
+        `mcp__codegraph__codegraph_explore`, and, when a `haystack` server
+        exists there (the Haystack client registers it), its read tools
         `mcp__haystack__get`, `mcp__haystack__search` and
-        `mcp__haystack__retrieve` to the default. Set `[ ]` explicitly to grant
+        `mcp__haystack__retrieve`. Set `[ ]` explicitly to grant
         nothing, or a list of your own, such as `[ "mcp__codegraph__*" ]`,
         to replace the default. A non-empty list, the default included,
         manages `subagents-policy.json` declaratively (see
@@ -908,16 +908,19 @@ in
 
   config = lib.mkMerge [
     # Least-privilege generic-tool default: grant codegraph explore only when
-    # a `codegraph` MCP server is configured, and the read-only
-    # ast_grep_search tool of the ponygirls-ast-grep extension loaded below.
+    # a `codegraph` MCP server is configured, the read-only
+    # ast_grep_search tool of the ponygirls-ast-grep extension loaded below,
+    # and the three tools of Haystack that only read only when a `haystack`
+    # MCP server is configured (haystack.nix declares the same three to the
+    # model; `put` is not granted).
     # Reads only `programs.mcp.servers` (never yolo/codegraph-bootstrap state)
     # and sets only this option via mkDefault, so explicit `[]` disables it,
     # an explicit list replaces it, and no unrelated option is enabled.
-    # The Haystack client adds its read tools at the same priority (haystack.nix).
     {
       smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkDefault (
         lib.optional (config.programs.mcp.servers ? codegraph) "mcp__codegraph__codegraph_explore"
         ++ [ "ast_grep_search" ]
+        ++ lib.optionals (config.programs.mcp.servers ? haystack) [ "mcp__haystack__get" "mcp__haystack__search" "mcp__haystack__retrieve" ]
       );
     }
     (lib.mkIf cfg.enable (lib.mkMerge [
