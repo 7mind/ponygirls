@@ -22,9 +22,11 @@ import manure.storage.RootLease
   * fail a unit because another writer committed first: `unit-too-long`, `unit-too-large` and `conflict-with-writer`
   * (`ponygirls.storage.StorageFailure`), after each of which nothing of the unit exists. Any other failure of the
   * store leaves the outcome unknown, the whole unit or nothing; `outcome-unknown` is the code of a store that knows
-  * it could not tell. No caller makes a failed unit again in place: a request is answered `503` with `Retry-After`,
-  * an operation of several units is left in the state its crash window defines, a pass of the sweeper ends, a start
-  * ends with one line that carries the failure's code.
+  * it could not tell. No caller makes a failed unit again in place: a request is answered `503`, with `Retry-After`
+  * at the routes and at the sign-in route (the other routes of the account plane answer it without, as they did;
+  * a file whose second unit fails had its head answered already, and its body ends there); an operation of several
+  * units is left in the state its crash window defines, a pass of the sweeper ends, a start ends with one line that
+  * carries the failure's code.
   */
 trait Metadata:
   /** A unit of work that may write: `body` runs once, over a view that reads and writes. */
@@ -105,7 +107,8 @@ trait MetadataTxn extends MetadataReads:
     * credential ends it whatever this answers: from the end of that unit no grant the credential made is honoured,
     * removed or not, since every use of such a grant asks for the credential again. */
   def revokeCredential(user: String, token: String): Boolean
-  /** Removes the grants whose expiry is at or before `now`. In parts, as [[delete]] says. */
+  /** Removes the grants whose expiry is at or before `now`. In parts, as [[delete]] says; the caller asks again
+    * with the `now` of its first call, so that what it removes is what was due then. */
   def sweepGrants(now: Double): Boolean
 
 trait JdbcTransactions:

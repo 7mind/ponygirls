@@ -5,7 +5,7 @@ import cats.effect.{IO,Resource}
 import cats.effect.std.Semaphore
 import distage.*
 import izumi.distage.plugins.PluginDef
-import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcFailure,JdbcPoolSizing}
+import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcFailure,JdbcPoolSizing,StartFailure}
 import ponygirls.retrieval.EmbeddingClient
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import manure.storage.{ConfinedDirectory,RootLease,RootLeaseKind}
@@ -49,6 +49,11 @@ object StorageWiring:
     * (`ponygirls.storage.StorageFailure`) answers for those. Whatever the stage, the line's code is the failure's own:
     * the class's code for a classified failure (`StartFailure`). */
   def failure(error: Throwable): Boolean = error.isInstanceOf[JdbcFailure]
+  /** What becomes of a failure in a later part of an operation that stands ([[LaterParts]]), for the selected store:
+    * its classified failures and its own failure type are the store's, under the code a start's line would give
+    * them, and `write` takes the line. PostgreSQL removes everything in one unit, so nothing is ever written there. */
+  def laterParts(write: String => Unit): LaterParts = new LaterParts(
+    error => ponygirls.storage.StorageFailure.code(error).orElse(Option.when(failure(error))(StartFailure.classify(error,PartialFunction.empty).code)),write)
 
 /** Explicit plugin graph, no native classpath scanning or handwritten constructor
   * forwarding. Lifecycle resources are acquired once by Main in dependency order;
@@ -74,6 +79,7 @@ object ManurePlugin extends PluginDef:
   // The gate's kind goes with the store, as the lease's does (`StorageWiring.lease`): beside the PostgreSQL adapters
   // the single kind, both of whose sides take the one permit the process makes.
   make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
+  make[LaterParts].fromValue(StorageWiring.laterParts(line => System.err.println(line)))
   make[Artifacts]
   make[Accounts]
   make[AccountPlane].from { (metadata: Metadata,auth: Auth,accounts: Accounts,gate: ponygirls.auth.CredentialGate,hasher: PasswordHasher,clock: DomainClock,config: Config) =>

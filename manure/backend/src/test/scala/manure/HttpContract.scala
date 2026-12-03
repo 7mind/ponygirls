@@ -1491,7 +1491,7 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
     (faults,new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp)))
   }
-  test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file; nothing of a refused unit is stored") { BackendFixture.resource(postgres).use { f => failingApp(f).flatMap { (faults,h) =>
+  test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file; nothing of a refused unit is stored; a file whose head was answered ends its body with the failure of its second unit") { BackendFixture.resource(postgres).use { f => failingApp(f).flatMap { (faults,h) =>
     /** The status, the failure's code and the Retry-After of `r` when the unit `skip` units on of `port` fails. */
     def answered(port: String,skip: Int,cause: Throwable,point: FaultPoint,r: Request[IO]): IO[(Int,Option[wire.ErrorCode],Option[String])] = for
       _ <- faults.fail(port,cause,point,skip)
@@ -1524,6 +1524,17 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
         delivered <- answered("search",1,cause,FaultPoint.Refused,query)
         download <- answered("metadata",0,cause,FaultPoint.Refused,file)
         _ <- IO(assertEquals(Vector(credential,operation,writing,found,delivered,download),Vector.fill(6)(unavailable),cause.getMessage))
+        // A file's head is answered after the request's first unit of work and the file is opened in a second one,
+        // when the body is read: a failure of the store there is no status any more. The body of the 200 ends with
+        // it, and no Retry-After was sent. That is the route as it stood before the store had classes.
+        arrived <- cats.effect.Ref.of[IO,Int](0)
+        opened <- faults.fail("metadata",cause,FaultPoint.Refused,1) *> h.app.run(file).flatMap { response =>
+          response.body.chunks.evalTap(chunk => arrived.update(_ + chunk.size)).compile.drain.attempt.map { body =>
+            (response.status.code,response.headers.headers.find(_.name == CIString("Content-Length")).map(_.value),response.headers.headers.exists(_.name == CIString("Retry-After")),body.left.toOption)
+          }
+        }
+        bytes <- arrived.get
+        _ <- IO(assertEquals((opened,bytes),((200,Option(content.length.toString),false,Option[Throwable](cause)),0),cause.getMessage))
       yield () }
       refused <- f.metadata.transaction(_.sessions(None))
       // A unit that kept its work behind a lost answer is answered the same: the client cannot tell the two apart.

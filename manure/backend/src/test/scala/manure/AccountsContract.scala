@@ -543,5 +543,114 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
       assertEquals(parts,(Vector("honoured"),true,(true,(4,true),refused),(3,3),(true,(0,false)),true,(true,true,(4,true),refused)))
   }
 
+  // On the in-memory legs alone: PostgreSQL removes everything in one unit and has no later part to fail.
+  if !postgres then test("a token's revocation and a sign-out in parts: a later unit that fails, refused or behind a lost answer, leaves the credential ended and the operation answered, and is not made again in place; a grant that is left is refused, since its credential is asked; the revocation made again removes what is left, and a sign-out made again is refused") {
+    BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use { f =>
+      val faults = new StoreFaults
+      val accounts = new Accounts(faults.metadata(f.metadata),f.auth)
+      /** Six grants of the artifact made by the credential: the one-time grants, used, and their content grants. */
+      def granted(identity: Identity,id: String): IO[(Vector[String],Vector[String])] = (1 to 3).toVector.traverse { _ =>
+        f.artifacts.createGrant(identity,id).flatMap(once => f.artifacts.redeem(id,once).map(content => (once,content._1)))
+      }.map(pairs => (pairs.map(_._1),pairs.map(_._2)))
+      /** How many of the grants are stored, and what each content grant that is stored is answered with. */
+      def left(id: String,values: (Vector[String],Vector[String])): IO[(Int,Vector[String])] = f.metadata.read { tx =>
+        val content = values._2.filter(v => tx.content(SecretCodec.sha256(v)).nonEmpty)
+        (values._1.count(v => tx.oneTime(SecretCodec.sha256(v)).nonEmpty) + content.size,content)
+      }.flatMap((stored,content) => content.traverse(v => f.artifacts.contentInfo(id,Some(v),None,None).attempt.map(_.fold(code,_ => "honoured"))).map(stored -> _))
+      /** `work` with the unit `skip` units on failed at `point`: the failure it ended with, and the units it began. */
+      def failedAt[A](skip: Int,point: FaultPoint)(work: IO[A]): IO[(Option[Throwable],Int)] =
+        faults.units *> faults.fail("metadata",ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.OutcomeUnknown,None),point,skip) *>
+          work.attempt.flatMap(result => faults.disarm *> faults.units.map(begun => (result.left.toOption,begun.size)))
+      for
+        initialized <- f.artifacts.init(f.identity,InitUpload("later parts",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
+        a <- f.artifacts.finish(f.identity,initialized.artifact.id)
+        // Six grants, two a call: the unit that ends the credential removes two, the two after it the rest.
+        _ <- Vector((1,FaultPoint.Refused,4),(1,FaultPoint.AfterCommit,2),(2,FaultPoint.Refused,2),(2,FaultPoint.AfterCommit,0)).zipWithIndex.traverse_ { case ((skip,point,stored),index) => for
+          (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+          actor = Vector(ponygirls.auth.AccountJson.actor(session.credential.userId))
+          issued <- accounts.issue(session.secret,s"later-parts-$index",actor)
+          bearer <- accounts.bearer(issued.secret).map(_.get)
+          ofToken <- granted(bearer,a.id)
+          revocation <- failedAt(skip,point)(accounts.revoke(session.secret,issued.token.id,actor))
+          revoked <- (accounts.bearer(issued.secret).map(_.isEmpty),left(a.id,ofToken)).tupled
+          again <- accounts.revoke(session.secret,issued.token.id,actor).attempt
+          removed <- left(a.id,ofToken)
+          signedIn <- accounts.browser(session.secret).map(_.get)
+          ofSession <- granted(signedIn,a.id)
+          signOut <- failedAt(skip,point)(accounts.logout(session.secret))
+          ended <- (accounts.browser(session.secret).map(_.isEmpty),left(a.id,ofSession)).tupled
+          refusedAgain <- accounts.logout(session.secret).attempt.map(_.left.toOption.map(code))
+          _ <- IO {
+            val label = s"unit $skip, $point"
+            Vector("revocation" -> (revocation,revoked),"sign-out" -> (signOut,ended)).foreach { case (operation,((failure,begun),(credentialEnded,(count,answers)))) =>
+              assertEquals((failure,begun,credentialEnded,count),(Option.empty[Throwable],skip+1,true,stored),s"$operation, $label")
+              assert(answers.forall(_ == "grant-required") && (stored < 4 || answers.nonEmpty),s"$operation, $label: a grant that is left: $answers")
+            }
+            assertEquals((again.isRight,removed._1,refusedAgain),(true,0,Option("unauthorized")),label)
+          }
+        yield () }
+      yield ()
+    }.unsafeRunSync()
+  }
+
+  if !postgres then test("a later part that fails after a credential was ended: a failure of the store, of each class or of the wiring's own failure type, is discarded with one line that says the operation and the failure's code and nothing of the credential; anything else is raised, the credential ended all the same") {
+    BackendFixture.memory(MemoryChoices(dueOnly=false,part=Some(2))).use { f =>
+      val faults = new StoreFaults
+      val lines = new java.util.concurrent.ConcurrentLinkedQueue[String]
+      // The service as the wiring gives it its word on the store's failures, with the lines kept for the case.
+      val accounts = new Accounts(faults.metadata(f.metadata),f.auth,manure.plugins.StorageWiring.laterParts(line => { lines.add(line); () }))
+      val written: IO[Vector[String]] = IO { val out = lines.toArray(Array.empty[String]).toVector; lines.clear(); out }
+      def granted(identity: Identity,id: String): IO[Unit] = (1 to 3).toVector.traverse_(_ => f.artifacts.createGrant(identity,id).flatMap(f.artifacts.redeem(id,_)))
+      val signIn = SignInAdmission.run(accounts.login(_,"owner","fixture-password",None)).map(_._2)
+      def actor(session: ponygirls.auth.AccountSession) = Vector(ponygirls.auth.AccountJson.actor(session.credential.userId))
+      val stores: Vector[(Throwable,String)] = StoreFaults.classes.map(failure => (failure: Throwable) -> failure.failureClass.code) :+
+        (new ponygirls.runtime.JdbcFailure("database-unavailable",Some("08006")) -> "jdbc-08006")
+      for
+        initialized <- f.artifacts.init(f.identity,InitUpload("later lines",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
+        a <- f.artifacts.finish(f.identity,initialized.artifact.id)
+        _ <- stores.traverse_ { (cause,code) => for
+          session <- signIn
+          signedIn <- accounts.browser(session.secret).map(_.get)
+          _ <- granted(signedIn,a.id)
+          _ <- written
+          _ <- faults.fail("metadata",cause,FaultPoint.Refused,1)
+          out <- accounts.logout(session.secret).attempt
+          ended <- accounts.browser(session.secret).map(_.isEmpty)
+          said <- written
+          _ <- IO {
+            assertEquals((out.isRight,ended,said),(true,true,Vector(s"manure warning operation=sign-out later-part=failed code=$code")),code)
+            assert(!said.exists(line => line.contains(session.secret) || line.contains(session.credential.tokenId) || line.contains(session.credential.digest)),code)
+          }
+        yield () }
+        // The other two operations that end a credential say their own names.
+        session <- signIn
+        issued <- accounts.issue(session.secret,"later-lines",actor(session))
+        bearer <- accounts.bearer(issued.secret).map(_.get)
+        _ <- granted(bearer,a.id)
+        _ <- written *> faults.fail("metadata",StoreFaults.unknown,FaultPoint.Refused,1)
+        _ <- accounts.revoke(session.secret,issued.token.id,actor(session))
+        revocation <- written
+        prior <- accounts.browser(session.secret).map(_.get)
+        _ <- granted(prior,a.id)
+        _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.Refused,2)
+        replacing <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(session.secret))).map(_._2)
+        replaced <- written
+        // A failure that is not the store's is a defect: it is raised, and no line is written for it.
+        signedIn <- accounts.browser(replacing.secret).map(_.get)
+        _ <- granted(signedIn,a.id)
+        defect = new IllegalStateException("a defect in a later part")
+        _ <- faults.fail("metadata",defect,FaultPoint.Refused,1)
+        raised <- accounts.logout(replacing.secret).attempt
+        ended <- accounts.browser(replacing.secret).map(_.isEmpty)
+        silent <- written
+        _ <- IO {
+          assertEquals(revocation,Vector("manure warning operation=token-revocation later-part=failed code=outcome-unknown"))
+          assertEquals(replaced,Vector("manure warning operation=sign-in later-part=failed code=outcome-unknown"))
+          assertEquals((raised.left.toOption,ended,silent),(Option[Throwable](defect),true,Vector.empty[String]))
+        }
+      yield ()
+    }.unsafeRunSync()
+  }
+
 final class AccountsMemorySuite extends AccountsContract(false)
 final class AccountsPostgresSuite extends AccountsContract(true)

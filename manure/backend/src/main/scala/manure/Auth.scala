@@ -275,7 +275,9 @@ private[manure] object PostgresAuthReads:
   * No password is verified while a metadata transaction is open (owner decision Q266): the declared sign-in runs through
   * `derivations`, which verify between two of its transactions.
   */
-final class Accounts(metadata: Metadata,auth: Auth):
+final class Accounts(metadata: Metadata,auth: Auth,later: LaterParts):
+  /** The accounts where no wiring names its store's own failure type ([[LaterParts.classified]]). */
+  def this(metadata: Metadata,auth: Auth) = this(metadata,auth,LaterParts.classified)
   /** A declared sign-in is always checked by PBKDF2 (`Derivation.SignIn`), whatever hasher the imperative core has. */
   private val derivations = new PasswordDerivations(PasswordHasher.Pbkdf2)
   def initialize(): IO[Unit] = metadata.transaction { tx => tx.accounts.initialize(); auth.install(tx.accounts) }
@@ -312,16 +314,17 @@ final class Accounts(metadata: Metadata,auth: Auth):
       val left = result.replaced.filter(prior => tx.revokeCredential(prior.userId,prior.tokenId))
       (users.find(_.id == result.session.credential.userId).getOrElse(throw DomainError("unavailable")),result.session,left)
     }
-  }.flatMap((user,session,left) => left.traverse_(prior => remaining(true,prior.userId,prior.tokenId)).as((user,session)))
+  }.flatMap((user,session,left) => left.traverse_(prior => remaining("sign-in",true,prior.userId,prior.tokenId)).as((user,session)))
   /** The grants of a credential that a unit of work ended, where that unit's store removed a part of them and said
     * that more is left ([[MetadataTxn.revokeCredential]]): asked for again, a unit of work each, until none is left.
-    * The credential is ended whatever happens here, and none of its grants is honoured: a failure ends the asking,
-    * and what is left leaves with the grants' sweep when it expires. */
-  private def remaining(more: Boolean,user: String,token: String): IO[Unit] =
+    * The credential is ended whatever happens here, and none of its grants is honoured: a failure of the store ends
+    * the asking with one line ([[LaterParts]]), and what is left leaves with the grants' sweep when it expires; any
+    * other failure is raised. */
+  private def remaining(operation: String,more: Boolean,user: String,token: String): IO[Unit] =
     if !more then IO.unit
     else metadata.transaction(_.revokeCredential(user,token)).attempt.flatMap {
-      case Right(again) => remaining(again,user,token)
-      case Left(_) => IO.unit
+      case Right(again) => remaining(operation,again,user,token)
+      case Left(error) => later.failed(operation,error)
     }
   /** The session `secret` names among `users`, the directory the unit judges by. */
   private def session(accounts: AuthReads,users: Vector[AccountUser],secret: String): (Vector[AccountUser],AccountCredential,AccountUser) =
@@ -345,7 +348,7 @@ final class Accounts(metadata: Metadata,auth: Auth):
     Require(!auth.configuredTokens(principal.userId).exists(_.id == id), "forbidden")
     tx.accounts.revoke(users,principal,id)
     (principal.userId,tx.revokeCredential(principal.userId,id))
-  }.flatMap((user,more) => remaining(more,user,id))
+  }.flatMap((user,more) => remaining("token-revocation",more,user,id))
   /** Ends the session and removes the grants it made; whether the store left some of them to a later unit. */
   private def endSession(tx: MetadataTxn,users: Vector[AccountUser],principal: AccountCredential,secret: String): Boolean =
     tx.accounts.logout(users,secret)
@@ -353,12 +356,12 @@ final class Accounts(metadata: Metadata,auth: Auth):
   def logout(secret: String): IO[Unit] = metadata.transaction { tx =>
     val (users,principal,_) = session(tx,secret)
     (principal,endSession(tx,users,principal,secret))
-  }.flatMap((principal,more) => remaining(more,principal.userId,principal.tokenId))
+  }.flatMap((principal,more) => remaining("sign-out",more,principal.userId,principal.tokenId))
   def logoutAccount(secret: String,actor: Vector[String]): IO[Unit] = metadata.transaction { tx =>
     val (users,principal,_) = session(tx,secret)
     AccountJson.requireActor(actor,principal.userId)
     (principal,endSession(tx,users,principal,secret))
-  }.flatMap((principal,more) => remaining(more,principal.userId,principal.tokenId))
+  }.flatMap((principal,more) => remaining("sign-out",more,principal.userId,principal.tokenId))
 
 /** The account endpoints added for imperative accounts (shared `ImperativeAccountApi`), each unit of an operation in one
   * root-protected metadata transaction that commits whatever the operation returns (design D27). No password is
