@@ -14,6 +14,8 @@ let
         options.programs.mcp.servers = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
         options.programs.codex.settings = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
         options.smind.hm.dev.llm.yolo.validatedSessionVariables = lib.mkOption { type = lib.types.attrsOf lib.types.str; default = { }; };
+        options.smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; default = { }; };
+        options.smind.hm.dev.llm.assetBundles = lib.mkOption { type = lib.types.listOf lib.types.anything; default = [ ]; };
         options.systemd.user.services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
       })
       # The module's wiring is under test, not the collector build: a collector edit must not re-run this check.
@@ -127,6 +129,18 @@ assert !(checked darwinDaemon);
 assert linux.programs.mcp.servers.chronicle.url == "https://chronicle.example.net/mcp";
 assert linux.programs.mcp.servers.keep-me.command == "/bin/false";
 assert linux.programs.mcp.servers.chronicle.headers.Authorization == "Bearer \${CHRONICLE_TOKEN}";
+# MCP access brings the agents' text as the files of nix/hm/chronicle have it; collection alone brings none.
+assert linux.smind.hm.dev.llm.assetBundles == [ {
+  context = [ (builtins.readFile ../hm/chronicle/context.md) ];
+  skills.recall-sessions = builtins.readFile ../hm/chronicle/skills/recall-sessions.md;
+} ];
+assert builtins.attrNames linux.smind.hm.dev.llm.pi.mcpServerOverrides == [ "chronicle" ];
+assert linux.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.description == lib.removeSuffix "\n" (builtins.readFile ../hm/chronicle/listing.txt);
+# Pi reads the token file through the runtime-token helper; without a configured file its entry keeps the registry's placeholder.
+assert lib.hasPrefix "!printf 'Bearer %s' " linux.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.headers.Authorization;
+assert lib.hasSuffix "-runtime-token CHRONICLE_TOKEN /run/secrets/chronicle-agent)\"" linux.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.headers.Authorization;
+assert builtins.attrNames missing.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle == [ "description" ];
+assert lib.all (cfg: cfg.smind.hm.dev.llm.assetBundles == [ ] && cfg.smind.hm.dev.llm.pi.mcpServerOverrides == { }) [ collectorOnly disabled ];
 assert linux.programs.codex.settings.mcp_servers.chronicle.bearer_token_env_var == "CHRONICLE_TOKEN";
 assert linux.smind.hm.dev.llm.yolo.validatedSessionVariables.CHRONICLE_TOKEN == "/run/secrets/chronicle-agent";
 assert linux.systemd.user.services.chronicle-collector.Service.UMask == "0077";

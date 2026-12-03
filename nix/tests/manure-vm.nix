@@ -163,6 +163,10 @@ GUARDEOF
       toolsHmModule
       manureHmModule
       yoloHmModule
+      # The Manure client sets the line Pi lists its server by; Pi's module is not part of this composition.
+      ({ lib, ... }: {
+        options.smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; default = { }; };
+      })
       ({ ... }: {
         home.username = "root";
         home.homeDirectory = "/root";

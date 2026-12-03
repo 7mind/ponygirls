@@ -1,0 +1,1 @@
+Archive of earlier agent sessions (Pi, Claude Code, Codex, subagents): what was done, tried and decided, searchable by words or meaning. Use it when the user refers to earlier work, to resume a task, and before solving again what was solved before.
