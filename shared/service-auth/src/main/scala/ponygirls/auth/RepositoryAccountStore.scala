@@ -79,16 +79,16 @@ private[auth] final class RepositoryAccountStore(rows: AccountRepository, impera
     directory(None, declared)
     accounts.reconcile(users)
   }
-  override def install(imperative: Option[ImperativeSettings], declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
-    installChecked(imperative, declared, users, managed)(())
+  override def install(imperativeAccountsOn: Boolean, declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
+    installChecked(imperativeAccountsOn, declared, users, managed)(())
   /** `install` with a rule of the service on what is being installed, run in the same unit of work after the
     * shared check against imperative accounts and before the reconciliation, as `SharedAccountStorage.checked` runs
     * one: an error `check` raises refuses the installation. */
-  def installChecked(imperative: Option[ImperativeSettings], declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]])(check: => Unit): Unit = {
+  def installChecked(imperativeAccountsOn: Boolean, declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]])(check: => Unit): Unit = {
     rows.lockDirectory()
     val sweeping = rules.installation == AccountInstallation.Sweeping
     // One read of the imperative accounts: the shared check and, for a sweep, the merged directory.
-    val merged = directory(if (sweeping) imperative else None, declared)
+    val merged = ImperativeAccounts.directory(imperativeUsers, sweeping && imperativeAccountsOn, declared)
     check
     accounts.install(users, Option.when(sweeping)(users ++ merged.filter(_.origin == AccountOrigin.Imperative)), managed, true)
   }
