@@ -354,9 +354,73 @@ longest chains of all (29, 24 and 18 compactions, a model of another family) sta
 characters. Workers end before their summaries grow; failed attempts are not recorded there
 either, so this says nothing about attempts that failed for other reasons.
 
-Not changed in this work. Giving workers the parent's compaction settings is a change of
-`ponygirls-subagents` (the initialize payload and the worker's settings manager) and is the owner's
-to ask for.
+Not changed in that work; asked of the owner as Q349 and decided the same day: section 5.4.
+
+### 5.4 Workers are given the parent's compaction settings (owner's decision of 2026-12-03, Q349)
+
+The owner's answer, verbatim (option B): "As A, and the supervisor also resolves the threshold for
+the worker's model from compaction-defaults.json, so that workers on those models compact at 750k
+too." Option A was: "Workers get the parent's settings.json compaction block (reserve 100k, keep
+recent 20k, summary limit 30k tokens), passed by the supervisor when a worker starts."
+
+**What a worker is given.** At every launch of a worker process (a new agent, a reload of an
+evicted one, a restore, a gate reviewer), for the worker's model, the supervisor resolves and puts
+into the initialize payload:
+
+1. the compaction block of the parent's `settings.json` as Pi resolves it for that model:
+   `reserveTokens` and `keepRecentTokens`, and `summaryTokens` and `thinkingLevel` when set. "The
+   parent's" means the agent directory's `settings.json`, the governing session's project
+   `settings.json` when that project is trusted, and `compaction.modelOverrides` for the worker's
+   provider and model id. `enabled` is not given: a worker has no user who could compact by hand;
+2. the threshold of `compaction-defaults.json` (5.2) for the worker's model id, when the file has
+   one.
+
+Nothing of what `/compaction` set in the parent (the extension's session, project and global
+values) is given: the owner's option names `settings.json` and the defaults file. A worker loads no
+extensions, as before.
+
+**How a worker applies it.** The worker turns the threshold into a reserve with the context window
+its own session uses (the supervisor does not always know it): the threshold applies when the
+window is known and holds it with Pi's built-in reserve left (threshold ≤ window − 16384, the rule
+of 5.2), and the reserve is then window − threshold; otherwise the reserve of (1) stands. It hands
+the values to Pi through a `compaction_settings` handler (3.7) of an in-process extension, as the
+existing statistics collector is loaded. They replace what the worker's own settings give for those
+fields at every resolution, and survive every save of the worker's settings (an override applied to
+the settings manager would be dropped by the first save). A field that was not given stays as the
+worker's own settings have it.
+
+**Where the rule lives.** The defaults file now has two readers in two processes. Its format and
+the rule "which reserve a threshold gives on a window" move to one module without dependencies,
+`nix/pkg/pi-extensions/compaction-defaults.ts`, used by the compaction extension (its managed
+layer) and by `ponygirls-subagents`. A test compares that rule with the extension's resolution of
+its managed layer over a table of windows and thresholds.
+
+**Faults.** A `settings.json` whose compaction block Pi refuses, or a defaults file that cannot be
+decoded, fails the launch with the fault's text and the file's path, before a worker process
+exists; no worker is started with other settings. A worker given settings that its Pi cannot take
+(no `compaction_settings` event, a value Pi's own check refuses) refuses to initialize.
+
+**Without a source.** The supervisor reads the parent's settings through a port. A supervisor
+built without it (the extension's tests, other users of its classes) gives nothing, and the
+worker's own settings decide as before.
+
+**Consequences, stated.**
+
+- A worker on a model whose window is not larger than the parent's reserve compacts at every turn
+  boundary that leaves something to compact, as the parent itself does on such a model with the
+  same `settings.json` (Pi compacts above window − reserve). With a reserve of 100,000 that is any
+  window of 100,000 tokens or less; such a worker compacted at window − 16384 before. No worker
+  model of the stored sessions has such a window (the smallest seen compacts near 256k).
+- Workers on the other models now compact 83,616 tokens earlier than before (the parent's reserve
+  of 100,000 instead of 16,384), and those on the Anthropic 1M-window models at 750,000 instead of
+  983,616.
+- The values are resolved at each launch: a change of `settings.json` or of the defaults file
+  reaches a resident worker with its next launch, not while it runs.
+
+**Constraints from the consumer flake** (it copies the extension tree and patches it by exact
+text): `index.ts` keeps the line `import { GoverningModels } from "./src/parent-models.ts";`,
+`src/worker-launch.ts` keeps `PI_SUBAGENTS_WORKER: "1",`, and the `ParentModels` interface and
+`GoverningModels` are not changed (the consumer replaces that class).
 
 ## 6. Out of scope, named
 
