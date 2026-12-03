@@ -163,13 +163,9 @@ function failed(e: unknown): ToolText {
   return { content: [{ type: "text", text: code && !message.startsWith(code) ? `${code}: ${message}` : message }], details: {}, isError: true };
 }
 
-/**
- * A specification's fields are described once, on spawn_agent's gate. The other places that take one declare the
- * same fields without descriptions and name that place.
- */
+/** What the gate and the review of spawn_agent are for; the tool's description used to say it. */
 const GATE_DESCRIPTION = "Validation gate: every reviewer must approve the candidate the child delivers, and a revision request starts a repair round. All feedback: read_agent view reviews. Not with review";
-const GATE_FIELDS = "The fields are those of spawn_agent's gate";
-const REVIEW_DESCRIPTION = "One-shot advisory reviewers instead of a gate, without gating or automatic repairs: the reviewer fields of gate, with the same meaning. All feedback: read_agent view reviews";
+const REVIEW_DESCRIPTION = "One-shot advisory reviewers instead of a gate, without gating or automatic repairs. All feedback: read_agent view reviews";
 
 /** Publish (or clear) the bottom-left badge; a click opens /agents. */
 function publishBadge(ui: ExtensionContext["ui"] | null, views: AgentView[] | null, open: () => void): void {
@@ -429,8 +425,8 @@ export default function (pi: ExtensionAPI): void {
       promptGuidelines: [...DELEGATION_GUIDELINES.spawn_agent],
       parameters: spawnParameters<TSchema>(Type, {
         model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) }, { description: "The child's model, from the allowlist (default: yours)" })),
-        gate: Type.Optional(gateParameters<TSchema>(Type, "full", GATE_DESCRIPTION)),
-        review: Type.Optional(reviewParameters<TSchema>(Type, "fields", REVIEW_DESCRIPTION)),
+        gate: Type.Optional(gateParameters<TSchema>(Type, GATE_DESCRIPTION)),
+        review: Type.Optional(reviewParameters<TSchema>(Type, REVIEW_DESCRIPTION)),
         repo_path: Type.Optional(Type.String({
           description: "Worktree writers: absolute path of a committed Git top-level at or below your working directory, the source of the child's managed worktree; it is never edited in place. Not with repo_id or workspace_path",
         })),
@@ -479,7 +475,7 @@ export default function (pi: ExtensionAPI): void {
         mode: Type.String({ enum: [...MESSAGE_MODES] }),
         request_reply: Type.Optional(Type.Boolean()),
         reply_to: Type.Optional(Type.String({ description: "Id of the child's question this message answers (openQuestion in list_agents, messages in wait_agent)" })),
-        gate: Type.Optional(gateParameters<TSchema>(Type, "fields", `mode task only, not with model: a fresh gated run for a settled writer in a Git workspace, with its model and conversation. The reviewer panel needs open agent slots. ${GATE_FIELDS}`)),
+        gate: Type.Optional(gateParameters<TSchema>(Type, "mode task only, not with model: a fresh gated run for a settled writer in a Git workspace, with its model and conversation. The reviewer panel needs open agent slots")),
         model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) }, { description: MODEL_SWITCH })),
       }),
       executionMode: "sequential",
@@ -607,7 +603,7 @@ export default function (pi: ExtensionAPI): void {
         candidate_id: Type.Optional(Type.String({ description: "retry_review, bypass (required)" })),
         reason: Type.Optional(Type.String({ description: "bypass (required)" })),
         max_rounds: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()], { description: "set_limits (required); null: unlimited if policy allows" })),
-        gate: Type.Optional(gateParameters<TSchema>(Type, "fields", `retry_review: replaces the run's own gate. ${GATE_FIELDS}`)),
+        gate: Type.Optional(gateParameters<TSchema>(Type, "retry_review: replaces the run's own gate")),
       }),
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {

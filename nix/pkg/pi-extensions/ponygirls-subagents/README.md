@@ -649,13 +649,13 @@ each with its own timeout (default 120 s, at most 600 s); a non-zero exit
 forbids approval. `promisedOutputs` (writers only) name files the
 deliverable must contain; they are part of the reviewed candidate.
 
-The gate's fields are described once, on `spawn_agent`'s `gate`. The three
-other places that take a specification (`review` of `spawn_agent`, and `gate`
-of `send_message` and `manage_gate`) declare the same fields without their
-descriptions and name that place, so that a request carries the descriptions
-once and not four times. The fields themselves stay: a place that declared
-none got an empty object from a mid-sized model, or no argument at all
-(`scripts/tool-definition-pilot`, batch 1).
+Every place that takes a specification (`gate` and `review` of `spawn_agent`,
+`gate` of `send_message` and of `manage_gate`) declares its fields with their
+descriptions, although that repeats about 1,900 characters per place. Two
+shorter forms were tried and measured (`scripts/tool-definition-pilot`):
+declared once and referred to, a mid-sized model sent `review: {}` or left
+the argument out; declared without the field descriptions, another model put
+the thinking level inside `model`, which the gate refuses.
 
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision

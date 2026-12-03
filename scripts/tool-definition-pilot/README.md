@@ -175,6 +175,26 @@ stored runs are rescored, never run again):
    The grader reads an argument given as null as one left out, as pi does.
 7. `papers-citers`: reading the cited paper first is an acceptable first step.
 
+## Amendment 3 (2026-12-03, after batch 2 was read; before batch 3)
+
+Observation. Batch 2 ran as amended: 992 sessions and a top-up of 80 for one subject, none failed. Under the
+registered rules and coding v2 the rules hold for `claude-fable-5-2`, `claude-sonnet-5-5` and `claude-haiku-5-5`
+(for the last after the top-up of five scenarios that rule 3 does not ask for but a difference of one session
+suggested reading: 132 against 155 good sessions of 164). They do not hold for the fourth subject: rule 4 fails
+(5 refused calls more in arm B) and rule 3 asks for a top-up of two scenarios. All five refusals are one defect: the
+subject put the thinking level of a gate's reviewer inside `model` (`gate.model.thinkingLevel`), where the gate
+does not read it, in 5 of the 10 gates it wrote in arm B and in none of the 5 it wrote in arm A. Four of the five
+are gates of `send_message` and `manage_gate`, which arm B declared without field descriptions; one is the gate of
+`spawn_agent`, whose fields arm B describes, with another wording for `model` than arm A. The three Claude
+subjects wrote 23 gates for `send_message` and `manage_gate` in arm B, all of them right.
+
+Change. One correction is spent (amendment 2), so the registered fallback applies: the declaration of a gate and
+of a review returns to arm A's in every place, fields and descriptions; only the sentence that says what the
+argument is for, which arm A had in the tool's description, stays on the argument. Batch 2 is development as well.
+Arm B becomes the packages built from the commit that makes this amendment, and batch 3 runs every scenario again
+for every subject under the registered rules and coding v2. What the two shorter declarations did is kept as a
+finding, with its counts, in `docs/drafts/20261203-1430-tool-definition-size.md`.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the

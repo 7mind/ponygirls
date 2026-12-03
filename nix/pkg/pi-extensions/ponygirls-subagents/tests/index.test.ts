@@ -417,35 +417,21 @@ test("the governing model is told about gate checks and promised outputs", async
   }
 });
 
-type Described = Schema & { description?: string; type?: string; required?: string[]; minItems?: number; minimum?: number; maximum?: number };
+type Described = Schema & { description?: string };
 
-/** A schema without the descriptions of its fields, and without its own. */
-function shape(schema: Described): unknown {
-  const { description: _description, properties, items, anyOf, ...rest } = schema;
-  return {
-    ...rest,
-    ...(properties === undefined ? {} : { properties: Object.fromEntries(Object.entries(properties).map(([key, value]) => [key, shape(value)])) }),
-    ...(items === undefined ? {} : { items: shape(items) }),
-    ...(anyOf === undefined ? {} : { anyOf: anyOf.map(shape) }),
-  };
-}
-const describedFields = (schema: Described): number => (JSON.stringify(schema.properties).match(/"description":/g) ?? []).length;
-
-// Specified: a gate's fields are described once (spawn_agent); every other place that takes a specification declares
-// the same fields without their descriptions. A place that declared no fields got an empty object from a mid-sized
-// model, or no argument at all (scripts/tool-definition-pilot, batch 1).
-test("the governing send_message and manage_gate declare the spawn gate's fields, without repeating their descriptions, and children get none", async () => {
+// Specified: every place that takes a gate declares the gate's fields with their descriptions. Declared once and
+// referred to, or without the descriptions, the fields were sent empty or misplaced by some models
+// (scripts/tool-definition-pilot, batches 1 and 2).
+test("the governing send_message and manage_gate declare the spawn gate, fields and descriptions, and children get none", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-followup-schema-"));
   const { schemas, tools, handlers, ctx } = await loadExtension(agentDir);
   try {
-    const spawned = schemas.get("spawn_agent")!.properties!["gate"]! as Described;
-    assert.ok(describedFields(spawned) >= 10, "spawn_agent describes the gate's fields");
-    for (const tool of ["send_message", "manage_gate"]) {
-      const gate = schemas.get(tool)!.properties!["gate"]! as Described;
-      assert.deepEqual(shape(gate), shape(spawned), `${tool} declares another gate than spawn_agent`);
-      assert.equal(describedFields(gate), 0, `${tool} repeats descriptions of the gate's fields`);
-      assert.match(gate.description ?? "", /The fields are those of spawn_agent's gate$/, tool);
-    }
+    const fields = (tool: string): unknown => schemas.get(tool)!.properties!["gate"]!.properties;
+    assert.ok(JSON.stringify(fields("spawn_agent")).includes("Shared thinking level; required here or for every reviewer"));
+    for (const tool of ["send_message", "manage_gate"]) assert.deepEqual(fields(tool), fields("spawn_agent"), `${tool} declares another gate than spawn_agent`);
+    // What each gate is for is said on the argument, per tool.
+    assert.match((schemas.get("send_message")!.properties!["gate"]! as Described).description ?? "", /^mode task only, not with model: a fresh gated run for a settled writer/);
+    assert.match((schemas.get("manage_gate")!.properties!["gate"]! as Described).description ?? "", /^retry_review: replaces the run's own gate$/);
     assert.equal((childToolSpec<TSchema>(Type, "send_message").parameters as Schema).properties?.["gate"], undefined);
     const result = await tools.get("send_message")!("id", {
       target: "missing", mode: "note", message: "not a task", gate: { model: { provider: "p", id: "m" }, thinkingLevel: "low", prompt: "rubric" },
@@ -472,10 +458,8 @@ test("review panels and advisory dispatch are exposed by the governing schemas",
     assert.equal(spawn["review"]!.properties!["maxRounds"], undefined);
     assert.equal(spawn["review"]!.properties!["checks"], undefined);
     assert.equal(spawn["review"]!.properties!["promisedOutputs"], undefined);
-    // review declares the gate's reviewer fields and leaves their descriptions to the gate beside it.
-    const review = spawn["review"]! as Described;
-    assert.equal(describedFields(review), 0);
-    assert.match(review.description ?? "", /One-shot advisory reviewers instead of a gate, without gating or automatic repairs: the reviewer fields of gate, with the same meaning/);
+    assert.match((spawn["review"]! as Described).description ?? "", /^One-shot advisory reviewers instead of a gate, without gating or automatic repairs/);
+    assert.match((spawn["gate"]! as Described).description ?? "", /^Validation gate: every reviewer must approve the candidate the child delivers/);
   } finally {
     rmSync(agentDir, { recursive: true, force: true });
   }
