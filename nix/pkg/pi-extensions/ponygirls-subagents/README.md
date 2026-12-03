@@ -731,22 +731,19 @@ deliverable must contain; they are part of the reviewed candidate.
 The definitions of the subagent tools are long (`spawn_agent`, `send_message`
 and `manage_gate` about 2,850, 1,430 and 1,030 tokens for a Claude model) and
 repeat the gate's fields at four places. Shorter ones were compared with them
-in `scripts/tool-definition-pilot` (on four models; the three small
-descriptions on six) and are not used: with the gate declared once and
-referred to, a mid-sized model sent `review: {}`; with the fields declared
-without their descriptions, or with shortened tool descriptions, another
-model put a reviewer's thinking level inside `model`, which the gate refuses;
-with a shortened `spawn_agent` a mid-sized model wrote the arguments of a
-call with a review as invalid JSON in 4 of 8 sessions (1 of 20 with this
-text). This text has a fault of its own, counted afterwards: a small model
-wrote the arguments of a gated spawn as invalid JSON in 9 of 20 sessions with
-it and in none of 20 with the shorter ones, so `spawn_agent` is the one tool
-for which that comparison is not conclusive. Shorter texts of `list_agents`,
-`read_agent` and `close_agent` showed no fault of their own; they went back
-with the group, as that comparison's rule says, when two delegation scenarios
-came out lower in its last run. What the comparison did change here:
-`close_agent` named a default cap of 32 after the scheduler's default had
-moved to 48, and now takes the number from the scheduler.
+in `scripts/tool-definition-pilot` and are not used: with the gate declared
+once and referred to, a mid-sized model sent `review: {}`; with the fields
+declared without their descriptions, or with shortened tool descriptions,
+another model put a reviewer's thinking level inside `model`, which the gate
+refuses. For `spawn_agent` a run of its own decided, six models with both
+texts at the same time: with the shorter description a small model started a
+writer in a prepared work tree as asked in 6 of 36 sessions, against 26 and
+25 of 36 with this one, which says for each of the two paths which isolation
+it goes with. Shorter texts of `list_agents`, `read_agent` and `close_agent`
+showed no fault of their own; they went back with the group, as that
+comparison's rule says. What the comparison did change here: `close_agent`
+named a default cap of 32 after the scheduler's default had moved to 48, and
+now takes the number from the scheduler.
 
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision

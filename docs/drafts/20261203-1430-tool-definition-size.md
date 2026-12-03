@@ -9,8 +9,8 @@ models; "main" is `9ff3ffe0d`.
   tool of a session together 22,754 and 21,431. Eight tools are 4% to 35% smaller.
 - **Why not more.** Half of our declared tokens are four tools (`spawn_agent` 2,852, `cuckoo_update` 1,990,
   `send_message` 1,430, `manage_gate` 1,027). Every shorter text of them made at least one of the models it was run
-  on call the tool worse in a live comparison, so they are as main has them (for `spawn_agent` the runs point both
-  ways, see below). The first candidate was 22% smaller; the comparisons took two thirds of that back.
+  on call the tool worse in a live comparison, so they are as main has them (for `spawn_agent` a deciding run
+  settled it, see below). The first candidate was 22% smaller; the comparisons took two thirds of that back.
 - **The eight tools the request named** as over 1,000 tokens: `paper_research` (855), `bg_task` (846) and
   `decisions` (998) are now below; `cuckoo_update` (1,990), `blabber` (1,616), `send_message` (1,430),
   `cuckoo_memory` (1,415) and `manage_gate` (1,027) are not.
@@ -104,13 +104,24 @@ protocol had registered beforehand. Details and counts: `scripts/tool-definition
 | `cuckoo_update`'s description without what its guidelines also say (245 instead of 567 tokens) | `claude-sonnet-5-5` kept the record right in 44 of 96 sessions against 65 | not adopted |
 | The same description without what its parameters also say (396 tokens) | passed the reading agreed with the user, but in one scenario `claude-sonnet-5-5` entered the deliverable it starts with in 39 of 60 sessions against 54 | not adopted |
 
-**`spawn_agent` is not settled.** Counted over all kept runs after the decisions were made (exploratory, not a
-registered reading): in the scenario with a gated writer `claude-haiku-5-5` wrote the arguments as invalid JSON in 9
-of 20 sessions with main's text of `spawn_agent` and in 0 of 20 with the shorter texts; in the scenario with an
-advisory panel `claude-sonnet-5-5` did so in 1 of 20 with main's text, 0 of 12 with the first three shorter texts
-and 4 of 8 with the last. So main's text, which the registered rule returned to, has a fault of its own for the
-small model, and the shorter text was dropped on 8 sessions. Each text is worse for one model in one scenario; a
-comparison of this one tool with more sessions would have to decide (put to the user as Q364).
+**`spawn_agent`, decided by a run of its own** (the user's decision Q364; amendment 9 of the pilot: main's text
+twice and the last shorter text, four scenarios, 36 sessions each, six models, 2,592 sessions, a rule written down
+with its error rates before the run). Main's text stays: with the shorter one `gpt-6-luna` started a writer in a
+prepared work tree as asked in 6 of 36 sessions against 26 and 25, because it set `isolation` to `none` or left the
+path out. Neither of the two observations that had opened the question came back: invalid JSON was as frequent
+with either text (sonnet 12 of 36 against 14 and 6; haiku 3 of 36 against 3 and 3). What had moved was the rate
+itself, with one text, between the hours of a day (sonnet 1 of 20 earlier and 20 of 72 in this run; haiku 9 of 20 and
+6 of 72). The shorter text was better in one place: `claude-haiku-5-5` on a nested repository, 30 of 36 against 16
+and 11.
+
+**A phrase in one tool changed how another tool is called.** Looking into that moving rate, sonnet's review-panel
+scenario was run with five variants of the search hub, eight processes of 72 sessions each at the same time
+(amendment 10). The final hub against main's: 20% against 14% of sessions with invalid JSON in the `spawn_agent`
+call, not beyond chance by the registered test (p 0.10), though the final hub was the higher one in all seven pairs
+that ran together; the difference, if real, comes with the web tools' text, not with `paper_research`'s schema. The
+clear result is another: main's web text with two phrases changed to say "CSS selector" doubled that rate (30%
+against 15%, p 0.002). That variant was the planned fallback and is not used. The final text stays, by the rule
+written before the run.
 
 What this suggests, as a hypothesis from one piece of work: repetition is not idle where an argument is a nested
 object, where the call is long, or where the text decides whether and when the model calls the tool at all. The
@@ -140,7 +151,8 @@ The panel's label for a rule the assistant adopted itself stays "assistant" (dec
 Two live comparisons, each with its protocol, rules and consequences written down before the runs, every amendment
 recorded, and the graded runs kept in the repository.
 
-- **`scripts/tool-definition-pilot`**: 6,968 sessions. A session is a fresh pi session with the tools as one commit
+- **`scripts/tool-definition-pilot`**: 15,032 sessions (6,968 in the batches below, then the deciding run for
+  `spawn_agent` with 2,592, the run by processes with 2,880 and its exploratory controls with 2,592). A session is a fresh pi session with the tools as one commit
   declares them and one request a user might type; every tool call is refused and recorded, and the session ends
   with the first call of the tool the request is about. 31 requests for sixteen tools, written by a subagent that
   saw only main's declarations, plus six requests for an inbox question. Subjects: `claude-fable-5-2`,
@@ -204,5 +216,7 @@ this document only; that it changes no check was confirmed by evaluating every f
   server: its tool is the extension's `blabber`, in the table above. The tools of Linear, GitLab, Atlassian and
   Onyx are other people's and are deferred in pi.
 - **Open**, if more is wanted: the subagent tools are 6,700 tokens and the comparisons say how not to shorten
-  them, not how to. The next attempt should be one larger comparison of that group alone, with a baseline run twice
-  first to learn its noise.
+  them, not how to. What the last two runs add for any next attempt: run the arms at the same time, a baseline
+  twice, and count processes, not sessions; and expect a change in one tool's text to show in the calls of another.
+  For `spawn_agent` in particular: the shorter text helped one small model and hurt another, so a text that says for
+  each path which isolation it goes with, and is shorter elsewhere, is the candidate to try.
