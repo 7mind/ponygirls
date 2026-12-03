@@ -1264,3 +1264,29 @@ scenarios of haiku, as it does for a text that changes nothing.
 person from what an assistant writes for Cuckoo in all but 4 of 288 sessions, and the record is kept no worse by
 the combined reading. Not shown: real sessions, whose record edits hold the first person far more often than the
 pilot's (about a quarter of their strings); other models; and what the wording does to texts that quote the user.
+
+## Batch 5: the adopted wording with GPT subjects (registered 2026-12-03, before any run of it)
+
+Batches 1 to 4 had three Claude models as subjects; GPT models were left out as a third-party plan. The user then
+said that the GPT models of Pi's `openai-codex` provider may be used. The wording of batch 4 is sent to every model,
+and `gpt-6.2-sol` is the second most used model of the experimenter's governing sessions, so it is run for it too.
+In those sessions GPT models seldom write the first or second person for Cuckoo (no string in 74 `cuckoo_update`
+calls, 4 of 21 checkpoint answers), so the question here is mostly whether the wording costs them anything.
+
+**Runner.** `pilot.mjs` reads a second wire format, the Codex Responses one (the conversation as `input`, led by an
+item that declares the tools and a developer item that is the system prompt), and takes the provider from the
+environment (`PROVIDER=openai-codex API=openai-codex-responses AUTH_PATH=<Pi's credential file>`, no gateway
+extension). The checks on a request are the same; a stopped request of the gateway's format gives the hashes it gave
+before the change (`e90ea1e88c79`, `51033bb6a43b`).
+
+**Subjects and sizes.** `gpt-6.2-sol` at `medium`: arms A and AF (the frozen copies of batch 4), `tools-builtins`
+with 12 sessions per scenario and the two checkpoint cells with 12 each, 240 sessions. `gpt-6-luna` at `low`, the
+provider's smallest current model and not used in the saved sessions, as a probe at half that size, 120 sessions.
+
+**Readings and decision.** For `gpt-6.2-sol`, AF against A: the pooled reading (a count of AF not lower than A's by
+more than 10 of 96 sessions, for each of the five readings) and points 2, 3, 5 and 6 of the registered points read
+for this subject alone, where their wording names sonnet; the sessions that are not clean, by `person.mjs`. The
+adoption of batch 4 stands if the pooled reading and those points hold. If they do not, the wording is not merged
+before the user has decided with the counts of both families. `gpt-6-luna` is reported and decides nothing.
+`adoption.mjs` names its three subjects, so these readings are computed with `record-summary.mjs` and `person.mjs`
+and the margins applied by hand; the numbers are given.
