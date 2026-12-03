@@ -35,6 +35,19 @@ class TokenVisibilityTest extends munit.FunSuite {
     assertEquals(listed.size,100)
     assertEquals(listed.count(_.info.revoked),98)
   }}
+  // The order of an owner's list (row 14 of section 3 of the design of the credential store's move): the tokens that are
+  // not revoked first; among them, and among the revoked, a configured token before the issued ones; then by id. It is
+  // not the order in which the tokens were made. Before the move it was the statement's (`ORDER BY revoked,static_config
+  // DESC,id`); since the move Chronicle orders and cuts the shared account library's list, which comes by time of creation.
+  test("the list is ordered: the tokens that are not revoked first, a configured one before the issued ones, then by id, whatever the order in which they were made") { database { (c,db,auth,owner) =>
+    // Issued tokens made in another order than that of their ids, and a configured token, of the last id, made last.
+    List(3->false,2->false,5->true,1->true,4->true).foreach((n,revoked) => issued(db,n,revoked))
+    val static=configured(UUID.fromString("ffffffff-ffff-4fff-bfff-ffffffffffff"))
+    Fixtures.initialize(c.copy(staticTokens=List(static)))
+    assertEquals(auth.tokens(owner).tokens.map(token => (token.info.id,token.source,token.info.revoked)),List(
+      (static.id,TokenSource.StaticConfig,false),(new UUID(0,2),TokenSource.Issued,false),(new UUID(0,3),TokenSource.Issued,false),
+      (new UUID(0,1),TokenSource.Issued,true),(new UUID(0,4),TokenSource.Issued,true),(new UUID(0,5),TokenSource.Issued,true)))
+  }}
   test("specified: configuration rejects more than 100 static tokens per owner") {
     val c=Fixtures.config(); val t=configured(UUID.randomUUID())
     val tokens=(1 to 101).map(n => t.copy(id=new UUID(0,n.toLong))).toList

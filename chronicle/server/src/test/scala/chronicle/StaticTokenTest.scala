@@ -130,6 +130,23 @@ class StaticTokenTest extends munit.FunSuite {
     assertEquals(auth.bearer(secret).token.map(_.id),Some(t.id))
     assertEquals(listed,before)
   }}
+  // A configured token's secret is what its token file holds: 43 to 1024 characters of letters, digits and `_+/.=-`
+  // (StaticTokens), which need not be of the form of the secrets the server makes (43 characters of base64url). A
+  // presented value of either form is looked up; since the tokens moved, by the shared account library under the form
+  // Chronicle states for it (ChronicleAccounts.rules, design amendment A7), and a value of neither form is refused
+  // without a lookup, with the answer of a secret that no token has.
+  test("a configured token whose secret has the token files' form and not the form of the server's own secrets authenticates, a start keeps it, and values of neither form are refused as an unknown secret is") { started { (c,db) =>
+    val secret="synthetic.configured+secret/of=the-token-files_form-0123456789abcdefghijk"
+    assert(!ponygirls.auth.Secrets.canonical(secret))
+    val t=token("a",secret); val managed=c.copy(staticTokens=List(t)); managed.validate()
+    Fixtures.initialize(managed); val auth=new Auth(db,managed)
+    assertEquals(auth.bearer(secret).token.map(_.id),Some(t.id))
+    Fixtures.initialize(managed)
+    assertEquals(auth.bearer(secret).token.map(_.id),Some(t.id))
+    List("",secret.take(42),secret+" ",secret.replace('.','!'),"s"*1025,Wire.secret()).foreach { presented =>
+      assertEquals(intercept[DomainError](auth.bearer(presented)),DomainError("unauthorized","invalid agent credential"),s"a value of ${presented.length} characters")
+    }
+  }}
   test("R-f S10: configured OperateJobs passes one scope parser, and configuration alone grants and clears it") {
     def configured(scopes: String): Option[StaticTokenConfig] =
       Wire.parse(s"""{"id":"${UUID.randomUUID()}","userId":"a","name":"operator","scopes":$scopes,"tokenFile":"/run/token"}""").as[StaticTokenConfig](using Config.given_Decoder_StaticTokenConfig).toOption
