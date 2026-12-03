@@ -4,12 +4,17 @@
 # URL/token-file and MCP failures surface at call time.
 { config
 , lib
+, options
 , osConfig ? null
 , pkgs
 , ...
 }:
 let
   cfg = config.smind.hm.dev.llm.haystack;
+  # A composition that declares Pi's `mcpServerOverrides` (which this module has always defined) need not declare
+  # the subagents' grant. A definition of an undeclared option fails the evaluation, also under a false mkIf, so
+  # the grant is left out of `config` where its option is not declared.
+  subagentsGrantDeclared = lib.hasAttrByPath [ "smind" "hm" "dev" "llm" "pi" "subagentsAllowedTools" ] options;
   hostConfig = if osConfig == null then { } else osConfig;
   hostService = hostConfig.smind.services.haystack or { };
   hostEnabled = hostService.enable or false;
@@ -70,8 +75,9 @@ let
 
   # The CLI refuses an http: URL without --allow-http, and the URL of a host that runs the service is a loopback
   # http: one. The wrapper passes the flag for such a configured URL while that URL is the one in effect: not beside
-  # another HAYSTACK_URL or --url (cleartext to another host stays the caller's explicit choice), and not a second
-  # time (the CLI refuses a repeated option). The flag goes first, so that a literal `--` does not swallow it.
+  # a HAYSTACK_URL that is another string or beside any --url (cleartext elsewhere stays the caller's explicit
+  # choice), and not a second time (the CLI refuses a repeated option). The flag goes first, so that a literal
+  # `--` does not swallow it.
   loopbackHttpUrl = "http://(127\\.0\\.0\\.1|localhost|\\[::1])(:[0-9]+)?/?";
   allowLoopbackHttp = lib.optionalString (url != null && builtins.match loopbackHttpUrl url != null) ''
     allow_http=false
@@ -124,6 +130,12 @@ in
       description = ''
         Haystack server base URL (native Streamable HTTP at /mcp).
         Defaults to the NixOS service loopback URL when enabled there.
+        For a value spelled `http://127.0.0.1`, `http://localhost` or
+        `http://[::1]` (lower case, with or without a port) the generated
+        `haystack` wrapper passes `--allow-http`, which the CLI requires for
+        an `http:` URL. An explicit `--url` or a runtime `HAYSTACK_URL` that
+        is not this string gets no flag from the wrapper: the caller passes
+        `--allow-http` as before.
       '';
     };
     tokenFile = lib.mkOption {
@@ -161,7 +173,7 @@ in
     };
   };
 
-  config = lib.mkMerge [
+  config = lib.mkMerge ([
     {
       # Auto-enable only when fully resolvable; never half-wire. Explicit
       # enable=true with partial config fails loudly via the assertions below.
@@ -223,9 +235,6 @@ in
       })
     ];
 
-    # Joins the default of pi.nix (same priority); an explicit list replaces both.
-    smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkDefault (map (tool: "mcp__haystack__${tool}") readTools);
-
     # Exact-byte-validated credential transport (fail-closed launches).
     smind.hm.dev.llm.yolo.validatedSessionVariables = {
       HAYSTACK_TOKEN = if tokenFile == null then "" else toString tokenFile;
@@ -246,5 +255,8 @@ in
       }
     ];
   })
-  ];
+  ] ++ lib.optional subagentsGrantDeclared (lib.mkIf cfg.enable {
+    # Joins the default of pi.nix (same priority); an explicit list replaces both.
+    smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkDefault (map (tool: "mcp__haystack__${tool}") readTools);
+  }));
 }

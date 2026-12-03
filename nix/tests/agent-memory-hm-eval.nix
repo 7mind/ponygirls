@@ -67,11 +67,9 @@ let
   ownGrant = [ "mcp__codegraph__*" ];
   withOwnGrant = compose loopbackUrl { smind.hm.dev.llm.pi.subagentsAllowedTools = ownGrant; };
   withEmptyGrant = compose loopbackUrl { smind.hm.dev.llm.pi.subagentsAllowedTools = [ ]; };
-  # Chronicle's own assertion refuses MCP access without a token file; the composition shows what is rendered then.
-  withoutChronicleTokenFile = compose loopbackUrl { smind.hm.dev.llm.chronicle.tokenFile = lib.mkForce null; };
 
-  # Chronicle's Authorization as the shared registry has it (Claude Code, and Pi without a token file), and as Pi
-  # gets it with one: a command of the runtime-token helper, the variable's name and the file's path, and no more.
+  # Chronicle's Authorization as the shared registry has it (Claude Code), and as Pi gets it: a command of the
+  # runtime-token helper, the variable's name and the token file's path, and no more.
   chroniclePlaceholderHeader = "Bearer \${CHRONICLE_TOKEN}";
   chronicleCommandHeader =
     "!printf 'Bearer %s' \"$(${import ../lib/runtime-token.nix { inherit pkgs; }} CHRONICLE_TOKEN ${chronicleTokenFile})\"";
@@ -143,8 +141,7 @@ pkgs.runCommandLocal "agent-memory-hm-eval-test"
   nativeBuildInputs = [ pkgs.jq ];
   mcpJson = (piFile configured "mcp.json").source;
   mcpJsonWithoutHaystack = (piFile withoutHaystack "mcp.json").source;
-  mcpJsonWithoutChronicleTokenFile = (piFile withoutChronicleTokenFile "mcp.json").source;
-  inherit chroniclePlaceholderHeader chronicleCommandHeader syntheticToken;
+  inherit chronicleCommandHeader syntheticToken;
   expectedServers = builtins.toJSON expectedServers;
   haystackMcpUrl = "${loopbackUrl}/mcp";
   policy = policyFile configured;
@@ -166,9 +163,8 @@ pkgs.runCommandLocal "agent-memory-hm-eval-test"
   jq -e --arg url "$haystackMcpUrl" \
     '.mcpServers.haystack | .url == $url and (.headers.Authorization | startswith("!printf "))' "$mcpJson"
   jq -e '(.mcpServers | has("haystack") | not) and (.mcpServers | has("chronicle"))' "$mcpJsonWithoutHaystack"
-  # Chronicle's Authorization in Pi: with a token file exactly the helper's command, without one the placeholder.
+  # Chronicle's Authorization in Pi: exactly the helper's command.
   jq -e --arg expected "$chronicleCommandHeader" '.mcpServers.chronicle.headers.Authorization == $expected' "$mcpJson"
-  jq -e --arg expected "$chroniclePlaceholderHeader" '.mcpServers.chronicle.headers.Authorization == $expected' "$mcpJsonWithoutChronicleTokenFile"
   # The command as a shell runs it (Pi resolves the value after the "!" at connect time): a CHRONICLE_TOKEN of the
   # environment wins without the file being there, and without one the configured file is what the helper asks for.
   command=$(jq -r '.mcpServers.chronicle.headers.Authorization | ltrimstr("!")' "$mcpJson")

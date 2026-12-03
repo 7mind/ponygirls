@@ -34,8 +34,10 @@ haystack get corporate-activity:example --json
   The `haystack` wrapper that the Home Manager client module generates passes
   the flag by itself when the module's URL is spelled `http://127.0.0.1`,
   `http://localhost` or `http://[::1]` (lower case, with or without a port; no
-  other spelling of a loopback origin) and that URL is the one in effect: not
-  beside another `HAYSTACK_URL` or `--url`, and not when the flag is given.
+  other spelling of a loopback origin) and that URL is the one in effect. An
+  explicit `--url` (whatever its value) or a runtime `HAYSTACK_URL` that is
+  not the configured string gets no flag from the wrapper, so the caller
+  passes `--allow-http` as before; a flag the caller gives is not doubled.
 - Data commands select bearer if nonempty `HAYSTACK_TOKEN` or
   `HAYSTACK_TOKEN_FILE`/`--token-file` is configured, otherwise the origin's
   password session. `--auth token|session` selects explicitly. In bearer mode,

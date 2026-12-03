@@ -674,9 +674,15 @@
             '';
           haystack-hm-eval =
             let
-              evalHaystackHm = sys: tokenFile: osConfig: (nixpkgs.lib.evalModules {
+              # The option of Pi's module that the client's grant of read tools to subagents goes to. A composition
+              # may declare Pi's `mcpServerOverrides` alone, as before the grant existed.
+              grantOption = { lib, ... }: {
+                options.smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
+              };
+              evalHaystackHm = evalHaystackHmWith [ grantOption ];
+              evalHaystackHmWith = harnessOptions: sys: tokenFile: osConfig: (nixpkgs.lib.evalModules {
                 specialArgs = { pkgs = import nixpkgs { system = sys; }; inherit osConfig; };
-                modules = [
+                modules = harnessOptions ++ [
                   self.homeManagerModules.haystack
                   ({ lib, ... }: {
                     options.assertions = lib.mkOption {
@@ -691,7 +697,6 @@
                     options.smind.hm.dev.llm.enable = lib.mkOption { type = lib.types.bool; default = false; };
                     options.smind.hm.dev.llm.yolo.validatedSessionVariables = lib.mkOption { type = lib.types.attrsOf lib.types.str; default = { }; };
                     options.smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; default = { }; };
-                    options.smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
                     options.smind.hm.dev.llm.assetBundles = lib.mkOption { type = lib.types.listOf lib.types.anything; default = [ ]; };
                     options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; default = [ ]; };
                     options.home.username = lib.mkOption { type = lib.types.str; default = "alice"; };
@@ -714,6 +719,11 @@
               runtimeMod = evalHaystackHm "x86_64-linux" null null;
               darwinMod = evalHaystackHm "aarch64-darwin" "/run/secrets/haystack-token" null;
               disabledMod = linuxMod.extendModules {
+                modules = [ { smind.hm.dev.llm.haystack.enable = nixpkgs.lib.mkForce false; } ];
+              };
+              # Without the grant's option declared, enabled and disabled.
+              ungrantedMod = evalHaystackHmWith [ ] "x86_64-linux" "/run/secrets/haystack-token" null;
+              ungrantedDisabledMod = ungrantedMod.extendModules {
                 modules = [ { smind.hm.dev.llm.haystack.enable = nixpkgs.lib.mkForce false; } ];
               };
               linuxCfg = linuxMod.config.smind.hm.dev.llm.haystack;
@@ -798,6 +808,14 @@
             assert disabledMod.config.smind.hm.dev.llm.assetBundles == [ ];
             assert disabledMod.config.smind.hm.dev.llm.pi.mcpServerOverrides == { };
             assert disabledMod.config.smind.hm.dev.llm.pi.subagentsAllowedTools == [ ];
+            # A composition that does not declare the grant's option evaluates as it did before the grant: the
+            # assertions hold, the registry entry and Pi's overrides are those of the composition that declares it.
+            assert !(ungrantedMod.options.smind.hm.dev.llm.pi ? subagentsAllowedTools);
+            assert nixpkgs.lib.all (module: nixpkgs.lib.all (a: a.assertion) module.config.assertions) [ ungrantedMod ungrantedDisabledMod ];
+            assert ungrantedMod.config.programs.mcp.servers == linuxMod.config.programs.mcp.servers;
+            assert ungrantedMod.config.smind.hm.dev.llm.pi.mcpServerOverrides == linuxMod.config.smind.hm.dev.llm.pi.mcpServerOverrides;
+            assert ungrantedMod.config.smind.hm.dev.llm.assetBundles == linuxMod.config.smind.hm.dev.llm.assetBundles;
+            assert ungrantedDisabledMod.config.programs.mcp.servers == disabledMod.config.programs.mcp.servers;
             assert !(disabledMod.config.programs.mcp.servers ? haystack);
             # Mapped account resolves everything from osConfig.
             assert mappedCfg.enable == true;
@@ -824,7 +842,6 @@
                     options.smind.hm.dev.llm.enable = lib.mkOption { type = lib.types.bool; default = false; };
                     options.smind.hm.dev.llm.yolo.validatedSessionVariables = lib.mkOption { type = lib.types.attrsOf lib.types.str; default = { }; };
                     options.smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; default = { }; };
-                    options.smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
                     options.smind.hm.dev.llm.assetBundles = lib.mkOption { type = lib.types.listOf lib.types.anything; default = [ ]; };
                     options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; default = [ ]; };
                     options.home.username = lib.mkOption { type = lib.types.str; default = "alice"; };

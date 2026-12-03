@@ -9,11 +9,16 @@
 # is evaluated by Nix; CLI resolution stays lazy for help and public fetches.
 { config
 , lib
+, options
 , pkgs
 , ...
 }:
 let
   cfg = config.smind.hm.dev.llm.manure;
+  # Pi's module (pi.nix) is not part of every composition of this client. A definition of an undeclared option
+  # fails the evaluation, also under a false mkIf, so the line for Pi is left out of `config` where Pi's option
+  # is not declared.
+  piOverridesDeclared = lib.hasAttrByPath [ "smind" "hm" "dev" "llm" "pi" "mcpServerOverrides" ] options;
   llmEnabled = config.smind.hm.dev.llm.enable or false;
 
   # Client-agent SKILL, picked up automatically once it lands
@@ -105,7 +110,7 @@ in
     };
   };
 
-  config = lib.mkMerge [
+  config = lib.mkMerge ([
     {
       # A configured URL permits runtime-only credentials.
       smind.hm.dev.llm.manure.enable = lib.mkDefault (
@@ -130,9 +135,6 @@ in
           command = "${manureClient}/bin/manure-mcp";
           env = mcpEnv;
         };
-
-      # The line Pi lists the server by: the stdio server sends no `instructions` to take one from.
-      smind.hm.dev.llm.pi.mcpServerOverrides.manure.description = lib.removeSuffix "\n" (builtins.readFile ./manure/listing.txt);
 
       # The CLI ships in the same package.
       home.packages = [ manureClient ];
@@ -169,5 +171,8 @@ in
         })
       ];
     })
-  ];
+  ] ++ lib.optional piOverridesDeclared (lib.mkIf cfg.enable {
+    # The line Pi lists the server by: the stdio server sends no `instructions` to take one from.
+    smind.hm.dev.llm.pi.mcpServerOverrides.manure.description = lib.removeSuffix "\n" (builtins.readFile ./manure/listing.txt);
+  }));
 }
