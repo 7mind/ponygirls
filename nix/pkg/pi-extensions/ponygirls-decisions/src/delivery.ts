@@ -1,5 +1,6 @@
 import type { Decision, QuestionStatus } from "./store.ts";
 import { CONTEXT_TYPE } from "./context.ts";
+import { currentSessionFirst } from "./order.ts";
 
 export const INDEX_ROW_LIMIT = 5;
 export const CHANGE_LIMIT = 5;
@@ -138,6 +139,8 @@ export function indexMessage(questions: readonly Decision[], sessionId: string, 
       (q.sessionId !== sessionId || q.status === "pending");
   });
   if (changed.length === 0) return null;
+  const compareSession = currentSessionFirst(sessionId);
+  changed.sort((a, b) => compareSession(a, b) || pendingFirst(a, b));
   const records: DecisionVersion[] = [];
   const lines: string[] = [];
   if (!history.initialized) {
@@ -148,18 +151,17 @@ export function indexMessage(questions: readonly Decision[], sessionId: string, 
       { label: "Dismissed in other sessions", status: "dismissed", own: false },
     ];
     for (const group of groups) {
-      const all = changed.filter(q => q.status === group.status && (q.sessionId === sessionId) === group.own).sort(pendingFirst);
+      const all = changed.filter(q => q.status === group.status && (q.sessionId === sessionId) === group.own);
       if (all.length === 0) continue;
       const shown = all.slice(0, INDEX_ROW_LIMIT);
       records.push(...shown);
       lines.push(`${group.label}: ${shown.map(q => q.id).join(", ")}${all.length > shown.length ? ` (+${all.length - shown.length} more)` : ""}`);
     }
   } else {
-    const ordered = changed.sort(pendingFirst);
-    const shown = ordered.slice(0, CHANGE_LIMIT);
+    const shown = changed.slice(0, CHANGE_LIMIT);
     records.push(...shown);
     for (const q of shown) lines.push(`${q.id}: ${changeText(q, history.versions.get(q.id))} (revision ${q.revision}; origin: ${q.sessionId === sessionId ? "current session" : "other session"})`);
-    if (ordered.length > shown.length) lines.push(`+${ordered.length - shown.length} more changes; use decisions list/get.`);
+    if (changed.length > shown.length) lines.push(`+${changed.length - shown.length} more changes; use decisions list/get.`);
   }
   if (records.length === 0) return null;
   return {

@@ -225,7 +225,9 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
       val eligibility=ChronicleIndexing.read(c,db.indexingDefaultEnabled,id)
       id -> QueueSnapshot.Owner(id,enabled,profile,epoch,eligibility.enabled,eligibility.epoch)
     }.toMap
-    QueueSnapshot(now,rows,owners)
+    // The claim's statements ask the owners by `ORDER BY t.owner`, in the collation of the database: C in the lanes'
+    // database (`initdb --no-locale`), where text orders by its bytes, which is the order of its code points.
+    QueueSnapshot(now,rows,owners,TextOrder.codePoints)
   }
   def targetEpoch(owner: String,epoch: Long): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_owner_targets SET epoch=? WHERE owner=?",epoch,owner); () }
   def indexing(owner: String,allowed: Boolean,epoch: Long): Unit = db.transaction { c =>

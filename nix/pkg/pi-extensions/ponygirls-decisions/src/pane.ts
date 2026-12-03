@@ -13,6 +13,7 @@ export type RetainedAnswers = Map<string, { revision: number; text: string }>;
 export interface DecisionsPaneCallbacks {
   tui: TUI;
   retainedAnswers: RetainedAnswers;
+  /** All questions in inbox order, including answered and dismissed ones. */
   load(): Decision[];
   /** Must throw on a stale revision or failed save; the pane retains the draft. */
   resolve(decision: Decision, status: "answered" | "dismissed" | "pending", answer: string | null): void;

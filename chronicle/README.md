@@ -353,6 +353,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     more, which answers a number, and refused beyond a hundred. The count and the row are of one head: between two
     engines the second of two reports that would each make an owner's hundredth collector is refused for the other
     writer and, made again, finds a hundred. No other unit writes the row; Activity reads it in the unit of its read.
+    An owner's collectors are answered in the order of their ids' bytes, as PostgreSQL's `ORDER BY collector_id`
+    answers them under the C collation: the rows are put in that order in the process, because the order of their
+    keys is another one for an id that holds a `/` or a `%` or is empty (a key writes those escaped; the port's
+    caller admits none of them in an id).
   - **`ActivityIndex`** (`ClickHouseActivity`). Activity keeps no rows of its own on this store: a read is one unit
     that only reads, of one state, over rows that the units of what it shows write already. An owner's collectors
     (`ch.collector`: the unit of a newer report); its sources with their heads (`ch.srcby`: the ingest that makes a
@@ -373,6 +377,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     which a start of any deployment put, read in the read's unit. Whether this deployment executes that profile is
     asked of its catalog by the job list and the summary, which are `unavailable` otherwise, and not by the
     claim-order reads, which show such an owner's jobs as `ProfileNotRun` without a rank, as PostgreSQL's do.
+    The ranks of today's order (`ahead`, `largeAhead`) are counted owner by owner in the order in which this
+    store's claim asks the owners, the UTF-8 bytes of their ids (`Claims.textOrder`): the evaluation takes the
+    order of owners from the store that read the queue out (`QueueSnapshot.ownerOrder`; the in-memory archive's is
+    Scala's order of strings, its own).
     **Left** (slice A4c): statements that filter, sort and page on the server, which the design's 2.4 and 5.2 name,
     for Activity's reads and for the hints that read the same rows. A read is
     judged at the instant of the clock it is given, as PostgreSQL's. A source that its owner's prefix does not list
@@ -389,7 +397,14 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     a scope and under a collector: each job's collector, profile and last failure's code, and of its own revision's
     description what the archive offers of a head's. A value whose fold begins with the prefix's is a candidate;
     those of 1 to 512 bytes are returned, by their folds and then by themselves, and a read tells that it left one
-    out for its size. Only an enabled user is answered. Of `ExpressionHintsContract`'s eleven cases seven run on
+    out for its size. Only an enabled user is answered. **A hint's own statements end after 5 seconds**, whatever
+    else bounds the read, as PostgreSQL's hint store ends each of its statements (`statement_timeout`): they are
+    the pages of the reader's heads and of its jobs, which travel with the bound of an admitted read's statement
+    (`StorageLimits.admittedStatement`), and a read whose statement the server ended fails `DeadlineExceeded`, the
+    class of PostgreSQL's cancelled statement. The engine's reads of the same unit (the reader's row, the
+    collectors' range, the revisions' rows by key) have no bound of their own and keep the engine's bound of every
+    statement, 20 seconds, after which the read fails `Unavailable`, as the source's two statements of Find and of
+    the context do ("What is not built"). Of `ExpressionHintsContract`'s eleven cases seven run on
     this store; one waits for the tags of a published generation (A3) and three for sharing or a purge (A5).
   - **`ClaimedMessages`** (`StagedMessages`): what a claim reads of its revision's messages, each read a unit of its
     own, with `StoredMessages`' batches and bounds; `stale-claim` once the revision's segments are gone. A claim hands
@@ -457,8 +472,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 
   The members of the two ports that later slices build raise `NotBuilt` (`UnbuiltPorts`).
 
-**What an operation costs** (statements on the engine's wire, held by `ClickHouseStartTest`, `ClickHouseIngestTest`,
-`ClickHouseSessionReadsTest` and, for a claim and the operations of a claimed job, `ClickHouseJobCostsTest`; a unit
+**What an operation costs** (statements on the engine's wire, each row held by one of the seven suites that
+"Tests." below names for it: `ClickHouseStartTest`, `ClickHouseIngestTest`, `ClickHouseSessionReadsTest`,
+`ClickHouseFindTest`, `ClickHouseJobCostsTest` for a claim and the operations of a claimed job,
+`ClickHouseCollectorsTest` and `ClickHouseActivityTest`; a unit
 that only reads is its opening read and its reads, a unit that writes adds
 its block and the block's read-back when it put a row). The times are of one run each on the suites' owned server,
 on a shared host whose 1-minute load was 33 to 37: they show the order and no more.
@@ -534,10 +551,17 @@ owner of about 150,000 jobs, at every read; fewer under load, and for the claim-
 unfinished queue is read too. What a read evaluates in the process after its last statement has no bound, and the
 claim-order reads grow faster than the rows (`claimOrderSummary` 97 s at 100,000 jobs): `MemoryActivityQueue` looks
 through the whole queue for what holds up each of the viewer's jobs. A hint of a field of the job list or of the
-collectors reads the same rows, at every keystroke. Statements that filter, sort and page on the server, for an
-Activity page, for `claimOrderSummary` and for those hints, are what removes this. They are a slice of their own,
-**A4c**, which has to be merged before a configuration can select this store: until then Activity stops answering in
-time for an owner of somewhere between 10,000 and 20,000 jobs, and fails for one of about 150,000.
+collectors reads the same rows, at every keystroke. **The heap has no bound at all.** A read keeps every row it
+read until it answers: the row of every revision that a job or a head of the owner is of, with its envelope
+parsed. The 100,000 jobs measured here, with small envelopes, are 175 MB of answers a read; a revision's row is
+bounded only at 11 MB (`StorageLimits.rowBytes`), so a few hundred revisions with envelopes of megabytes are
+gigabytes, long before the unit's duration ends the read; and nothing ends an earlier hint's read when the next
+keystroke starts another. That is the heap of the server's process, which every user of it shares. Statements
+that filter, sort and page on the server, for an Activity page, for `claimOrderSummary` and for those hints, are
+what removes the time and the rows; with them belong what one read may hold (a budget of bytes of rows, refused
+beyond it) and what becomes of concurrent hint reads. They are a slice of their own, **A4c**, which has to be
+merged before a configuration can select this store: until then Activity stops answering in time for an owner of
+somewhere between 10,000 and 20,000 jobs, and fails for one of about 150,000.
 
 **What one queue carries.** The units of a claimed job, one after another on one engine (`ClickHouseJobCostsTest`,
 24 of each on the suites' owned server; the host's 1-minute load 71 to 96 during the run; median, and the 90th
@@ -653,9 +677,19 @@ epoch than 0; the owner's retry, bulk retry and rebuild (A5), so a job's retry e
 for a rebuild, and a rebuild's run would still take another run's accepted work by reference; in the reuse of
 accepted work the published lineage's precedence, and what discarded embedding parts undo of a staged publication
 (A3); a publication's resume hint, which this store never has (it has no last phase: the port's sentence).
-Publications, generations, the chunks and passages of a session and the maintenance (A3); Activity's reads and the
+Publications, generations, the chunks and passages of a session and the maintenance (A3); in Activity's job rows
+the revision that a source has published (`SessionInfo.indexedRevision`, which `ClickHouseActivity.corpus` leaves
+None: PostgreSQL and the in-memory reference show the revision of the source's published generation while its
+owner's indexing is on; built once A3 is merged, with a contract case that reads it of a job row after a
+publication, on the three stores, since no case reads it today); Activity's reads and the
 hints of the job list and of the collectors as statements on the server (A4c, before a configuration may select this
-store: above); an index for Find, which is one scan of the revision's folds that the server ends after 5 seconds: by
+store: above), and with them, also A4c's: what one read may keep in the heap (today every row it read until it
+answers: 175 MB of answers at 100,000 jobs with small envelopes, a revision's row bounded only at 11 MB; to be a
+budget of bytes of rows, refused beyond it), what becomes of a hint's read when the next keystroke starts another
+(today nothing ends the earlier one), and the 5 seconds for every statement of a hint (today only its own
+statements have them: the engine's reads of a hint, which are the reader's row, the collectors' range and the
+revisions' rows by key, take no bound of their own and keep the engine's 20 seconds; A4c replaces them by
+statements of its own); an index for Find, which is one scan of the revision's folds that the server ends after 5 seconds: by
 the design's figures (5.2: about 1 ms a MiB of folded text above a floor of 13 ms; Q-C8: 0.5 to 1 s a GiB on four
 threads, 2 s a GiB read by one) a session of more than 2.5 to 10 GiB of folded text answers `deadline` to every
 Find, and the harness's session of 8 GiB and 2,000,000 messages takes 4 to 8 s. No session of that size was
@@ -677,25 +711,115 @@ imperative account, and the indexing epoch never advances: nothing switches an o
 `ClickHouseSuites`); they are in no other lane, and a case fails without the runner's server. The contract suites
 take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
-accounts, Find, the context of a message) and is a case of the backends that have them; this store has the content, so its legs run, with the
-assertions of the other two legs: 1 of the 8 cases of `AccessEpochsContract` and 1 of the 9 of
-`ArchiveLifecycleContract`, 5 of the 10 of `ArchiveContract` (those of an ingest alone), 3 of the 34 of
-`SessionReadsContract`, both of `SessionReadsBoundaryContract` and 2 of the 19 of `StoreFailureContract` (a start
-that its store fails; the bound of the repeats); the others arrange a claim, a publication, a share or a search.
+accounts, Find, the context of a message) and is a case of the backends that have them. This store has the content,
+the jobs, Find and the context of a message, so the contracts of the first table have a leg here, which runs their
+cases of those parts with the assertions of the other two legs. A registration that waits needs publications (A3:
+its case publishes, or drives a worker, whose job begins with a publication's parent) or the account plane (A5:
+sharing, an owner's indexing choice, a purge, a retry, a rebuild). A row's numbers need not add up: a registration
+that is written over several values is several cases, and a PostgreSQL leg may have cases of its own. A number
+written as a sum is of a contract that has two legs on that store.
+
+| Contract | In memory | PostgreSQL | ClickHouse | Registrations that wait on ClickHouse, by the part they wait for |
+|---|---|---|---|---|
+| `AccessEpochsContract` | 8 | 8 | 1 | 7: Accounts 5, Publications 5 |
+| `ActivityClaimOrderContract` | 18 | 19 | 14 | 4: Accounts 4 |
+| `ActivityContract` | 20 | 21 | 20 | none |
+| `AnnotationAttemptsContract` | 6 | 7 | 5 | 1: Accounts 1, Publications 1 |
+| `ArchiveContract` | 10 | 10 | 6 | 4: Publications 4 |
+| `ArchiveLifecycleContract` | 11 | 11 | 4 | 7: Accounts 4, Publications 4 |
+| `ClaimOrderColumnsContract` | 8+8 | 15 | 2+2 | 6: Accounts 6 |
+| `ClaimOrderLaneContract` | 4 | 7 | 2 | 2: Accounts 1, Publications 1 |
+| `ClaimOrderLargeContract` | 5 | 5 | 1 | 4: Publications 4 |
+| `ClaimOrderQueueContract` | 7 | 7 | 4 | 3: Accounts 2, Publications 2 |
+| `ClaimOrderRerunContract` | 5 | 6 | 1 | 4: Accounts 2, Publications 3 |
+| `ClaimRuleContract` | 6 | 6 | 4 | 2: Accounts 2 |
+| `CollectorProgressContract` | 2 | 3 | 2 | none |
+| `ExpressionHintsContract` | 11 | 12 | 7 | 4: Accounts 3, Publications 1 |
+| `IndexCheckpointsContract` | 6 | 6 | 3 | 3: Accounts 1, Publications 3 |
+| `JobHoldsContract` | 34 | 34 | 31 | 3: Accounts 3 |
+| `MessageContextContract` | 15 | 16 | 12 | 3: Accounts 2, Publications 1 |
+| `SessionMessageSearchContract` | 15 | 20 | 9 | 6: Accounts 3, Publications 3 |
+| `SessionReadsBoundaryContract` | 2 | 2 | 2 | none |
+| `SessionReadsContract` | 33 | 34 | 9 | 24: Accounts 11, Publications 21 |
+| `StoreFailureContract` | 33 | 33 | 5 | 25: Accounts 4, Publications 25 |
+| `WindowReuseContract` | 6 | 12 | 1 | 4: Accounts 3, Publications 4 |
+
+| Suite of the ClickHouse storage alone | Cases |
+|---|---|
+| `ClickHouseActivityTest` | 8 |
+| `ClickHouseClaimRuleTest` | 2 |
+| `ClickHouseCollectorsTest` | 3 |
+| `ClickHouseFindTest` | 6 |
+| `ClickHouseIngestTest` | 21 |
+| `ClickHouseJobCostsTest` | 2 |
+| `ClickHouseJobsTest` | 19 |
+| `ClickHouseKindsTest` | 11 |
+| `ClickHouseSessionReadsTest` | 13 |
+| `ClickHouseStartTest` | 12 |
+| `ReadBudgetClickHouseTest` | 3 |
+
+The ClickHouse lane: 34 suites, 247 cases: 23 legs of 22 contracts with 147 cases, and 11 suites of the storage alone with 100.
+The ClickHouse storage has the parts Content, Context, Find, Jobs. Registrations that wait, by part (one that waits for two counts for each): Accounts 57, Publications 82.
+Contract suites without a leg on ClickHouse: `AnnotationContinuationContract`, `ArchiveIndexContract`, `ClaimOrderLargeContinuationContract`, `ClaimOrderReplayContract`, `ContextWorkerRecoveryContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `ProviderBackoffContract`, `ProviderCoolDownContract`, `ProviderHoldContract`, `PublicationContract`, `RebuildRetirementContract`, `SearchIndexContract`, `SearchMaintenanceContract`, `StorageMaintenanceContract`, `TransientRecordContract`, `UploadStoreContract`.
+
+**The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
+over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
+`--waiting` it lists every registration that waits, with its parts). The script keeps no list: it reads the legs,
+the storage's own suites, the storage's parts and each case's parts from the test sources. A slice that adds a leg,
+a case or a part runs it again and replaces them, and edits no number by hand.
+
 `StoreFailureHttpContract` has no leg here: its routes are built on PostgreSQL's `Auth` (until the credential
 store, A5), and six of its seven routes are the uploads' and the collectors' (A6, A4a); what the route's repeat does
-with an ingest that lost to another writer is held at the port (`ClickHouseIngestTest`, by `StoreUnits`). What only this store has: `ClickHouseKindsTest` (the declaration and the codecs, without a
-server), `ClickHouseStartTest` (the layout written and refused, the layout before this one among them, refused
-starts, the readings on a store no start prepared, two engines), `ClickHouseIngestTest` (the block and the staged rows, epochs, the refusals and the repeat,
-the jobs of a head switch and of a long history, a second writer of another source and of the same one, an answer
-lost at the commit and the server killed before the block, the bounds of a revision's row, of a staged row and of a
-block; and the unit's second decision, on one engine: an ingest whose request another ingest stored, whose source
-another request advanced or first stored, whose owner was disabled or whose source was purged between its staging
-and its unit), `ClickHouseSessionReadsTest` (the port's sentences for views without a generation, the charges and that a
-read charges before it fetches, the bytes the server answers for a page of a revision whose envelope is megabytes,
-the 5 seconds of an admitted read's statement, pages across segments, the last
-step, a read beside a writer, the messages a claim reads) and `ReadBudgetClickHouseTest` (the stored costs against the port's measure). Three of
-them hold the statements of the table above.
+with an ingest that lost to another writer is held at the port (`ClickHouseIngestTest`, by `StoreUnits`).
+
+What only this store has, by suite:
+
+- `ClickHouseKindsTest`: the declaration and the codecs, without a server.
+- `ClickHouseStartTest`: the layout written and refused, the layout before this one among them, refused starts, the
+  readings on a store no start prepared, two engines.
+- `ClickHouseIngestTest`: the block and the staged rows, epochs, the refusals and the repeat, the jobs of a head
+  switch and of a long history, a second writer of another source and of the same one, an answer lost at the commit
+  and the server killed before the block, the bounds of a revision's row, of a staged row and of a block; and the
+  unit's second decision, on one engine: an ingest whose request another ingest stored, whose source another
+  request advanced or first stored, whose owner was disabled or whose source was purged between its staging and its
+  unit.
+- `ClickHouseSessionReadsTest`: the port's sentences for views without a generation, the charges and that a read
+  charges before it fetches, the bytes the server answers for a page of a revision whose envelope is megabytes, the
+  5 seconds of an admitted read's statement, pages across segments, the last step, a read beside a writer, the
+  messages a claim reads.
+- `ReadBudgetClickHouseTest`: the stored costs against the port's measure.
+- `ClickHouseClaimRuleTest`: the claim's rule over generated queues, in both orders: what `ClaimRule` says a claim
+  does to the queue as the store shows it whole is what the storage's claim does, which reads of the queue only
+  what its statement selects. They are `ClaimRuleContract`'s two generated cases without the owner's indexing
+  choice, for which those wait (A5).
+- `ClickHouseJobsTest`: what stands in the place of PostgreSQL's row locks, and what only this store has: two
+  workers and two engines that claim at once, a claim's unit that another writer overtook, a claim and an acceptance
+  whose outcome was unknown and that are made again, the server killed after a value was staged, a hold judged by
+  the store's clock and a lease at a unit's read and at its commit, the ledger of a job's new run, what a claim's
+  statement offers the rule and that a claim does not read the jobs in work, a head's job that waits for a Running
+  job of an older revision, a job parked for its owner's indexing, what a superseded job loses, the reseed of the
+  claim order.
+- `ClickHouseJobCostsTest`: the statements and the block of a claim and of every operation of a claimed job, pinned
+  in their order; their times, printed with the host's load and pinned nowhere.
+- `ClickHouseFindTest`: Find and the context of a message across the segments of an epoch and page after page; a
+  message of megabytes, read in answers that do not grow with it; both reads of one state while a revision lands;
+  that Find matches a message's text and nothing else of it; a reader who may not read the session; what the two
+  reads cost, the time bound each statement travels with, and `deadline` for a statement that the server ended.
+- `ClickHouseCollectorsTest`: what a report costs, and that one which is not newer sends no block; who may report;
+  the order of an owner's collectors, whatever their ids hold; the limit of an owner's collectors between two
+  engines.
+- `ClickHouseActivityTest`: a read of more rows than one statement answers; what Activity shows of a job, written
+  in the unit that changes the job; a read's one state while an ingest lands; the hints over the rows that Activity
+  reads, and the 5 seconds of a hint's own statements with the bound that every statement of a hint travels with; a
+  registered profile that this deployment does not execute; the ranks of the claim-order reads in the store's own
+  order of owners, against real claims; what the reads cost.
+
+Seven of them hold the rows of the cost table above, each pinning the statements of its rows in their order:
+`ClickHouseStartTest` (`security`, `indexing`, `start`), `ClickHouseIngestTest` (`ingest`),
+`ClickHouseSessionReadsTest` (the reads of a session and `statuses`), `ClickHouseFindTest`
+(`searchSessionMessages`, `readMessageContext`), `ClickHouseJobCostsTest` (a claim and the operations of a claimed
+job), `ClickHouseCollectorsTest` (`CollectorProgressStore`) and `ClickHouseActivityTest` (`ActivityIndex`,
+`ExpressionHintStore`).
 
 ## Durability and authorization
 
