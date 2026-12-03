@@ -18,7 +18,7 @@ import scala.jdk.CollectionConverters.*
 abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ClaimOrderFixtures.*
   // Sources of up to 9,600 messages indexed through the worker, and queues of 702 sources.
-  override val munitTimeout=5.minutes
+  override val munitTimeout=adapter.caseBound(5.minutes)
   private val large=LargeJobs.windows+1
   protected def deferrals(log: WorkerLog): List[String] = log.lines.filter(_.startsWith("large job deferred"))
   protected def claimLine(log: WorkerLog,job: UUID): List[String] = log.lines.filter(_.startsWith(s"job claimed jobId=$job"))

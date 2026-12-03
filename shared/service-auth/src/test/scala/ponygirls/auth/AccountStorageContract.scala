@@ -384,6 +384,29 @@ abstract class AccountStorageContract extends munit.FunSuite {
     // The storage's own core, over the library's sessions alone: the same answers.
     withStorage(storage => assertEquals(scenario(storage, settings, (clock, work) => Ports.imperative(storage, settings, administered, clock)(work))._1, fronted))
   }
+
+  test("sessionEnded is told by the unit that removed the session and by no unit after it: after a sign-out by the credential, a sign-out by the secret finds no session, and a sign-in that presents it, a revocation, an installation and its sweep remove nothing of it and tell nothing; each session is told once, by the unit that removed it") {
+    val told = new Told
+    withEffects(AccountRules.standard.copy(installation = AccountInstallation.Sweeping), told) { (storage, _) =>
+      storage.transaction(_.install(None, declared, users, None)).unsafeRunSync()
+      def signIn(previous: Option[String]): AccountLogin = storage.transaction(_.loginReplacing(users, "alice", SyntheticPassword, verified, previous)).unsafeRunSync()
+      val (ended, kept) = (signIn(None).session, signIn(None).session)
+      def of(session: AccountSession): String = s"sessionEnded:alice:${session.credential.tokenId}"
+      storage.transaction(_.endSession(users, ended.credential)).unsafeRunSync()
+      assertEquals(told.ended, Vector(of(ended)))
+      // The units after it: none finds the session, none tells it again.
+      refused("unauthorized")(storage.transaction(_.logout(users, ended.secret)))
+      refused("unauthorized")(storage.transaction(_.endSession(users, ended.credential)))
+      val after = signIn(Some(ended.secret))
+      assertEquals(after.replaced, None)
+      storage.transaction(_.sessions(() => users).revokeSessions("alice", Some(kept.credential))).unsafeRunSync()
+      assertEquals(told.ended, Vector(of(ended), of(after.session)), "the revocation removed the one session that was neither kept nor gone")
+      storage.transaction(_.install(None, declared, users, None)).unsafeRunSync()
+      storage.transaction(_.logout(users, kept.secret)).unsafeRunSync()
+      assertEquals(told.ended, Vector(of(ended), of(after.session), of(kept)))
+      assertEquals(storage.read(store => Vector(ended, after.session, kept).map(session => store.browser(users, session.secret))).unsafeRunSync(), Vector(None, None, None))
+    }
+  }
 }
 
 final class MemoryAccountStorageSuite extends AccountStorageContract {

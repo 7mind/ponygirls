@@ -146,6 +146,10 @@ final class PostgresIndexingPreferencesSuite extends IndexingPreferencesContract
       try {
         val sameOwner = disable(owner)
         Using.resource(connection()) { observer =>
+          // Autocommit, so that each poll is a transaction of its own: within one transaction PostgreSQL shows the sessions
+          // of `pg_stat_activity` as they were at its first request, and a writer that connects after that is never seen.
+          // The observer's two reads of the preference below (`get`) require no transaction.
+          observer.setAutoCommit(true)
           val blockers = s"SELECT count(*) FROM pg_stat_activity WHERE $workerPid=ANY(pg_blocking_pids(pid))"
           val deadline = System.nanoTime() + 10.seconds.toNanos
           while (scalar(observer, blockers) == 0 && System.nanoTime() < deadline) Thread.sleep(10)

@@ -73,6 +73,13 @@ object HaystackKinds {
   /** Whether a layout's row is of a store that was left, by this build or by one of another layout number: such a
     * store stays left for every build, which neither starts on it nor goes on with its import. */
   def retiredLayout(body: String): Boolean = body.matches("[0-9]{1,9}/retired")
+  private val Numbered = "([0-9]{1,9})(/importing|/retired)?".r
+  /** The number of the layout a layout's row is of, whatever state it tells besides; none of a row that no build of
+    * this storage wrote. */
+  def layoutNumber(body: String): Option[Int] = body match {
+    case Numbered(number, _) => Some(number.toInt)
+    case _ => None
+  }
 }
 
 private[clickhouse] object Keys {

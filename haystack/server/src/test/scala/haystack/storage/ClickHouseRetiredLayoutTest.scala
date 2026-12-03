@@ -29,7 +29,7 @@ final class ClickHouseRetiredLayoutTest extends ContractSuite {
       _ <- storage.beginImport(Activity, source, "start")
       _ <- IO.whenA(ended)(storage.completeImport(0L))
       _ <- lay(engine, body)
-      _ <- storage.importState.map(assertEquals(_, if (ended) ImportState.Complete(source) else ImportState.Unfinished(source, ImportProgress(0L, "start"))))
+      _ <- storage.importState.map(assertEquals(_, if (ended) ImportState.Complete(source) else ImportState.OtherBuild(source, later = false)))
       _ <- storage.retireImport(source)
       _ <- laid(engine).map(assertEquals(_, Some(HaystackKinds.RetiredLayout)))
       _ <- storage.importState.map(assertEquals(_, ImportState.Retired(source)))
@@ -46,6 +46,16 @@ final class ClickHouseRetiredLayoutTest extends ContractSuite {
       _ <- storage.importRevisions(1L, Vector.empty, "next").attempt.map(assertEquals(_, Left(TransferRefused(TransferRefusal.NotImporting))))
       _ <- storage.completeImport(0L).attempt.map(assertEquals(_, Left(TransferRefused(TransferRefusal.NotImporting))))
       _ <- storage.retireImport(source) *> laid(engine).map(assertEquals(_, Some(body)))
+    } yield () } }
+    // A store that a later build laid out, its import ended or not: this build says so and marks nothing.
+    val later = (HaystackKinds.LayoutVersion + 1).toString
+    Vector(later -> true, later + "/importing" -> false, "no layout of any build" -> true).foreach { (body, ended) => store { (engine, storage) => for {
+      _ <- storage.beginImport(Activity, source, "start")
+      _ <- IO.whenA(ended)(storage.completeImport(0L))
+      _ <- lay(engine, body)
+      _ <- storage.importState.map(assertEquals(_, ImportState.OtherBuild(source, later = true)))
+      _ <- storage.retireImport(source).attempt.map(assertEquals(_, Left(TransferRefused(TransferRefusal.LaterLayout))))
+      _ <- laid(engine).map(assertEquals(_, Some(body)))
     } yield () } }
     val unnamed = ImportSource("a \"store\" that\nnames nothing", "content-of-the-case")
     store { (_, storage) => for {
