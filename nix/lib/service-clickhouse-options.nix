@@ -186,16 +186,25 @@ rec {
   # by its assertion; one taken up before that mark was made is refused by its question, and its end removes its own
   # mark and no other.
   #
-  # Each of the three asserts its own mark absent too. A unit's own mark is there, while the unit is down, only if a
-  # run by hand holds it: the README's line for a host without the ClickHouse password's file makes the mark of the
-  # unit whose command it runs, with that unit's assertions. The unit and that run then refuse each other, and a
-  # start of the unit that fails takes nothing from under the run.
+  # Each of the three asserts its own mark absent too. A unit's own mark that stands while the unit is down is none
+  # of the manager's making (made by hand, or left by a manager that was lost with its units): the unit does not
+  # start over it. Nothing but the four units makes or holds a mark: `migrate-store` and `revert-store` have no way
+  # of running under the modules beside these units (the unit named for an unreachable target also starts without
+  # the file of the ClickHouse password, `absentPassword` below, so that no run by hand stands in for it).
   #
   # A mark that is left behind. None by the end of one of the three, whatever ended it (a failure, a kill): the
   # directory is removed when the unit has stopped, and the three keep nothing over a restart. None over a boot: the
   # directories are under /run, or under the user's runtime directory. What stays is the server's mark in the one
   # case the README names (a restart whose start does not come), and a mark made by hand, until it is removed by hand.
   transferMarks = map (transfer: transfer.mark) (builtins.attrValues transfers);
+  # What the unit named for an unreachable target is given in the place of the ClickHouse password where a module
+  # loads that as a systemd credential and its file is gone (`SetCredential=` beside `LoadCredential=`: the manager
+  # takes it only when the file cannot be read; without it a credential that cannot be loaded keeps the unit from
+  # starting, and the file can well have gone with the server). It is no password: of two lines, which no credential
+  # file may hold, so the command builds no request with it and takes the target at once as not reached
+  # (`target not reached code=credential-file`), as it does with a password file that is absent. The other two
+  # units need the target and get no such default.
+  absentPassword = "absent\\nThe file of the ClickHouse password was not there when this unit started. This is no password, and revert-store takes it as a target that was not reached.";
   # The readiness units such a unit is ordered after and brings up if they are down: both stores', PostgreSQL's
   # first. The unit that is named for an unreachable target has PostgreSQL's alone: it neither starts nor waits for
   # anything of the ClickHouse side, whose readiness unit can take long to give up or never does (the managed
@@ -232,7 +241,8 @@ rec {
         server that is lost or cannot be reached: it goes on without the target, which then has to be emptied before
         it is ever started. The word is given by starting that unit and by nothing else. That unit is ordered after
         PostgreSQL's readiness unit alone: it neither starts nor waits for anything of the ClickHouse side, which
-        the other two bring up and wait for.
+        the other two bring up and wait for; and it starts also where the file of the ClickHouse password is gone,
+        which it then takes as a target that was not reached.
 
         None of the three runs beside ${server}. A start of one is refused while ${server} runs or waits for an
         automatic restart, and ${server} is not started while one of them runs: a start by hand or by an activation

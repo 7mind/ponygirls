@@ -132,6 +132,10 @@ let
       CapabilityBoundingSet = "";
       LoadCredential = migrationCredentials;
       RuntimeDirectory = mark its.mark;
+    } // lib.optionalAttrs (!its.needsTarget && clickhousePassword) {
+      # The unit named for an unreachable target starts also where the file of the ClickHouse password went with the
+      # server (store.absentPassword).
+      SetCredential = "${clickhousePasswordCredName}:${store.absentPassword}";
     };
   };
   # The store sections of the other services' modules, where a host has them: no key of theirs is Haystack's.

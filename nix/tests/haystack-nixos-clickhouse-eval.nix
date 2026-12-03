@@ -231,13 +231,23 @@ let
       && lib.all ({ config, heap ? "" }: everyTransfer (name: let unit = transferOf name config; in
           unit.serviceConfig.ExecStart == "${package}${heap} ${transfers.${name}} ${rendered config}${transferOptions name}"
           && lib.hasSuffix "-${name}-while-the-server-is-stopped /run/${marks.${name}}" unit.serviceConfig.ExecStartPre
-          # (Each unit's mark: migration-unit-never-beside-the-server.)
-          && builtins.removeAttrs unit.serviceConfig [ "ExecStart" "ExecStartPre" "RuntimeDirectory" ] == builtins.removeAttrs (migration config).serviceConfig [ "ExecStart" "ExecStartPre" "RuntimeDirectory" ]
+          # (Each unit's mark: migration-unit-never-beside-the-server. The default in the place of a ClickHouse
+          # password whose file is gone: below.)
+          && builtins.removeAttrs unit.serviceConfig [ "ExecStart" "ExecStartPre" "RuntimeDirectory" "SetCredential" ] == builtins.removeAttrs (migration config).serviceConfig [ "ExecStart" "ExecStartPre" "RuntimeDirectory" ]
           # (What each is ordered after: migration-unit-after-both-stores.)
           && builtins.removeAttrs unit.unitConfig [ "Description" "After" "Wants" ] == builtins.removeAttrs (migration config).unitConfig [ "Description" "After" "Wants" ]
           && lib.hasPrefix "Haystack " unit.description && lib.hasSuffix " (an operator starts it; refused while haystack.service runs)" unit.description))
         [ { config = migratingOnPostgresql; } { config = migratingOnClickhouse; } { config = migratingBounded; heap = " -Xmx256m"; } { config = migratingExternal; } ]
-      && lib.unique (map (name: (transferOf name migratingOnPostgresql).description) transferNames) == map (name: (transferOf name migratingOnPostgresql).description) transferNames;
+      && lib.unique (map (name: (transferOf name migratingOnPostgresql).description) transferNames) == map (name: (transferOf name migratingOnPostgresql).description) transferNames
+      # The unit named for an unreachable target, and it alone, has a default for the ClickHouse password's credential,
+      # which systemd takes where the file cannot be loaded: two lines (the escape is systemd's), so no password. Not
+      # where the ClickHouse section names no password file.
+      && lib.all (config: (transferOf "revert-store-target-unreachable" config).serviceConfig.SetCredential
+            == "clickhouse-password:absent\\nThe file of the ClickHouse password was not there when this unit started. This is no password, and revert-store takes it as a target that was not reached."
+          && lib.all (name: !((transferOf name config).serviceConfig ? SetCredential)) [ "migrate-store" "revert-store" ]
+          && !((units config).haystack.serviceConfig ? SetCredential) && !((units config).haystack-setup.serviceConfig ? SetCredential))
+        [ migratingOnPostgresql migratingOnClickhouse migratingBounded ]
+      && everyTransfer (name: !((transferOf name migratingExternal).serviceConfig ? SetCredential));
     # What it loads: everything the server loads and the password of the store that is not selected, whichever store
     # is; the units that set up and serve still load the selected store's alone.
     migration-unit-credentials = lib.all (case: (migration case.config).serviceConfig.LoadCredential
