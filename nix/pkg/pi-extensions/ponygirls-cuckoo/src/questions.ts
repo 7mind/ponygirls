@@ -56,7 +56,7 @@ export const EMPTY_LAYER: QuestionLayerContent = Object.freeze({ questions: Obje
 
 /** The questions that ship with Cuckoo. Evidence for all four is thin, so only `limit` is on. */
 export const BUILT_IN_QUESTIONS: readonly BuiltInQuestion[] = Object.freeze([
-  Object.freeze({ id: 'limit', enabled: true, question: 'What one thing limits delivery now, and since when? Whose rule or which human action would lift it? If it has been the same for a working day, where did you put options to the owner?' }),
+  Object.freeze({ id: 'limit', enabled: true, question: 'What one thing limits delivery now, and since when? Whose rule or which human action would lift it? If it has been the same for a working day, where did the assistant put options to the user?' }),
   Object.freeze({ id: 'human-waits', enabled: false, question: 'Which actions that only a human can take is work waiting on (a merge, an approval, an answer, a message)? For each: who, since when, and where you asked.' }),
   Object.freeze({ id: 'own-rules', enabled: false, question: 'Which of your own conventions (rules you set yourself, not the owner or the repository) costs the most time now? Would you change it, and have you told the owner?' }),
   Object.freeze({ id: 'review-loop', enabled: false, question: 'For each review in progress: which pass is it, did the last round close more blocking findings than it opened, and what ends the review?' }),

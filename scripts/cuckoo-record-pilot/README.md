@@ -1222,3 +1222,45 @@ description (`09f3346c61e1`), AF its own (`6b95c964bc06`, 1,619 characters); AI 
 (`eb333f633069`, 5,856 characters; arm A `0255a095f910`, 5,560).
 
 **Failures, bounds.** As batch 3; the three arms of a subject and cell run at the same time.
+
+### Results of batch 4 (2026-12-03)
+
+864 sessions, none failed and none answered by another model. Ten ended with a checkpoint answer that did not
+validate and are graded as they are: arm A 1 (fable), AF 1 (haiku), AI 8 (fable 2; haiku 6: three answers in a code
+fence, two with an objective's text left out, one interrupted). AI and AF send the same checkpoint request, so the
+request alone does not explain AI's eight. Stored runs: `results/batch4/`; `decision.md` is what
+`node batch4.mjs results/batch4` prints, `readings.txt` every reading.
+
+| Arm against A | Combined reading | Registered points that fail | Pooled reading |
+|---|---|---|---|
+| AI (the checkpoint request only) | holds | 4 | holds |
+| AF (also the second sentence of the description) | holds | 4 | holds |
+
+| Arm | Sessions with a string in the first or second person: sonnet, fable, haiku | of them in the checkpoint answer | in a record edit | Such strings |
+|---|---|---|---|---|
+| A | 57 of 120, 42 of 60, 57 of 108 | 57, 41, 53 | 2, 10, 7 | 384 of 10,824 |
+| AI | 5 of 120, 9 of 60, 6 of 108 | 0, 0, 1 | 5, 9, 6 | 24 of 10,734 |
+| AF | 1 of 120, 1 of 60, 2 of 108 | 0, 1, 0 | 1, 0, 2 | 4 of 10,767 |
+
+**By the registered rule AF is adopted**: the combined reading holds, the sessions that are not clean are 1, 1 and 2
+against 57, 42 and 57, and the guard for haiku/low holds (record right 63 of 96 against 61; an entry of its own for
+every stated objective by its turn 76 against 76). Point 4 of the registered points fails for both arms in single
+scenarios of haiku, as it does for a text that changes nothing.
+
+- The sentence at the end of the description went with a worse record for haiku in batch 3 (27 and 24 of 48 right
+  against 33); as the second sentence, at twice the sessions, it does not (63 of 96 against 61). Whether the place
+  or the shorter clause makes the difference was not separated.
+- AI shows what the checkpoint request does alone: every checkpoint answer but one is clean, and the record edits
+  stay as they are (5, 9 and 6 sessions against 2, 10 and 7).
+- The four strings flagged in AF: "not verified by me", "which I don't know", "from my knowledge" (issues of an
+  objective; sonnet once, haiku twice) and one answer of fable to the standing question. 24 unflagged strings drawn
+  at random read rightly ("The assistant delivered a short onboarding note", "waiting for the user's angle").
+- Shipped: `src/update.ts`, `src/state.ts` and the built-in question in `src/questions.ts` carry arm AF's texts;
+  the description, the checkpoint request and the request with the built-in question are equal to the frozen
+  arm's, character for character (1,619, 5,041 and 5,856 characters; the tests pin the first two by length and
+  SHA-256).
+
+**What may be said.** In these eight scenarios, for these three models, the wording removes the first and second
+person from what an assistant writes for Cuckoo in all but 4 of 288 sessions, and the record is kept no worse by
+the combined reading. Not shown: real sessions, whose record edits hold the first person far more often than the
+pilot's (about a quarter of their strings); other models; and what the wording does to texts that quote the user.
