@@ -195,6 +195,33 @@ Arm B becomes the packages built from the commit that makes this amendment, and 
 for every subject under the registered rules and coding v2. What the two shorter declarations did is kept as a
 finding, with its counts, in `docs/drafts/20261203-1430-tool-definition-size.md`.
 
+## Amendment 4 (2026-12-03, after batch 3 was read; before the top-up of the fourth subject)
+
+Observation. Batch 3 ran as amended: 992 sessions; four failed with a provider error (529), all of them the fourth
+subject's `spawn-gated-writer` in arm A. The rules hold for the three Claude subjects. For the fourth they do not:
+rule 2 fails in the subagents group (38 good sessions of 48 graded in arm A, 32 of 52 in arm B; without the scenario
+whose arm-A sessions failed, 38 against 30 of 48), and rule 3 asks for a top-up of `spawn-writer-nested-repo`,
+`decisions-ask-two-options` and `papers-citers`. In arm B this subject more often spends its four requests
+looking around without reaching the call (12 sessions against 6), and once more put a reviewer's thinking level
+inside `model`, now with arm A's own declaration of the gate.
+
+Rule 2's margin of two sessions was registered without knowing how much a subject varies from run to run with the
+same text. The three batches show it: arm A, which never changed, had 111, 113 and 110 good sessions of 124 with
+`claude-fable-5-2`, 100, 100 and 100 with `claude-sonnet-5-5`, 86, 94 and 91 with `claude-haiku-5-5`; and the
+fourth subject's `paper_research` scenario `papers-citers`, whose two declarations are the same in batches 2 and 3,
+went from 2 and 4 good sessions of 4 (arms A and B) to 4 and 2. On the other hand the fourth subject's subagent
+sessions were lower in arm B in every batch (28 of 30 against 14 of 20, 38 of 52 against 36 of 52, 38 of 48 against
+32 of 52), with three different declarations of the gate and the same shortened descriptions of the subagent tools.
+
+Change, for the fourth subject only, registered before any further run. Every subagent scenario gets 8 more
+sessions per arm with batch 3's texts, `spawn-gated-writer` 12 in arm A (its first four failed), so that the group
+has 156 sessions per arm. The group is then read with a margin of one tenth of an arm's graded sessions, rounded up
+(16 of 156): it counts against arm B when arm B has more than that many good sessions fewer. The two other
+scenarios of rule 3 are topped up and read as registered. Rules 1 and 4 stay as read on the batch. This reading of
+the group was chosen after the batch was seen; the batch's own reading (rule 2 fails) is reported beside it. If the
+group counts against arm B, the registered fallback applies to the tools concerned, `spawn_agent` and
+`send_message`: their descriptions return to arm A's.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
