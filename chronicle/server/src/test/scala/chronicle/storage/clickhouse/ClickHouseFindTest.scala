@@ -234,6 +234,24 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     }
   }}
 
+  test("a reader who may not read the session is told that there is none, by Find and by the context of a message alike: another user, an id that no session has, and the owner once it is disabled, each with a cursor and an anchor that exist; nothing is charged and no statement follows the source's") { ClickHouseFixture { fixture =>
+    val (storage, wire) = measured(fixture)
+    val id = storage.ingest("a", revision(identity(), 0, (0 until 4).map(index => s"m$index" -> s"needle $index").toList)).sessionId
+    val cursor = storage.searchSessionMessages("a", id, view(1), "needle", None, 2).nextCursor
+    val anchor = Span("m1", 0, 6)
+    assert(cursor.nonEmpty && storage.readMessageContext("a", id, view(1), anchor, 4, 4).excerpts.nonEmpty)
+    def refused(reader: String, session: UUID): Unit =
+      List[ReadBudget => Any](budget => storage.searchSessionMessages(reader, session, view(1), "needle", cursor, 2, budget), budget => storage.readMessageContext(reader, session, view(1), anchor, 4, 4, budget)).foreach { read =>
+        val charged = new Charged
+        val sent = statements(wire) { val error = intercept[DomainError](read(charged.budget)); assertEquals((error.code, error.detail), ("not-found", "session not found")) }
+        assertEquals((charged.taken, sent.map(_.name)), (Nil, List("opening read", "several reads")), s"reader $reader, session $session")
+      }
+    refused("b", id)
+    refused("a", UUID.randomUUID())
+    store(storage).disable("a")
+    refused("a", id)
+  }}
+
   test("Find matches the text of a message and nothing else of it: a literal that its role, its id or the stored value's own words hold and no text holds finds nothing, and the fold is the archive's, the same for the text and for the literal") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     val id = storage.ingest("a", revision(identity(), 0, List("identifier-one" -> "First TEXT", "identifier-two" -> "second text with \"quotes\" and a \\ and İstanbul ΟΔΟΣ"))).sessionId
