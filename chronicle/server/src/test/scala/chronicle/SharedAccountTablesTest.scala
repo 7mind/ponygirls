@@ -12,8 +12,8 @@ import ponygirls.auth.AccountSql
   * earlier release left, with Chronicle's three triggers on the sessions' table and nothing else of its own, and
   * writes the fingerprints of the declared users; a later start with the same declaration writes nothing of them and
   * makes none again; they come and go with the phase, whose unit they are part of, behind the start lock. The browser
-  * sessions are rows of them (the move itself: SharedSessionsMigrationTest); until the tokens move, no token is read
-  * from them and no account operation writes one there.
+  * sessions are rows of them (the move itself: SharedSessionsMigrationTest), and since migration 035 the tokens are
+  * (SharedTokensMigrationTest).
   *
   * Each case has a database of its own in the runner's cluster (OwnedDatabase): a new database is the subject. The
   * definition the tables are compared with is not written out: it is what AccountSql.initialize makes
@@ -118,7 +118,7 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     assertEquals(credentials,held)
   }}}
 
-  test("a token row that the shared tables hold is kept by a start as it is and authenticates nothing: no token is read from them before the tokens move; a session row there that no sign-in made authenticates nothing either, and a start removes it") { created { config => service(config) { db =>
+  test("a token row that the shared tables hold is read: it authenticates as its row says, is listed to its owner and is kept by a start as it is; a session row there that no sign-in made authenticates nothing, and a start removes it") { created { config => service(config) { db =>
     db.initialize()
     val auth=new Auth(db,config)
     val (cookie,bearer)=(Wire.secret(),Wire.secret())
@@ -128,15 +128,19 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     db.transaction { c =>
       // A session under a password identity that is not its owner's: what the library holds dead.
       Sql.exec(c,"INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity) VALUES('session-synthetic','a',?,?)",Wire.hash(cookie),Wire.hash("synthetic identity"))
-      Sql.exec(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at) VALUES(?,'a',?,'synthetic',now())",token,Wire.hash(bearer)); ()
+      // A token as a mint leaves one, with a scope of Chronicle's. Since the tokens moved (migration 035) the tokens are
+      // read from this table: until then this case pinned that such a row authenticated nothing and was listed to
+      // nobody. (A row whose scopes are none of Chronicle's, as the library's default `api`: AccountHttpCharacterisationTest.)
+      Sql.exec(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,'a',?,'synthetic','2026-12-01T10:00:00Z','{Read}')",token,Wire.hash(bearer)); ()
     }
     val before=db.transaction(c => (held(c),stored(c)))
     assertEquals(before._1,List("session session-synthetic a",s"token $token a synthetic false"))
-    assertEquals((code(auth.browser(cookie)),code(auth.bearer(bearer))),("unauthorized","unauthorized"))
+    def authenticated: Either[String,(String,Option[UUID],List[Scope])] = try { val identity=auth.bearer(bearer); Right((identity.user.id,identity.token.map(_.id),identity.user.scopes)) } catch { case refusal: DomainError => Left(refusal.code) }
+    assertEquals((code(auth.browser(cookie)),authenticated),("unauthorized",Right(("a",Some(UUID.fromString(token)),List(Scope.Read)))))
     db.initialize()
     assertEquals(db.transaction(c => (held(c),stored(c),defined(c).filterNot(_.contains(" trigger ")))),(List(s"token $token a synthetic false"),before._2,library))
-    assertEquals((code(auth.browser(cookie)),code(auth.bearer(bearer))),("unauthorized","unauthorized"))
-    assertEquals(auth.tokens(auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)).tokens,Nil)
+    assertEquals((code(auth.browser(cookie)),authenticated),("unauthorized",Right(("a",Some(UUID.fromString(token)),List(Scope.Read)))))
+    assertEquals(auth.tokens(auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)).tokens,List(ListedToken(TokenInfo(UUID.fromString(token),"synthetic",List(Scope.Read),"2026-12-01T10:00:00Z",false),TokenSource.Issued)))
   }}}
 
   test("a start that is refused after its first phase made the shared tables leaves none of them, nor anything else; the next start that is not refused makes them") { created { config =>
