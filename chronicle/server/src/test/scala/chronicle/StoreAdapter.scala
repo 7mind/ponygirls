@@ -299,6 +299,10 @@ enum StorePart {
   case Find
   /** The context of a message: `readMessageContext` (A4a). */
   case Context
+  /** The search index and what it keeps of a published generation: its tag counts and the scope row (A4b). A case
+    * that reads the tags of a published generation needs it, the hints' union of a head's and its published
+    * generation's tags among them. */
+  case Search
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the

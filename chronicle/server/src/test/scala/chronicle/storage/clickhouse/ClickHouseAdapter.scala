@@ -210,7 +210,9 @@ object ClickHouseAdapter extends StoreAdapter {
   /** Beside the start, the users and the epochs, which every store has (slice A0): sources and their revisions, with
     * the reads of a session's description and messages and the status page (slice A1); jobs, with their claims in
     * both orders, the operations of a claim, the failure records and holds, the annotation ledger and the accepted
-    * work of a run (slice A2). */
+    * work of a run (slice A2); publications, the generations a read selects, retirement and the maintenance over
+    * them (slice A3); Find within a session and the context of a message (slice A4a). Not yet: the account plane
+    * (A5), uploads (A6) and the search with what it keeps of a published generation (A4b). */
   override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
@@ -258,8 +260,9 @@ object ClickHouseAdapter extends StoreAdapter {
   /** The hints of an expression over a store that holds what `seed` plants of what this storage has: its heads with
     * every revision's description and time (a tombstoned one is not listed under its owner), its jobs with their
     * reasons, its collectors' reports, every user of the seed with the seed's target profile, the disabled ones disabled. Not
-    * planted: the tags of a head's published generation (publications, slice A3) and what is shared (groups, slice
-    * A5); the cases that assert either are registered with those parts. The index observes at the seed's instant. */
+    * planted: the tags of a head's published generation (the tag rows of a publication, which the search's slice
+    * A4b writes: `StorePart.Search`) and what is shared (groups, slice A5); the cases that assert either are
+    * registered with those parts. The index observes at the seed's instant. */
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = ClickHouseFixture { fixture =>
     val config = Fixtures.config()
     val catalog = IndexProfileCatalog.current(config)
