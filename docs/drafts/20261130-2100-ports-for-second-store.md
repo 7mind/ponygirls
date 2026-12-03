@@ -1750,7 +1750,7 @@ smaller limit ends `blabber failure stage=projection code=store-unavailable` bef
 says that `check-config` does not read the store and accepts a larger limit without a word, that the first `migrate`
 or `serve` with it raises the record for good, and that no command of `Main` shows "migrate it first". The README's
 list of what was found and not changed has the listener's close after an answer that came before the body.
-### 9.14 Blabber's search on ClickHouse at a chat's size (slice S2-B3, 2026-12-03)
+### 9.17 Blabber's search on ClickHouse at a chat's size (slice S2-B3, 2026-12-03)
 
 Branch `agent/blabber-search-at-size`, base `3785928dd`. The specification is the Blabber ClickHouse design, its
 section 5 with the amendments 13.6, 14 and 15. Nothing selects the store yet. No sentence of a port changed, `shared/`
