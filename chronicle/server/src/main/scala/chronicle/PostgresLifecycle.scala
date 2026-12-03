@@ -94,6 +94,8 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     catch { case failure: AccountFailure => throw DomainError(failure.code,"the shared account tables of this database are of a schema version that this release does not know") }
     try {
       ImperativeAccountSql.initialize(c)
+      // The browser sessions move to the library's table, read with the credentials as the last start left them.
+      migrate(c,"034_shared_sessions.sql")
       // A configured id or login equal to an imperative account that has been active fails closed, with the
       // master switch on or off, before the upsert below could adopt that account's row.
       ImperativeAccountSql.installDeclared(c,DeclaredUsers.directoryOf(configured)) {

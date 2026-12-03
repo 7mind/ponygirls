@@ -1,6 +1,5 @@
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE TABLE IF NOT EXISTS ch_users(id text PRIMARY KEY, login text UNIQUE NOT NULL, enabled boolean NOT NULL, credential text NOT NULL);
-CREATE TABLE IF NOT EXISTS ch_sessions(hash text PRIMARY KEY, owner text NOT NULL REFERENCES ch_users(id), expires timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS ch_tokens(id uuid PRIMARY KEY, owner text NOT NULL REFERENCES ch_users(id), hash text UNIQUE NOT NULL, info jsonb NOT NULL, revoked boolean NOT NULL DEFAULT false);
 CREATE TABLE IF NOT EXISTS ch_groups(id uuid PRIMARY KEY, owner text NOT NULL REFERENCES ch_users(id), name text NOT NULL);
 CREATE TABLE IF NOT EXISTS ch_members(group_id uuid REFERENCES ch_groups(id) ON DELETE CASCADE, user_id text REFERENCES ch_users(id), PRIMARY KEY(group_id,user_id));
