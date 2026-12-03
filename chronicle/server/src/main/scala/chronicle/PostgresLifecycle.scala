@@ -2,7 +2,7 @@ package chronicle
 
 import java.sql.Connection
 import scala.util.Using
-import ponygirls.auth.{AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql}
+import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccountSql,IndexingPreferenceSql}
 
 /** [[ArchiveLifecycle]] on PostgreSQL: the start that migrates `db` and reconciles it with a declaration, the reseed and
   * the diagnostics. `config` is the deployment's, for what the declaration does not carry and only this backend builds
@@ -19,9 +19,12 @@ import ponygirls.auth.{AccountFailure,AccountSql,ImperativeAccountSql,IndexingPr
   * migrations is written to be run again.
   *
   * The first phase also creates the tables of the shared account library (`ponygirls_account_*`, AccountSql.initialize)
-  * before those of the imperative accounts, as the other services' migrations do. They are empty and stay so: no
-  * statement of Chronicle reads or writes them until its sessions and tokens move there (the design of that move,
-  * docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.1). An earlier release ignores them. */
+  * before those of the imperative accounts, as the other services' migrations do, and moves the browser sessions into
+  * them (migration 034; docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.1 and 4.2): from then on
+  * the sessions are rows of `ponygirls_account_sessions`, the fingerprints of the declared directory rows of
+  * `ponygirls_account_users`, and the library's installation reconciles both with the declaration, with Chronicle's
+  * projection (`ch_users`) written inside it. The tokens stay in `ch_tokens` until their own move. An earlier release
+  * cannot start on a database whose sessions have moved until chronicle/scripts/down-034-shared-sessions.sql has run. */
 final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexBytes: Long) extends ArchiveLifecycle {
   def this(db: Database,config: Config) = this(db,config,Database.startupCandidateIndexBytes)
   private def migrate(c: Connection,name: String): Unit = {
@@ -55,6 +58,23 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
     Check(index!="invalid","migration-required",s"index ${Database.candidateIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.candidateIndex}; ${Database.candidateIndexBuild};")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_archive_fragments has $bytes bytes, more than the $inlineBytes a start builds index ${Database.candidateIndex} on; before starting this release, $psql ${Database.candidateIndexBuild};")
+  }
+  /** The projection of the directory into `ch_users`, written inside the library's installation (its `installing`, at
+    * every start: also at one that finds every fingerprint current, since the master switch changes the projection
+    * and no fingerprint): every user the store knows is disabled, then each declared user is written with its login,
+    * whether it is enabled and its credential, and, while the imperative accounts are switched on, each active one is
+    * enabled again with its own credential. */
+  private def project(c: Connection,configured: List[DeclaredUser],accountsEnabled: Boolean): Unit = {
+    Sql.exec(c,"UPDATE ch_users SET enabled=false")
+    configured.foreach { u =>
+      Sql.exec(c,"INSERT INTO ch_users(id,login,enabled,credential) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET login=excluded.login,enabled=excluded.enabled,credential=excluded.credential",u.id,u.login,u.enabled,u.credential)
+    }
+    // Master switch off: the projections stay disabled by the statement above (suspended; rows, tokens and data kept).
+    if(accountsEnabled) {
+      Check(Sql.one(c,"SELECT count(*) FROM ponygirls_imperative_users i WHERE i.status='active' AND NOT EXISTS(SELECT 1 FROM ch_users u WHERE u.id=i.id)")(_.getInt(1)).contains(0),"internal","active imperative account without a user row")
+      // Update only: a projection is created by the activating transaction, never here.
+      Sql.exec(c,"UPDATE ch_users u SET enabled=true,credential=i.password_hash FROM ponygirls_imperative_users i WHERE i.id=u.id AND i.status='active'")
+    }
   }
   /** The progress lines (the claim-order start fill's count) are reported after the whole start succeeded: a start that
     * fails reports none (its first transaction, the fill's, may have rolled back). */
@@ -96,24 +116,23 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
       ImperativeAccountSql.initialize(c)
       // The browser sessions move to the library's table, read with the credentials as the last start left them.
       migrate(c,"034_shared_sessions.sql")
-      // A configured id or login equal to an imperative account that has been active fails closed, with the
-      // master switch on or off, before the upsert below could adopt that account's row.
-      ImperativeAccountSql.installDeclared(c,DeclaredUsers.directoryOf(configured)) {
-        Sql.exec(c,"UPDATE ch_users SET enabled=false")
-        configured.foreach { u =>
-          Sql.exec(c,"DELETE FROM ch_sessions WHERE owner=? AND EXISTS(SELECT 1 FROM ch_users WHERE id=? AND credential<>?)",u.id,u.id,u.credential)
-          Sql.exec(c,"INSERT INTO ch_users(id,login,enabled,credential) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET login=excluded.login,enabled=excluded.enabled,credential=excluded.credential",u.id,u.login,u.enabled,u.credential)
-        }
-      }
+      // The installation of the declared directory, the library's, in its order: the directory's exclusion; the shared
+      // check (a configured id or login equal to an imperative account that has been active fails closed, with the
+      // master switch on or off, before the upsert of `project` could adopt that account's row); the exclusion of the
+      // owners it writes; `installing`, in which the projection is written, user rows before any session's row; the
+      // fingerprints; the removal of every session that is not live under the directory being installed (a changed
+      // credential, a disabled or removed user, an end that passed, and every imperative account's while the master
+      // switch is off). Each removed session advances the security epoch through its trigger.
+      val directory=DeclaredUsers.directoryOf(configured)
+      // The switch of the imperative accounts, as the declaration has it: with it off no imperative account is in the
+      // directory being installed, and their sessions end.
+      val accountsEnabled=declaration.accountsEnabled
+      ChronicleAccounts.installing(new AccountEffects {
+        def installing(): Unit = project(c,configured,accountsEnabled)
+        def sessionEnded(owner: String,sessionId: String): Unit = ()
+      }).install(c,accountsEnabled,directory,directory.users,None)
     } catch { case failure: AccountFailure => throw DomainError(failure.code,"configured users conflict with imperative accounts or their schema") }
-    // Master switch off: the projections stay disabled by the statement above (suspended; rows, tokens and data kept).
-    if(declaration.accountsEnabled) {
-      Check(Sql.one(c,"SELECT count(*) FROM ponygirls_imperative_users i WHERE i.status='active' AND NOT EXISTS(SELECT 1 FROM ch_users u WHERE u.id=i.id)")(_.getInt(1)).contains(0),"internal","active imperative account without a user row")
-      // Update only: a projection is created by the activating transaction, never here.
-      Sql.exec(c,"UPDATE ch_users u SET enabled=true,credential=i.password_hash FROM ponygirls_imperative_users i WHERE i.id=u.id AND i.status='active'")
-    }
     StaticTokens.reconcile(c,declaration.tokens)
-    Sql.exec(c,"DELETE FROM ch_sessions WHERE owner IN(SELECT id FROM ch_users WHERE NOT enabled) OR expires <= clock_timestamp()")
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users ON CONFLICT DO NOTHING",declaration.profiles.preferred.profile)
     }
     ArchiveProjection.backfill(db)

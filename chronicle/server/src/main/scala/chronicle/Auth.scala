@@ -6,6 +6,7 @@ import java.sql.{Connection,SQLException}
 import java.nio.file.Path
 import cats.effect.{IO,Resource}
 import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountSessions,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,FailurePath,IdentityHistory,IndexingAccountTransactions,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordDerivations,PasswordHasher,SignedIn,TotpVault}
+import ponygirls.auth.{AccountEffects,AccountInstallation,AccountRules,AccountSql,AccountSqlOperations,BearerForm,OwnerTokens,TokenIds}
 
 /** Outcome of a password login. A rejection of an imperative account is a value: the transaction that counted
   * the failed attempt commits before the caller answers or raises it. */
@@ -60,6 +61,25 @@ object DeclaredUsers {
     configured.collect { case (user,_) if user.admin => user.id }.toSet)
 }
 
+/** Chronicle on the shared account library (ponygirls.auth), whose table `ponygirls_account_sessions` holds Chronicle's
+  * browser sessions since migration 034 (docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md).
+  *
+  * '''The rules.''' An installation sweeps (AccountInstallation.Sweeping): a start ends every stored session that is not
+  * live under the directory it installs, the sessions of imperative accounts while the master switch is off among them.
+  * The three rules of tokens are stated for the tokens' own move, until which no token is a row of the library: nothing
+  * revokes a token for its owner's state (Gated: the installation reads and changes no token), an issued token's id is a
+  * UUID, and no list of scopes is admitted, so that nothing issues a token there before Chronicle states its scopes.
+  *
+  * '''The effects''' of a unit that serves a request are none: on PostgreSQL the triggers of migration 034 advance the
+  * security epoch in the transaction of every removal of a session, whoever removes it. A start's installation writes
+  * the projection in `installing` (PostgresLifecycle). */
+private[chronicle] object ChronicleAccounts {
+  val rules: AccountRules = AccountRules(_ => false,TokenIds.Uuid,OwnerTokens.Gated,BearerForm.Canonical,AccountInstallation.Sweeping)
+  /** The library's operations on the connection of a unit that serves a request. */
+  val serving: AccountSqlOperations = AccountSql.under(rules)
+  /** The same operations for a unit that installs: `effects` is told `installing`. */
+  def installing(effects: AccountEffects): AccountSqlOperations = AccountSql.under(rules,effects)
+}
 /** Chronicle's ports of the shared imperative-account core, on the caller's transaction. `ch_sessions` holds the
   * browser sessions; `ch_users` is the effective directory, so an imperative account that has been active has a
   * projection row there, and every row of it — configured, disabled or removed from configuration — is a
