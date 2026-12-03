@@ -587,7 +587,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
           ofPrior <- granted(priorIdentity,a.id)
           made <- cats.effect.Deferred[IO,ponygirls.auth.AccountSession]
           (replacingFailure,replacingBegun) <- failedAt(skip+1,point)(SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(prior.secret))).flatMap((_,next) => made.complete(next)))
-          replacement <- made.get
+          replacement <- made.tryGet.map { session => assertEquals((replacingFailure,session.nonEmpty),(Option.empty[Throwable],true),s"sign-in, unit $skip, $point: the replacing sign-in answered with its new session"); session.get }
           replaced <- (accounts.browser(prior.secret).map(_.isEmpty),left(a.id,ofPrior)).tupled
           live <- accounts.browser(replacement.secret).map(_.nonEmpty)
           replacedAgain <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(replacement.secret))).attempt
