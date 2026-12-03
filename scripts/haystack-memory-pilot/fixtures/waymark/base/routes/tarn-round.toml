@@ -1,0 +1,5 @@
+title = "Tarn Round"
+grade = "T2"
+track = "tracks/tarn-round.gpx"
+huts = ["tarn-hut"]
+summary = "From Tarn Hut round the upper tarn and back over the moraine."
