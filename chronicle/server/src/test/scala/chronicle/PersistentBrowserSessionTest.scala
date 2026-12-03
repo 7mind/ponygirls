@@ -192,6 +192,34 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
     }
   }
 
+  // The order of 2.9 in the renewal: the user's row in `ch_users` is read before the session's row is taken. A start beside
+  // a serving process holds `ch_users` from its migration 009 to the end of its first transaction, and in that
+  // transaction it removes the sessions that are no longer live. A renewal that waited for `ch_users` with its session's
+  // row taken would stand in that removal's way, and PostgreSQL would end one of the two. Here the holder is that
+  // start: it holds `ch_users` as 009 does, finds the session's row free while the renewal waits (NOWAIT: a row that
+  // the renewal held would fail it at once), and removes the session or leaves it.
+  List("removes the session"->Status.Unauthorized,"leaves the session"->Status.Ok).foreach { (sweep,expected) =>
+    test(s"a renewal that waits for the users' table, held as a start holds it, has not taken its session's row: the holder $sweep without waiting, and the renewal then answers ${expected.code}") {
+      fixture(2592000,false).use { f => for {
+        logged <- f.login
+        digest=Wire.hash(logged.cookie.stripPrefix("chronicle_session="))
+        usersHeld=Resource.make(IO.blocking(java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))))(c => IO.blocking { try c.rollback() finally c.close() })
+          .evalTap(c => IO.blocking { c.setAutoCommit(false); scala.util.Using.resource(c.createStatement())(_.execute("LOCK TABLE ch_users IN ACCESS EXCLUSIVE MODE")); () })
+        _ <- usersHeld.use { holder => lockedRequest(f,holder,"/api/session/refresh",logged.cookie).use { renewal => for {
+          _ <- awaitBlocked(f,holder,1)
+          free <- IO.blocking(Sql.one(holder,"SELECT 1 FROM ponygirls_account_sessions WHERE digest=? FOR UPDATE NOWAIT",digest)(_ => true))
+          _ <- IO(assertEquals(free,Some(true)))
+          _ <- if(expected==Status.Unauthorized) IO.blocking(Sql.exec(holder,"DELETE FROM ponygirls_account_sessions WHERE digest=?",digest)).void else IO.unit
+          _ <- IO.blocking(holder.commit())
+          response <- renewal.joinWithNever
+          _ <- IO { assertEquals(response.status,expected); assertEquals(response.header("Set-Cookie").nonEmpty,expected==Status.Ok) }
+        } yield () }}
+        after <- f.browserPost("/api/session/refresh",logged.cookie)
+        _ <- IO(assertEquals(after.status,expected))
+      } yield () }.unsafeRunSync()
+    }
+  }
+
   test("BG GoodCommunication specified: a raw expiry extension blocked beyond expiry still invalidates authority at actual trigger time") {
     fixture(2592000,false).use { f => for {
       logged <- f.login
