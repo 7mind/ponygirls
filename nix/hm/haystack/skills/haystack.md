@@ -14,8 +14,8 @@ description: >-
 ## Document
 Seven required members: `title` and `description` (nonempty), `fields` (any
 JSON; `{}` if none), `type`, `status`, `importance` (`low`, `medium`, `high`),
-`human-attention` (`required` puts the record in the owner's inbox while it
-is not archived; otherwise `cleared`). Two optional: `links` (pairs `["kind","project:item"]`; a URL is
+`human-attention` (`required` or `cleared`; the owner's inbox shows the
+`required` records that are not archived). Two optional: `links` (pairs `["kind","project:item"]`; a URL is
 not a link target) and `tags` (strings). No other members. Limits: title 512
 and description 65,536 UTF-16 units, one string under `fields` 262,144 such
 units, the document 1 MiB. The server adds author and time.
@@ -44,8 +44,9 @@ Optional in every type: `sources` (evidence, a list of
 machine only goes to Manure first), `refs` (related
 tickets and merge requests, `{system, id, url}`), `review_after` (a number
 `yyyymmdd`), `attention_reason` (why the owner must look: give it whenever
-you set `human-attention: required`; records of upstream accounting and
-skill drafts are set to `required` by their skills and need none).
+you set `human-attention: required`, except on the first write of an
+upstream-accounting record or a skill draft, which its skill sets to
+`required`).
 Tags: lower-case topics, at most six, and the ticket ID exactly as its tracker
 writes it; never the type.
 A typed node sits directly under `fields` and has exactly these members:
@@ -95,7 +96,8 @@ person cleared back to `required` without a new reason.
 
 ## Read
 `retrieve` ranks by words, and by meaning where the server has an embedding
-model, over title, description and tags unless the operator added fields.
+model, by default over title, description and tags (the operator can change
+what is indexed).
 `search` lists by exact conditions and also matches words inside `fields`.
 `get` returns one whole record. Queries: `project:p type:handoff status:open`,
 `tag:x`, `modified-at > "2026-12-01T00:00:00Z"`, `created-by:u`,

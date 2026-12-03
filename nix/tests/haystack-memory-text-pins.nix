@@ -18,8 +18,8 @@ let
     "nix/hm/haystack/context.md" = "a531e50fba8b0aa44d1b92abae3ee0ff60654e02a73e979590141e268827689c";
     "nix/hm/haystack/listing.txt" = "bf596d35ec26f42039ac7d31de975ba99f3e5a6f0771e2f83cc1b9ea911ef531";
     "nix/hm/haystack/skills/haystack-github-accounting.md" = "cacb7df48376d6820d1fec151f7aec81f2bf0e5b503208fa3c1c2903ec8a05d7";
-    "nix/hm/haystack/skills/haystack-skill-drafts.md" = "e7d351ed3689c52886308272b9d1c09b21f852c68a3e7c2b267096538e06d00b";
-    "nix/hm/haystack/skills/haystack.md" = "6abfaeacce8b5fc443554decb3a47654f55ef5ae5cccd4296260cf7177fb059c";
+    "nix/hm/haystack/skills/haystack-skill-drafts.md" = "6f4136539b6ef24d6f584e8d7d711b752ee685580393023b98d4c40d53f25146";
+    "nix/hm/haystack/skills/haystack.md" = "6725a65ffcf7fa82bf621308992cf08e895e0d006ba49a2ea44fa7aa1b110f7d";
     "nix/pkg/llm-contexts/pi-context.md, section \"${manualSection}\"" = "565f80eddd581a99f15671a7cfb27868d7e6a202d70d48867c3adbde16d22338";
   };
   # Every file of the skills directory is hashed, so that one added there cannot ship unpinned.

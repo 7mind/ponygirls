@@ -35,9 +35,8 @@ The project is the activity project that `haystack whoami` names.
    analysis of the evidence, the reusable procedure, its triggers, boundaries
    and counterexamples, and its own check of installed skills and of drafts
    for overlap. Put the evidence and the drafts you found into its task: it
-   does not inherit this skill, and it can read Haystack only where its tools
-   are granted. Review its candidate against what was observed. Without
-   subagents, do the analysis yourself and say so.
+   does not inherit this skill. Review its candidate against what was
+   observed. Without subagents, do the analysis yourself and say so.
 5. Document: `status: actual`, `human-attention: required` on the first
    write. A draft or an amendment has `type: skill-draft` and `fields.skill` =
    `{"type":"md","content":"<complete SKILL.md with frontmatter, its text
