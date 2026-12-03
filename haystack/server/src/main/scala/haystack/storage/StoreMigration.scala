@@ -36,9 +36,14 @@ enum StoreMigrationRefusal(val code: String, val text: String) {
   case TargetOtherBuild extends StoreMigrationRefusal("target-other-build",
     "the target holds a migration under the layout of another build of this server: this binary does not go on with it; finish the migration with the build that began it, or go back with revert-store")
   /** The same of an earlier build's unfinished import when the source is not retired: that build's run ended before
-    * its verification passed, and with this binary the way on is a new run on an empty target. */
+    * `retire`, and with this binary the way on is a new run on an empty target. */
   case TargetOtherBuildUnretired extends StoreMigrationRefusal("target-other-build",
     "the target holds an unfinished migration under the layout of an earlier build of this server, and the source is not retired: this binary does not go on with it; empty the target store and run the command again, or finish the migration with the build that began it")
+  /** The same of a target under a later build's layout when the source is not retired: there is nothing to go back
+    * from, and this binary cannot tell whether that build's import ended (a store that build completed and serves
+    * holds the same row), so the line names that build and not the emptying of the target as the way on. */
+  case TargetLaterBuildUnretired extends StoreMigrationRefusal("target-other-build",
+    "the target is laid out by a later build of this server, and the source is not retired: this binary cannot tell whether that build's migration ended; use the build that laid the target out, and empty the target store only if that build's run is known not to have completed")
   /** What going back says of a target that a later build laid out: a build takes back only what it can read. */
   case TargetLaterBuild extends StoreMigrationRefusal("target-later-build", "the target is laid out by a later build of this server than this binary: nothing was done; go back with that build or a later one")
   case SourceNotRetired extends StoreMigrationRefusal("source-not-retired", "the source is not retired: there is nothing to go back from, and nothing was done")
@@ -174,6 +179,7 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
         // Emptying the target is named only where nothing else holds it: an earlier build's unfinished import of a
         // source that is not retired. A later build's layout may be a completed store that build serves.
         case ImportState.OtherBuild(_, false) if view.retirement.isEmpty => refuse(StoreMigrationRefusal.TargetOtherBuildUnretired)
+        case ImportState.OtherBuild(_, true) if view.retirement.isEmpty => refuse(StoreMigrationRefusal.TargetLaterBuildUnretired)
         case ImportState.OtherBuild(_, _) => refuse(StoreMigrationRefusal.TargetOtherBuild)
         case _ => IO.unit
       })

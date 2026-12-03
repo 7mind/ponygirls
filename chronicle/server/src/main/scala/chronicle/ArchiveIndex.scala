@@ -120,9 +120,10 @@ trait ArchiveIndex {
     * the reader owns none, the ones shared with the reader; in the order of their ids' texts, read in one state. An id
     * that no readable session carries names none: no answer tells it from an id that only other sessions carry.
     * `invalid` for an id [[SessionScopePolicy.validateProducerId]] refuses, and for an id that names more than
-    * [[SessionScopePolicy.maximumSessions]] sessions ([[SessionScopePolicy.bounded]]: refused, never cut). Charges
-    * nothing (ids and owners, of sessions the reader may read); it is a read under `readBudget`'s deadline, as the read
-    * of the session it serves. */
+    * [[SessionScopePolicy.maximumSessions]] sessions ([[SessionScopePolicy.lookupBounded]]: refused, never cut, in
+    * words of its own, [[SessionScopePolicy.lookupTooManySessions]], which send the caller to a read by the session's
+    * id; a scope of that many is refused in the scope's). Charges nothing (ids and owners, of sessions the reader may
+    * read); it is a read under `readBudget`'s deadline, as the read of the session it serves. */
   def producerSessions(reader: String,producerSessionId: String,readBudget: ReadBudget): List[ProducerSession]
 }
 private[chronicle] final case class ArchiveSql(text: String,args: List[Sql.Param])
@@ -403,7 +404,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     db.transaction { c =>
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
       materialization.begin(c)
-      ProducerSessionRows.named(c,archive.visible,reader,List(producerSessionId)).getOrElse(producerSessionId,Nil)
+      ProducerSessionRows.named(c,archive.visible,reader,List(producerSessionId),SessionScopePolicy.lookupBounded).getOrElse(producerSessionId,Nil)
     }.sortBy(_.id.toString)
   }
   def browse(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector]): ArchiveResult =
