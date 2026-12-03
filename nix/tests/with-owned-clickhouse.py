@@ -207,12 +207,18 @@ def parse_arguments(arguments):
 
 
 def automatic_ports():
-    """(first, last) of the numbers the kernel hands out by itself, as this run finds them."""
-    try:
-        text=Path(PORT_RANGE_FILE).read_text()
-        first,last=map(int,text.split())
+    """(first, last) of the numbers the kernel hands out by itself, as this run finds them: PORT_RANGE_FILE holds two
+    decimal numbers with 1 <= first <= last < PORTS_END. Whatever else it holds is refused with what was found: the
+    kernel writes nothing else, and no port is chosen from a range that was not understood."""
+    try: found=Path(PORT_RANGE_FILE).read_bytes()
     except OSError as failure: raise Usage(f'the kernel\'s range of automatic ports cannot be read: {failure}')
-    except ValueError: raise Usage(f'the kernel\'s range of automatic ports cannot be read: {PORT_RANGE_FILE} holds {text!r}, not two numbers')
+    fields=found.split()
+    # Digits and nothing else: no sign, no other notation, no other script. int() refuses more digits than it reads.
+    try: first,last=map(int,fields) if len(fields)==2 and all(map(bytes.isdigit,fields)) else (0,0)
+    except ValueError: first=last=0
+    if not 1<=first<=last<PORTS_END:
+        raise Usage(f'the kernel\'s range of automatic ports cannot be read: {PORT_RANGE_FILE} holds {found[:64]!r}{"..." if len(found)>64 else ""}, '
+            f'not two decimal numbers "first last" with 1 <= first <= last <= {PORTS_END-1}')
     return first,last
 
 
