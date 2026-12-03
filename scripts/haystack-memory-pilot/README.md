@@ -360,9 +360,18 @@ Condition B as frozen (`conditions.py` at this commit; A is unchanged from the d
 | `AGENTS.md` | 21,648 | `822eaa202a04b2a0` |
 | `APPEND_SYSTEM.md` | 6,349 | `51fff2af26b450b5` |
 | `mcp.json` | 559 | `bd26a2ef4690f80f` |
-| `skills/haystack/SKILL.md` | 8,430 | `6abfaeacce8b5fc4` |
+| `skills/haystack/SKILL.md` | 8,462 | `6725a65ffcf7fa82` |
 | `skills/haystack-github-accounting/SKILL.md` | 3,946 | `cacb7df48376d682` |
-| `skills/haystack-skill-drafts/SKILL.md` | 3,648 | `e7d351ed3689c528` |
+| `skills/haystack-skill-drafts/SKILL.md` | 3,586 | `6f4136539b6ef24d` |
 
 The same texts are pinned by `nix/tests/haystack-memory-text-pins.nix`. The held-out set (`heldout.py`) is written
 after this commit.
+
+Amended on 3 December 2026 before any held-out session had run (the table above shows the amended files): the
+reviewer's check of the corrections found four of the sentences changed at the freeze still false of the code or
+contradicting another skill. Each was narrowed or deleted, in the two skills only: `haystack` says that attention is
+`required` or `cleared` and that the inbox shows the `required` records that are not archived; that ranked
+retrieval covers title, description and tags by default (the operator can change what is indexed); and that the
+exception from `attention_reason` is the first write of an accounting record or a skill draft.
+`haystack-skill-drafts` no longer says what a subagent can read. The held-out set was being written from the frozen
+section and skill while this was done; no scenario of it had been seen by the coordinator.
