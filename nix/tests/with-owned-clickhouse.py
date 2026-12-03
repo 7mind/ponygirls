@@ -5,10 +5,11 @@ Usage: with-owned-clickhouse.py [--child-timeout-seconds=N] [--docker] COMMAND [
 seconds (default CHILD_TIMEOUT_SECONDS, at most MAX_CHILD_TIMEOUT_SECONDS) with exit EXIT_TIMEOUT.
 
 Without --docker the server is a process of the binary named by CLICKHOUSE_BIN (the flake's nixpkgs build: Nix checks and
-the pinned shell): embedded configuration, loopback ports chosen here, data and logs in a private temporary directory,
-killed and removed at the end. With --docker it is a container of the official image of the same version, named
-ponygirls-ch-test-<token>, published on 127.0.0.1 only, with memory and CPU limits and no host mount, removed with its
-volume at the end; only a container that carries this run's label is ever stopped or removed.
+the pinned shell), started without ClickHouse's watchdog process before it: embedded configuration, loopback ports chosen
+here, data and logs in a private temporary directory, killed and removed at the end. With --docker it is a container of
+the official image of the same version, named ponygirls-ch-test-<token>, published on 127.0.0.1 only, with memory and CPU
+limits and no host mount, removed with its volume at the end; only a container that carries this run's label is ever
+stopped or removed.
 
 The loopback ports chosen here (the native server's HTTP port and the four others of the embedded configuration; the one
 port a container is published on) are numbers the kernel gives to no socket by itself: they lie outside its range of
@@ -22,8 +23,10 @@ The command gets, either way:
   CLICKHOUSE_TEST_URL            http://127.0.0.1:<port>, the server's HTTP interface
   CLICKHOUSE_TEST_USER           the user to name
   CLICKHOUSE_TEST_PASSWORD_FILE  a file that holds that user's password (--docker only: the image requires one)
-  CLICKHOUSE_TEST_CONTROL        an executable: `kill` ends the server with SIGKILL, `start` starts it again on the same
-                                 data and the same ports and returns once it answers; each exits 0 or prints the reason
+  CLICKHOUSE_TEST_CONTROL        an executable: `kill` ends the server with SIGKILL and returns when the server has ended
+                                 (nothing of it holds the data directory or a port: a `start` may follow at once), `start`
+                                 starts it again on the same data and the same ports and returns once it answers; each
+                                 exits 0 or prints the reason
   PONYGIRLS_OWNED_CLICKHOUSE_ROOT  the private directory; its file .owned-test-only names the marker and the URL
 """
 import contextlib
@@ -69,6 +72,10 @@ DOCKER_HTTP_PORT=8123
 USER='default'
 # The embedded configuration listens on these besides HTTP; each gets a loopback port of its own.
 NATIVE_OTHER_PORTS=('tcp_port','interserver_http_port','mysql_port','postgresql_port')
+# In the native server's environment, as the provider's launcher has it (nix/clickhouse/provider.py): no watchdog.
+# Started as it is here, without a terminal, ClickHouse otherwise forks, and the process that was started only watches
+# its child, the server: this wrapper would signal both and wait for the watchdog, and nobody would wait for the server.
+SERVER_ENVIRONMENT={'CLICKHOUSE_WATCHDOG_ENABLE':'0'}
 # The kernel's range of automatic ports, first and last: its numbers go to any socket bound to port 0 and to any outgoing
 # connection, at any time. A port chosen there is some day another socket's when the server binds it, again, after a `kill`.
 PORT_RANGE_FILE='/proc/sys/net/ipv4/ip_local_port_range'
@@ -284,6 +291,9 @@ class Server:
 
 class NativeServer(Server):
     """A process of the binary this wrapper started, in a session of its own; nothing else is ever signalled.
+    The child is the server itself (SERVER_ENVIRONMENT), so a wait for the child is a wait for the server: it returns
+    when the server's last thread has ended, and by then the server holds neither the lock of its data directory
+    (data/status) nor a socket. That is what kill() rests on.
     The server's pid, and with it the id of its process group, is this wrapper's exactly while the child is unreaped:
     an unreaped child keeps its pid whatever its state. Once it was reaped the number can belong to any process, so
     the group is signalled, and the pid named at all, only before that."""
@@ -301,7 +311,8 @@ class NativeServer(Server):
         arguments=[self.binary,'server','--',f'--path={self.data}/',f'--http_port={self.port}','--listen_host=127.0.0.1',
             '--logger.level=warning',f'--logger.log={self.root}/server.log',f'--logger.errorlog={self.root}/server.err.log','--logger.console=0']
         arguments+=[f'--{name}={port}' for name,port in zip(NATIVE_OTHER_PORTS,self.others)]
-        self.process=subprocess.Popen(arguments,cwd=self.data,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        self.process=subprocess.Popen(arguments,cwd=self.data,env=dict(os.environ,**SERVER_ENVIRONMENT),stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
 
     def unreaped(self):
         """Popen sets returncode when it reaps the child, and nothing else here reaps it (reap_orphans leaves it out)."""
@@ -312,7 +323,10 @@ class NativeServer(Server):
     def processes(self): return {self.process.pid} if self.unreaped() else set()
 
     def kill(self):
-        # The session is the server's own: SIGKILL reaches the server and whatever it forked, and nothing else.
+        """Returns when the server has ended: nothing of it holds the data directory or a port, and a start may follow
+        at once."""
+        # The session is the server's own: SIGKILL reaches the server and whatever it forked, and nothing else. The wait
+        # is for the server (see the class): what it forked gets the signal with it and is waited for by nobody.
         if self.unreaped():
             with contextlib.suppress(ProcessLookupError): os.killpg(self.process.pid,signal.SIGKILL)
             self.process.wait()
@@ -369,6 +383,7 @@ class DockerServer(Server):
     def kill(self):
         if not self.owned(): raise RuntimeError(f'refused: container {self.name} does not carry this run\'s label')
         self.docker('kill','--signal','KILL',self.name)
+        # Answers when the container has stopped: every process in it has ended, the server among them.
         self.docker('wait',self.name)
 
     def remove(self):
