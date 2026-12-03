@@ -25,9 +25,11 @@ pi -e ./nix/pkg/pi-extensions/ponygirls-decisions
 - The inbox frame shows `pending N` / `all` tabs and the repository name (the
   directory owning the Git common directory, so worktrees show the main repository).
   Questions originating in the active session carry a `[this session]` marker in
-  both tabs and in detail. Rows show creation and last-modification ages (for
-  example, `2h 30m ago`); the selected question's preview and detail show both
-  ages alongside UTC timestamps at minute precision. Long questions are
+  both tabs and in detail. They appear first in both tabs, in non-TUI summaries,
+  and in question-ID completions, oldest by creation time first. Ties and questions
+  from other sessions follow ascending question number. Rows show creation and
+  last-modification ages (for example, `2h 30m ago`); the preview and detail show
+  both ages alongside UTC timestamps at minute precision. Long questions are
   ellipsized to reserve room for both ages; narrow rows place ages below the
   question instead. Ages refresh while the inbox is open. Detail also shows the full originating
   session ID.
@@ -115,8 +117,8 @@ rewrite a question.
 
 Call `decisions` with `action: "list"` to read pending summaries. `status` may be
 `pending`, `answered`, `dismissed`, or `all`; `offset` and `limit` paginate (10 by
-default, maximum 50). `action: "get", id: "Q12"` retrieves full context and the
-current answer.
+default, maximum 50) after applying the same current-session-first order as the
+inbox. `action: "get", id: "Q12"` retrieves full context and the current answer.
 
 If the user prefers to answer in chat, the agent should read the full question
 with `get`, then record the user's explicit answer or dismissal itself:
@@ -192,10 +194,12 @@ Answered in other sessions: Q2, Q4 (+12 more)
 Dismissed in other sessions: Q6
 ```
 
-Empty rows are omitted. Each row shows at most five IDs, with exact overflow;
-unanswered questions are oldest-first and resolutions use latest modification
-rather than question number. Subsequent insertions contain only uncommunicated
-revisions, at most five per message. Answer edits, dismissals and reopenings are
+Empty rows are omitted. Each row shows at most five IDs, with exact overflow.
+Current-session questions come first in the initial index and subsequent changes,
+oldest by creation time first. For other sessions, unanswered questions are
+oldest-first and resolutions use latest modification rather than question number.
+Subsequent insertions contain only uncommunicated revisions, at most five per
+message. Answer edits, dismissals and reopenings are
 explicit; reopening withdraws the previous answer. Omitted records are never
 marked delivered, so later runs can drain overflow. Unchanged state adds no new
 message—not even “No changes.” The live badge continues updating independently.
