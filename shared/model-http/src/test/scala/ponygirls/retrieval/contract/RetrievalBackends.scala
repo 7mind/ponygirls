@@ -184,14 +184,18 @@ private[retrieval] final class FailingStore(inner: RetrievalStore) extends Retri
   }
   def unit[A](work: RetrievalUnit => A): IO[A] = failing[A]((made,ended) => inner.unit(view => ended(work(new Whole(view,made)))))
   def read[A](work: RetrievalReads => A): IO[A] = failing[A]((made,ended) => inner.read(view => ended(work(new Reads(view,made)))))
-  /** The store's own claim, failed as a unit of work that makes [[IndexCall.Claim]] is, and counted among them. It is
-    * the inner store's call, whatever units that is made of, so the failure falls around the call and not inside a
-    * unit: refused, the inner store is not asked, and nothing of the call exists; after a commit, the inner store's
+  /** The store's own claim, failed as a unit of work that makes [[IndexCall.Claim]] is, and counted among them.
+    * Refused, it is a unit of the inner store that claims and is then refused inside it, as every refused unit of
+    * this store is: the inner store ran the claim and is to keep nothing of it, which the cases hold by the job's
+    * next claim. Otherwise it is the inner store's own call, whatever units that is made of: after a commit, that
     * call has ended, claim and all, and the caller is told the failure instead. */
   def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = IO.defer {
     val taken=armed.get.filter(_.call==IndexCall.Claim).flatMap { plan => val number=plan.units.incrementAndGet(); Option.when(plan.which(number))((plan,number)) }
     taken match {
-      case Some((plan,number)) if plan.point==FailurePoint.Refused => IO.blocking(plan.refused(number)) *> IO.raiseError(StorageFailure(plan.failureClass,None))
+      case Some((plan,number)) if plan.point==FailurePoint.Refused =>
+        val failure=StorageFailure(plan.failureClass,None)
+        // What the claim itself throws comes first, as in every unit: only a unit whose work returned is refused.
+        inner.unit[Option[WorkClaim]] { view => view.claim(leaseSeconds,now); throw failure }.recoverWith { case `failure` => IO.blocking(plan.refused(number)) *> IO.raiseError(failure) }
       case Some((plan,_)) => inner.claim(leaseSeconds,now) *> IO.raiseError(StorageFailure(plan.failureClass,None))
       case None => inner.claim(leaseSeconds,now)
     }
