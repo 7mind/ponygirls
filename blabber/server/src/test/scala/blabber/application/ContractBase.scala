@@ -7,6 +7,8 @@ import cats.effect.IO
 /** The behavioural contract of the service, written once and run against every [[StoreAdapter]]: the hand-written
   * in-memory store and the production PostgreSQL store. */
 abstract class ContractBase(adapter: StoreAdapter) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = adapter.bound
   def check(name: String)(body: World => IO[Unit]): Unit = checkWith(name, Fixtures.limits)(body)
   def checkWith(name: String, limits: Limits)(body: World => IO[Unit]): Unit =
     test(s"$name [${adapter.label}]") { run(adapter.store.use(store => World.create(store, limits).flatMap(body))) }
@@ -49,3 +51,5 @@ final class PostgresChatSuite extends ChatContract(PostgresAdapter)
 /** On the store that reads a pull's answer in one state and writes its acknowledgement later, with others
   * ([[blabber.support.BatchingPullStore]]): the callers of a pull rely on nothing beyond what the port says. */
 final class BatchingChatSuite extends ChatContract(BatchingAdapter)
+/** On Blabber's storage on ClickHouse (`blabber.storage.clickhouse`), under the bound that leg declares. */
+final class ClickHouseChatSuite extends ChatContract(ClickHouseAdapter)
