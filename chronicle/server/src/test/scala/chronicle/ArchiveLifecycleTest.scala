@@ -197,7 +197,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(s.epochs.indexing(),indexing)
     assertEquals(List("a","b","c").map(s.queue.owners(_).enabled),List(true,true,true))
   }}
-  on(StorePart.Content,StorePart.Jobs)("a start that its declaration refuses in the first phase changes nothing and reports nothing; the next start does it all") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Find,StorePart.Context)("a start that its declaration refuses in the first phase changes nothing and reports nothing; the next start does it all") { store { s =>
     val archive=s.archive; val base=s.config
     val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
     val head=archive.ingest("a",revision(identity,1,answered))
