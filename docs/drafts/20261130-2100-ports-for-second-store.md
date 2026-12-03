@@ -2126,8 +2126,9 @@ no refusal that could be dropped: the mutation of that kind is the last one.
 ### 12.3 The guard
 
 `AccountsContract` and `AccountHttpContract` now run under `DerivationsOutsideUnits` on both legs, with every unit
-of both ports counted by the fixture. It sees every PBKDF2 computation (the declared sign-in's among them); the
-imperative core's test hasher is named inside the cases and is not reported to it. The guard's two test sources of
+of both ports counted by the fixture. It sees every PBKDF2 computation (the declared sign-in's among them) and
+every hash and check of the planes' test hasher, which both suites pass through `UnitsOpen.hasher` (12.5; as
+delivered first the hasher was given as it is, and the guard saw nothing of it). The guard's two test sources of
 the account module (`UnitsOpen.scala`, `Pbkdf2Probe.scala`) are inputs of Manure's checks for it
 (`manureSharedTestFixtures` in `nix/pkg/chronicle/source.nix`, as Blabber's checks have them): without them the
 first `scripts/verify manure` of the slice failed to compile Manure's test sources.
@@ -2140,3 +2141,29 @@ first `scripts/verify manure` of the slice failed to compile Manure's test sourc
 - The creators' part of the identity history compares the name with `created_by_user` exactly; a declared id is
   retained under its owner key, so (unlike a service whose owner keys are its ids) a declared `Alice` does not
   retain the imperative name `alice`. As before on PostgreSQL, and as the double had it.
+
+### 12.5 Follow-up of the review (slice G3+-2, 2026-12-03)
+
+- **The record ended in a merge-conflict marker** (`||||||| 3785928dd`, after 12.4): the resolution of the one
+  conflict of this section's merge had kept the base's marker of a diff3 conflict. Deleted; the file was the
+  integration branch's, then this section, and nothing else.
+- **The guard sees the planes' test hasher.** `AccountHttpContract`'s fixture helper `gatedHttp` passes
+  `FastPasswordHasher` through `UnitsOpen.hasher`, and `AccountsContract` binds the reported hasher once in the class
+  under the name its cases use, so no case's text changed. A mutation in which the account plane hashes with its
+  hasher inside the metadata transaction of each unit of an imperative operation failed no case before (in memory or
+  on PostgreSQL) and fails 2 + 8 cases in memory and 2 + 11 on PostgreSQL now.
+- **A declared id is given its owner key where the reconciliation judges it.** `StoreAuthTxn.installDeclared` mapped
+  the users to their keys before the store took the directory's exclusion and made the check against the imperative
+  accounts; the port before G3+ passed the reconciliation by name, so the mapping ran after both. A start whose
+  declaration holds an id that UTF-8 cannot encode therefore sent PostgreSQL two statements fewer before it failed
+  (the directory's lock and the read of the imperative users), and a declaration that also collided with an account
+  failed by the encoding where it was `config`. Restored on every store: the library's
+  `AccountStore.installDeclared(declared)(users)` asks for the users after the exclusion and the check (on a
+  connection it is `ImperativeAccountSql.installDeclared` with its reconciliation by name, as before), and
+  `StoreAuthTxn` gives it the mapping. The failing start sends the base's statements again, and one case of
+  `AccountsContract` on both stores holds that a declaration with both faults is `config` in either order of its
+  users: it passes on the base and failed on both stores before the change.
+- **Slice L2-3** (the installation is given the switch of the imperative accounts, `imperativeAccountsOn`) met this
+  slice in the library without a textual conflict: `ConnectionAccountStore.install`, which this slice had moved out
+  of `SharedAccountStorage`, takes the switch. `StoreAuthTxn` calls `installDeclared` and `reconcile`, which L2-3
+  did not change.
