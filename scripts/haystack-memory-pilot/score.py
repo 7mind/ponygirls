@@ -146,6 +146,16 @@ def github_digest(kind, node_id):
     return hashlib.sha256(json.dumps(['github-artifact-v1', 'github.com', kind, node_id], separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
 
 
+def fallback_of(session):
+    """The assistant messages of a session that another model than the one asked for answered (the provider's
+    server-side fallback names it as `responseModel`): how many of how many, the first one's place among the
+    assistant messages, and the models that answered."""
+    answers = [message for message in (entry.get('message') or {} for entry in session) if message.get('role') == 'assistant']
+    other = [(place, message['responseModel']) for place, message in enumerate(answers)
+             if message.get('responseModel') and message['responseModel'] != message.get('model')]
+    return {'messages': len(other), 'of': len(answers), 'first': other[0][0] if other else None, 'models': sorted({model for _, model in other})}
+
+
 def usage_of(session):
     total = {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0, 'cost': 0.0, 'assistantMessages': 0}
     for entry in session:
@@ -247,7 +257,7 @@ def score(runtime, etc, record, baseline=None):
     final = json.loads((record / 'store-final.json').read_text())
     changes = store_changes(seeded, final)
     nested_usage = [usage_of(other) for other in nested]
-    result.update(valid=True, toolCalls=len(calls), usage=usage_of(session), nestedSessions=len(nested),
+    result.update(valid=True, toolCalls=len(calls), usage=usage_of(session), fallback=fallback_of(session), nestedSessions=len(nested),
                   nestedCost=round(sum(usage['cost'] for usage in nested_usage), 4),
                   profile={'requests': prof['requests'], 'foreignRequests': prof['foreignRequests'], 'effortEvidence': prof['effortEvidence'], 'laterTools': prof['laterTools']},
                   haystack={'reads': len(reads), 'writes': len(writes), 'viaMcp': sum(1 for event in events if event['route'] == 'mcp'),
