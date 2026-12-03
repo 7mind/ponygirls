@@ -109,7 +109,7 @@ object ClickHouseFixture {
     val select = text.indexOf(") SELECT ")
     val selected = if (select < 0) text else text.substring(select + 2)
     // What a generation holds (`Generations`): by the staged table and by what is selected of its rows.
-    def held: Option[String] = Option.when(selected.contains(" AS r INNER JOIN (SELECT p.s1 AS stage")) {
+    def held: Option[String] = Option.when(selected.contains(" AS r ALL INNER JOIN (SELECT p.s1 AS stage")) {
       val table = selected.substring(selected.indexOf(" FROM ch_") + 6).takeWhile(char => char.isLetterOrDigit || char == '_')
       if (table.startsWith("ch_vectors")) "vectors of pieces" else if (table == "ch_spans") "spans of a passage" else if (table == "ch_passages") (if (selected.contains("r.passage_id = ")) "a passage by its id" else "passages")
       else if (table == "ch_pieces") (if (selected.contains("toUInt64(r.cost)")) "costs of chunks" else if (selected.contains("r.link AS link")) "pieces" else "chunks") else table
