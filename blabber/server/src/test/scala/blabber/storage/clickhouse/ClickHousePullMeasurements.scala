@@ -228,6 +228,57 @@ object ClickHousePullMeasurements {
     }
   }
 
+  /** The worst step: as many pulls as a step takes ([[PullSteps.StepPulls]]) of one session of an issued token, 200
+    * messages above their cursor, and an attach of the session as it is before the steps go on, so that the step
+    * decides every pull again: its caller's standing from the account rows and a range of the 200 messages, each by
+    * itself. And what a post that arrives when that step begins waits. */
+  private def worst: IO[Unit] = (for {
+    database <- ClickHouseAdapter.database
+    recorded <- ClickHouseAdapter.recorded(database)
+    (engine, wire) = recorded
+    steps = new HeldSteps
+    backend = ((clock, standing) => Resource.eval {
+      val built = new ClickHouseBlabberStorage(engine, ClickHouseAdapter.index(IndexingPolicy.defaults), standing, clock, Shape, Admissions, steps)
+      steps.of(built)
+      built.migrate.as(built)
+    }): blabber.http.Backend
+    routes <- Routes.over(Limits, chat => steps.held(chat), Fixtures.live, backend, told = true, SearchSetup.lexical, None)
+  } yield (wire, routes._1, routes._2)).use { (wire, routes, held) =>
+    def ok(what: String)(reply: blabber.http.Reply): blabber.http.Reply = { if (reply.status != 200) throw new IllegalStateException(s"$what: ${reply.status}"); reply }
+    val count = PullSteps.StepPulls
+    for {
+      session <- routes.session("alice")
+      issued <- routes.account(Method.POST, "/tokens", Some(session.cookie), Some(Json.obj("name" -> Json.fromString("laptop"), "scopes" -> Json.arr(Json.fromString("api")))),
+        Routes.ActorHeader -> session.actor).map(ok("token issue"))
+      secret = issued.json.hcursor.get[String]("secret").fold(error => throw error, identity)
+      _ <- routes.attach(secret, "pi:s1", "nick1").map(ok("attach"))
+      sender <- sessions(held, MainRoom, 2, 1).map(_.head)
+      _ <- (1 to 200).toVector.grouped(100).toVector.traverse_ { group =>
+        held.transaction { unit =>
+          group.foreach(seq => unit.appendMessage(Message(MainRoom, seq, MessageKind.Chat, sender.owner, Some(Sender(sender.id, sender.handle.text, sender.kind)), sender.agent, None, Vector.empty,
+            s"message $seq of the measurement", None, Start), None, Vector.empty))
+        }
+      }
+      _ <- held.hold
+      // A few at a time, each group waiting before the next begins: the recorded engine admits 8 units that only
+      // read at once and 64 waiting, and a request is several.
+      pulling <- (1 to count).toVector.grouped(8).toVector.foldLeftM(Vector.empty[cats.effect.FiberIO[blabber.http.Reply]]) { (started, group) =>
+        group.traverse(_ => routes.pull(secret, "pi:s1", after = 0).start).map(started ++ _).flatTap(all =>
+          until(held.waiting.map(_ == all.size)).timeoutTo(60.seconds, IO.raiseError(new IllegalStateException("a pull did not come to wait"))))
+      }
+      _ <- routes.attach(secret, "pi:s1", "nick1").map(ok("attach again"))
+      _ <- quiet
+      before <- (IO(load), IO(wire.requests.size), held.steps).tupled
+      // A post that arrives as the step begins: it waits for that one step.
+      run <- timed(held.release *> (IO.sleep(50.millis) *> timed(routes.post(secret, "pi:s1", "a post behind the worst step"))).flatMap(posted => until(held.steps.map(_.size > before._3.size)).as(posted)))
+      statements = wire.requests.drop(before._2).map(ClickHouseStorageSuite.named)
+      replies <- pulling.traverse(_.joinWithNever)
+      after <- held.steps
+      _ <- say(s"worst step: $count pulls of one session of an issued token, 200 messages above their cursor, decided again after an attach of the session: steps of ${after.drop(before._3.size).mkString(" and ")}; " +
+        s"a post that arrived 50 ms after the step began was answered ${run._1._1.status} after ${ms(run._1._2)} ms; statements from the release to the post's answer: ${named(statements)}; the pulls answered ${replies.map(_.status).distinct.mkString(", ")} (load ${before._1} before, $load after)")
+    } yield ()
+  }
+
   /** The embedding worker's poll beside posts, with Blabber's shape of index (account-controlled, the senders as
     * owners, messages that expire): the look of a poll that finds nothing to claim, where every queued job is parked
     * (its owner's indexing is off) or expired (its message's retention has passed and no sweep has deleted it), and
@@ -268,7 +319,7 @@ object ClickHousePullMeasurements {
 
   def main(arguments: Array[String]): Unit = {
     println(s"pull measurements: shape $Shape, admissions $Admissions, load $load")
-    val parts = Map[String, IO[Unit]]("readers" -> readers, "step" -> step, "pulls" -> pulls, "burst" -> burst, "standings" -> standings, "worker" -> worker)
+    val parts = Map[String, IO[Unit]]("readers" -> readers, "step" -> step, "pulls" -> pulls, "burst" -> burst, "standings" -> standings, "worst" -> worst, "worker" -> worker)
     arguments.toVector.foreach(name => parts.getOrElse(name, throw new IllegalArgumentException(s"no such part: $name")).unsafeRunSync())
     println(s"pull measurements: done, load $load")
   }

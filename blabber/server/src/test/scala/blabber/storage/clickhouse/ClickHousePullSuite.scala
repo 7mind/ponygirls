@@ -200,6 +200,83 @@ final class ClickHousePullSuite extends PullFixture {
     } yield () })
   }
 
+  test("a step is bounded by the pulls it takes as well as by the rows it reads: three hundred pulls of one session that wait, a message above their cursor, and an attach of the session as it is before the steps go on, are decided again in steps of at most 127, none of them fails, and a unit that may write which arrived while the first step ran stores its message after that one step: the pulls of the first step answer the room as it was, those of the next as that unit left it") {
+    val Pulls = 300
+    run(one(admissions = ClickHouseAdapter.Admissions.copy(pulls = Pulls)).use { f => import f.*
+      val (gate, judged) = (new Gate, new AtomicInteger(0))
+      // Every pull's caller is judged once where its answer is read; the next judgement is the first of a step,
+      // which stays there, its unit open, until the case lets it go on.
+      val judge: CallerStanding => Unit = _ => if (judged.incrementAndGet() == Pulls + 1) gate.pass()
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        _ <- post(store, alice, "one")
+        before <- steps.steps
+        _ <- steps.hold
+        // A few at a time: the suites' engine admits 8 units that only read at once and 64 waiting.
+        pulls <- (1 to Pulls).toVector.grouped(48).toVector.foldLeftM(Vector.empty[cats.effect.FiberIO[Either[Throwable, Option[Pending]]]]) { (started, group) =>
+          group.traverse(_ => store.pull(asked(bob, after = 0, at = later), judge).attempt.start).map(started ++ _).flatTap(all => waits(all.size))
+        }
+        _ <- reattached(store, bob)
+        _ <- steps.release
+        _ <- awaited(gate.opened)
+        // A unit that may write arrives while the first step's unit is open: the second message of the room.
+        second = StoredMessage(Message(MainRoom, 2, MessageKind.Chat, alice.owner, Some(Sender(alice.id, alice.handle.text, alice.kind)), alice.agent, None, Vector.empty, "two", None, Start), None, Vector.empty)
+        stored <- Engines.arriving(engine) { view => view.put(BlabberRows.head(MainRoom, 2)); view.put(BlabberRows.message(second, ClickHouseAdapter.Shape.bucket)); view.put(BlabberRows.due(second)) }
+        _ <- IO(gate.go.countDown())
+        answers <- pulls.traverse(_.joinWithNever)
+        _ <- stored
+        after <- steps.steps
+        heads = answers.map(_.map(_.map(pending => (pending.head, pending.messages.map(_.seq)))))
+        _ = assertEquals((answers.count(_.isLeft), heads.count(_ == Right(Some((1, Vector(1))))), heads.count(_ == Right(Some((2, Vector(1, 2))))), after.drop(before.size), judged.get),
+          (0, 127, Pulls - 127, Vector(127, 127, 46), 2 * Pulls))
+        _ = assertEquals(PullSteps.StepPulls, 127, "the most pulls of a step in a serving process")
+      } yield ()
+    })
+  }
+
+  /** The outcome of a pull that was started, awaited no longer than a state that the system reaches by itself is: a
+    * pull is not cancelable from its answer to its step's end, so a case never waits for one directly that a
+    * stranded step could leave waiting. */
+  private def outcome[A](pulling: cats.effect.FiberIO[A]): IO[A] =
+    eventually("the pull is answered")(pulling.join.as(true).timeoutTo(100.millis, IO.pure(false))) *> pulling.joinWithNever
+
+  test("a hook that throws where it is asked for the unit of a step, in the call and not in its effect, fails that step as a unit that failed does: the pull that waits for it fails with what was thrown, no pull is left waiting and nothing of it exists; and the steps go on: a pull that comes afterwards is answered") {
+    run(one().use { f => import f.*
+      val thrown = new IllegalStateException("thrown where the unit of a step is asked for")
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        _ <- post(store, alice, "one")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        before <- (recorded(store, bob.id), steps.steps).tupled
+        _ <- steps.throwAtUnit(thrown)
+        refused <- pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy)).attempt.start.flatMap(outcome)
+        nothing <- (recorded(store, bob.id), steps.steps, steps.waiting).tupled
+        again <- pull(store, bob, after = 1, at = later).attempt.start.flatMap(outcome)
+        _ = assertEquals((refused.left.toOption, nothing, again.map(_.map(_.head))), (Option[Throwable](thrown), (before._1, before._2, 0), Right(Some(1))))
+      } yield ()
+    })
+  }
+
+  test("a hook that throws where it is told what a step took, in the call and not in its effect, after the step's unit has ended well, is not heard: the pulls of the step are answered and recorded; and the steps go on: a pull that comes afterwards is answered") {
+    run(one().use { f => import f.*
+      for {
+        alice <- agent(store, "alice", "pi:a1", "api")
+        bob <- agent(store, "bob", "pi:b1", "reviewer")
+        _ <- post(store, alice, "one")
+        _ <- steps.hold
+        pulls <- List(pull(store, alice, after = 1, at = later), pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy))).traverse(_.attempt.start)
+        _ <- waits(2)
+        _ <- steps.throwAtTaken(new IllegalStateException("thrown where a step tells what it took")) *> steps.release
+        told <- pulls.traverse(outcome)
+        made <- (recorded(store, alice.id), recorded(store, bob.id)).tupled
+        again <- pull(store, bob, after = 1, at = later).attempt.start.flatMap(outcome)
+        _ = assertEquals((told.map(_.map(_.map(_.head))), made, again.map(_.map(_.head))),
+          (List.fill(2)(Right(Some(1))), ((1, Some(later), Activity.Unknown, true), (1, Some(later), Activity.Busy, true)), Right(Some(1))))
+      } yield ()
+    })
+  }
+
   test("a step that the engine's queue of units that may write refuses has taken no pull when it fails: it then takes what waits at that moment, as far as a step reaches, and fails each of those pulls with the refusal, admission-full, which carries no class; no pull is left waiting, nothing of them exists, and made again they are recorded") {
     run(one(engine = config => config.copy(writers = AdmissionConfig(1, 1, 30.seconds))).use { f => import f.*
       val gate = new Gate

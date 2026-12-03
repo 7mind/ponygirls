@@ -27,9 +27,21 @@ final class HeldSteps extends StepHook {
   private val sizes = Ref.unsafe[IO, Vector[Int]](Vector.empty)
   private val under = new AtomicReference(Option.empty[ChatStore])
   private val storage = new AtomicReference(Option.empty[ClickHouseBlabberStorage])
-  def unit[A](transaction: (ChatTransaction => A) => IO[A])(work: ChatTransaction => A): IO[A] =
+  /** What the hook throws, once, where it is next asked for the unit of a step or told what a step took: thrown by
+    * the call itself, before any effect of it is made. */
+  private val thrown = new AtomicReference((Option.empty[Throwable], Option.empty[Throwable]))
+  def unit[A](transaction: (ChatTransaction => A) => IO[A])(work: ChatTransaction => A): IO[A] = {
+    thrown.getAndUpdate(armed => (None, armed._2))._1.foreach(error => throw error)
     gate.get.flatMap(_.traverse_(_.get)) *> IO.defer(under.get.fold(transaction(work))(_.transaction(work)))
-  def taken(pulls: Int): IO[Unit] = sizes.update(_ :+ pulls)
+  }
+  def taken(pulls: Int): IO[Unit] = {
+    thrown.getAndUpdate(armed => (armed._1, None))._2.foreach(error => throw error)
+    sizes.update(_ :+ pulls)
+  }
+  /** The next call for the unit of a step throws `error`, in the call and not in its effect. */
+  def throwAtUnit(error: Throwable): IO[Unit] = IO(thrown.updateAndGet(armed => (Some(error), armed._2))).void
+  /** The next call that tells what a step took throws `error`, in the call and not in its effect. */
+  def throwAtTaken(error: Throwable): IO[Unit] = IO(thrown.updateAndGet(armed => (armed._1, Some(error)))).void
   /** From now on no step begins: pulls read their answers and wait. */
   def hold: IO[Unit] = Deferred[IO, Unit].flatMap(held => gate.set(Some(held)))
   /** The steps go on: the first takes everything that waits. */

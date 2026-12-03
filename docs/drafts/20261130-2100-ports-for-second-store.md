@@ -1984,7 +1984,8 @@ Every sentence of 2.5's table for a pull holds by the mechanism named there, wit
 
 - *A step's size.* 2.3 has a step of 256 pulls read in one `getAll` of 1 024 keys; the engine's bound is 256 keys a
   call. A step takes as many pulls as the keys of one call hold (`PullSteps.StepKeys`: four rows a pull, shared where
-  pulls have them in common: 127 pulls of one room's sessions, 64 of sessions of 64 rooms), chosen against 256 pulls
+  pulls have them in common: 127 pulls of one room's sessions, 64 of sessions of 64 rooms; and 127 pulls at the
+  most, see "After the first review"), chosen against 256 pulls
   in three calls by measurement: 2 120 against 2 170 pulls a second, half the hold of the queue, and one statement
   for a group commit to declare.
 - *Where the queue's bound is counted.* The storage holds as many pulls as the service has connections from a
@@ -2074,6 +2075,20 @@ and `Main`'s ClickHouse branch. The statement trace by the method of 9.5 (`trace
 111 shapes); `PostgresChatStoreSuite` (51 shapes), `PostgresChatPullSuite` (24) and `PostgresSemanticsSuite` (65) the
 same shapes, their counts differing only for units of cases that race (a pull beside posts, the pool's resets of a
 connection, the probe for a waiting lock), as two runs of one tree differ (9.9).
+
+**After the first review** (two required changes, both built; their failing runs on `2eb443ee1` are
+`failing-first/02-…`). (1) *A step is bounded twice*: by the rows it reads and by the pulls it takes
+(`PullSteps.StepPulls`, 127). The rows did not bound pulls of one session, which share all four, and a step decides
+each pull that the mark tells again by itself: three hundred pulls of one session and an attach of it were one step,
+and a writer that arrived as it began waited behind all of them. The number is chosen from the worst step, every
+pull decided again with a credential in the account rows and 200 messages above its cursor: 4.7 s for 127 at a load
+of 28, a sixth of the queue's 30 s and a thirteenth of a unit's 60 s. The case holds three hundred such pulls in
+steps of 127, 127 and 46 with a unit that arrived during the first step stored after that one step. So "any number
+of one session" is withdrawn where 1 above and the README said it. (2) *Nothing a step fails with ends the steps
+while pulls wait*: what the hook or the storage throws where the unit's effect is made is the step's failure as a
+failed effect is, what the hook throws when it is told what a step took is not heard, and the steps go on whatever
+a step failed with. Two cases with a hook that throws in the call; three mutations more (the bound by pulls
+removed; each of the hook's two calls not deferred), 20 in all.
 
 **Where the design and the code differ** (the code holds): 2.3's step of 256 pulls and 1 024 keys (above); 2.3's
 "the queue admits" counted from a pull's beginning; 3.3's `background` "is the same store as `chat`" is the same

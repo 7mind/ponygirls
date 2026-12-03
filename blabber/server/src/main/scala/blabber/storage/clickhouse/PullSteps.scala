@@ -20,7 +20,7 @@ import scala.util.control.NonFatal
   * is held, no pull that has read its answer is taken, recorded or answered; pulls go on reading their answers and
   * wait for the step; and every other unit of work, one that only reads or one that may write, runs and takes effect,
   * because nothing of the engine is held. When the suite lets the unit run, that one step takes what waits, in the
-  * order in which it came, as far as a step reaches ([[PullSteps.StepKeys]]). That is what the held cases need: a
+  * order in which it came, as far as a step reaches ([[PullSteps.reach]]). That is what the held cases need: a
   * pull's answer and its step apart, with whatever the case places between the two.
   *
   * '''What it does not hold.''' Nothing inside a step: not the time between its read and its writes, nor that between
@@ -60,7 +60,8 @@ object StepHook {
   *     the beginning of a pull and the end of its step; one beyond them fails `admission-full` before it reads.
   *  3. '''A step''' is one unit of work that may write, and steps run one at a time, one after another without a
   *     pause while pulls wait. When its work begins, a step takes what waits, in the order in which it came, as far
-  *     as [[PullSteps.StepKeys]] reaches. It reads, in one statement and before it decides anything, the description
+  *     as a step reaches ([[PullSteps.reach]]: the rows it decides from are the keys of one call of several reads,
+  *     and it takes [[PullSteps.StepPulls]] pulls at the most). It reads, in one statement and before it decides anything, the description
   *     and the acknowledged state of the participant of every pull it took and the two rows of each of their rooms.
   *     Then it records the pulls one after another, each inside a scope of the unit, by
   *     [[PullRule.Decided.written]]:
@@ -119,8 +120,9 @@ private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int,
   /** The pull waits; where no step runs, the steps begin, in a fiber of their own. */
   private def queued(pull: Waiting): IO[Unit] =
     IO(state.getAndUpdate(now => State(now.queue :+ pull, stepping = true)).stepping).flatMap(stepping => if (stepping) IO.unit else steps.start.void)
-  /** Step after step until nothing waits: that nothing waits and that the steps have ended are decided together. */
-  private def steps: IO[Unit] = step *> IO {
+  /** Step after step until nothing waits: that nothing waits and that the steps have ended are decided together.
+    * Nothing that a step fails with ends them while a pull waits. */
+  private def steps: IO[Unit] = step.attempt *> IO {
     var more = false
     state.updateAndGet { now => more = now.queue.nonEmpty; if (more) now else now.copy(stepping = false) }
     more
@@ -131,20 +133,26 @@ private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int,
     state.updateAndGet { now => taken = now.queue.take(PullSteps.reach(now.queue)); now.copy(queue = now.queue.drop(taken.size)) }
     taken
   }
-  /** One step. It fails with nothing: what its unit failed with is the outcome of each pull it took. */
+  /** One step. It fails with nothing: what its unit failed with is the outcome of each pull it took, whatever was
+    * thrown and wherever, where the hook or the storage makes the unit's effect as where that effect runs. What the
+    * hook throws when it is told what a step took, the step's unit having ended well, is not heard: the pulls are
+    * answered as recorded. */
   private def step: IO[Unit] = IO.defer {
     val taken = new AtomicReference(Option.empty[Vector[Waiting]])
-    hook.unit(store.transaction[Vector[Outcome]]) { unit =>
+    IO.defer(hook.unit(store.transaction[Vector[Outcome]]) { unit =>
       // Taken when the unit's work begins: what came while the unit waited for its turn is in this step.
       val pulls = take()
       taken.set(Some(pulls))
       written(unit, store.running, pulls)
-    }.attempt.flatMap {
-      case Right(outcomes) =>
-        val pulls = taken.get.getOrElse(Vector.empty)
-        hook.taken(pulls.size).attempt *> pulls.zip(outcomes).traverse_((pull, outcome) => pull.written.complete(outcome))
-      // A unit that never began took nothing: what waits for it now fails with it.
-      case Left(error) => IO(taken.get.getOrElse(take())).flatMap(_.traverse_(_.written.complete(Left(error))))
+    }).attempt.flatMap { ended =>
+      (ended, taken.get) match {
+        case (Right(outcomes), Some(pulls)) => IO.defer(hook.taken(pulls.size)).attempt *> pulls.zip(outcomes).traverse_((pull, outcome) => pull.written.complete(outcome))
+        // A unit whose work began and that failed: every pull it took fails with it.
+        case (Left(error), Some(pulls)) => pulls.traverse_(_.written.complete(Left(error)))
+        // A unit that never began took nothing: what waits for it now fails with it.
+        case (Left(error), None) => IO(take()).flatMap(_.traverse_(_.written.complete(Left(error))))
+        case (Right(_), None) => IO(take()).flatMap(_.traverse_(_.written.complete(Left(new IllegalStateException("store invariant: a step's unit ended without its work")))))
+      }
     }
   }
   /** The work of a step in `unit`, whose rows `own` holds: the outcome of each pull, at its place. */
@@ -180,9 +188,10 @@ private[clickhouse] object PullSteps {
   /** How far a step reaches: the rows it decides its pulls from are the keys of one call of several reads of the
     * engine (`ReadLimits.MaxKeys`, 256: the server refuses a request of more fields). A pull is decided from four
     * rows, two of its participant and two of its room, and pulls share the rows they have in common: a step takes
-    * 127 pulls of the sessions of one room, 64 of sessions of 64 rooms, and any number of one session. So a step's
-    * reads are one statement at its beginning, whatever it takes, and that statement is what a commit of several
-    * units together can declare for it.
+    * 127 pulls of the sessions of one room, 64 of sessions of 64 rooms. So a step's reads are one statement at its
+    * beginning, whatever it takes, and that statement is what a commit of several units together can declare for
+    * it. Pulls of one session share all four rows, so the rows bound none of them: the pulls a step takes are
+    * bounded beside ([[StepPulls]]).
     *
     * Chosen against a step of 256 pulls whose rows are read in three calls, by measurement (`blabber/README.md`,
     * "The pull, in steps, and the admissions"; `ClickHousePullMeasurements`), at a load of 25 to 32: the pulls of
@@ -191,11 +200,26 @@ private[clickhouse] object PullSteps {
     * of 256 in three calls and puts 256 is 118 ms. A step of 256 would record 2 170 pulls a second against 2 120 in
     * steps of 127, and hold the queue of units that write twice as long before a post has its turn. */
   val StepKeys: Int = ReadLimits.MaxKeys
-  /** How many of `queue`, from its first on, one step takes: as many as [[StepKeys]] hold the rows of; one at
-    * least. */
+  /** How many pulls a step takes at the most, whatever rows they are decided from. The rows bound the pulls of
+    * different sessions and not those of one, which share all four; and a pull that is decided again in a step costs
+    * the unit its caller's judgement and a range of messages by itself, one pull after another. So a step is
+    * bounded by its pulls too, and what waits beyond is the next step's: between two steps the units that may write
+    * which arrived meanwhile have their turn.
+    *
+    * Chosen from the worst step, by measurement (`blabber/README.md`, "The pull, in steps, and the admissions";
+    * `ClickHousePullMeasurements`, the part `worst`): 127 pulls of one session whose caller's credential is a row of
+    * the accounts, 200 messages above their cursor, every one decided again after an attach of the session, at a
+    * load of 28: one step of 381 statements of the account adapter and 127 ranges, and a post that arrived as it
+    * began was answered 4.7 s later, 37 ms a pull. That is the longest a unit that may write waits behind one step:
+    * a sixth of the 30 s it may wait for its turn, and a thirteenth of the 60 s a unit may last. Twice as many
+    * would be 9.5 s there and, three times slower on a loaded host, the whole of the 30 s. It is also the most a
+    * step takes of one room's sessions by its rows, so a room's wake loses nothing by it. */
+  val StepPulls: Int = 127
+  /** How many of `queue`, from its first on, one step takes: as many as [[StepKeys]] hold the rows of and no more
+    * than [[StepPulls]]; one at least. What waits beyond is the next step's, in the order in which it came. */
   def reach(queue: Vector[Waiting]): Int = {
     val rows = mutable.HashSet.empty[(String, String)]
     val beyond = queue.indexWhere { pull => rows ++= pull.rows; rows.size > StepKeys }
-    if (beyond < 0) queue.size else beyond
+    (if (beyond < 0) queue.size else beyond).min(StepPulls)
   }
 }
