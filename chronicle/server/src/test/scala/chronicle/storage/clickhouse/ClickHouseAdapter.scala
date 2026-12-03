@@ -108,7 +108,10 @@ object ClickHouseFixture {
   private def statement(text: String): String = {
     val select = text.indexOf(") SELECT ")
     val selected = if (select < 0) text else text.substring(select + 2)
-    val what = if (selected.startsWith("SELECT body FROM jobs WHERE n1 IN")) "unfinished jobs" else if (selected.contains(" FROM q WHERE n1 = 1")) "candidates"
+    val what = if (selected.contains("position(fold, {needle:String})")) "find" else if (selected.startsWith("SELECT ordinal, message_id FROM ch_messages WHERE")) "ids of a page"
+      else if (selected.contains(" AS valid, ")) "the anchor's message" else if (selected.contains(" AS remaining ")) "messages beside the anchor"
+      else if (selected.contains(" AS excerpt FROM ")) (if (selected.contains(" AS cost FROM (")) "costs of excerpts" else "excerpts")
+      else if (selected.startsWith("SELECT body FROM jobs WHERE n1 IN")) "unfinished jobs" else if (selected.contains(" FROM q WHERE n1 = 1")) "candidates"
       else if (selected.contains("base64Encode(substring(value")) "a window of a value"
       else if (selected.startsWith("SELECT ordinal, value ")) "values"
       else if (selected.contains("toUInt64(cost)")) "costs" else if (selected.contains("message_id = ")) "locate" else if (selected.contains("n2 AS described")) "cost of a description"
@@ -191,7 +194,7 @@ object ClickHouseAdapter extends StoreAdapter {
     * the reads of a session's description and messages and the status page (slice A1); jobs, with their claims in
     * both orders, the operations of a claim, the failure records and holds, the annotation ledger and the accepted
     * work of a run (slice A2). */
-  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs)
+  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Find, StorePart.Context)
   def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseFixture { fixture =>
     // The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them.
     val faults = new StoreFaults

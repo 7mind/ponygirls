@@ -8,6 +8,8 @@ import java.util.concurrent.{CountDownLatch,TimeUnit}
 // Specified-origin: one behavioral blackbox contract, dummy and controllable PostgreSQL legs.
 abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   def withFixture(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private def request(texts: List[String]): IngestRequest = Fixtures.snapshot().copy(messages=texts.zipWithIndex.map { (text,i) => Message(s"m$i",None,"user",text,None,2) })
   private def find(f: ContractStore,id: UUID,view: ContentView,q: String,cursor: Option[String],reader: String,limit: Int): SessionMessageSearchResult =
@@ -17,12 +19,12 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
   private def locatorSourceBytes(hit: MessageSearchHit): Long = ReadBudget.bytes(Wire.encode(MessageSearchHit.codecJson,hit))
 
   // Regression-origin: dummy previously omitted the metadata charge on no-match reads.
-  test("BG/GoodCommunication: no-match reads still consume the caller view metadata budget") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find)("BG/GoodCommunication: no-match reads still consume the caller view metadata budget") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("source text")))
     val budget=ReadBudget.admitted(ReadAdmission.limited(0).unsafeRunSync())
     assertEquals(intercept[DomainError](f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"absent",None,1,budget)).code,"read-budget")
   }}
-  test("BG/GoodCommunication: caller budget admits metadata then fails on the separate selected locator charge") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find)("BG/GoodCommunication: caller budget admits metadata then fails on the separate selected locator charge") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("source text")))
     val limit=ReadAdmission.limited(sourceViewBytes).unsafeRunSync()
     val charges=scala.collection.mutable.ListBuffer.empty[Long]
@@ -31,7 +33,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     assertEquals(charges.toList,List(sourceViewBytes,locatorSourceBytes(MessageSearchHit("m0",0))))
     assertEquals(charges.toList,List(46L,34L))
   }}
-  test("BG/GoodCommunication: caller admission accumulates metadata and exact locator framing across reads") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find)("BG/GoodCommunication: caller admission accumulates metadata and exact locator framing across reads") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("source text"))); val view=ContentView(1,None)
     val oneRead=sourceViewBytes+locatorSourceBytes(MessageSearchHit("m0",0))
     val exact=ReadBudget.admitted(ReadAdmission.limited(oneRead).unsafeRunSync())
@@ -43,7 +45,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     assertEquals(f.reader.searchSessionMessages("a",out.sessionId,view,"absent",None,1,noMatch).hits,Nil)
     assertEquals(intercept[DomainError](f.reader.searchSessionMessages("a",out.sessionId,view,"absent",None,1,noMatch)).code,"read-budget")
   }}
-  test("BG/GoodCommunication: locator source accounting preserves PostgreSQL JSON escaping for opaque IDs") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find)("BG/GoodCommunication: locator source accounting preserves PostgreSQL JSON escaping for opaque IDs") { withFixture { f =>
     val original=request(List("source text"))
     val messageId="α🙂\"\t\\\u007f\u0085"
     val out=f.archive.ingest("a",original.copy(messages=original.messages.map(_.copy(id=messageId))))
@@ -56,7 +58,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     assertEquals(charges.toList,List(46L,47L))
     assertEquals(JsonUtf8Size(Wire.encode(MessageSearchHit.codecJson,hits.head)),53L)
   }}
-  test("BG/GoodCommunication: historical text pin charges current view metadata without following HEAD") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Find)("BG/GoodCommunication: historical text pin charges current view metadata without following HEAD") { withFixture { f =>
     val original=request(List("source text")); val out=f.archive.ingest("a",original)
     val claim=f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300).get
     assert(f.archive.publish(claim,Nil)); val published=f.archive.session("a",out.sessionId).view
@@ -68,7 +70,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     assertEquals(result.view,ContentView(1,None)); assertEquals(result.hits,Nil)
     assertEquals(charges.toList,List(expected,0L))
   }}
-  test("BG/GoodCommunication: lookahead-only locator excess counts PostgreSQL JSON spacing before any partial page") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find)("BG/GoodCommunication: lookahead-only locator excess counts PostgreSQL JSON spacing before any partial page") { withFixture { f =>
     def largeRequest(count: Int): IngestRequest = {
       val original=request(List.fill(count)("echo"))
       original.copy(messages=original.messages.zipWithIndex.map { (message,i) => message.copy(id="界"*249+f"$i%02d") })
@@ -84,7 +86,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     val withoutLookahead=f.archive.ingest("a",largeRequest(83))
     assertEquals(find(f,withoutLookahead.sessionId,view,"echo",None,"a",83).hits.size,83)
   }}
-  test("BG/GoodCommunication: all normalized text in an unindexed exact revision, beyond first 100 and fragment boundaries") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find)("BG/GoodCommunication: all normalized text in an unindexed exact revision, beyond first 100 and fragment boundaries") { withFixture { f =>
     val texts=List.fill(110)("nothing")++List("a"*(ArchiveProjection.fragmentBytes-2)+"BoundaryNeedle", "NEEDLE needle", "literal %_\\ α🙂\u0001", "A\u0000B")
     val original=request(texts); val out=f.archive.ingest("a",original); val view=ContentView(1,None)
     assertEquals(find(f,out.sessionId,view,"boundaryneedle",None,"a",100).hits,List(MessageSearchHit("m110",110)))
@@ -96,7 +98,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     assertEquals(find(f,out.sessionId,view,"%_",None,"a",100).hits.map(_.position),List(112))
     assertEquals(find(f,out.sessionId,view,"absent",None,"a",100).nextCursor,None)
   }}
-  test("BG/GoodCommunication: published annotations and generated tags are excluded from selected text find") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Find)("BG/GoodCommunication: published annotations and generated tags are excluded from selected text find") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("source text")))
     val claim=f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300).get
     val chunk=Fragments.split(claim.messages.decoded).head.copy(sessionId=out.sessionId,summary="annotationonly",tags=List("tagonly"))
@@ -105,20 +107,20 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     List("annotationonly","tagonly").foreach { query => assertEquals(find(f,out.sessionId,view,query,None,"a",100).hits,Nil) }
     assertEquals(find(f,out.sessionId,view,"SOURCE",None,"a",100).hits,List(MessageSearchHit("m0",0)))
   }}
-  test("BG/GoodCommunication: database lower semantics for Greek sigma, dotted I and accented capitals") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find)("BG/GoodCommunication: database lower semantics for Greek sigma, dotted I and accented capitals") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("ΟΣ","οσ","ος","İ","i","i\u0307","ÉCOLE"))); val view=ContentView(1,None)
     List(("οσ",List(1)),("ος",List(0,2)),("i",List(3,4,5)),("i\u0307",List(3,5)),("école",List(6))).foreach { (query,positions) =>
       assertEquals(find(f,out.sessionId,view,query,None,"a",100).hits.map(_.position),positions,s"query=$query")
     }
   }}
-  test("BG/GoodCommunication: a sigma's form is the fold's in a text and in a literal, also where the JVM's lower case gives the other") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find)("BG/GoodCommunication: a sigma's form is the fold's in a text and in a literal, also where the JVM's lower case gives the other") { withFixture { f =>
     // The JVM reads a sigma's word; the fold reads the code points beside it (TextFold.fold). The two differ on each text.
     val out=f.archive.ingest("a",request(List("Α1Σ","ΟΣ_ΑΒ","\u02b0Σ","ΑΣ\u02b0","A\ud801\udc00Σ"))); val view=ContentView(1,None)
     List(("σ",List(0,2)),("ς",List(1,3,4)),("Σ",List(0,2)),("1Σ",List(0)),("ΟΣ_",List(1)),("\ud801\udc00Σ",List(4))).foreach { (query,positions) =>
       assertEquals(find(f,out.sessionId,view,query,None,"a",100).hits.map(_.position),positions,s"query=$query")
     }
   }}
-  test("BG/GoodCommunication: one locator per matching message, stable keyset pages and bound authenticated cursor") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find,StorePart.Accounts)("BG/GoodCommunication: one locator per matching message, stable keyset pages and bound authenticated cursor") { withFixture { f =>
     val out=f.archive.ingest("a",request(List.fill(105)("Echo echo"))); val view=ContentView(1,None)
     val first=find(f,out.sessionId,view,"echo",None,"a",100); assertEquals(first.view,view)
     assertEquals(first.hits.map(_.position),(0 until 100).toList); assert(first.nextCursor.nonEmpty)
@@ -133,7 +135,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     val foreign=f.archive.ingest("a",request(List("echo")))
     assertEquals(intercept[DomainError](find(f,foreign.sessionId,view,"echo",first.nextCursor,"a",100)).code,"invalid")
   }}
-  test("BG/GoodCommunication: full generation pin echoed, old source and indexed pins survive append and replacement") { withFixture { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Find)("BG/GoodCommunication: full generation pin echoed, old source and indexed pins survive append and replacement") { withFixture { f =>
     val original=request(List("old needle","needle")); val out=f.archive.ingest("a",original); val source=ContentView(1,None)
     val first=find(f,out.sessionId,source,"needle",None,"a",1)
     val claim=f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300).get; assert(f.archive.publish(claim,Nil))
@@ -154,19 +156,19 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     val other=f.archive.ingest("a",request(List("old")))
     assertEquals(intercept[DomainError](find(f,other.sessionId,published,"old",None,"a",100)).code,"not-found")
   }}
-  test("BG/GoodCommunication: fresh authorization on later pages after revocation, reader disable, owner disable and purge") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find,StorePart.Accounts)("BG/GoodCommunication: fresh authorization on later pages after revocation, reader disable, owner disable and purge") { withFixture { f =>
     val out=f.archive.ingest("a",request(List.fill(3)("echo"))); val view=ContentView(1,None)
     f.share("a","b"); val page=find(f,out.sessionId,view,"echo",None,"b",1)
     f.revokeSharing("a","b"); assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",page.nextCursor,"b",100)).code,"not-found")
     f.share("a","b"); f.disable("b"); assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",page.nextCursor,"b",100)).code,"not-found")
     f.disable("a"); assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",None,"a",100)).code,"not-found")
   }}
-  test("BG/GoodCommunication: a cursor grants no access to a purged source") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find,StorePart.Accounts)("BG/GoodCommunication: a cursor grants no access to a purged source") { withFixture { f =>
     val out=f.archive.ingest("a",request(List.fill(3)("echo"))); val view=ContentView(1,None)
     val page=find(f,out.sessionId,view,"echo",None,"a",1); f.purge(out.sessionId)
     assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",page.nextCursor,"a",100)).code,"not-found")
   }}
-  test("BG/GoodCommunication: named UTF8 query/cursor/page bounds and unconditional locator byte budget") { withFixture { f =>
+  on(StorePart.Content,StorePart.Find)("BG/GoodCommunication: named UTF8 query/cursor/page bounds and unconditional locator byte budget") { withFixture { f =>
     val original=request(List.fill(100)("echo")); val huge=original.copy(messages=original.messages.zipWithIndex.map { (m,i) => m.copy(id="界"*250+i) })
     val out=f.archive.ingest("a",huge); val view=ContentView(1,None)
     assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",None,"a",100)).code,"read-budget")
@@ -235,3 +237,5 @@ final class SessionMessageSearchPostgresTest extends SessionMessageSearchContrac
     }
   }}
 }
+/** The ClickHouse leg: the cases whose parts that storage has (Find within a session; the cases that publish or share wait for slices A3 and A5). */
+final class SessionMessageSearchClickHouseTest extends SessionMessageSearchContract(chronicle.storage.clickhouse.ClickHouseAdapter)
