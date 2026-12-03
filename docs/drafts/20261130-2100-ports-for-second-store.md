@@ -2936,6 +2936,17 @@ of 14.1, 7 of 14.2, 6 of 14.4, 3 of 14.5, 6 of 14.6 (`mutations/summary.txt`).
 
 - The account plane's routes other than the sign-in answer a failure of the store `503` without `Retry-After`, as
   before; the design's 2.1 reads as if all did.
+- **The file route answers a file's head before it opens the file.** `Http.serveFile` takes two units of work:
+  `contentInfo`, after which the head is made (`200`, `Content-Length`), and `openContent`, when the body is read.
+  An artifact deleted between the two leaves a `200` whose body ends with the second unit's `not-found`. The route
+  is as it was at the base, so this is the service as it stands, on PostgreSQL too. The design's 2.8 ("a deletion
+  beside readers of the same artifact answers `200` or `404`, never a failure") is true of each unit, not of the
+  response. The slice's case first asserted it of the response and failed once, under load, in the first complete
+  run on the final tree; the window was then reproduced on both stores (the head taken, the artifact deleted, the
+  body read: `not-found`; evidence `found/`). The case now states the three ends an answer can have (`404`, `200`
+  with the whole file, `200` whose body ends `not-found`) and holds the unit's property where the gate gives it, at
+  `Artifacts.openContent`: the whole file, also after its trees went, or `not-found`. Whether the route should
+  open before it answers is the owner's: it changes the route's units on every store.
 - The root-identity commands open the root with the exclusive lease whatever the store (`RootIdentityMigration`);
   whether a store that shares the lease wants otherwise is S2-M1's.
 - A failure of a later part after a credential was ended, or after a rotation, is reported nowhere: there is no
