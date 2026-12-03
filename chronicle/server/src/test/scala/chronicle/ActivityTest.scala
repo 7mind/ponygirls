@@ -440,6 +440,8 @@ abstract class ActivityContract(adapter: StoreAdapter) extends munit.FunSuite {
 }
 
 final class ActivityDummyTest extends ActivityContract(MemoryAdapter)
+/** The ClickHouse leg (chronicle.storage.clickhouse.ClickHouseActivity), over a store that holds what a seed plants. */
+final class ActivityClickHouseTest extends ActivityContract(chronicle.storage.clickhouse.ClickHouseAdapter)
 final class ActivityPostgresTest extends ActivityContract(PostgresAdapter) {
   import ActivityTestData.*
   test("Behavioral-Blackbox GoodCommunication specified: Unicode matching lowercases each entire metadata value before literal LIKE") {
