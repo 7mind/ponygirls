@@ -247,7 +247,12 @@ function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
  * 1,900 characters each), and what it is for is said in the tool's description. Shorter declarations were measured
  * against this one and lost (scripts/tool-definition-pilot): declared once and referred to, a mid-sized model sent
  * the argument empty; without the field descriptions, or with a description on the object and a shorter tool
- * description, another model put the thinking level inside `model`, which the gate refuses.
+ * description, another model put the thinking level inside `model`, which the gate refuses. Other shapes of the
+ * specification lost as well (amendments 11 and 12 there). With a list of reviewers only, whether a reviewer was
+ * `{ model: { provider, id, thinkingLevel } }` or `{ provider, model, thinkingLevel }`, a small model wrote fewer good
+ * gates and more arguments that are not valid JSON: one reviewer, which most gates name, then sits deeper. With one
+ * reviewer named beside the rubric by provider, model id and thinking level, another small model passed a review
+ * beside the gate in a third of its sessions.
  */
 /** One-shot advisory reviews: no gate, checks, rounds, or automatic repair. */
 export function reviewParameters<S>(T: TypeBuilder<S>): S {
