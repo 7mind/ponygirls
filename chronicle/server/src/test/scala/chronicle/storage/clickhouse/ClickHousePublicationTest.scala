@@ -579,4 +579,26 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
     assertEquals((across(storage), whole(storage), across(any), whole(any)), (expected._1, expected._2, expected._1, expected._2), "two segments, the first recorded part in both")
   }}
 
+  test("a switch whose block landed while its answer and the answer to its repeat are withheld, the server there all the time: a reader of another engine reads the generation at once, whole, the job Complete and nothing staged, while the publication's caller has been told nothing; the caller is told an unknown outcome at its unit's deadline; a further call of the claim, through the other engine and through the one that was in doubt, answers false and sends no block") { ClickHouseFixture { fixture =>
+    val values = dense(70); val (steady, storage, gate, proxy, expected) = doubted(fixture, values)
+    val receipt = steady.ingest("a", request(values))
+    publishing(steady) { (claim, rows) =>
+      val (landed, parked, open) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
+      // The block reaches the server and its answer is dropped; the engine's repeat of it waits in the proxy.
+      gate.before = name => if (name == Units.PublishSwitch) { proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => landed.countDown())); proxy.arm(FaultProxy.commit, Fault.Pause(parked, open)) }
+      val (_, pending) = UploadHooks.started("switch-unanswered")(tried(storage.publishProblems(claim, rows)))
+      try {
+        Engines.await(landed); gate.before = _ => ()
+        assertEquals((published(steady, receipt.sessionId, receipt.jobId), read(steady, receipt.sessionId)), ((Option(1), JobState.Complete, 1, 0), expected), "read through the other engine, the writer in doubt")
+        Engines.await(parked)
+        assertEquals(UploadHooks.outcome(pending), Left(StorageFailureClass.OutcomeUnknown))
+        val before = slots(fixture)
+        assertEquals((tried(steady.publishProblems(claim, rows)), slots(fixture)), (Right(false), before), "a further call through the other engine")
+        assertEquals((tried(storage.publishProblems(claim, rows)), slots(fixture), proxy.unused), (Right(false), before, 0), "a further call through the engine that was in doubt")
+        assertEquals(published(steady, receipt.sessionId, receipt.jobId), (Option(1), JobState.Complete, 1, 0))
+      } finally open.countDown()
+    }
+    assertEquals(read(steady, receipt.sessionId), expected)
+  }}
+
 }
