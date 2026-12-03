@@ -114,6 +114,75 @@ trait SearchContract { self: ContractBase =>
     _ = assertEquals(named.total, 0L)
   } yield () }
 
+  test(s"a search's query gives the id prefixes of the rooms it covers, one for each and no other: the named room; a member's rooms, the archived ones only where they are included; and every message of such a room has an id under its room's prefix [${label}]") {
+    run(around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
+      val (second, archived) = ("a-second-room", "an-archived-room")
+      def prefixes(rooms: String*): Option[Set[String]] = Some(rooms.map(blabber.storage.SearchSource.prefix).toSet)
+      for {
+        _ <- Vector(MainRoom, second, archived).traverse_(room => world.attach(Alice, "pi:a1", "api", room = room) *> world.post(Alice, "pi:a1", s"harbour in $room", room = room))
+        _ <- world.attach(Bob, "pi:b1", "reviewer", room = "a-room-of-bob") *> world.post(Bob, "pi:b1", "harbour osprey", room = "a-room-of-bob")
+        _ <- world.archive(Root, archived = true, room = archived)
+        member <- world.find(Alice, "harbour")
+        withArchived <- world.find(Alice, "harbour", includeArchived = true)
+        named <- world.find(Alice, "harbour", room = Some(second))
+        queries <- index.queries
+        _ = assertEquals((member.total, withArchived.total, named.total), (2L, 3L, 1L))
+        _ = assertEquals(queries.map(_.under.map(_.values)), Vector(prefixes(MainRoom, second), prefixes(MainRoom, second, archived), prefixes(second)))
+        // A room's prefix holds the ids of its messages and of no other room's, also of a room whose id begins with it.
+        _ = assertEquals(blabber.storage.SearchSource.prefix(second).length, 63)
+        _ = assert(Vector(1, 41, 42, 2147483647).forall(seq => blabber.storage.SearchSource.id(second, seq).startsWith(blabber.storage.SearchSource.prefix(second))))
+        _ = assert(!Vector("a-second-roo", "a-second-room2", "a-second-rool").exists(other => blabber.storage.SearchSource.id(other, 1).startsWith(blabber.storage.SearchSource.prefix(second))))
+      } yield ()
+    } })
+  }
+
+  test(s"the id prefixes of a query are a hint and decide nothing: a hit outside them is judged by what its reader may read, and is neither shown nor passed over because of where its id lies. One of a room the caller may not read makes every read of the page be discarded, and the search unavailable; one of another room the caller may read fails the search on its scope [${label}]") {
+    run(around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
+      val other = "other-room"
+      // An index that answers for the other room too, whatever the query's principals and prefixes say.
+      index.widen.set(query => query.copy(principals = ponygirls.retrieval.Principals.of(query.principals.values + blabber.retrieval.Labels.room(other)), under = None))
+      for {
+        _ <- world.attach(Alice, "pi:a1", "api") *> world.post(Alice, "pi:a1", "harbour kestrel")
+        _ <- world.attach(Bob, "pi:b1", "reviewer", room = other) *> world.post(Bob, "pi:b1", "harbour osprey", room = other)
+        // Alice is no member of the other room: the hit is refused by the read of its message, each time the page is read.
+        refused <- world.find(Alice, "harbour").attempt
+        _ = assertEquals(refused, Left(SearchService.Changing))
+        (queries, judgements) <- (index.queries, index.judgements).tupled
+        outside = blabber.storage.SearchSource.id(other, 1)
+        _ = assertEquals(queries.size, SearchService.Attempts)
+        _ = assert(queries.forall(query => query.under.exists(prefixes => !prefixes.holds(outside) && prefixes.holds(blabber.storage.SearchSource.id(MainRoom, 1)))), "the hit lies under none of the query's prefixes")
+        _ = assertEquals(judgements.count(_ == (other, 1)), SearchService.Attempts, "the hit outside the prefixes was put to the reader's predicates at every read")
+        // Alice joins the other room and names the first: the hit of the other room is readable to her, and the
+        // search fails on a hit outside its scope. It is not left out for lying outside the prefixes.
+        _ <- world.attach(Alice, "pi:a1", "api", room = other)
+        before <- index.judgements
+        failed <- world.find(Alice, "harbour", room = Some(MainRoom)).attempt
+        after <- index.judgements
+        _ = assertEquals(failed.left.toOption.map(error => (error.getClass.getName, error.getMessage)), Some(("java.lang.IllegalStateException", "search invariant: a hit outside the query's scope")))
+        _ = assertEquals(after.drop(before.size).count(_ == (other, 1)), 1)
+      } yield ()
+    } })
+  }
+
+  test(s"a hit under the id prefixes of its query is shown only when its reader may see it, and never because of where its id lies: a direct message between others that the index returns for the caller's room makes every read of the page be discarded [${label}]") {
+    run(around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
+      // An index that answers the room's direct messages between others to a caller who may not read them.
+      index.widen.set(query => query.copy(principals = ponygirls.retrieval.Principals.of(query.principals.values + blabber.retrieval.Labels.othersDirect(MainRoom))))
+      for {
+        _ <- world.attach(Alice, "pi:a1", "api") *> world.attach(Bob, "pi:b1", "reviewer") *> world.attach(Carol, "pi:c1", "worker")
+        _ <- world.post(Bob, "pi:b1", "harbour kestrel") *> world.post(Bob, "pi:b1", "harbour egret", to = Vector("carol/worker"))
+        refused <- world.find(Alice, "harbour").attempt
+        _ = assertEquals(refused, Left(SearchService.Changing))
+        (queries, judgements) <- (index.queries, index.judgements).tupled
+        _ = assert(queries.nonEmpty && queries.forall(_.under.exists(_.holds(blabber.storage.SearchSource.id(MainRoom, 2)))), "the hidden message lies under the query's prefixes")
+        _ = assertEquals(judgements.count(_ == (MainRoom, 2)), SearchService.Attempts)
+        // The same index, asked by a party of the direct message: shown, as history shows it.
+        found <- world.find(Carol, "harbour")
+        _ = assertEquals(found.hits.map(_.message.seq).toSet, Set(1, 2))
+      } yield ()
+    } })
+  }
+
   check("pages: offset and limit page through what is found, and total counts all of it") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.attach(Bob, "pi:b1", "reviewer")

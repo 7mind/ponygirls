@@ -32,14 +32,18 @@ private[clickhouse] object Collectors {
   /** How many collectors the owner has in the unit's state: one statement, which answers a number. */
   def count(view: ReadView, owner: String): Long =
     view.select(SnapshotQuery("SELECT count() AS collectors FROM c", List(SnapshotTable("c", Collector.name, Collector.prefix(owner))), Nil, None))(_.whole("collectors")).head
-  /** The owner's collectors with their last reports, in the order of their ids (the order of the keys, which is the
-    * order of an id's bytes): ranges of [[PageRows]] rows. */
+  /** The owner's collectors with their last reports, in the order of their ids' UTF-8 bytes ([[Claims.textOrder]]), as
+    * PostgreSQL answers them by `ORDER BY collector_id` under the C collation. They are read in ranges of [[PageRows]]
+    * rows in the order of the keys, which is the ids' order only for ids that a key holds as they are: a key writes an
+    * id's `/` as `%2F`, its `%` as `%25` and an empty id as `%` ([[Keys.text]]), so `a/b` comes before `a-b` there.
+    * The port's caller admits none of these in an id (`CollectorProgress.validate`); the store keeps whatever a key
+    * holds, so the rows, a hundred at the most, are put in the ids' order here. */
   def of(view: ReadView, owner: String): List[StoredReport] = {
     val rows = List.newBuilder[Row]
     var last = view.range(Collector.page(owner)(None, PageRows))
     rows ++= last
     while (last.size == PageRows) { last = view.range(Collector.page(owner)(Some(last.last.key), PageRows)); rows ++= last }
-    rows.result().map(CollectorRow.value)
+    rows.result().map(CollectorRow.value).sortBy(_.report.collectorId)(using Claims.textOrder)
   }
 }
 

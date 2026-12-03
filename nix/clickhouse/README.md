@@ -39,6 +39,12 @@ and its database set stay enabled independently of application flags. There is n
 > configuration, the paths for user files emptied, and on NixOS the unit confined to loopback). **Until it lands,
 > run this provider only where every holder of a key's password may make connections from the server's host.**
 
+> **Also open, found 2026-12-03: a key's user can read the environment variables of the server's process.** Observed
+> on 26.10.4.207 with a user of exactly the five privileges below. So whoever holds a key's password reads whatever
+> the server's unit has in its environment, and with it the SHA-256 of the administrator's secret, which `serve`
+> puts there ("Accounts"; that secret is 48 random bytes of the provider's making, so its hash alone admits nobody).
+> **Keep secrets out of the environment of the server's unit.** The closure comes with the rework of this provider.
+
 ```nix
 # Home Manager                                             # NixOS
 ponygirls.serviceClickhouse = {                            ponygirls.serviceClickhouse = {

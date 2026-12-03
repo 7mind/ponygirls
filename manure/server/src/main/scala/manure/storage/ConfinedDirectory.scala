@@ -92,6 +92,14 @@ private[storage] final class ExclusiveRootLease(
   * the count was given back and with no monitor of this lease held: `Thread.interrupt` is the caller's to override,
   * and an override that waits for the directory, or throws, meets a lease that is closed and left.
   *
+  * That is what this lease calls. The runtime's own wait may call more, and the lease cannot prevent it: on a native
+  * image a wait that was signalled and is then interrupted takes the monitor of the counts again and, holding it,
+  * calls `interrupt` of the waiting thread's class (Substrate VM's `JavaMonitorConditionObject.await`; HotSpot's wait
+  * is native and calls nothing of the thread's). An override that waits for an entry of this lease or for the
+  * directory, or throws, would then meet the lease marked as closing and not left. So the thread that asks for a
+  * shared `close` must not be of a class whose `interrupt` or `isInterrupted` waits or throws: a rule for callers,
+  * beside the one on what a closer holds. A thread of class `java.lang.Thread` keeps it.
+  *
   * `close` waits with nothing of this lease held, but with whatever its caller holds. Two holds would close a cycle
   * through this module alone; with either the close is refused before it changes anything (`IllegalStateException`),
   * whether or not a body is in progress:
@@ -138,8 +146,9 @@ private[storage] final class ExclusiveRootLease(
   * Locks. The monitor of `inside` guards the counts and `closing`. Under it this lease reads and writes the map
   * (by identity: no method of a thread's class runs) and `closing`, waits, notifies and makes its own two refusals;
   * a closer's wait releases it. The monitor of `closers` orders the closers and is held while the count is given
-  * back, which takes the directory's monitor: lease, then directory, the order of the exclusive kind. Nothing of a
-  * caller's is called under either: no body, no validation, not `Thread.interrupt`. No directory operation calls a
+  * back, which takes the directory's monitor: lease, then directory, the order of the exclusive kind. This lease
+  * calls nothing of a caller's under either: no body, no validation, not `Thread.interrupt` (what the runtime's wait
+  * calls under the monitor of `inside` on a native image is the closer's rule above). No directory operation calls a
   * lease, and a closer that holds the directory's monitor is refused, so nothing takes them in the other order.
   */
 private[storage] final class SharedRootLease(
