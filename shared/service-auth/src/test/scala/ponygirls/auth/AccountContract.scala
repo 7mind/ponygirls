@@ -292,6 +292,38 @@ abstract class AccountContract extends munit.FunSuite with AccountRulesContract 
       }
     }
   }
+
+  /** Creation times as PostgreSQL writes them, each to the microsecond, which is what it keeps: by one calendar at
+    * every date, the Gregorian one, which is `Instant`'s too. The first instant of the year 1; an instant of the year
+    * 1000; the last microsecond of 4 October 1582 and of 14 October 1582, and the first instant of 15 October 1582; an
+    * instant of now. `java.util`'s calendar, by which `java.sql.Timestamp` takes a date, is the Julian one before
+    * 15 October 1582, the day that follows 4 October in it: a reader of a row that goes through it takes each of the
+    * first four for another instant, days away. */
+  private val CreationTimes = Vector("0001-01-01T00:00:00Z", "1000-06-15T12:34:56.789012Z", "1582-10-04T23:59:59.999999Z", "1582-10-14T23:59:59.999999Z",
+    "1582-10-15T00:00:00Z", "2026-12-03T18:07:19.123456Z").map(Instant.parse)
+
+  test("a token is read back with the creation time it was given, to the microsecond and at any date: the first instant of the year 1, the year 1000, either side of 15 October 1582, where a calendar changes, and now; the listing of its owner's tokens says that instant, and every read of the rows answers it") {
+    withRepository { repository =>
+      val session = new Accounts(repository).login(users, "alice", "synthetic-account-password")
+      // The creation time of an issued token is the instant of the clock the account logic is given, on every store.
+      val issued = CreationTimes.map(at => new Accounts(repository, java.time.Clock.fixed(at, java.time.ZoneOffset.UTC)).issue(users, session.credential, s"Created at $at"))
+      val (ids, digests) = (issued.map(_.token.id), issued.map(token => Secrets.digest(token.secret)))
+      val listed = new Accounts(repository).tokens("alice").map(token => token.id -> token.createdAt).toMap
+      val (ofOwner, ofAll) = (repository.tokens("alice").map(row => row.id -> row.createdAt).toMap, repository.allTokens.map(row => row.id -> row.createdAt).toMap)
+      def text(at: Option[Instant]): String = at.fold("no row")(_.toString)
+      // Each way of asking, and what it answers for the tokens in the order they were issued in.
+      val answered = Vector[(String, Vector[String])](
+        "the issue" -> issued.map(_.token.createdAt.getOrElse("no creation time")),
+        "the listing of the owner's tokens" -> ids.map(id => listed.get(id).fold("not listed")(_.getOrElse("no creation time"))),
+        "the rows of the owner" -> ids.map(id => text(ofOwner.get(id))),
+        "the rows of all" -> ids.map(id => text(ofAll.get(id))),
+        "the row by its id" -> ids.map(id => text(repository.token(id).map(_.createdAt))),
+        "the row by its digest" -> digests.map(digest => text(repository.tokenByDigest(digest).map(_.createdAt))),
+        "the row by its digest, pinned" -> digests.map(digest => text(repository.pinToken(digest).map(_.createdAt))))
+      val differing = for { (way, answers) <- answered; (at, answer) <- CreationTimes.zip(answers) if answer != at.toString } yield s"$way: $answer for the token created at $at"
+      assertEquals(differing, Vector.empty)
+    }
+  }
 }
 
 final class MemoryAccountSuite extends AccountContract {
