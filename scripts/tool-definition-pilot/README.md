@@ -500,6 +500,61 @@ the rules compare arm B with arm A, and arm B was the better one. So the choice 
 the shorter one is open: each is worse for one model in one scenario, and a comparison of this tool alone, with
 main's text run twice and 20 or more sessions per scenario, would have to decide.
 
+## Amendment 9 (2026-12-03, after the review was reported; before the deciding run for `spawn_agent`)
+
+Why. Amendment 6 returned `spawn_agent` to main's text on 4 of 8 sessions of one subject, and the count made
+afterwards ("Read afterwards", above) found a fault of main's text for another subject in 9 of 20 sessions. Both
+observations are small, and they point in opposite directions. The user decided (Q364): run one deciding comparison
+for this tool alone and adopt the shorter text only if it is no worse for every model, with the rule and its error
+rates written down first. This amendment is that record; nothing of the run exists yet.
+
+**Arms.** A and A2 are one and the same pair of packages, built from `e1b5c6bee` (the final text of the review, in
+which `spawn_agent` is main's). S is that commit with the shorter `spawn_agent` of batch 4's arms B and C, for the
+governing session and for a child (`arms/spawn-agent-shorter.patch`; built from a commit that is kept nowhere
+else). Checked on requests that were built and stopped, in the gateway's format and in the Codex one: the arms differ
+in `spawn_agent` alone (6,918 and 5,871 characters of declaration as a Claude model is sent it), their system texts
+are equal, arm S's `spawn_agent` is byte for byte the one batch 4 ran, and arm A's is main's.
+
+**Subjects**, as before: `claude-fable-5-2` at `high`, `claude-sonnet-5-5` at `medium`, `claude-haiku-5-5` at `low`,
+the model behind an OpenAI-compatible API at `high`, `gpt-6.2-sol` at `medium`, `gpt-6-luna` at `low`.
+
+**Scenarios and sizes.** The four registered scenarios that call for `spawn_agent` (`spawn-gated-writer`,
+`spawn-reader-advisory-panel`, `spawn-writer-prepared-worktree`, `spawn-writer-nested-repo`), 36 sessions per
+scenario, arm and subject: 2,592 sessions. The three arms of a subject run at the same time. A session that fails
+for a reason outside the subject is run again with its number continued, and both are kept.
+
+**Readings** (`decide-spawn.mjs`; scripted cases in `grade.test.mjs`). Per subject, in each of the four scenarios and
+over the four together, two counts of arm S are set against arms A and A2 taken together: the good sessions, as the
+pilot's grader reads them, and the sessions with a call whose arguments were not valid JSON. A reading fails when a
+one-sided Fisher exact test gives a probability below 0.01 that chance alone puts arm S that far on the worse side.
+Sixty readings; **the shorter text is adopted only if every one of them holds.** Otherwise main's text stays, and
+the readings that failed are named.
+
+**Error rates of this rule**, written down before the run (`node decide-spawn.mjs --rates results`: 6,000 simulated
+runs of the design, each cell drawn with the rate main's text showed in the kept runs, which is 8 to 108 sessions per
+cell and so a rough rate for the two GPT subjects):
+
+| The shorter text is, in truth | The rule keeps main's text |
+|---|---:|
+| no different from main's | 9% (per subject between 1% and 2%) |
+| as in batch 4: invalid JSON in half of the sessions of one scenario for sonnet | 100% |
+| the same in a quarter of those sessions | 65% |
+| invalid JSON in a quarter of the sessions of one scenario for one subject, averaged over the 24 places | 95% |
+| 30 points fewer good sessions in one scenario for one subject, averaged over the 24 places | 84% |
+| 10 points fewer good sessions in every scenario for every subject | 100% |
+
+So an unchanged text is turned down about once in eleven runs, and a loss smaller than a quarter of the sessions
+of one scenario can pass. With 24 sessions per cell the last three lines but one were 77%, 67% and 99% at 6%; a
+threshold of 0.02 caught more and turned an unchanged text down once in five.
+
+**What the rule does not weigh.** It is one-sided, as the decision asks: a fault of main's text that the shorter
+text does not have, such as the one counted afterwards, does not make the shorter text pass, and is reported beside
+the decision with the same counts.
+
+**If the shorter text is adopted**, the patch is applied to the branch, the tests that pin the text are adapted,
+and the checks are run again on that commit. **Limits known beforehand**: these four scenarios were in every batch,
+so this is a confirmation on seen requests; one response per session, as throughout; 36 sessions per cell.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
