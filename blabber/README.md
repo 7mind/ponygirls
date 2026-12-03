@@ -880,6 +880,16 @@ kills and starts the suites' server under a serving process, unless it says othe
   scope hint, a retention part of 256 messages, semantic and hybrid search in a suite), with what it leaves: a
   start is two units a room and a staged `INSERT` for each message it projects, and a member of 512 rooms waits six
   seconds for a search.
+- **With an embedding endpoint, retention stops in configurations of many accepted batches a message.** A part of
+  256 messages reads its publications in one answer, which names a stage for each batch of `retrieval.batchSize`
+  chunks the worker accepted: from about 6 700 batches a message on (chunks a message over `batchSize`) that
+  answer is beyond what the engine's client accepts, the room's part fails without a class at every pass, and the
+  pass ends there for every later room. Counted, not run at that size: `limits.bodyBytes` of 1 MiB with
+  `retrieval.maxChunkBytes` 128 and `batchSize` 1 (8 192 a message), or any source near the 100 000 chunks a
+  configuration admits at a batch of one. The same end where `batchSize` is about 915 or more and messages fill
+  such batches: a thousand rows of accepted vectors are one answer too large, whatever the part. Between about
+  1 482 and 6 700 batches a message a part is refused with a class and the storage halves it. What ends it is the
+  shared adapter's reads by weight ("Retention's part" below), binding before production.
 - **The module, the native executable and a migration** are other slices ("By hand only" above). The Scala lane
   shows `Main` on this store in a JVM; nothing shows the native image on it.
 
@@ -1192,35 +1202,64 @@ profile; loads 29 to 40):
   or without, and a request waits behind one part at the most. 100 000 such messages that are due at once are 391
   parts, about a minute of the queue in pieces of 0.15 s. It grows with what the sources hold: half a second for 256
   messages of the largest body embedded in batches of four. A part of 1 024 was measured without a profile only.
-- **A part is a number of messages and not a weight, so a part of heavy sources can be more than a unit may hold.**
-  Counted from what the engine measures of a row it deletes (512 bytes and its kind and key: 707 for a row of
-  accepted vectors, whose key was 177 bytes in the measurement), not run: a unit may change 268 402 943 bytes and
-  1 048 448 row versions, so a part is refused `unit-too-large` from about 380 000 rows of accepted vectors on, which
-  is 1 482 a message for a part of 256 (47 454 for the earlier part of 8). The configuration admits 100 000 chunks a
-  source and a batch of one chunk, so configurations of small chunks or small batches reach it: bodies of 1 MiB at
-  `retrieval.maxChunkBytes` 512 and `batchSize` 1 are 2 048 rows a message. Before it is refused such a unit has read
-  every row it would delete, hundreds of ranges in the writers' queue, and it may be refused `unit-too-long` first.
-- **What the storage does then.** The refused unit fails with its class, as every unit does, and nothing of it
-  exists; the sweep leaves that room to its next pass and goes on with the other rooms, as it does for any unit
-  refused so. The storage remembers the refusal for the room, in the process: **a room's part is halved, down to one
-  message, each time a unit that named some of the room for retention is refused as too large or too long, and is
-  256 again after a part of the room that ended well and left nothing of it.** So the next pass names 128 of the
-  room's messages, the one after it 64, until a part fits; from then on the room is deleted in parts of that size
-  until nothing of it is due, and its next backlog begins at 256 again. While something of the room is left its part
-  does not grow: a size that was refused would be refused again for sources as heavy, and each refusal costs the
-  room the rest of a pass. One message's purge fits a unit at the most a configuration admits, by the same count:
-  100 000 rows of accepted vectors are 70.7 MB and 100 000 row versions. What it costs: a pass of the sweep
-  (`retention.sweepIntervalMs`) for each halving, at most eight from 256 to one, during which the room's due
-  messages stay readable and their jobs stay in the worker's queue; and each refused unit's reads in the writers'
-  queue. A start forgets it, as it forgets where the parts stopped.
-- **Not bounded: the weight of one answer of the index's reads.** The index reads the rows of accepted vectors a
-  thousand a range whatever they weigh (`shared/retrieval-clickhouse`; read there and counted, not run). A row
-  holds a digest for each chunk of its batch, about 73 bytes a chunk: at the largest batch a configuration admits,
-  1 024 chunks, a row is about 75 kB, and a part whose sources hold a thousand such rows (four a message, messages
-  of 4 096 chunks) is an answer of about 75 MB against the 64 MiB the engine's client accepts. That read fails as
-  an unavailable store, without a class: the sweep's pass ends there, for every later room, and the next pass meets
-  the same part, because nothing here can tell that failure from an outage and lower the part for it. A purge
-  bounded by what it deletes and a read by weight are the shared adapter's to give.
+- **A part is a number of messages and not a weight: what bounds a part of 256.** With a profile the index holds,
+  for each `accept` of a source's job (a batch of `retrieval.batchSize` chunks; "an accepted batch" below), a row of
+  accepted vectors and, once the job is published, the name of that batch's stage in the source's publication row.
+  A part's unit reads and deletes all of it, so three things bound a part by what its sources hold, in the order in
+  which a growing part meets them (counted from the code and from the bytes the kept runs below measured; not run at
+  these sizes):
+  1. *What a unit may change.* The engine measures a row a unit deletes at 512 bytes and its kind and key, 707 for
+     a row of accepted vectors (its key was 177 bytes in the measurement), and a unit may change 268 402 943 bytes
+     and 1 048 448 row versions: a part is refused `unit-too-large` from about 380 000 accepted batches on, which is
+     **about 1 482 a message for a part of 256** (47 454 for the earlier part of 8). Before it is refused such a
+     unit has read every row it would delete, hundreds of ranges in the writers' queue, and it may be refused
+     `unit-too-long` first. Bodies of 1 MiB at `retrieval.maxChunkBytes` 512 and `batchSize` 1 are 2 048 a message.
+  2. *The part's publications in one answer.* `purgeAll` reads the part's sources, then their jobs, then their
+     publications, each kind in one range of as many rows as the part names, before any row of accepted vectors. A
+     publication's row names a stage for each accepted batch, 39 bytes each in the answer beside about 550 for the
+     rest of the row. So a part of 256 published sources is an answer beyond the 64 MiB the engine's client accepts
+     from about 1.72 million accepted batches on, **about 6 700 a message**: bodies of 1 MiB at `maxChunkBytes` 128
+     and `batchSize` 1 are 8 192 a message, about 82 MB; sources of 100 000 chunks at a batch of one, the most a
+     configuration admits, about 1 GB.
+  3. *A thousand rows of accepted vectors in one answer.* After the publications `purgeAll` reads the rows of
+     accepted vectors a thousand a range, from the part's first source on, **whatever the part names**: the rows
+     of the part's messages and, where those are fewer, of the messages after them. A row weighs about 400 bytes
+     and about 73 more for each further chunk of its batch, so a thousand of them are beyond 64 MiB where batches
+     hold about 915 chunks or more (`batchSize` admits 1 024). One due message followed by a thousand such rows of
+     later messages is enough, and a part of one message reads the same answer.
+- **What the storage does where a part's unit is refused with a class.** The refused unit fails with its class, as
+  every unit does, and nothing of it exists; the sweep leaves that room to its next pass and goes on with the other
+  rooms, as it does for any unit refused so. The storage remembers the refusal for the room, in the process: **a
+  room's part is halved, down to one message, each time a unit that named some of the room for retention is refused
+  as too large or too long, and is 256 again after a part of the room that ended well and left nothing of it.** So
+  the next pass names 128 of the room's messages, the one after it 64, until a part fits; from then on the room is
+  deleted in parts of that size until nothing of it is due, and its next backlog begins at 256 again. While
+  something of the room is left its part does not grow: a size that was refused would be refused again for sources
+  as heavy, and each refusal costs the room the rest of a pass. **By the counts this is what happens from about
+  1 482 to about 6 700 accepted batches a message, and not above**: there a part of 256 is refused with a class,
+  and the halving ends at a part of 32 or more. What it costs: a pass of the sweep (`retention.sweepIntervalMs`) for each
+  halving, during which the room's due messages stay readable and their jobs stay in the worker's queue, and each
+  refused unit's reads in the writers' queue. A start forgets it, as it forgets where the parts stopped. (One
+  message's purge alone is within two of the three bounds at the most a configuration admits: what a unit may
+  change, where 100 000 rows of accepted vectors are 70.7 MB of a unit's 256 MiB, and its publication's row in one
+  answer, 3.9 MB of 64 MiB. The third, the range of accepted rows, weighs the same for a part of one message as
+  for a part of 256: a part of one is no floor there. The halving does not bring a room of such sources there, as
+  the next item says.)
+- **Where an answer is beyond the client's bound, retention of the store stops: not bounded here.** In the second
+  and the third case above the unit fails at a read, as an unavailable store (`store-unavailable`) and without a
+  class, before a commit could refuse it. **The room's part is not halved**: the storage lowers a part after
+  `unit-too-large` and `unit-too-long` alone, because a failure without a class is also what a store that is away
+  looks like, and an outage is no reason to shrink every room's parts. The sweep of that room raises, **and the
+  pass ends there for every later room, at every pass**: the next pass names the same part and fails at the same
+  read. In the third case a smaller part would not help either. Both were run on a client of small answers (kept
+  with their program in the evidence of this slice, `followup-1/`; no case pins them, they are defects): a part of
+  16 messages of 750 accepted batches each, whose publications are 476 864 bytes where the part's other ranges are
+  at most 407 861, on a client that takes 442 362, failed `store-unavailable` after 111 ms at the publications'
+  range, asked for the same 16 at the next pass and failed again, and the room after it kept its due messages; a
+  part of two messages of one chunk failed the same way at its range of accepted vectors, for the 322 rows of the
+  two rooms after it. **The remedy is the shared adapter's**: reads by weight where it reads the rows of a part's
+  sources and where it reads the rows of accepted vectors, in the shared slice that bounds a search page by weight.
+  That slice is binding before this store can be called fit for production.
 - **Where a part's range begins.** The storage remembers, for each room and for the life of the process, the last key
   of `blabber.due` up to which its parts deleted every row they read (`ExpiryMemory`; the design's 13.6), and a part's
   range begins beyond it, so that it does not read again the rows that earlier parts deleted and the engine has not

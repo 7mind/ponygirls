@@ -9,6 +9,7 @@ import { DECISION_LIMITS, SqliteDecisionStore, type Decision, type DecisionStore
 import { DecisionsPane, type RetainedAnswers } from "./src/pane.ts";
 import { CONTEXT_TYPE, contextLine, summarizeContext } from "./src/context.ts";
 import { completeDecisionArguments } from "./src/complete.ts";
+import { currentSessionFirst } from "./src/order.ts";
 import { decisionVersion, deliveryHistory, fullToolVersion, indexMessage, NOTICE_LIMIT, NOTICE_TYPE, receipt, versionKey } from "./src/delivery.ts";
 
 const POLL_MS = 1000;
@@ -139,6 +140,9 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
     return b.store;
   };
 
+  const listForSession = (b: Binding): Decision[] =>
+    storeFor(b).list(b.project).toSorted(currentSessionFirst(b.sessionId));
+
   const dispose = (b: Binding): void => {
     revokeBadge(b);
     b.pane.dispose();
@@ -248,7 +252,7 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
       const pane = new DecisionsPane(theme, {
         tui,
         retainedAnswers: b.retainedAnswers,
-        load: () => storeFor(b).list(b.project),
+        load: () => listForSession(b),
         resolve: (q, status, answer) => {
           storeFor(b).resolve(b.project, q.id, q.revision, status, answer);
           refresh(b);
@@ -403,7 +407,7 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
       const status = params.status ?? "pending";
       const offset = params.offset ?? 0;
       const limit = params.limit ?? PAGE_SIZE;
-      const all = storeFor(b).list(b.project).filter((q) => status === "all" || q.status === status);
+      const all = listForSession(b).filter((q) => status === "all" || q.status === status);
       const questions = all.slice(offset, offset + limit).map((q) => ({
         id: q.id, question: q.question, status: q.status, revision: q.revision,
         sessionId: q.sessionId, isCurrentSession: q.sessionId === b.sessionId,
@@ -441,7 +445,7 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
         return previous.length === 1 && previous[0]!.toLowerCase() === "default" ? switches : null;
       }) ?? [];
       try {
-        const questions = binding === null ? [] : storeFor(binding).list(binding.project);
+        const questions = binding === null ? [] : listForSession(binding);
         const items = [...toggles, ...(completeDecisionArguments(prefix, questions, plain) ?? [])];
         return items.length === 0 ? null : items;
       } catch (error) {
@@ -492,7 +496,7 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
         const id = text === "" ? null : questionId(text);
         if (id !== null) storeFor(b).get(b.project, id);
         if (ctx.mode === "tui") await openPane(b, id, "open");
-        else ctx.ui.notify(plain(id === null ? storeFor(b).list(b.project).map((q) => summary(q, b.sessionId)).join("\n") || "No project questions" : JSON.stringify(storeFor(b).get(b.project, id), null, 2)), "info");
+        else ctx.ui.notify(plain(id === null ? listForSession(b).map((q) => summary(q, b.sessionId)).join("\n") || "No project questions" : JSON.stringify(storeFor(b).get(b.project, id), null, 2)), "info");
       } catch (error) {
         ctx.ui.notify(`Decisions: ${plain(error instanceof Error ? error.message : String(error))}`, "error");
       }
