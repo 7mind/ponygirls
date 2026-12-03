@@ -291,9 +291,10 @@ class Server:
 
 class NativeServer(Server):
     """A process of the binary this wrapper started, in a session of its own; nothing else is ever signalled.
-    The child is the server itself (SERVER_ENVIRONMENT), so a wait for the child is a wait for the server: it returns
-    when the server's last thread has ended, and by then the server holds neither the lock of its data directory
-    (data/status) nor a socket. That is what kill() rests on.
+    Started by start(), the child is the server itself (SERVER_ENVIRONMENT), so a wait for the child is a wait for the
+    server: it returns when the server's last thread has ended, and by then the server holds neither the lock of its
+    data directory (data/status) nor a socket. That is what kill() rests on; a subclass with a start of its own has it
+    only if it starts the server the same way.
     The server's pid, and with it the id of its process group, is this wrapper's exactly while the child is unreaped:
     an unreaped child keeps its pid whatever its state. Once it was reaped the number can belong to any process, so
     the group is signalled, and the pid named at all, only before that."""
@@ -323,10 +324,10 @@ class NativeServer(Server):
     def processes(self): return {self.process.pid} if self.unreaped() else set()
 
     def kill(self):
-        """Returns when the server has ended: nothing of it holds the data directory or a port, and a start may follow
-        at once."""
-        # The session is the server's own: SIGKILL reaches the server and whatever it forked, and nothing else. The wait
-        # is for the server (see the class): what it forked gets the signal with it and is waited for by nobody.
+        """Returns when the child has ended. Started by start() that is the server: nothing of it holds the data
+        directory or a port then, and a start may follow at once."""
+        # The session is the server's own: SIGKILL reaches the server and whatever it forked, and nothing else. What it
+        # forked gets the signal with it and is waited for by nobody.
         if self.unreaped():
             with contextlib.suppress(ProcessLookupError): os.killpg(self.process.pid,signal.SIGKILL)
             self.process.wait()
