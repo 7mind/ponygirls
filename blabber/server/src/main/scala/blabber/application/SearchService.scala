@@ -29,7 +29,10 @@ final case class Capabilities(modes: Vector[RetrievalMode], directModes: Vector[
   * that caller reads it ([[Caller.current]]). A page is one unit of work that only reads ([[ChatStore.read]]), and a
   * store may answer its calls from different states: the scope is read before the query and once more after it, with
   * every hit's message under the reader's own predicates, and when the two reads differ or a hit is gone or no longer
-  * readable, the page is discarded whole and read again, at most [[Attempts]] times, then R44. A failure of the store
+  * readable, the page is discarded whole and read again, at most [[Attempts]] times, then R44. The query names the id
+  * prefixes of its rooms' sources ([[blabber.storage.SearchSource.prefix]]) as a hint for the store's index and never
+  * as a filter: whether a hit is shown is decided by the reader's predicates alone, for a hit under the prefixes and
+  * for one that is not. A failure of the store
   * itself is raised as the store gave it: to the route for a search, and at start ([[reproject]]), where it ends the
   * start once a unit that the store refused for another writer has been made again in vain. `queries`: the query client of the configured endpoint; without one only
   * lexical search is served. `candidatesPerLeg`: the index's ranking window of a leg. `background`: the store through
@@ -92,9 +95,12 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
       val rooms = scope(before, caller, command)
       if (rooms.isEmpty) Some(empty(command.mode))
       else {
-        // The rooms' archive state is applied by the scope; the index holds no source as archived.
+        // The rooms' archive state is applied by the scope; the index holds no source as archived. The id prefixes
+        // of the rooms are a hint of where the scope lies, for a store that reads less with it: every source the
+        // principals may see is a message of one of these rooms, and its id begins with its room's prefix. They
+        // decide nothing: each hit is judged below as it was before the query gave them.
         val query = RetrievalQuery(principals(rooms, caller, command), command.query, command.mode, filters(command), includeArchived = true,
-          command.offset, command.limit, EpochSeconds.fromInstant(now))
+          command.offset, command.limit, EpochSeconds.fromInstant(now), Some(IdPrefixes.of(rooms.map(SearchSource.prefix).toSet)))
         val page = transaction.searchIndex(query, vector)
         val reader = Reader(caller.accountId, caller.administrator, othersDirect = command.othersDirect)
         val found = page.hits.map(hit => hit -> (SearchSource.parse(hit.id) match { case (room, seq) => transaction.visibleMessage(room, seq, reader) }))
