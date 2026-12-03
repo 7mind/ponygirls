@@ -1,0 +1,14 @@
+--- a/modules/hm/crawl4ai.nix
++++ b/modules/hm/crawl4ai.nix
+@@ -13,6 +13,11 @@
+     }];
+     smind.hm.dev.llm = lib.mkIf hasToken {
+       pi.mcpDirectTools = [ "crawl4ai" ];
++      # Pi only. Of the server's seven tools two are not worth a place in every request: this deployment
++      # refuses execute_js (403, CRAWL4AI_EXECUTE_JS_ENABLED is unset), and ask answers questions about the
++      # Crawl4AI library itself. Declared they cost about 940 and 430 tokens per request (measured 2026-12-03);
++      # ask stays loadable through tool_search.
++      pi.mcpServerOverrides.crawl4ai.toolExposure = { execute_js = "hidden"; ask = "deferred"; };
+       crawl4ai = {
+         enable = true;
+         tokenFile = config.age.secrets.crawl4ai-api-token.path;
