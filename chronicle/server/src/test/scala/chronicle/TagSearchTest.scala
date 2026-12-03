@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
   * the live authorization) run on both stores in SearchIndexContract, under the names "tag catalog: ...". */
 class TagSearchTest extends munit.FunSuite {
   private val emptyFilter=SearchFilter(None,None,None,None,Nil)
-  private def query(text: String,after: Option[String],limit: Int): TagSearchQuery=TagSearchQuery(text,emptyFilter,after,limit)
+  private def query(text: String,after: Option[String],limit: Int): TagSearchQuery=TagSearchQuery(text,emptyFilter,after,limit,SessionScope.none)
   private def fixture(test: ReadSourceFixture => Unit): Unit=ReadSourceFixture.withFixture(_ => IO.raiseError(new AssertionError("tag catalog must not call a provider")))(test)
   private def index(f: ReadSourceFixture): PostgresSearch = {
     val config=f.config.copy(jdbcUrl=f.probe.url(f.config.jdbcUrl))
