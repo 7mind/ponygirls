@@ -26,7 +26,9 @@ The command gets, either way:
   CLICKHOUSE_TEST_CONTROL        an executable: `kill` ends the server with SIGKILL and returns when the server has ended
                                  (nothing of it holds the data directory or a port: a `start` may follow at once), `start`
                                  starts it again on the same data and the same ports and returns once it answers; each
-                                 exits 0 or prints the reason
+                                 exits 0 or prints the reason. Once the wrapper has begun to end (the command has exited,
+                                 its time has passed, a termination signal has come) no verb begins any more: it is
+                                 refused with "the fixture is ending"
   PONYGIRLS_OWNED_CLICKHOUSE_ROOT  the private directory; its file .owned-test-only names the marker and the URL
 """
 import contextlib
@@ -176,7 +178,9 @@ def stop_workload(child,server):
 
 
 def reap_orphans(child,excluded):
-    """Inherited orphans are children of the wrapper once they exit; the child and the server are left to Popen."""
+    """Inherited orphans are children of the wrapper once they exit; the child and the server are left to Popen.
+    `excluded` names the server as it is when the scan begins: no control verb may start another meanwhile, which is
+    why the wrapper closes the gate of the verbs before it stops the workload."""
     for entry in Path('/proc').iterdir():
         if not entry.name.isdigit() or int(entry.name)==child.pid or int(entry.name) in excluded: continue
         if process_state(entry.name)==('Z',os.getpid()):
@@ -303,7 +307,9 @@ class NativeServer(Server):
     only if it starts the server the same way.
     The server's pid, and with it the id of its process group, is this wrapper's exactly while the child is unreaped:
     an unreaped child keeps its pid whatever its state. Once it was reaped the number can belong to any process, so
-    the group is signalled, and the pid named at all, only before that."""
+    the group is signalled, and the pid named at all, only before that. Popen alone reaps the child: reap_orphans is
+    told of the server and leaves it out, and it runs only while the wrapper ends, when no control verb can start
+    another server that it was not told of (ControlGate)."""
     def __init__(self,root,binary):
         super().__init__(root)
         self.binary=binary
@@ -322,7 +328,8 @@ class NativeServer(Server):
             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
 
     def unreaped(self):
-        """Popen sets returncode when it reaps the child, and nothing else here reaps it (reap_orphans leaves it out)."""
+        """Popen sets returncode when it reaps the child, and nothing else here reaps it: reap_orphans leaves out the
+        server it is told of, and while it runs there is no other (ControlGate)."""
         return self.process is not None and self.process.returncode is None
 
     def running(self): return self.process is not None and self.process.poll() is None
@@ -412,15 +419,32 @@ if answer!='ok': sys.exit(answer or 'no answer from the fixture')
 '''
 
 
-def serve_control(listener,server,lock):
+class ControlGate:
+    """The control verbs' way to the server: one at a time, and none once the wrapper has begun to end.
+    end() is entered under the lock: a verb that holds the lock finishes first. Every verb after that is refused, also
+    one that was accepted or lay queued before, and starts or kills nothing. So from the wrapper's first scan for the
+    workload's processes to the removal of the server the server's process is one and the same: stop_workload and
+    reap_orphans meet no server they were not told of, and no verb starts a server behind the removal."""
+    def __init__(self,server):
+        self.server,self.lock,self.ending=server,threading.Lock(),False
+
+    def verb(self,name):
+        with self.lock:
+            if self.ending: raise RuntimeError('the fixture is ending')
+            self.server.control(name)
+
+    def end(self):
+        with self.lock: self.ending=True
+
+
+def serve_control(listener,gate):
     """One verb per connection, answered `ok` or with the reason. Ends when the listener is closed."""
     while True:
         try: connection,_=listener.accept()
         except OSError: return
         with connection:
             try:
-                verb=connection.makefile().readline().strip()
-                with lock: server.control(verb)
+                gate.verb(connection.makefile().readline().strip())
                 answer='ok'
             except Exception as failure:  # the reason goes to the caller of the control command
                 answer='failed: '+' '.join(str(failure).split())
@@ -437,7 +461,7 @@ def main(termination,child_timeout,docker,command):
         print(f'with-owned-clickhouse: ports {" ".join(map(str,HELD_PORTS))} on 127.0.0.1 (HTTP first), held by this run, outside the '
             f'kernel\'s automatic ports {"..".join(map(str,automatic_ports()))}',file=sys.stderr,flush=True)
         (root/'.owned-test-only').write_text(f'{MARKER} {server.url}\n')
-        lock=threading.Lock()
+        gate=ControlGate(server)
         address=str(root/'control.socket')
         listener=socket.socket(socket.AF_UNIX)
         listener.bind(address)
@@ -451,7 +475,7 @@ def main(termination,child_timeout,docker,command):
             with termination.interruptible():
                 server.start()
                 server.wait_ready()
-            threading.Thread(target=serve_control,args=(listener,server,lock),daemon=True).start()
+            threading.Thread(target=serve_control,args=(listener,gate),daemon=True).start()
             env=dict(os.environ,CLICKHOUSE_TEST_URL=server.url,CLICKHOUSE_TEST_CONTROL=str(control),PONYGIRLS_OWNED_CLICKHOUSE_ROOT=str(root))
             env.pop('CLICKHOUSE_TEST_PASSWORD_FILE',None)
             env.update(server.environment())
@@ -461,12 +485,18 @@ def main(termination,child_timeout,docker,command):
                     try: return child.wait(timeout=child_timeout)
                     except subprocess.TimeoutExpired: return EXIT_TIMEOUT
             finally:
+                # The wrapper begins to end here, whatever ended the wait: the command's exit, its time, a signal. A
+                # control verb in progress ends first, and none begins from here on (ControlGate): the server whose
+                # processes stop_workload leaves alone is the one that is removed below.
+                gate.end()
                 # Also after a normal exit: nothing of the workload may outlive the server.
                 stop_workload(child,server)
         finally:
+            # Also where the command was never waited for (a first start that failed or was interrupted). No verb is in
+            # progress and none begins: the server is removed in a known state, and nothing starts another behind that.
+            gate.end()
             listener.close()
-            # A control verb in progress ends first: the server is removed in a known state.
-            with lock: server.remove()
+            server.remove()
 
 if __name__=='__main__':
     try: child_timeout,docker,command=parse_arguments(sys.argv[1:])
