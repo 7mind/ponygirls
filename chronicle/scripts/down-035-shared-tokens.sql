@@ -67,8 +67,11 @@
 -- not run here, or the earlier release's table is there), nothing to do. `refused-another-relation`: under the name
 -- is a relation that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
 -- composite type, an index); the line `DOWN035.relation|<kind>` before it carries its kind as the catalog names it
--- (pg_class.relkind), and nothing is read from it. `refused-another-view`: a view is there that migration 035 did
--- not leave. The script takes back the view of 035 alone and knows it from the catalog: its one text column `moved`, and
+-- (pg_class.relkind), and nothing is read from it. The same two lines where another transaction put such a relation
+-- under the name while a dry run or an apply waited for its lock, whether LOCK TABLE takes the relation (a
+-- partitioned table) or answers it with an error, which the script then catches (each of the others).
+-- `refused-another-view`: a view is there that migration 035 did not leave.
+-- The script takes back the view of 035 alone and knows it from the catalog: its one text column `moved`, and
 -- its definition, which must be the constant that 035 writes. It runs the query of no view under the name, known or
 -- not: a view that is not 035's may do anything when it is selected from, and a refusal must have changed nothing. The
 -- check is made before a plan is offered and again inside the transaction, once that holds the view. To compare
@@ -76,7 +79,11 @@
 -- session with the definition of 035 (also in a preflight; it is gone with the session). `refused-tokens`: a token of
 -- the kinds above is held; the five counts say how many of each.
 -- Any refusal happens before the first change and exits 3. One transaction: a cut run changed nothing; run the preflight
--- again.
+-- again. Two ends of a dry run or an apply are no refusals of the script's and print no `DOWN035.result` line: one
+-- of its locks is not granted within 5 s (lock_timeout), or the name holds nothing when its lock is taken.
+-- PostgreSQL's own error then ends the script (SQLSTATE 55P03, 42P01), exit 3, nothing changed.
+-- The transaction that changes states its isolation level, READ COMMITTED: the default of the caller's session
+-- (default_transaction_isolation) does not matter. The preflight reads in one snapshot (READ ONLY, REPEATABLE READ).
 -- Tested by chronicle/server/src/test/scala/chronicle/SharedTokensMigrationTest.scala.
 \set ON_ERROR_STOP on
 \pset pager off
@@ -171,8 +178,52 @@ FROM public.ponygirls_account_tokens t;
 \if :d_preflight
 BEGIN TRANSACTION READ ONLY ISOLATION LEVEL REPEATABLE READ;
 \else
-BEGIN;
-LOCK TABLE public.ch_tokens IN ACCESS EXCLUSIVE MODE;
+-- The transaction that changes, of a dry run and of an apply. It states its level, READ COMMITTED, so that the default
+-- of the caller's session (default_transaction_isolation) does not matter. Its first lock stands in a block, and a DO
+-- statement takes a snapshot where LOCK TABLE alone takes none: at REPEATABLE READ or SERIALIZABLE that would be the
+-- transaction's one snapshot, taken before the lock is granted, and a token committed while the script waited for its
+-- lock would be neither counted nor copied back and would stay in the library's table. At READ COMMITTED each
+-- statement reads what is committed when it starts, and two statements read the same only where a lock keeps it
+-- still. The three locks, and what each keeps still:
+--   on what is under the name ch_tokens, ACCESS EXCLUSIVE: no other transaction drops, replaces or renames it, so
+--     its kind and the view's definition, as they are checked below, stand until this transaction drops the view;
+--   on ch_users, SHARE: no other transaction writes a row of it, so an owner that the judgement below finds has its
+--     row when the copy's foreign key asks for it;
+--   on ponygirls_account_tokens, ACCESS EXCLUSIVE: no other transaction reads or writes it, so the rows that are
+--     judged, the rows that are copied and the rows that are deleted are the same rows.
+-- The ledger's row (ch_schema_migrations) is counted for the plan and deleted at the end, and no lock of its own keeps
+-- it still: the first and the third lock do. Beside this script only a start of the server writes that row, and it
+-- inserts it in the transaction of its first phase after the library's initialiser has taken
+-- ponygirls_account_tokens there in SHARE mode (its index statement, at every start), which the third lock excludes
+-- until this transaction ends; no start deletes a row of the ledger; and another run of this script waits at the
+-- first lock. No lock keeps the script's two temporary views, which are its session's own: no other session can make
+-- or replace a relation there, and where one is gone the statement that names it fails.
+-- The first lock stands in a block that catches one error and no other: wrong_object_type (SQLSTATE 42809), with
+-- which LOCK TABLE answers a relation of a kind it does not take (a materialized view, a foreign table, a sequence, a
+-- composite type, an index), as when another transaction put one under the name while this statement waited. The
+-- block records the outcome in settings of this transaction: that the lock was taken, or that it was not and the kind
+-- that is under the name then. Without the record that the lock was taken the script goes no further, whatever the
+-- name holds afterwards: it refuses below, with the lines of the first check. A lock taken in the block is held by
+-- this transaction until it ends, as one taken by a statement of its own is: the block's subtransaction passes its
+-- locks to the transaction when it ends without an error. Every other error of the statement is PostgreSQL's own and
+-- ends the script here, nothing changed: a lock that is not granted within lock_timeout (55P03), a name that holds
+-- nothing when the lock is taken (42P01).
+BEGIN ISOLATION LEVEL READ COMMITTED;
+DO $$
+BEGIN
+  LOCK TABLE public.ch_tokens IN ACCESS EXCLUSIVE MODE;
+  PERFORM set_config('down035.lock', 'taken', true);
+EXCEPTION WHEN wrong_object_type THEN
+  PERFORM set_config('down035.lock', 'not taken', true),
+    set_config('down035.lock_kind', coalesce((SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass('public.ch_tokens')), ''), true);
+END $$;
+SELECT current_setting('down035.lock', true) IS DISTINCT FROM 'taken' AS d_unlocked, coalesce(current_setting('down035.lock_kind', true), '') AS d_lock_kind \gset
+\if :d_unlocked
+ROLLBACK;
+\echo DOWN035.relation|:d_lock_kind
+\echo DOWN035.result|refused-another-relation
+DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: what is under the name ch_tokens is neither the view that migration 035 leaves nor a table'; END $$;
+\endif
 LOCK TABLE public.ch_users IN SHARE MODE;
 LOCK TABLE public.ponygirls_account_tokens IN ACCESS EXCLUSIVE MODE;
 \endif
