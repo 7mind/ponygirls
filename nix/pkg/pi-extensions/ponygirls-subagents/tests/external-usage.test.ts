@@ -155,11 +155,9 @@ test("R5 late completion during new task attributes originating IDs", async () =
 
 test("R5 replay does not re-account or re-execute (duplicate fenced after restart)", async () => {
   const { mkSup: mkReplay } = await import("./ctl-worker.ts");
-  const { mkdtempSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
+  const { testDir } = await import("./test-dirs.ts");
   const { FileRunStore } = await import("../src/store.ts");
-  const dir = mkdtempSync(join(tmpdir(), "subagents-use-replay-"));
+  const dir = testDir("subagents-use-replay-");
   let calls = 0;
   const cg = handle(CG, async () => { calls++; return { content: [{ type: "text", text: "x" }], details: {}, usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }; });
   const reg = () => ({ isActive: () => true, listHandles: () => [cg], getHandle: () => cg, baseCtx: () => ({}) });
@@ -205,9 +203,7 @@ test("R5 replay does not re-account or re-execute (duplicate fenced after restar
 
 test("R5 store fault between outcome and usage.reported still totals on restart (catch-up)", async () => {
   const { mkSup: mkFault } = await import("./ctl-worker.ts");
-  const { mkdtempSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
+  const { testDir } = await import("./test-dirs.ts");
   const { InMemoryRunStore } = await import("../src/store.ts");
   // Flaky store: fail the first external usage.reported append only.
   let faultArmed = true;
@@ -220,7 +216,7 @@ test("R5 store fault between outcome and usage.reported still totals on restart 
       return super.append(kind, body);
     }
   }
-  const dir = mkdtempSync(join(tmpdir(), "subagents-use-fault-"));
+  const dir = testDir("subagents-use-fault-");
   const cgFault = {
     name: "mcp__codegraph__codegraph_explore",
     description: "d",

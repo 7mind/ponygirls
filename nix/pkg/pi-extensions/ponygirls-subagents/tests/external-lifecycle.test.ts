@@ -200,15 +200,13 @@ test("R4 shutdown fences in-flight; late settle writes no second outcome", async
 
 test("R4 recovery fences external intents without outcomes", async () => {
   const { mkSup: mk2 } = await import("./ctl-worker.ts");
-  const { mkdtempSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
+  const { testDir } = await import("./test-dirs.ts");
   const { FileRunStore } = await import("../src/store.ts");
   const { Supervisor } = await import("../src/supervisor.ts");
   const { DummyToolExecutor } = await import("../src/sandbox.ts");
   const { DummyWorkspaceManager } = await import("../src/workspace.ts");
   const { defaultSupervisorPolicy } = await import("../src/policy.ts");
-  const dir = mkdtempSync(join(tmpdir(), "subagents-rec-"));
+  const dir = testDir("subagents-rec-");
   const policy = defaultSupervisorPolicy();
   policy.allowedModels = [{ provider: "p", id: "m" }];
   const mkArgs = (store: InstanceType<typeof FileRunStore>) => ({
