@@ -73,6 +73,27 @@
 > table (`rate_map_max_entries`, shared with the mutation and navigation keys) is full, so a client can still be
 > refused because others filled it. This is not a deployment authorization.
 
+> **Replies when the store fails, and a file beside a deletion (owner decisions Q354 and Q355, 2026-12-03):**
+> "The store fails" means that a unit of work of the metadata store was refused or ended by the store, or that its
+> answer was lost: nothing the client sent is wrong, and the same request is to be made again. Three replies follow.
+> (1) Every `503 unavailable` that answers such a failure carries `Retry-After: 5`. §7.4 said so of the artifact
+> routes; it now holds on the account plane too (`/api/account/v1…`), on every route of it, where only
+> `POST /api/account/v1/login` carried one. A `503` of the account plane that has another cause (the request ran
+> out of `request_timeout_s`, a credential file cannot be read, the account rules refuse) is as it was: with
+> `Retry-After` on the sign-in route and where the account protocol's dispatcher answers, without it elsewhere.
+> (2) §6.3, "`publishing` → 409 `state-conflict`": a publish that finds the artifact `publishing` recovers it by the
+> table above and answers `409 state-conflict` when that recovery succeeded (the conflict is real: this request
+> completed another publish; asked again it is answered `ready`) or failed with a file error. When the store failed
+> the recovery, the answer is `503 unavailable` with `Retry-After: 5`: the artifact is still `publishing`, and the
+> same request made again recovers it.
+> (3) §7.2 and §7.3, a file's bytes (`…/files/<p>/content` of the API, and under the artifact's origin the file's
+> own path, `/__manure/raw/<p>`, `/__manure/files/<p>/content` and `/__manure/view/<p>` with a `Range`): the file is
+> opened before the head of the response is made. A request for a file of an artifact that is deleted meanwhile is
+> answered `404 not-found`, or `200`/`206` with every byte its head announces; it is never a head whose body ends
+> early because the artifact went. A failure of the store before the file is open is `503 unavailable` with
+> `Retry-After: 5`. A response whose body nobody reads keeps its file open for `request_timeout_s` at most.
+> This is not a deployment authorization.
+
 # manure — file & directory hosting (v0.2.0, amended)
 
 Original implementation freeze, with the explicit §0.1 amendment below.

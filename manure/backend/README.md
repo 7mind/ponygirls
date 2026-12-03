@@ -266,6 +266,19 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
     sweeper ends, a start ends with the stage and the class's code. One exception: recovery passes by an upload whose
     repair the store ends as `unit-too-long`, and the start says how many it left
     (`manure warning stage=reconcile left=N code=unit-too-long`). PostgreSQL raises none of the classes.
+  - *What a client is answered when the store fails* (owner decisions Q354 and Q355). The service knows a failure of
+    the store by one word, `LaterParts.ofStore`: the four classes and the failure type the wiring names for its store
+    (`StorageWiring.laterParts`; on PostgreSQL `JdbcFailure`). Every route answers it `503 unavailable` with
+    `Retry-After: 5`, whichever unit of the request failed. On the account plane (`/api/account/v1…`) that is one
+    predicate, `Http.saysWhen`: the sign-in route on every `503` of its own, every other route for a failure of the
+    store, each with the account protocol's value (`ImperativeAccountApi.UnavailableRetryAfterSeconds`); a `503` of
+    another cause there (the request's time, the pool's admission, a credential file that cannot be read, a refusal
+    of the account rules outside the dispatcher) carries none, as before. The routes' `5` and the protocol's are two
+    values that are equal. A finish that finds its artifact `publishing` recovers it and answers by what became of
+    the recovery (`Artifacts.finish`, one predicate, `handedOn`): `state-conflict` when it succeeded (the conflict is
+    real: this finish completed another publication's work) and when it failed with a file error or a refusal that
+    is not the store's; the store's failure, `503` with `Retry-After` at the route, when the store failed it. The
+    artifact stays `publishing` then, and the finish made again recovers it.
 - `AuthReads` and `AuthTxn` (`Auth.scala`), the accounts inside a unit of either port: what a unit reads
   (`StoreAuthReads` over the account library's reads of the unit, `ponygirls.auth.AccountReads`) and the view of a
   unit that may write. `AuthTxn` has one implementation on every store:
@@ -318,6 +331,29 @@ lease and the single gate. Whatever the kinds, every call of `Payloads` is made 
 mutating one for everything but `open`), a start's `initialize` excepted: where the lease is shared, that alone
 keeps the file work of two operations apart.
 
+**A file's answer** (owner decision Q355). Every route that answers the bytes of an artifact's file goes through
+`Http.serveFile`: the management download, and under the artifact's own origin the file's path, `/__manure/raw/…`,
+`/__manure/files/…/content` and `/__manure/view/…` with a `Range`. It takes two units of work, as it did: the one
+that authorises the artifact (`contentInfo`, or `downloadable` for a management credential) and the one that opens
+the file (`Artifacts.openContent`, which authorises again and holds the gate's reading side until the file is open).
+The head is made when the second has ended. So an artifact that was deleted between the two is `404 not-found`, a
+failure of the store in the second is `503` with `Retry-After`, and no head is sent of whose `Content-Length`
+nothing arrives; a file that was opened is sent whole, also when its artifact is deleted meanwhile. A path the
+manifest lacks and a range that cannot be served (`416`) are answered before the open, and no file route answers a
+`HEAD`. The dashboard's, the unlock shell's and the viewer's own assets are read whole before their answer and are
+no file of an artifact.
+
+An answer is a value that a server may drop without running its body, so the open file is never handed to it:
+`HeldContent` gives each open an owner, a fiber that holds the file inside its `Resource.use` until the body ends
+(read to its end, failed, cut by `interruptAfter(request_timeout_s)`, left by a client that went away: the body
+tells the owner and waits for the close), until nobody began to read the body within `request_timeout_s` of the
+open, until the answer was not made after all, or until the service ends (`Http.end`, which `Main.buildResources`
+runs first of all it releases: after the server stopped, and before the pool and the payload root, which refuses to
+close while a file of it is open). Whether the body began or may not begin any more is one decision: a body that
+began keeps the file to its end, and a body that comes after the owner gave up fails `unavailable` without a read.
+While a body is sent the request holds the open file and its owner, and neither a unit of work nor a side of the
+gate.
+
 PostgreSQL: `PostgresMetadata`, `PostgresReads` and `PostgresTxn` (`PostgresMetadata.scala`, with the statements'
 helper `Jdbc` and the catalogue's SQL), over the transactions of `JdbcTransactions` (`JdbcTransactions.scala`);
 `PostgresAuthTxn` and `PostgresAuthReads` (`PostgresAuth.scala`), the account port over the library's store of the
@@ -362,7 +398,12 @@ before it exists; the in-memory store runs one unit at a time, so two bodies ins
 module's scenarios. `StoreProbes.scala` holds what the cases put around a port: `StoreFaults` fails the units a case
 names as a store itself fails them, `StoreCalls` tells each unit's kind and calls, and `GatedPayloads`, which every
 fixture's own service runs over, fails a call of the payloads made outside the gate's side for it. `GateSuite` holds
-the gate's two kinds, the wiring's choice and the thread that closes a shared lease. `BackendFixture.deployment` starts the service through `Main.resources` on
+the gate's two kinds, the wiring's choice and the thread that closes a shared lease. `HeldContentSuite` holds the
+owner of the files that answers hold open: the claim between a body's first pull and the time after which nobody is
+expected to begin, in both orders and together, and each way a content is closed; its content is a probe and its
+time an effect the case completes. The fixture closes the payload root at the end of every case, and the root
+refuses to close while a file of it is open (`OpenFileHandles`): a case that takes a file's answer reads its body
+or ends the service's answers. `BackendFixture.deployment` starts the service through `Main.resources` on
 PostgreSQL and through the same root claims and `Main.startup` over one `MemoryStore` in memory; its
 `DeploymentStore` also arranges what another node, an offline import or an administrator left in the store, with SQL
 on PostgreSQL and a change of the `MemoryStore` in memory. Search cases assert which artifacts are found, with what
