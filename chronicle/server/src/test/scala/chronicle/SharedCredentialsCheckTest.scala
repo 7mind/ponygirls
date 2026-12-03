@@ -365,8 +365,9 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
 
   // The sessions have moved (the view is the one migration 034 left, by this release's start) and the tokens do not
   // resolve: the run is refused for the tokens alone, in both modes, and counts nothing. A script that skipped the
-  // whole resolution once the sessions have moved would count here.
-  test("sessions moved and the tokens do not resolve: a token id of another type, and a view under the tokens' name as their move will leave one, are refused with the tokens named alone; CSC.result|refused-missing-objects, exit 3, in both modes") {
+  // whole resolution once the sessions have moved would count here. The view under the tokens' name is the one that
+  // migration 035 itself leaves, by this release's start: after both moves the script has nothing left to count.
+  test("sessions moved and the tokens do not resolve: a token id of another type, and the view that their move leaves under the tokens' name, are refused with the tokens named alone; CSC.result|refused-missing-objects, exit 3, in both modes") {
     def refusal(config: Config,missing: String): Unit = List(None,Some("list")).foreach { mode =>
       val ran=checked(config,mode)
       assertEquals((ran.exit,ran.lines),(3,List(s"CSC.missing|$missing","CSC.result|refused-missing-objects")),s"mode=$mode: ${ran.err}")
@@ -381,10 +382,9 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
     }
     started { (config,db) =>
       moved(db)
-      db.transaction { c =>
-        Sql.exec(c,"DROP TABLE ch_tokens")
-        Sql.exec(c,"CREATE VIEW ch_tokens AS SELECT 'moved to ponygirls_account_tokens'::text AS moved"); ()
-      }
+      assertEquals(db.transaction(c => (Sql.one(c,"SELECT c.relkind::text FROM pg_class c WHERE c.oid=to_regclass('public.ch_tokens')")(_.getString(1)),Sql.one(c,"SELECT moved FROM ch_tokens")(_.getString(1)),
+        Sql.one(c,"SELECT count(*) FROM ch_schema_migrations WHERE version=35")(_.getInt(1)))),
+        (Some("v"),Some("moved to ponygirls_account_tokens by migration 035; before an older release starts, run chronicle/scripts/down-035-shared-tokens.sql"),Some(1)),"the state is the one migration 035 leaves")
       refusal(config,"public.ch_tokens")
     }
   }
