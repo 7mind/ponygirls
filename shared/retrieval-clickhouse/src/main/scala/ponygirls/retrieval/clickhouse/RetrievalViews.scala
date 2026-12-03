@@ -196,19 +196,25 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     * a head that supersedes a job. What it finds of the queue's oldest row afterwards is true of its own state and
     * not of the committed state at its head, which still holds that row: it leaves no bound. */
   protected var unqueued = false
+  /** Whether this unit has written or deleted a job's row: what it finds of the namespace's layout afterwards (no
+    * unfinished job of layout 1) is true of its own state and not of the committed state at its head, so it is not
+    * kept for the index. */
+  protected var settled = false
+  private var verifiedHere = false
   /** What this unit found of the queue where it asked for a due job ([[queueHead]]), for the index to keep once the
     * unit has ended well ([[ClickHouseRetrieval.keep]]): a head below which the queue holds no row, with the head of
-    * the state it is true of from then on, which is this unit's own; and whether the namespace was found laid out.
+    * the state it is true of from then on, which is this unit's own; and the head at which the namespace was found
+    * laid out, where this unit read that itself ([[ClickHouseRetrieval.verifiedAt]]).
     * Both are of the unit's state: the store's at once in a unit that only reads, and only once the unit has
     * committed in one that writes. */
-  private[clickhouse] def learned: Learned = Learned(learnt, checked)
+  private[clickhouse] def learned: Learned = Learned(learnt, Option.when(verifiedHere)(view.head))
 
   /** The namespace is laid out as this binary writes it, else `config`: its layout's row says so, or it has none and
     * holds no unfinished job of layout 1 (a namespace this binary began, which [[ClickHouseRetrieval.migrate]] has
     * not been asked about). A job of layout 1 has no row in the queue: without this check it would never be claimed,
     * and no call would say so. Read once for an index whose units are the index's own ([[ClickHouseRetrieval.units]]),
     * which remembers what a unit that ended well found; at every claim otherwise. */
-  private def laidOut(): Unit = if (!checked && !index.verified) {
+  private def laidOut(): Unit = if (!checked && !index.verifiedAt(view.head)) {
     view.get(Names.Layout, index.namespaceKey).map(_.body) match {
       case Some(number) => if (number != ClickHouseRetrieval.Layout.toString) throw RetrievalError("config", ClickHouseRetrieval.OtherLayout)
       case None =>
@@ -216,6 +222,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
         if (statements.answer(view.select(statement)(decode))) throw RetrievalError("config", ClickHouseRetrieval.EarlierLayout)
     }
     checked = true
+    // Found at this unit's state: the committed state at its head unless the unit wrote a job's row before.
+    if (!settled) verifiedHere = true
   }
   /** What a claim asks first, in a unit that writes and in one that only looks: `claim`'s refusals in `claim`'s order
     * (the lease; with a profile, the instant and the namespace's layout), then the one statement over the queue
@@ -467,6 +475,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     * job's row writes it here, and every writer of what a row of the queue holds of its source (eligibility, expiry,
     * owners) does too. */
   private[clickhouse] def settle(key: String, job: JobRow, source: Option[SourceRow]): Unit = {
+    settled = true
     val wanted = source.flatMap(DueRow.of(job, _))
     val at = (job.queue, wanted) match {
       case (Some(held), Some(row)) => view.put(row.row(queueKey(job, held, key))); Some(held)
@@ -477,7 +486,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     view.put(job.copy(queue = at).row(key))
   }
   /** The job's row is deleted or gives way to another job's: its row of the queue goes with it. */
-  private def unqueue(key: String, job: JobRow): Unit = job.queue.foreach { at => unqueued = true; view.delete(Names.Due, queueKey(job, at, key)) }
+  private def unqueue(key: String, job: JobRow): Unit = { settled = true; job.queue.foreach { at => unqueued = true; view.delete(Names.Due, queueKey(job, at, key)) } }
 
   def put(source: SourceProjection): Unit = write(projecting(source, this.source), allowed, job)
 
@@ -709,7 +718,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   * in every state after it ([[ClickHouseRetrieval.floorAt]]). */
 private[clickhouse] final case class Bound(floor: Long, at: Long)
 /** What a unit's claims found of the queue ([[RetrievalViews.learned]]). */
-private[clickhouse] final case class Learned(floor: Option[Bound], laidOut: Boolean)
+private[clickhouse] final case class Learned(floor: Option[Bound], laidOut: Option[Long])
 private[clickhouse] object RetrievalWrites {
   val MicrosPerSecond = 1000000L
   val NanosPerMicro = 1000

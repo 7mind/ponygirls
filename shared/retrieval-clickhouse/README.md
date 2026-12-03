@@ -743,7 +743,7 @@ they fail without its environment.
   second engine; a namespace as layout 1 left it, refused, migrated over two units and after an interruption, and
   claimed in the port's order. The same check of the queue runs after every case of the contract suites on this
   store (`OnClickHouse.afterEach`), over every namespace the case opened.
-- **The worker's poll** (`ClickHousePollSuite`, seven cases, beside the contract's cases of a claim): the store's own
+- **The worker's poll** (`ClickHousePollSuite`, nine cases, beside the contract's cases of a claim): the store's own
   claim, read on the engine's wire and against a queue of writers that is held. A poll that finds nothing due, the
   store's and the worker's, in a queue that holds an expired source's job, a claimed job and a returned one: the
   opening read and the statement over the queue, in an engine whose writer has not registered and sends no block;
@@ -755,7 +755,10 @@ they fail without its environment.
   count each claim once. Two polls of one process ordered around a commit (an effect of the case inside the look,
   after its opening read and before it asks the queue): the first opens, a unit replaces the due job by another, the
   second poll's look moves the bound past the first job, and the first poll, asked to go on, still finds a job due
-  at its own state, and its unit claims the job that replaced it. Two engines that poll one index, whose first looks find the same job: every due job is
+  at its own state, and its unit claims the job that replaced it. The same order around `migrate`: a poll that
+  opened in a state of layout 1 is refused `config` although a later poll has found layout 2, since the layout too is
+  kept with the head it was found at. A unit that purged the due job before it claimed leaves no bound, and a poll
+  that opened at its head finds the job its state holds. Two engines that poll one index, whose first looks find the same job: every due job is
   held by one claim. The look finds a job due exactly when a claim does, each asked at one state: a returned job
   before and at its retry time, a claimed job while its lease runs and once it has ended, an expired source, a job
   that fails at each of three attempts; in an account-controlled index a claimed job whose owner's preference

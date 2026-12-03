@@ -2,7 +2,7 @@ package ponygirls.retrieval.clickhouse
 
 import cats.effect.IO
 import java.time.Instant
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, StagedTable, WriteView}
 import ponygirls.retrieval.{CandidatePolicy, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.runtime.RuntimeFailure
@@ -122,7 +122,7 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
   val tables: List[StagedTable] = List(Names.Chunks, Names.Parked) ++ vectors
 
   private val queueFloor = new AtomicReference(Bound(0L, 0L))
-  private val layoutFound = new AtomicBoolean(false)
+  private val layoutAt = new AtomicLong(Long.MaxValue)
   /** A head below which the queue of this index's profile holds no row, now and from now on ([[Queue]] says why a
     * bound that was once true stays true): a claim declares the queue from it on. 0 until a unit of [[units]] with
     * a claim, or the look of the store's own claim, has ended well: then the claim reads the whole queue, once. It
@@ -156,9 +156,15 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
     val held = queueFloor.get
     if (head >= held.at) held.floor else 0L
   }
-  /** Whether a unit of [[units]] that ended well, the look of the store's own claim among them, found the namespace
-    * laid out as this binary writes it. */
-  private[clickhouse] def verified: Boolean = layoutFound.get
+  /** Whether a unit whose state is at `head` may take the namespace for laid out as this binary writes it without
+    * reading that itself: a unit of [[units]] that ended well, the look of the store's own claim among them, found
+    * it so at a state not later than that unit's. The layout is kept with the head it was found at, for the reason
+    * the bound of the queue is ([[floorAt]]): once a namespace is laid out it stays so in every later state (no
+    * process of an earlier binary writes it afterwards, [[migrate]]), but an earlier state can be of layout 1, when
+    * `migrate` ran between the two. A unit that opened before the migration and asks after another unit has found
+    * the layout must read its own: its state holds jobs without a row of the queue, which its claim would pass over
+    * without the refusal that names `migrate`. */
+  private[clickhouse] def verifiedAt(head: Long): Boolean = head >= layoutAt.get
   /** Takes what a unit found once the unit has ended well: only then is the state it read, with what it wrote, a state
     * of the store. A unit that failed may have read its own deletes, which no other unit will ever see. A unit that
     * only reads found it at its snapshot, which is a state of the store whatever committed meanwhile: an older state
@@ -166,7 +172,7 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
     * learned at a later state is not the smaller one: bounds only grow along the chain). */
   private[clickhouse] def keep(found: Learned): Unit = {
     found.floor.foreach(bound => queueFloor.accumulateAndGet(bound, (held, seen) => if (seen.floor > held.floor) seen else held))
-    if (found.laidOut) layoutFound.set(true)
+    found.laidOut.foreach(head => layoutAt.accumulateAndGet(head, (held, seen) => math.min(held, seen)))
   }
 
   /** The index inside the caller's unit of work: every call reads and writes through `view` and takes part in that
