@@ -15,6 +15,13 @@ import scala.concurrent.duration.FiniteDuration
   * again under another stage lies below the range its part adds, and a row of an origin outside a segment's range is
   * the row of another version.
   *
+  * Both joins say `ALL`: a segment is joined with every recorded part of its origin, and a staged row with every
+  * range that its stage holds (one for each segment that a part meets). A join that states no strictness takes the
+  * server's `join_default_strictness`, which a profile of the server's user can set to `ANY`: the statement would then
+  * keep one part of a segment, or one row of a stage, and a page of a published generation would read as missing.
+  * The engine sends no setting of SQL's meaning for an adapter's statement (its README, "An adapter's own
+  * statement"), so the statement says it itself.
+  *
   * A statement declares the lineage's segments and recorded parts of one kind of row: it reads every version of
   * those rows (they grow with the lineage's versions and with the parts of its generations, not with the archive),
   * and of the staged table the rows of the stages whose ranges meet the points asked for. */
@@ -40,7 +47,7 @@ private[clickhouse] object Generations {
       val range = "p.s1 AS stage, p.s2 AS second, toInt64(p.a1[1]) AS pm1, toInt64(p.a1[2]) AS po1, toInt64(p.a1[3]) AS pm2, toInt64(p.a1[4]) AS po2"
       version match {
         case None => s"SELECT $range, toInt64(0) AS sm1, toInt64(-1) AS so1, toInt64(${GenerationRows.openMajor}) AS sm2, toInt64(${GenerationRows.openEnd}) AS so2 FROM parts AS p WHERE $part"
-        case Some(_) => s"SELECT $range, toInt64(s.a1[1]) AS sm1, toInt64(s.a1[2]) AS so1, toInt64(s.a1[3]) AS sm2, toInt64(s.a1[4]) AS so2 FROM segs AS s INNER JOIN parts AS p ON p.a2[1] = s.s1 " +
+        case Some(_) => s"SELECT $range, toInt64(s.a1[1]) AS sm1, toInt64(s.a1[2]) AS so1, toInt64(s.a1[3]) AS sm2, toInt64(s.a1[4]) AS so2 FROM segs AS s ALL INNER JOIN parts AS p ON p.a2[1] = s.s1 " +
           s"WHERE s.n1 <= {version:Int64} AND s.n2 > {version:Int64} AND (toInt64(s.a1[1]), toInt64(s.a1[2])) < ({um:Int64}, {uo:Int64}) AND (toInt64(s.a1[3]), toInt64(s.a1[4])) > ({fm:Int64}, {fo:Int64}) AND $part"
       }
     }
@@ -52,7 +59,7 @@ private[clickhouse] object Generations {
       val stage = if (vectors.nonEmpty) "second" else "stage"
       // The ordinal is the table's last key column: a kind whose point is its ordinal is read by the key.
       val keyed = if (kind == Kind.Span) "" else " AND r.ordinal >= {fo:Int64} AND r.ordinal < {uo:Int64}"
-      SnapshotQuery(s"SELECT $selected FROM ${vectors.getOrElse(table(kind)).name} AS r INNER JOIN ($entries) AS h ON r.stage = h.$stage " +
+      SnapshotQuery(s"SELECT $selected FROM ${vectors.getOrElse(table(kind)).name} AS r ALL INNER JOIN ($entries) AS h ON r.stage = h.$stage " +
         s"WHERE r.namespace = {owner:String} AND r.source = {source:String} AND r.stage IN (SELECT $stage FROM ($entries))$keyed " +
         s"AND $point >= (h.pm1, h.po1) AND $point < (h.pm2, h.po2) AND $point >= (h.sm1, h.so1) AND $point < (h.sm2, h.so2) " +
         s"AND $point >= ({fm:Int64}, {fo:Int64}) AND $point < ({um:Int64}, {uo:Int64})$also ORDER BY $order LIMIT {count:UInt64}", tables,

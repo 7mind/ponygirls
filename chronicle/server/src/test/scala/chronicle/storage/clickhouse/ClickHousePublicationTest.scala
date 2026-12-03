@@ -476,4 +476,28 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
       assertEquals(store(storage).references(three.jobId).get((IndexingStage.Embedding, 0, 0)).map(_._1), Some(if (published) first.jobId else two.jobId))
     }
   }}
+
+  test("what a generation holds is read the same whatever strictness the server's profile gives a join that states none: over a wire that adds join_default_strictness = ANY to every request, a page of chunks across the boundary of two recorded parts of a root, and every page of its passages, spans and chunks, read as under the normal profile; and so they do once the root's pieces are held in two segments, as a version's switch leaves the parts of a segment outside its own ranges") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val any = fixture.storage(fixture.over(inner => new Wire { def send(request: WireRequest): WireAnswer = inner.send(request.copy(query = request.query :+ ("join_default_strictness" -> "ANY"))) }), config)
+    storage.ingest("a", Fixtures.snapshot())
+    val claim = owned(storage).getOrElse(fail("a job is claimed"))
+    assert(storage.publishProblems(claim, new SyntheticRows(claim, 6, 100, 3)))
+    assertEquals(batches(storage).filter(_.kind == RowKind.Piece).map(batch => (batch.lo, batch.hi)), Vector(((0, 0L), (0, 500L)), ((0, 500L), (0, 600L))), "two recorded parts of the pieces")
+    def across(of: ClickHouseStorage): Either[String, List[String]] = try Right(of.pageChunks("a", claim.sessionId, 450, 100, None).chunks.map(_.text.take(14))) catch { case refused: DomainError => Left(refused.code) }
+    def whole(of: ClickHouseStorage): Either[String, Content] = try Right(read(of, claim.sessionId)) catch { case refused: DomainError => Left(refused.code) }
+    val expected = (Right((450 until 550).map(ordinal => f"piece $ordinal%08d").toList), whole(storage))
+    assertEquals(expected._2.map(read => (read.passages.size, read.spans.map(_.size), read.chunks.size)), Right((6, List.fill(6)(1), 600)))
+    assertEquals((across(storage), across(any), whole(any)), (expected._1, expected._1, expected._2), "one segment, two recorded parts")
+    // The root's pieces in two segments of its own rows, [0, 250) and from 250 on: the first recorded part meets both.
+    val generation = view(storage, claim.sessionId).generationId.getOrElse(fail("a generation is published"))
+    storage.writing { view =>
+      val open = Segment(generation, RowKind.Piece, 0, (0, 0L), Points.Open, generation, Segment.Open)
+      assertEquals(view.get(LSeg.name, LSegRow.key(open)).map(LSegRow.value), Some(open))
+      view.put(LSegRow.row(open.copy(hi = (0, 250L))))
+      view.put(LSegRow.row(open.copy(lo = (0, 250L))))
+    }
+    assertEquals((across(storage), whole(storage), across(any), whole(any)), (expected._1, expected._2, expected._1, expected._2), "two segments, the first recorded part in both")
+  }}
+
 }
