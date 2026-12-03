@@ -169,8 +169,10 @@ The common login/settings boundary is `/api/account/v1` ([contract](CONTRACT.md#
 `chronicle.storage.clickhouse` (main sources of the server) is the beginning of Chronicle's storage on one ClickHouse
 server, on the shared engine (`shared/clickhouse-runtime`; owner decisions Q252, Q261). Its design is
 `docs/drafts/20261201-1717-chronicle-clickhouse-design.md`; this is that design's slices A0, the skeleton, A1,
-ingest and the reads of a session, and A2, jobs: claims in both orders, the operations of a claim, the failure
-records and holds, the annotation ledger and the accepted work of a run. **No configuration selects it and `Main`
+ingest and the reads of a session, A2, jobs (claims in both orders, the operations of a claim, the failure
+records and holds, the annotation ledger and the accepted work of a run), and A3, publications: a generation staged
+in parts and made the source's published one by one unit, incremental versions of a lineage, the passages and chunks
+a view reads, retirement, and the upkeep of what publications leave. **No configuration selects it and `Main`
 does not name it**: PostgreSQL is the
 only store a deployment can run on until the design's slice A7. Its code names no PostgreSQL class, `java.sql` type
 or SQL of PostgreSQL.
@@ -183,8 +185,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 
 **What exists.**
 
-- `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (49, the design's
-  section 2.2), each with its key's components, what its body and its typed columns hold, what it replaces in
+- `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (50: the design's
+  section 2.2 and `ch.lver`, the versions of a lineage), each with its key's components, what its body and its typed columns hold, what it replaces in
   PostgreSQL and which slice fills it. All begin with `ch.`; the shared account adapter's `account.` and the
   retrieval adapter's `retrieval.` are not Chronicle's. A key's components are joined by `/` and written so that no
   component holds one: a text with `%` as `%25` and `/` as `%2F` (the empty text as `%`), a UUID in its canonical
@@ -195,17 +197,25 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   the engine takes whatever they are: a start refuses a user or a profile beyond it (`config`), and a port asked
   for a longer id answers as for an id that names nothing. The other values of a request are in no key: a source's
   id, a request id and a job's id are UUIDs; a message's id (256 characters at the most) and a raw file's path (not
-  bounded) are staged values and a field of a body. `ChronicleKinds.LayoutVersion` is 4: since 3 a revision's row
+  bounded) are staged values and a field of a body. `ChronicleKinds.LayoutVersion` is 5: since 3 a revision's row
   holds its extent in typed columns; since 4 the rows of a job and of its work are as slice A2 writes them (a job's
   retry epoch and optional claim-order values, what `ch.jobq` and `ch.jobby` hold, the run in the keys of `ch.att`
-  and `ch.partial`, the checkpoint in the key of `ch.ckhash`). No ClickHouse store of Chronicle exists outside the
-  suites (nothing selects the store), so no upgrade is built: a start refuses a store of layout 2 or 3,
+  and `ch.partial`, the checkpoint in the key of `ch.ckhash`); since 5 the rows of a publication are as slice A3
+  writes them (a source's row names its published generation with that generation's revision, lineage and version;
+  `ch.batch`, `ch.lseg` and `ch.retire` are keyed as below; the staged tables of passages, spans and pieces have the
+  columns a read selects by). A store of layout 4 holds users, sources, revisions, jobs and accepted work, which this
+  code would read as they are, no generation, and those three staged tables without the columns, which a start does
+  not add (its statements leave an existing table as it is). No ClickHouse store of Chronicle exists outside the
+  suites (nothing selects the store), so no upgrade is built: a start refuses a store of layout 2, 3 or 4,
   `migration-required`, as it refuses any other layout, and writes nothing.
 - `ChronicleTables`: the staged tables of the design's 2.3 (`ch_messages`, `ch_raw`, `ch_records`, `ch_fragments`,
   `ch_passages`, `ch_spans`, `ch_context`, `ch_pieces`, `ch_values`, and `ch_vectors_<d>` for each dimension of a
   declared embedding space). A start creates them; an ingest stages rows of the first four; `ch_values` takes the
-  values of accepted work and of a window's kept parts, as text cut into rows of a mebibyte of characters; each
-  table's Scaladoc says which column of which kind names its stages.
+  values of accepted work and of a window's kept parts, as text cut into rows of a mebibyte of characters; a
+  publication's parts stage the closed passages (with a passage's id), their final spans (with the passage's id and
+  ordinal and the span's), the Context spans, the pieces (the chunk, the fold of its text, summary and tags under
+  the text index, what its row costs a read, its passage and its source's position) and, under a stage of their
+  own, the pieces' vectors; each table's Scaladoc says which column of which kind names its stages.
 - The rows these slices write, with their codecs (`ChronicleRows`):
 
   | Kind | Key | Body | Typed columns |
@@ -218,7 +228,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   | `ch.profile` | `<name>` | embedding space, policy, descriptor | |
   | `ch.space` | `<name>` | the descriptor as it was registered | |
   | `ch.source` | `<owner>/<digest of the source key>` | the key of the source's row | |
-  | `ch.src` | `<source>` | owner, source key's digest, head revision, the head's epoch, published generation, tombstone | `s1` owner, `n1` head |
+  | `ch.src` | `<source>` | owner, source key's digest, head revision, the head's epoch, its published generation with that generation's revision, lineage and version, tombstone | `s1` owner, `n1` head |
   | `ch.rev` | `<source>/<revision>` | binding, epoch and how many of its segments the revision holds, counts, raw files (path, digest, bytes), message chain, raw digest state, latest message time, the envelope (the request without messages and files) | its extent, which a page reads in place of the row: `s1` epoch, `s2` how many of the epoch's segments it holds (digits), `n1` messages; `n2` what its description costs a read |
   | `ch.seg` | `<source>/<epoch>/<n>` | the byte range of each raw file, first record, records, fragments | `n1` first position, `n2` messages, `a1` the stages of its messages, raw rows, records and fragments |
   | `ch.srcby` | `<owner>/<source>` | head revision, its messages, its latest time | `s1` the stage of the fragments of the head's metadata values, `n1` head |
@@ -231,6 +241,12 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   | `ch.ckref` | `<job>/<run>/<stage>/<window>/<part>` | input hash, the checkpoint of another run that it names, the output hash that checkpoint held | |
   | `ch.att` | `<job>/<run>/<retry epoch>/<window>/<attempt>` | input hash, the fence that reserved it, the reason of its answer, the hash of the kept parts and the chain of a kept answer, the kept answers before its acceptance | |
   | `ch.partial` | `<job>/<run>/<retry epoch>/<window>` | the window's partial answer (profile, hashes, attempt, fragments, continuations, stops, chain, format, the rows of its staged kept parts) and its chain marker | `s1` the stage of the kept parts |
+  | `ch.sgen` | `<job>/<run>` | a run's staged generation, which no reader selects: the generation, its source and lineage, the parent and the metadata horizon it was staged under, the phase and the step it resumes at, the publication's counts, for each kind of row the last point a recorded part added, the passages open at that step, the windows before the parent's cut that it wrote again, whether its pieces are to be written again, whether it is abandoned | |
+  | `ch.batch` | `<lineage>/<kind of row>/<origin>/<n>` | a recorded part's rows of one kind (`piece`, `passage`, `span`, `context`): the part's last step, the rows the server acknowledged | `s1` the stage that holds them, `s2` of a part of pieces the stage of their vectors (empty once a retirement took its name), `a1` the range of points the part adds (lo major, lo, hi major, hi; the end exclusive), `a2` the origin |
+  | `ch.gen` | `<source>/<generation>` | revision, profile, format, lineage, version (from its switch on), run, job, parent, counts of passages and pieces, the cut its lineage's next version continues from, retired | `s1` `staged` (from the last part of its passages) or `published` (by its switch, for good), `s2` run |
+  | `ch.lseg` | `<lineage>/<kind of row>/<since>/<lo major>/<lo>` | none | a range of an origin's rows that the versions from `n1` to below `n2` hold (`n2` the largest number: the latest version holds it), `s1` the origin, `a1` the range |
+  | `ch.lver` | `<lineage>/<version>` | the job of the run that published it | `s1` run, `s2` generation, `n1` version |
+  | `ch.retire` | `<source>/<what>/<generation or lineage>` | what is left to remove in bounded units: `staged`, the recorded parts of a staged generation that was deleted; `lineage`, the names of the vectors' stages of a lineage that a root's switch replaced | |
 
   What a unit reads to keep each of the jobs' kinds correct (the design's M7), beside the claim's authority below:
 
@@ -294,7 +310,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     2 147 483 647. A request the port admits is then held to the store's own bounds ("Bounds" below), with the class
     `UnitTooLarge`. Neither epoch of `AccessEpochs` moves.
   - **`SessionReads`**: `session`, `readSession`, `messages`, `pageChunks`, `locateMessage` and `statuses`
-    (`Reads`, `Content`), for the views this store has: a revision of a source without a generation. Each is one
+    (`Reads`, `Content`), for a revision of a source without a generation and, since slice A3, for the view of a
+    published generation (below). Each is one
     unit that only reads: whether the reader may read the source, the view and every value are of one head, whatever
     commits meanwhile. A reader reads a source while the reader is its owner and an enabled user and the source is
     not purged; any other id is `not-found`, "session not found", and nothing is charged for it. The default view
@@ -385,11 +402,70 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     embedding part, a window's kept parts) is staged in `ch_values` before the unit that keeps it, outside the
     writers' queue, and named by the row that the unit puts: a value staged for a unit that did not commit is named
     by no row. An operation that only reads is a unit that only reads. `windowWork` answers the run's own work, or a
-    miss, from one head; where it finds another run's work for the key's content hash (the newest revision's first;
-    the published lineage's first comes with publications, A3) one unit decides again and records the run's
-    reference. The ledger and the kept parts of a window are keyed by the job's run and retry epoch, as on both
+    miss, from one head; where it finds another run's work for the key's content hash (the published lineage's
+    first: the work of a run that published a version of the source's published lineage, up to the published one,
+    by one statement over the lineage's versions where the candidates are of more than one run; then the newest
+    revision's) one unit decides again and records the run's reference. `discardCheckpoints` of embedding parts
+    reads the run's staged generation in its unit and, where its pieces are being staged, has them written again
+    from the first step. The ledger and the kept parts of a window are keyed by the job's run and retry epoch, as on both
     other stores: a rebuild's new run starts an empty ledger. A job that ends superseded loses the rows of its
     windows' partial answers in the unit that ends it.
+
+  - **`publishProblems`** (`Publication`), each step a unit that decides at its own head; nothing a unit read before
+    it opened is trusted:
+
+    | Unit | Reads at its head | Writes |
+    |---|---|---|
+    | start | the claim's authority, the job's staged generations, the security epoch | the run's staged generation (`ch.sgen`), continued when it was staged over the same parent and under the same horizon (`PublicationRules.continues`); every other staged generation of the job deleted, each a step of the security epoch |
+    | a part's record | the claim's authority, the run's staged generation | a `ch.batch` row for each kind of row the part adds, the staged generation (its step, the last points added, the open passages); with the last part of the passages the generation's row, `staged`, with its counts and cut |
+    | discarded pieces | the same, and a bounded number of the recorded parts of the pieces | those parts deleted; with the last of them the step of the pieces back at 0 |
+    | switch | the claim's authority, with the source and what it has published; the run's staged generation; the generation's row; for a version its lineage's latest version and the open segments its own ranges meet | the generation `published` with its version, its segments, the source's published generation, the job Complete, the staged generation deleted; for a root that replaces a published lineage that lineage's retirement |
+
+    The start and the switch need a claim that is current and that its owner's indexing admits; a part's record
+    needs what the port asks of a part (the owner's indexing admits the claim, the job is Running under the claim's
+    fence and run with its lease not ended by the unit's stamp, the run owns the staged generation), and so does
+    each read of a part's rows. Every unit that writes relies on the claim's lease: the server refuses its block
+    once the lease has ended, so a lease that ends inside a unit leaves nothing of it, and the publication answers
+    false. A part's rows are staged before its unit, outside the writers' queue, each kind under a stage of its own
+    (the engine stages one table a stage); they are a generation's rows only through the `ch.batch` row that the
+    record puts, and a reader reaches that row only through a segment of a published version. So a part whose
+    record fails, is refused or is never made leaves rows that nothing names: the next attempt stages the part again
+    under new stages. A part records the range of points it adds, those above the last point that a recorded part
+    of the run added, which the unit reads at its head: the rows a repeat stages again lie below the range of the
+    repeat's part and belong to nothing, so no staged row is ever compared with another. A passage's row is staged
+    when it closes; while it is open the staged generation's row keeps its id and ordinal, by which the spans that
+    later steps release of it are placed. This store has no last phase: a piece is found by a search when a
+    published generation holds it (search is A4b), and a job's resume hint names nothing.
+  - **An incremental version** is the next version of its parent's lineage, as on PostgreSQL
+    (`PublicationRules.ownRanges`): its switch closes each open segment of the lineage that its own ranges meet,
+    puts the parts of that segment outside them again with their origin, and puts its own ranges, all held from
+    its version on. A version shares every row outside its own ranges and stages none of them. The switch reads at
+    most `StorageLimits.lineageSegments` open segments, 16 384, and is refused `unit-too-large` (state
+    `lineage-segments`) beyond, before it has put a row.
+  - **`publicationParent`**: one unit that only reads the source, its published generation's row and the extents of
+    that generation's revision and of the claim's, by the port's conditions. No run is a rebuild's until A5.
+  - **`retire`, and `sweepStaged` and `retire` of `StorageMaintenance`** (`Retiring`): logical deletes and rewrites
+    of rows of `control`, in units that change at most `StorageLimits.maintenanceRows` recorded parts, 500, and one
+    row more to end their entry. `sweepStaged` deletes each staged generation that no run continues (abandoned, or
+    its job not Queued or Running with the run that staged it), in a unit that reads it and its job again and
+    advances the security epoch, and then the recorded parts of every deleted staged generation. A retirement
+    takes the names of the vectors' stages from the parts of a lineage that a root's switch replaced; its pieces,
+    passages and spans stay, and a view of a replaced generation reads as before. **What a pass leaves for the
+    engine's collection**, which is not run here: the superseded versions and tombstones of the rows it deleted or
+    rewrote, and the staged rows under stages that no row names any more (of a deleted staged generation, of a part
+    whose record never committed, of discarded pieces, and the vectors of a replaced lineage). Not unnamed: the
+    vectors of the pieces that a later version of a lineage wrote again, which share a stage with vectors that the
+    latest version reads, until the lineage is replaced. The other steps have no work on this store as built
+    (no candidate mask; no purge and no upload before A5 and A6; what reads cost is the engine's collection).
+  - **The passages and chunks of a view** (`Generations`): `pageChunks`, `passages` and `passageSpans` read what a
+    version of a lineage holds by one statement each, which joins the lineage's segments valid at the version, the
+    recorded parts of their origins and the staged table, and compares each row's point with both ranges. A view's
+    generation is read by its key after the source: one that is not `published` of this session and revision is
+    `not-found` (a staged one is none), then `indexed-view-retired`, `unavailable` (not a current format),
+    `indexed-view-disabled`. A chunk's cost is stored beside it, so an admitted read charges a page before it
+    fetches a chunk. The statement of a passage by its id reads the ids of the generation's passages, and each of
+    these statements reads the segments and recorded parts of the lineage for one kind of row: they grow with the
+    lineage's versions and parts, not with the archive.
 
   The members of the two ports that later slices build raise `NotBuilt` (`UnbuiltPorts`).
 
@@ -430,6 +506,16 @@ on a shared host whose 1-minute load was 33 to 37: they show the order and no mo
 | `windowWork` that takes another run's work by reference | 1 reading, 1 writing | 9: 4 (the authority with the content hash's rows, the checkpoint the newest names, its value); a unit of 5 that decides again (the value is not read twice) and puts the reference | 109 ms |
 | `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 8: 2 and each part's value, held to its hash outside the writers' queue; a unit of 4 | 107 ms |
 | a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 24: 3 × 2, 4 × 4, 2 staged values; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
+| `publicationParent`: nothing published; a published root without a cut; a parent | 1, reading | 2: the opening read, the source's key; 3 with the generation's key; 4 with one statement for the extents of the two revisions | 14 ms; 21 ms |
+| `publishProblems`, a root of one part in each phase (3 passages, 12 pieces) | 4, writing | 21: the start's unit of 4 (the authority, the job's staged generations and the security epoch in one statement; a block of 1 row); 3 staged `INSERT`s (passages, spans, Context spans) and the record's unit of 4 (a block of 5 rows: three recorded parts, the generation's row, the staged generation); 2 staged `INSERT`s (pieces, vectors) and a unit of 4 (2 rows); the switch's unit of 4, a block of 12 rows whatever the generation holds (four segments, the version, the generation, the source, the staged generation deleted, the job under its four keys) | 279 ms; its units 42, 46, 54 and 39 ms |
+| a part of a publication | 1, writing | its staged `INSERT`s (3 of a part of the passages that has rows of each kind, 2 of a part of pieces), then a unit of 4; a part is at most 500 rows or 8 MiB by the port's measure (`PublicationRules`) | 46 to 54 ms the unit |
+| the switch of an incremental version | 1, writing | 6: the opening read, the authority with the staged generation and the generation's row, the lineage's latest version (a range of one row), the open segments its ranges meet (one statement), the block, its read-back; 18 rows for an append to a root (4 segments closed, their parts and its own ranges put) | 81 ms |
+| `publishProblems`, a root of 1 000 passages and 10 000 pieces of 1 024 dimensions | 41, writing | 246: 82 staged `INSERT`s and 41 units of 4 (7 parts of the passages, 32 of the pieces, which the 8 MiB cut at 322 pieces, the start and the switch); no block above 12 rows | 6.4 s, of which the units 1.9 s (46 to 61 ms each) and the staged `INSERT`s 4.5 s |
+| `retire`, the maintenance's `retire`: nothing to retire; a replaced lineage of one part | 1, reading; and 1, writing, for each 500 recorded parts | 2: the opening read, the entries; 8 with a unit of 6 (the entry, the source, the parts that name vectors, the block, its read-back) | 16 ms; 81 ms |
+| `sweepStaged`: nothing staged; one staged generation whose job ended | 2, reading; and 2, writing | 4: the staged generations, then the entries; 14: the staged generations and their jobs (3), the unit that deletes the staged generation (4: it reads the staged generation, its job and the security epoch again), the entries (2), the unit that deletes its recorded parts (5) | 36 ms; 205 ms |
+| `pageChunks`, a page of the published generation; admitted | 2, reading | 6: the opening read, the source, the generation's key, the extent of the view's revision, the chunks, the last step; 7 (the costs first) | 92 ms; 168 ms |
+| `passages`; `passageSpans` | 2, reading | 6 (the passages in the chunks' place); 7 (the passage by its id, then its spans) | 87 ms; 145 ms |
+| `readSession` of the default view, a generation published | 2, reading | 6: the opening read, the source, the generation's key, the revision's key, the chunks, the last step | 89 ms |
 
 **What one queue carries.** The units of a claimed job, one after another on one engine (`ClickHouseJobCostsTest`,
 24 of each on the suites' owned server; the host's 1-minute load 71 to 96 during the run; median, and the 90th
@@ -444,9 +530,35 @@ Renewals from several workers at once, each of a claim of its own, for 5 seconds
 nothing but what the one's own pauses left. An idle lane's poll is no unit of that queue. These are times of a
 shared host under load; they show the order and no more.
 
-Of the statements above, the opening read, the block, its read-back and the one statement of several reads are the
-engine's own: a change of the engine's protocol (a statement more in every unit, for a collection floor) changes
-every list that `ClickHouseJobCostsTest` pins, and nothing else of the storage. A renewal writes 4 row versions
+**Publications in that queue** (`ClickHousePublicationCostsTest`; the rows of the table above from `publicationParent`
+on are one run each at a load of 38 to 43). A small root, 12 one after another: 346 ms at the median (436 at the
+90th percentile), of which 204 ms are its four units in the writers' queue (start 54, the passages' record 47, the
+pieces' 51, the switch 52) and the rest its five staged `INSERT`s, which wait for no unit. So one queue carries
+some 5 such publications a second by its units alone, and one worker makes 2.9 a second. Beside four workers that
+each renew a claim without a pause, the same publications took 511 ms each: 1.9 publications and 8.3 renewals a
+second together, 16 units a second in all, where the queue carried 25 renewals alone (above). A job of the
+workload the design assumes (its 4.2: 5 units of a publication a job, 0.2 to 0.8 jobs a second) is 1 to 4 units a
+second of publications.
+
+**No unit of a publication is near a bound of the engine** (a unit: 60 s, 1 048 448 rows, 256 MiB; a row 512 MiB as
+it travels). The start's block is the staged generation, the security epoch and, for each other staged generation
+of the job, three rows; it reads at most 64 of them and fails beyond. A part's record is at most 5 rows: three recorded parts, the
+generation's row and the staged generation. Of these only two grow: the generation's row holds the cut, and the
+staged generation the windows before the parent's cut that it wrote again, each some 9 bytes for a window that the
+open passage spans (a megabyte at 100 000 such windows, where a session's 2 000 000 messages are 31 250 windows of
+64). A root's switch is 12 rows whatever it publishes (the largest generation above: 12). A version's switch is 8
+rows, its own ranges (one for each window it wrote again that no other adjoins, and four more), and for each open
+segment of its lineage that they meet the segment closed and at most two parts of it put again: bounded at 16 384
+segments (`StorageLimits.lineageSegments`), so some 50 000 rows of about 700 bytes by the engine's measure beside
+its own ranges, a sixth of a block's bytes and a twentieth of its rows; a switch that would meet more is refused
+`unit-too-large` before it has put a row (`ClickHousePublicationCostsTest`, under a bound of 3). The staged rows of
+a part are outside every unit: at most 500 rows or 8 MiB a part by the port's measure, which counts 24 bytes for
+each number of a piece's vector.
+
+Of the statements above, the opening read, the block, its read-back, the one statement of several reads, and a
+key or a range read by itself are the engine's own: a change of the engine's protocol (a statement more in every
+unit, for a collection floor) changes every list that `ClickHouseJobCostsTest` and
+`ClickHousePublicationCostsTest` pin, and nothing else of the storage. A renewal writes 4 row versions
 because a job's body is kept under three keys and the queue's row holds the lease's end; nothing is collected yet,
 so the versions of a job's rows, and what a claim's statement reads of the queue's index, grow with every renewal
 until the engine's collection runs (the design's section 3).
@@ -543,10 +655,13 @@ failure's record that its `deadline` cut is `OutcomeUnknown` (state `deadline`).
 indexing choice (A5), so every owner's indexing is the configuration's default in epoch 0, a claim is parked only
 under a configuration whose default is off, and a Running job is shown parked only then or with another indexing
 epoch than 0; the owner's retry, bulk retry and rebuild (A5), so a job's retry epoch stays 0, no job is bulk work
-for a rebuild, and a rebuild's run would still take another run's accepted work by reference; in the reuse of
-accepted work the published lineage's precedence, and what discarded embedding parts undo of a staged publication
-(A3); a publication's resume hint, which this store never has (it has no last phase: the port's sentence).
-Publications, generations, the chunks and passages of a session and the maintenance (A3); hints, Activity and collectors (A4a),
+for a rebuild, and a rebuild's run would still take another run's accepted work by reference; a publication's
+resume hint, which this store never has (it has no last phase: the port's sentence). Of publications: the tag
+counts of a lineage and the row of a search's scope (`ch.ltag`, `ch.gcount`, `ch.gtag`, `ch.pub`: no port reads
+them before search, A4b, which adds them to a part's record and to the switch); in the reuse of accepted work the
+precedence of a checkpoint that the published lineage's root took by reference (PostgreSQL prefers it; this store
+keeps no row by which a reference is found from the checkpoint it names); the retirement of the generations that
+an explicit rebuild's publication retires, and a rebuild's refusal of a parent (A5). Hints, Activity and collectors (A4a),
 the archive index and search (A4b: the head's description, `ch.srcby`,
 holds no sort key yet); the credential store (sessions, tokens, groups, imperative accounts and the two counts of
 them, an owner's indexing choice), sharing and the owner's mutations (A5), so a source is read by its owner alone,
