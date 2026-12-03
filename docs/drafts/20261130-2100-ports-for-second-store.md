@@ -1661,3 +1661,72 @@ and no source of the product changed with the merge. **Found and not changed:** 
 pass purges a source and reads what the purge left (`purge`, `leftBehind`: slice A5 on that storage) and names
 `Content`, `Jobs` and `Publications` only; it becomes a case of the ClickHouse leg with A3 and needs `Accounts`
 then.
+
+## 11. Manure's account port over the account library (slice G3+, 2026-12-03)
+
+`AuthTxn` stays Manure's port and has one implementation, `StoreAuthTxn`, over the account library's store of the
+unit (`ponygirls.auth.AccountStore`), whatever keeps the rows: PostgreSQL gives it `SharedAccountStorage.store` on
+the transaction's connection, the tests `MemoryAccountRows.store`, a ClickHouse adapter `ClickHouseAccounts.writing`.
+The hand-written double (`MemoryAuthTxn`, `MemoryAccountState`, `MemoryAccountRow`) is deleted. Owner decision Q304
+is built with it. The library's side is in `shared/service-auth/README.md`, "The store of a unit under a service's
+own account port"; evidence in `.local/storage-ports/evidence/manure-account-facade/`.
+
+### 11.1 The members, and where the two implementations differed
+
+"PostgreSQL" is `PostgresAuthTxn` as it was, "double" the deleted `MemoryAuthTxn`. Every difference is decided by
+"the in-memory implementation refuses what the tables refuse, and nothing else": the in-memory leg now runs the
+library's logic over rows that refuse what the tables refuse. None of them changes what Manure answers on
+PostgreSQL, and no case of `AccountsContract` or `AccountHttpContract` held a rule of the double: both pass on both
+legs as they were.
+
+| Member | PostgreSQL | Double | Differed in |
+|---|---|---|---|
+| `initialize` | `AccountSql.initialize`, `ImperativeAccountSql.initialize` | nothing | nothing to compare: a schema; now the store's own start-up, given to `StoreAuthTxn` |
+| `reconcile` | `AccountSql.reconcile` over the keyed users | its own scope, sessions and tokens | the double did not refuse a directory the library refuses (`config`: two users under one id or login, an id of more than 128 characters or with U+0000, a hash that is none), had no owner keys, and never removed revoked tokens beyond the newest 100 |
+| `directory`, `installDeclared` | `ImperativeAccountSql.directory`, `installDeclared` | the imperative core over `MemoryImperativeUsers` | none (the same core); `installDeclared` now takes the users it reconciles |
+| `imperative` | `SharedAccountSessions` under the keys, the creators' statement, `ImperativeAccountSql.accounts` | sessions of its own (`MemorySessions`) | `sessionOwner` answered the owner of a session outside the directory; `establish` judged the replaced session against the directory without the user being established; `lockOwners` did not refuse an owner named as declared and imperative at once; no pruning |
+| `indexingPreferences` | `IndexingPreferenceSql.store` | a map by user id | the double did not refuse an id that UTF-8 cannot encode (`invalid`) |
+| `loginReplacing` | `AccountSql.loginReplacing`, the credentials given their public ids back | its own selection and `establish` | the double had no refusal of the form (`invalid`: an empty login or password, more than 128 or 1024 characters), asked for no derivation when the login selects nobody (PostgreSQL: one, against the dummy hash, so one unit more), had none of the rules for a sign-in whose material changed between its units, and did not take the replaced session's owner |
+| `browser`, `bearer`, `live` | `AccountSql.browser`, `bearer`, `live` by owner, id and digest | filters of its rows | the directory's refusals (`config`), as under `reconcile` |
+| `logout` | `AccountSql.logout` | the row removed | none in what is answered |
+| `tokens` | `AccountSql.tokens`: not revoked first, then by creation time, then id | in the order of issue | the order of the list |
+| `issue` | `AccountSql.issue` | its own checks | the class and the order of refusals: a name that is refused was `bad-envelope` after the session was judged (the library: `invalid` before it, a control character included); a credential that is no session `unauthorized` (the library: `forbidden`) |
+| `revoke` | `AccountSql.revoke` | the row marked | a credential that is no session `unauthorized` (the library: `forbidden`); no pruning |
+
+**Manure's own in an account unit.** The owner keys are a function, not rows (`OwnerKeys`: a digest of the user id,
+which refuses an id UTF-8 cannot encode, two users under one key and a stored owner that no user of the directory
+has); they are applied by `StoreAuthTxn` on every store, so the in-memory rows are under the keys PostgreSQL has (the
+double kept the ids as they were). The one row of Manure's own that `AuthTxn` reads is the artifact's creator, for
+the identity history: `SELECT EXISTS(SELECT 1 FROM manure.artifacts WHERE created_by_user=?)` on PostgreSQL, as
+before, and the artifacts of the unit in memory, as the double had it. It is a read and refuses nothing a caller can
+reach (the imperative core asks it only for names of its own pattern). The store's start-up of the account rows is
+the schema on PostgreSQL and nothing in memory.
+
+### 11.2 Q304, and PostgreSQL's statements
+
+`Accounts.signIn` gives the transaction that holds no derivation what names the hash (`Auth.named`: the password
+files and the directory) and does not reconcile in it; every transaction that holds a derivation reconciles first, as
+before. Statement traces of `AccountsPostgresSuite` and `AccountHttpPostgresSuite` (47 cases, each in a database of
+its own, on an owned cluster with `log_statement=all`): two runs of the base are byte-identical; the commit that
+makes `AuthTxn` one implementation, without Q304, is byte-identical to the base; with Q304, 12 cases are identical
+and 35 differ in nothing but the units of a declared sign-in that hold no derivation, which lost their
+reconciliation: 143 units, 189 statements. In 140 of them that is the one read (`SELECT * FROM
+ponygirls_account_users`). In 3 (the first sign-in after the declared users or a password file changed, in three
+cases of `AccountHttpContract`) it is the whole reconciliation that unit made and rolled back before: the
+directory's and the owners' locks, the fingerprints written, the sessions and tokens read and a session ended, 16
+or 17 statements each. A declared sign-in is 10 statements where it was 11.
+
+### 11.3 The guard
+
+`AccountsContract` and `AccountHttpContract` now run under `DerivationsOutsideUnits` on both legs, with every unit
+of both ports counted by the fixture. It sees every PBKDF2 computation (the declared sign-in's among them); the
+imperative core's test hasher is named inside the cases and is not reported to it.
+
+### 11.4 Found, and not changed
+
+- A declared sign-in still reads the imperative users in the unit that holds no derivation (the directory's read,
+  which also raises a declared id that an imperative account holds). Q304 removes the reconciliation alone.
+- `AccountReads.reconciled` has no caller yet: `AuthReads.reconciled` is slice S2-PM's.
+- The creators' part of the identity history compares the name with `created_by_user` exactly; a declared id is
+  retained under its owner key, so (unlike a service whose owner keys are its ids) a declared `Alice` does not
+  retain the imperative name `alice`. As before on PostgreSQL, and as the double had it.
