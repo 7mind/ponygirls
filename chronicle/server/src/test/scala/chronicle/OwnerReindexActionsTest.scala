@@ -16,7 +16,7 @@ final class OwnerReindexActionsTest extends munit.FunSuite {
     }
     val c=Fixtures.config(); val legacy=Fixtures.database(c,IndexProfileCatalog.current(c)); legacy.initialize()
     legacy.transaction { x =>
-      Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_sessions,ch_mutations,ch_tokens,ch_collector_progress CASCADE")
+      Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_sessions,ch_mutations,ch_tokens,ch_collector_progress CASCADE")
       Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile)
     }
     legacy.close()
@@ -124,9 +124,9 @@ final class OwnerReindexActionsTest extends munit.FunSuite {
       val next=envelope(plan(c)); val oldReceipt=c.auth.receipt(c.owner,request.requestId)
       c.db.transaction { x => change match {
         case "disabled" => Sql.exec(x,"UPDATE ch_users SET enabled=false WHERE id='a'")
-        case "expired" => Sql.exec(x,"UPDATE ch_sessions SET expires=clock_timestamp()-interval '1 second' WHERE hash=?",c.owner.credentialHash)
-        case "revoked" => Sql.exec(x,"DELETE FROM ch_sessions WHERE hash=?",c.owner.credentialHash)
-        case "changed-principal" => Sql.exec(x,"UPDATE ch_sessions SET owner='b' WHERE hash=?",c.owner.credentialHash)
+        case "expired" => Sql.exec(x,"UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE digest=?",c.owner.credentialHash)
+        case "revoked" => Sql.exec(x,"DELETE FROM ponygirls_account_sessions WHERE digest=?",c.owner.credentialHash)
+        case "changed-principal" => Sql.exec(x,"UPDATE ponygirls_account_sessions SET owner='b' WHERE digest=?",c.owner.credentialHash)
       } }
       val before=ownerRows(c,"a"); val others=ownerRows(c,"b")
       assertEquals(intercept[DomainError](plan(c)).code,"unauthorized")
@@ -205,7 +205,7 @@ final class OwnerReindexActionsTest extends munit.FunSuite {
         assertEquals(setups,1); assertEquals(connection.getTransactionIsolation,Connection.TRANSACTION_REPEATABLE_READ)
       }
       observedConnection match { case None => observedConnection=Some(connection); case Some(first) => assert(first eq connection) }
-      if(sql.startsWith("SELECT u.id,u.login FROM ch_sessions")) authenticated.set(true)
+      if(sql.startsWith("SELECT * FROM ponygirls_account_sessions WHERE digest=?")) authenticated.set(true)
     },ConnectionFault.None) { auth =>
       assertEquals(auth.previewOwnerReindex(c.owner),plan(c)); assert(authenticated.get()); assertEquals(setups,1)
     }
@@ -266,7 +266,7 @@ final class OwnerReindexActionsTest extends munit.FunSuite {
     try {
       c.db.transaction { held =>
         Sql.lock(held,"mutation:a")
-        c.db.transaction(x => Sql.exec(x,"UPDATE ch_sessions SET expires=clock_timestamp()+interval '300 milliseconds' WHERE hash=?",c.owner.credentialHash))
+        c.db.transaction(x => Sql.exec(x,"UPDATE ponygirls_account_sessions SET expires_at=clock_timestamp()+interval '300 milliseconds' WHERE digest=?",c.owner.credentialHash))
         pending=pool.submit(new Callable[Result] { def call(): Result = c.auth.mutate(c.owner,request) })
         val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
         def blocked: Boolean = c.db.transaction(x => Sql.one(x,"SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT pg_advisory_xact_lock%')")(_.getBoolean(1)).get)

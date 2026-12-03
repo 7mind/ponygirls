@@ -38,6 +38,14 @@ object Fixtures {
       .unsafeRunSync()(using cats.effect.unsafe.implicits.global).fold(_ => throw new IllegalStateException("a sign-in window of its own refused its first attempt"),identity)
   /** A sign-in as the legacy route makes it, with an admission of its own: the session of `request`, or its refusal raised. */
   def signIn(auth: Auth,request: LoginRequest): (LoginResponse,String) = admitted(attempt => Auth.established(auth.legacyLogin(attempt,request,None)))
+  /** A browser session planted by SQL in the shared account table (`ponygirls_account_sessions`), as a sign-in of
+    * `owner` under the fixture's password hash leaves it, but for its end: `expires` is an SQL expression, `NULL` for
+    * a session without an end. Its id. */
+  def plantSession(c: java.sql.Connection,owner: String,digest: String,expires: String="NULL"): String = {
+    val id="session-"+UUID.randomUUID()
+    Sql.exec(c,s"INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity,expires_at) VALUES(?,?,?,?,$expires)",id,owner,digest,Wire.hash(syntheticPasswordHash))
+    id
+  }
   def rebuild(db: Database,owner: String): OwnerReindexOutcome = {
     val service=new PostgresOwnerReindex(db); val plan=service.preview(owner)
     service(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true)

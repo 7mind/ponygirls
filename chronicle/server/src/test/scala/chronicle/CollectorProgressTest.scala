@@ -53,6 +53,8 @@ class CollectorProgressPostgresTest extends CollectorProgressContract(PostgresAd
     } finally executor.shutdownNow()
   }}
 }
+/** The ClickHouse leg (chronicle.storage.clickhouse.ClickHouseCollectorProgress). */
+class CollectorProgressClickHouseTest extends CollectorProgressContract(chronicle.storage.clickhouse.ClickHouseAdapter)
 final class DummyCollectorProgressStore extends CollectorProgressStore {
   private var values=Map.empty[(String,String),(CollectorProgressUpdate,Instant)]
   def update(owner: String,r: CollectorProgressUpdate,now: Instant): CollectorProgressAck = synchronized {
