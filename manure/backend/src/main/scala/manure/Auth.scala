@@ -6,7 +6,7 @@ import java.security.{MessageDigest, SecureRandom}
 import java.sql.Connection
 import cats.effect.IO
 import ponygirls.auth.boundary.{ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
-import ponygirls.auth.{AccountCredential,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReply,AccountRequest,AccountSession,AccountSql,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordDerivations,PasswordHasher,Secrets,SharedAccountSessions,SignedIn,TotpVault}
+import ponygirls.auth.{AccountCredential,AccountEffects,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReply,AccountRequest,AccountRules,AccountSession,AccountSql,AccountStore,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordDerivations,PasswordHasher,Secrets,SharedAccountStorage,SignedIn,TotpVault}
 
 object SecretCodec:
   private val random = new SecureRandom()
@@ -86,7 +86,7 @@ final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig]):
   /** Startup: the declarative directory is installed under the directory lock after the collision check. */
   def install(tx: AuthTxn): Unit =
     val snapshot = accountUsers
-    tx.installDeclared(declared(snapshot))(tx.reconcile(snapshot))
+    tx.installDeclared(declared(snapshot),snapshot)
   /** Reconciles the declarative snapshot (a lock-free read when it is unchanged) and returns the merged directory:
     * the declarative users plus, while the master switch is on, the active imperative users (one more read, no lock).
     */
@@ -115,12 +115,18 @@ object Auth:
   /** Service name bound into the associated data of encrypted TOTP secrets. */
   val Service = "manure"
 
+/** Manure's account port inside one unit of work: the declared directory's reconciliation, the sessions and the issued
+  * tokens, the imperative core and the indexing preferences, all under Manure's public ids. It has one implementation,
+  * [[StoreAuthTxn]], over the account library's store of the unit, whatever store keeps the rows.
+  */
 trait AuthTxn:
   def initialize(): Unit
   def reconcile(users: Vector[AccountUser]): Unit
   /** Declarative users plus, with `settings`, the active imperative ones; a declared/imperative collision is a fault. */
   def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser]
-  def installDeclared(declared: DeclaredDirectory)(reconcile: => Unit): Unit
+  /** Start-up: under the directory's exclusion, the check of the declared ids and logins against the imperative
+    * accounts, then the reconciliation of `users`; a collision is `config` before anything is written. */
+  def installDeclared(declared: DeclaredDirectory,users: Vector[AccountUser]): Unit
   /** The imperative core in this transaction. Its identity history is every fingerprint row (live or tombstoned)
     * and every artifact creator: a name that ever owned data here is never registered again. `derived` holds the
     * password derivations made before the transaction began (`Derived`): the core derives nothing in it, and an
@@ -139,42 +145,73 @@ trait AuthTxn:
   def issue(users: Vector[AccountUser],session: AccountCredential,name: String): AccountIssued
   def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit
 
-private[manure] final class PostgresAuthTxn(c: Connection) extends AuthTxn:
-  // Public Manure IDs are arbitrary byte-exact UTF-8 (including NUL/wide IDs).
-  // The shared account store uses bounded text keys, never public/audit IDs.
-  private def key(owner: String): String = SecretCodec.sha256("manure-account-owner-v1\u0000" + owner)
-  private def directory(users: Vector[AccountUser]): Vector[AccountUser] =
+/** Manure's owner keys: the owner under which the account library keeps the rows of a Manure user, on every store.
+  *
+  * Public Manure IDs are arbitrary byte-exact UTF-8 (including NUL/wide IDs). The shared account store uses bounded
+  * text keys, never public/audit IDs: its rows refuse U+0000 and an id of more than 128 characters, on every store.
+  * The key is a digest of the id, so it cannot be mapped back: a credential the store answers is given its public id
+  * from the directory it was judged against. An id that UTF-8 cannot encode has no key (the encoding's failure).
+  *
+  * The mapping lives here, in Manure, and is applied by [[StoreAuthTxn]] to whatever store keeps the rows: the rows of
+  * a deployment are under the same keys on every store, so a migration carries them as they are.
+  */
+private[manure] object OwnerKeys:
+  def key(owner: String): String = SecretCodec.sha256("manure-account-owner-v1\u0000" + owner)
+  /** The directory under the keys; two users under one key are refused. */
+  def keyed(users: Vector[AccountUser]): Vector[AccountUser] =
     val mapped = users.map(u => u.copy(id=key(u.id)))
     Require(mapped.map(_.id).distinct.size == mapped.size, "unavailable")
     mapped
-  private def stored(credential: AccountCredential): AccountCredential = credential.copy(userId=key(credential.userId))
-  private def exposed(users: Vector[AccountUser],credential: AccountCredential): AccountCredential =
+  def stored(credential: AccountCredential): AccountCredential = credential.copy(userId=key(credential.userId))
+  /** A credential of the store with the public id of its owner in `users`; an owner outside them is refused. */
+  def exposed(users: Vector[AccountUser],credential: AccountCredential): AccountCredential =
     credential.copy(userId=users.find(u => key(u.id) == credential.userId).getOrElse(throw DomainError("unavailable")).id)
-  def initialize(): Unit =
-    AccountSql.initialize(c)
-    ImperativeAccountSql.initialize(c)
-  def reconcile(users: Vector[AccountUser]): Unit = AccountSql.reconcile(c,directory(users))
-  def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] =
-    ImperativeAccountSql.directory(c,settings,declared)
-  def installDeclared(declared: DeclaredDirectory)(reconcile: => Unit): Unit = ImperativeAccountSql.installDeclared(c,declared)(reconcile)
+
+/** [[AuthTxn]] on every store: over the account library's store of the unit of work (`AccountStore`), under Manure's
+  * owner keys. The store is the library's on the unit's connection (`SharedAccountStorage.store`), over its in-memory
+  * rows (`MemoryAccountRows.store`) or over the rows of a unit of the ClickHouse engine
+  * (`ClickHouseAccounts.writing`): the account rules exist once, in the library, and this class adds none.
+  *
+  * What is Manure's own here, beside the keys: `bringUp`, the store's start-up of the account rows (the schema of
+  * the shared tables; nothing where the rows need none), and `creator`, Manure's part of the identity history: whether
+  * an artifact records the name as its creator, read in the same unit of work.
+  *
+  * The declared path maps ids to keys itself, call by call. The imperative core's sessions are the library's under
+  * the same mapping (`AccountStore.sessions(directory,ownerKey)`): their own reads name the key and the name
+  * together.
+  */
+private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit,creator: String => Boolean) extends AuthTxn:
+  import OwnerKeys.{exposed,key,keyed,stored}
+  def initialize(): Unit = bringUp()
+  def reconcile(users: Vector[AccountUser]): Unit = store.reconcile(keyed(users))
+  def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = store.directory(settings,declared)
+  def installDeclared(declared: DeclaredDirectory,users: Vector[AccountUser]): Unit = store.installDeclared(declared,keyed(users))
   def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,derived: Derived,clock: java.time.Clock): ImperativeAccounts =
-    val sessions = new SharedAccountSessions(c,key,() => directory(settings,declared))
+    val sessions = store.sessions(() => directory(settings,declared),key)
     val history = new IdentityHistory:
-      def retained(username: String): Boolean = sessions.retained(username) ||
-        Jdbc.rows(c,"SELECT EXISTS(SELECT 1 FROM manure.artifacts WHERE created_by_user=?)",Exact.utf8(username))(_.getBoolean(1)).head
-    ImperativeAccountSql.accounts(c,settings,declared,sessions,history,derived,clock)
-  def indexingPreferences(policy: IndexingPolicy): IndexingPreferences = IndexingPreferenceSql.store(c,IndexingService.Manure,policy)
+      def retained(username: String): Boolean = sessions.retained(username) || creator(username)
+    store.imperativeOver(settings,declared,sessions,history,derived,clock)
+  def indexingPreferences(policy: IndexingPolicy): IndexingPreferences = store.indexing(IndexingService.Manure,policy)
   def loginReplacing(users: Vector[AccountUser],login: String,password: String,derived: Derived,previous: Option[String]): AccountLogin =
-    val result = AccountSql.loginReplacing(c,directory(users),login,password,derived,previous)
+    val result = store.loginReplacing(keyed(users),login,password,derived,previous)
     result.copy(session=result.session.copy(credential=exposed(users,result.session.credential)),
       replaced=result.replaced.map(exposed(users,_)))
-  def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = AccountSql.browser(c,directory(users),secret).map(exposed(users,_))
-  def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential] = AccountSql.bearer(c,directory(users),secret).map(exposed(users,_))
-  def live(users: Vector[AccountUser],user: String,token: String,digest: String): Boolean = AccountSql.live(c,directory(users),key(user),token,digest)
-  def logout(users: Vector[AccountUser],secret: String): Unit = AccountSql.logout(c,directory(users),secret)
-  def tokens(owner: String): Vector[AccountToken] = AccountSql.tokens(c,key(owner))
-  def issue(users: Vector[AccountUser],session: AccountCredential,name: String): AccountIssued = AccountSql.issue(c,directory(users),stored(session),name)
-  def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit = AccountSql.revoke(c,directory(users),stored(session),id)
+  def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = store.browser(keyed(users),secret).map(exposed(users,_))
+  def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential] = store.bearer(keyed(users),secret).map(exposed(users,_))
+  def live(users: Vector[AccountUser],user: String,token: String,digest: String): Boolean = store.live(keyed(users),key(user),token,digest)
+  def logout(users: Vector[AccountUser],secret: String): Unit = store.logout(keyed(users),secret)
+  def tokens(owner: String): Vector[AccountToken] = store.tokens(key(owner))
+  def issue(users: Vector[AccountUser],session: AccountCredential,name: String): AccountIssued = store.issue(keyed(users),stored(session),name)
+  def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit = store.revoke(keyed(users),stored(session),id)
+
+/** [[AuthTxn]] on PostgreSQL: [[StoreAuthTxn]] over the account library's store of the transaction's connection (the
+  * shared tables, under the standard rules), with the schema of those tables as its start-up and the artifacts' table
+  * as the creators' history. */
+private[manure] object PostgresAuthTxn:
+  def apply(c: Connection): AuthTxn = new StoreAuthTxn(
+    SharedAccountStorage.store(c,fingerprints => fingerprints,AccountRules.standard,AccountEffects.none),
+    () => { AccountSql.initialize(c); ImperativeAccountSql.initialize(c) },
+    username => Jdbc.rows(c,"SELECT EXISTS(SELECT 1 FROM manure.artifacts WHERE created_by_user=?)",Exact.utf8(username))(_.getBoolean(1)).head)
 
 /** All browser/account mutations share the root-protected metadata transaction;
   * grant revocation and credential invalidation commit together.
