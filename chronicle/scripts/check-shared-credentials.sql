@@ -18,6 +18,11 @@
 -- tables or their columns do not resolve (`CSC.result|refused-missing-objects`: `ch_sessions` is neither the table nor
 -- the view that the session move leaves, or another table is none, as `ch_tokens` after the token move), and a `mode`
 -- that is neither `count` (the default) nor `list` (`CSC.result|refused-unknown-mode`).
+-- It judges every layout whose start the release with migration 035 migrates. A token table without the column of
+-- migration 030 (`operate_jobs`), or without that and the column of 005 (`static_config`), is read with the value
+-- those migrations give an existing row, false, and counted and listed as the current layout is; a receipts' table
+-- without the column of 030 (`ch_mutations.token`) has no receipt that names a token. Where one of the three columns
+-- is there, it must have its type. The script writes nothing on any layout.
 --   -v mode=list: beside the same counts, one line `CSC.list.token|<id>` for each token row that cannot be carried:
 --     exactly the rows that `tokens.not_carriable` counts, in the order of their ids, after the counts. The id is the
 --     row's `ch_tokens.id`, a `uuid` column (a table whose `id` is of another type is refused), in its canonical text;
@@ -99,9 +104,14 @@ WITH expected(tbl, col, typ) AS (VALUES
   ('ch_tokens', 'revoked', 'boolean'), ('ch_tokens', 'static_config', 'boolean'), ('ch_tokens', 'operate_jobs', 'boolean'),
   ('ch_users', 'id', 'text'), ('ch_users', 'login', 'text'), ('ch_users', 'enabled', 'boolean'), ('ch_users', 'credential', 'text'),
   ('ch_mutations', 'token', 'uuid')
+), later(tbl, col) AS (VALUES
+  -- The columns that migrations 005 and 030 add: a table of an older layout may lack them (the tokens' two are read as
+  -- false below, and without the receipts' column no receipt names a token).
+  ('ch_tokens', 'static_config'), ('ch_tokens', 'operate_jobs'), ('ch_mutations', 'token')
 ), resolved AS (
   SELECT CASE WHEN c.oid IS NULL THEN format('%I.%I', 'public', e.tbl)
-              WHEN a.atttypid IS NULL OR format_type(a.atttypid, NULL) <> e.typ THEN format('%I.%I.%I', 'public', e.tbl, e.col) END AS missing
+              WHEN (a.atttypid IS NULL AND (e.tbl, e.col) NOT IN (SELECT l.tbl, l.col FROM later l)) OR format_type(a.atttypid, NULL) <> e.typ
+                THEN format('%I.%I.%I', 'public', e.tbl, e.col) END AS missing
   FROM expected e
   LEFT JOIN pg_class c ON c.oid = to_regclass(format('%I.%I', 'public', e.tbl)) AND c.relkind IN ('r', 'p')
   LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = e.col AND a.attnum > 0 AND NOT a.attisdropped
@@ -156,7 +166,12 @@ WITH judged AS MATERIALIZED (
     t.hash ~ '^[0-9a-f]{64}$' AS hash_ok,
     CASE WHEN jsonb_typeof(t.info->'scopes') = 'array' THEN t.info->'scopes' @> '["OperateJobs"]'::jsonb ELSE false END AS right_text,
     coalesce(u.enabled, false) AS owner_enabled
-  FROM ch_tokens t LEFT JOIN ch_users u ON u.id = t.owner
+  -- The table's rows with the two later columns as the migrations give them where the table lacks one: a row's column
+  -- by its name when the row has it, false otherwise.
+  FROM (SELECT k.id, k.owner, k.hash, k.info, k.revoked,
+          coalesce((to_jsonb(k) ->> 'static_config')::boolean, false) AS static_config,
+          coalesce((to_jsonb(k) ->> 'operate_jobs')::boolean, false) AS operate_jobs
+        FROM ch_tokens k) t LEFT JOIN ch_users u ON u.id = t.owner
 ), scopes AS MATERIALIZED (
   SELECT e.scope #>> '{}' AS scope
   FROM judged j CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(j.info->'scopes') = 'array' THEN j.info->'scopes' ELSE '[]'::jsonb END) e(scope)
@@ -184,7 +199,13 @@ SELECT count(*) AS t_total,
   (SELECT count(*) FROM scopes WHERE scope NOT IN ('Ingest', 'Read', 'Raw')) AS t_scope_other,
   coalesce(string_agg('CSC.list.token|' || id::text, E'\n' ORDER BY id) FILTER (WHERE NOT (name_ok AND scopes_ok AND created_ok AND hash_ok AND NOT right_text)), '') AS t_listed
 FROM judged \gset csc_
+SELECT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = to_regclass(format('%I.%I', 'public', 'ch_mutations'))
+  AND a.attname = 'token' AND a.attnum > 0 AND NOT a.attisdropped) AS csc_receipts_name_tokens \gset
+\if :csc_receipts_name_tokens
 SELECT count(*) AS r_token FROM ch_mutations WHERE token IS NOT NULL \gset csc_
+\else
+SELECT 0 AS r_token \gset csc_
+\endif
 SELECT count(*) AS u_total, count(*) FILTER (WHERE enabled) AS u_enabled,
   count(*) FILTER (WHERE id = '') AS u_id_empty,
   count(*) FILTER (WHERE char_length(id) + char_length(regexp_replace(id, '[\u0001-\uFFFF]', '', 'g')) > 128) AS u_id_long,
