@@ -1461,6 +1461,52 @@ and `members` as statements of the adapter, the report (S2-B4); selection in `Co
 lanes and the module (S2-B6); the migration (S2-BM). The counterparts of `PostgresSearchSuite`,
 `PostgresIndexingPreferenceSuite` and `PostgresAccountRacesSuite` on this store are not built.
 
+**Follow-up of the review: a page of messages by weight (slice S2-B1-2, 2026-12-03).** Branch
+`agent/blabber-message-page`, base `3785928dd`; evidence `.local/storage-ports/evidence/blabber-message-page/`. The
+review approved S2-B1 with one advisory, to be corrected before a configuration can select the store.
+
+*What it found.* `StoreShape.messagePage` was the engine's answer bound over six bytes for each byte of
+`limits.bodyBytes`. A control character of a body is six characters of the row's JSON document, and the answer, in
+which that document is one JSON string, doubles its backslash: seven bytes; and nothing else of a row was counted.
+With bodies above about 37 KB a page of consecutive bodies of control characters, which any participant that may post
+can store, was beyond the answer (ten rows of 1 MiB: 70 MiB against 64), and every pull behind them, the room list
+above them, a history and the projection at start then failed `store-unavailable` at every attempt, where PostgreSQL
+answers. Reproduced by a case of `ClickHouseStorageSuite` that failed on the base (the review's example: answers of
+1 MiB, bodies of 16 384 bytes, ten posts through the service; five reads, each `store-unavailable`) and passed there
+with the engine's bound alone at 64 MiB.
+
+*What changed.* A page is the answer bound over the weight of the heaviest row the limits admit in an answer, at most
+256 (`MessageWeight`: counted on the row as the codec encodes it, every text at the longest `Syntax` admits: 2 070
+bytes, the digits of `bodyBytes`, 7 for each byte of the body, 215 for each recipient and 116 for each of
+`participantsPerRoom - 1` outlooks; a topic's 2 765 where bodies are below 52 bytes): 256 rows at the example's limits
+and 8 at bodies of 1 MiB, where it was 10. Limits whose heaviest message one answer cannot hold are refused where the
+shape is built (`ConfigFault` with that weight and the engine's bound). Every range of messages is made in one
+function of the adapter, which refuses more than a page. `StoreShape.production(maxAnswerBytes, bodyBytes)` keeps its
+form and counts the two other limits at the most a configuration admits (`Limits.MaxParticipantsPerRoom`,
+`Limits.MaxRecipients`, from which `Config` now takes its two bounds; no key and no accepted value changed). Of the
+two ways the review left open this is the count: the other, a read that shrinks when its answer is refused, needs a
+refusal of a range's answer that the engine does not have (an answer beyond the bound is a lost answer, which ends
+the unit; `getAll` refuses by weight, and its ranges read every version under their prefix). Held by
+`MessageWeightSuite`, without a server (every character from U+0001 to U+10FFFF in a body, every shape of `Syntax` in
+a message's row, the page, the refusal), and by three more cases of `ClickHouseStorageSuite` (the heaviest row of a
+small and of the largest configuration, 7 515 817 bytes, weighed in the server's answers to the byte; a page of nine
+such rows on an engine whose answer holds nine and not ten); sixteen mutations (`mutations/summary.txt`).
+
+*Found, not changed.* (i) The count holds for the limits the shape is given. A store that was served with a larger
+`limits.bodyBytes` holds rows that a smaller one does not count, and nothing records the limits a store was served
+with or checks them at a start: for S2-B5 (a start refused while the store holds a body above `limits.bodyBytes`,
+which one statement over `n2` finds; or the limits recorded with the layout). (ii) `Keys.due` counts a time's
+nanoseconds in a `Long`: a message created after 2262-04-11 fails with an `ArithmeticException`, below the year 2286
+that its own bound names. (iii) A page of participants is within an answer by the same count (a row of 2 853 bytes at
+the most, 256 of each kind 0.8 MiB); nothing refuses an engine whose answer is smaller than that.
+
+*The design's B9*, as it should read: "A range of messages is read in pages of at most 256 rows and at most the
+engine's answer bound divided by the weight of the heaviest row the limits admit in an answer: seven bytes for each
+byte of `limits.bodyBytes` (a control character is `\u00XX` in the row's document, and the answer doubles its
+backslash), 215 for each of `limits.recipients`, 116 for each of `limits.participantsPerRoom - 1` outlooks and about
+2 080 for the rest; limits whose heaviest row one answer cannot hold are refused when the store's shape is built. At
+the default 256 rows, at a body limit of 1 MiB eight." 13.5 (ii) then says eight where it says ten.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
