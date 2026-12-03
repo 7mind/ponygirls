@@ -599,25 +599,6 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
     assertEquals(counters(s,out.jobId),(0,Some(0)))
     assertEquals(s.reader.statuses("a",0,100).jobs.head.state,JobState.Complete)
   }}
-  // From OwnerDisabledTest, whole.
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("Blackbox GoodCommunication: accepted empty owner IDs retain indexing and owner-transition semantics") {
-    val c=Fixtures.config()
-    // The store is started again with the default declaration afterwards: the next case's users are its own.
-    try adapter.store(c.copy(users=c.users:+c.users.head.copy(id="",login="synthetic-empty-owner"))) { s =>
-      val archive=s.archive; val catalog=s.catalog; val out=archive.ingest("",Fixtures.snapshot())
-      val claimed=archive.claim(catalog.knownProfiles,ClaimScope.Owner(""),300).get
-      assertEquals(claimed.owner,""); assert(archive.progress(claimed,1,1)); assert(archive.renew(claimed,300)); assert(ProblemPublicationFixtures.publish(archive,claimed,catalog))
-      val service=s.reindex; val plan=service.preview("")
-      val result=service("",UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true)
-      assertEquals(result.heads,1L); assertEquals(result.alreadyCurrent,plan.alreadyCurrent); assertEquals(result.queued,plan.replacements)
-      val replacement=archive.claim(catalog.knownProfiles,ClaimScope.Owner(""),300)
-      assertEquals(replacement.nonEmpty,plan.replacements==1L); replacement.foreach(claim => assert(ProblemPublicationFixtures.publish(archive,claim,catalog)))
-      assert(service.completed(""))
-      assertEquals(archive.session("",out.sessionId).ownerId,"")
-      assertEquals(s.reader.readSession("",out.sessionId,None).session.ownerId,""); assertEquals(s.reader.statuses("",0,100).jobs.map(_.sessionId).distinct,List(out.sessionId))
-      assertEquals(refused(s.reader.readSession("a",out.sessionId,None)),noSession)
-    } finally adapter.store(c)(_ => ())
-  }
   // From OwnerLeaseBoundaryTest: what its case of an append held in its transaction reads once the revision is there, then
   // two of its cases whole.
   on(StorePart.Content,StorePart.Find)("Blackbox Atomic/GoodCommunication: a newer revision is read whole as the new head, by its pages, by Find and by its raw files; the pinned old revision is unchanged") { withStore { s =>

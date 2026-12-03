@@ -15,7 +15,7 @@ class TokenVisibilityTest extends munit.FunSuite {
   def database(f: (Config,Database,Auth,Identity) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
     val c=Fixtures.config(); val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
-    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ch_sessions CASCADE"); () })
+    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () })
     val auth=new Auth(db,c); val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
     try f(c,db,auth,auth.browser(cookie)) finally db.close()
   }
