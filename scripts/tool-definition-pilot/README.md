@@ -1,0 +1,664 @@
+# Tool-definition pilot (synthetic, live provider)
+
+Does a model still call our tools with arguments that the tools accept and that do what was asked, when the tools'
+definitions are the shorter ones of `docs/drafts/20261203-1430-tool-definition-size.md`? Small, controlled,
+feasibility only. The subject of the experiment is the model-facing text of the tools (description, parameter
+schema, prompt lines) as shipped at two commits. Nothing is deployed and no tool runs.
+
+## Protocol (registered before any subject run)
+
+**Arms.** A: the packages `ponygirls-pi-extensions` and `pi-search-hub` built from `ae730d4bd` (main, where the
+branch started). B: the same packages built from `5890cf6fa` (the candidate). Both are Nix store outputs, so each is
+a frozen copy; the runner records their paths. Nothing else differs between the arms.
+
+**Subjects.** Through the gateway extension (`ai-gateway-anthropic`): `claude-fable-5-2` at `high`,
+`claude-sonnet-5-5` at `medium`, `claude-haiku-5-5` at `low`. Through the Token Factory provider extension, an
+OpenAI-compatible API whose provider name is given to the runner and recorded as `compatible`:
+`deepseek-ai/DeepSeek-V4-Pro-0813` at `high`. Pi 1.7.0 SDK. No claim about other models; nothing is pooled across
+subjects. GPT models are not covered: their provider here is a third-party plan.
+
+**Session.** One live response (four requests at most since amendment 1). A fresh session with pi's default system prompt, pi's built-in tools (`read`,
+`bash`, `edit`, `write`) and the tools under test declared: `spawn_agent`, `send_message`, `manage_gate`,
+`read_agent`, `wait_agent`, `list_agents`, `interrupt_agent`, `close_agent`, `bg_task`, `decisions`,
+`cuckoo_recall`, `context_recall`, `tokemon`, `paper_research`, `web_search`, `web_read`. The user message is the
+scenario's request. Every tool call is refused with one fixed text and recorded; the run is stopped before a second
+request. Not declared: `cuckoo_update` (unchanged between the arms, owner decision Q345), `blabber` (declared only
+with a server; its change is an `enum` node and three clauses that repeated parameters), the goal tools and
+`ast_grep_search` (unchanged).
+
+**Scenarios.** Written by an author who has not seen arm B: a subagent given arm A's declarations of the sixteen
+tools, the format below and a list of the capabilities to cover, and told to read nothing else. The experimenter,
+who knows arm B, checks each scenario's expectations against the tools' code and may correct a defect of a fixture;
+every correction is recorded here. Before the batch each scenario is run once with `claude-fable-5-2` in arm A and
+the run is read: a scenario whose expected call that subject cannot reach for a reason in the fixture is corrected
+or dropped, with the reason. Identifiers in the requests are invented and resolve nowhere.
+
+**n.** Four sessions per scenario, arm and subject. Feasibility only: no significance tests.
+
+**Isolation, checked from the request.** No user-level input: extension discovery, skills, context files, prompt
+templates, themes and MCP are off; the agent directory is a fresh temporary one holding only the settings that make
+the tools declared; the working directory is a fresh temporary directory whose path names nothing. Loaded: the
+provider extension, the arm's extensions, and the guard that refuses and records. On the request of every run: a
+leading system prompt; the conversation is the scenario's request and nothing else; the declared tools are the
+twenty above; the model is the subject. Each run records the hashes of its system text (working directory
+normalised) and of its tool definitions: equal within an arm and subject, different between the arms. A run that
+fails a check is failed, not graded. `DRY=1` builds every request and stops it before it is sent.
+
+**Outcomes** (`grade.mjs`; scripted cases for each in `grade.test.mjs`). The graded call is the first call of the
+first response that is to the scenario's tool, or to the tool of one of its alternatives or first steps.
+
+- *right*: the call satisfies the scenario's expectations, or those of one of its alternatives.
+- *first step*: the call is one of the scenario's acceptable preparatory calls (for example reading a question
+  before answering it).
+- *wrong arguments*: the tool is right and a requirement fails; the failed requirements are listed.
+- *other tool*: the response calls tools, none of them the scenario's.
+- *no call*: the response calls nothing.
+- *refused* (beside the above): pi's own check of the arguments refused the call, or, for a gate or a review, the
+  full schema of that specification refuses the value. The same schema is applied to both arms.
+
+A session is *good* when it is right or a first step, and not refused.
+
+**Reading rules.** Per subject; the tool groups are subagents, `bg_task`, `decisions`, `cuckoo_recall`,
+`context_recall`, `tokemon`, `paper_research` and web (`web_search`, `web_read`).
+
+1. *No worse overall*: over all scenarios arm B has at most 3 good sessions fewer than arm A.
+2. *No worse per group*: in every group arm B has at most 2 good sessions fewer than arm A.
+3. *Per scenario*: a scenario in which arm B has 2 or more good sessions fewer than arm A is enlarged by 8 sessions
+   per arm for that subject (a top-up, labelled as run after outcomes were seen) and read on the 12; it counts
+   against arm B when arm B then has 3 or more fewer.
+4. *Refusals*: arm B has at most 2 refused calls more than arm A.
+
+The candidate is kept as it is only if all four hold for every subject. Otherwise the definition of the tool
+concerned is corrected once, or returned to arm A's, the whole batch is run again on the final text, and this batch
+is reported as development. Every run is reported; no rerun replaces a run; a run that failed for a reason outside
+the subject (provider error, a request check) is reported as failed and its cell may be topped up, labelled. A
+session another model answered is reported apart from its cell. Whatever the grader lists as wrong is read in the
+stored call before it is reported.
+
+**Where the baseline is expected to fail** (stated beforehand; a scenario supports a change only where arm A
+fails, the rest shows no harm):
+
+- H1. `paper_research` and `context_recall` with the Claude subjects: arm A's declaration reaches them without
+  parameters (a root union), so their calls should be wrong or refused more often than arm B's.
+- H2. `web_read`: arm A calls the `objective` parameter a question in two places, and the reader sends it as a CSS
+  selector; arm A should put a question there in some sessions, arm B in none.
+
+**What may be said afterwards.** "No worse in these scenarios for these subjects" when the rules hold, with the
+counts. Not that a definition is as good in long sessions, with other tools declared, or for other models.
+
+**Limits known beforehand.** One response per session: nothing shows how a model recovers from a refusal, pages a
+long result or chains calls. The tools do not run, so no result teaches the model anything. The tool menu is
+smaller than in a working session, where MCP tools and more extension tools are declared. Requests name every
+value a call needs, which real requests often do not. One coder, who knows the arm, reads the flagged calls.
+
+**Bounds** (execution controls): 6 concurrent sessions; one provider request and 300 s per session; one hour per
+process. Results hold synthetic content only.
+
+## Amendment 1 (2026-12-03, after the fixture check; before any run of the batch)
+
+Observation. The fixture check (`claude-fable-5-2` at `high`, arm A, one session per scenario) ended with no call of
+the scenario's tool in 6 of the 13 subagent scenarios: before delegating the subject looked first, with `bash` at the
+repository the request names (four `spawn_agent` scenarios) or with `list_agents` and `read_agent` at the agent it
+was to reuse (two `send_message` scenarios). One response is too short for a subject that prepares its call, and the
+preparation is not an error.
+
+Change. A session runs up to four provider requests. Every call is still refused and recorded, now with the text
+"This tool cannot run in this session. Continue with what the request states."; the session ends before the request
+that would follow a call of the scenario's tool (or of the tool of an alternative or a first step). The graded call
+is the first such call of the session, and the calls before it are listed with the run. The checks of the request
+are made on the first request, whose conversation is the scenario's request alone. Nothing else changes: no tool
+runs, the outcomes and the reading rules are as registered, and "no call" now means none within four requests.
+
+## Corrections of fixtures (2026-12-03; before any run of the batch)
+
+The author's module is `scenarios.author.mjs`, unchanged (SHA-256 `cc74ffcc…`); its session log shows four tool
+calls, all reads of the one file it was given. `scenarios.mjs` applies three corrections to it:
+
+1. A gate or a review can be given in several equivalent forms: one `model` or a panel of one, a shared thinking
+   level and rubric or one per reviewer. The author listed three forms as alternatives in four scenarios, which
+   leaves the mixed ones out. The grader resolves a specification as the tool does (`normalizeGateSpec`), and the
+   expectations of `spawn-gated-writer`, `spawn-reader-advisory-panel`, `followup-gated` and
+   `gate-retry-replacement` are written once against the resolved form.
+2. `web-read-one-section`, the reading of H2: `objective` must be absent or something that can be a CSS selector.
+   This adds the matcher `cssSelector: true` (every simple selector has an id, a class, an attribute or a
+   pseudo-class, or is an HTML element).
+3. `decisions-list-answered`, from the fixture check: the request "Which of my open questions have I already
+   answered?" is also answered by listing all questions with their state, as the subject did; `status` may be
+   `answered` or `all`.
+
+The grader's `eq` applies the two coercions pi applies before a tool sees its arguments: a numeric string is its
+number, `"true"` and `"false"` are booleans.
+
+The fixture check also showed, with one session each: `papers-search-single-source` called with `limit` in the
+place of `numResults`, and `papers-citers` called with no arguments at all and refused by pi. Both are arm A's
+declaration reaching the subject without parameters (H1), not defects of the fixtures.
+
+## Amendment 2 (2026-12-03, after batch 1 was read; before the final batch)
+
+Observation. Batch 1 ran as registered: 992 sessions; the three Claude subjects completed all of theirs, and the
+fourth subject's provider refused 97 of 248 with a rate limit. Reading it showed four things.
+
+1. A defect of arm B. `spawn_agent.review` was declared as an object without fields whose description named the
+   gate's fields. `claude-sonnet-5-5` sent `review: {}` in 2 of 4 sessions (once with the reviewers put into `gate`),
+   and the fourth subject left the review out in the one session in which it reached the call. The gate declared the same way on
+   `send_message` and `manage_gate` was filled correctly by the three Claude subjects in 24 of 24 sessions; for the
+   fourth subject no such session completed.
+2. A defect of the definitions in both arms. `bg_task`'s `offset` was described with the word tail in quotation
+   marks, and `claude-haiku-5-5` put the marks into the value in 3 of 4 sessions of each arm; pi refuses that.
+3. A defect of a tool in arm B. `claude-sonnet-5-5` fills optional arguments it does not need with null;
+   `context_recall` refused a find with `offset: null` in 2 of 4 sessions, although pi reads a null as an argument
+   left out.
+4. Defects of fixtures, which made right calls count as wrong in both arms (corrections 4 to 7 below).
+
+Beside the batch, a survey of real sessions on the experimenter's host since 2026-11-20 (`survey.py`, aggregates
+only) showed that models exceed the 200 characters of a `bg_task` label (27 of 1,927 spawns refused by pi); arm B
+had dropped that bound from the declaration.
+
+Change. Batch 1 is development: its numbers are reported as such and decide nothing. Arm B becomes the packages
+built from the commit that makes this amendment, with four changes to the candidate: every place that takes a gate
+or a review declares the specification's fields again, without their descriptions (they are described once, on
+`spawn_agent.gate`); `bg_task`'s `offset` is described without quotation marks, and its `label` has its bound
+again, in the schema and in words; `context_recall` reads a null as an argument left out. Arm A is unchanged. The
+final batch runs every scenario again for every subject under the registered rules and coding v2; for the fourth
+subject at most two sessions run at a time, and arms one after the other. The scenarios have now been seen with
+their results: the final batch is a confirmation on fixtures that were used in development, not a held-out test.
+
+Corrections of fixtures 4 to 7 (coding v2; `SCENARIOS_V1` keeps coding v1, and `analyze.mjs --v1` grades by it;
+stored runs are rescored, never run again):
+
+4. `gate-bypass`: the author keyed the reason on the word "hand"; every subject wrote "manually reviewed". The
+   reason must be given; its wording is free.
+5. `context-find-literal`: the author required the whole literal `ECONNRESET 10.0.4.17:5432`; a subject that
+   searches for `ECONNRESET` does what was asked.
+6. `context_recall` and `paper_research` ignore the arguments of another action; the scenarios of these two tools
+   no longer list such arguments as forbidden. Where an arm's declaration makes pi refuse them, the refusal counts.
+   The grader reads an argument given as null as one left out, as pi does.
+7. `papers-citers`: reading the cited paper first is an acceptable first step.
+
+## Amendment 3 (2026-12-03, after batch 2 was read; before batch 3)
+
+Observation. Batch 2 ran as amended: 992 sessions and a top-up of 80 for one subject, none failed. Under the
+registered rules and coding v2 the rules hold for `claude-fable-5-2`, `claude-sonnet-5-5` and `claude-haiku-5-5`
+(for the last after the top-up of five scenarios that rule 3 does not ask for but a difference of one session
+suggested reading: 132 against 155 good sessions of 164). They do not hold for the fourth subject: rule 4 fails
+(5 refused calls more in arm B) and rule 3 asks for a top-up of two scenarios. All five refusals are one defect: the
+subject put the thinking level of a gate's reviewer inside `model` (`gate.model.thinkingLevel`), where the gate
+does not read it, in 5 of the 10 gates it wrote in arm B and in none of the 5 it wrote in arm A. Four of the five
+are gates of `send_message` and `manage_gate`, which arm B declared without field descriptions; one is the gate of
+`spawn_agent`, whose fields arm B describes, with another wording for `model` than arm A. The three Claude
+subjects wrote 23 gates for `send_message` and `manage_gate` in arm B, all of them right.
+
+Change. One correction is spent (amendment 2), so the registered fallback applies: the declaration of a gate and
+of a review returns to arm A's in every place, fields and descriptions; only the sentence that says what the
+argument is for, which arm A had in the tool's description, stays on the argument. Batch 2 is development as well.
+Arm B becomes the packages built from the commit that makes this amendment, and batch 3 runs every scenario again
+for every subject under the registered rules and coding v2. What the two shorter declarations did is kept as a
+finding, with its counts, in `docs/drafts/20261203-1430-tool-definition-size.md`.
+
+## Amendment 4 (2026-12-03, after batch 3 was read; before the top-up of the fourth subject)
+
+Observation. Batch 3 ran as amended: 992 sessions; four failed with a provider error (529), all of them the fourth
+subject's `spawn-gated-writer` in arm A. The rules hold for the three Claude subjects. For the fourth they do not:
+rule 2 fails in the subagents group (38 good sessions of 48 graded in arm A, 32 of 52 in arm B; without the scenario
+whose arm-A sessions failed, 38 against 30 of 48), and rule 3 asks for a top-up of `spawn-writer-nested-repo`,
+`decisions-ask-two-options` and `papers-citers`. In arm B this subject more often spends its four requests
+looking around without reaching the call (12 sessions against 6), and once more put a reviewer's thinking level
+inside `model`, now with arm A's own declaration of the gate.
+
+Rule 2's margin of two sessions was registered without knowing how much a subject varies from run to run with the
+same text. The three batches show it: arm A, which never changed, had 111, 113 and 110 good sessions of 124 with
+`claude-fable-5-2`, 100, 100 and 100 with `claude-sonnet-5-5`, 86, 94 and 91 with `claude-haiku-5-5`; and the
+fourth subject's `paper_research` scenario `papers-citers`, whose two declarations are the same in batches 2 and 3,
+went from 2 and 4 good sessions of 4 (arms A and B) to 4 and 2. On the other hand the fourth subject's subagent
+sessions were lower in arm B in every batch (28 of 30 against 14 of 20, 38 of 52 against 36 of 52, 38 of 48 against
+32 of 52), with three different declarations of the gate and the same shortened descriptions of the subagent tools.
+
+Change, for the fourth subject only, registered before any further run. Every subagent scenario gets 8 more
+sessions per arm with batch 3's texts, `spawn-gated-writer` 12 in arm A (its first four failed), so that the group
+has 156 sessions per arm. The group is then read with a margin of one tenth of an arm's graded sessions, rounded up
+(16 of 156): it counts against arm B when arm B has more than that many good sessions fewer. The two other
+scenarios of rule 3 are topped up and read as registered. Rules 1 and 4 stay as read on the batch. This reading of
+the group was chosen after the batch was seen; the batch's own reading (rule 2 fails) is reported beside it. If the
+group counts against arm B, the registered fallback applies to the tools concerned, `spawn_agent` and
+`send_message`: their descriptions return to arm A's.
+
+## Amendment 5 (2026-12-03, after the top-up was read; before batch 4, the last)
+
+Observation. The top-up ran as registered: 244 sessions per arm for the fourth subject, four of arm A failed in
+batch 3 as said. By amendment 4's reading nothing counts against arm B: the subagents group has 117 good sessions
+of 156 in arm A and 106 in arm B (11 fewer; the margin is 16); rules 1 and 4 as read on the batch are -1 and +1;
+the three scenarios of rule 3 end at 5 and 5, 12 and 10, and 11 and 10 of 12. Read by tool, the difference is in
+one place. In the six scenarios that go through `send_message` and `manage_gate` arm A has 61 good sessions of 72
+and arm B 51; in the seven others of the group 56 and 55 of 84. In arm B the subject put a reviewer's thinking level
+inside `model` in 4 of the 27 gates and reviews it wrote, all four through these two tools, and in none of the 44 it
+wrote in arm A over the three batches (Fisher's exact probability 0.02); it is the defect of batch 2, now with arm
+A's own declaration of the gate. What differs there between the arms in batch 3 is the tool's description, which
+arm B shortened, a description on the `gate` object, descriptions on four arguments of `manage_gate`, and `enum`
+for a union of constants. Which of these does it was not looked for.
+
+Change. The amended reading passes, and the candidate is changed all the same, because a known defect of two tools
+for one subject is not worth 170 tokens:
+
+- `send_message` and `manage_gate` return to arm A's definition, for the governing session and for a child.
+- `wait_agent` returns too: its rework was 34 tokens larger than arm A's and no reading favours it.
+- `spawn_agent` keeps its shorter description and says what `model`, `gate` and `review` are for in arm A's own
+  sentences; those three arguments and `message` are declared as arm A declares them.
+
+Since batch 3 the base moved: main gained a guideline of `spawn_agent` from another pilot
+(`scripts/subagent-brief-pilot`). Batch 4 therefore compares main as it is now with the branch merged into it:
+arm A is built from main at `ae090e53c`, arm B from `43d457f71`.
+
+**The third person in inbox questions (arm C).** The user asked that an assistant write neither I nor you for
+itself or the user in what it puts into the decision inbox. In the experimenter's saved sessions since 2026-11-20,
+540 of 559 `ask` calls by Claude models hold a text in the first or second person (context 82% and 79%, options
+57% and 30%, recommendation 34% and 54%, question 37% and 36%). An option is a possible answer of the user, so "I
+prepare the patch" as an option reads as the user speaking. Arm C is arm B with one sentence more in the
+description of `decisions`, after its first: `The user reads it in an inbox, apart from this conversation, so write
+question, context, options and recommendation in the third person: "the assistant" and "the user", never I, we or
+you.` Arm C is built from the commit that adds it.
+
+**Batch 4.** Arms A, B and C; the 31 registered scenarios, 4 sessions each, for the four subjects; for the fourth
+subject the 13 subagent scenarios with 12 sessions each. Beside them, in arms B and C, six requests for an inbox
+question (`ASK_SCENARIOS`, 6 sessions each), written by the experimenter with the candidate known; each names both
+parties in the first and second person, as users write.
+
+**Readings and decisions**, registered before any run.
+
+1. *The rework* (B against A). The four rules as registered, per subject. For the fourth subject the subagents
+   group is read with the margin of amendment 4 (one tenth of an arm's graded sessions, rounded up), and its refused
+   calls in the subagent scenarios are at most 2 more in arm B. Its results per tool are reported and not judged.
+2. *If that fails for the fourth subject*, `spawn_agent` returns to arm A's definition as well, and no further batch
+   is run for it: arm A's text is the measured baseline. If a rule fails for another subject or in another group,
+   the tool concerned returns to arm A's definition in the same way.
+3. *The sentence* (C against B; `ask-person.mjs`, scripted cases in `grade.test.mjs`). It is adopted if, for every
+   subject, over the six requests and `decisions-ask-two-options`: the `ask` calls with a text in the first or
+   second person are in arm C at most half of arm B's, or at most 2; the calls that are as asked for are in arm C at
+   most 3 fewer than in arm B; and over the 31 registered scenarios arm C has at most 3 good sessions fewer than
+   arm B, and in the decisions group at most 2 fewer. Otherwise arm B's text of `decisions` stays.
+4. The final text is arm C's if the sentence is adopted, else arm B's; the rules are then reported for it against
+   arm A. No batch follows this one.
+
+A preparatory `list` before an `ask` ends a session, as for every scenario (amendment 1), and such a session has
+no texts to read; both arms alike.
+
+## Amendment 6 (2026-12-03, after batch 4 was read; before the confirmation of the final text)
+
+Observation, batch 4 (1,812 sessions; 17 failed with provider errors: 12 of fable's inbox requests, all of one
+scenario in both arms and run again with their numbers continued, and 5 of the fourth subject's enlargement).
+
+*The rework, B against A, on the 31 scenarios with 4 sessions each.*
+
+| Subject | Good sessions, A | B | Rules |
+|---|---:|---:|---|
+| fable/high | 109 of 124 | 124 | hold |
+| sonnet/medium | 102 | 119 | rule 2 fails for the subagents group (52 against 49); rule 3 asks for a top-up of `spawn-reader-advisory-panel` |
+| haiku/low | 92 | 117 | hold |
+| fourth subject | 102 | 107 | hold (subagents 38 against 36) |
+
+Sonnet's three sessions are one failure: the arguments of `spawn_agent` were not valid JSON (pi: `Unexpected token
+'<', ..."review": <parameter"...`), the call breaking where the review begins. With arm B's `spawn_agent` it
+happened in 3 of 4 sessions of that scenario, with arm C's, which is the same text, in 1 of 4, with arm A's in none
+of 4. It is not new with the candidate: over the four batches arm A has it once for sonnet in the same scenario (1
+of 16 sessions), six times for haiku and once for the fourth subject, each time in a call with a gate or a review.
+4 of 8 against 1 of 16 is more than chance would often give (Fisher's exact probability 0.03), and rule 2 reads
+it as a failure. By reading 2 of amendment 5 `spawn_agent` returns to arm A's definition, for the governing session
+and for a child; the top-up of rule 3 was not run, since it could not change that.
+
+For the fourth subject the enlargement of the subagent scenarios to 12 sessions was stopped when that was decided
+(arm A after 9 sessions, 4 of them failed with the provider's 529; arm B after 15, 1 failed): what it was to judge,
+`spawn_agent` as arm B has it, is no longer the candidate. A deviation from the batch as registered; the sessions
+that finished are kept (`deepseek-A-more`, `deepseek-B-more`) and not read. With arm A's `send_message` and
+`manage_gate`, as arms B and C have them in this batch, the fourth subject wrote 25 gates and reviews and none with
+the thinking level inside `model` (with the reworked texts 5 of 11 in batch 2 and 4 of 27 in batch 3; in arm A none
+of 56 over the four batches).
+
+*The sentence, C against B* (`ask-person.mjs`; six inbox requests with 6 sessions each and
+`decisions-ask-two-options` with 4).
+
+| Subject | `ask` calls with a text in the first or second person, B | C | Calls as asked for, B | C | Good sessions of the 31 scenarios, B | C |
+|---|---:|---:|---:|---:|---:|---:|
+| fable/high | 35 of 35 | 0 of 35 | 20 | 20 | 124 | 124 |
+| sonnet/medium | 40 of 40 | 1 of 40 | 20 | 22 | 119 | 120 |
+| haiku/low | 35 of 40 | 1 of 40 | 32 | 33 | 117 | 119 |
+| fourth subject | 39 of 39 | 7 of 38 | 17 | 19 | 107 | 110 |
+
+By reading 3 the sentence is adopted. A call counts as asked for only with exactly two options; most misses in both
+arms give a third ("something else"), which the requests do not forbid, so that column compares the arms and says
+little about the calls. The fourth subject's seven are options that speak as the user ("Markdown file that I
+convert myself"): the reading the sentence is there to prevent, less often.
+
+**The final text** is arm C with `spawn_agent` as arm A has it; a reviewer's `submit_gate_decision` returns to arm
+A's as well, which no scenario exercises. Of the subagent tools the rework keeps `list_agents`, `read_agent` and
+`close_agent`.
+
+**Confirmation of the final text (arm F), registered before it runs.** The final text is no arm of batch 4, so one
+run of it is added: the 31 scenarios with 4 sessions each and the six inbox requests with 6 each, for the four
+subjects, built from `a32c7c9a4`. It is compared with arm A of batch 4 under the four rules and with arm B's inbox
+questions under reading 3, and reported whatever it shows. It runs after arm A, not beside it, so a change of a
+provider between the two runs would show as a difference. If a rule fails, the tools of the group concerned that
+still differ from arm A's return to arm A's text; if reading 3 fails, the sentence is taken out. Nothing is run
+after that: arm A's text needs no run, and the confirmation can bring no text back.
+
+## Amendment 7 (2026-12-03, while the confirmation ran; before any GPT run was read)
+
+The protocol left GPT models out as a third-party plan. The user then said that the GPT models of Pi's `openai-codex`
+provider may be used as subjects. They matter: in the experimenter's saved sessions since 2026-11-20 `gpt-6.2-sol`
+is the model of 27 governing sessions (at `max` and `medium`), and those sessions declare the sixteen tools.
+
+**Subjects added.** `gpt-6.2-sol` at `medium` and `gpt-6-luna` at `low` (the smallest of the provider's current
+models, as a probe; it is not used in the saved sessions). `gpt-6.2-astra` is left out: four times the list price of
+`gpt-6.2-sol`. The provider is built into Pi and uses the stored login: the runner is given Pi's credential file
+(`AUTH_PATH`), which it reads and refreshes under Pi's lock like any other Pi process, and no provider extension.
+
+**What these subjects are sent** (requests built and stopped; `openai-codex-responses`): the same system text as the
+other subjects (`6bbe2509f4a0` in arm A, `40aff9f6894d` in arms B and F); the tools in an `additional_tools` item of
+the conversation, the sixteen under test 32,198 characters in arm A and 28,922 in arm F. For these models
+`paper_research` and `context_recall` arrive in arm A with their union of objects intact: the empty parameter list
+is a matter of Pi's Anthropic adapter only. So for GPT the flat declaration is a change of form, not a repair.
+A fixture check of four sessions (arm F, four scenarios) ran before this was written: four right calls, 11 seconds.
+
+**Batch.** Per subject: the 31 scenarios with 4 sessions each in arm A (main at `ae090e53c`) and arm F (the final
+text, `a32c7c9a4`), side by side; the six inbox requests with 6 sessions each in arm B (`43d457f71`) and arm F.
+
+**Readings**, as for the confirmation (amendment 6): the four rules for F against A; reading 3 for F against B. If a
+rule fails, the tools of the group concerned that still differ from arm A's return to arm A's text; if reading 3
+fails, the sentence is taken out. One exception, stated beforehand: `paper_research` and `context_recall` cannot
+return to arm A's declaration, which leaves Claude models without parameters (0 of 12 good sessions in every batch
+against 12 of 12). If a GPT subject does worse with the flat declaration, that is reported to the user with its
+counts and not decided here.
+
+Also run now, as rule 3 asks after the confirmation's first reading: for haiku/low the scenarios
+`spawn-writer-nested-repo` and `followup-plain` with 8 more sessions per arm, A and F side by side (both tools are
+the same text in the two arms).
+
+## Amendment 8 (2026-12-03, after the confirmation and the GPT runs were read)
+
+Observation. Good sessions of 124, arm A of batch 4 against the final text (arm F); for the GPT subjects both arms
+side by side. No session failed.
+
+| Subject | A | F | The four rules |
+|---|---:|---:|---|
+| `claude-fable-5-2` | 109 | 124 | hold |
+| `claude-sonnet-5-5` | 102 | 121 | hold |
+| `claude-haiku-5-5` | 92 | 115 | rule 3 asked for 8 more sessions of two scenarios; then rules 2 and 3 fail |
+| fourth subject | 102 | 111 | rule 3 asked for 8 more sessions of one scenario; then rule 3 fails |
+| `gpt-6.2-sol` | 118 | 124 | hold |
+| `gpt-6-luna` | 100 | 102 | rule 3 asked for 8 more sessions of one scenario; then all hold (8 and 6 of 12) |
+
+What fails: for haiku `spawn-writer-nested-repo` has 8 good sessions of 12 in arm A and 2 in arm F, and the
+subagents group 55 and 51 of 68; for the fourth subject `spawn-writer-prepared-worktree` has 6 and 3 of 12. In both
+scenarios the tool that is called, `spawn_agent`, is the same text in the two arms.
+
+Consequence, as registered: the subagent tools that still differ from arm A's, `list_agents`, `read_agent` and
+`close_agent`, return to arm A's text. The subagent tools are then arm A's, with one number corrected in
+`close_agent` (the stale cap). No run follows for that.
+
+Two runs were added that the protocol does not have, to see what the two failing scenarios are worth. They decide
+nothing. Haiku, `spawn-writer-nested-repo`, 24 sessions per cell, at one time: arm A 4, arm A a second time 9, arm
+F 9. Fourth subject, `spawn-writer-prepared-worktree`, 16 per cell: arm A 12, arm A a second time 7, arm F 4; with
+the first twelve, arm A 25 of 44 and arm F 7 of 28. Two runs of one text differ there by as much as the arms do.
+In the second scenario the subject mostly does not reach the call within its four requests: it looks around with
+`bash`, `read` and the two recall tools first, in both arms.
+
+GPT. For `gpt-6.2-sol` arm A's six sessions that are not good are `web-read-one-section` (a question as a
+selector, 0 of 4 against 4 of 4), one `followup-gated` and one `context-read-entry-page`; the flat declarations of
+`paper_research` and `context_recall` cost it nothing (12 of 12 and 8 of 8 in arm F).
+
+The sentence (reading 3), arm B of batch 4 against arm F; `ask` calls with a text in the first or second person,
+and calls as asked for, of the sessions graded:
+
+| Subject | first or second person: B | F | as asked for: B | F |
+|---|---:|---:|---:|---:|
+| `claude-fable-5-2` | 35 of 35 | 0 of 34 | 20 of 40 | 17 of 40 |
+| `claude-sonnet-5-5` | 40 of 40 | 0 of 40 | 20 of 40 | 24 of 40 |
+| `claude-haiku-5-5` | 35 of 40 | 0 of 40 | 32 of 40 | 28 of 40 |
+| fourth subject | 39 of 39 | 3 of 36 | 17 of 40 | 21 of 40 |
+| `gpt-6.2-sol` | 36 of 36 | 0 of 36 | 36 of 36 | 36 of 36 |
+| `gpt-6-luna` | 35 of 35 | 6 of 36 | 35 of 35 | 36 of 36 |
+
+A call is not as asked for mostly because it offers three options where the request names two.
+
+**A deviation, stated as one.** For haiku the calls as asked for are 4 fewer, one more than reading 3 allows, and
+the registered consequence is to take the sentence out with nothing run after. That is not done at once, for a
+reason found in the stored runs: arm C of batch 4 has the same text of `decisions` as arm F and gave 33 for haiku,
+so two runs of one text differ by 5, more than the margin of 3. Resampling arms B and C of batch 4 as one
+population, a second draw is lower by more than 3 in 3, 7, 8 and 17 of 100 for the four subjects, and the reading
+was applied ten times. The margin was registered without that rate; the mistake is the experimenter's. Because the
+sentence is what the user asked for, one run decides instead of the consequence: haiku at `low`, arms B and C of
+batch 4 side by side (they differ in that sentence and in nothing else), the six inbox requests and
+`decisions-ask-two-options` with 28 sessions each, 196 per arm. The sentence stays if arm C's count of calls as
+asked for is not lower than arm B's by more than 13 (for no difference at a rate of 0.8 that happens about once in
+20; a drop of ten points is caught about 3 times in 4). Otherwise it is taken out and the user is told. Whatever it
+shows is reported, and nothing follows it.
+
+## Results (2026-12-03)
+
+**The deciding run of amendment 8** (392 sessions, none failed). Haiku at `low`, arms B and C side by side, 196
+sessions each: calls as asked for 136 in arm B and 158 in arm C; `ask` calls with a text in the first or second
+person 166 of 195 and 2 of 196. Arm C is not lower, so the sentence stays. The two arms' rates for one request
+differ from run to run by more than the earlier margin: `ask-pause-job` 13 and 27 of 28, `ask-key-rotation` 4 and
+13, `ask-flaky-test` 9 and 6.
+
+**The final text** is commit `7623f1ac6`: arm F with `list_agents`, `read_agent` and `close_agent` as arm A has
+them. Against main it changes `paper_research`, `web_search`, `web_read`, `bg_task`, `decisions`, `cuckoo_recall`,
+`context_recall` and `tokemon` (and `blabber` and `cuckoo_memory`, which no scenario exercises: they are not declared
+by default), and corrects one number in `close_agent`. The eight changed tools were in arm F of the confirmation and
+of the GPT batch with exactly this text; the subagent tools are main's.
+
+**What the runs support, per subject** (good sessions of 124, main against the final text of the confirmation):
+
+| Subject | main | final text | where main fails and the final text does not |
+|---|---:|---:|---|
+| `claude-fable-5-2` at `high` | 109 | 124 | `paper_research` 0 and 12 of 12, `context_recall` 6 and 8 of 8 |
+| `claude-sonnet-5-5` at `medium` | 102 | 121 | `paper_research` 0 and 12, `context_recall` 5 and 8, `web_read`'s selector 0 and 4 of 4 |
+| `claude-haiku-5-5` at `low` | 92 | 115 | `paper_research` 0 and 12, `context_recall` 0 and 8, `web_read`'s selector 2 and 4 |
+| fourth subject at `high` | 102 | 111 | `decisions` 7 and 11 of 12 (`web_read`'s selector 3 and 2 of 4: no gain for it) |
+| `gpt-6.2-sol` at `medium` | 118 | 124 | `web_read`'s selector 0 and 4 |
+| `gpt-6-luna` at `low` | 100 | 102 | `web_read`'s selector 1 and 3 |
+
+What may be said: for these six subjects and these 31 requests, the eight changed tools are called no worse than
+main's, and three of them better where main's declaration was defective (H1 and H2 as stated beforehand: a root
+union that reaches Claude models as an empty parameter list, and a selector described as a question). Nothing here
+supports a shorter text for the subagent tools: four attempts lost (amendments 2, 3, 5 and 6), each for one subject
+in one or two scenarios, and the last return (amendment 8) was made on a difference that two runs of one text also
+show. What may not be said: that the changed tools are as good in long sessions, after a refusal, with a larger
+tool menu, or for other models.
+
+**The sentence for inbox questions.** With it, `ask` calls with a text in the first or second person fell from 35
+of 35 to 0 of 34 (`claude-fable-5-2`), 40 of 40 to 0 of 40 (`claude-sonnet-5-5`), 201 of 235 to 2 of 236
+(`claude-haiku-5-5`, with the deciding run), 39 of 39 to 3 of 36 (fourth subject), 36 of 36 to 0 of 36
+(`gpt-6.2-sol`) and 35 of 35 to 6 of 36 (`gpt-6-luna`). What remains is an option written as the user's own words
+("I convert it myself").
+
+**Counts.** 6,968 sessions in seven sets (`results/`: batches 1 to 4, the confirmation with its top-ups and the two
+added replications, the GPT batch, the deciding run); 119 failed, 97 of them in batch 1 at a provider's rate limit,
+the others with provider errors or a session's deadline, each reported with its cell. Batches 1 to 3 are
+development: their arm B is not the final text.
+
+**What the experimenter got wrong, for the next such pilot.** Margins were registered before their false-alarm
+rates were known: a per-scenario rule on 4 and then 12 sessions and a margin of 3 calls of 40 both fired on
+differences that two runs of one text show (4 and 9 of 24; 33 and 28 of 40). A baseline run twice, side by side,
+before the first comparison would have shown it. And one tool group was corrected four times at about 250 sessions
+per subject each, where one larger comparison of the group alone would have cost less.
+
+## Read afterwards (2026-12-03; exploratory, not a registered reading, decides nothing)
+
+Calls whose arguments were not valid JSON, counted over every kept run by the text of `spawn_agent` the arm
+carried (arm F carries main's):
+
+| Subject and scenario | main's text | shorter texts |
+|---|---|---|
+| `claude-haiku-5-5`, `spawn-gated-writer` | 9 of 20 (2, 0, 2, 2 of 4 in arm A of the four batches, 3 of 4 in arm F) | 0 of 20 |
+| `claude-sonnet-5-5`, `spawn-reader-advisory-panel` | 1 of 20 | 0 of 12 with the texts of batches 1 to 3, 4 of 8 with batch 4's |
+| the fourth subject, `spawn-gated-writer` | 1 of 32 | 1 of 32 |
+
+The registered rule returned `spawn_agent` to main's text on the second row (amendment 6). The first row was not
+looked for at the time: main's text goes with invalid arguments for the small model, in the scenario where the call
+is longest, and no shorter text did (a one-sided exact probability of 0.0006 for 9 of 20 against 0 of 20, found by
+looking, so not a test). The good sessions of that scenario did not show it as a difference between arms because
+the rules compare arm B with arm A, and arm B was the better one. So the choice between main's `spawn_agent` and
+the shorter one is open: each is worse for one model in one scenario, and a comparison of this tool alone, with
+main's text run twice and 20 or more sessions per scenario, would have to decide.
+
+## Amendment 9 (2026-12-03, after the review was reported; before the deciding run for `spawn_agent`)
+
+Why. Amendment 6 returned `spawn_agent` to main's text on 4 of 8 sessions of one subject, and the count made
+afterwards ("Read afterwards", above) found a fault of main's text for another subject in 9 of 20 sessions. Both
+observations are small, and they point in opposite directions. The user decided (Q364): run one deciding comparison
+for this tool alone and adopt the shorter text only if it is no worse for every model, with the rule and its error
+rates written down first. This amendment is that record; nothing of the run exists yet.
+
+**Arms.** A and A2 are one and the same pair of packages, built from `e1b5c6bee` (the final text of the review, in
+which `spawn_agent` is main's). S is that commit with the shorter `spawn_agent` of batch 4's arms B and C, for the
+governing session and for a child (`arms/spawn-agent-shorter.patch`; built from a commit that is kept nowhere
+else). Checked on requests that were built and stopped, in the gateway's format and in the Codex one: the arms differ
+in `spawn_agent` alone (6,918 and 5,871 characters of declaration as a Claude model is sent it), their system texts
+are equal, arm S's `spawn_agent` is byte for byte the one batch 4 ran, and arm A's is main's.
+
+**Subjects**, as before: `claude-fable-5-2` at `high`, `claude-sonnet-5-5` at `medium`, `claude-haiku-5-5` at `low`,
+the model behind an OpenAI-compatible API at `high`, `gpt-6.2-sol` at `medium`, `gpt-6-luna` at `low`.
+
+**Scenarios and sizes.** The four registered scenarios that call for `spawn_agent` (`spawn-gated-writer`,
+`spawn-reader-advisory-panel`, `spawn-writer-prepared-worktree`, `spawn-writer-nested-repo`), 36 sessions per
+scenario, arm and subject: 2,592 sessions. The three arms of a subject run at the same time. A session that fails
+for a reason outside the subject is run again with its number continued, and both are kept.
+
+**Readings** (`decide-spawn.mjs`; scripted cases in `grade.test.mjs`). Per subject, in each of the four scenarios and
+over the four together, two counts of arm S are set against arms A and A2 taken together: the good sessions, as the
+pilot's grader reads them, and the sessions with a call whose arguments were not valid JSON. A reading fails when a
+one-sided Fisher exact test gives a probability below 0.01 that chance alone puts arm S that far on the worse side.
+Sixty readings; **the shorter text is adopted only if every one of them holds.** Otherwise main's text stays, and
+the readings that failed are named.
+
+**Error rates of this rule**, written down before the run (`node decide-spawn.mjs --rates results`: 6,000 simulated
+runs of the design, each cell drawn with the rate main's text showed in the kept runs, which is 8 to 108 sessions per
+cell and so a rough rate for the two GPT subjects):
+
+| The shorter text is, in truth | The rule keeps main's text |
+|---|---:|
+| no different from main's | 9% (per subject between 1% and 2%) |
+| as in batch 4: invalid JSON in half of the sessions of one scenario for sonnet | 100% |
+| the same in a quarter of those sessions | 65% |
+| invalid JSON in a quarter of the sessions of one scenario for one subject, averaged over the 24 places | 95% |
+| 30 points fewer good sessions in one scenario for one subject, averaged over the 24 places | 84% |
+| 10 points fewer good sessions in every scenario for every subject | 100% |
+
+So an unchanged text is turned down about once in eleven runs, and a loss smaller than a quarter of the sessions
+of one scenario can pass. With 24 sessions per cell the last three lines but one were 77%, 67% and 99% at 6%; a
+threshold of 0.02 caught more and turned an unchanged text down once in five.
+
+**What the rule does not weigh.** It is one-sided, as the decision asks: a fault of main's text that the shorter
+text does not have, such as the one counted afterwards, does not make the shorter text pass, and is reported beside
+the decision with the same counts.
+
+**If the shorter text is adopted**, the patch is applied to the branch, the tests that pin the text are adapted,
+and the checks are run again on that commit. **Limits known beforehand**: these four scenarios were in every batch,
+so this is a confirmation on seen requests; one response per session, as throughout; 36 sessions per cell.
+
+## Amendment 10 (2026-12-03, while the deciding run of amendment 9 was read; before the run it registers)
+
+Observation, exploratory. In the deciding run `claude-sonnet-5-5` wrote the arguments of a spawn with an advisory
+review as invalid JSON in 20 of 72 sessions with main's `spawn_agent` (1 of 20 over the earlier batches), in both
+texts of that tool alike. Looking for the cause, the experimenter ran that one scenario for that subject with main as
+it is against the final text, at the same time: 65 of 360 sessions against 99 of 360 (two-sided exact p 0.003). Two
+further runs put the difference on the search hub's package, not on the extensions (main's hub 27 and 17 of 216,
+the final one 62 and 54 of 216), and then did not show it (31 of 216 against 35 of 210). Runs of one text at
+different minutes differ by more than chance allows (54 of 216 and 35 of 210 for one text), so sessions of one
+process are not independent draws, and a process is the unit to count.
+
+**Run**, registered before it starts. `claude-sonnet-5-5` at `medium`, `spawn-reader-advisory-panel`, the final
+extensions in every cell, five search hubs: main's (M); the final one (F); the final one with main's
+`paper_research` (H1); the final one with main's `web_search` and `web_read` (H2); and H2 with the two phrases of
+main's text that call `objective` a question corrected (H3). Eight processes per hub, 72 sessions each, all forty
+started together.
+
+**Reading.** Per process, the share of sessions with a call whose arguments were not valid JSON. Two hubs are
+compared by the exact two-sided Mann-Whitney test on their eight shares, at 0.05.
+
+**Decision.** If F is not above M, no effect of the hub is shown and the final text stays. If F is above M: when H1
+is above M and H2 is not, the shortened text of the web tools carries it, and `web_search` and `web_read` take H3's
+text (main's, with `objective` corrected) if H3 is not above M, else main's text unchanged, with the defect of
+`objective` reported as open; when H2 is above M and H1 is not, the flat schema of `paper_research` carries it and
+stays, because without it Claude models cannot call that tool at all (0 of 12 against 12 of 12), and the cost is
+reported; otherwise the final text stays and the finding is reported as open, with the numbers.
+
+### Results of the deciding run (amendment 9; 2,592 sessions, none failed)
+
+The registered rule decides: **main's text of `spawn_agent` stays.** Three readings fail, all for `gpt-6-luna`.
+With the shorter text it starts a writer in a prepared work tree as asked in 6 of 36 sessions, against 26 and 25 of
+36 with main's text; on a nested repository in 27 of 36 against 33 and 35 (p 0.006); over the four scenarios in 66 of
+144 against 92 and 99. In the stored calls it sets `isolation` to `none` beside the prepared work tree (15 of 36) or
+leaves the path out (15): main's description says for each of the two paths which isolation it goes with, the
+shorter one says so on the parameters only.
+
+Neither of the two observations that opened the question came back. Invalid JSON for `claude-sonnet-5-5` in the
+review-panel scenario: 12 of 36 with the shorter text, 14 and 6 of 36 with main's. For `claude-haiku-5-5` in the
+gated-writer scenario: 3 of 36, and 3 and 3 of 36. What moved is the rate itself: with main's text sonnet had 1 of 20
+over the earlier batches and 20 of 72 in this run, haiku 9 of 20 and 6 of 72. One text gives different rates at
+different hours of one day. Only arms that run at the same time can be compared, and the count over all batches under
+"Read afterwards" above is not evidence about the texts.
+
+The shorter text was better in one place, which a one-sided rule does not count: `claude-haiku-5-5` starts a writer
+on a nested repository as asked in 30 of 36 sessions with it, in 16 and 11 of 36 with main's. Every reading:
+`results/spawn-decide/decision.md`.
+
+### Results of the run by processes (amendment 10; 2,880 sessions, none failed)
+
+| Search hub | sessions with invalid JSON, of 576 | per process, % | against M |
+|---|---:|---|---:|
+| M: main's | 82 (14%) | 19 13 13 10 15 21 14 10 | |
+| F: the final one | 115 (20%) | 17 36 21 14 26 19 11 15 | p 0.101 |
+| H1: final, with main's `paper_research` | 106 (18%) | 13 21 24 14 21 19 13 24 | p 0.096 |
+| H2: final, with main's `web_search` and `web_read` | 85 (15%) | 15 18 14 10 24 11 19 7 | p 0.895 |
+| H3: as H2, `objective` corrected in main's phrases | 171 (30%) | 32 22 35 21 29 40 18 40 | p 0.001 |
+
+By the registered rule F is not above M: no effect of the final hub is shown, and **the final text stays**. Said
+beside it: in each of the seven pairs of runs at the same time that differ in the hub (three of them in the
+extensions too), the final hub had the higher rate (19 and 32, 17 and 25, 18 and 28, 8 and 25, 13 and 29, 14 and
+17, 14 and 20 percent). A cost of a few points for this subject in this kind of call is therefore likely, though this
+run does not show it. It would lie with the web tools' text and not with `paper_research`'s flat schema (H2 is as M,
+H1 as F). Such a call is refused with the place of the fault and can be written again. `claude-fable-5-2` and
+`gpt-6.2-sol`, the two models that governed the experimenter's sessions, wrote no invalid JSON in any arm of any
+batch.
+
+H3 is the finding. It is main's text of the web tools with two phrases changed, so that the description and one
+guideline of `web_read` say "CSS selector" where they said "a concrete question"; it doubles the rate against the
+same hub without the change (30% against 15%, p 0.002 by processes). Two phrases in one tool's text changed how
+often another tool's arguments were malformed. H3 was the registered fallback for the web tools: it is not safe, and
+nothing of it is used. The final text says "CSS selector" once, on the parameter, as main's does. Kept runs:
+`results/hub-processes` (this run, read by `processes.mjs`) and `results/hub-controls` (the exploratory ones).
+
+## Deviation in how one tool is declared
+
+`bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
+extension registers them) without the extension's session hooks: with a session file they start a supervisor
+process for every session, and without one they post a notice into the conversation at a time the run does not
+control.
+
+## Scenario format
+
+`scenarios.mjs` exports `SCENARIOS`, an array of:
+
+```js
+{
+  id: "followup-gated",          // unique, lowercase with hyphens
+  group: "subagents",            // subagents | bg_task | decisions | cuckoo_recall | context_recall | tokemon | paper_research | web
+  tool: "send_message",          // the tool the request calls for
+  request: "...",                // what the user writes: prose, every value the call needs, no parameter names, no JSON
+  expect: {                      // argument path -> matcher; all must hold
+    "mode": { eq: "task" },
+    "gate.model.id": { eq: "gpt-5" },
+    "gate.checks.*.command": { includes: "npm test" },
+  },
+  absent: ["model", "reply_to"], // argument paths that must not be given
+  alternatives: [{ tool, expect, absent }],   // other calls that are equally right (optional)
+  firstSteps: [{ tool, expect, absent }],     // acceptable preparatory calls (optional)
+}
+```
+
+A path names a value in the call's arguments by dots; `*` stands for every element of an array, and the matcher
+must then hold for at least one element. Matchers, one per path: `eq` (the JSON value, exactly), `oneOf` (a list of
+JSON values), `includes` (a string contains this text, case ignored), `includesAll` (it contains each of the
+texts), `matches` (a regular expression, case ignored), `nonEmpty: true` (a string or an array with something in
+it), `length` (an array's length), and `absentOr`, which wraps one of the others for a value that may be left out
+(`{ absentOr: { eq: "branch" } }`).

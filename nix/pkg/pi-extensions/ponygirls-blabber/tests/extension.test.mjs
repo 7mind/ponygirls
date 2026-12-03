@@ -1224,7 +1224,7 @@ test("a search whose membership changed while it ran fails and returns nothing o
 
 test("the tool offers only the search modes the membership's server serves, from the capabilities it read, and Lexical until then", async () => {
   const { f } = await enabled({ searchModes: [SearchMode.Lexical, SearchMode.Hybrid] });
-  const modes = () => f.tool().parameters.properties.mode.anyOf.map((option) => option.const);
+  const modes = () => f.tool().parameters.properties.mode.enum;
   assert.deepEqual(modes(), ["lexical"], "the contract serves Lexical always; nothing else before the capabilities are read");
   await f.tool().execute("call_1", { action: "search", query: "harbour" }, undefined, undefined, f.ctx);
   assert.deepEqual(modes(), ["lexical", "hybrid"]);

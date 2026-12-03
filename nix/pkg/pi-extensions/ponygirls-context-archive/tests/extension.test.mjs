@@ -57,6 +57,35 @@ test('trusted project thresholds and enablement inherit independently into a ses
   assert.equal(f.preferences.read().enabled, false);
 });
 
+// Specified: a root union reaches Anthropic models as an empty parameter list, so the model would see no argument of the tool.
+test('the recall tool declares one root object, and each action checks the fields it needs', async t => {
+  const f = fixture(t, 'memory'); f.start();
+  const tool = f.tools.get(RECALL_TOOL);
+  const schema = JSON.parse(JSON.stringify(tool.parameters));
+  assert.equal(schema.type, 'object'); assert.equal(schema.anyOf, undefined, 'not a root union');
+  assert.deepEqual(schema.required, ['action']);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'entryId', 'limit', 'offset', 'query', 'sha256']);
+  assert.deepEqual(schema.properties.action.enum, ['list', 'read', 'find']);
+  // Every action's own fields are named on the parameter that carries them.
+  assert.match(schema.properties.query.description, /^find \(required\)/);
+  for (const name of ['entryId', 'sha256']) assert.match(schema.properties[name].description, /^read \(required\)/);
+  const call = async params => tool.execute('call', tool.prepareArguments(params), undefined, undefined, f.ctx);
+  await assert.rejects(call({ action: 'read', entryId: 'entry' }), /read requires entryId and sha256/);
+  await assert.rejects(call({ action: 'read', sha256: 'a'.repeat(64) }), /read requires entryId and sha256/);
+  await assert.rejects(call({ action: 'find' }), /Invalid find arguments/);
+  assert.equal((await call({ action: 'list' })).details.total, 0);
+  // A field of another action does not make a find invalid; its own literal and cursor still must be exact.
+  assert.deepEqual((await call({ action: 'find', query: 'needle', entryId: 'entry', sha256: 'digest' })).details.matches, []);
+  // A model that fills every optional field of a flat schema sends nulls for those it leaves out (seen with a mid-sized model).
+  assert.deepEqual((await call({ action: 'find', query: 'needle', limit: 8, offset: null, entryId: 'null', sha256: 'null' })).details.matches, []);
+  await assert.rejects(call({ action: 'find', query: null }), /Invalid find arguments/, 'the literal itself cannot be left out');
+  await assert.rejects(call({ action: 'find', query: 42 }), /Invalid find arguments/);
+  await assert.rejects(call({ action: 'find', query: 'needle', offset: '1' }), /Invalid find arguments/);
+  // The ranges of an action are the archive's to check.
+  await assert.rejects(call({ action: 'list', limit: 21 }), /Invalid context archive range \(limit 1\.\.20\)/);
+  await assert.rejects(call({ action: 'find', query: 'needle', limit: 9 }), /Invalid find arguments/);
+});
+
 // Controller behavior is identical against the in-memory preference port and real FS adapter.
 for (const backend of ["memory", "filesystem"]) {
   test(`${backend}: default-off inert, persistent controls, bounded badge and no implicit inference`, async (t) => {

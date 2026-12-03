@@ -764,6 +764,23 @@ each with its own timeout (default 120 s, at most 600 s); a non-zero exit
 forbids approval. `promisedOutputs` (writers only) name files the
 deliverable must contain; they are part of the reviewed candidate.
 
+The definitions of the subagent tools are long (`spawn_agent`, `send_message`
+and `manage_gate` about 2,850, 1,430 and 1,030 tokens for a Claude model) and
+repeat the gate's fields at four places. Shorter ones were compared with them
+in `scripts/tool-definition-pilot` and are not used: with the gate declared
+once and referred to, a mid-sized model sent `review: {}`; with the fields
+declared without their descriptions, or with shortened tool descriptions,
+another model put a reviewer's thinking level inside `model`, which the gate
+refuses. For `spawn_agent` a run of its own decided, six models with both
+texts at the same time: with the shorter description a small model started a
+writer in a prepared work tree as asked in 6 of 36 sessions, against 26 and
+25 of 36 with this one, which says for each of the two paths which isolation
+it goes with. Shorter texts of `list_agents`, `read_agent` and `close_agent`
+showed no fault of their own; they went back with the group, as that
+comparison's rule says. What the comparison did change here: `close_agent`
+named a default cap of 32 after the scheduler's default had moved to 48, and
+now takes the number from the scheduler.
+
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision
 through `submit_gate_decision`. Terminal outcomes are `passed`,

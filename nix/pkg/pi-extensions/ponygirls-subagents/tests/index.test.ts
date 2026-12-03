@@ -15,6 +15,7 @@ import { join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER } from "@ponygirls/pi-ui";
 import { Supervisor } from "../src/supervisor.ts";
+import { DEFAULT_LIMITS } from "../src/scheduler.ts";
 import { WorkerHandle } from "../src/worker-launch.ts";
 
 type Submission = { message: unknown; options: Parameters<ExtensionAPI["enqueueMessage"]>[1] };
@@ -168,6 +169,11 @@ test("capacity tool descriptions explain descendant authority and reclaimable op
     assert.match(descriptions.get("send_message")!, /any ordinary open descendant, including nested agents/);
     assert.match(descriptions.get("close_agent")!, /governing session may target any descendant/);
     assert.match(descriptions.get("close_agent")!, /releases one open-agent admission slot/);
+    // Regression: close_agent named a default cap of its own (32) after the scheduler's default had moved to 48.
+    assert.match(descriptions.get("close_agent")!, new RegExp(`\\(default cap ${DEFAULT_LIMITS.maxOpenAgents}\\)`));
+    const cap = new RegExp(`default ${DEFAULT_LIMITS.maxOpenAgents}-agent cap`);
+    assert.match(descriptions.get("spawn_agent")!, cap);
+    assert.match(childToolSpec<TSchema>(Type, "spawn_agent").description, cap);
     assert.match(descriptions.get("close_agent")!, /cumulative usage.*preserved/);
     for (const name of ["spawn_agent", "send_message", "close_agent"]) assert.doesNotMatch(descriptions.get(name)!, /lifetime.*cap|cannot refund/);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
