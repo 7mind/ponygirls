@@ -5,6 +5,7 @@ import { failures, gradeRun, holds, looksLikeSelector, refusal, resolvedSpecific
 import { askTexts, gradeAsk } from './ask-person.mjs';
 import { ASK_SCENARIOS, SCENARIOS, SCENARIOS_V1 } from './scenarios.mjs';
 import { ALPHA, decide, fisherAtLeast, gradeSpawn, readings, SPAWN_SCENARIOS } from './decide-spawn.mjs';
+import { exactTwoSided, mannWhitneyU, share } from './processes.mjs';
 
 const BLOCKED = { isError: true, text: 'This tool is not available in this session.' };
 const call = (name, args, result = BLOCKED) => ({ name, arguments: args, result });
@@ -201,4 +202,15 @@ test('the deciding run for spawn_agent: a reading fails only when the shorter te
   const broken = { scenario: 'spawn-gated-writer', calls: [{ name: 'spawn_agent', arguments: {}, result: { isError: true, text: 'Invalid arguments for tool "spawn_agent": Unexpected token' } }] };
   assert.deepEqual(gradeSpawn(broken), { good: false, invalidJson: true });
   assert.deepEqual(gradeSpawn({ scenario: 'spawn-gated-writer', calls: [{ name: 'bash', arguments: { command: 'ls' }, result: { isError: true, text: 'This tool cannot run in this session.' } }] }), { good: false, invalidJson: false });
+});
+
+test('processes as the unit: the share of a process, U with ties, and the exact two-sided test', () => {
+  const run = (status, text) => ({ status, calls: text === null ? [] : [{ name: 'spawn_agent', arguments: {}, result: { isError: true, text } }] });
+  assert.deepEqual(share([run('completed', 'Invalid arguments for tool "spawn_agent": Unexpected token'), run('completed', 'This tool cannot run in this session.'), run('completed', null), run('failed', 'Invalid arguments for tool')]), { n: 3, bad: 1 });
+  assert.equal(mannWhitneyU([3, 4], [1, 2]), 4); assert.equal(mannWhitneyU([1, 2], [3, 4]), 0); assert.equal(mannWhitneyU([1, 2], [2, 3]), 0.5);
+  // Two against two: six splits; the two extreme ones are the observed one and its mirror.
+  assert.ok(Math.abs(exactTwoSided([3, 4], [1, 2]) - 2 / 6) < 1e-12);
+  assert.equal(exactTwoSided([1, 2, 3], [1, 2, 3]), 1);
+  // Complete separation of eight against eight: 2 of C(16,8) = 12870 splits.
+  assert.ok(Math.abs(exactTwoSided([9, 10, 11, 12, 13, 14, 15, 16], [1, 2, 3, 4, 5, 6, 7, 8]) - 2 / 12870) < 1e-12);
 });

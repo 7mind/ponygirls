@@ -582,6 +582,52 @@ text (main's, with `objective` corrected) if H3 is not above M, else main's text
 stays, because without it Claude models cannot call that tool at all (0 of 12 against 12 of 12), and the cost is
 reported; otherwise the final text stays and the finding is reported as open, with the numbers.
 
+### Results of the deciding run (amendment 9; 2,592 sessions, none failed)
+
+The registered rule decides: **main's text of `spawn_agent` stays.** Three readings fail, all for `gpt-6-luna`.
+With the shorter text it starts a writer in a prepared work tree as asked in 6 of 36 sessions, against 26 and 25 of
+36 with main's text; on a nested repository in 27 of 36 against 33 and 35 (p 0.006); over the four scenarios in 66 of
+144 against 92 and 99. In the stored calls it sets `isolation` to `none` beside the prepared work tree (15 of 36) or
+leaves the path out (15): main's description says for each of the two paths which isolation it goes with, the
+shorter one says so on the parameters only.
+
+Neither of the two observations that opened the question came back. Invalid JSON for `claude-sonnet-5-5` in the
+review-panel scenario: 12 of 36 with the shorter text, 14 and 6 of 36 with main's. For `claude-haiku-5-5` in the
+gated-writer scenario: 3 of 36, and 3 and 3 of 36. What moved is the rate itself: with main's text sonnet had 1 of 20
+over the earlier batches and 20 of 72 in this run, haiku 9 of 20 and 6 of 72. One text gives different rates at
+different hours of one day. Only arms that run at the same time can be compared, and the count over all batches under
+"Read afterwards" above is not evidence about the texts.
+
+The shorter text was better in one place, which a one-sided rule does not count: `claude-haiku-5-5` starts a writer
+on a nested repository as asked in 30 of 36 sessions with it, in 16 and 11 of 36 with main's. Every reading:
+`results/spawn-decide/decision.md`.
+
+### Results of the run by processes (amendment 10; 2,880 sessions, none failed)
+
+| Search hub | sessions with invalid JSON, of 576 | per process, % | against M |
+|---|---:|---|---:|
+| M: main's | 82 (14%) | 19 13 13 10 15 21 14 10 | |
+| F: the final one | 115 (20%) | 17 36 21 14 26 19 11 15 | p 0.101 |
+| H1: final, with main's `paper_research` | 106 (18%) | 13 21 24 14 21 19 13 24 | p 0.096 |
+| H2: final, with main's `web_search` and `web_read` | 85 (15%) | 15 18 14 10 24 11 19 7 | p 0.895 |
+| H3: as H2, `objective` corrected in main's phrases | 171 (30%) | 32 22 35 21 29 40 18 40 | p 0.001 |
+
+By the registered rule F is not above M: no effect of the final hub is shown, and **the final text stays**. Said
+beside it: in each of the seven pairs of runs at the same time that differ in the hub (three of them in the
+extensions too), the final hub had the higher rate (19 and 32, 17 and 25, 18 and 28, 8 and 25, 13 and 29, 14 and
+17, 14 and 20 percent). A cost of a few points for this subject in this kind of call is therefore likely, though this
+run does not show it. It would lie with the web tools' text and not with `paper_research`'s flat schema (H2 is as M,
+H1 as F). Such a call is refused with the place of the fault and can be written again. `claude-fable-5-2` and
+`gpt-6.2-sol`, the two models that governed the experimenter's sessions, wrote no invalid JSON in any arm of any
+batch.
+
+H3 is the finding. It is main's text of the web tools with two phrases changed, so that the description and one
+guideline of `web_read` say "CSS selector" where they said "a concrete question"; it doubles the rate against the
+same hub without the change (30% against 15%, p 0.002 by processes). Two phrases in one tool's text changed how
+often another tool's arguments were malformed. H3 was the registered fallback for the web tools: it is not safe, and
+nothing of it is used. The final text says "CSS selector" once, on the parameter, as main's does. Kept runs:
+`results/hub-processes` (this run, read by `processes.mjs`) and `results/hub-controls` (the exploratory ones).
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
