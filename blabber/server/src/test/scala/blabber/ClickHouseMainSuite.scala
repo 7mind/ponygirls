@@ -87,11 +87,13 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   private def said(server: MainChild.Child): List[String] = server.output.linesIterator.filterNot(_.startsWith("{")).toList
 
   private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
-  /** One request of the configured token of the service account `ci`; the status and the body. */
-  private def post(port: Int, operation: String, body: Json): (Int, Json) = {
+  /** A client whose request travels on a connection of its own. */
+  private def alone: HttpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
+  /** One request of the configured token of the service account `ci`, through `via`; the status and the body. */
+  private def post(port: Int, operation: String, body: Json, via: HttpClient = client): (Int, Json) = {
     val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(60))
       .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
-    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
+    val answer = via.send(request, HttpResponse.BodyHandlers.ofString())
     answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$operation answered ${answer.statusCode} without JSON"), identity)
   }
   private val Room = "selection"
@@ -99,13 +101,13 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   private def attach(port: Int): Int = post(port, "attach", Wire.encode(api.AttachRequest.codecJson,
     api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1", "anthropic/claude-sonnet-4-5", "medium"), "main", "", api.Accept.Room, None)))._1
   /** A post of the attached session: the status, and of an answered one the sequence and whether it was a replay. */
-  private def say(port: Int, body: String, requestId: String): (Int, Option[(Int, Boolean)]) = {
-    val answer = post(port, "post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, body, None, requestId)))
+  private def say(port: Int, body: String, requestId: String, via: HttpClient = client): (Int, Option[(Int, Boolean)]) = {
+    val answer = post(port, "post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, body, None, requestId)), via)
     (answer._1, Option.when(answer._1 == 200)(Wire.decode(api.PostResult.codecJson, answer._2)).map(result => result.seq -> result.replayed))
   }
   /** The room's Chat messages as the history route answers them: sequence and body. */
-  private def history(port: Int): (Int, List[(Int, String)]) = {
-    val answer = post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
+  private def history(port: Int, via: HttpClient = client): (Int, List[(Int, String)]) = {
+    val answer = post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)), via)
     (answer._1, if (answer._1 != 200) Nil else Wire.decode(api.HistoryResult.codecJson, answer._2).messages.filter(_.kind == api.MessageKind.Chat).map(message => message.seq -> message.body))
   }
 
@@ -173,6 +175,55 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       // The next unit of the process that may write meets it: the reload of the accounts, within its interval.
       assertEquals(server.exited(ExitBound), Some(1))
       assertEquals(server.errors(Serving), List("blabber failure stage=serve code=store-fault error=ClickHouseFailure message=\"store-fault\""))
+    } finally server.close()
+  }
+
+  /** A request that failed: the status and the failure's code. */
+  private def refused(answer: (Int, Json)): (Int, String) = (answer._1, Wire.decode(api.Failure.codecJson, answer._2).code)
+  private val Unavailable = (503, "unavailable")
+  private def historyAsked(port: Int, via: HttpClient): (Int, Json) =
+    post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)), via)
+  private val ReloadRefused = "blabber: accounts: configuration reload refused: ClickHouseFailure"
+  private val ReloadApplied = "blabber: accounts: configuration reload applied"
+  /** The request log's line of a request that the store failed. */
+  private def failed(route: String): String = s"blabber failure route=$route error=ClickHouseFailure"
+
+  // From the moment the server is killed each request travels on a connection of its own (`alone`): while the reload
+  // of the accounts is refused a request is answered before its body is read, and the listener then closes that
+  // connection, so that a request sent on it at once would meet the close and not an answer.
+  store.test("a serving process whose ClickHouse server goes away answers its requests unavailable and says once that the reload of the accounts is refused; once the server is back the same process says that the reload is applied and serves again, its first write after one more unavailable; SIGTERM ends it with exit 0") { case (dir, db) =>
+    val port = freePort()
+    val server = MainChild.start(dir, "serve", configuration(dir, section(db), port))
+    try {
+      ready(server)
+      assertEquals(attach(port), 200)
+      val before = say(port, "before the server went away", "request-1")
+      assertEquals((before._1, before._2.map(_._2)), (200, Some(false)))
+      val first = before._2.map(_._1).getOrElse(fail("the post's sequence"))
+      db.server.kill()
+      // The owned server answers again for the cases after this one, whatever this one meets.
+      try {
+        assertEquals(refused(historyAsked(port, alone)), Unavailable)
+        // The next reload of the accounts meets the store away, within its interval, and is published as refused: every
+        // account decision fails closed from then on.
+        eventually("the line of the refused reload")(Option.when(said(server).contains(ReloadRefused))(()))
+        assertEquals(refused(historyAsked(port, alone)), Unavailable)
+        assertEquals(say(port, "while the server was away", "request-away", alone)._1, 503)
+        assert(server.alive, "the process ended while its ClickHouse server was away: " + server.errors.mkString(" | "))
+      } finally db.server.start()
+      // A reload that finds the store is published, and requests are served again: the same process.
+      eventually("a read after the ClickHouse server came back")(Option.when(historyAsked(port, alone)._1 == 200)(()))
+      assertEquals(history(port, alone), (200, List(first -> "before the server went away")))
+      // The engine's writer was registered with the server that died: its first block is refused, and it registers again.
+      assertEquals(say(port, "after the server came back", "request-2", alone)._1, 503)
+      assertEquals(say(port, "after the server came back", "request-2", alone), (200, Some((first + 1) -> false)))
+      assertEquals(history(port, alone)._2, List(first -> "before the server went away", (first + 1) -> "after the server came back"))
+      server.terminate()
+      assertEquals((server.exited(ExitBound), server.errors(Serving)), (Some(0), Nil))
+      // One line when the outcome of the reloads changes, however many reloads met the store away; and the request
+      // log's line for each request that the store failed.
+      assertEquals(said(server).filter(_.startsWith("blabber: ")), List("blabber: ready", ReloadRefused, ReloadApplied))
+      assertEquals(said(server).filterNot(_.startsWith("blabber: ")).toSet, Set(failed("history"), failed("post")))
     } finally server.close()
   }
 
