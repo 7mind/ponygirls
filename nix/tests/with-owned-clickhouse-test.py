@@ -65,8 +65,8 @@ with tempfile.TemporaryDirectory(prefix='ponygirls-owned-ch-interlock-') as name
     fresh.remove()
     assert len(signalled)==2 and fresh.processes()==set()
 
-    # The gate of the control verbs, through the thread that serves the control socket. Until the wrapper begins to
-    # end, a verb is carried out.
+    # The gate of the control verbs, through the thread that serves the control socket. Before the mark, a verb that
+    # takes the gate's lock reaches the server: here a kill of the running stand-in, answered `ok`.
     gated_root=root/'gated'
     gated_root.mkdir()
     gated=owned.NativeServer(gated_root,str(stand_in))

@@ -486,7 +486,7 @@ def serve_control(listener,gate):
             try:
                 gate.verb(connection.makefile().readline().strip())
                 answer='ok'
-            except Exception as failure:  # the reason goes to the caller of the control command
+            except Exception as failure:  # a failure's reason is the answer to send
                 answer='failed: '+' '.join(str(failure).split())
             with contextlib.suppress(OSError): connection.sendall((answer+'\n').encode())
 
@@ -525,10 +525,10 @@ def main(termination,child_timeout,docker,command):
                     try: return child.wait(timeout=child_timeout)
                     except subprocess.TimeoutExpired: return EXIT_TIMEOUT
             finally:
-                # The wrapper begins to end here, whatever ended the wait: the command's exit, its time, TERM or INT.
-                # end() waits for a control verb that holds the gate's lock, and from its return none reaches the
-                # server (ControlGate): the server whose processes stop_workload leaves alone is the one that is
-                # removed below.
+                # The wait is over here, whatever ended it: the command's exit, its time, TERM or INT. end() waits for
+                # a control verb that holds the gate's lock, then marks the wrapper as ending, and from its return
+                # none reaches the server (ControlGate): the server whose processes stop_workload leaves alone is the
+                # one that is removed below.
                 gate.end()
                 # Also after a normal exit: nothing of the workload may outlive the server.
                 stop_workload(child,server)
