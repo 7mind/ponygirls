@@ -9,7 +9,8 @@ MIGRATION = 'haystack-migrate-store.service'
 # The way back: revert-store, and the same with --target-unreachable.
 REVERT = 'haystack-revert-store.service'
 UNREACHABLE = 'haystack-revert-store-target-unreachable.service'
-BY_HAND = 'haystack-revert-store-by-hand.service'
+# Each unit's mark: a runtime directory of its own.
+MARKS = {MIGRATION: 'haystack-migrating', REVERT: 'haystack-reverting', UNREACHABLE: 'haystack-reverting-target-unreachable'}
 POSTGRESQL = ['postgresql.service', 'ponygirls-database-haystack.service']
 CLICKHOUSE = ['ponygirls-clickhouse.service', 'ponygirls-clickhouse-database-haystack.service']
 TOKEN, ISSUED, COOKIE, ALICE = (SECRETS + '/' + name for name in ('token', 'issued-token', 'cookie', 'alice-password'))
@@ -20,12 +21,6 @@ REVERTED = ['haystack revert-store source retired', 'haystack revert-store targe
     'haystack revert-store source restored: it starts again as it was when it was migrated, nothing written to the target since is carried back, and the target is to be emptied before a new migration']
 # A start on the ClickHouse store that was left for the PostgreSQL store it was migrated from, which the line names.
 LEFT = re.compile(r'haystack failure stage=migrate code=config error=Fault message="the store was left for the store it was migrated from, postgresql/[A-Za-z0-9._:/-]+, which is served again: empty this store before a new migration"')
-# The README's line for a host where the file of the ClickHouse password is gone with the server: the command of the
-# unit that is named for an unreachable target, with what that unit loads but that password, and the units' mark.
-BY_HAND_LINE = ('systemd-run --wait --collect --unit=' + BY_HAND[:-len('.service')] + ' -p DynamicUser=yes -p User=haystack -p RuntimeDirectory=haystack-migrating '
-    + "$(systemctl cat " + UNREACHABLE + " | sed -n '/^LoadCredential=clickhouse-password:/d; s/^LoadCredential=/-p LoadCredential=/p') "
-    + "$(systemctl cat " + UNREACHABLE + " | sed -n 's/^ExecStart=//p')")
-
 def milestone(name):
     print('HAYSTACK_MIGRATE_STORE_VM_MILESTONE ' + name, flush=True)
 
@@ -168,11 +163,21 @@ assert stores <= services('After') and services('Wants') == stores and services(
 # after the file, and is ordered after PostgreSQL's readiness unit alone: nothing of it names a unit of ClickHouse.
 for unit in (REVERT, UNREACHABLE):
     assert loaded(unit) == loaded(MIGRATION) and ' -Xmx256m revert-store ' in show(unit, 'ExecStart') and (' --target-unreachable ' in show(unit, 'ExecStart')) == (unit == UNREACHABLE), show(unit, 'ExecStart')
-    assert show(unit, 'User') == 'haystack' and show(unit, 'Type') == 'oneshot' and show(unit, 'TimeoutStartUSec') == 'infinity' and show(unit, 'RuntimeDirectory') == show(MIGRATION, 'RuntimeDirectory') == 'haystack-migrating'
+    assert show(unit, 'User') == 'haystack' and show(unit, 'Type') == 'oneshot' and show(unit, 'TimeoutStartUSec') == 'infinity'
     assert {name: show(unit, name) for name in never} == never and manager('Start', unit) == 0, unit
     waited = stores if unit == REVERT else set(POSTGRESQL[1:])
     named = lambda name: {other for other in show(unit, name).split() if other.endswith('.service')}
     assert waited <= named('After') and named('Wants') == waited and named('Requires') == set() and (unit == REVERT or not set(CLICKHOUSE) & (named('After') | named('Wants'))), (unit, show(unit, 'After'))
+# Each of the three has a mark of its own and asserts the server's and the three absent; the server's unit asserts the
+# three absent and tests them in its own condition.
+for unit, mark in MARKS.items():
+    asserts = [line.split('=', 1)[1] for line in host.succeed('systemctl cat ' + unit).splitlines() if line.startswith('AssertPathExists=')]
+    assert show(unit, 'RuntimeDirectory') == mark and asserts == ['!/run/haystack-serving'] + ['!/run/' + other for other in MARKS.values()], (unit, asserts)
+assert [line.split('=', 1)[1] for line in host.succeed('systemctl cat ' + HAYSTACK).splitlines() if line.startswith('AssertPathExists=')] == ['!/run/' + mark for mark in MARKS.values()]
+assert ' ' + ' -a '.join('! -e /run/' + mark for mark in MARKS.values()) + ' ;' in show(HAYSTACK, 'ExecCondition'), show(HAYSTACK, 'ExecCondition')
+# The unit named for an unreachable target, and it alone, has a default in the place of the ClickHouse password.
+defaults = {unit: [line for line in host.succeed('systemctl cat ' + unit).splitlines() if line.startswith('SetCredential=')] for unit in list(MARKS) + [HAYSTACK, SETUP]}
+assert [unit for unit, lines_ in defaults.items() if lines_] == [UNREACHABLE] and defaults[UNREACHABLE][0].startswith('SetCredential=clickhouse-password:absent\\n'), defaults
 assert answers() == before
 milestone('the-generation-with-both-sections-serves-on-postgresql-and-nothing-starts-the-migration')
 
@@ -333,12 +338,13 @@ assert configuration()['storage'] == 'clickhouse' and answers() == served, (answ
 milestone('after-the-refused-roll-back-the-clickhouse-generation-serves-what-it-served')
 
 # The way back, asked for while the server runs: each of its two units is refused by systemd as the migration's is,
-# its command does not run, and the server serves on.
+# its command does not run, it makes no mark, and the server serves on.
 server = snapshot([HAYSTACK])[HAYSTACK]
 for unit in (REVERT, UNREACHABLE):
     status, output = host.execute('systemctl start ' + unit + ' 2>&1')
     assert status != 0 and REFUSED + unit in output, (status, output)
     assert show(unit, 'ExecMainStartTimestampMonotonic') == '0' and show(unit, 'ActiveState') == 'inactive' and lines(unit) == [] and manager('Starting requested but asserts failed', unit) == 1, unit
+assert not any(host.execute('test -e /run/' + mark)[0] == 0 for mark in MARKS.values())
 after = snapshot([HAYSTACK])[HAYSTACK]
 assert (after['MainPID'], after['InvocationID'], after['ActiveState']) == (server['MainPID'], server['InvocationID'], 'active') and client('health') == {'ok': True, 'status': 200}
 milestone('the-way-back-is-refused-while-the-server-runs')
@@ -383,28 +389,30 @@ assert client('get', ISSUED, 'cutover:first')['title'] == 'the first item, revis
 assert client('put', TOKEN, 'cutover:first', 'the first item', 0, ids['first']) == {'code': None, 'replayed': True, 'revision': 1, 'status': 200}
 assert client('put', TOKEN, 'cutover:first', 'written on PostgreSQL after going back', 2, request_id()) == {'code': None, 'replayed': False, 'revision': 3, 'status': 200}
 assert {unit: begun(unit) for unit in runs} == {**runs, REVERT: 1}, ({unit: begun(unit) for unit in runs}, runs)
+# What the server on PostgreSQL answers from here on.
+returned = answers()
+assert returned['first']['title'] == 'written on PostgreSQL after going back' and returned['first']['revision'] == 3, returned['first']
 milestone('after-going-back-the-postgresql-generation-serves-what-it-held-before-the-migration')
 
-# The unit that is named for an unreachable target. It loads the ClickHouse password as the others do: where that
-# file is gone with the server, systemd cannot start the unit, and neither its question to the manager nor its command
-# runs. The README's line for that case runs the unit's command by hand, without that one credential; here PostgreSQL
-# is not retired any more, and the executable answers so, exit status 1. With the file back the unit runs its command
-# line as it is, the word after the file: the executable takes it and answers the same.
+# The file of the ClickHouse password, gone as with a server that is lost. The plain unit of the way back, which needs
+# the target, loads that password and is not started without it: neither its question to the manager nor its command
+# runs, and its mark, made before the credentials are asked for, is gone again. The unit that is named for an
+# unreachable target has a default in that credential's place and starts: here PostgreSQL is not retired any more,
+# and the executable, given the word after the file, answers so before it asks for the target, exit status 1.
 host.succeed('systemctl stop ' + HAYSTACK)
 host.succeed('mv ' + shlex.quote(PASSWORD) + ' ' + shlex.quote(PASSWORD + '.away'))
-status, output = host.execute('systemctl start ' + UNREACHABLE + ' 2>&1')
-written = host.succeed('journalctl -b --no-pager -o cat _SYSTEMD_UNIT=' + UNREACHABLE).splitlines()
-observed('the-unit-without-the-file-of-the-clickhouse-password', status=status, credentials=manager('CREDENTIALS', UNREACHABLE), **ended(UNREACHABLE))
-assert status != 0 and ended(UNREACHABLE)['ActiveState'] == 'failed' and lines(UNREACHABLE) == [] and not any(' refused: ' in line for line in written), (status, output, written)
-status, output = host.execute(BY_HAND_LINE + ' 2>&1')
-until(lambda: lines(BY_HAND), 'the command by hand wrote no line: ' + output)
-assert status == 1 and len(lines(BY_HAND)) == 1 and lines(BY_HAND)[0].startswith('haystack failure stage=source code=source-not-retired '), (status, output, lines(BY_HAND))
-host.succeed('mv ' + shlex.quote(PASSWORD + '.away') + ' ' + shlex.quote(PASSWORD))
+earlier = len(lines(REVERT))
+status, output = host.execute('systemctl start ' + REVERT + ' 2>&1')
+written = host.succeed('journalctl -b --no-pager -o cat _SYSTEMD_UNIT=' + REVERT).splitlines()
+observed('the-plain-unit-without-the-file-of-the-clickhouse-password', status=status, credentials=manager('CREDENTIALS', REVERT), **ended(REVERT))
+assert status != 0 and ended(REVERT)['ActiveState'] == 'failed' and len(lines(REVERT)) == earlier and not any(' refused: ' in line for line in written), (status, output, written)
+assert manager('status=243/CREDENTIALS', REVERT) == 1 and not any(host.execute('test -e /run/' + mark)[0] == 0 for mark in MARKS.values())
 status, output = host.execute('systemctl start ' + UNREACHABLE + ' 2>&1')
 until(lambda: lines(UNREACHABLE), 'the unit wrote no line: ' + output)
 assert status != 0 and ended(UNREACHABLE) == {'ActiveState': 'failed', 'Result': 'exit-code', 'ExecMainStatus': '1'}, (status, output, ended(UNREACHABLE))
-assert len(lines(UNREACHABLE)) == 1 and lines(UNREACHABLE)[0].startswith('haystack failure stage=source code=source-not-retired '), lines(UNREACHABLE)
-milestone('the-unit-named-for-an-unreachable-target-runs-the-executable-with-its-word-and-the-line-by-hand-without-the-password')
+assert len(lines(UNREACHABLE)) == 1 and lines(UNREACHABLE)[0].startswith('haystack failure stage=source code=source-not-retired ') and manager('CREDENTIALS', UNREACHABLE) == 0, lines(UNREACHABLE)
+host.succeed('mv ' + shlex.quote(PASSWORD + '.away') + ' ' + shlex.quote(PASSWORD))
+milestone('without-the-password-file-the-plain-unit-is-not-started-and-the-unit-named-for-an-unreachable-target-runs')
 
 # A start of the ClickHouse generation after going back: its set-up unit ends with the line of a store that was left,
 # and the server is not started. That activation starts no unit of the migration or of the way back, of which one had
@@ -421,6 +429,76 @@ until(lambda: len(failures(SETUP)) == len(refusals) + 1, 'set-up did not write i
 assert LEFT.fullmatch(failures(SETUP)[-1]) and failures(SETUP)[:-1] == refusals and failures(SETUP)[-1] == told[0], failures(SETUP)
 assert {unit: begun(unit) for unit in runs} == runs and all(show(unit, 'ActiveState') == 'inactive' for unit in runs), {unit: ended(unit) for unit in runs}
 milestone('after-going-back-a-start-of-the-clickhouse-generation-is-refused-as-a-store-that-was-left')
+
+# A second migration, for the unit named for an unreachable target where it is for: a retired store whose ClickHouse
+# server is away, and the file of its password gone. The target that was left is emptied as the README says for the
+# managed provider: its administrator drops the database, and the key's unit makes it again, empty.
+host.succeed("printf 'header = \"X-ClickHouse-Key: %s\"\\n' \"$(cat " + shlex.quote(ADMIN) + ")\" | curl -sS -f -K - -H 'X-ClickHouse-User: ponygirls_provider' "
+    + "--data-binary 'DROP DATABASE haystack SYNC' 'http://127.0.0.1:18123/'")
+host.succeed('systemctl restart ' + CLICKHOUSE[1])
+assert in_clickhouse('EXISTS TABLE control') == '0'
+# The generation on PostgreSQL is activated, the fifth activation since the first run: it serves what it served, and
+# starts no unit of the three either. Its server is stopped for the run, which leaves its set-up unit up: a start of
+# the server from here on is judged by the server's unit alone.
+standing = lambda: sorted(mark for mark in MARKS.values() if host.execute('test -d /run/' + mark)[0] == 0)
+runs = {unit: begun(unit) for unit in MARKS}
+host.succeed(base + '/specialisation/both-sections/bin/switch-to-configuration test')
+serving(POSTGRESQL + CLICKHOUSE + [SETUP, HAYSTACK])
+assert configuration()['storage'] == 'postgresql' and answers() == returned, (answers(), returned)
+assert {unit: begun(unit) for unit in runs} == runs and standing() == [], {unit: begun(unit) for unit in runs}
+host.succeed('systemctl stop ' + HAYSTACK)
+assert show(SETUP, 'ActiveState') == 'active' and show(HAYSTACK, 'ActiveState') == 'inactive'
+# The migration's unit runs from the beginning and retires PostgreSQL once more.
+earlier = len(lines())
+began = time.monotonic()
+host.succeed('systemctl start ' + MIGRATION, timeout=900)
+observed('the-second-migration', seconds=round(time.monotonic() - began))
+until(lambda: any(line.startswith('haystack migrate-store complete ') for line in lines()[earlier:]), 'the second run did not write its last line: ' + json.dumps(lines()[earlier:]))
+second = lines()[earlier:]
+assert ended() == {'ActiveState': 'inactive', 'Result': 'success', 'ExecMainStatus': '0'} and second[1] == 'haystack migrate-store target begun', (ended(), second)
+assert second[-2:] == ['haystack migrate-store retire source', 'haystack migrate-store complete pieces=8'] and not any(line.startswith('haystack failure') for line in second), second
+# The ClickHouse server is away: its unit is stopped, and the key's unit with it. The unit named for an unreachable
+# target is started: it brings nothing of that side up, its command finds the row of the retirement and waits for the
+# server, as long as a start would. While it waits, the unit's mark stands and no other; a start of the server is
+# refused by the server's assertion; the unit asked for again is the same run; nothing of ClickHouse was started.
+host.succeed('systemctl stop ' + CLICKHOUSE[0])
+assert all(show(unit, 'ActiveState') == 'inactive' for unit in CLICKHOUSE), {unit: show(unit, 'ActiveState') for unit in CLICKHOUSE}
+earlier, runs = len(lines(UNREACHABLE)), begun(UNREACHABLE)
+host.succeed('systemctl start --no-block ' + UNREACHABLE)
+until(lambda: REVERTED[0] in lines(UNREACHABLE)[earlier:], 'the command did not find the retirement: ' + json.dumps(lines(UNREACHABLE)[earlier:]))
+running = show(UNREACHABLE, 'MainPID')
+assert show(UNREACHABLE, 'ActiveState') == 'activating' and standing() == [MARKS[UNREACHABLE]], (ended(UNREACHABLE), standing())
+status, output = host.execute('systemctl start ' + HAYSTACK + ' 2>&1')
+assert status != 0 and REFUSED + HAYSTACK in output and show(HAYSTACK, 'ActiveState') == 'inactive', (status, output)
+host.succeed('systemctl start --no-block ' + UNREACHABLE)
+assert standing() == [MARKS[UNREACHABLE]] and (show(UNREACHABLE, 'MainPID'), show(UNREACHABLE, 'ActiveState')) == (running, 'activating') and begun(UNREACHABLE) == runs + 1, (standing(), ended(UNREACHABLE))
+assert all(show(unit, 'ActiveState') == 'inactive' for unit in CLICKHOUSE) and not any(line.startswith('haystack revert-store target') for line in lines(UNREACHABLE)[earlier:]), lines(UNREACHABLE)[earlier:]
+# The wait is not sat out here: the unit is stopped in it. Nothing was changed, the mark is gone with the unit, and
+# PostgreSQL is still retired, as the next run finds.
+host.succeed('systemctl stop ' + UNREACHABLE)
+until(lambda: show(UNREACHABLE, 'ActiveState') in ('inactive', 'failed'), 'the stopped unit did not end')
+observed('the-unit-named-for-an-unreachable-target-stopped-in-its-wait-for-the-server', lines=lines(UNREACHABLE)[earlier:], **ended(UNREACHABLE))
+assert standing() == [] and not any(line.startswith('haystack revert-store target') or line.startswith('haystack revert-store source restored') for line in lines(UNREACHABLE)[earlier:])
+# The same unit with the password's file gone too: it starts (the default stands in the credential's place); the
+# command finds the row of the retirement, finds no password it can use and takes that at once as a target that was
+# not reached, says that the target is not retired, and takes PostgreSQL back: exit status 0.
+host.succeed('mv ' + shlex.quote(PASSWORD) + ' ' + shlex.quote(PASSWORD + '.away'))
+earlier = len(lines(UNREACHABLE))
+began = time.monotonic()
+host.succeed('systemctl start ' + UNREACHABLE, timeout=900)
+observed('the-unit-named-for-an-unreachable-target-on-a-retired-store-without-the-password-file', seconds=round(time.monotonic() - began), **ended(UNREACHABLE))
+until(lambda: len(lines(UNREACHABLE)[earlier:]) >= 4, 'the unit did not write its lines: ' + json.dumps(lines(UNREACHABLE)[earlier:]))
+went = lines(UNREACHABLE)[earlier:]
+assert ended(UNREACHABLE) == {'ActiveState': 'inactive', 'Result': 'success', 'ExecMainStatus': '0'}, ended(UNREACHABLE)
+assert went[:2] == [REVERTED[0], 'haystack revert-store target not reached code=credential-file'] and went[2].startswith('haystack revert-store target not retired') and went[3:] == [REVERTED[2]], went
+assert standing() == [] and manager('CREDENTIALS', UNREACHABLE) == 0 and all(show(unit, 'ActiveState') == 'inactive' for unit in CLICKHOUSE)
+host.succeed('mv ' + shlex.quote(PASSWORD + '.away') + ' ' + shlex.quote(PASSWORD))
+# PostgreSQL is taken back: the server of the generation in use starts on it and answers what it answered.
+host.succeed('systemctl start ' + CLICKHOUSE[1])
+host.succeed('systemctl start ' + HAYSTACK)
+serving(POSTGRESQL + CLICKHOUSE + [SETUP, HAYSTACK])
+assert configuration()['storage'] == 'postgresql' and answers() == returned, (answers(), returned)
+milestone('on-a-retired-store-the-unit-named-for-an-unreachable-target-holds-its-mark-while-it-waits-and-without-the-password-file-takes-postgresql-back')
 
 # No secret reached the journal: neither token, neither store's password, the person's password, the session's cookie.
 for secret in (TOKEN, ISSUED, ALICE, COOKIE, PASSWORD, SECRETS + '/postgres-password'):
