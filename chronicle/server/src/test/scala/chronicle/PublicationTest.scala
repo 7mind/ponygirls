@@ -103,6 +103,12 @@ object PublicationFixtures {
 abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite {
   import PublicationFixtures.*
   override val munitTimeout=adapter.caseBound(5.minutes)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** The parts every case of a publication needs. */
+  private val published=List(StorePart.Content,StorePart.Jobs,StorePart.Publications)
+  /** A part of a publication that this store has: one of its last phase only on a store that has that phase. */
+  private def staged(part: StoreOperation): Boolean = part match { case StoreOperation.SearchEntries(_) => adapter.lastPhase; case _ => true }
   private def worker(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,embedder: Embedder=new Vectors): Worker = ModelFixtures.worker(archive,annotator,embedder,config,new WorkerLog().logger)
   private def once(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator): Boolean = worker(archive,config,annotator).once.unsafeRunSync()
   private def drain(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator): Unit = while(once(archive,config,annotator)) {}
@@ -157,8 +163,8 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(code(store.archive.messages("a",session,0,10,Some(pin))),"not-found")
   }
 
-  for((name,part) <- List("its passages" -> StoreOperation.StagePassages(0),"its pieces" -> StoreOperation.StagePieces(200),"its search entries" -> StoreOperation.SearchEntries(200)))
-  test(s"nothing of a generation is read before its switch: an incremental publication stopped in $name leaves every reader on the previous generation and its staged generation no view; its job's next attempt switches to that generation, whole, and the previous one reads on") { adapter.store(Fixtures.config()) { store =>
+  for((name,part) <- List("its passages" -> StoreOperation.StagePassages(0),"its pieces" -> StoreOperation.StagePieces(200),"its search entries" -> StoreOperation.SearchEntries(200)) if staged(part))
+  on(published*)(s"nothing of a generation is read before its switch: an incremental publication stopped in $name leaves every reader on the previous generation and its staged generation no view; its job's next attempt switches to that generation, whole, and the previous one reads on") { adapter.store(Fixtures.config()) { store =>
     val archive=store.archive; val config=store.config; val model=new Scripted
     val first=archive.ingest("a",request(dense(120))); drain(archive,config,model)
     val previous=view(store,first.sessionId); val before=content(store,"a",first.sessionId,previous)
@@ -196,8 +202,8 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
   for(Stop(name,values,part,asked,repeat) <- List(
     Stop("passages",passages(640),StoreOperation.StagePassages(300),List("passages from 0"),stopped => List(s"passages from ${stepOfFirstPart(stopped.passageRows)}","pieces from 0")),
     Stop("pieces",dense(640),StoreOperation.StagePieces(600),List("passages from 0","pieces from 0"),stopped => List(s"pieces from ${stepOfFirstPart(stopped.pieceRows)}")),
-    Stop("search entries",dense(640),StoreOperation.SearchEntries(600),List("passages from 0","pieces from 0"),_ => Nil)))
-  test(s"a repeat continues and publishes once: after a failed part of its $name a publication's next attempt asks its rows from the step the store kept, writes no finished phase again, calls no model and switches to the staged generation; a further call of the claim publishes nothing") { adapter.store(Fixtures.config()) { store =>
+    Stop("search entries",dense(640),StoreOperation.SearchEntries(600),List("passages from 0","pieces from 0"),_ => Nil)) if staged(part))
+  on(published*)(s"a repeat continues and publishes once: after a failed part of its $name a publication's next attempt asks its rows from the step the store kept, writes no finished phase again, calls no model and switches to the staged generation; a further call of the claim publishes nothing") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted; val vectors=new Vectors
     val receipt=archive.ingest("a",request(values))
     refusing(store,part)
@@ -222,7 +228,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals((view(store,receipt.sessionId),archive.calls.size),(ContentView(1,Some(staged)),2))
   }}
 
-  test("the resume hint: an attempt that writes the part of the search entries its job last stopped in has got past that failure, so the count of consecutive failures starts again; one that stops there again adds to it; an attempt that stops nowhere and commits nothing keeps the hint") { adapter.store(Fixtures.config()) { store =>
+  if(adapter.lastPhase) on(published*)("the resume hint: an attempt that writes the part of the search entries its job last stopped in has got past that failure, so the count of consecutive failures starts again; one that stops there again adds to it; an attempt that stops nowhere and commits nothing keeps the hint") { adapter.store(Fixtures.config()) { store =>
     val archive=store.archive; val config=store.config; val model=new Scripted
     val values=dense(1100); val receipt=archive.ingest("a",request(values)); val id=receipt.jobId
     // The first attempt staged every row (progress) and stopped in the first part of the search entries.
@@ -244,7 +250,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(content(store,"a",receipt.sessionId,view(store,receipt.sessionId)).chunks.size,1100)
   }}
 
-  test("a staged step is progress: an attempt that writes a part of the pieces starts the count of consecutive failures again; one that resumes and writes none adds to it") { adapter.store(Fixtures.config()) { store =>
+  if(adapter.lastPhase) on(published*)("a staged step is progress: an attempt that writes a part of the pieces starts the count of consecutive failures again; one that resumes and writes none adds to it") { adapter.store(Fixtures.config()) { store =>
     val archive=store.archive; val config=store.config; val model=new Scripted
     val values=dense(640); val receipt=archive.ingest("a",request(values)); val id=receipt.jobId
     // The first attempt wrote the first part of the pieces and failed in the second.
@@ -257,7 +263,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals((store.job(id).state,archive.session("a",receipt.sessionId).indexedRevision,model.calls.get),(JobState.Complete,Some(1),windows(values)))
   }}
 
-  test("discarded embedding parts make a stopped publication write its staged pieces again: resumed by a worker that groups the embedding parts otherwise, it asks its pieces from the first step although every phase was staged, and switches to the staged generation") { adapter.store(Fixtures.config()) { store =>
+  if(adapter.lastPhase) on(published*)("discarded embedding parts make a stopped publication write its staged pieces again: resumed by a worker that groups the embedding parts otherwise, it asks its pieces from the first step although every phase was staged, and switches to the staged generation") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted; val vectors=new Vectors
     val values=dense(100); val receipt=archive.ingest("a",request(values))
     refusing(store,StoreOperation.SearchEntries(0))
@@ -276,7 +282,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
   }}
 
   for(horizon <- List(ProblemRows.metadataHorizonWindows,2))
-  test(s"an incremental generation reads as a full one (metadata horizon $horizon): each append's publication asks the models for the windows from its parent's cut on only and reads, through every page of passages, spans and chunks, as a root of the same revision does, from a root and from an incremental parent, where the open passage's metadata changes and after it closed; a root republication of the last revision from the accepted work reads the same; every earlier view reads as when it was published") { adapter.store(Fixtures.config().copy(indexing=Fixtures.config().indexing.copy(metadataHorizonWindows=horizon))) { store =>
+  on(published:+StorePart.Accounts*)(s"an incremental generation reads as a full one (metadata horizon $horizon): each append's publication asks the models for the windows from its parent's cut on only and reads, through every page of passages, spans and chunks, as a root of the same revision does, from a root and from an incremental parent, where the open passage's metadata changes and after it closed; a root republication of the last revision from the accepted work reads the same; every earlier view reads as when it was published") { adapter.store(Fixtures.config().copy(indexing=Fixtures.config().indexing.copy(metadataHorizonWindows=horizon))) { store =>
     val config=store.config; val archive=store.archive; val model=new Scripted
     val revisions=List(long(150),long(260),long(300,270))
     val first=archive.ingest("a",request(revisions.head)); drain(archive,config,model)
@@ -306,7 +312,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     views.foreach((pin,read) => assertEquals(content(store,"a",first.sessionId,pin),read,s"the view of revision ${pin.revision}"))
   }}
 
-  test("the parent of a publication: none for a source's first publication, a replacement, a rebuild's run, a published generation that is retired, in an old format or without a cut; the published generation, as the next version of its lineage, for an append") { adapter.store(Fixtures.config()) { store =>
+  on(published:+StorePart.Accounts*)("the parent of a publication: none for a source's first publication, a replacement, a rebuild's run, a published generation that is retired, in an old format or without a cut; the published generation, as the next version of its lineage, for an append") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted
     def publish(values: List[Message],source: Option[SourceIdentity],revision: Int): (UUID,Option[PublicationParent]) = {
       val asked=archive.parents.size
@@ -345,7 +351,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     val continued=store.archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
     assertEquals((continued.jobId,store.archive.publicationParent(continued)),(next.jobId,None))
   }}
-  test("with incremental publication off every publication is a root") { adapter.store(Fixtures.config().copy(indexing=Fixtures.config().indexing.copy(incrementalPublication=false))) { store =>
+  on(published*)("with incremental publication off every publication is a root") { adapter.store(Fixtures.config().copy(indexing=Fixtures.config().indexing.copy(incrementalPublication=false))) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted
     val first=archive.ingest("a",request(steady(100))); drain(archive,config,model)
     archive.ingest("a",request(steady(200),Some(store.headSnapshot("a",first.sessionId).source),1)); drain(archive,config,model)
@@ -354,7 +360,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(content(store,"a",first.sessionId,view(store,first.sessionId)).chunks.size,25)
   }}
 
-  test("a claim that is no longer current publishes nothing: a publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued by the next claim of its run, and abandoned, never a view, once the job publishes as another run") { adapter.store(Fixtures.config()) { store =>
+  if(adapter.lastPhase) on(published:+StorePart.Accounts*)("a claim that is no longer current publishes nothing: a publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued by the next claim of its run, and abandoned, never a view, once the job publishes as another run") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted
     val receipt=archive.ingest("a",request(dense(120)))
     // The lease ends after the passages are staged and the last window's pieces are handed over, before the store
@@ -391,7 +397,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     absent(store,second.sessionId,ContentView(1,Some(left)))
   }}
 
-  test("an explicit rebuild's publication retires every earlier generation of the source at once, each version of a lineage: their views answer indexed-view-retired, the revisions' raw stays, and the rebuild's run asks the models for every window") { adapter.store(Fixtures.config()) { store =>
+  on(published:+StorePart.Accounts*)("an explicit rebuild's publication retires every earlier generation of the source at once, each version of a lineage: their views answer indexed-view-retired, the revisions' raw stays, and the rebuild's run asks the models for every window") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=store.archive; val model=new Scripted
     val first=archive.ingest("a",request(long(150))); drain(archive,config,model)
     val root=view(store,first.sessionId)
@@ -409,7 +415,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     }
   }}
   // From OwnerIndexingJobsTest (a publication between batches cannot restage or switch after off-on), through the ports.
-  test("a claim that its owner's indexing no longer admits publishes nothing more: off and on again between two parts, the publication writes no further part and switches nothing; the next claim of the job's run continues what it staged") { adapter.store(Fixtures.config()) { store =>
+  on(published:+StorePart.Accounts*)("a claim that its owner's indexing no longer admits publishes nothing more: off and on again between two parts, the publication writes no further part and switches nothing; the next claim of the job's run continues what it staged") { adapter.store(Fixtures.config()) { store =>
     val archive=store.archive
     val receipt=archive.ingest("a",Fixtures.snapshot())
     val old=archive.claim(Set(store.config.profile),ClaimScope.Owner("a"),300).get
@@ -440,3 +446,4 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
 }
 final class PublicationDummyTest extends PublicationContract(MemoryAdapter)
 final class PublicationPostgresTest extends PublicationContract(PostgresAdapter)
+final class PublicationClickHouseTest extends PublicationContract(chronicle.storage.clickhouse.ClickHouseAdapter)

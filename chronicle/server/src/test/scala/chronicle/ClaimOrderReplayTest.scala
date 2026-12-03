@@ -20,6 +20,10 @@ abstract class ClaimOrderReplayContract(adapter: StoreAdapter) extends munit.Fun
   import ClaimOrderFixtures.*
   // The spec's queue: 892 sources ingested and a bulk apply, then a replay of 150 ticks.
   override val munitTimeout=adapter.caseBound(5.minutes)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** The parts every case here needs: it drives a worker, whose job is claimed and published. */
+  private val worked=List(StorePart.Content,StorePart.Jobs,StorePart.Publications)
   private def ingestAll(a: SessionArchive,owner: String,count: Int): List[IngestReceipt] =
     withPool(8)(pool => (0 until count).map(_ => async(pool)(a.ingest(owner,Fixtures.snapshot()))).map(_.get).toList)
   private def fail(s: ContractStore,jobs: Iterable[UUID]): Unit = jobs.foreach(id => s.plant(id)(_.copy(state=JobState.Failed,attempts=5,error=Some("model-http"))))
@@ -41,7 +45,7 @@ abstract class ClaimOrderReplayContract(adapter: StoreAdapter) extends munit.Fun
     }
   }
 
-  test("T10 (24 Nov shape): 3 owners; a live session of 1,013 windows (406 accepted) appended every 5 ticks; 47 bulk jobs above 100 windows (8 sized) and 845 small ones; fresh arrivals every 2 ticks; L=4, bulkLanes=1: every claim is its lane's minimum, lane 0 takes sized work oldest first and is never idle with a candidate, only lane 0 runs more than 100 windows, the live heads' ages follow D3a") { store(adapter) { s =>
+  on(worked++List(StorePart.Accounts)*)("T10 (24 Nov shape): 3 owners; a live session of 1,013 windows (406 accepted) appended every 5 ticks; 47 bulk jobs above 100 windows (8 sized) and 845 small ones; fresh arrivals every 2 ticks; L=4, bulkLanes=1: every claim is its lane's minimum, lane 0 takes sized work oldest first and is never idle with a candidate, only lane 0 runs more than 100 windows, the live heads' ages follow D3a") { store(adapter) { s =>
     val a=s.archive
     val random=new scala.util.Random(24L)
     val sizes=mutable.Map.empty[UUID,Int]
@@ -129,18 +133,18 @@ abstract class ClaimOrderReplayContract(adapter: StoreAdapter) extends munit.Fun
       if(waiting) claims.filter(_.facts.exists(_.lane==bulkLane.index)).map(_.jobId) else claims.map(_.jobId).filter(bulk.contains)
     }.toList)
   }
-  test("T10 (25 Nov STARVATION), flag on: with lane 0 busy, the bulk lane serves the waiting high-id bulk jobs at its next claims, oldest first (one apply, so by session_id), while low-id sources are appended every tick") { store(adapter) { s =>
+  on(worked++List(StorePart.Accounts)*)("T10 (25 Nov STARVATION), flag on: with lane 0 busy, the bulk lane serves the waiting high-id bulk jobs at its next claims, oldest first (one apply, so by session_id), while low-id sources are appended every tick") { store(adapter) { s =>
     val (bulk,perTick)=starvation(s)
     assertEquals(perTick.take(20),bulk.map(List(_)),"the bulk lane's claim of each tick: the next bulk job")
     assert(perTick.drop(20).forall(_.size==1) && perTick.drop(20).flatten.forall(id => !bulk.contains(id)),"then it borrows fresh work")
   }}
-  test("T10 (25 Nov STARVATION), flag off: today's order serves the low-id appends at every claim; no bulk job is claimed in the run") { store(adapter,Fixtures.config()) { s =>
+  on(worked++List(StorePart.Accounts)*)("T10 (25 Nov STARVATION), flag off: today's order serves the low-id appends at every claim; no bulk job is claimed in the run") { store(adapter,Fixtures.config()) { s =>
     val (bulk,perTick)=starvation(s)
     assertEquals(perTick.flatten,Nil)
     assertEquals(bulk.map(s.queueRow(_).state).distinct,List(JobState.Queued))
   }}
 
-  test("T10 (D-c, the documented limit): two older bulk jobs alternate on the sole bulk lane — each attempt commits progress, then fails transiently and is held until the other's attempt ended — past the consecutive-failure limit, while lane 0 runs a large job and the fresh lanes take fresh work: a younger bulk job is never claimed") { store(adapter) { s =>
+  on(worked*)("T10 (D-c, the documented limit): two older bulk jobs alternate on the sole bulk lane — each attempt commits progress, then fails transiently and is held until the other's attempt ended — past the consecutive-failure limit, while lane 0 runs a large job and the fresh lanes take fresh work: a younger bulk job is never claimed") { store(adapter) { s =>
     val a=s.archive
     val b1=job(s,"a",1,true); val b2=job(s,"b",2,true); val b3=job(s,"c",3,true)
     val large=job(s,"a",0,false,Some(400))
@@ -171,3 +175,4 @@ abstract class ClaimOrderReplayContract(adapter: StoreAdapter) extends munit.Fun
 final class ClaimOrderReplayDummyTest extends ClaimOrderReplayContract(MemoryAdapter)
 /** The PostgreSQL leg; without the owned database of scripts/test-postgres.sh every case fails, as before the contract. */
 final class ClaimOrderReplayTest extends ClaimOrderReplayContract(PostgresAdapter) with ClaimOrderRequiresPostgres
+final class ClaimOrderReplayClickHouseTest extends ClaimOrderReplayContract(chronicle.storage.clickhouse.ClickHouseAdapter)
