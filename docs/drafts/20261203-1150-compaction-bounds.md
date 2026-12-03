@@ -395,14 +395,26 @@ the rule "which reserve a threshold gives on a window" move to one module withou
 layer) and by `ponygirls-subagents`. A test compares that rule with the extension's resolution of
 its managed layer over a table of windows and thresholds.
 
-**Faults.** A `settings.json` whose compaction block Pi refuses, or a defaults file that cannot be
-decoded, fails the launch with the fault's text and the file's path, before a worker process
-exists; no worker is started with other settings. A worker given settings that its Pi cannot take
-(no `compaction_settings` event, a value Pi's own check refuses) refuses to initialize.
+**Faults.** The files are read at each launch. A `settings.json` that cannot be parsed (Pi itself
+then runs on its built-in values and says so in its own interface; a launch has no such interface:
+measured, an unparsable file gives reserve 16384 and an entry in the manager's error list), a
+compaction block Pi refuses, or a defaults file that cannot be decoded fails the launch with the
+fault's text and the file's path, before a worker process exists; no worker is started with other
+settings. A worker given settings that its Pi cannot take (no `compaction_settings` event, a value
+Pi's own check refuses) refuses to initialize. The handler itself cannot fail: Pi reports a
+handler's exception or invalid result as an extension error and goes on with the worker's own
+settings, which a worker has nobody to show to.
 
 **Without a source.** The supervisor reads the parent's settings through a port. A supervisor
 built without it (the extension's tests, other users of its classes) gives nothing, and the
 worker's own settings decide as before.
+
+**Not changed, seen while designing this.** A worker's own settings manager reads
+`<workdir>/.pi/settings.json` as a trusted project file whatever the governing session's trust in
+that project is (measured with the built package: a compaction block in such a file is in force in
+the worker). What a worker is given here goes before that file for the given fields; the file's
+other settings (retry, and `summaryTokens` or `thinkingLevel` when the parent sets none) still
+apply. Passing the parent's trust decision to the worker's settings manager is a separate change.
 
 **Consequences, stated.**
 
