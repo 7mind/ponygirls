@@ -7,6 +7,7 @@ import java.time.{Clock, Instant}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
 import ponygirls.clickhouse.{Parameter, ReadLimits, ReadView, Record, SnapshotQuery, SnapshotTable}
+import scala.concurrent.duration.FiniteDuration
 
 /** The rows of a table of a unit's state, read whole however many they are: statement after statement in the order
   * of the keys, each from where the one before ended. A statement answers the longest run of rows whose keys and
@@ -15,17 +16,22 @@ import ponygirls.clickhouse.{Parameter, ReadLimits, ReadView, Record, SnapshotQu
   * ([[StorageLimits.rowBytes]]), so with that for `bytes` no statement's answer exceeds the engine's bound, whatever
   * the table holds. All of them are statements of one unit: one state, and one unit's duration (the engine ends a
   * unit's snapshot that long after its opening read, 60 s in production: a statement sent later fails
-  * `unit-too-long`). */
+  * `unit-too-long`).
+  *
+  * `within`: the time bound of each statement, which its caller states. With one, the server ends a statement that
+  * has run that long and the read fails `unit-too-long`, which the storage hands on as `DeadlineExceeded`; with
+  * None a statement has the engine's bound of every statement (20 s in production) and fails `Unavailable` after
+  * it. */
 private[clickhouse] object Paged {
   val Rows = 10000
-  def all[A](view: ReadView, table: SnapshotTable, columns: String, bytes: Long, rows: Int = Rows)(decode: Record => A): Vector[A] = {
+  def all[A](view: ReadView, table: SnapshotTable, columns: String, bytes: Long, within: Option[FiniteDuration], rows: Int = Rows)(decode: Record => A): Vector[A] = {
     val found = Vector.newBuilder[A]
     var after = ""
     var more = true
     while (more) {
       val page = view.select(SnapshotQuery(s"SELECT key, $columns, toUInt64(seen) AS seen FROM (SELECT key, $columns, sum(toInt64(length(body)) + toInt64(length(key)) + 512) OVER (ORDER BY key ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS total, " +
         s"row_number() OVER (ORDER BY key ASC) AS place, count() OVER () AS seen FROM (SELECT key, body, s1, s2, n1, n2, t1, a1, a2 FROM ${table.name} WHERE key > {after:String} ORDER BY key ASC LIMIT {most:UInt64})) " +
-        "WHERE total <= {bytes:Int64} OR place = 1 ORDER BY key ASC", List(table), List("after" -> Parameter.Text(after), "most" -> Parameter.Whole(rows.toLong), "bytes" -> Parameter.Whole(bytes)), None))(record =>
+        "WHERE total <= {bytes:Int64} OR place = 1 ORDER BY key ASC", List(table), List("after" -> Parameter.Text(after), "most" -> Parameter.Whole(rows.toLong), "bytes" -> Parameter.Whole(bytes)), within))(record =>
         (record.text("key"), decode(record), record.whole("seen")))
       found ++= page.map(_._2)
       // The table ends where a statement answers every row it saw, and saw fewer than it may see.
@@ -83,14 +89,16 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
   private def byKey(view: ReadView, kind: Kind, keys: Vector[String]): Vector[ponygirls.clickhouse.Row] =
     keys.grouped(ReadLimits.MaxKeys).toVector.flatMap(group => Reads.all(view, group.map(kind.name -> _)).rows.flatten)
   /** What a read found of the viewer: its collectors' reports, its sources with their heads, the jobs of those
-    * sources, and the revisions that the jobs and the heads are of. */
+    * sources, and the revisions that the jobs and the heads are of. `within`: the time bound of the read's own
+    * statements, the pages of the heads and of the jobs ([[Paged]]); the engine's reads (the viewer's rows, the
+    * collectors' range, the revisions' rows by key) take none and have the engine's bound of every statement. */
   private final case class Found(viewer: QueueSnapshot.Owner, reports: List[(CollectorProgressUpdate, Instant)], heads: Map[UUID, Int], jobs: Vector[StoredJob], revisions: Map[(UUID, Int), StoredRevision])
-  private def found(view: ReadView, owner: String, registered: Boolean = true): Found = {
+  private def found(view: ReadView, owner: String, registered: Boolean, within: Option[FiniteDuration]): Found = {
     val of = viewer(view, owner, registered)
     val bytes = storage.limits.rowBytes
     val reports = Collectors.of(view, owner).map(kept => kept.report -> kept.received)
-    val heads = Paged.all(view, SnapshotTable("heads", SrcBy.name, SrcBy.prefix(owner)), "n1", bytes)(record => Stored.id(SrcBy, Stored.parts(SrcBy, record.text("key"))(1)) -> record.whole("n1").toInt).toMap
-    val jobs = Paged.all(view, SnapshotTable("jobs", JobBy.name, JobBy.prefix(owner)), "body", bytes)(record => JobRows.value(JobBy, record.text("body"))).filter(job => heads.contains(job.source))
+    val heads = Paged.all(view, SnapshotTable("heads", SrcBy.name, SrcBy.prefix(owner)), "n1", bytes, within)(record => Stored.id(SrcBy, Stored.parts(SrcBy, record.text("key"))(1)) -> record.whole("n1").toInt).toMap
+    val jobs = Paged.all(view, SnapshotTable("jobs", JobBy.name, JobBy.prefix(owner)), "body", bytes, within)(record => JobRows.value(JobBy, record.text("body"))).filter(job => heads.contains(job.source))
     val wanted = (jobs.map(job => job.source -> job.revision) ++ heads.toVector).distinct
     val revisions = byKey(view, Rev, wanted.map((source, revision) => RevRow.key(source, revision))).map(RevRow.value).map(revision => (revision.source, revision.revision) -> revision).toMap
     Found(of, reports, heads, jobs, revisions)
@@ -117,11 +125,14 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
     ActivityRows(collectors.toList, jobs, read.reports)
   }
   /** What the job list and the collectors' union are made of, for the hints of an expression ([[ClickHouseExpressionHints]]):
-    * of an enabled owner whatever its target profile, as PostgreSQL's hints read their corpus. */
-  private[clickhouse] def read(owner: String, now: Instant): ActivityRows = corpus(storage.reading(found(_, owner, registered = false)), now)
-  /** The ordinary reads: only of an owner whose target profile this deployment executes. */
+    * of an enabled owner whatever its target profile, as PostgreSQL's hints read their corpus. `within`: the time
+    * bound of a hint's own statements ([[found]]). */
+  private[clickhouse] def read(owner: String, now: Instant, within: FiniteDuration): ActivityRows = corpus(storage.reading(found(_, owner, registered = false, Some(within))), now)
+  /** The ordinary reads: only of an owner whose target profile this deployment executes. Activity's own statements
+    * have no bound of their own, as PostgreSQL's Activity gives its statements none: the engine's bound of every
+    * statement ends one, and the unit's duration the read. */
   protected def rows(owner: String, now: Instant): ActivityRows = {
-    val read = storage.reading(found(_, owner))
+    val read = storage.reading(found(_, owner, registered = true, None))
     catalog.resolve(read.viewer.profile)
     corpus(read, now)
   }
@@ -137,7 +148,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
     val targets = Users.rest(view, TargetRow.kind, view.range(TargetRow.kind.page()(None, Users.PageRows))).map(TargetRow.value).toMap
     val owners = Users.all(view).flatMap(user => targets.get(user.id).map(target => user.id -> QueueSnapshot.Owner(user.id, user.enabled, target.profile, target.epoch, indexing.allowed, indexing.epoch))).toMap
     val own = read.jobs.map(_.id).toSet
-    val unfinished = Paged.all(view, SnapshotTable("q", JobQ.name, ""), "n1", bytes)(record => Stored.id(JobQ, record.text("key"))).filterNot(own)
+    val unfinished = Paged.all(view, SnapshotTable("q", JobQ.name, ""), "n1", bytes, None)(record => Stored.id(JobQ, record.text("key"))).filterNot(own)
     val others = byKey(view, Job, unfinished.map(id => Job.key(id))).map(row => JobRows.value(Job, row.body)).filter(_.unfinished)
     val sources = byKey(view, Src, others.map(_.source).distinct.map(source => Src.key(source))).map(SrcRow.value).map(source => source.id -> source).toMap
     QueueSnapshot(at, read.jobs.toList.map(job => QueueSnapshot.Row(job.ruled, read.viewer.id, read.heads(job.source), false)) ++
@@ -148,7 +159,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
     * lease flags, the reasons, the candidates and the ranks are all judged. */
   private def claimReading(owner: String): (Found, MemoryActivityQueue, Instant) = {
     val now = clock.instant().truncatedTo(ChronoUnit.MICROS)
-    val (read, snapshot) = storage.reading { view => val read = found(view, owner); read -> queue(view, read, now) }
+    val (read, snapshot) = storage.reading { view => val read = found(view, owner, registered = true, None); read -> queue(view, read, now) }
     (read, new MemoryActivityQueue(snapshot, read.viewer, catalog.knownProfiles, order, now), now)
   }
   def claimOrderSummary(user: UserInfo): ActivityClaimOrderSummaryResult = {

@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Clock, Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import ponygirls.clickhouse.{ReadLimits, ReadView, SnapshotTable}
+import scala.concurrent.duration.FiniteDuration
 
 /** `ExpressionHintStore` on the ClickHouse storage (slice A4a of the design): the values of a field that a reader may
   * be offered. The store keeps no rows for them: a read is one unit that only reads, and its values are those of the
@@ -24,9 +25,20 @@ import ponygirls.clickhouse.{ReadLimits, ReadView, SnapshotTable}
   * A value is a candidate when its fold begins with the fold of the prefix; candidates are distinct as they are
   * stored; those of 1 to `ExpressionHintBounds.literalBytes` bytes are returned, by their folds and then by
   * themselves, both in the order of their code points, the first `limit`; `truncated` tells that a candidate was left
-  * out for its size (the port's sentence). `clock`: the instant a read observes at. */
+  * out for its size (the port's sentence). `clock`: the instant a read observes at.
+  *
+  * '''A hint's own statements end after 5 seconds''' ([[statement]]: the bound of an admitted read's statement,
+  * `StorageLimits.admittedStatement`), whatever else bounds the read, as PostgreSQL's hint store ends each of its
+  * statements (`statement_timeout`, `PostgresExpressionHintStore.statementMillis`). They are the pages of the
+  * reader's heads and of its jobs ([[Paged]]). One that the server ended fails the read `DeadlineExceeded` (the
+  * engine's `unit-too-long`), the class that PostgreSQL's cancelled statement has. The engine's reads of the same
+  * unit keep the engine's bound of every statement (20 s in production, then `Unavailable`): the reader's row, the
+  * collectors' range and the revisions' rows by key. The engine gives `get`, `range` and `getAll` no bound of their
+  * own, only a statement of the storage's (`SnapshotQuery.within`). */
 final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseStorage, activity: ClickHouseActivity, clock: Clock) extends ExpressionHintStore {
   import ChronicleKinds.{Rev, SrcBy, User}
+  /** After how long the server ends a statement of a hint's own. */
+  private def statement: FiniteDuration = storage.limits.admittedStatement
   private val received = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSSSS'Z'").withZone(ZoneOffset.UTC)
   /** What a description offers of `field`. */
   private def described(owner: String, metadata: Metadata, source: SourceIdentity, last: Option[String], field: HintField): List[String] = field match {
@@ -42,7 +54,7 @@ final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseSt
   }
   /** The heads of the reader's sources, each with its head revision's description and latest time, in the unit `view`. */
   private def heads(view: ReadView, reader: String): List[(Metadata, SourceIdentity, Option[String])] = {
-    val found = Paged.all(view, SnapshotTable("heads", SrcBy.name, SrcBy.prefix(reader)), "n1", storage.limits.rowBytes)(record => RevRow.key(Stored.id(SrcBy, Stored.parts(SrcBy, record.text("key"))(1)), record.whole("n1").toInt))
+    val found = Paged.all(view, SnapshotTable("heads", SrcBy.name, SrcBy.prefix(reader)), "n1", storage.limits.rowBytes, Some(statement))(record => RevRow.key(Stored.id(SrcBy, Stored.parts(SrcBy, record.text("key"))(1)), record.whole("n1").toInt))
     found.grouped(ReadLimits.MaxKeys).toList.flatMap(group => Reads.all(view, group.map(Rev.name -> _)).rows.flatten).map(RevRow.value).map { revision =>
       val request = revision.request
       (request.metadata, request.source, revision.messageTime.orElse(ArchiveProjection.parsedTime(request.metadata.endedAt).map(_.toString)).orElse(ArchiveProjection.parsedTime(request.metadata.startedAt).map(_.toString)))
@@ -58,14 +70,14 @@ final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseSt
       case Some(selected) => target match {
         case _: ExpressionHintTarget.Archive => storage.reading { view => enabled(view); heads(view, reader) }.flatMap((metadata, source, last) => described(reader, metadata, source, last, selected))
         case _: ExpressionHintTarget.ActivityCollectors =>
-          val rows = activity.read(reader, now)
+          val rows = activity.read(reader, now, statement)
           selected match {
             case HintField.Collector => rows.reports.map(_._1.collectorId) ++ rows.heads.map(_._2)
             case HintField.After | HintField.Before => rows.reports.map(report => received.format(report._2))
             case _ => throw DomainError("internal", "unsupported collector hint field")
           }
         case ExpressionHintTarget.ActivityJobs(scope, collector) =>
-          activity.read(reader, now).jobs.filter { job =>
+          activity.read(reader, now, statement).jobs.filter { job =>
             val current = job.classification == ActivityJobClass.Current
             (scope == ActivityJobScope.All || ((scope == ActivityJobScope.Current) == current)) && collector.forall(_ == job.collectorId)
           }.flatMap { job => selected match {

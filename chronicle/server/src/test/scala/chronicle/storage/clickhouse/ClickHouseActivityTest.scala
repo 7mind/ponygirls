@@ -194,6 +194,38 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
       () => hints.read("nobody", jobs(ActivityJobScope.All), Some(HintField.Reason), "", 20)).foreach(read => assertEquals(intercept[DomainError](read()).code, "unauthorized"))
   }}
 
+  test("a hint's own statements end after 5 seconds, whatever else bounds the read: the pages of rows of a hint's read travel with the bound of an admitted read's statement and the engine's reads of it with the engine's 20 seconds, where the pages of an Activity read have no bound of their own; a hint whose page the server ended at its bound fails `DeadlineExceeded`, as PostgreSQL's hint store fails by its cancelled statement, and an Activity read whose page the server ended fails `Unavailable`") { ClickHouseFixture { fixture =>
+    val (storage, wire) = measured(fixture, fixture.limits)
+    assertEquals(fixture.limits.admittedStatement, 5.seconds)
+    val clock = Clock.fixed(Instant.parse("2026-10-26T12:00:00Z"), ZoneOffset.UTC)
+    val index = activity(storage, clock)
+    val hints = new ClickHouseExpressionHints(storage, index, clock)
+    (0 until 2).foreach(_ => storage.ingest("a", Fixtures.snapshot()))
+    val (engines, own, page) = (BigDecimal(20), BigDecimal(5), "statement: a page of rows")
+    def bounds(what: String, expected: List[(String, BigDecimal)])(read: => Any): Unit = {
+      val sent = statements(wire)(read)
+      println(s"chronicle-clickhouse cost: $what: ${sent.map(statement => s"${statement.name} under ${statement.bound} s").mkString(", ")}")
+      assertEquals(sent.map(statement => statement.name -> statement.bound), expected, what)
+    }
+    val archive: () => Any = () => hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Project), "", 20)
+    val listed: () => Any = () => hints.read("a", ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), Some(HintField.Reason), "", 20)
+    val reported: () => Any = () => hints.read("a", ExpressionHintTarget.ActivityCollectors(), Some(HintField.Collector), "", 20)
+    val list: () => Any = () => index.jobs("a", jobs(10))
+    bounds("ExpressionHintStore.read, a field of the archive", List("opening read" -> engines, "key of ch.user" -> engines, page -> own, "several reads" -> engines))(archive())
+    val ofActivity = List("opening read" -> engines, "several reads" -> engines, "range of ch.collector" -> engines, page -> own, page -> own, "several reads" -> engines)
+    bounds("ExpressionHintStore.read, a field of the job list", ofActivity)(listed())
+    bounds("ExpressionHintStore.read, the collectors", ofActivity)(reported())
+    // The same pages in an Activity read have the engine's bound, as every statement that states none.
+    bounds("ActivityIndex.jobs", List("opening read" -> engines, "several reads" -> engines, "key of ch.profile" -> engines, "range of ch.collector" -> engines, page -> engines, page -> engines, "several reads" -> engines))(list())
+    // A page that the server ended: at a hint's own bound the read has run too long; at the engine's the store is unavailable.
+    List("a field of the archive" -> archive, "a field of the job list" -> listed, "the collectors" -> reported).foreach { (what, read) =>
+      wire.ending = Some(page)
+      assertEquals((tried(read()), wire.ending), (Left(StorageFailureClass.DeadlineExceeded), None), what)
+    }
+    wire.ending = Some(page)
+    assertEquals((tried(list()), wire.ending), (Left(StorageFailureClass.Unavailable), None), "an Activity read")
+  }}
+
   test("the claim-order reads answer for an owner whose target is a profile that the store has registered and this deployment does not execute: over a storage of a rotated configuration on the same database, which no start of its own prepared, the owner's jobs read ProfileNotRun without a rank and the queue counts them, and the job list and the summary are refused `unavailable`; a target whose profile no start registered is `unavailable` to every read") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     val planted = Set(storage.ingest("a", Fixtures.snapshot()).jobId, storage.ingest("a", Fixtures.snapshot()).jobId)
