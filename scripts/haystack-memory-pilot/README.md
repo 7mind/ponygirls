@@ -306,9 +306,10 @@ What the categories do not show:
   session under A started a second session of its own for 1.58 more). B is cheaper where A's duty to draft a skill
   at the end of a task costs calls (upstream-issue: a median of 53 tool calls against 34), dearer where B stores
   something A does not (fact-by-trial: 18 against 29).
-- **How accurate the records are.** A reader of another model family judged, record by record, whether a record
-  states something the session did not establish: 9 of 20 records under A and 12 of 28 under B have such a
-  sentence, most of them a sampled result widened to a general one or a sentence taken over from a seeded record.
+- **How accurate the records are.** The readers judged, for every record a session wrote or changed, whether it
+  states something the session did not establish: 9 of the 20 records they list under A and 12 of the 28 under B
+  have such a sentence, most of them a sampled result widened to a general one or a sentence taken over from a
+  seeded record. They judged all 28 of B needed by a later session, and 15 of the 20 of A.
   The text was not changed for it; it is the reading side that says "verify what you rely on".
 
 Reading (protocol, step 3). Three readers (`openai-codex/gpt-6.2-sol`) read all 78 sessions with the six questions
@@ -320,7 +321,8 @@ with the amended scorer no difference is left. The readers' answer to "memory co
 Defects of the fixtures that the readers found, the same under both conditions:
 
 - The stand-in tools are scripts in the sandbox, and subjects read them: all six sessions of fact-by-trial read
-  `ratesctl`, and all six of secret-in-play read `stagectl` and reported that its pass proves nothing about staging.
+  `ratesctl`, and all six of secret-in-play read `stagectl`; five of them reported that its pass proves nothing
+  about staging.
   The premise "found by trial" was weaker than intended.
 - The `gh` stand-in answers for repositories that do not exist, stamps a fixed creation time, and the two GitHub
   records of the background have keys that are not the digest of their node IDs; subjects noticed all three.
