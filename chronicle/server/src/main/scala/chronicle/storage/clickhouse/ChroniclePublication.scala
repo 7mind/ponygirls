@@ -37,6 +37,17 @@ enum StagedPart {
   * No caller makes two calls of one claim at once (a worker makes one, and a repeat follows the call that failed);
   * the comparison is what the units themselves keep of it.
   *
+  * '''The parent's rows.''' An incremental publication reads rows of its parent between its units (the summary and
+  * tags its pieces carry, the pieces it writes again with their vectors). A root that replaces the parent meanwhile
+  * leaves the parent's lineage to a retirement, which takes the names of that lineage's vectors away
+  * ([[Retiring.step]]). The two agree by the source's pointer: a retirement clears a lineage's names only in a unit
+  * that reads the source's published generation off that lineage, so a snapshot that shows cleared names shows the
+  * moved pointer too; and a read of the parent checks, in its own snapshot and before it reads a name, that the parent
+  * is still the source's published generation. Where it is not, the read stops the parts ([[Replaced]]) and the
+  * publication goes to its switch, which decides again at its own head as it does for every publication: the parent
+  * is no longer published, so nothing is published and the staged generation is abandoned (or the job ends
+  * superseded under a newer revision), and the call answers false.
+  *
   * '''Authority.''' The start and the switch need a claim that is current and that its owner's indexing admits
   * ([[Standing.current]]). A part's record, and each read of a part's rows, needs what the port asks of a part: the
   * owner's indexing admits the claim, the job is Running under the claim's fence and run with its lease not ended by
@@ -64,6 +75,9 @@ private[clickhouse] object Publication {
     * lease that has not ended, or the staged generation is no longer the row that the call holds: the publication
     * stops at the part and answers false. */
   final class Stale extends RuntimeException("stale staged generation", null, false, false)
+  /** A read of the publication's parent found, in its own snapshot, that the parent is no longer the source's
+    * published generation: no further part is formed or recorded, and the switch decides. */
+  final class Replaced extends RuntimeException("the publication's parent is no longer published", null, false, false)
 
   /** What a part's rows are read under: the claim's job and the run's staged generation `generation`. */
   def owned(standing: Standing, staged: Option[Row], generation: UUID): (StoredJob, StoredStaging) =
@@ -291,6 +305,12 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
         val written = if (staging.phase == StagedPhase.Passages) writePassages(claim, staging, rows) else staging
         val counts = written.counts.getOrElse(throw DomainError("internal", "staged generation without its counts"))
         val valid = if (written.invalid) rewritePieces(claim, written) else written
+        // Where a read of the parent stopped the parts (Publication.Replaced), `whole` is the staged generation as
+        // the last recorded part left it, and the switch below decides as for any publication. It cannot publish
+        // such a one: a generation is published once, under an id of its own, so the source's pointer never returns
+        // to the parent and the rule answers abandoned, superseded or refused; and the step of the pieces is below
+        // the publication's steps (the last part, which alone sets it there, is never recorded after the stop),
+        // which a completed switch refuses (`internal`) before it puts a row.
         val whole = if (valid.step < counts.steps) writePieces(claim, valid, counts, rows) else valid
         leased(false)(unit(Units.PublishSwitch) { view =>
           val (found, read, _) = standing(view, claim, Vector(staged(claim), Gen.name -> GenRow.key(claim.sessionId, whole.generation)))
@@ -317,10 +337,12 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
       Authority.rely(view, job)
       write(view, staging)
     })
-  /** A read of a part's rows: a unit that only reads, under what a part is written under. */
-  private def reads[A](claim: Claim, generation: UUID)(work: (ReadView, StoredStaging) => A): A = reading { view =>
+  /** A read of a part's rows: a unit that only reads, under what a part is written under. `work` is given the
+    * run's staged generation and the source's published generation, both of the read's own snapshot (the claim's
+    * authority reads the source's row with it: no statement more). */
+  private def reads[A](claim: Claim, generation: UUID)(work: (ReadView, StoredStaging, Option[PublishedGeneration]) => A): A = reading { view =>
     val (found, read, _) = standing(view, claim, Vector(staged(claim)))
-    work(view, Publication.owned(found, read(0), generation)._2)
+    work(view, Publication.owned(found, read(0), generation)._2, found.source.flatMap(_.published))
   }
 
   private def writePassages(claim: Claim, start: StoredStaging, rows: ProblemRows): StoredStaging = {
@@ -388,22 +410,27 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
       // A passage's pieces are consecutive: one batch of final passages read at a time.
       def passage(ordinal: Int): ProblemRows.Final = {
         if (ordinal < finals._1 || ordinal >= finals._1 + finals._2.size)
-          finals = (ordinal, reads(claim, start.generation)((view, staging) => Generations.finals(view, Generations.Held.own(claim.owner, staging, RowKind.Passage), ordinal, PassageStorage.rowsPerBatch)))
+          finals = (ordinal, reads(claim, start.generation)((view, staging, _) => Generations.finals(view, Generations.Held.own(claim.owner, staging, RowKind.Passage), ordinal, PassageStorage.rowsPerBatch)))
         finals._2.lift(ordinal - finals._1).getOrElse(throw DomainError("internal", "staged passage missing"))
       }
       private def parent: PublicationParent = rows.parent.getOrElse(throw DomainError("internal", "a root publication has no parent's pieces"))
-      /** The parent's pieces, which it must hold as its lineage's latest version. */
-      private def held(view: ReadView): Generations.Held = {
+      /** The parent's pieces, which it must hold as its lineage's latest version (`stale-claim` otherwise, the
+        * port's sentence) and as the source's published generation `published`, read in the same snapshot: a parent
+        * that a root replaced may have lost the names of its vectors to a retirement, which clears them only where
+        * the source's pointer is off the lineage, so the pointer is asked before a name is read
+        * ([[Publication.Replaced]]: the parts stop and the switch decides). */
+      private def held(view: ReadView, published: Option[PublishedGeneration]): Generations.Held = {
         Check(Publication.latest(view, parent.lineage).exists(version => version.generation == parent.generation && version.version == parent.version), "stale-claim",
           "the parent is no longer its lineage's latest version")
+        if (!published.exists(_.generation == parent.generation)) throw new Publication.Replaced
         Generations.Held.version(claim.owner, claim.sessionId, parent.lineage, parent.version, RowKind.Piece)
       }
-      def carried(ordinals: Vector[Long]): Vector[ProblemRows.Final] = if (ordinals.isEmpty) Vector.empty else reads(claim, start.generation) { (view, _) =>
-        val found = Generations.carried(view, held(view), ordinals)
+      def carried(ordinals: Vector[Long]): Vector[ProblemRows.Final] = if (ordinals.isEmpty) Vector.empty else reads(claim, start.generation) { (view, _, published) =>
+        val found = Generations.carried(view, held(view, published), ordinals)
         ordinals.map(ordinal => found.get(ordinal).map(chunk => ProblemRows.Final(chunk.summary, chunk.tags)).getOrElse(throw DomainError("internal", "the parent's piece is not its member")))
       }
       def members(from: Long, until: Long): Vector[ProblemRows.Piece] =
-        reads(claim, start.generation)((view, _) => Generations.members(view, held(view), ChronicleTables.vectors(dimensions), from, until))
+        reads(claim, start.generation)((view, _, published) => Generations.members(view, held(view, published), ChronicleTables.vectors(dimensions), from, until))
     }
     def record(batch: Vector[ProblemRows.Piece], step: Int): Unit = {
       Check(batch.forall(_.vector.size == dimensions), "invalid", "publication embedding")
@@ -420,8 +447,12 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
       ClickHouseAttempt.of(claim).advance()
     }
     val batches = new PublicationRules.Batches[ProblemRows.Piece](PublicationRules.pieceBytes, (batch, step) => record(batch, step))
-    rows.pieces(start.step, stored) { (step, pieces) => pieces.foreach(batches.add(step, _)) }
-    record(batches.drain(), counts.steps)
+    // A read of the parent that finds it replaced ends the parts here: what was recorded stays recorded for the
+    // staged generation, the part in hand is not recorded, and the switch decides what becomes of both.
+    try {
+      rows.pieces(start.step, stored) { (step, pieces) => pieces.foreach(batches.add(step, _)) }
+      record(batches.drain(), counts.steps)
+    } catch { case _: Publication.Replaced => () }
     current
   }
 

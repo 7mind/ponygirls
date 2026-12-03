@@ -53,6 +53,9 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int) {
         rows.foreach(row => view.delete(Batch.name, row.key))
         ranges.map(_.size).sum > rows.size || ranges.exists(_.size == bound)
       case _ =>
+        // The names of a lineage's vectors go only in a unit that reads the source's published generation off that
+        // lineage. So a snapshot that shows them gone shows the moved pointer, which a publication's read of its
+        // parent asks before it reads a name (Publication, "The parent's rows").
         val published = view.get(Src.name, Src.key(entry.source)).map(SrcRow.value).flatMap(_.published).exists(_.lineage == entry.id)
         val named = if (published) Vector.empty else vectors(view, entry.id)
         named.foreach(batch => view.put(BatchRow.row(batch.copy(second = ""))))
