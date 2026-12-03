@@ -59,7 +59,7 @@ final class ClickHouseAccountStorage(engine: ClickHouseEngine, clock: Clock, his
   def checked[S <: AccountSnapshot[S]](check: (WriteView, S) => Unit): DeclaredInstallation[S] = DeclaredInstallation.Own(s =>
     engine.write { view =>
       val rows = new UnitRows(view, Some(view))
-      ClickHouseAccounts.store(rows, clock, history(view, _), rules, effects(view)).installChecked(s.imperative, s.declared, s.users, None)(check(view, s))
+      ClickHouseAccounts.store(rows, clock, history(view, _), rules, effects(view)).installChecked(s.imperative.isDefined, s.declared, s.users, None)(check(view, s))
       rows.verify()
     })
 }
