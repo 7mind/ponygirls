@@ -322,7 +322,9 @@ export function validateGateDecision(
     return { ok: true, findings: list as GateFinding[] };
   };
   if (d["decision"] === "approve") {
-    if (d["blockers"] !== undefined) return { ok: false, error: err("GATE_PROTOCOL_ERROR", "approve must not carry blockers") };
+    // An empty list of blockers says what the absent key says; the recorded approval has no such key either way.
+    const blockers = d["blockers"];
+    if (blockers !== undefined && !(Array.isArray(blockers) && blockers.length === 0)) return { ok: false, error: err("GATE_PROTOCOL_ERROR", "approve must not carry blockers") };
     const advisories = checkFindings(d["advisories"] ?? [], "advisories");
     if (!advisories.ok) return advisories;
     return { ok: true, decision: { schemaVersion: 1, candidateId: assignedCandidateId, decision: "approve", advisories: advisories.findings } };

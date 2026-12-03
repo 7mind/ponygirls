@@ -808,7 +808,10 @@ for the entire panel, then combines findings in reviewer declaration order
 (with reviewer attribution, including overlapping finding IDs). Every reviewer
 must approve for a gate to pass; any execution/protocol error produces
 `gate_error`, otherwise any blocked verdict produces `gate_blocked`, otherwise
-any revision request triggers one combined repair. The round limit counts
+any revision request triggers one combined repair. An approval may omit
+`blockers` or send an empty list (it is recorded without the key either way);
+an approval with a non-empty list, or with `blockers` that is not a list, is a
+protocol error (`approve must not carry blockers`). The round limit counts
 **candidates**, not individual reviewers. Checks run once before the panel and
 are rechecked once on unanimous approval.
 
