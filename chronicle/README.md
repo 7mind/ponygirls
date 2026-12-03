@@ -353,6 +353,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     more, which answers a number, and refused beyond a hundred. The count and the row are of one head: between two
     engines the second of two reports that would each make an owner's hundredth collector is refused for the other
     writer and, made again, finds a hundred. No other unit writes the row; Activity reads it in the unit of its read.
+    An owner's collectors are answered in the order of their ids' bytes, as PostgreSQL's `ORDER BY collector_id`
+    answers them under the C collation: the rows are put in that order in the process, because the order of their
+    keys is another one for an id that holds a `/` or a `%` or is empty (a key writes those escaped; the port's
+    caller admits none of them in an id).
   - **`ActivityIndex`** (`ClickHouseActivity`). Activity keeps no rows of its own on this store: a read is one unit
     that only reads, of one state, over rows that the units of what it shows write already. An owner's collectors
     (`ch.collector`: the unit of a newer report); its sources with their heads (`ch.srcby`: the ingest that makes a
