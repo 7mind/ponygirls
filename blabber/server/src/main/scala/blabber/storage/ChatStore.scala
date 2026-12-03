@@ -221,6 +221,10 @@ object SearchSource {
     val seqDigits = (0 until SeqWidth).foldLeft((List.empty[Char], seq.toLong)) { case ((out, rest), _) => (Digits((rest % Base).toInt) :: out, rest / Base) }._1
     roomDigits + Digits(0).toString * (RoomWidth - room.length) + seqDigits.mkString
   }
+  /** The beginning of the id of every source of the room's messages, and of no other room's: the room's digits with
+    * their padding, [[RoomWidth]] bytes, which are whole groups of three. A search gives the prefixes of the rooms it
+    * covers as a hint of where its scope lies (`ponygirls.retrieval.RetrievalQuery.under`). */
+  def prefix(room: String): String = id(room, 0).take(RoomWidth)
   /** The room and sequence of a source id this store wrote. */
   def parse(id: String): (String, Int) = {
     if (id.length != Length) invalid
