@@ -416,31 +416,31 @@ on a shared host whose 1-minute load was 33 to 37: they show the order and no mo
 | `messages`, a page of 100 (112 KiB) of the default view; of a pinned view | 2; 1, reading | 6: the opening read, the source, the extent of the view's revision, the costs, the values, the last step; 5 for a view without a generation, which has no last step | 97 ms; 193 ms (load 57) |
 | `locateMessage` | 1, reading | 4: the opening read, the source, the extent of the view's revision, one statement over the revision's message ids | 39 ms (load 57) |
 | `statuses`; admitted | 2, reading | 4: the opening read, the reader and the indexing epoch, the count and the page in one statement, the last step; 5 (the costs first, then the jobs) | 32 ms; 43 ms |
-| `claim`, `claimInLane`: a poll that finds no job | 1, reading; **no block** | 3: the opening read, the users and their targets (two keys for one owner), the claim's statement over the queue's index | 127 ms |
-| `claim`: a job taken | 1 reading, 1 writing | 11: the poll's 3, the rows of the selected jobs and of their sources, the claimed revision's row; then the unit: its opening read, the same 3 reads at its own head, the block of 4 rows (the job under its three keys and its row of the queue), its read-back | 244 ms |
-| `claim`: an older revision's job ended superseded first | 1 reading, 2 writing | 18: 4; a unit of 7 (one statement more for the windows' rows of a job that kept a part); the take's unit of 7 (with the revision's row, which the read did not know to fetch) | 265 ms |
-| `renew`, `progress`, `defer`, `fail`, `holdTransient`, `holdProvider` | 1, writing | 4: the opening read, the claim's authority (the job, the source, the user, the target) in one statement, the block of 4 rows, its read-back; 2 where the claim is no longer current | 63 ms (`renew`) |
-| `authorizeModelDispatch`; `windowWork` or `checkpoint` on a miss | 1, reading | 2: the opening read, the authority with the rows at the key's coordinates | 28 ms |
+| `claim`, `claimInLane`: a poll that finds no job | 1, reading; **no block** | 3: the opening read, the users and their targets (two keys for one owner), the claim's statement over the queue's index | 123 ms |
+| `claim`: a job taken | 1 reading, 1 writing | 11: the poll's 3, the rows of the selected jobs and of their sources, the claimed revision's row; then the unit: its opening read, the same 3 reads at its own head, the block of 4 rows (the job under its three keys and its row of the queue), its read-back | 256 ms |
+| `claim`: an older revision's job ended superseded first | 1 reading, 2 writing | 18: 4; a unit of 7 (one statement more for the windows' rows of a job that kept a part); the take's unit of 7 (with the revision's row, which the read did not know to fetch) | 335 ms |
+| `renew`, `progress`, `defer`, `fail`, `holdTransient`, `holdProvider` | 1, writing | 4: the opening read, the claim's authority (the job, the source, the user, the target) in one statement, the block of 4 rows, its read-back; 2 where the claim is no longer current | 65 ms (`renew`) |
+| `authorizeModelDispatch`; `windowWork` or `checkpoint` on a miss | 1, reading | 2: the opening read, the authority with the rows at the key's coordinates | 26 ms |
 | `checkpoint`, `windowWork`: the run's own work read | 1, reading | 3: the 2, the value from its stage (4 through a reference: the checkpoint it names) | 37 ms |
-| `reserveAnnotation`, `rejectAnnotation`, `discardPartial` | 1, writing | 4: the authority with the window's ledger and its row of kept parts in one statement; the block of 1 row | 70 ms |
-| `checkpoint` (write); `acceptAnnotation` | 1, writing | 5: the staged `INSERT` of the value, then 4; the block is the checkpoint and its content hash's row, and with an acceptance the ledger's row | 69 ms; 61 ms |
-| `checkpoint` (write) of an embedding part, 16 pieces of 1 024 dimensions (190 KiB of text) | 1, writing | 5 | 72 ms |
-| `continueAnnotation` | 1, writing | 5; the block is the ledger's row and the window's row, and with a job's first kept parts the job's 4 rows | 79 ms |
-| `loadPartial`, a partial found | 1, reading | 3: the 2, the kept parts from their stage | 43 ms |
-| `windowWork` that takes another run's work by reference | 1 reading, 1 writing | 9: 4 (the authority with the content hash's rows, the checkpoint the newest names, its value); a unit of 5 that decides again (the value is not read twice) and puts the reference | 88 ms |
-| `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 8: 2 and each part's value, held to its hash outside the writers' queue; a unit of 4 | 113 ms |
+| `reserveAnnotation`, `rejectAnnotation`, `discardPartial` | 1, writing | 4: the authority with the window's ledger and its row of kept parts in one statement; the block of 1 row | 54 ms |
+| `checkpoint` (write); `acceptAnnotation` | 1, writing | 5: the staged `INSERT` of the value, then 4; the block is the checkpoint and its content hash's row, and with an acceptance the ledger's row | 92 ms; 59 ms |
+| `checkpoint` (write) of an embedding part, 16 pieces of 1 024 dimensions (190 KiB of text) | 1, writing | 5 | 88 ms |
+| `continueAnnotation` | 1, writing | 5; the block is the ledger's row and the window's row, and with a job's first kept parts the job's 4 rows | 68 ms |
+| `loadPartial`, a partial found | 1, reading | 3: the 2, the kept parts from their stage | 45 ms |
+| `windowWork` that takes another run's work by reference | 1 reading, 1 writing | 9: 4 (the authority with the content hash's rows, the checkpoint the newest names, its value); a unit of 5 that decides again (the value is not read twice) and puts the reference | 109 ms |
+| `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 8: 2 and each part's value, held to its hash outside the writers' queue; a unit of 4 | 107 ms |
 | a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 24: 3 × 2, 4 × 4, 2 staged values; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
 
 **What one queue carries.** The units of a claimed job, one after another on one engine (`ClickHouseJobCostsTest`,
-24 of each on the suites' owned server; the host's 1-minute load 37 to 48 during the run; median, and the 90th
-percentile in brackets): a poll that finds no job 56 ms (86); a claim that takes a job 213 ms (266), of
-which its unit is 6 of the 11 statements; a renewal 57 ms (70); a progress report 58 ms (72); a reservation
-72 ms (114); an accepted annotation of one window, with its staged value, 94 ms (135); an accepted embedding
-part 92 ms (114). So one queue carried 4.7 claims, 10.6 acceptances or 17.5 renewals a second one after
+24 of each on the suites' owned server; the host's 1-minute load 71 to 96 during the run; median, and the 90th
+percentile in brackets): a poll that finds no job 61 ms (69); a claim that takes a job 176 ms (197), of
+which its unit is 6 of the 11 statements; a renewal 36 ms (49); a progress report 43 ms (55); a reservation
+43 ms (53); an accepted annotation of one window, with its staged value, 56 ms (87); an accepted embedding
+part 59 ms (67). So one queue carried 5.7 claims, 17.9 acceptances or 27.8 renewals a second one after
 another, where the design measured 6 to 12 of its shapes of these units (its 4.3: a renewal 83 ms, an accepted
 annotation 122 ms, a claim 161 ms, each row by a statement of its own): the authority is one statement here.
-Renewals from several workers at once, each of a claim of its own, for 5 seconds: 18.2 a second from one worker,
-19.6 from 4, 18.4 from 8, 15.0 from 16: the writers' queue runs them one at a time, and more workers add
+Renewals from several workers at once, each of a claim of its own, for 5 seconds: 25.2 a second from one worker,
+23.6 from 4, 22.8 from 8, 26.4 from 16: the writers' queue runs them one at a time, and more workers add
 nothing but what the one's own pauses left. An idle lane's poll is no unit of that queue. These are times of a
 shared host under load; they show the order and no more.
 
