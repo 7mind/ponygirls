@@ -130,7 +130,7 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   def producerSessions(reader: String,producerSessionId: String,readBudget: ReadBudget): List[ProducerSession] = {
     SessionScopePolicy.validateProducerId(producerSessionId)
     val names=synchronized(SessionScopePolicy.named(reader,carrying(reading(reader),producerSessionId)).sortBy(_.id.toString))
-    SessionScopePolicy.bounded(names.size)
+    SessionScopePolicy.lookupBounded(names.size)
     names
   }
   def search(reader: String,q: SearchQuery,scope: SessionScope,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = read(reader) { state =>

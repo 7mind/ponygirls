@@ -224,21 +224,23 @@ object SearchPolicy {
 private[chronicle] object ProducerSessionRows {
   /** By each of `ids` that names a session, the sessions it names for `reader` ([[SessionScopePolicy.named]]): of the
     * sessions the reader may read whose source carries it, the reader's own or, when the reader owns none of that id,
-    * all of them. At most [[SessionScopePolicy.resolutionRows]] rows are selected; more than
-    * [[SessionScopePolicy.maximumSessions]] sessions named are refused `invalid`, never cut. (`visible`: the
-    * archive's predicate of visibility over `ch_sources s`, with its three arguments), each as its head revision
-    * describes it. The identity of a source is the same in every revision; the head's row is read. No index holds the
+    * all of them (`visible`: the archive's predicate of visibility over `ch_sources s`, with its three arguments),
+    * each as its head revision describes it. At most [[SessionScopePolicy.resolutionRows]] rows are selected; more
+    * than [[SessionScopePolicy.maximumSessions]] sessions named are refused `invalid`, never cut, by `bounded`, which
+    * is given the count of the rows: [[SessionScopePolicy.bounded]] where a scope is resolved,
+    * [[SessionScopePolicy.lookupBounded]], the same bound in the lookup's own words, where a read by the id is looked
+    * up. The identity of a source is the same in every revision; the head's row is read. No index holds the
     * id: the statement reads the sources and, of each session the reader may read, the head's row of
     * `ch_revision_info`, so its cost is that of the reader's sessions and the same whether or not a session the reader
     * may not read carries an id (docs/drafts/20261202-1955-chronicle-session-scoped-search.md, 5.3, has the measure
     * and the index that would replace the scan). */
-  def named(c: Connection,visible: String,reader: String,ids: List[String]): Map[String,List[ProducerSession]] = if(ids.isEmpty) Map.empty else {
+  def named(c: Connection,visible: String,reader: String,ids: List[String],bounded: Int => Unit): Map[String,List[ProducerSession]] = if(ids.isEmpty) Map.empty else {
     // The rule of names in the statement, so that its row bound cuts nothing the rule would have kept: of the sessions
     // that carry an id, the reader's own, or all of them when the reader owns none of that id.
     val rows=Sql.rows(c,s"WITH carrying AS MATERIALIZED(SELECT i.source->>'producerSessionId' AS producer,s.id,s.owner,i.source->>'subagentId' AS subagent FROM ch_revision_info i JOIN ch_sources s ON s.id=i.session_id AND s.revision=i.revision WHERE i.source->>'producerSessionId'=ANY(ARRAY(SELECT jsonb_array_elements_text(?::jsonb))) AND $visible) "+
       s"SELECT c.producer,c.id,c.owner,c.subagent FROM carrying c WHERE c.owner=? OR NOT EXISTS(SELECT 1 FROM carrying own WHERE own.producer=c.producer AND own.owner=?) LIMIT ${SessionScopePolicy.resolutionRows}",
       io.circe.Json.arr(ids.map(io.circe.Json.fromString)*).noSpaces,reader,reader,reader,reader,reader)(r => r.getString("producer") -> ProducerSession(r.getObject("id",classOf[UUID]),r.getString("owner"),Option(r.getString("subagent"))))
-    SessionScopePolicy.bounded(rows.size)
+    bounded(rows.size)
     rows.groupMap(_._1)(_._2)
   }
 }
@@ -294,7 +296,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   private def scoped(c: Connection,reader: String,scope: SessionScope): Option[String] = Option.when(!scope.isEmpty) {
     val byId=if(scope.sessionIds.isEmpty) Nil else
       Sql.rows(c,s"SELECT s.id FROM ch_sources s WHERE s.id=ANY(?::uuid[]) AND ${archive.visible} LIMIT ${SessionScopePolicy.resolutionRows}",scope.sessionIds.distinct.mkString("{",",","}"),reader,reader,reader)(_.getObject(1,classOf[UUID]))
-    val byProducer=ProducerSessionRows.named(c,archive.visible,reader,scope.producerSessionIds.distinct).values.flatten.map(_.id)
+    val byProducer=ProducerSessionRows.named(c,archive.visible,reader,scope.producerSessionIds.distinct,SessionScopePolicy.bounded).values.flatten.map(_.id)
     val ids=(byId++byProducer).map(_.toString).distinct.sorted
     SessionScopePolicy.bounded(ids.size)
     ids.mkString("{",",","}")

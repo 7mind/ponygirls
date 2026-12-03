@@ -100,7 +100,7 @@ class McpSearchGuidanceTest extends munit.FunSuite {
     includes(description("list_facets"),"sessionIds and producerSessionIds confine the counts"); includes(description("search_tags"),"sessionIds and producerSessionIds confine the catalog")
     List("get_session","get_chunks","get_messages").foreach { name =>
       includes(description(name),"sessionId", "producerSessionId")
-      includes(field(name,"producerSessionId"),"PI_SESSION_ID", "in the place of sessionId", "before one shared with you", "not a subagent's", "conflict", "not-found")
+      includes(field(name,"producerSessionId"),"PI_SESSION_ID", "in the place of sessionId", "before one shared with you", "not a subagent's", "conflict", "More than 1000 sessions named: invalid; read one by sessionId", "not-found")
       assertEquals(tool(name).hcursor.downField("inputSchema").get[List[String]]("required").toOption,Some(Nil),name)
     }
     includes(description("get_session"),"revision", "indexedRevision", "Quiescent", "not that the session ended")
