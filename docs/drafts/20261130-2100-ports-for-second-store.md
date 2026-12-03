@@ -1461,6 +1461,88 @@ and `members` as statements of the adapter, the report (S2-B4); selection in `Co
 lanes and the module (S2-B6); the migration (S2-BM). The counterparts of `PostgresSearchSuite`,
 `PostgresIndexingPreferenceSuite` and `PostgresAccountRacesSuite` on this store are not built.
 
+### 9.14 Blabber's store is selected by its configuration (slice S2-B5, 2026-12-03)
+
+Branch `agent/blabber-store-selection`, base `3785928dd`. The specification is the Blabber ClickHouse design, its
+sections 6.1 and 6.2 with the amendments of sections 13 to 15; the precedent is Haystack's selection
+(`haystack/server/README.md`, "Selecting it"). No sentence of a port and no route's answer changed; nothing under
+`shared/` or `nix/` changed. Evidence: `.local/storage-ports/evidence/blabber-store-selection/` (`verification.txt` is
+its index).
+
+**Built.** `Config`: the optional key `storage` (absent: `postgresql`) and the section `clickhouse` (`url`,
+`database`, `user`, optional absolute `passwordFile`, optional `startWaitMs`; no other member), each section validated
+when it is present; `database` is optional once ClickHouse is selected. `Config` has `store`, `postgresql` and
+`clickhouse` in place of `database`, `databaseStartWait` and `databasePool`. `Main`: one function (`opened`) names the
+two backends and gives the storage of the selected one with what ends a serving process from below the ports; the
+stages keep their names; on ClickHouse `database-wait` is `ClickHouseWait`, `database` the process's one engine with
+`EngineConfig.production`, `migrate` the storage's (the tables, then one unit for the three layouts), and `serve` is
+raced with `engine.faulted`. `StartFailure.Known` takes the engine's names from `ClickHouseStart.known`. Three
+commands, as before. `ConfigSuite` has the selector's and the section's cases (48 new, 61 in all);
+`ClickHouseMainSuite` (6 cases, the ClickHouse lane) starts `Main` in a child JVM on an owned ClickHouse.
+
+**The existing cases that followed the selector** (five expressions of two cases of `ConfigSuite`, nothing else of any
+case): in "the example configuration loads and carries the production values", `config.database.limits.maxConnections`,
+`config.databasePool` with `config.database.limits`, and `config.databaseStartWait` read the same values through
+`config.postgresql`; in "the optional database members are those of the shared runtime", `config.databaseStartWait` and
+`config.databasePool` likewise.
+
+**Where it differs from Haystack's selection, and why.** A refusal names the member (`invalid configuration:
+clickhouse.url`, `clickhouse.(unknown member)`, `storage`), because every refusal of Blabber's configuration does;
+the engine's rules for an endpoint are asked one member at a time for that. No `$CREDENTIALS_DIRECTORY/`: Blabber's
+files are absolute paths. No `migrate-store`, no `revert-store` (S2-BM). `known` names the engine's failures and
+`ConfigFault` only: `AccountFailure` and `RetrievalError` at a start stay `code=internal`, as on PostgreSQL, where
+Haystack names them (Q274); naming them changes a line of PostgreSQL's start. The suite does not kill the owned
+server: its unreachable server is an address at which nothing listens, with a `database` section beside it that is
+not asked; a server that comes back during a wait and under a serving process are Haystack's cases only (the wait is
+the engine's `ClickHouseWaitSuite`; what the routes answer for a store that is away is 9.4's and its contracts').
+
+**Where it differs from the design.** 6.2's row `database` says "with Blabber's readers' admission": the engine is
+built with its production configuration and the admissions are left to S2-B2 (3.3). 6.2's refusal of a store in the
+middle of a migration and the fourth command are S2-BM's. 3.3 leaves to this slice whether the queue's 30 s becomes a
+member of `clickhouse`: no member is proposed, because nothing measured here waits in an admission; it is S2-B2's
+measurement of a burst that can say. 6.1 does not say how a missing section is told: with PostgreSQL selected the
+required members are exactly those of before (the same refusal for the same file, also for a file with two faults);
+with ClickHouse selected `clickhouse` takes the place of `database` among them.
+
+**PostgreSQL unchanged**, shown twice (`postgres/`). *The lines*: `blabber.Main` of the base and of this slice, each
+from its jar on one classpath, ran the same 42 commands and starts on an owned cluster (the usage line, `check-config`,
+`migrate` twice, `serve` twice with six requests and SIGTERM, an occupied port, the database away for `startWaitMs`, a
+wrong password, a database the server does not have, and ten faulty configurations through the three commands, among
+them a file without `database` and with a second fault): the output is identical line for line, the access log's
+request ids and durations apart, and a second run of the base is identical too. *The statements*, by the method of
+9.5 over those same runs: 478 statements in 38 sessions, 168 units of 27 shapes, the same shapes with the same counts
+before and after. The PostgreSQL lane runs no suite of the ClickHouse configuration.
+
+**Measured** (`measure/`; the README's "Measured at a start"): a start on a database that holds nothing is ready
+3.0 to 3.9 s after the process began, on a store with 2 000 messages 28 to 29 s, of which the projection is 24.5 to
+25.8 s (12 to 13 ms a message, at every start, until S2-B3); the accounts' reload is 43.5 to 46.3 ms at the median
+on an idle server, 4.2 to 4.4 % of the writers' queue at the example's `authReloadMs` (the design: 3 %; Q-B6:
+nothing changed, and nothing asks for a change); a post through HTTP 130 ms. Loads of 61 to 113. The figure of the
+design's section 14 for a member of 512 rooms (about 2 s) is restated, not measured again: a search has no deadline
+of its own in the server, and the store's bounds (20 s a statement, 60 s a unit) hold it; the 512-room bound stands.
+
+**Mutations** (`mutations/summary.txt`; six, each applied alone and reverted, each failing a case): the selector
+ignored (all six cases of `ClickHouseMainSuite`, the one with a `database` section beside by its lines); an unknown
+member of `clickhouse` accepted (two cases of `ConfigSuite`); `database` required although ClickHouse is selected (37
+cases of `ConfigSuite`); `engine.faulted` not raced (the fault's case: the process does not end); the layout unit
+skipped at `migrate` (three cases of `ClickHouseMainSuite`); another layout read as this one (the layout's case).
+
+**Found, not changed.** (i) `AccountFailure` and `RetrievalError` at a start are `code=internal` on both stores
+(above); on ClickHouse that is also how account rows of another layout end `migrate`. (ii) Nothing in the store
+refuses a second `serve` (Q293 says one; the README says so). (iii) A start projects through the index's `put` of
+each message, 12 to 13 ms each: a store of 100 000 messages would bind after about 20 minutes at every start until
+S2-B3. (iv) A wrong password is `clickhouse-194` on the suites' server; `clickhouse-516` (an unknown user) is the
+engine's README's and has no case here.
+
+**Proposed amendments of the design**: 6.1 says how a refusal names its member and that paths are absolute; 6.2's row
+`database` loses "with Blabber's readers' admission" until S2-B2; 6.2 says that account rows or an index of another
+layout end a start `code=internal` unless the owner has them named; 4.3's 3 % for the reload is 4.2 to 4.4 %; 5's
+"100 000 messages 12 minutes at every start" is about 20 minutes by this measurement.
+
+**Left**: the admissions and the pull in steps (S2-B2); the projection that costs what changed, the scope hint,
+`purgeAll`, the semantic suite (S2-B3); the reads in few statements (S2-B4); the native lanes, the module's options
+and the provider's check (S2-B6); the migration and its refusals (S2-BM).
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
