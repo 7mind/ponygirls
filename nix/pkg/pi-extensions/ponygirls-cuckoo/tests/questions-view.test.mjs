@@ -30,7 +30,7 @@ test('at 108 columns the session tab is the confirmed drawing: columns, every vi
     '  [x] How many of the 55 merge requests are opened, approved and merged?   session   on        on · session',
     '────────────────────────────────────────────────────────────────────────────────────────────────────────────',
     'What one thing limits delivery now, and since when? Whose rule or which human action would lift it? If it',
-    'has been the same for a working day, where did you put options to the owner?',
+    'has been the same for a working day, where did the assistant put options to the user?',
     'limit · built-in. Its text is fixed; it can be switched on or off in every scope.',
     'Applies to this session only.',
     '↑↓ select  tab scope  space toggle  a add  esc close',
