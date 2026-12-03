@@ -2788,8 +2788,9 @@ work, on both stores (`StoreFaults` in `StoreProbes.scala`):
 
 | Caller | What it does, for each of the four classes | Case |
 |---|---|---|
-| The routes (`Http.failure`) | `503 unavailable` with `Retry-After: 5`: the credential's unit and the operation's, of a command, a query (either unit) and a file; nothing of a refused unit is stored | `HttpContract` |
-| The account plane | `503 unavailable`; on the sign-in route with the protocol's `Retry-After` and no cookie, also when the session was made behind a lost answer; a refused sign-out leaves the session live | `AccountHttpContract` |
+| The routes (`Http.failure`) | `503 unavailable` with `Retry-After: 5`: the credential's unit and the operation's, of a command, a query (either unit) and a file's first unit; nothing of a refused unit is stored | `HttpContract` |
+| A file's second unit (`Http.serveFile`) | no `503` can be answered: the head (`200`, `Content-Length`) was sent after the first unit, and the file is opened when the body is read. A failure there, of any class, ends the body, of which nothing arrives, and no `Retry-After` was sent. The route as it stood; whether it should open before it answers is the owner's | `HttpContract` |
+| The account plane | `503 unavailable`; on the sign-in route with the protocol's `Retry-After` and no cookie, also when the session was made behind a lost answer; on its other routes without `Retry-After`, as before the slice; a refused sign-out leaves the session live | `AccountHttpContract` |
 | A publication, a deletion | the failure is raised as the store gave it and the state is the crash window's: `uploading` or `publishing` (the next `finish` answers `state-conflict` once and completes), an artifact as it was, or one deleted with its trees left to the cleaner | `ArtifactsContract` |
 | The sweeper | the pass ends at the deletion that failed, before the grants' sweep and the cleaner; the next pass makes it | `ArtifactsContract` |
 | A start | one line, `manure failure stage=… code=<the class's code> error=StorageFailure …`, at `database` (the observation), `schema`, `start` (the unit of the binding, which no stage names), `auth`, `reconcile` and `projection`; the next start succeeds | `RuntimeContract` |
@@ -2853,10 +2854,29 @@ asked for again in units of its own; a patch that changes the visibility ends it
 runs again inside the gate, changing the visibility in the unit in which nothing is left; a rotation stands and
 asks again; a deletion, the sweeper's included, is asked again inside the gate and removes the files after the unit
 that removed the artifact; the grants' sweep and a bearer token's own logout are asked again until nothing is left.
-One thing the design leaves open was decided here: where the operation stands whatever is left (a credential that
-was ended, a rotation), a failure of a later part ends the asking and the request answers as its first unit
-answered; what is left is honoured by nothing and leaves with the grants' sweep. A patch, a deletion, the grants'
-sweep and a bearer's logout raise such a failure, since they are not done.
+
+Three things follow from the design's words and are pinned as it words them (the integrator's rulings on the first
+round). A patch that was interrupted after an early part leaves the artifact with its earlier visibility and fewer
+grants: a reader whose grant went is answered `grant-required`, makes a grant anew and fetches, and after the last
+unit no grant of the earlier visibility is honoured. A bearer token's own logout ends no credential: refused at a
+later unit it answers the failure, the grants that are left are as they were, stored and honoured, since the token
+is live and can make each again, and the logout made again removes them. And the sweep deletes an expired artifact
+whatever its state, as it did at the base: a publication that is running holds the gate, so the `publishing` mark
+a pass meets is of one that is not running; `due` answers such an artifact.
+
+**A later part that fails.** Where the operation stands whatever is left (a credential that was ended, a
+rotation), a failure of the store in a later part is discarded: the asking ends, the request answers as its first
+unit answered, and one line says it, `manure warning operation=… later-part=failed code=…`, with the operation
+(`sign-out`, `token-revocation`, `sign-in`, `rotation`) and the failure's code and nothing of a credential
+(`LaterParts`). The store's failures are its four classes and the failure type the wiring names for it
+(`StorageWiring.laterParts`); anything else is raised, as a defect should be. A patch, a deletion, the grants'
+sweep and a bearer's logout raise every failure, since they are not done. No caller makes a failed unit again in
+place: for every later unit of each operation, refused and kept behind a lost answer, the cases count the units
+begun and make the operation again. PostgreSQL has no later part, so no such line can appear there.
+
+**The grants' sweep keeps its cutoff.** A pass reads the clock once, in the first unit of the grants' sweep, as
+it always did, and its later parts keep that reading: grants that become due while a pass removes in parts are the
+next pass's, so a pass ends. On PostgreSQL the one statement and its parameter are as before (14.7).
 
 `Limits.within(UnitBound)` is the check of a start on a store that names a bound: `config` unless one artifact's
 receipts (`max_artifact_bytes / chunk_bytes + max_files_per_artifact`), `max_grants_per_artifact` and
@@ -2910,7 +2930,9 @@ cases identical and 2 with the same statements in another order inside the trans
 (artifact ids are random). Base against the slice, before and after the merge of the integration branch alike:
 222 cases identical in units, sessions and order; the same 2; **4 cases with 7 units added, each
 `BEGIN; SELECT pg_advisory_xact_lock; SELECT * FROM ponygirls_account_users; ROLLBACK` directly before the
-transaction that was there, which follows unchanged**; nothing else; 22 cases only in the slice. The 7: in
+transaction that was there, which follows unchanged**; nothing else; 24 cases only in the slice. The grants'
+sweep is one transaction of two `DELETE … WHERE expires_at_value<=$1` in every case, as at the base. The evidence's
+index names the traced commit, which is the delivered one. The 7: in
 `AccountsContract`, "password replacement invalidates sessions, not API tokens …" (2), "a session or an issued
 token is judged against the directory presented with it …" (1) and G3+'s "an issued token's credential is judged
 by its owner, its id and its digest …" (1); in `AccountHttpContract`, "password-hash files are read again in every
@@ -2921,16 +2943,18 @@ in parts.
 
 ### 14.8 Cases, existing test files, mutations
 
-Manure's backend lane: 34 suites and 533 cases before, 46 and 824 after (the eleven shared legs, `GateSuite`, and
-the cases of 14.1 to 14.6 on each leg). In the suite files that existed, five lines of the base are gone: one
+Manure's backend lane: 34 suites and 533 cases before, 46 and 848 after (the eleven shared legs, `GateSuite`, and
+the cases of 14.1 to 14.6 on each leg; the cases of a later part are the in-memory legs' alone). In the suite files that existed, five lines of the base are gone: one
 import of `AccountHttpContract`, and the four signatures of `PostgresAdmissionSuite`'s `SweepTrace` that answer
 `Boolean` now. Everything else there is added: the cases, and one member, `read`, in each double that implements
 `Metadata` with a transaction of its own (three inside cases of `AccountsContract`, three helpers of
 `AccountHttpContract`, one of `HttpContract`, `SweepTrace`), delegating to that double's `transaction`, so that
 what a case counts or observes is what it counted. `SweepTrace` also answers `ids` and `due`; its `due` observes
 the page through `artifacts`, the statement PostgreSQL's `due` sends, since its cases assert the page's artifacts.
-No case's arrangement or assertion changed. 27 mutations of main sources, each failing a case and taken back: 5
-of 14.1, 7 of 14.2, 6 of 14.4, 3 of 14.5, 6 of 14.6 (`mutations/summary.txt`).
+No case's arrangement or assertion changed. 37 mutations of main sources, each failing a case and taken back: 27
+of the first delivery (5 of 14.1, 7 of 14.2, 6 of 14.4, 3 of 14.5, 6 of 14.6) and 10 of the first round's repair
+(the cutoff, the later part's line and what it discards, the wiring's failure type, a later unit made again in
+place, and the three behaviours pinned as designed) (`mutations/summary.txt`).
 
 ### 14.9 Found, and not changed
 
@@ -2938,7 +2962,8 @@ of 14.1, 7 of 14.2, 6 of 14.4, 3 of 14.5, 6 of 14.6 (`mutations/summary.txt`).
   before; the design's 2.1 reads as if all did.
 - **The file route answers a file's head before it opens the file.** `Http.serveFile` takes two units of work:
   `contentInfo`, after which the head is made (`200`, `Content-Length`), and `openContent`, when the body is read.
-  An artifact deleted between the two leaves a `200` whose body ends with the second unit's `not-found`. The route
+  An artifact deleted between the two leaves a `200` whose body ends with the second unit's `not-found`, and a
+  failure of the store in the second unit ends the body in the same way (14.1). The route
   is as it was at the base, so this is the service as it stands, on PostgreSQL too. The design's 2.8 ("a deletion
   beside readers of the same artifact answers `200` or `404`, never a failure") is true of each unit, not of the
   response. The slice's case first asserted it of the response and failed once, under load, in the first complete
@@ -2949,8 +2974,8 @@ of 14.1, 7 of 14.2, 6 of 14.4, 3 of 14.5, 6 of 14.6 (`mutations/summary.txt`).
   open before it answers is the owner's: it changes the route's units on every store.
 - The root-identity commands open the root with the exclusive lease whatever the store (`RootIdentityMigration`);
   whether a store that shares the lease wants otherwise is S2-M1's.
-- A failure of a later part after a credential was ended, or after a rotation, is reported nowhere: there is no
-  line for it. What is left is honoured by nothing and leaves with the sweep.
+- Whether every route of the account plane should carry `Retry-After` on a failure of the store is a change of
+  replies on PostgreSQL, and the owner's.
 - `MemoryMetadata.indexing.read` runs as a unit of the in-memory store that may write, as before.
 - `HttpContract` is still not under `DerivationsOutsideUnits` (the design's section 16 leaves that to S2-MT); the
   cases this slice added to it are not either.
