@@ -100,6 +100,9 @@ trait DeploymentStore:
   def imported(record: ImportedDestination): IO[Unit]
 
 object BackendFixture:
+  /** The kinds of the root lease and of the gate that the in-memory fixtures give their services: a suite's, for its
+    * whole run ([[SharedKinds]]). PostgreSQL's fixtures take the kinds its wiring picks, whatever is set here. */
+  private[manure] val kinds = new java.util.concurrent.atomic.AtomicReference(ProcessKinds.exclusive)
   val source: Path = Path.of(sys.env.getOrElse("MANURE_SOURCE_ROOT",throw new IllegalArgumentException("MANURE_SOURCE_ROOT required")))
   private def temporary: Resource[IO,Path] = Resource.make(IO.blocking(Files.createTempDirectory("manure-backend-test-"))) { path => IO.blocking {
     Using.resource(Files.walk(path))(_.iterator().asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)))
@@ -177,7 +180,8 @@ object BackendFixture:
     cfg = role.map(r => base.copy(database=base.database.copy(user=r._1,passwordFile=r._2))).getOrElse(base)
     bridge <- Resource.eval(IO.blocking(PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY"))))
     root <- Resource.make(IO.blocking(ConfinedDirectory.open(cfg.dataDir,bridge)))(r => IO.blocking(r.close()))
-    lease <- Resource.make(IO.blocking(root.lease()))(l => IO.blocking(l.close()))
+    process = if postgres then ProcessKinds.exclusive else kinds.get
+    lease <- Resource.make(IO.blocking(root.lease(process.lease)))(RootDirectories.close)
     db <- if postgres then JdbcDatabase.resource(cfg.database).map(Some(_)) else Resource.pure[IO,Option[JdbcDatabase]](None)
     transactions = db.map { d => new JdbcTransactions { def transaction[A](f: java.sql.Connection => A): IO[A] = d.transaction(c => lease.run(f(c))) } }
     index = transactions.map(_ => postgresSearch(cfg))
@@ -188,12 +192,13 @@ object BackendFixture:
     backend = (db,transactions).tupled.fold[StoreBackend](new MemoryBackend(lease,choices))((d,t) => new PostgresBackend(d,t,lease))
     stores = backend.stores(cfg)
     repo = stores.metadata
-    gate <- Resource.eval(Semaphore[IO](1L))
+    gate <- Resource.eval(process.gate).map(new WatchedGate(_))
     auth = new Auth(cfg.users)
     clock = new TestClock(1700000000.125)
     faults = new TestFaults
     payloads = new FilesystemPayloads(root,cfg.limits)
-    service = new Artifacts(repo,payloads,cfg.limits,clock,auth,lease,gate,faults)
+    // The fixture's own service fails a call of the payloads made outside the gate's side for it ([[GatedPayloads]]).
+    service = new Artifacts(repo,new GatedPayloads(payloads,gate),cfg.limits,clock,auth,lease,gate,faults)
     _ <- Resource.eval(new Accounts(repo,auth).initialize() *> service.initialize())
   yield BackendFixture(cfg,cfg.dataDir,root,lease,auth,auth.authenticate(token).get,auth.authenticate(otherToken).get,clock,faults,repo,service,payloads,token,transactions,index,stores.search,backend)
   private def postgresSearch(config: Config): PostgresSearch = new PostgresSearch(PostgresSearch.retrieval(config),new SearchProjection(config))
@@ -301,13 +306,14 @@ object BackendFixture:
   private val standardError: String => IO[Unit] = line => IO(System.err.println(line))
   private def memoryService(store: MemoryStore,config: Config,recover: Boolean,authority: Option[RootAuthorityProvider],
     around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = for
-    files <- RootDirectories.resource(config,recover)
+    process <- Resource.eval(IO(kinds.get))
+    files <- RootDirectories.resource(config,recover,process.lease)
     root = files.payload
     lease = files.lease
     models <- config.embedding.filter(_ => recover) match
       case None => Resource.pure[IO,Option[EmbeddingClient]](None)
       case Some(settings) => EmbeddingClient.resource(settings.endpoint,settings.maxConcurrent,settings.maxQueued,EmbeddingTelemetry.noop).map(Some(_))
-    gate <- Resource.eval(Semaphore[IO](1L))
+    gate <- Resource.eval(process.gate)
     _ <- store.client
     memory = new MemoryMetadata(store,lease,config)
     stores = around(StartStores(memory,memory.search,new MemoryRootBinding(store,lease)))

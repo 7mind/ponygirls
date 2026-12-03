@@ -100,9 +100,11 @@ path still names the inode it was opened with) before it runs its body. The leas
 | `close` | waits for the body in progress (the lease's monitor) | holds the lease alone: it marks the lease as closing, then waits, and returns only after every body in progress has ended. A thread that is not counted in by the mark is refused at once (`ClosedChannelException`); one that was counted in before it is a body in progress. Asked from inside a body of the lease, or with the directory's monitor held (as inside a body of an exclusive lease of the same directory), it is refused (`IllegalStateException`) and changes nothing |
 | File work | serialised by the body | each directory operation is still one `synchronized` call of the directory with its own validation; the callers keep apart the bodies whose file work must not interleave |
 
-The exclusive kind is the lease as it was before it had kinds. No caller asks for the shared one yet: it is for a
-store whose unit of work makes its statements inside the body, where the exclusive kind would run one unit at a
-time. Under either kind the validation is a check at an instant: a body that is inside when the root is replaced
+The exclusive kind is the lease as it was before it had kinds. The shared one is for a store whose unit of work
+makes its statements inside the body, where the exclusive kind would run one unit at a time. The service's wiring
+asks for the kind with the store it selects (`StorageWiring.lease`, `RootDirectories.resource`): PostgreSQL's asks
+for the exclusive kind, no store that asks for the shared one is wired yet, and the in-memory legs of the backend's
+contract suites run once more under it. Under either kind the validation is a check at an instant: a body that is inside when the root is replaced
 is refused at its next entry and at its next directory operation, not interrupted. Ask for a shared lease's
 `close` from outside every body and with no monitor held: it waits for the bodies in progress holding whatever its
 caller holds, so it must not be asked with anything held that such a body needs. That is a rule for callers; the
@@ -110,8 +112,14 @@ lease refuses only what it can see (its own body, its directory's monitor). It c
 caller's, a `ConfinedFile`'s included (a closer that holds `file.synchronized` waits for ever for a body blocked in
 `file.write` on it), and a body of another lease, which the caller then has to keep in one order with this one.
 A close that was interrupted while it waited sets the interrupt again last, after it has given the count back and
-left the lease. The Scaladoc of `SharedRootLease` states each invariant of the root and what keeps it, the locks
-and their order, and that rule.
+left the lease. That is what the lease calls; the runtime's wait may call more. On a native image a monitor's wait
+that was signalled and is then interrupted takes the monitor again and, holding it, calls `interrupt` of the waiting
+thread's own class (Substrate VM's `JavaMonitorConditionObject.await`, read in `lib/svm/builder/svm.src.zip` of the
+pinned GraalVM; HotSpot's wait calls nothing of the thread's). So a second rule for callers: **the thread that asks
+for a shared `close` is not of a class whose `interrupt` or `isInterrupted` waits or throws.** The service keeps it
+by closing a shared lease from a thread of class `java.lang.Thread` that it starts for the close
+(`RootDirectories.close` in `manure/backend`). The Scaladoc of `SharedRootLease` states each invariant of the root
+and what keeps it, the locks and their order, and both rules.
 
 ## Identical JVM/native behavior contracts
 

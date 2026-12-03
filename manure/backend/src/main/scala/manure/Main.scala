@@ -84,7 +84,7 @@ object Main extends IOApp:
   def resources(config: Config): Resource[IO,RuntimeServices] = buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes))
   private[manure] def resourcesWithAuthority(config: Config,provider: RootAuthorityProvider): Resource[IO,RuntimeServices] = buildResources(config,true,Some(provider))
   private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider]): Resource[IO,RuntimeServices] = for
-    files <- RootDirectories.resource(config,recover)
+    files <- RootDirectories.resource(config,recover,StorageWiring.lease)
     directory=files.payload
     lease=files.lease
     _ <- Resource.eval(stage("database-wait",StorageWiring.await(config)))
