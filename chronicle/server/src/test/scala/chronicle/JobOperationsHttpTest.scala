@@ -270,6 +270,29 @@ class JobOperationsHttpTest extends munit.FunSuite {
     assertEquals((f.job(job),f.actor(retry.requestId)),(("Queued",8L),Some(id)))
   }}
 
+  // A token's job mutation is judged again inside its unit, after the owner's mutation mutex, by the token's row as it
+  // is then: the right it acts by is read there, not taken from the resolution that came before (Auth.currentToken).
+  // Configuration alone gives and clears a configured token's right (StaticTokenTest), by a start.
+  test("a job mutation authenticated before a start cleared its configured token's job-operation right is refused, unauthorized, and changes nothing; with the right given again by a start the same identity operates") { withFixture { f =>
+    val job=f.failed("a","a1")
+    val file=java.nio.file.Files.createTempFile("chronicle-job-operations-",".secret")
+    java.nio.file.Files.setPosixFilePermissions(file,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+    val secret=Wire.secret(); java.nio.file.Files.writeString(file,secret)
+    val operator=StaticTokenConfig(UUID.randomUUID(),"a","configured operator",List(Scope.Read),file.toString,true)
+    try {
+      Fixtures.initialize(f.config.copy(staticTokens=List(operator)))
+      val authenticated=f.auth.bearer(secret)
+      authenticated.requireJobOperator()
+      Fixtures.initialize(f.config.copy(staticTokens=List(operator.copy(operateJobs=false))))
+      assertEquals(intercept[DomainError](f.auth.mutate(authenticated,ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job)))),DomainError("unauthorized","invalid agent credential"))
+      assertEquals((f.job(job),f.receipts),(("Failed",7L),0))
+      Fixtures.initialize(f.config.copy(staticTokens=List(operator)))
+      val retry=ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job))
+      assertEquals(f.auth.mutate(authenticated,retry),Result.Mutation(MutationReceipt(retry.requestId,"RetryJob",Some(job))))
+      assertEquals((f.job(job),f.actor(retry.requestId)),(("Queued",8L),Some(operator.id)))
+    } finally Fixtures.initialize(f.config)
+  }}
+
   test("R-f S6: each operation's budget per owner and window is charged before any effect, replays are free, browser sessions are not counted") { withFixture { f =>
     val job=f.failed("a","a1")
     val browser=f.auth.browser(f.login("a"))
