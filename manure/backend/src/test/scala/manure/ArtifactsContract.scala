@@ -12,7 +12,8 @@ import munit.FunSuite
   * dummy; BOTH legs use actual no-follow filesystem payloads. BG + controlled
   * Good-Communication. Exact PostgreSQL locks are separately tested, not faked.
   */
-abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
+abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
+  private def postgres: Boolean = !leg.memory
   private def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(postgres).use(body).unsafeRunSync()
   private val bytes = Exact.utf8("durable 馬 payload")
   private def request(visibility: Visibility = Visibility.Internal,data: Array[Byte] = bytes): InitUpload =
@@ -988,5 +989,5 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
     assertEquals((refused(limits.copy(maxRequestBodyBytes=16777216)),refused(limits.copy(maxRequestBodyBytes=16777217))),(None,Some("config")))
   }
 
-final class ArtifactsMemorySuite extends ArtifactsContract(false)
-final class ArtifactsPostgresSuite extends ArtifactsContract(true)
+final class ArtifactsMemorySuite extends ArtifactsContract(MemoryLeg)
+final class ArtifactsPostgresSuite extends ArtifactsContract(PostgresLeg)

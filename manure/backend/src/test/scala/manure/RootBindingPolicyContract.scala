@@ -10,7 +10,8 @@ import java.nio.file.Files
   * `Main.startup` over one `MemoryStore` in memory. A binding that another node or an administrator left is arranged
   * by the fixture; what the store holds afterwards is read through the port's observation.
   */
-abstract class RootBindingPolicyContract(postgres: Boolean) extends munit.FunSuite:
+abstract class RootBindingPolicyContract(leg: StoreLeg) extends munit.FunSuite:
+  private def postgres: Boolean = !leg.memory
   private def configured(base: Config,mode: String): Config =
     val path=base.dataDir.getParent.resolve("config.json")
     val json=CurrentWire.parse(Files.readString(path))
@@ -129,5 +130,5 @@ abstract class RootBindingPolicyContract(postgres: Boolean) extends munit.FunSui
     }
   }
 
-final class RootBindingPolicyMemorySuite extends RootBindingPolicyContract(false)
-final class RootBindingPolicyPostgresSuite extends RootBindingPolicyContract(true)
+final class RootBindingPolicyMemorySuite extends RootBindingPolicyContract(MemoryLeg)
+final class RootBindingPolicyPostgresSuite extends RootBindingPolicyContract(PostgresLeg)

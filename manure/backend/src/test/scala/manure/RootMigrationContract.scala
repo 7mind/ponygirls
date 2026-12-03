@@ -17,7 +17,8 @@ private final case class RootPayloadFingerprint(path: String,sha256: String)
   * A binding that another node left, an offline import's record and another client are arranged by the fixture;
   * what the store holds is read through the port's observation.
   */
-abstract class RootMigrationContract(postgres: Boolean) extends munit.FunSuite:
+abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
+  private def postgres: Boolean = !leg.memory
   protected val originalVolume="computedisk-original"
   protected val originalPod="11111111-1111-4111-8111-111111111111"
   private val payload=Exact.utf8("portable\u0000資料 payload")
@@ -470,10 +471,10 @@ abstract class RootMigrationContract(postgres: Boolean) extends munit.FunSuite:
     }
   }
 
-final class RootMigrationMemorySuite extends RootMigrationContract(false)
+final class RootMigrationMemorySuite extends RootMigrationContract(MemoryLeg)
 
 /** PostgreSQL only, beyond the contract: the receipt's trigger, which ordinary SQL meets and the port never does. */
-final class RootMigrationPostgresSuite extends RootMigrationContract(true):
+final class RootMigrationPostgresSuite extends RootMigrationContract(PostgresLeg):
   private def database[A](config: Config)(body: java.sql.Connection => A): IO[A] =
     JdbcDatabase.resource(config.database).use(_.transaction(body))
 

@@ -29,7 +29,8 @@ import scala.jdk.CollectionConverters.*
   * The cases here state the account plane's behaviour and run on the in-memory store and on PostgreSQL. Those that
   * observe the database itself are in [[AccountHttpPostgresSuite]].
   */
-abstract class AccountHttpContract(postgres: Boolean) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
+abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
+  private def postgres: Boolean = !leg.memory
   protected val Origin = "http://127.0.0.1:47329"
   protected val Root = "/api/account/v1"
   private val Renewed = "; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000"
@@ -827,12 +828,12 @@ abstract class AccountHttpContract(postgres: Boolean) extends FunSuite with pony
     yield ()
   }}}
 
-final class AccountHttpMemorySuite extends AccountHttpContract(false)
+final class AccountHttpMemorySuite extends AccountHttpContract(MemoryLeg)
 
 /** PostgreSQL only, beyond the contract: these cases need the JDBC statement recorder, which sees the statements a
   * request sends, each commit, and the acquisition of the metadata lock at which a transaction can be held.
   */
-final class AccountHttpPostgresSuite extends AccountHttpContract(true):
+final class AccountHttpPostgresSuite extends AccountHttpContract(PostgresLeg):
   /** What a recorded PostgreSQL connection did, in order. */
   private enum Recorded:
     case Sql(text: String)
