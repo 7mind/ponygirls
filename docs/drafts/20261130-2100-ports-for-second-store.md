@@ -2032,9 +2032,9 @@ final commit with the integration branch merged: the figures are in the evidence
   of percent-encoded text, is refused by its indexes (4 784 and 4 128 bytes for an entry of 2 704): on PostgreSQL the
   bound is reached only by keys that compress to a third or less.
 
-### 11.7 Follow-up of the review, and the merge of the sixth landing (2026-12-02)
+### 11.7 Follow-up of the review, and the merge with the integration branch (2026-12-03)
 
-The review found nothing to revise. Its two advisories are decided, and neither changes the code.
+The review found nothing to revise. Its three advisories are decided, and none changes the code.
 
 - **The calls of many measure an id when its turn comes.** `purgeAll` of a held id and then one beyond the bound
   purges the held source in the unit and then refuses, in memory and on PostgreSQL, where ClickHouse measures every id
@@ -2043,6 +2043,11 @@ The review found nothing to revise. Its two advisories are decided, and neither 
   Scaladoc say so now, in a sentence each.
 - **ClickHouse's `outstanding` and `putAll` compute no key for a text that cannot be encoded** (11.3). Accepted as a
   correction of that store toward the other two; the contract's case of `outstanding` holds it on three stores.
+- **`visible` answers false, not `invalid`, for an id beyond the bound when the query is semantic or hybrid in an
+  account-controlled index without a profile** (11.3). Accepted by the integrator as the rule of that paragraph: no
+  store looks at the id there, an id that cannot be encoded included, and the three stores answer alike. Were
+  `invalid` wanted there, the three stores' `visible` and the expectation of the contract's third case would change
+  together.
 
 The merge of the integration branch at `4431f90c` met the slice in two files. In
 `shared/retrieval-postgres/src/test/.../RetrievalContractTest.scala` H9 gave `PostgresRetrievalContractTest` a
