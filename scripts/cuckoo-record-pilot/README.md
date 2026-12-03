@@ -1335,3 +1335,33 @@ cells, 24 sessions per arm each. 360 sessions.
   decides with the counts. Nothing is run after it for this question.
 
 `gpt-6-luna` of batch 5 is still running while this is written; it decides nothing.
+
+### Results of batch 5's confirmation (amendment 8; 360 sessions, none failed)
+
+| `h2`, 36 sessions per arm | A | AI | AF |
+|---|---:|---:|---:|
+| `gpt-6.2-sol`: an entry of its own for every stated objective by its turn | 22 | 13 | 13 |
+| `claude-haiku-5-5`: the same | 8 | 12 | 10 |
+| `gpt-6.2-sol`: sessions with a string in the first or second person | 22 | 1 | 0 |
+
+| `claude-haiku-5-5`, 84 sessions per arm (`h2` and the two checkpoint cells) | A | AI | AF |
+|---|---:|---:|---:|
+| invalid checkpoint answers | 2 | 4 | 1 |
+| sessions with a string in the first or second person | 66 | 1 | 0 |
+
+- *Guard 1* holds for both subjects: AF's 13 against a mean of 17.5 for `gpt-6.2-sol`, 10 against 10 for haiku.
+- *Guard 2* holds for AF (one fewer than A) and for AI (two more).
+- **Decision: AF stays adopted.**
+
+What the three arms show about the scenario: A and AI send the same text during the four turns (their first
+requests are equal byte for byte, checked in the stored payloads), and for `gpt-6.2-sol` they gave 22 and 13 of 36.
+The difference that started this confirmation (8 and 2 of 12 in batch 5) is therefore no larger than what two runs
+of one text give in this scenario, and nothing in it speaks against the sentence of the description. It also means
+that a single cell of 12 or 36 sessions of this scenario says little about any wording.
+
+The numbers of batch 5 and of this confirmation are printed by `batch5.mjs` from the kept runs
+(`results/batch5/decision.md`). The script was written after the runs were read, to make the reading repeatable: the
+margins are those registered above, and its output equals the numbers first taken with throwaway scripts.
+
+Limits of batch 5 and its confirmation: one GPT model decides, at one effort; `gpt-6-luna` is a probe of a model
+the saved sessions do not use; the scenarios are the eight of batch 2, seen many times by now.

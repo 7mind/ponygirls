@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { decide } from './batch3.mjs';
 import { decide as decide4, GUARD_MARGIN } from './batch4.mjs';
+import { guard1, guard2, pooledMargin, GUARD_1_MARGIN, GUARD_2_MARGIN } from './batch5.mjs';
 import { answerTexts, firstPerson, gradePerson, secondPerson, sessionTexts } from './person.mjs';
 
 test('first and second person are words, not letters inside other words or abbreviations', () => {
@@ -72,4 +73,15 @@ test('the decision of batch 4: the clause in the description if it harms nothing
   assert.equal(decide4({ AI: true, AF: false }, unclean({ all: 30, answers: 19 }, none), guard(60, 70)).adopted, null, 'more than half of arm A\'s answers still not clean');
   assert.equal(decide4({ AI: false, AF: false }, unclean(none, none), guard(60, 70)).adopted, null);
   assert.equal(decide4(both, unclean(none, { all: 21, answers: 0 }), guard(60, 70)).adopted, 'AI', 'AF must make all texts clean, edits included');
+});
+
+test('the two guards of batch 5\'s confirmation fire beyond their margins and not at them', () => {
+  assert.equal(pooledMargin(96), 10); assert.equal(pooledMargin(48), 5);
+  // Guard 1: the candidate against the mean of the two arms that send main's description.
+  assert.equal(guard1(22, 13, 13), true, 'the confirmation as it came out: 17.5 against 13');
+  assert.equal(guard1(20, 20, 20 - GUARD_1_MARGIN), true); assert.equal(guard1(20, 20, 20 - GUARD_1_MARGIN - 1), false);
+  assert.equal(guard1(20, 21, 15), false, 'half a session over the margin fires');
+  assert.equal(guard1(8, 12, 30), true, 'a candidate above the controls never fires');
+  // Guard 2: invalid checkpoint answers, a candidate arm against arm A.
+  assert.equal(guard2(2, 2 + GUARD_2_MARGIN), true); assert.equal(guard2(2, 2 + GUARD_2_MARGIN + 1), false); assert.equal(guard2(3, 0), true);
 });
