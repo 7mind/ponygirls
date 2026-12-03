@@ -21,9 +21,9 @@ function fixture(): { dir: string; state: string; config: string; spoolFile: str
 }
 interface Ended { status: number | null; stdout: string; stderr: string; ms: number }
 /** One command of the CLI as a process of its own: how it ended, what it printed, and how long it ran. */
-async function command(config: string, cwd: string, args: string[]): Promise<Ended> {
+async function command(config: string, cwd: string, args: string[], nodeOptions: string[] = []): Promise<Ended> {
   const started = performance.now();
-  const child = spawn(process.execPath, [cli, '--config', config, ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [...nodeOptions, cli, '--config', config, ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   child.stdout.on('data', (data: Buffer) => { stdout += data.toString(); });
   child.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
@@ -64,4 +64,27 @@ test('SpoolWait a command whose spool stays locked gives up after its wait of 10
     }
     assert.deepEqual(controlsOf(state), { paused: false, exclusions: [] });
   } finally { holder.close(); rmSync(dir, { recursive: true }); }
+});
+
+/** A module a command under test loads first: at each close of a database, the process writes to stderr the wait that
+ * SQLite holds for that connection. */
+const REPORT_BUSY_TIMEOUT = 'data:text/javascript,' + encodeURIComponent(`
+  import { DatabaseSync } from 'node:sqlite';
+  import { basename } from 'node:path';
+  const close = DatabaseSync.prototype.close;
+  DatabaseSync.prototype.close = function () {
+    const database = basename(this.prepare('PRAGMA database_list').get().file);
+    process.stderr.write(JSON.stringify({ database, busyTimeout: this.prepare('PRAGMA busy_timeout').get().timeout }) + '\\n');
+    return close.call(this);
+  };
+`);
+test('SpoolWait the commands open the spool with a wait of 10,000 ms, creating and read-only', async () => {
+  const { dir, config } = fixture();
+  try {
+    // --exclusions opens the spool creating, the dry run of --clear-policy-tombstones read-only.
+    for (const args of [['--exclusions'], ['--clear-policy-tombstones']]) {
+      const { status, stderr } = await command(config, dir, args, ['--import', REPORT_BUSY_TIMEOUT]);
+      assert.deepEqual({ status, stderr }, { status: 0, stderr: '{"database":"spool.sqlite","busyTimeout":10000}\n' }, args.join(' '));
+    }
+  } finally { rmSync(dir, { recursive: true }); }
 });
