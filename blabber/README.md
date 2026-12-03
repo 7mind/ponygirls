@@ -1600,10 +1600,18 @@ Its suites are the ClickHouse legs of the contracts, each case on a database and
 `ClickHouseChatStoreSuite` and `ClickHouseChatPullSuite` (the port's sentences), `ClickHouseStoreFailureSuite` and
 `ClickHouseStoreFailureHttpSuite` (the callers' handling of the store's failures), `ClickHouseLiveSuite`,
 `ClickHouseAccountsSuite`, `ClickHouseHttpSuite`, `ClickHouseStandingSuite`, `ClickHouseDeclaredIdsSuite`,
-`ClickHouseChatIdentitiesSuite` and `ClickHouseBlabberStorageSuite`; and `storage.clickhouse.ClickHouseStorageSuite`,
+`ClickHouseChatIdentitiesSuite` and `ClickHouseBlabberStorageSuite`; the held cases of a pull and of the routes on
+this storage, its steps held through the hook it is built with (`ClickHouseHeldPullSuite`, the 15 cases of the form
+that goes by the store's own mark, and `ClickHouseHeldRoutesSuite`; `support.ClickHouseHeld`); what only this store
+shows of a pull in two parts (`storage.clickhouse.ClickHousePullSuite`: two pulls of one participant in one step, an
+attach of the session and messages between a pull's answer and its step, an archive and the absence sweep there, a
+pull's work that throws after it wrote, a step that the queue of units that write refuses, a pull beyond those the
+storage holds, the server killed around a step's block, a step open across a second engine's commit, a step at its
+size); and `storage.clickhouse.ClickHouseStorageSuite`,
 what only that store has and what stands there for PostgreSQL's waits: two engines over one database (of two units on
-one state one commits and the other is refused for another writer: two creators of a room, two posts, a pull and a
-detach), a unit held after its opening read (it reads its one state; in one process it holds the next writing unit
+one state one commits and the other is refused for another writer: two creators of a room, two posts; a pull whose
+session the other process detached is decided again in its step and comes out empty), the background's admission of
+its units that only read and a serving process's admissions, a unit held after its opening read (it reads its one state; in one process it holds the next writing unit
 and no reading one), a commit whose outcome was lost with the server down beyond the unit's deadline, the server
 killed before a block is whole, the engine's two bounds of a unit, what PostgreSQL's unique keys refuse, the layout
 (a second `migrate`, a store's own bucket, another layout refused), production's bucket of 1 024 across its boundary,
@@ -1645,9 +1653,8 @@ things differ from the other legs, each stated by the leg:
   removed expects the names free on the stores that release them and `username-unavailable` on the one that keeps
   them (`StorageLeg.keepsIdentities`; owner decision Q294), with the refused declaration and its remedy there.
 
-Not on that leg yet: the cases of the test store that writes later with its steps held (`BatchingPullSuite`,
-`BatchingRoutesSuite`: the adapter runs a pull as one unit, so it has no step to hold), the counterpart of
-`PostgresAccountRacesSuite`, and of the two PostgreSQL suites of search by meaning these cases. Of
+Not on that leg yet: the counterpart of `PostgresAccountRacesSuite`, and of the two PostgreSQL suites of search by
+meaning these cases. Of
 `PostgresSearchSuite`: that no semantic or hybrid answer tells a non-party of a direct message between others; a
 message searchable from the commit that stores it and not before; a store without an endpoint queues and embeds
 nothing; a scope that changes while a page is read; the configuration's answer off in every mode with its retention,
