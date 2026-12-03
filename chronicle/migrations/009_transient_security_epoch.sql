@@ -23,13 +23,8 @@ DROP TRIGGER IF EXISTS ch_security_users ON ch_users;
 CREATE TRIGGER ch_security_users AFTER UPDATE ON ch_users
 FOR EACH ROW WHEN (OLD IS DISTINCT FROM NEW) EXECUTE FUNCTION ch_advance_security_epoch();
 
-DROP TRIGGER IF EXISTS ch_security_sessions ON ch_sessions;
-CREATE TRIGGER ch_security_sessions AFTER DELETE ON ch_sessions
-FOR EACH ROW EXECUTE FUNCTION ch_advance_security_epoch();
-
-DROP TRIGGER IF EXISTS ch_security_session_update ON ch_sessions;
-CREATE TRIGGER ch_security_session_update AFTER UPDATE ON ch_sessions
-FOR EACH ROW WHEN (OLD IS DISTINCT FROM NEW) EXECUTE FUNCTION ch_advance_security_epoch();
+-- The triggers of the browser sessions are migration 034's, on the shared account table to which the sessions moved
+-- (ponygirls_account_sessions): this file made them on ch_sessions, which a database of this release no longer has.
 
 DROP TRIGGER IF EXISTS ch_security_sources ON ch_sources;
 CREATE TRIGGER ch_security_sources AFTER UPDATE ON ch_sources
@@ -52,7 +47,7 @@ DO $$
 DECLARE
   relation_name text;
 BEGIN
-  FOREACH relation_name IN ARRAY ARRAY['ch_members','ch_users','ch_sessions','ch_sources','ch_revisions','ch_generations'] LOOP
+  FOREACH relation_name IN ARRAY ARRAY['ch_members','ch_users','ch_sources','ch_revisions','ch_generations'] LOOP
     EXECUTE format('DROP TRIGGER IF EXISTS ch_security_truncate ON %I',relation_name);
     EXECUTE format('CREATE TRIGGER ch_security_truncate AFTER TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION ch_advance_security_epoch()',relation_name);
   END LOOP;
