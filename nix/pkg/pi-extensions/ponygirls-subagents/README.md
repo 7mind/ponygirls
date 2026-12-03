@@ -659,16 +659,16 @@ each with its own timeout (default 120 s, at most 600 s); a non-zero exit
 forbids approval. `promisedOutputs` (writers only) name files the
 deliverable must contain; they are part of the reviewed candidate.
 
-Every place that takes a specification (`gate` and `review` of `spawn_agent`,
-`gate` of `send_message` and of `manage_gate`) declares its fields with their
-descriptions, about 1,900 characters per place, and the tool's description
-says what the argument is for. Three shorter declarations were measured
-against this one on four models (`scripts/tool-definition-pilot`) and lost:
-declared once and referred to, a mid-sized model sent `review: {}` or left the
-argument out; declared without the field descriptions, or with a description
-on the object and a shortened tool description, another model put the thinking
-level inside `model`, which the gate refuses. The definitions of `send_message`
-and `manage_gate` are therefore as they were before that comparison.
+The definitions of `spawn_agent`, `send_message` and `manage_gate` are long
+and repeat the gate's fields at four places. Shorter ones were compared with them
+on four models in `scripts/tool-definition-pilot` and are not used: with the
+gate declared once and referred to, a mid-sized model sent `review: {}`; with
+the fields declared without their descriptions, or with shortened tool
+descriptions, another model put a reviewer's thinking level inside `model`,
+which the gate refuses; and with a shortened `spawn_agent` a mid-sized model
+wrote the arguments of a call with a review as invalid JSON in 4 of 8 sessions
+(none of 4 with this text). `list_agents`, `read_agent` and `close_agent` are
+the shorter texts of that comparison.
 
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision

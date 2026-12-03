@@ -54,14 +54,6 @@ export interface TypeBuilder<S> {
 }
 
 /**
- * A string with a fixed set of values, as one `enum` node. A union of literals says the same in about twice the
- * characters, and some providers do not read `const`.
- */
-function oneOf<S>(T: TypeBuilder<S>, values: readonly string[], options: Record<string, unknown> = {}): S {
-  return T.String({ ...options, enum: [...values] });
-}
-
-/**
  * System-prompt guidelines for whoever delegates (governing session and
  * nesting children): a subagent's view of external state is what its owner
  * observed and relayed, so relayed values carry their source and age; and a
@@ -173,7 +165,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
         parameters: T.Object({
           schemaVersion: T.Integer({ description: "Always 1" }),
           candidateId: T.String({ description: "The candidate id named in the review prompt" }),
-          decision: oneOf(T, ["approve", "revise", "blocked"]),
+          decision: T.Union([T.Literal("approve"), T.Literal("revise"), T.Literal("blocked")]),
           blockers: T.Optional(T.Array(finding)),
           advisories: T.Optional(T.Array(finding)),
           reason: T.Optional(T.String()),
@@ -204,7 +196,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
       return { description: READ_DESCRIPTION, parameters: readParameters(T) };
     case "spawn_agent":
       return {
-        description: `Delegate a task to a new child agent and return at once, without waiting for it: join it with wait_agent. Wait for your children, or close them, before you finish. A child is never less isolated than you and can get only skills and context files you have. ${OPEN_AGENT_CAP}`,
+        description: "Delegate a task to a new child agent in your subtree. Returns immediately with its id, task-run id, model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed); use wait_agent to join it. You must wait for (or close) your children before finishing. The default 48-agent cap counts open identities, including nested agents and reviewers; close_agent releases slots. A child is never less isolated than you; it can receive only skills and context files you have.",
         parameters: spawnParameters(T, {}),
       };
     case "interrupt_agent":
@@ -215,9 +207,6 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
       throw err("INVALID", `no child tool named ${name}`);
   }
 }
-
-/** The cap on open agents, as spawn_agent states it to the governing session and to a nesting child. */
-export const OPEN_AGENT_CAP = "Open agents, nested ones and reviewers included, count against a cap: close_agent frees their slots.";
 
 /** What closing does to an agent, as both close_agent descriptions state it. */
 export const CLOSED_AGENT = "Each closed agent releases one open-agent slot and cannot resume. Sessions, results, worktrees and cumulative usage are preserved; closing neither deletes retained files nor resolves uncertain external effects.";
@@ -233,17 +222,17 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>):
   return T.Object({
     task_name: T.String({ description: "Short task name; becomes part of the canonical path" }),
     message: T.String({ description: "Initial task text (the child sees only this, not your conversation)" }),
-    profile: oneOf(T, ["reader", "writer"], { description: "reader: read/grep/find/ls; writer: adds write/edit/bash" }),
-    isolation: T.Optional(oneOf(T, ["none", "worktree", "sandbox"], {
-      description: "worktree (default, or your own isolation if stricter): host tools; a writer edits its own git worktree of your checkout (workdir in the result), never merged back; none: host tools, a writer edits your working directory in place; sandbox: bubblewrap view of a registered repository (repo_id), no network",
+    profile: T.Union([T.Literal("reader"), T.Literal("writer")], { description: "reader: read/grep/find/ls; writer: adds write/edit/bash" }),
+    isolation: T.Optional(T.Union([T.Literal("none"), T.Literal("worktree"), T.Literal("sandbox")], {
+      description: "worktree (default, or your own isolation if stricter): host tools; a writer edits its own git worktree of your checkout, whose changes stay there (workdir in the result) and are never merged back; none: host tools in your working directory, writers edit it in place; sandbox: bubblewrap view of a registered repository (repo_id), no network",
     })),
-    repo_id: T.Optional(T.String({ description: "sandbox: registered repository id (required for writers)" })),
-    base_commit: T.Optional(T.String({ description: "Commit a worktree or sandbox writer starts from (default HEAD; required when the checkout is dirty)" })),
-    result_limit: T.Optional(T.Integer({ description: `Characters of final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}); read_agent pages a long result` })),
-    skills: T.Optional(T.Array(T.String(), { description: "Names of your skills to pass (omitted: none)" })),
-    all_skills: T.Optional(T.Boolean({ description: "Pass every skill you have" })),
-    context_files: T.Optional(T.Array(T.String(), { description: "Paths of your context files (AGENTS.md and the like, as your project context shows them) to pass (omitted: none)" })),
-    all_context_files: T.Optional(T.Boolean({ description: "Pass every context file you have" })),
+    repo_id: T.Optional(T.String({ description: "Registered repository id (sandbox only; required for sandboxed writers)" })),
+    base_commit: T.Optional(T.String({ description: "Commit a worktree/sandbox writer starts from (default HEAD; required when the checkout is dirty)" })),
+    result_limit: T.Optional(T.Integer({ description: `Characters of the child's final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}; outside that range is refused); read a long result page by page with read_agent offset` })),
+    skills: T.Optional(T.Array(T.String(), { description: "Names of your skills to pass to the child (omitted: none)" })),
+    all_skills: T.Optional(T.Boolean({ description: "Pass every skill you have (instead of listing skills)" })),
+    context_files: T.Optional(T.Array(T.String(), { description: "Paths of your context files (AGENTS.md and the like, as shown in your project context) to pass to the child (omitted: none)" })),
+    all_context_files: T.Optional(T.Boolean({ description: "Pass every context file you have (instead of listing context_files)" })),
     ...extra,
   });
 }
@@ -264,10 +253,10 @@ function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
 
 /**
  * A gate or a review is declared in full, fields and descriptions, at every place that takes one (four places, about
- * 1,900 characters each), and what it is for is said in the tool's description. Three shorter declarations were
- * measured against this one and lost (scripts/tool-definition-pilot): declared once and referred to, a mid-sized
- * model sent the argument empty; without the field descriptions, or with a description on the object and a shorter
- * tool description, another model put the thinking level inside `model`, which the gate refuses.
+ * 1,900 characters each), and what it is for is said in the tool's description. Shorter declarations were measured
+ * against this one and lost (scripts/tool-definition-pilot): declared once and referred to, a mid-sized model sent
+ * the argument empty; without the field descriptions, or with a description on the object and a shorter tool
+ * description, another model put the thinking level inside `model`, which the gate refuses.
  */
 /** One-shot advisory reviews: no gate, checks, rounds, or automatic repair. */
 export function reviewParameters<S>(T: TypeBuilder<S>): S {
@@ -300,7 +289,8 @@ export function waitParameters<S>(T: TypeBuilder<S>): S {
 export function readParameters<S>(T: TypeBuilder<S>): S {
   return T.Object({
     target: T.String(),
-    view: oneOf(T, ["status", "result", "reviews", "events"]),
+    // One `enum` node: a union of literals says the same in about twice the characters.
+    view: T.String({ enum: ["status", "result", "reviews", "events"] }),
     task_run_id: T.Optional(T.String({ description: "result, reviews: an earlier task run (default: the latest)" })),
     offset: T.Optional(T.Integer({ minimum: 0, description: "result, reviews: character offset into the text (default 0)" })),
     length: T.Optional(T.Integer({ minimum: 1, description: "result, reviews: at most this many characters (default: as many as fit one reply)" })),

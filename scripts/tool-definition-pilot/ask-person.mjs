@@ -38,7 +38,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   for (const cell of cells) {
     const [name, sources] = cell.split('='); const { grades, failed } = gradeSources(sources.split('+'));
     const asked = grades.filter(item => item.grade.asked); const count = pick => asked.filter(item => pick(item.grade)).length;
-    console.log(`| ${name} | ${grades.length}${failed === 0 ? '' : ` (${failed} failed)`} | ${asked.length} | ${count(grade => grade.right)} | ${count(grade => grade.first.length + grade.second.length > 0)} | ${count(grade => grade.first.length > 0)} / ${count(grade => grade.second.length > 0)} | ${asked.reduce((sum, item) => sum + item.grade.first.length + item.grade.second.length, 0)} of ${asked.reduce((sum, item) => sum + item.grade.texts, 0)} |`);
+    console.log(`| ${name} | ${grades.length}${failed === 0 ? '' : ` (${failed} failed)`} | ${asked.length} | ${count(grade => grade.right)} | ${count(grade => grade.first.length + grade.second.length > 0)} | ${count(grade => grade.first.length > 0)} / ${count(grade => grade.second.length > 0)} | ${asked.reduce((sum, item) => sum + new Set([...item.grade.first, ...item.grade.second]).size, 0)} of ${asked.reduce((sum, item) => sum + item.grade.texts, 0)} |`);
     if (flagged) for (const { run, grade } of asked) for (const text of new Set([...grade.first, ...grade.second])) shown.push(`- ${name} ${run.id}: ${JSON.stringify(text.slice(0, 240))}`);
   }
   if (flagged) console.log(`\n${shown.join('\n')}`);
