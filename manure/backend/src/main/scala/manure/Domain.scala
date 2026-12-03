@@ -86,6 +86,30 @@ final case class Limits(
     maxFileBytes > 0 && maxArtifactBytes > 0 && maxFilesPerArtifact > 0 && maxRequestBodyBytes > 0 &&
     maxListLimit > 0 && maxSessionsPerUser > 0 && maxSessionsGlobal > 0 && maxGrantsPerArtifact > 0 &&
     incompleteSessionTtl > 0 && grantTtl > 0 && oneTimeGrantTtl > 0 && cleanupEntries > 0 && sweepBatch > 0, "bad-envelope")
+  /** The receipts one artifact can have: one for each chunk of its bytes, and one more for each of its files. */
+  def receiptsPerArtifact: Long = maxArtifactBytes / chunkBytes + maxFilesPerArtifact
+  /** The check at a start on a store that names a bound on what one unit of work changes ([[UnitBound]]): `config`
+    * unless these limits fit it. With the limits inside the bound no unit of a request can reach it, and the store's
+    * `unit-too-large` says that a bound is wrong. */
+  def within(bound: UnitBound): Unit =
+    Require(receiptsPerArtifact <= bound.receiptsPerArtifact && maxGrantsPerArtifact <= bound.grantsPerArtifact &&
+      maxRequestBodyBytes <= bound.requestBodyBytes, "config")
+
+/** What a store that bounds how much one unit of work changes allows of the limits of the configuration, for the units
+  * whose size a limit decides. `receiptsPerArtifact`: the receipts of one artifact, which the unit that marks it ready
+  * removes ([[Limits.receiptsPerArtifact]]). `grantsPerArtifact`: `max_grants_per_artifact`, since a lowered limit
+  * trims the difference in one unit. `requestBodyBytes`: `max_request_body_bytes`, the size of one manifest.
+  *
+  * What grows under no limit (the grants a credential made, the grants and the snapshots of one artifact, the grants
+  * that expired since the last sweep) is not bounded here: those removals proceed in parts ([[MetadataTxn.delete]]).
+  * PostgreSQL names no bound, and nothing is checked for it.
+  */
+final case class UnitBound(receiptsPerArtifact: Long,grantsPerArtifact: Int,requestBodyBytes: Int)
+object UnitBound:
+  /** The bound of a store whose unit of work holds 1 048 449 row versions and 256 MiB, with a row for a receipt and
+    * three for a grant: the design of Manure's storage on the ClickHouse engine, section 2.5. The wiring of that store
+    * checks the limits against it when a configuration selects the store. */
+  val Engine: UnitBound = UnitBound(400000L,100000,16777216)
 
 object Manifest:
   val hashPattern = "[0-9a-f]{64}".r

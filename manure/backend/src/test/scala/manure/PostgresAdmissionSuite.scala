@@ -72,7 +72,7 @@ final class PostgresAdmissionSuite extends FunSuite:
             def due(after: Option[String],limit: Int,now: Double): Vector[String] = artifacts(after,limit).map(_.id)
             def catalogue(s: CataloguePolicy.Selection): Vector[Artifact] = tx.catalogue(s)
             def put(a: Artifact): Unit = tx.put(a)
-            def delete(id: String): Unit = tx.delete(id)
+            def delete(id: String): Boolean = tx.delete(id)
             def externalPassword(id: String): Option[ExternalPasswordSecret] = tx.externalPassword(id)
             def putExternalPassword(id: String,password: Option[ExternalPasswordSecret]): Unit = tx.putExternalPassword(id,password)
             def reservation: Long = tx.reservation
@@ -87,9 +87,9 @@ final class PostgresAdmissionSuite extends FunSuite:
             def putContent(g: ContentGrant): Unit = tx.putContent(g)
             def deleteContent(h: String): Unit = tx.deleteContent(h)
             def trimContent(id: String,max: Int,newest: String): Unit = tx.trimContent(id,max,newest)
-            def revokeArtifact(id: String): Unit = tx.revokeArtifact(id)
-            def revokeCredential(user: String,token: String): Unit = tx.revokeCredential(user,token)
-            def sweepGrants(now: Double): Unit = tx.sweepGrants(now)
+            def revokeArtifact(id: String): Boolean = tx.revokeArtifact(id)
+            def revokeCredential(user: String,token: String): Boolean = tx.revokeCredential(user,token)
+            def sweepGrants(now: Double): Boolean = tx.sweepGrants(now)
           body(observed)
         }.flatTap(_ => if pauseAfterCommit then IO.blocking(page.hold()) else IO.unit)
   private def revalidated(trace: SweepTrace,id: String,old: Double,fresh: Double,state: UploadState): Unit =

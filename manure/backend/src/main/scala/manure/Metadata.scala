@@ -73,19 +73,34 @@ trait MetadataTxn extends MetadataReads:
     * under the version of this content; an artifact in any other state is hidden from every query. */
   def put(artifact: Artifact): Unit
   /** Deletes the artifact with its receipts, grants, recoverable password and search snapshots and, in this unit of
-    * work, hides it from every query ([[SearchProjection.remove]]); nothing for an unknown id. */
-  def delete(id: String): Unit
+    * work, hides it from every query ([[SearchProjection.remove]]); nothing, and `false`, for an unknown id.
+    *
+    * '''In parts.''' A store may bound how much one unit of work changes (`unit-too-large`), and the grants and the
+    * snapshots of one artifact grow under no limit of the configuration. So a store may remove a part and answer
+    * `true`: more is left, something was removed, and the caller asks again in a later unit. A part removes grants
+    * of the artifact; or, once it has hidden the artifact from every query, snapshots, which no hit can name any
+    * more. The artifact, with all that is left of it, is removed in the unit in which the answer is `false`: until
+    * then it is stored and served by its id. PostgreSQL removes everything in one unit and answers `false`. */
+  def delete(id: String): Boolean
   def putExternalPassword(id: String, password: Option[ExternalPasswordSecret]): Unit
   def putReceipt(receipt: Receipt): Unit
   def deleteReceipt(id: String, path: String, offset: Long): Unit
+  /** Removes the receipts of the artifact. What it removes is bounded by the limits: a receipt for each chunk and
+    * each file of one artifact ([[Limits.receiptsPerArtifact]]). */
   def clearReceipts(id: String): Unit
   def putOneTime(grant: OneTimeGrant): Unit
   def putContent(grant: ContentGrant): Unit
   def deleteContent(hash: String): Unit
   def trimContent(id: String, max: Int, newestHash: String): Unit
-  def revokeArtifact(id: String): Unit
-  def revokeCredential(user: String, token: String): Unit
-  def sweepGrants(now: Double): Unit
+  /** Removes the grants of the artifact, of both kinds. In parts, as [[delete]] says: `true` when a part was removed
+    * and more is left, for the caller to ask again in a later unit. */
+  def revokeArtifact(id: String): Boolean
+  /** Removes the grants the credential made, of both kinds. In parts, as [[delete]] says. A unit of work that ends a
+    * credential ends it whatever this answers: from the end of that unit no grant the credential made is honoured,
+    * removed or not, since every use of such a grant asks for the credential again. */
+  def revokeCredential(user: String, token: String): Boolean
+  /** Removes the grants whose expiry is at or before `now`. In parts, as [[delete]] says. */
+  def sweepGrants(now: Double): Boolean
 
 trait JdbcTransactions:
   def transaction[A](body: Connection => A): IO[A]
@@ -269,8 +284,9 @@ private[manure] final class PostgresTxn(c: Connection,search: PostgresSearch) ex
     CatalogueProjection.backfill(c,a)
     ArtifactMetadataProjection.backfill(c,a)
     search.put(c,a)
-  def delete(id: String): Unit =
-    search.remove(c,id); revokeArtifact(id); clearReceipts(id); exec(c,"DELETE FROM manure.artifacts WHERE id=?",Exact.utf8(id))
+  // Each of the four removes everything by the statements it had and answers that nothing is left: no later unit.
+  def delete(id: String): Boolean =
+    search.remove(c,id); revokeArtifact(id); clearReceipts(id); exec(c,"DELETE FROM manure.artifacts WHERE id=?",Exact.utf8(id)); false
   def putExternalPassword(id: String, password: Option[ExternalPasswordSecret]): Unit = password match
     case None => exec(c,"DELETE FROM manure.external_passwords WHERE artifact_id=?",Exact.utf8(id))
     case Some(secret) => exec(c,"INSERT INTO manure.external_passwords(artifact_id,password) VALUES(?,?) ON CONFLICT(artifact_id) DO UPDATE SET password=excluded.password",Exact.utf8(id),Exact.utf8(secret.reveal))
@@ -285,12 +301,15 @@ private[manure] final class PostgresTxn(c: Connection,search: PostgresSearch) ex
     // Keep the actual newly-issued grant even when the source clock ties and its
     // random hash sorts lower. Retain max-1 deterministic prior grants.
     exec(c,"DELETE FROM manure.content_grants WHERE grant_hash IN (SELECT grant_hash FROM manure.content_grants WHERE artifact_id=? AND grant_hash<>? ORDER BY created_at_value DESC,grant_hash DESC OFFSET ?)",Exact.utf8(id),Exact.utf8(newestHash),max-1)
-  def revokeArtifact(id: String): Unit =
+  def revokeArtifact(id: String): Boolean =
     exec(c,"DELETE FROM manure.one_time_grants WHERE artifact_id=?",Exact.utf8(id))
     exec(c,"DELETE FROM manure.content_grants WHERE artifact_id=?",Exact.utf8(id))
-  def revokeCredential(user: String,token: String): Unit =
+    false
+  def revokeCredential(user: String,token: String): Boolean =
     exec(c,"DELETE FROM manure.one_time_grants WHERE user_id=? AND token_id=?",Exact.utf8(user),Exact.utf8(token))
     exec(c,"DELETE FROM manure.content_grants WHERE user_id=? AND token_id=?",Exact.utf8(user),Exact.utf8(token))
-  def sweepGrants(now: Double): Unit =
+    false
+  def sweepGrants(now: Double): Boolean =
     exec(c,"DELETE FROM manure.one_time_grants WHERE expires_at_value<=?",now)
     exec(c,"DELETE FROM manure.content_grants WHERE expires_at_value<=?",now)
+    false

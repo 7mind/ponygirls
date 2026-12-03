@@ -554,9 +554,142 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
     assertEquals((deleted,removed),(deletes,2))
     assertEquals(units,deletes.map((label,_) => label -> 1))
     if !postgres then
-      val (dueDeleted,dueUnits,dueRemoved) = BackendFixture.memory(MemoryChoices(dueOnly=true)).use(swept).unsafeRunSync()
+      val (dueDeleted,dueUnits,dueRemoved) = BackendFixture.memory(MemoryChoices(dueOnly=true,part=None)).use(swept).unsafeRunSync()
       assertEquals((dueDeleted,dueRemoved),(deletes,2))
       assertEquals(dueUnits,Map("expired" -> 1,"idle" -> 1,"publishing" -> 0,"ready" -> 0,"fresh" -> 1))
+  }
+
+  // ---- The four operations in parts, and the limits check (slice S2-PM, design 2.5). ----
+
+  /** A store that removes at most two grants or snapshots a call: what the in-memory leg adds to each case below. */
+  private val twoACall = MemoryChoices(dueOnly=false,part=Some(2))
+  /** The fixture's service over a store that tells its units and calls ([[StoreCalls]]) under one that fails the
+    * units a case names ([[StoreFaults]]): an operation in parts is counted, and interrupted between two parts. */
+  private final class Parted(val f: BackendFixture,val faults: StoreFaults,val calls: StoreCalls,val service: Artifacts,val search: Search):
+    /** How many units of work that may write `work` took, and how often it made the watched call. */
+    def counted[A](call: String)(work: IO[A]): IO[(Int,Int)] = calls.units *> work *> calls.units.map { seen =>
+      (seen.count(_.kind == "transaction"),seen.map(_.calls.count(_.startsWith(call))).sum)
+    }
+    /** `work` with its second unit of work, if it takes one, failed by the store: the first part is made, nothing
+      * after it. */
+    def interrupted[A](work: IO[A]): IO[Either[Throwable,A]] = faults.fail("metadata",StoreFaults.unknown,FaultPoint.Refused,1) *> work.attempt <* faults.disarm
+    /** How many of these grants are stored, of either kind. */
+    def left(values: Vector[String]): IO[Int] = f.metadata.read(tx => values.count(v => tx.content(SecretCodec.sha256(v)).nonEmpty || tx.oneTime(SecretCodec.sha256(v)).nonEmpty))
+    /** Three content grants of the internal artifact made by `identity`, each through a one-time grant that stays
+      * stored: six grants of the credential and of the artifact. All their values, the content grants last. */
+    def granted(identity: Identity,id: String): IO[Vector[String]] = (1 to 3).toVector.traverse { _ =>
+      f.artifacts.createGrant(identity,id).flatMap(once => f.artifacts.redeem(id,once).map(content => (once,content._1)))
+    }.map(pairs => pairs.map(_._1) ++ pairs.map(_._2))
+    def found(name: String): IO[List[String]] = search.query(f.other,wire.SearchQuery(name,wire.SearchMode.Lexical,wire.SearchFilter(None,None,None,Nil,None,None),10,None),f.config.apiOrigin)
+      .map(_.hits.map(_.artifact.artifactId))
+  private def parted[A](f: BackendFixture)(body: Parted => IO[A]): IO[A] = Semaphore[IO](1L).flatMap { gate =>
+    val calls = new StoreCalls(f.metadata)
+    val faults = new StoreFaults
+    val metadata = faults.metadata(calls.metadata)
+    body(new Parted(f,faults,calls,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,gate,f.faults),
+      new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)))
+  }
+  /** `scenario` on the leg's store, which removes everything in one call, and, on the in-memory leg, on a store that
+    * removes two a call. */
+  private def wholeAndParts[A](scenario: Parted => IO[A])(whole: A => Unit,parts: A => Unit): Unit =
+    whole(BackendFixture.resource(postgres).use(parted(_)(scenario)).unsafeRunSync())
+    if !postgres then parts(BackendFixture.memory(twoACall).use(parted(_)(scenario)).unsafeRunSync())
+
+  test("a patch that changes the visibility changes it in the unit in which no grant is left to revoke: on a store that removes in parts an interrupted patch leaves the artifact as it was, with fewer grants, and the patch made again completes; a store that removes everything takes one unit") {
+    wholeAndParts { p => import p.*; for
+      a <- uploaded(f)
+      values <- granted(f.identity,a.id)
+      change = service.patch(f.identity,a.id,ArtifactPatch(None,Some(Visibility.Public),TtlPatch.Unchanged))
+      first <- interrupted(change)
+      between <- (f.artifacts.info(f.identity,a.id).map(_.visibility),left(values)).tupled
+      (units,asked) <- counted("revokeArtifact")(if first.isLeft then change else IO.unit)
+      after <- (f.artifacts.info(f.identity,a.id).map(_.visibility),left(values)).tupled
+    yield (first.left.toOption,between,(units,asked),after) }(
+      whole => assertEquals(whole,(None,(Visibility.Public,0),(0,0),(Visibility.Public,0))),
+      parts => assertEquals(parts,(Some(StoreFaults.unknown),(Visibility.Internal,4),(2,2),(Visibility.Public,0))))
+  }
+  test("a rotation stands whatever is left of the grants: on a store that removes in parts a grant that is still stored carries the earlier password and is refused, and what is left is asked for again; a store that removes everything takes one unit") {
+    wholeAndParts { p => import p.*; for
+      a <- uploaded(f,Visibility.External)
+      old <- f.artifacts.externalPassword(f.identity,a.id).map(_.get)
+      values <- (1 to 5).toVector.traverse(_ => f.artifacts.unlock(a.id,old).map(_._1))
+      // The units after the first are asked for what is left and may fail: the rotation's answer is the new password.
+      rotated <- interrupted(service.rotate(f.identity,a.id))
+      stored <- left(values)
+      refused <- values.traverse(v => f.artifacts.contentInfo(a.id,Some(v),None,None).attempt.map(_.left.toOption.collect { case e: DomainError => e.code }))
+      _ <- fails("password-invalid",f.artifacts.unlock(a.id,old))
+      _ <- f.artifacts.unlock(a.id,rotated.toOption.get)
+      again <- f.artifacts.unlock(a.id,rotated.toOption.get).map(_._1)
+      (units,asked) <- counted("revokeArtifact")(service.rotate(f.identity,a.id))
+      remaining <- left(values :+ again)
+    yield (rotated.isRight,stored,refused.distinct,(units,asked),remaining) }(
+      whole => assertEquals(whole,(true,0,Vector(Some("password-required")),(1,1),0)),
+      // Five grants: the rotation's unit removes two and the next unit is the one the case fails, so three are left.
+      // The second rotation meets those and two of the new password: its own unit and two more remove them.
+      parts => assertEquals(parts,(true,3,Vector(Some("password-required")),(3,3),0)))
+  }
+  test("a deletion removes the artifact in the unit in which nothing else is left of it: on a store that removes in parts a deletion interrupted between two parts leaves the artifact readable, with fewer grants, and is completed when it is made again; a store that removes everything takes one unit") {
+    wholeAndParts { p => import p.*; for
+      a <- uploaded(f)
+      values <- granted(f.identity,a.id)
+      first <- interrupted(service.delete(f.identity,a.id))
+      between <- (f.artifacts.info(f.identity,a.id).attempt.map(_.map(_.state).left.map(_ => ())),left(values),IO(live(f,a.id))).tupled
+      served <- f.artifacts.openContent(a.id,"資料/file.txt",None,None,Some(f.identity)).use((_,file) => IO.blocking(file.read(0,bytes.length).toVector)).attempt.map(_.toOption)
+      (units,asked) <- counted("delete")(if first.isLeft then service.delete(f.identity,a.id) else IO.unit)
+      _ <- fails("not-found",f.artifacts.info(f.identity,a.id))
+      after <- (left(values),IO(live(f,a.id))).tupled
+    yield (first.left.toOption,between,served,(units,asked),after) }(
+      whole => assertEquals(whole,(None,(Left(()),0,false),None,(0,0),(0,false))),
+      // Six grants and a snapshot: two grants a unit, then the unit that finds no more than a part.
+      parts => assertEquals(parts,(Some(StoreFaults.unknown),(Right(UploadState.Ready),4,true),Some(bytes.toVector),(3,3),(0,false))))
+  }
+  test("a deletion of an artifact with more snapshots than a part first hides it from every query: interrupted after that part it is served by its id and not found, found again after start-up's reprojection, and deleted when the deletion is made again") {
+    wholeAndParts { p => import p.*; for
+      a <- uploaded(f)
+      _ <- Vector("snapshotneedle one","snapshotneedle two","snapshotneedle three").traverse_(name => f.artifacts.patch(f.identity,a.id,ArtifactPatch(Some(name),None,TtlPatch.Unchanged)))
+      versions <- f.search.read(_.snapshots(a.id).size)
+      before <- found("snapshotneedle")
+      first <- interrupted(service.delete(f.identity,a.id))
+      hidden <- (f.artifacts.info(f.identity,a.id).attempt.map(_.map(_.name).toOption),found("snapshotneedle"),f.search.read(_.snapshots(a.id).size)).tupled
+      _ <- f.search.reproject()
+      reprojected <- if first.isLeft then found("snapshotneedle") else IO.pure(Nil)
+      _ <- if first.isLeft then service.delete(f.identity,a.id) else IO.unit
+      after <- (f.artifacts.info(f.identity,a.id).attempt.map(_.isRight),found("snapshotneedle"),f.search.read(_.snapshots(a.id).size)).tupled
+    yield (versions,before == List(a.id),first.isLeft,hidden,reprojected == List(a.id),after) }(
+      whole => assertEquals(whole,(4,true,false,(None,Nil,0),false,(false,Nil,0))),
+      parts => assertEquals(parts,(4,true,true,(Some("snapshotneedle three"),Nil,2),true,(false,Nil,0))))
+  }
+  test("the grants' sweep and a bearer token's own logout are asked again while the store answers that more is left; a logout that fails between two parts leaves the rest as it was and is made again; a store that removes everything is asked once") {
+    wholeAndParts { p => import p.*; for
+      a <- uploaded(f)
+      values <- granted(f.identity,a.id)
+      first <- interrupted(service.logout(f.identity))
+      between <- left(values)
+      (units,asked) <- counted("revokeCredential")(if first.isLeft then service.logout(f.identity) else IO.unit)
+      after <- left(values)
+      // Six more, expired: the artifact is neither expired nor an upload, so the pass deletes nothing but grants.
+      expiring <- granted(f.identity,a.id)
+      _ <- IO { f.clock.now += f.config.limits.grantTtl+1 }
+      (_,swept) <- counted("sweepGrants")(service.sweep())
+      gone <- left(expiring)
+      kept <- f.artifacts.info(f.identity,a.id).map(_.state)
+    yield (first.left.toOption,between,(units,asked),after,swept,gone,kept) }(
+      whole => assertEquals(whole,(None,0,(0,0),0,1,0,UploadState.Ready)),
+      parts => assertEquals(parts,(Some(StoreFaults.unknown),4,(2,2),0,3,0,UploadState.Ready)))
+  }
+  test("the limits against a store's bound on what one unit of work changes: the defaults fit the bound of the design, and a limit that lets one artifact's receipts, one artifact's grants or one manifest pass it is refused config") {
+    val limits = Limits()
+    limits.within(UnitBound.Engine)
+    assertEquals(UnitBound.Engine,UnitBound(400000L,100000,16*1024*1024))
+    assertEquals(limits.receiptsPerArtifact,2048L+10000L)
+    def refused(changed: Limits): Option[String] = scala.util.Try(changed.within(UnitBound.Engine)).failed.toOption.collect { case e: DomainError => e.code }
+    // The receipts of one artifact: its chunks and one for each file.
+    val chunks = limits.copy(chunkBytes=262144,maxArtifactBytes=262144L*390000)
+    assertEquals((chunks.receiptsPerArtifact,refused(chunks)),(400000L,None))
+    assertEquals(refused(chunks.copy(maxFilesPerArtifact=10001)),Some("config"))
+    assertEquals(refused(limits.copy(maxFilesPerArtifact=400000)),Some("config"))
+    assertEquals((refused(limits.copy(maxGrantsPerArtifact=100000)),refused(limits.copy(maxGrantsPerArtifact=100001))),(None,Some("config")))
+    assertEquals((refused(limits.copy(maxRequestBodyBytes=16777216)),refused(limits.copy(maxRequestBodyBytes=16777217))),(None,Some("config")))
   }
 
 final class ArtifactsMemorySuite extends ArtifactsContract(false)

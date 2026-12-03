@@ -81,8 +81,19 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   def catalogue(identity: Identity, selection: CataloguePolicy.Selection): IO[Vector[Artifact]] = read { tx =>
     Require(auth.live(tx,identity), "unauthorized"); tx.catalogue(selection)
   }
+  /** Asks the store again for what an operation left to remove, a unit of work each, while it answers that more is
+    * left ([[MetadataTxn.delete]], "In parts"). The operation it follows stands whatever happens here: a failure
+    * ends the asking, and what is left leaves with the grants' sweep when it expires. */
+  private def remaining(part: MetadataTxn => Boolean): IO[Unit] = metadata.transaction(part).attempt.flatMap {
+    case Right(true) => remaining(part)
+    case _ => IO.unit
+  }
+  /** A change of the visibility revokes the artifact's grants first, in the unit that changes it. Where the store
+    * removes them in parts, a unit ends at the part it removed, with the artifact as it was, and the patch runs
+    * again inside the gate: the visibility changes in the unit in which nothing is left to remove, so no grant of the
+    * earlier visibility outlives the change. */
   def patch(identity: Identity,id: String, patch: ArtifactPatch): IO[Initialized] = serialized {
-    metadata.transaction { tx =>
+    def unit: IO[Initialized] = metadata.transaction { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val a = get(tx,id)
       a.requireOwner(identity.userId)
@@ -96,13 +107,18 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       val hash = if visibility != Visibility.External then None else password.map(SecretCodec.sha256).orElse(a.externalPasswordHash)
       val updated = a.copy(name=patch.name.getOrElse(a.name),visibility=visibility,
         expiresAt=expiry.map(Exact.displayTime),expiresAtSeconds=expiry,externalPasswordHash=hash,lastActivityAt=clock.now)
-      if visibility != a.visibility then tx.revokeArtifact(id)
-      tx.put(updated)
-      if visibility != Visibility.External then tx.putExternalPassword(id,None)
-      else password.foreach(p => tx.putExternalPassword(id,Some(ExternalPasswordSecret(p))))
-      Initialized(updated,password)
-    }
+      if visibility != a.visibility && tx.revokeArtifact(id) then None
+      else
+        tx.put(updated)
+        if visibility != Visibility.External then tx.putExternalPassword(id,None)
+        else password.foreach(p => tx.putExternalPassword(id,Some(ExternalPasswordSecret(p))))
+        Some(Initialized(updated,password))
+    }.flatMap(_.fold(unit)(IO.pure))
+    unit
   }
+  /** The unit that stores the new password commits whatever is left of the grants: one that is left carries the
+    * earlier password's hash and is honoured under no other. What is left is asked for again; the rotation stands
+    * whatever comes of that. */
   def rotate(identity: Identity,id: String): IO[String] = serialized {
     metadata.transaction { tx =>
       Require(auth.live(tx,identity), "unauthorized")
@@ -111,8 +127,8 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       val password = SecretCodec.token()
       tx.put(a.copy(externalPasswordHash=Some(SecretCodec.sha256(password))))
       tx.putExternalPassword(id,Some(ExternalPasswordSecret(password)))
-      tx.revokeArtifact(id); password
-    }
+      (password,tx.revokeArtifact(id))
+    }.flatMap((password,more) => (if more then remaining(_.revokeArtifact(id)) else IO.unit).as(password))
   }
   /** Like rotation, available in every state (including expired records) until
     * deletion. This read does not refresh activity, rotate or revoke grants.
@@ -128,11 +144,15 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       }
     }
   }
+  /** The deletion is asked again inside the gate while the store answers that more is left; the files are removed
+    * after the unit that removed the artifact. Interrupted between two parts, it leaves the artifact stored, with
+    * fewer grants, and is completed when it is made again. */
   def delete(identity: Identity,id: String): IO[Unit] = serialized {
-    metadata.transaction { tx =>
+    def unit: IO[Artifact] = metadata.transaction { tx =>
       Require(auth.live(tx,identity), "unauthorized")
-      val a = get(tx,id); tx.delete(id); a
-    }.flatMap(a => blocking(payloads.cleanup(a)))
+      val a = get(tx,id); (a,tx.delete(id))
+    }.flatMap((a,more) => if more then unit else IO.pure(a))
+    unit.flatMap(a => blocking(payloads.cleanup(a)))
   }
   def status(identity: Identity,id: String): IO[UploadProgress] = serialized {
     read { tx =>
@@ -267,11 +287,16 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     val metadata = this.metadata.background
     def batch(after: Option[String],removed: Int): IO[Int] = metadata.read(_.due(after,limits.sweepBatch,clock.now)).flatMap { ids =>
       ids.traverse { id => serialized {
-        metadata.transaction { tx =>
+        // Asked again while the store answers that more is left, each time on the artifact as it is then.
+        def unit: IO[Option[Artifact]] = metadata.transaction { tx =>
           tx.artifact(id).filter { current =>
             current.expired(clock.now) || current.state == UploadState.Uploading && clock.now-current.lastActivityAt > limits.incompleteSessionTtl
-          }.map { current => tx.delete(current.id); current }
+          }.map { current => (current,tx.delete(current.id)) }
         }.flatMap {
+          case Some((_,true)) => unit
+          case other => IO.pure(other.map(_._1))
+        }
+        unit.flatMap {
           case Some(current) => blocking(payloads.cleanup(current)).as(1)
           case None => IO.pure(0)
         }
@@ -280,7 +305,8 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         if ids.size == limits.sweepBatch then batch(Some(ids.last),total) else IO.pure(total)
       }
     }
-    batch(None,0).flatTap(_ => metadata.transaction(_.sweepGrants(clock.now)) *> cleanupOrphans(metadata))
+    def grants: IO[Unit] = metadata.transaction(_.sweepGrants(clock.now)).flatMap(more => if more then grants else IO.unit)
+    batch(None,0).flatTap(_ => grants *> cleanupOrphans(metadata))
   private def issue(tx: MetadataTxn,a: Artifact,identity: Option[Identity],passwordHash: Option[String]): (String,Double) =
     val value = SecretCodec.token()
     val expiry = math.min(clock.now+limits.grantTtl,a.expiresAtSeconds.getOrElse(Double.PositiveInfinity))
@@ -318,7 +344,13 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       issue(tx,a,None,a.externalPasswordHash)
     }
   }
-  def logout(identity: Identity): IO[Unit] = serialized(metadata.transaction(_.revokeCredential(identity.userId,identity.tokenId)))
+  /** A bearer token's own logout ends no credential: it removes the grants the token made, part by part where the
+    * store removes them so, and answers when none is left. After a failure in between the rest is as it was, and the
+    * logout is made again. */
+  def logout(identity: Identity): IO[Unit] = serialized {
+    def unit: IO[Unit] = metadata.transaction(_.revokeCredential(identity.userId,identity.tokenId)).flatMap(more => if more then unit else IO.unit)
+    unit
+  }
   def logoutContent(value: String): IO[Unit] = serialized(metadata.transaction(_.deleteContent(SecretCodec.sha256(value))))
   private def authorized(tx: MetadataReads,id: String,grant: Option[String],password: Option[String],identity: Option[Identity]): Artifact =
     val a = get(tx,id)
