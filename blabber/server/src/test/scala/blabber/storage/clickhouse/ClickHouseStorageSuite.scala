@@ -308,12 +308,12 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
-  test("production's bucket of 1 024: 1 030 messages appended in one unit through the port are read across the boundary by their sequences, by ranges in both directions, by the count over the buckets' typed columns and by the size of a body; retention deletes eight a call") {
+  test("production's bucket of 1 024: 1 030 messages appended in one unit through the port are read across the boundary by their sequences, by ranges in both directions, by the count over the buckets' typed columns and by the size of a body; retention deletes 256 a call") {
     val shape = StoreShape.production(64L * 1024 * 1024, Fixtures.limits.bodyBytes)
     run(one(shape).use { (database, storage) =>
       val large = "x" * 3000
       for {
-        _ <- IO(assertEquals(shape, StoreShape(1024, 256, 256, 8)))
+        _ <- IO(assertEquals(shape, StoreShape(1024, 256, 256, 256)))
         alice <- storage.chat.transaction(session(_, "alice", "pi:a1"))
         bob <- storage.chat.transaction(session(_, "bob", "pi:b1"))
         _ <- storage.chat.transaction { unit =>
@@ -335,9 +335,11 @@ final class ClickHouseStorageSuite extends ChatSuite {
         }
         _ = assertEquals(read, (Some("message 1023"), Some(Vector("bob")), Some(1025), Some(Vector(1022, 1023, 1024, 1025, 1026, 1027)), Some(Vector(1021, 1022, 1023, 1024, 1025, 1026) -> true),
           Vector(1020, 1021, 1022, 1023, 1024, 1025, 1026, 1027), Vector(1025), Some((Vector(1026, 1027, 1028, 1029, 1030), 1025)), Some((0, 0)), Some((Vector(1021, 1023, 1025, 1027), 508))))
-        parts <- (1 to 2).toVector.traverse(_ => storage.chat.transaction { unit => unit.lockRoom(MainRoom); unit.expire(MainRoom, Start.plusSeconds(20)) })
+        // The cutoff is two parts and three seconds after the start: the messages created before it are two parts and two more.
+        cutoff = Start.plusSeconds(2L * shape.expiryPart + 3)
+        parts <- (1 to 2).toVector.traverse(_ => storage.chat.transaction { unit => unit.lockRoom(MainRoom); unit.expire(MainRoom, cutoff) })
         oldest <- storage.chat.read(_.history(MainRoom, Everything, HistoryPage.After(0), 2).map(_.messages.map(_.seq)))
-        _ = assertEquals((parts.map(part => (part.messages, part.participants, part.more)), oldest), (Vector((8, 0, true), (8, 0, true)), Some(Vector(17, 18))))
+        _ = assertEquals((parts.map(part => (part.messages, part.participants, part.more)), oldest), (Vector((256, 0, true), (256, 0, true)), Some(Vector(513, 514))))
       } yield ()
     })
   }

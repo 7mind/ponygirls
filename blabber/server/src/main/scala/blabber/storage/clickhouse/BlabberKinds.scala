@@ -71,14 +71,24 @@ object StoreShape {
   val ProductionBucket = 1024
   /** The most rows of a page. */
   val PageRows = 256
-  /** A part's sources are purged from the index in one call, by ranges of its keys whatever their number up to the
-    * thousand rows one range of the index reads, so a part's unit is nine statements at 8 messages and at 256.
-    * Measured through the storage on an owned server at a load of 43 to 47 (`blabber/README.md`, "The storage on
-    * ClickHouse"): a part of 256 messages holds the writers' queue for 147 ms at the median (169 at the most) where
-    * each message has a job, an accepted vector and a publication, and for 112 ms in an index without a profile; a
-    * part of 8 for 117 and 89 ms. So a request waits behind a part for about as long as behind a post, and a backlog
-    * of 100 000 messages is 391 parts. Its block is six row versions a message with a profile: 1 537 of the
-    * 1 048 448 a unit may change. */
+  /** How many messages a call of `expire` deletes at the most in a serving process, chosen by measurement (the
+    * design's 13.6 and 14; `blabber/README.md`, "Search at a chat's size"; the program is
+    * `ClickHouseSearchMeasurements` of the test sources). A part's sources are purged from the index in one call, by
+    * ranges of its keys whatever their number up to the thousand rows one range of the index reads, so a part's unit
+    * is nine statements at every size measured. Through the storage on an owned server, the median of a part's unit
+    * with its least and its most:
+    *
+    *  - where each message has a job, an accepted vector and a publication (an index with a profile), at a load of 43
+    *    to 47: 117 ms (105 to 134) for a part of 8, 113 ms (107 to 116) for 64, 147 ms (131 to 169) for 256, whose
+    *    block is 1 537 row versions of the 1 048 448 a unit may change;
+    *  - in an index without a profile, at the same load: 89 ms (81 to 96), 97 ms (82 to 97) and 112 ms (92 to 115);
+    *  - a burst, 10 000 messages of one room due at once, without a profile at a load of 29 to 40: 178 s in 1 250
+    *    parts of 8 (138 ms a part), 5.2 s in 40 parts of 256 (124 ms), 1.9 s in 10 parts of 1 024 (198 ms).
+    *
+    * So a part of 256 holds the writers' queue about as long as a post does, with a profile or without, and a
+    * backlog costs 0.5 ms a message where a part of 8 cost 17.8. A part of 1 024 was measured without a profile only
+    * and is beyond the thousand rows of one range of the index. The value was 8 while a message's source was purged
+    * by four statements of its own. */
   val ProductionExpiryPart = 256
   /** How many messages one statement reads, for an engine that accepts answers of `maxAnswerBytes` and a service
     * of these three limits (the design's B9): as many of the heaviest row those limits admit as one answer holds
