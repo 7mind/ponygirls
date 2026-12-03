@@ -21,6 +21,9 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
     assertEquals(result.left.map(code),Left(expected))
   }
   private def changed(f: BackendFixture,users: Vector[UserConfig]): Accounts = new Accounts(f.metadata,new Auth(users))
+  /** The test hasher the cases give their account planes, as the guard sees it (`UnitsOpen.hasher`): a hash or a check
+    * it makes on a thread that is running a metadata transaction fails the case. The cases name it as they did. */
+  private val FastPasswordHasher: ponygirls.auth.PasswordHasher = ponygirls.auth.UnitsOpen.hasher(ponygirls.auth.FastPasswordHasher)
 
   test("password sessions are independent durable credentials, never bearer tokens, with no clock deadline") { run { f =>
     val accounts = new Accounts(f.metadata,f.auth)

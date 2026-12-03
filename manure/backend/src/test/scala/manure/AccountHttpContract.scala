@@ -57,7 +57,7 @@ abstract class AccountHttpContract(postgres: Boolean) extends FunSuite with pony
     val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
     new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp))
+      new AccountPlane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp))
   protected def app(f: BackendFixture,adjust: Config => Config = c => c): Http = http(f,f.metadata,f.artifacts,adjust)
   /** The adapter over a metadata store that counts the transactions it starts. */
   private def counted(f: BackendFixture,adjust: Config => Config = c => c): IO[(Http,AtomicInteger)] = countedGated(f,adjust,gate)
