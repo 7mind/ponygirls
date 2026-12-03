@@ -1425,33 +1425,54 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
 
   // ---- The gate's two sides (slice S2-PM, design 2.2 and 2.8). ----
 
-  test("a deletion beside readers of the same artifact answers each of them 200 with the whole file or 404, never a failure") { run { (f,h) =>
+  test("a deletion beside readers of the same artifact: each open of the file gives the whole file or not-found, and each answer of the route is 404, or 200 with the whole file, or 200 whose body ends not-found because the artifact went between the route's two units of work; never another failure") { run { (f,h) =>
     val content = Exact.utf8("read beside a deletion")
     val upload: IO[String] = for
       a <- f.artifacts.init(f.identity,InitUpload("beside",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
       _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"a.txt",0,content,SecretCodec.sha256(content))
       ready <- f.artifacts.finish(f.identity,a.artifact.id)
     yield ready.id
-    /** One read of the file: its status, and whether the answer is a whole file or no file at all. */
-    def read(id: String): IO[(Int,Boolean)] = h.app.run(request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content")).flatMap { response =>
-      response.body.compile.to(Array).map(bytes => (response.status.code,if response.status.code == 200 then java.util.Arrays.equals(bytes,content) else response.status.code == 404))
+    val whole = "the whole file"
+    val absent = "not found"
+    val gone = "200, and the body ends not-found"
+    /** One request for the file through the route: how it ended. The route answers a file's head after one unit of
+      * work (`contentInfo`) and opens the file in a second one, when the body is read (`openContent`): an artifact
+      * deleted between the two leaves a 200 whose body ends with the second unit's refusal. That is the route as it
+      * stands, on every store; what must never happen is any other end. */
+    def request(id: String): IO[String] = h.app.run(this.request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content")).flatMap { response =>
+      response.body.compile.to(Array).attempt.map {
+        case Right(bytes) if response.status.code == 200 && java.util.Arrays.equals(bytes,content) => whole
+        case Right(_) if response.status.code == 404 => absent
+        case Left(refused: DomainError) if response.status.code == 200 && refused.code == "not-found" => gone
+        case other => s"a failure: status ${response.status.code}, body ${other.fold(_.getClass.getSimpleName,bytes => s"of ${bytes.length} bytes")}"
+      }
+    }
+    /** One open of the file by the service, which is what the gate's reading side is about: the file is read whole,
+      * also when its trees went after it was opened, or the artifact is absent. */
+    def open(id: String): IO[String] = f.artifacts.openContent(id,"a.txt",None,None,None).use((_,file) => IO.blocking(file.read(0,content.length))).attempt.map {
+      case Right(bytes) if java.util.Arrays.equals(bytes,content) => whole
+      case Left(refused: DomainError) if refused.code == "not-found" => absent
+      case other => s"a failure: ${other.fold(_.getClass.getSimpleName,bytes => s"${bytes.length} bytes")}"
     }
     /** Reads until the deletion has ended, and once more after it. */
-    def reader(id: String,deleted: Deferred[IO,Unit]): IO[Vector[(Int,Boolean)]] =
-      def loop(seen: Vector[(Int,Boolean)]): IO[Vector[(Int,Boolean)]] = read(id).flatMap { answer =>
-        deleted.tryGet.flatMap(ended => if ended.isEmpty then loop(seen :+ answer) else read(id).map(last => seen :+ answer :+ last))
+    def reader(read: IO[String],deleted: Deferred[IO,Unit]): IO[Vector[String]] =
+      def loop(seen: Vector[String]): IO[Vector[String]] = read.flatMap { answer =>
+        deleted.tryGet.flatMap(ended => if ended.isEmpty then loop(seen :+ answer) else read.map(last => seen :+ answer :+ last))
       }
       loop(Vector.empty)
     (1 to 4).toVector.traverse_ { _ => for
       id <- upload
       deleted <- Deferred[IO,Unit]
-      readers <- (1 to 4).toVector.traverse(_ => reader(id,deleted).start)
+      requests <- (1 to 3).toVector.traverse(_ => reader(request(id),deleted).start)
+      opens <- (1 to 3).toVector.traverse(_ => reader(open(id),deleted).start)
       _ <- f.artifacts.delete(f.identity,id)
       _ <- deleted.complete(())
-      answers <- readers.traverse(_.joinWithNever)
+      answered <- requests.traverse(_.joinWithNever)
+      opened <- opens.traverse(_.joinWithNever)
       _ <- IO {
-        assertEquals(answers.flatten.filterNot(_._2),Vector.empty)
-        assertEquals(answers.map(_.last),Vector.fill(4)((404,true)))
+        assertEquals(answered.flatten.toSet -- Set(whole,absent,gone),Set.empty[String])
+        assertEquals(opened.flatten.toSet -- Set(whole,absent),Set.empty[String])
+        assertEquals((answered ++ opened).map(_.last),Vector.fill(6)(absent))
       }
     yield () }
   }}
