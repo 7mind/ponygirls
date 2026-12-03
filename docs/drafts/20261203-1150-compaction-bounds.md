@@ -1,6 +1,7 @@
 # Compaction that terminates on long sessions: Pi patch, settings, extension
 
-Status: design, 2026-12-03. Owner's direction (Q336, verbatim): "I think we could do A+B and even
+Status: implemented on 2026-12-03 as designed below; results in section 7. It takes effect with a
+Home Manager switch and a restart of each Pi session. Owner's direction (Q336, verbatim): "I think we could do A+B and even
 modify the threshold (C). Let me explain: we could bake Pi patch but also an extension which would
 allow us to see compaction stats and modify settings on the fly using our session-project-global
 pattern".
@@ -362,6 +363,45 @@ not in the pinned catalogue keeps 900k until the catalogue is refreshed with a P
 - Not exercised against the real model: the retry of a cut-off summary and the back-off (unit
   tests and the scripted provider above; a run with the real model needs a cut-off first, about 20
   dollars and 25 minutes).
+
+### 7.2 Results for the extension and the wiring (2026-12-03)
+
+- The extension's check `ponygirls-compaction`: 89 tests (pure, with a fake pane host, and through
+  the real SDK with a scripted stream function), none failed or skipped.
+- The branch merged with the main line of 14:19 UTC (`97ab7d961`): all 135 flake checks evaluate,
+  which includes the assertions on the evaluated Home Manager module (`subagents-policy-shape`: the
+  extension listed, `summaryTokens` 30000, the defaults file's content and its absence with the
+  option emptied). 34 checks have a derivation that differs from the main line's (those that take
+  the patched Pi, the extensions package or the launchers' sources, and the new check); all 34
+  build, among them every extension's check, `pi-login-model-workaround` (Pi built with the
+  optional patch on top: 709 tests passed, 10 skipped), `yolo-profile` and `yolo-darwin-profile`.
+  Skips in that run: 6 Windows-only launcher tests in each of two packages of another project,
+  and Pi's own 10.
+- In a real terminal (private tmux server, disposable agent directory, the built packages, a
+  scripted provider with windows of 20000 and 200000 tokens), 14:09 to 14:20 UTC. Seen:
+  - the status pane and the attempts table in the ok and the failing state, with no line wider than
+    the terminal at 120, 80 and 60 columns; at 80 and 60 the table drops columns and names them;
+  - the settings pane: scope tabs, a value edited through the input dialog, inherit, save, the
+    global file written; the four short commands;
+  - a session value changing what Pi does: compaction at 10000 tokens instead of 16000, and a
+    summary request that states 8000 characters and thinks at low instead of medium;
+  - a cut-off summary: Pi's retry, the failure line with the pause, the badge, the failed state
+    with the context size at which automatic attempts resume;
+  - a broken global file: the error line and the fault badge; after the repair a click on the
+    badge opens the pane and the badge returns to the failed state;
+  - a restart with the session continued: the badge and the failed state remain, the resume line
+    is gone;
+  - a model named in the defaults file compacts at that file's value and the pane names the
+    source; a token value the window cannot hold is shown as passed over;
+  - with the final build: a successful `/compact` clears the badge and is recorded for its own
+    entry with trigger and duration; a second `/compact` is refused by Pi, makes no request and
+    leaves no record; no record holds summary text.
+  Found there and corrected: success records linked to the oldest compaction entry when summaries
+  are equal (4.2). Not shown by that run: that the handler returns nothing under a fault (Pi's
+  back-off was in force at the same time; the extension's tests cover it).
+- Not exercised: the extension against the real model and the owner's configuration (it runs
+  there first after the Home Manager switch); the launchers' sharing of the defaults file on a
+  real named profile (their profile tests cover the lists).
 
 ## 8. Prompt wording and measurements
 
