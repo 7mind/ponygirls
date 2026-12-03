@@ -696,19 +696,19 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
-  test("a store of the first layout, whose row holds the bucket alone, and a row of this layout's number without the record or with none of a byte, are refused by migrate and by a unit that needs the layout, and nothing is written") {
+  test("a store of the first layout, whose row holds the bucket alone, one of a later number whose row holds what this layout's does, and a row of this layout's number without the record or with a record of no byte, are refused by migrate and by a unit that needs the layout, and nothing is written") {
     run(ClickHouseAdapter.database.flatMap(database => ClickHouseAdapter.engine(database).map(database -> _)).use { (database, engine) =>
       val unknown = Option[Throwable](ConfigFault("unknown database migration"))
       for {
         _ <- engine.createTables(Nil)
-        refused <- Vector("""{"layout":1,"bucket":16}""", """{"layout":3,"bucket":16}""", """{"layout":3,"bucket":16,"bodyBytes":0}""").traverse { body =>
+        refused <- Vector("""{"layout":1,"bucket":16}""", """{"layout":4,"bucket":16,"bodyBytes":8192}""", """{"layout":3,"bucket":16}""", """{"layout":3,"bucket":16,"bodyBytes":0}""").traverse { body =>
           for {
             _ <- engine.write(_.put(ponygirls.clickhouse.Row(BlabberKinds.Layout, BlabberKinds.LayoutKey, body, ponygirls.clickhouse.Columns.empty)))
             before <- IO(laid(database))
             answers <- Vector(storage(engine).migrate, storage(engine).chat.read(_.message(MainRoom, 1)).void).traverse(_.attempt.map(_.left.toOption))
           } yield (answers, laid(database) == before, before._1 == body)
         }
-        _ = assertEquals(refused, Vector.fill(3)((Vector(unknown, unknown), true, true)))
+        _ = assertEquals(refused, Vector.fill(4)((Vector(unknown, unknown), true, true)))
       } yield ()
     })
   }
