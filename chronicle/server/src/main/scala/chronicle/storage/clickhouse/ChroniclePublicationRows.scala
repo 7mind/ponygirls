@@ -29,6 +29,13 @@ private[clickhouse] object Points {
   * (its own, as a root; its parent's), the parent and the metadata horizon it was staged under, and where its
   * publication continues.
   *
+  * The row is also what a call of a publication is held to. A call forms a part from the row as one of its units
+  * left it, stages the part outside every unit, and records it in a unit of its own; that unit writes only while the
+  * row at its head is the row the call holds, whole ([[SGenRow.same]], [[Publication.held]]). Every unit that
+  * changes the staged generation changes this row, except the removal of discarded pieces that finds none to
+  * remove, which would leave the row as it was before the pieces were invalidated: `invalidations` tells the two
+  * apart.
+  *
   * @param step the first step of `phase` whose rows are not all recorded
   * @param last for each kind of row the last point that a recorded part of the run added ([[Points.Before]]: none)
   * @param open the passages that were open when the last recorded part ended, each with its ordinal: a passage's
@@ -37,10 +44,14 @@ private[clickhouse] object Points {
   * @param rewritten of the windows before the parent's cut, the first pieces of those this run wrote again
   * @param parts how many recorded parts the run has numbered
   * @param described whether the generation's row is written (`ch.gen`, staged): with the last part of its passages
-  * @param abandoned no run continues it: its job's next start or the maintenance deletes it */
+  * @param abandoned no run continues it: its job's next start or the maintenance deletes it
+  * @param invalidations the revision of the pieces' staging: how often discarded embedding parts invalidated the
+  *                      pieces of this generation while they were being staged ([[Publication.invalidate]], the one
+  *                      place that advances it; nothing takes it back). A part of pieces that a call formed
+  *                      before an invalidation is thereby never the part of a row that follows it */
 private[clickhouse] final case class StoredStaging(job: UUID, run: UUID, generation: UUID, source: UUID, lineage: UUID, parent: Option[UUID], horizon: Int, phase: StagedPhase, step: Int,
   counts: Option[ProblemRows.Counts], invalid: Boolean, last: Map[GenerationRows.Kind, Points.Point], open: Vector[(UUID, Int)], rewritten: Vector[Long], parts: Int, described: Boolean,
-  abandoned: Boolean) {
+  abandoned: Boolean, invalidations: Int) {
   /** The staged generation as the publication's rules read it. */
   def point: StagedGeneration = StagedGeneration(generation, phase, step, counts, invalid, lineageTags = parent.isEmpty, parent, Some(horizon))
   def added(kind: GenerationRows.Kind): Points.Point = last.getOrElse(kind, Points.Before)
@@ -55,7 +66,8 @@ private[clickhouse] object SGenRow extends RowCodec[StoredStaging] {
     "counts" -> value.counts.fold(Json.Null)(counts => Json.arr(Json.fromInt(counts.steps), Json.fromInt(counts.passages), Json.fromInt(counts.pieces))),
     "invalid" -> Json.fromBoolean(value.invalid), "last" -> Json.obj(Points.kinds.map(of => of.sql -> Points.json(value.added(of)))*),
     "open" -> Json.arr(value.open.map((id, ordinal) => Json.arr(Json.fromString(id.toString), Json.fromInt(ordinal)))*), "rewritten" -> Json.arr(value.rewritten.map(Json.fromLong)*),
-    "parts" -> Json.fromInt(value.parts), "described" -> Json.fromBoolean(value.described), "abandoned" -> Json.fromBoolean(value.abandoned)).noSpaces, Columns.empty)
+    "parts" -> Json.fromInt(value.parts), "described" -> Json.fromBoolean(value.described), "abandoned" -> Json.fromBoolean(value.abandoned),
+    "invalidations" -> Json.fromInt(value.invalidations)).noSpaces, Columns.empty)
   def value(row: Row): StoredStaging = {
     val key = parts(kind, row.key)
     val body = fields(kind, row.body)
@@ -65,8 +77,12 @@ private[clickhouse] object SGenRow extends RowCodec[StoredStaging] {
       body("counts").filterNot(_.isNull).map(_.as[(Int, Int, Int)].getOrElse(broken(kind))).map(ProblemRows.Counts.apply.tupled), body.flag(kind, "invalid"),
       Points.kinds.map(of => of -> Points.of(kind, last(of.sql).getOrElse(broken(kind)))).toMap,
       body.json(kind, "open").as[Vector[(String, Int)]].getOrElse(broken(kind)).map((text, ordinal) => id(kind, text) -> ordinal),
-      body.json(kind, "rewritten").as[Vector[Long]].getOrElse(broken(kind)), body.number(kind, "parts"), body.flag(kind, "described"), body.flag(kind, "abandoned"))
+      body.json(kind, "rewritten").as[Vector[Long]].getOrElse(broken(kind)), body.number(kind, "parts"), body.flag(kind, "described"), body.flag(kind, "abandoned"),
+      body.number(kind, "invalidations"))
   }
+  /** Whether two staged generations are one row, whole: the key and every member of the body, as this codec writes
+    * them (a point that no part added and a point that is not given are one). */
+  def same(one: StoredStaging, other: StoredStaging): Boolean = row(one) == row(other)
   /** Every staged generation of a job: a job has one for each of its runs that staged and neither switched nor was
     * deleted, which is one or two. */
   val OfJob = 64

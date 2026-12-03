@@ -35,6 +35,42 @@ private[clickhouse] final class CountedUnits(names: Set[String]) extends UnitSea
   def left(name: String): Unit = ()
 }
 
+/** A call of `publishProblems` as another process makes it, on a storage over an engine of its own, whose `nth` unit
+  * of the name `unit` is held before it opens until the case lets it go: the place between what a call formed and
+  * staged and the unit that records it. */
+private[clickhouse] final class HeldCall(fixture: ClickHouseFixture, config: Config, unit: String, nth: Int = 1) {
+  private val gate = new UnitGate
+  val storage: ClickHouseStorage = fixture.storage(fixture.engine(), config, fixture.limits, gate)
+  private val (reached, release, seen) = (new CountDownLatch(1), new CountDownLatch(1), new AtomicInteger(0))
+  gate.before = name => if (name == unit && seen.incrementAndGet() == nth) { reached.countDown(); Engines.await(release) }
+  private var task = Option.empty[java.util.concurrent.Future[Either[String, Boolean]]]
+  /** Starts the call and returns once it has come to the held unit. */
+  def start(name: String, claim: Claim, rows: ProblemRows): Unit = {
+    task = Some(UploadHooks.started(name)(HeldCall.answer(storage.publishProblems(claim, rows)))._2)
+    Engines.await(reached)
+  }
+  /** Lets the held unit go: what the call answers. */
+  def answered(): Either[String, Boolean] = {
+    release.countDown()
+    try task.getOrElse(throw new IllegalStateException("the call was not started")).get(60, java.util.concurrent.TimeUnit.SECONDS) catch { case failed: java.util.concurrent.ExecutionException => throw failed.getCause }
+  }
+  /** The call ended, whatever became of its case: no thread of it is left in a unit. */
+  def end(): Unit = { release.countDown(); task.foreach(of => try { of.get(60, java.util.concurrent.TimeUnit.SECONDS); () } catch { case _: Exception => () }) }
+}
+private[clickhouse] object HeldCall {
+  /** What a call answered: its answer, or the code of the refusal or the class of the store's failure it ended with. */
+  def answer(call: => Boolean): Either[String, Boolean] = try Right(call) catch {
+    case refused: DomainError => Left(refused.code)
+    case error: Throwable if StorageFailure.classOf(error).nonEmpty => Left(StorageFailure.classOf(error).get.toString)
+  }
+}
+/** Two calls of one claim that overlap: the first is held before the `held`th unit of a name; then, with `discards`,
+  * embedding parts of the claim are discarded, and a second call runs up to its first unit of the name `second`.
+  * `prior`: before both, a publication of the claim recorded every part and stopped at its switch, and embedding
+  * parts were discarded, so that the first call begins with the removal of the discarded pieces. `tables`: the
+  * staged tables of the rows that the first call's held unit would record. */
+private[clickhouse] final case class Overlap(place: String, prior: Boolean, held: (String, Int), discards: Boolean, second: String, tables: List[String])
+
 /** Publications on the ClickHouse storage (slice A3 of the design): what the contract suites cannot arrange on this
   * store, and what only this store has. Two engines on one database are two processes that publish one job: one
   * publishes, the other is refused for the other writer and finds the job published; a switch whose outcome is
@@ -475,6 +511,49 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
       assertEquals((three.revision, storage.windowWork(three, key(three))), (3, Some(WindowWork.Reused(output(if (published) "first" else "second")))), s"published: $published")
       assertEquals(store(storage).references(three.jobId).get((IndexingStage.Embedding, 0, 0)).map(_._1), Some(if (published) first.jobId else two.jobId))
     }
+  }}
+
+  private val pieces = List("ch_pieces", "ch_vectors_3")
+  private val overlaps = List(
+    Overlap("its record of the passages, which the second call recorded meanwhile", prior = false, Units.PublishPassages -> 1, discards = false, Units.PublishPieces, List("ch_passages", "ch_spans", "ch_context")),
+    Overlap("its first record of pieces, formed before embedding parts were discarded: the removal of the discarded pieces, which finds none, leaves the staged generation as the call found it but for the count of its invalidations",
+      prior = false, Units.PublishPieces -> 1, discards = true, Units.PublishPieces, pieces),
+    Overlap("its last record of pieces, the first of which the second call removed as discarded: recorded, it would complete a generation without its first pieces", prior = false, Units.PublishPieces -> 2, discards = true,
+      Units.PublishPieces, pieces),
+    Overlap("a unit that removes discarded pieces, while embedding parts are discarded again and the second call removes them", prior = true, Units.PublishRewrite -> 1, discards = true, Units.PublishPieces, pieces),
+    Overlap("its switch, while the second call writes every piece again", prior = false, Units.PublishSwitch -> 1, discards = true, Units.PublishSwitch, pieces))
+  for (overlap <- overlaps)
+  test(s"a unit of a publication writes only on the staged generation as its call holds it: of two calls of one claim, the one held before ${overlap.place}, answers false when it is let go; it records none of its stages and nothing is published by it, so no page of a generation is ever missing; the second call publishes, whole") { ClickHouseFixture { fixture =>
+    val steady = started(fixture)
+    def claimed(owner: String): (Claim, ProblemRows) = { steady.ingest(owner, Fixtures.snapshot()); val claim = owned(steady, owner).getOrElse(fail("a job is claimed")); claim -> new SyntheticRows(claim, 6, 100, 3) }
+    // What the rows read as when one call publishes them: six passages of a hundred pieces, two recorded parts of pieces.
+    val expected = { val (claim, rows) = claimed("b"); assert(steady.publishProblems(claim, rows)); read(steady, claim.sessionId, "b") }
+    assertEquals(batches(steady).filter(_.kind == RowKind.Piece).map(batch => (batch.lo, batch.hi)), Vector(((0, 0L), (0, 500L)), ((0, 500L), (0, 600L))))
+    val (claim, rows) = claimed("a")
+    def discard(): Unit = assertEquals(steady.discardCheckpoints(claim, IndexingStage.Embedding, 0), 0)
+    def recorded: Set[String] = batches(steady).flatMap(batch => List(batch.stage, batch.second)).toSet
+    def page: Either[String, Int] = try Right(steady.pageChunks("a", claim.sessionId, 0, 100, None).chunks.size) catch { case refused: DomainError => Left(refused.code) }
+    if (overlap.prior) {
+      val stopping = fixture.storage(fixture.engine(), config, fixture.limits, new UnitSeam {
+        def unit[A](name: String, work: WriteView => A): WriteView => A = if (name == Units.PublishSwitch) throw StorageFailure(StorageFailureClass.Unavailable, None, new java.io.IOException("synthetic")) else work
+        def left(name: String): Unit = ()
+      })
+      assertEquals(HeldCall.answer(stopping.publishProblems(claim, rows)), Left(StorageFailureClass.Unavailable.toString))
+      discard()
+    }
+    val (first, second) = (new HeldCall(fixture, config, overlap.held._1, overlap.held._2), new HeldCall(fixture, config, overlap.second))
+    try {
+      first.start("first-call", claim, rows)
+      // The stages that hold rows of the kinds the held unit records: none of them may be a recorded part's afterwards.
+      val before = overlap.tables.flatMap(table => fixture.db.rows(s"SELECT DISTINCT stage FROM $table WHERE source = '${claim.sessionId}'").map(_.text("stage"))).toSet
+      assert(before.nonEmpty, "rows of those kinds were staged for the claim's source before the held unit")
+      if (overlap.discards) discard()
+      second.start("second-call", claim, rows)
+      assertEquals((first.answered(), steady.session("a", claim.sessionId).view, jobOf(steady, claim.jobId).state, page, recorded.intersect(before)),
+        (Right(false), ContentView(1, None), JobState.Running, Right(0), Set.empty[String]), "the first call, let go")
+      assertEquals((second.answered(), jobOf(steady, claim.jobId).state, stagings(steady).count(_.job == claim.jobId), recorded.intersect(before)), (Right(true), JobState.Complete, 0, Set.empty[String]), "the second call")
+      assertEquals(read(steady, claim.sessionId), expected)
+    } finally { first.end(); second.end() }
   }}
 
   test("what a generation holds is read the same whatever strictness the server's profile gives a join that states none: over a wire that adds join_default_strictness = ANY to every request, a page of chunks across the boundary of two recorded parts of a root, and every page of its passages, spans and chunks, read as under the normal profile; and so they do once the root's pieces are held in two segments, as a version's switch leaves the parts of a segment outside its own ranges") { ClickHouseFixture { fixture =>

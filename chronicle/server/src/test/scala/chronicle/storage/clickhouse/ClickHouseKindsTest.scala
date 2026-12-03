@@ -228,15 +228,25 @@ final class ClickHouseKindsTest extends munit.FunSuite {
     val (job, run, generation, source, lineage) = (ids(0), ids(1), ids(2), ids(3), ids(1))
     val last = Map(GenerationRows.Kind.Piece -> (0, 41L), GenerationRows.Kind.Passage -> (0, 7L), GenerationRows.Kind.Span -> (7, 3L), GenerationRows.Kind.Context -> (0, 12L))
     val staging = StoredStaging(job, run, generation, source, lineage, Some(ids(0)), Int.MaxValue, StagedPhase.Pieces, 9, Some(ProblemRows.Counts(12, 8, 42)), invalid = true, last,
-      Vector(ids(2) -> 7), Vector(30L, 36L), 5, described = true, abandoned = false)
-    val fresh = StoredStaging(job, run, generation, source, generation, None, 3, StagedPhase.Passages, 0, None, invalid = false, Map.empty, Vector.empty, Vector.empty, 0, described = false, abandoned = true)
+      Vector(ids(2) -> 7), Vector(30L, 36L), 5, described = true, abandoned = false, invalidations = 3)
+    val fresh = StoredStaging(job, run, generation, source, generation, None, 3, StagedPhase.Passages, 0, None, invalid = false, Map.empty, Vector.empty, Vector.empty, 0, described = false, abandoned = true,
+      invalidations = 0)
     List(staging, fresh).foreach { value =>
       val row = SGenRow.row(value)
       assertEquals((row.kind, row.key), ("ch.sgen", s"$job/$run"))
       // A kind without a point reads as none added.
       assertEquals(SGenRow.value(row), value.copy(last = Points.kinds.map(kind => kind -> value.added(kind)).toMap))
       assertEquals(SGenRow.row(SGenRow.value(row)), row)
+      // The row a call holds is the row it reads back: whole, whichever of the two a value came from.
+      assert(SGenRow.same(value, SGenRow.value(row)) && SGenRow.same(SGenRow.value(row), value))
     }
+    // Two staged generations are one row only when every member is: the count of invalidations is one of them, and
+    // the one by which a row that a removal of no discarded piece leaves differs from the row before the discard.
+    val changed = List[StoredStaging => StoredStaging](_.copy(invalidations = staging.invalidations + 1), _.copy(step = 8), _.copy(parts = 6), _.copy(invalid = false), _.copy(abandoned = true),
+      _.copy(last = last.updated(GenerationRows.Kind.Piece, (0, 40L))), _.copy(rewritten = Vector(30L)), _.copy(open = Vector.empty), _.copy(generation = ids(3)), _.copy(run = ids(0)), _.copy(counts = None),
+      _.copy(phase = StagedPhase.Passages), _.copy(described = false), _.copy(horizon = 2), _.copy(parent = None), _.copy(lineage = ids(2)), _.copy(source = ids(0)), _.copy(job = ids(1)))
+    assertEquals(changed.map(change => SGenRow.same(staging, change(staging))), changed.map(_ => false))
+    assertEquals(io.circe.parser.parse(SGenRow.row(staging).body).toOption.flatMap(_.hcursor.get[Int]("invalidations").toOption), Some(3))
     assertEquals(staging.point, chronicle.StagedGeneration(generation, StagedPhase.Pieces, 9, Some(ProblemRows.Counts(12, 8, 42)), invalid = true, lineageTags = false, Some(ids(0)), Some(Int.MaxValue)))
     assertEquals((fresh.point.lineageTags, fresh.added(GenerationRows.Kind.Span), Points.after(fresh.added(GenerationRows.Kind.Span))), (true, (0, -1L), (0, 0L)))
     val cut = Json.obj("window" -> Json.fromInt(3))
