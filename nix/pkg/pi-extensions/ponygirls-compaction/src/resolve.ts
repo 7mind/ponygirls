@@ -6,6 +6,7 @@
  * Home Manager gives: the defaults file's threshold for the model id, then `settings.json`.
  */
 import { resolveScopedSetting, type ScopedSettingsOrigin, type ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
+import { thresholdFor, windowHolds, windowKnown as windowIsKnown } from "../../compaction-defaults.ts";
 import { PI_DEFAULT_KEEP_RECENT_TOKENS, PI_DEFAULT_RESERVE_TOKENS, type CompactAt, type CompactionOverrides, type CompactionValues,
   type SummaryThinking, type ThinkingLevel } from "./values.ts";
 
@@ -61,12 +62,10 @@ export interface Resolution {
   readonly layers: Pick<ScopedSettingsSnapshot<CompactionValues>, "defaults" | "managed" | "global" | "project" | "session" | "projectTrusted">;
 }
 
-const windowKnown = (model: ModelFacts): boolean => Number.isFinite(model.contextWindow) && model.contextWindow > 0;
+const windowKnown = (model: ModelFacts): boolean => windowIsKnown(model.contextWindow);
 
-/** A token threshold applies to a model when the window holds it with Pi's built-in reserve left over. */
-export function windowHolds(contextWindow: number, tokens: number): boolean {
-  return tokens <= contextWindow - PI_DEFAULT_RESERVE_TOKENS;
-}
+/** The rule for a token threshold and a window is the shared module's: ponygirls-subagents applies it in its workers. */
+export { windowHolds };
 
 /** The threshold a value gives on a window, in tokens. A share is rounded down. */
 export function thresholdOn(contextWindow: number, value: CompactAt): number {
@@ -81,7 +80,7 @@ function isUser(origin: ScopedSettingsOrigin): boolean {
 
 function resolveCompactAt(layers: Layers, base: BaseSettings, model: ModelFacts): { resolved: ResolvedCompactAt; managed: CompactAt | undefined } {
   const known = windowKnown(model);
-  const fromDefaults = Object.hasOwn(layers.modelDefaults, model.id) ? layers.modelDefaults[model.id] : undefined;
+  const fromDefaults = thresholdFor(layers.modelDefaults, model.id);
   const fromSettings: CompactAt | undefined = base.reserveTokens === PI_DEFAULT_RESERVE_TOKENS ? undefined : { unit: "reserve", value: base.reserveTokens };
   const candidates: { value: CompactAt | undefined; origin: ScopedSettingsOrigin; source: ManagedSource | null }[] = [
     { value: layers.session.compactAt, origin: "session", source: null },

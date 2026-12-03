@@ -5,12 +5,13 @@
  */
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { readJsonPreferences, writeJsonPreferences } from "@ponygirls/pi-settings";
+import { COMPACTION_DEFAULTS_FILENAME, decodeCompactionDefaults } from "../../compaction-defaults.ts";
 import { COMPACTION_KEYS, decodeKeepRecentTokens, decodeOverrides, decodeSummaryThinking, decodeSummaryTokens, decodeUserCompactAt,
   type CompactionKey, type CompactionOverrides, type SummaryThinking, type UserCompactAt } from "./values.ts";
 
 export const GLOBAL_FILENAME = "compaction.json";
 export const PROJECT_FILENAME = "compaction.json";
-export const DEFAULTS_FILENAME = "compaction-defaults.json";
+export const DEFAULTS_FILENAME = COMPACTION_DEFAULTS_FILENAME;
 export const SESSION_SETTINGS_TYPE = "ponygirls.compaction.settings";
 
 export type CompactionChange =
@@ -107,7 +108,10 @@ export class FileOverrideStore implements OverrideStore {
   }
 }
 
-/** Thresholds by model id, from the file Home Manager writes; no file means none. */
+/**
+ * Thresholds by model id, from the file Home Manager writes; no file means none. Its format is
+ * decoded by the module shared with ponygirls-subagents, which gives the same thresholds to its workers.
+ */
 export interface DefaultsStore {
   readonly path: string;
   read(): Readonly<Record<string, number>>;
@@ -118,18 +122,6 @@ export class FileDefaultsStore implements DefaultsStore {
   constructor(path: string) { this.path = path; }
 
   read(): Readonly<Record<string, number>> {
-    return readJsonPreferences(this.path, () => ({}), (raw) => {
-      const value = record(raw, "the file's content");
-      for (const key of Object.keys(value)) if (key !== "version" && key !== "compactAtTokens") throw new Error(`Unknown field: ${key}`);
-      if (value.version !== 1) throw new Error("Expected version 1");
-      const result: Record<string, number> = {};
-      for (const [model, tokens] of Object.entries(record(value.compactAtTokens, "compactAtTokens"))) {
-        if (model === "" || typeof tokens !== "number" || !Number.isSafeInteger(tokens) || tokens < 1) {
-          throw new Error(`Expected compactAtTokens["${model}"] as a positive whole number of tokens`);
-        }
-        result[model] = tokens;
-      }
-      return result;
-    }, "compaction defaults");
+    return readJsonPreferences(this.path, () => ({}), decodeCompactionDefaults, "compaction defaults");
   }
 }
