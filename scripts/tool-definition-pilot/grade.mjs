@@ -29,43 +29,86 @@ export function looksLikeSelector(text) {
 }
 
 /**
- * A gate or a review as the tool resolves it (normalizeGateSpec of ponygirls-subagents): a single `model` is a panel
- * of one, and the shared thinking level and rubric fill every reviewer that has none of its own.
+ * The shapes in which a gate or a review has been declared to a subject. `single-or-panel` is main's: one `model`
+ * or a list of `reviewers`, each with `model: { provider, id }` and a thinking level beside it, the level and the
+ * rubric shared or per reviewer. The other two are amendment 11's: a list of reviewers only, a reviewer being
+ * `{ model: { provider, id, thinkingLevel }, prompt? }` (`model-level`) or `{ provider, id, thinkingLevel, prompt? }`
+ * (`flat`), with the rubric shared or per reviewer.
  */
-export function resolvedSpecification(value) {
+export const SHAPES = ['single-or-panel', 'model-level', 'flat'];
+
+/** The shape an arm declares, read from the tool definitions a run's first request carried. */
+export function specificationShape(tools) {
+  const gate = tools.find(tool => tool.name === 'spawn_agent')?.parameters?.properties?.gate?.properties;
+  if (gate === undefined) throw new Error('The declared tools carry no gate of spawn_agent');
+  if (gate.model !== undefined) return 'single-or-panel';
+  return gate.reviewers.items.properties.model === undefined ? 'flat' : 'model-level';
+}
+
+/**
+ * A gate or a review as the tool resolves it (normalizeGateSpec of ponygirls-subagents, after the conversion an arm
+ * of another shape makes first): a list of reviewers, each `{ model: { provider, id }, thinkingLevel, prompt }`. A
+ * single `model` is a panel of one, and what is shared fills every reviewer that has none of its own.
+ */
+export function resolvedSpecification(value, shape = 'single-or-panel') {
+  if (!SHAPES.includes(shape)) throw new Error(`Unknown shape ${shape}`);
   if (!isObject(value)) return value;
-  const { model, thinkingLevel, prompt, reviewers, ...rest } = value;
-  const slots = reviewers === undefined ? (model === undefined ? undefined : [{ model }]) : reviewers;
-  if (!Array.isArray(slots)) return { ...rest, reviewers: slots };
-  return { ...rest, reviewers: slots.map(slot => isObject(slot) ? { ...slot, thinkingLevel: slot.thinkingLevel ?? thinkingLevel, prompt: slot.prompt ?? prompt } : slot) };
+  if (shape === 'single-or-panel') {
+    const { model, thinkingLevel, prompt, reviewers, ...rest } = value;
+    const slots = reviewers === undefined ? (model === undefined ? undefined : [{ model }]) : reviewers;
+    if (!Array.isArray(slots)) return { ...rest, reviewers: slots };
+    return { ...rest, reviewers: slots.map(slot => isObject(slot) ? { ...slot, thinkingLevel: slot.thinkingLevel ?? thinkingLevel, prompt: slot.prompt ?? prompt } : slot) };
+  }
+  const { prompt, reviewers, ...rest } = value;
+  if (!Array.isArray(reviewers)) return { ...rest, reviewers };
+  return { ...rest, reviewers: reviewers.map(slot => {
+    if (!isObject(slot)) return slot;
+    if (shape === 'flat') return { model: { provider: slot.provider, id: slot.id }, thinkingLevel: slot.thinkingLevel, prompt: slot.prompt ?? prompt };
+    if (!isObject(slot.model)) return { model: slot.model, thinkingLevel: undefined, prompt: slot.prompt ?? prompt };
+    return { model: { provider: slot.model.provider, id: slot.model.id }, thinkingLevel: slot.model.thinkingLevel, prompt: slot.prompt ?? prompt };
+  }) };
 }
 
 /** A call's arguments with every gate and review resolved; the expectations are written against this form. */
-export function resolvedArguments(tool, args) {
+export function resolvedArguments(tool, args, shape = 'single-or-panel') {
   if (!isObject(args)) return args;
   const out = { ...args };
-  for (const key of SPECIFICATIONS[tool] ?? []) if (key in out) out[key] = resolvedSpecification(out[key]);
+  for (const key of SPECIFICATIONS[tool] ?? []) if (key in out) out[key] = resolvedSpecification(out[key], shape);
   return out;
 }
 
 const text = value => typeof value === 'string' && value.trim() !== '';
 const integer = value => Number.isInteger(typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value);
 /**
- * Why the tool would refuse a gate (`mode` gate) or a review, or null: the declared schema of the specification and
- * the rules normalizeGateSpec adds, which are the same in both arms. pi's coercion of a numeric string is allowed.
+ * Why the tool would refuse a gate (`mode` gate) or a review, or null: the declared schema of the specification in
+ * the arm's shape and the rules normalizeGateSpec adds, which are the same in every arm. pi's coercion of a numeric
+ * string is allowed.
  */
-export function specificationRefusal(value, mode) {
+export function specificationRefusal(value, mode, shape = 'single-or-panel') {
+  if (!SHAPES.includes(shape)) throw new Error(`Unknown shape ${shape}`);
   if (!isObject(value)) return 'not an object';
   const model = candidate => isObject(candidate) && text(candidate.provider) && text(candidate.id);
-  if (value.model !== undefined && value.reviewers !== undefined) return 'model and reviewers together';
-  if (value.model !== undefined && !model(value.model)) return 'model without provider and id';
-  for (const key of ['thinkingLevel', 'prompt']) if (value[key] !== undefined && typeof value[key] !== 'string') return `${key} is not a string`;
-  const slots = value.reviewers === undefined ? [{ model: value.model }] : value.reviewers;
-  if (!Array.isArray(slots) || slots.length === 0) return 'reviewers is not a nonempty array';
-  for (const slot of slots) {
-    if (!isObject(slot) || !model(slot.model)) return 'a reviewer without model provider and id';
-    if (!text(slot.thinkingLevel ?? value.thinkingLevel)) return 'a reviewer without thinking level';
-    if (!text(slot.prompt ?? value.prompt)) return 'a reviewer without rubric';
+  if (shape === 'single-or-panel') {
+    if (value.model !== undefined && value.reviewers !== undefined) return 'model and reviewers together';
+    if (value.model !== undefined && !model(value.model)) return 'model without provider and id';
+    for (const key of ['thinkingLevel', 'prompt']) if (value[key] !== undefined && typeof value[key] !== 'string') return `${key} is not a string`;
+    const slots = value.reviewers === undefined ? [{ model: value.model }] : value.reviewers;
+    if (!Array.isArray(slots) || slots.length === 0) return 'reviewers is not a nonempty array';
+    for (const slot of slots) {
+      if (!isObject(slot) || !model(slot.model)) return 'a reviewer without model provider and id';
+      if (!text(slot.thinkingLevel ?? value.thinkingLevel)) return 'a reviewer without thinking level';
+      if (!text(slot.prompt ?? value.prompt)) return 'a reviewer without rubric';
+    }
+  } else {
+    if (value.prompt !== undefined && typeof value.prompt !== 'string') return 'prompt is not a string';
+    if (!Array.isArray(value.reviewers) || value.reviewers.length === 0) return 'reviewers is not a nonempty array';
+    for (const slot of value.reviewers) {
+      // Where the reviewer's model is named: the reviewer itself, or its `model`.
+      const named = !isObject(slot) ? undefined : shape === 'flat' ? slot : slot.model;
+      if (!model(named)) return 'a reviewer without model provider and id';
+      if (!text(named.thinkingLevel)) return 'a reviewer without thinking level';
+      if (!text(slot.prompt ?? value.prompt)) return 'a reviewer without rubric';
+    }
   }
   const gateOnly = ['maxRounds', 'checks', 'promisedOutputs'].filter(key => value[key] !== undefined);
   if (mode === 'review') return gateOnly.length > 0 ? `a review with ${gateOnly.join(', ')}` : null;
@@ -109,32 +152,35 @@ const MATCHERS = {
   nonEmpty: value => (typeof value === 'string' && value.trim() !== '') || (Array.isArray(value) && value.length > 0),
   length: (value, expected) => Array.isArray(value) && value.length === expected,
   cssSelector: value => looksLikeSelector(value),
+  // An array one of whose elements satisfies every path of `expected` (paths within the element).
+  some: (value, expected) => Array.isArray(value) && value.some(element => Object.entries(expected).every(([path, matcher]) => holds(valuesAt(element, path), matcher))),
 };
 
-/** Whether the values at a path satisfy a matcher: at least one of them, or none being there under `absentOr`. */
+/** Whether the values at a path satisfy a matcher: at least one of them, or none being there under `absentOr`; every matcher of an `allOf`. */
 export function holds(values, matcher) {
   const [kind, expected] = Object.entries(matcher)[0];
   if (Object.keys(matcher).length !== 1) throw new Error(`A matcher has one kind: ${JSON.stringify(matcher)}`);
   if (kind === 'absentOr') return values.length === 0 || holds(values, expected);
+  if (kind === 'allOf') return expected.every(part => holds(values, part));
   if (!Object.hasOwn(MATCHERS, kind)) throw new Error(`Unknown matcher ${kind}`);
   return values.some(value => MATCHERS[kind](value, expected));
 }
 
 /** The requirements of one expected call that a call's arguments fail, as the paths concerned. */
-export function failures(expected, tool, args) {
-  const resolved = resolvedArguments(tool, args);
+export function failures(expected, tool, args, shape = 'single-or-panel') {
+  const resolved = resolvedArguments(tool, args, shape);
   const failed = Object.entries(expected.expect ?? {}).filter(([path, matcher]) => !holds(valuesAt(resolved, path), matcher)).map(([path]) => path);
   const present = (expected.absent ?? []).filter(path => valuesAt(resolved, path).length > 0).map(path => `absent:${path}`);
   return [...failed, ...present];
 }
 
 /** Whether the call would be refused before the tool acts: by pi's check, or as a gate or review the tool rejects. */
-export function refusal(call) {
+export function refusal(call, shape = 'single-or-panel') {
   if (call.result !== null && call.result.isError && call.result.text.startsWith(PI_REFUSAL)) return 'pi';
   if (!isObject(call.arguments)) return null;
   for (const key of SPECIFICATIONS[call.name] ?? []) {
     if (call.arguments[key] === undefined) continue;
-    const reason = specificationRefusal(call.arguments[key], key);
+    const reason = specificationRefusal(call.arguments[key], key, shape);
     if (reason !== null) return `${key}: ${reason}`;
   }
   return null;
@@ -145,21 +191,37 @@ const withoutNulls = args => isObject(args) ? Object.fromEntries(Object.entries(
 
 /**
  * One run's outcome. `calls` are the session's calls in order, as the runner stored them:
- * `{ name, arguments, result: { isError, text } | null }`. `nullsAbsent` is coding v2's reading of a null argument.
+ * `{ name, arguments, result: { isError, text } | null }`, in a scenario of two turns also `turn`. `nullsAbsent` is
+ * coding v2's reading of a null argument; `shape` is the shape of a gate or a review that the run's arm declared.
+ *
+ * A scenario of two turns (`prelude`, amendment 11) is graded on its second turn, and only when the first turn did
+ * what it is there for: the prelude's tool was called and answered, with what the prelude expects (a gate, so that
+ * there is a gated run to act on). Otherwise the outcome is `no-prelude` or `prelude-wrong`, in every arm alike.
  */
-export function gradeRun(scenario, calls, nullsAbsent = true) {
+export function gradeRun(scenario, calls, nullsAbsent = true, shape = 'single-or-panel') {
   if (nullsAbsent) calls = calls.map(item => ({ ...item, arguments: withoutNulls(item.arguments) }));
+  if (scenario.prelude !== undefined) {
+    const started = calls.find(item => item.turn === 1 && item.name === scenario.prelude.tool && item.result !== null && !item.result.isError);
+    const names = calls.map(item => item.name);
+    if (started === undefined) return { outcome: 'no-prelude', failed: [], refused: null, good: false, others: names };
+    const failed = failures(scenario.prelude, started.name, started.arguments, shape).map(path => `prelude:${path}`), refused = refusal(started, shape);
+    if (failed.length > 0 || refused !== null) return { outcome: 'prelude-wrong', failed, refused, good: false, others: names };
+    calls = calls.filter(item => item.turn === 2);
+  }
   const candidates = [{ kind: 'right', ...scenario }, ...(scenario.alternatives ?? []).map(item => ({ kind: 'right', ...item })), ...(scenario.firstSteps ?? []).map(item => ({ kind: 'first-step', ...item }))];
   const tools = new Set(candidates.map(item => item.tool));
   const call = calls.find(item => tools.has(item.name));
   const others = calls.filter(item => item !== call).map(item => item.name);
   if (call === undefined) return { outcome: calls.length === 0 ? 'no-call' : 'other-tool', failed: [], refused: null, good: false, others };
-  const refused = refusal(call);
+  const refused = refusal(call, shape);
   let best = null;
   for (const candidate of candidates.filter(item => item.tool === call.name)) {
-    const failed = failures(candidate, call.name, call.arguments);
+    const failed = failures(candidate, call.name, call.arguments, shape);
     if (best === null || failed.length < best.failed.length) best = { kind: candidate.kind, failed };
   }
   const outcome = best.failed.length === 0 ? best.kind : 'wrong-args';
   return { outcome, failed: best.failed, refused, good: outcome !== 'wrong-args' && refused === null, others };
 }
+
+/** The shape a stored run's arm declared; runs stored before amendment 11 record none and are main's. */
+export const shapeOf = run => run.profile?.specification ?? 'single-or-panel';
