@@ -6,7 +6,7 @@ import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{EmbeddingClients, MessageIndexer, PartBounds, SearchIndex}
 import blabber.storage.{BlabberStorage, PostgresBlabberStorage}
-import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StoreShape}
+import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StepHook, StoreAdmissions, StoreShape}
 import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
@@ -65,7 +65,8 @@ object Main extends IOApp {
   /** The one place that names a backend: the storage of the store the configuration selects, opened for the process;
     * everything after it knows the storage's ports only. Either store is first waited for, bounded (stage
     * `database-wait`), and then opened (stage `database`): PostgreSQL as the process's one pool, ClickHouse as the
-    * process's one engine with its production bounds, which sends nothing before its first statement. The report lines
+    * process's one engine with its production bounds and the storage's own admissions, derived from `maxConnections`
+    * ([[StoreAdmissions.production]]), which sends nothing before its first statement. The report lines
     * of the wait and the stages are the same for both; the codes are each store's. `standing`: the rule by which a chat
     * unit of work judges its caller, from the account reads of its own unit (on PostgreSQL the shared tables are in
     * the chat database, on the chat transaction's connection; on ClickHouse the account rows are in the engine's
@@ -82,13 +83,16 @@ object Main extends IOApp {
               new Opened(storage, storage.migrate, IO.never)
             }
       case StoreConfig.ClickHouse(section) =>
-        // The engine's bounds are its production values: the readers' and the writers' admission are not derived from
-        // `maxConnections` here. The store's shape is production's for the engine's answer bound and the body limit.
-        val bounds = EngineConfig.production(section.endpoint)
+        // The engine's bounds are its production values but for its two admissions, which are the storage's: as many
+        // units that only read, units that may write and pulls may wait as the listener takes connections
+        // (`maxConnections`), since every attached session and every live socket holds one. The store's shape is
+        // production's for the engine's answer bound and the body limit. Nothing is put into the steps of the pulls.
+        val admissions = StoreAdmissions.production(config.maxConnections)
+        val bounds = admissions.over(EngineConfig.production(section.endpoint))
         Resource.eval(stage("database-wait", IO.interruptibleMany(ClickHouseWait.await(section.endpoint, section.startWait, waitLine)))) *>
           ClickHouseEngine.resource(bounds).adaptError(staged("database")).map { engine =>
             val storage = ClickHouseBlabberStorage(engine, config.retrieval.policy, space, config.indexing, standing,
-              StoreShape.production(bounds.maxAnswerBytes, config.limits.bodyBytes))
+              StoreShape.production(bounds.maxAnswerBytes, config.limits.bodyBytes), admissions, StepHook.None)
             // The account adapter and the index refuse rows of a layout this binary does not know by failures of their
             // own (`ClickHouseAccounts.initialize`; `ClickHouseRetrieval.OtherLayout`), which a start would call
             // `internal`. Here each is named as chat rows of another layout are: a fault of the configuration. On this

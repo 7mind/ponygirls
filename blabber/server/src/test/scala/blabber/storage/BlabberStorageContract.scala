@@ -135,7 +135,8 @@ final class ClickHouseBlabberStorageSuite extends BlabberStorageContract {
   protected def label = "clickhouse"
   override protected def bound: FiniteDuration = ClickHouseAdapter.bound
   protected def storage: Resource[IO, BlabberStorage] = ClickHouseAdapter.database.flatMap(ClickHouseAdapter.engine(_)).evalMap { engine =>
-    val storage = clickhouse.ClickHouseBlabberStorage(engine, Projection, None, IndexingPolicy.defaults, NoAccounts, ClickHouseAdapter.Shape)
+    val storage = clickhouse.ClickHouseBlabberStorage(engine, Projection, None, IndexingPolicy.defaults, NoAccounts, ClickHouseAdapter.Shape,
+      ClickHouseAdapter.Admissions, clickhouse.StepHook.None)
     storage.migrate.as(storage)
   }
   test("background is chat, and index is there exactly with an embedding profile: without one there is none for a worker, and search by words finds what a request posted [clickhouse]") {
@@ -149,7 +150,8 @@ final class ClickHouseBlabberStorageSuite extends BlabberStorageContract {
       } yield ()
     })
     run(ClickHouseAdapter.database.flatMap(ClickHouseAdapter.engine(_)).use { engine =>
-      val embedded = clickhouse.ClickHouseBlabberStorage(engine, Projection, Some(ScriptedEmbedding.space), IndexingPolicy.defaults, NoAccounts, ClickHouseAdapter.Shape)
+      val embedded = clickhouse.ClickHouseBlabberStorage(engine, Projection, Some(ScriptedEmbedding.space), IndexingPolicy.defaults, NoAccounts, ClickHouseAdapter.Shape,
+        ClickHouseAdapter.Admissions, clickhouse.StepHook.None)
       embedded.migrate.map(_ => assertEquals(embedded.index.map(_.namespace), Some("blabber"), "a storage with an embedding profile has an index for the worker"))
     })
   }
