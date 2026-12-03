@@ -1,0 +1,720 @@
+package chronicle
+
+import chronicle.api.*
+import java.nio.file.{Files,Path}
+import java.sql.{Connection,SQLException}
+import java.util.UUID
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import scala.concurrent.{Await,Future}
+import scala.concurrent.duration.*
+
+/** Migration 035 and its way back (slice C2b of the credential store's move onto the shared account library;
+  * docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.1 to 4.4, 6.4, 6.5 and 6.7): the tokens, issued
+  * and configured, move from `ch_tokens` into the library's `ponygirls_account_tokens`, a view is left under the old
+  * name, a row that cannot be carried refuses the start, and `scripts/down-035-shared-tokens.sql` takes it all back.
+  *
+  * Each case has a database of its own in the runner's cluster (OwnedDatabase). No earlier release can be run here, so
+  * the database of one is made from this release's: its start, and then that release's table of tokens put under the
+  * name, with that release's own statements (`earlierTokens`, the lines of its migrations that this release no longer
+  * has or runs only on a table), and what it never writes taken away. Tokens of that release are rows planted in its
+  * table as its server writes them: the hash of a secret, and `info`, the server's own encoding of a TokenInfo. Rows
+  * that no server writes are planted with their `info` as text. Nothing of a row's secret or digest is printed by a
+  * case: where rows are compared, each digest is named first. */
+final class SharedTokensMigrationTest extends munit.FunSuite {
+  import OwnedDatabase.{connected,service}
+  override val munitTimeout=scala.concurrent.duration.Duration(120,"s")
+  private val script=Path.of("scripts","down-035-shared-tokens.sql")
+  private val sessionsScript=Path.of("scripts","down-034-shared-sessions.sql")
+  private val check=Path.of("scripts","check-shared-credentials.sql")
+  /** The statements of the release before migration 035 that make `ch_tokens`, each as that release's migration files
+    * have it (at ec308e26c: 001.sql:3; 005_static_tokens.sql:1; 030_operate_jobs.sql:5). */
+  private val earlierTable="CREATE TABLE IF NOT EXISTS ch_tokens(id uuid PRIMARY KEY, owner text NOT NULL REFERENCES ch_users(id), hash text UNIQUE NOT NULL, info jsonb NOT NULL, revoked boolean NOT NULL DEFAULT false)"
+  private val earlierConfigured="ALTER TABLE ch_tokens ADD COLUMN IF NOT EXISTS static_config boolean NOT NULL DEFAULT false"
+  private val earlierJobs="ALTER TABLE ch_tokens ADD COLUMN IF NOT EXISTS operate_jobs boolean NOT NULL DEFAULT false"
+  private val earlierTokens: List[String] = List(earlierTable,earlierConfigured,earlierJobs)
+  /** The statements of that release's server that read and write a token (at ec308e26c, Auth.scala: the bearer's lookup,
+    * :299; the list, :319; the mint's insert, :356; a revocation, :363; the job operations' check, :453;
+    * StaticTokens.scala: the reconciliation's lock, :33, and its read of the configured ids, :45). */
+  private val earlierLookup="SELECT u.id,u.login,t.info,t.id,t.operate_jobs FROM ch_tokens t JOIN ch_users u ON u.id=t.owner WHERE t.hash=? AND NOT t.revoked AND u.enabled"
+  private val earlierList="SELECT info,revoked,static_config,operate_jobs FROM ch_tokens WHERE owner=? ORDER BY revoked,static_config DESC,id LIMIT 100"
+  private val earlierInsert="INSERT INTO ch_tokens(id,owner,hash,info,operate_jobs) VALUES(?,?,?,?::jsonb,?)"
+  private val earlierRevocation="UPDATE ch_tokens SET revoked=true WHERE id=? AND owner=?"
+  private val earlierJobCheck="SELECT t.id FROM ch_tokens t JOIN ch_users u ON u.id=t.owner WHERE t.hash=? AND t.owner=? AND NOT t.revoked AND t.operate_jobs AND u.enabled FOR SHARE OF t,u"
+  private val earlierReconciliationLock="LOCK TABLE ch_tokens IN SHARE ROW EXCLUSIVE MODE"
+  private val earlierConfiguredIds="SELECT id FROM ch_tokens WHERE static_config"
+  private val view="moved to ponygirls_account_tokens by migration 035; before an older release starts, run chronicle/scripts/down-035-shared-tokens.sql"
+  /** The release before migration 034, for the cases in which both moves run in one phase: its table of sessions with
+    * its triggers (at 3785928dd: 001.sql:3 with the end nullable, 020; the triggers of 009 and 020), its lookup of a
+    * cookie (Auth.scala:208), and Chronicle's triggers on the library's table, which that release does not have. */
+  private val earlierSessions=List("CREATE TABLE IF NOT EXISTS ch_sessions(hash text PRIMARY KEY, owner text NOT NULL REFERENCES ch_users(id), expires timestamptz)",
+    "CREATE TRIGGER ch_security_sessions AFTER DELETE ON ch_sessions FOR EACH ROW EXECUTE FUNCTION ch_advance_security_epoch()",
+    "CREATE TRIGGER ch_security_truncate AFTER TRUNCATE ON ch_sessions FOR EACH STATEMENT EXECUTE FUNCTION ch_advance_security_epoch()",
+    """CREATE TRIGGER ch_security_session_update AFTER UPDATE ON ch_sessions
+FOR EACH ROW WHEN (
+  OLD IS DISTINCT FROM NEW AND (
+    OLD.hash IS DISTINCT FROM NEW.hash OR
+    OLD.owner IS DISTINCT FROM NEW.owner OR
+    (OLD.expires IS NULL AND NEW.expires IS NOT NULL) OR
+    (OLD.expires IS NOT NULL AND (
+      OLD.expires<=clock_timestamp() OR
+      (NEW.expires IS NOT NULL AND NEW.expires<OLD.expires)
+    ))
+  )
+) EXECUTE FUNCTION ch_advance_security_epoch()""")
+  private val earlierSessionLookup="SELECT u.id,u.login FROM ch_sessions s JOIN ch_users u ON u.id=s.owner WHERE s.hash=? AND (s.expires IS NULL OR s.expires>clock_timestamp()) AND u.enabled"
+  private val sessionTriggers=List("ch_security_session_update","ch_security_sessions","ch_security_truncate")
+  private val uuid="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+  private def exec(c: Connection,statements: String*): Unit = statements.foreach(sql => scala.util.Using.resource(c.createStatement())(_.execute(sql)))
+  /** The database as the release before migration 035 leaves it: its table of tokens under the name, no ledger row 35,
+    * and the library's token table as that release makes it and never writes it (empty). `layout`: the statements
+    * that make the table. */
+  private def earlier(db: Database,layout: List[String]=earlierTokens): Unit = db.transaction { c =>
+    exec(c,"DROP VIEW ch_tokens")
+    exec(c,layout*)
+    exec(c,"DELETE FROM ch_schema_migrations WHERE version=35","DELETE FROM ponygirls_account_tokens")
+  }
+  /** The same database made the one of the release before migration 034 as well: its table of sessions with its
+    * triggers, no ledger row 34, the library's sessions and fingerprints gone and Chronicle's triggers on its table. */
+  private def beforeSessions(db: Database): Unit = db.transaction { c =>
+    exec(c,"DROP VIEW ch_sessions")
+    exec(c,earlierSessions*)
+    exec(c,"DELETE FROM ch_schema_migrations WHERE version=34","DELETE FROM ponygirls_account_sessions","DELETE FROM ponygirls_account_users")
+    exec(c,sessionTriggers.map(name => s"DROP TRIGGER $name ON ponygirls_account_sessions")*)
+  }
+  /** A database of the case's own that this release started and that was then made the earlier release's. */
+  private def left(run: (Config,Database) => Unit): Unit = OwnedDatabase.created("shared_tokens")(config => service(config) { db => db.initialize(); earlier(db); run(config,db) })
+  /** A token of the earlier release: its id and its secret. */
+  private final case class Planted(id: UUID,secret: String)
+  /** `info` as the earlier release's server writes it: its encoding of a TokenInfo, whose `revoked` is false in every
+    * row (the column holds the fact). */
+  private def info(id: UUID,name: String,scopes: List[Scope],created: String): String = Wire.encode(TokenInfo.codecJson,TokenInfo(id,name,scopes,created,false)).noSpaces
+  /** A token of the earlier release: a row of its table as its server writes one, for a secret in the server's form. */
+  private def planted(c: Connection,owner: String,name: String="planted",scopes: List[Scope]=List(Scope.Read),jobs: Boolean=false,configured: Boolean=false,revoked: Boolean=false,
+      created: String="2026-12-01T10:00:00Z",id: UUID=UUID.randomUUID(),secret: String=Wire.secret()): Planted = {
+    Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,revoked,static_config,operate_jobs) VALUES(?,?,?,?::jsonb,?,?,?)",id,owner,Wire.hash(secret),info(id,name,scopes,created),revoked,configured,jobs)
+    Planted(id,secret)
+  }
+  /** A row that no server writes: its `info` as text (`%s` in it stands for the row's id), its hash and the right. */
+  private def written(c: Connection,json: String,hash: String=Wire.hash(Wire.secret()),jobs: Boolean=false): UUID = {
+    val id=UUID.randomUUID()
+    Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,operate_jobs) VALUES(?,'a',?,?::jsonb,?)",id,hash,json.replace("%s",id.toString),jobs)
+    id
+  }
+  /** `info` as text, each of the three values as its JSON text; an empty one is left out. */
+  private def text(name: String="\"planted\"",scopes: String="[\"Read\"]",created: String="\"2026-12-01T10:00:00Z\""): String =
+    List(Some("\"id\":\"%s\""),Option.when(name.nonEmpty)("\"name\":"+name),Option.when(scopes.nonEmpty)("\"scopes\":"+scopes),Option.when(created.nonEmpty)("\"createdAt\":"+created),
+      Some("\"revoked\":false")).flatten.mkString("{",",","}")
+  /** Migration 035 alone on `c`, as the start's first phase runs it (PostgresLifecycle.migrate): the file's text, one
+    * statement of the connection. */
+  private def migrate(c: Connection): Unit = {
+    val stream=getClass.getResourceAsStream("/035_shared_tokens.sql")
+    Check(stream!=null,"test","missing migration resource")
+    exec(c,scala.util.Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString))
+  }
+  /** What is under the name `ch_tokens`: its kind in the catalog, and for a view the text of its one row. */
+  private def under(c: Connection): (Option[String],Option[String]) = {
+    val kind=kindUnder(c)
+    (kind,if(kind.contains("v")) Sql.one(c,"SELECT moved FROM ch_tokens")(_.getString(1)) else None)
+  }
+  /** The kind alone: also of a view that has no column `moved`. */
+  private def kindUnder(c: Connection,name: String="ch_tokens"): Option[String] =
+    Sql.one(c,"SELECT c.relkind::text FROM pg_class c WHERE c.relname=? AND c.relnamespace=current_schema()::regnamespace",name)(_.getString(1))
+  private def ledger(c: Connection,version: Int=35): Boolean = Sql.one(c,"SELECT 1 FROM ch_schema_migrations WHERE version=?",version)(_ => true).nonEmpty
+  private def triggersOf(c: Connection,table: String): List[String] =
+    Sql.rows(c,"SELECT t.tgname::text FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid WHERE r.relname=? AND r.relnamespace=current_schema()::regnamespace AND NOT t.tgisinternal ORDER BY 1",table)(_.getString(1))
+  /** A token as the library holds it, without its digest: its id, owner, name, scopes in their order, time of creation
+    * (in UTC, to the microsecond), and whether it is revoked and managed by configuration. */
+  private final case class Held(id: String,owner: String,name: String,scopes: List[String],created: String,revoked: Boolean,managed: Boolean)
+  private def held(c: Connection): List[Held] =
+    Sql.rows(c,"SELECT id,owner,name,array_to_string(scopes,' '),to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),revoked,managed FROM ponygirls_account_tokens ORDER BY name,id")(r =>
+      Held(r.getString(1),r.getString(2),r.getString(3),r.getString(4).split(' ').toList,r.getString(5),r.getBoolean(6),r.getBoolean(7)))
+  /** Whether the library holds the token `id` under the digest of `secret`. */
+  private def digested(c: Connection,id: UUID,secret: String): Boolean =
+    Sql.one(c,"SELECT 1 FROM ponygirls_account_tokens WHERE id=? AND digest=?",id.toString,Wire.hash(secret))(_ => true).nonEmpty
+  /** The earlier release's table as a case must find it again: how many rows, and a digest over all of them. */
+  private def tableState(c: Connection): (Option[Int],Option[String]) =
+    (Sql.one(c,"SELECT count(*) FROM ch_tokens")(_.getInt(1)),Sql.one(c,"SELECT coalesce(md5(string_agg(t::text,',' ORDER BY t.id)),'') FROM ch_tokens t")(_.getString(1)))
+  private def epoch(db: Database): Long = db.transaction(SecurityEpoch.current)
+  private def raised(c: Connection,sql: String,args: Sql.Param*): Option[String] = {
+    val savepoint=c.setSavepoint()
+    try { Sql.rows(c,sql,args*)(_ => ()); c.releaseSavepoint(savepoint); None }
+    catch { case failure: SQLException => c.rollback(savepoint); Some(failure.getSQLState) }
+  }
+  private def raisedUpdate(c: Connection,sql: String,args: Sql.Param*): Option[String] = {
+    val savepoint=c.setSavepoint()
+    try { Sql.exec(c,sql,args*); c.releaseSavepoint(savepoint); None }
+    catch { case failure: SQLException => c.rollback(savepoint); Some(failure.getSQLState) }
+  }
+  /** A configured token of `owner` with a token file of its own: its configuration and its secret. */
+  private def configured(owner: String,name: String,scopes: List[Scope],jobs: Boolean=false,secret: String=Wire.secret()): (StaticTokenConfig,String) = {
+    val file=Files.createTempFile("chronicle-shared-tokens-",".secret")
+    Files.setPosixFilePermissions(file,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")); Files.writeString(file,secret)
+    (StaticTokenConfig(UUID.randomUUID(),owner,name,scopes,file.toString,jobs),secret)
+  }
+  private def session(auth: Auth,user: String): Identity = auth.browser(Fixtures.signIn(auth,LoginRequest(user,"synthetic"))._2)
+  private def mint(auth: Auth,owner: Identity,name: String,scopes: List[Scope]=List(Scope.Read)): TokenResult =
+    auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,scopes))).asInstanceOf[Result.Token].result
+  /** What a secret authenticates as: the owner, the token's id, its typed scopes and the job-operation right; or the
+    * refusal's code. */
+  private def bearer(auth: Auth,secret: String): Either[String,(String,Option[UUID],List[Scope],Boolean)] =
+    try { val identity=auth.bearer(secret); Right((identity.user.id,identity.token.map(_.id),identity.user.scopes,identity.token.exists(_.operateJobs))) } catch { case refusal: DomainError => Left(refusal.code) }
+  /** A token as its owner's list shows it. */
+  private final case class Listed(id: UUID,name: String,scopes: List[Scope],created: String,revoked: Boolean,source: TokenSource)
+  private def listed(auth: Auth,owner: Identity): Set[Listed] =
+    auth.tokens(owner).tokens.map(token => Listed(token.info.id,token.info.name,token.info.scopes,token.info.createdAt,token.info.revoked,token.source)).toSet
+  /** The start's refusal of a token row that cannot be carried, for `rows` such rows: the text of the design's 4.2. */
+  private def refusal(rows: Int): DomainError = DomainError("migration-required",
+    s"ch_tokens holds $rows tokens that cannot be moved to the shared account tables; list them with chronicle/scripts/check-shared-credentials.sql (mode=list), remove them by id with the server stopped, then start again")
+
+  // ---- the scripts, as the operator runs them ----
+  private def psql(file: Path,config: Config,variables: (String,String)*): (Int,List[String]) = {
+    Check(Files.isRegularFile(file),"test",s"missing script $file")
+    val psql=Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString
+    val address=config.jdbcUrl.stripPrefix("jdbc:postgresql://").takeWhile(_!='/')
+    val connection=Map("PGHOST"->address.takeWhile(_!=':'),"PGPORT"->address.dropWhile(_!=':').drop(1),"PGUSER"->config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,"PGDATABASE"->OwnedDatabase.name(config))
+    val ran=CheckChild.run(List(psql,"-X","-q","-v","ON_ERROR_STOP=1")++variables.flatMap((key,value) => List("-v",s"$key=$value"))++List("-f",file.toString),sys.env,connection,CheckChild.limit)
+    (ran.exit,ran.out.linesIterator.toList)
+  }
+  private def down(config: Config,variables: (String,String)*): (Int,List[String]) = psql(script,config,variables*)
+  private def printed(lines: List[String]): Map[String,String] = lines.map(_.split('|')).collect { case Array(key,value) => key->value }.toMap
+  /** The preflight and then the apply with the preflight's plan, of the script `file` whose lines begin with `prefix`. */
+  private def applied(file: Path,prefix: String,config: Config): Map[String,String] = {
+    val (preflightExit,preflight)=psql(file,config)
+    assertEquals((preflightExit,preflight.last),(0,s"$prefix.result|preflight-complete"),preflight.mkString("\n"))
+    val (appliedExit,lines)=psql(file,config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->OwnedDatabase.name(config),"expect_plan"->printed(preflight)(s"$prefix.plan"))
+    assertEquals((appliedExit,lines.last),(0,s"$prefix.result|applied"),lines.mkString("\n"))
+    printed(lines)
+  }
+  /** The check script's count of the token rows that cannot be carried, and the ids its `mode=list` names. */
+  private def notCarriable(config: Config): (String,List[String]) = {
+    val (exit,lines)=psql(check,config,"mode"->"list")
+    assertEquals(exit,0,lines.mkString("\n"))
+    (printed(lines.filterNot(_.startsWith("CSC.list.")))("CSC.tokens.not_carriable"),lines.collect { case line if line.startsWith("CSC.list.token|") => line.stripPrefix("CSC.list.token|") })
+  }
+
+  test("the move carries the earlier release's tokens, issued and configured, active and revoked, of an enabled and of a disabled owner: each keeps its id, its secret, its name, its scopes in their order with the job-operation right as the scope OperateJobs after them, and whether it is revoked; its time of creation is cut to the microsecond; the table is gone, the view with its text is under the name, the ledger has row 35, the library's table has no trigger and the security epoch stands") { OwnedDatabase.created("shared_tokens") { base =>
+    val (reader,readerSecret)=configured("b","configured reader",List(Scope.Ingest))
+    val (operator,operatorSecret)=configured("b","configured operator",List(Scope.Read),jobs=true)
+    // The declaration of the migrating start: the two configured tokens, and c disabled.
+    val config=base.copy(staticTokens=List(reader,operator),users=base.users.map(user => if(user.id=="c") user.copy(enabled=false) else user)); config.validate()
+    service(base) { db =>
+      db.initialize(); earlier(db)
+      val (plain,revoked,jobs,ofDisabled,odd,foreign)=db.transaction { c =>
+        // The two configured tokens as that release's reconciliation wrote them, at some earlier start.
+        planted(c,"b",name="configured reader",scopes=List(Scope.Ingest),configured=true,created="2026-11-01T09:00:00.123456Z",id=reader.id,secret=readerSecret)
+        planted(c,"b",name="configured operator",scopes=List(Scope.Read),jobs=true,configured=true,created="2026-11-01T09:00:00.5Z",id=operator.id,secret=operatorSecret)
+        (planted(c,"a",name="plain",scopes=List(Scope.Read,Scope.Raw),created="2026-12-01T10:00:00.123456999Z"),
+          planted(c,"a",name="revoked",scopes=List(Scope.Ingest),revoked=true),
+          planted(c,"a",name="jobs",scopes=List(Scope.Raw,Scope.Read),jobs=true,created="2026-12-01T10:00:00.120Z"),
+          planted(c,"c",name="of a disabled owner"),
+          // Rows that the server does not write and that can be carried: a name with a control character, and an
+          // `info` that names another id than its row (the row's id is the token's).
+          planted(c,"a",name="tab\there"),
+          { val other=UUID.randomUUID(); val secret=Wire.secret(); val id=UUID.randomUUID()
+            Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) VALUES(?,'a',?,?::jsonb)",id,Wire.hash(secret),info(other,"another id in info",List(Scope.Read),"2026-12-01T10:00:00Z")); Planted(id,secret) })
+      }
+      // What the earlier release answers for each secret, by its own lookup: the owner, the row's id and the right.
+      val before=db.transaction(c => List(plain,revoked,jobs,ofDisabled,odd,foreign,Planted(reader.id,readerSecret),Planted(operator.id,operatorSecret)).map(token =>
+        Sql.one(c,earlierLookup,Wire.hash(token.secret))(r => (r.getString(1),r.getObject(4,classOf[UUID]),r.getBoolean(5)))))
+      assertEquals(before,List(Some(("a",plain.id,false)),None,Some(("a",jobs.id,true)),Some(("c",ofDisabled.id,false)),Some(("a",odd.id,false)),Some(("a",foreign.id,false)),Some(("b",reader.id,false)),Some(("b",operator.id,true))))
+      // The move alone, as the start's first phase runs it, before any installation: what it carries is its own doing.
+      val epochBefore=epoch(db)
+      db.transaction { c =>
+        migrate(c)
+        assertEquals((under(c),ledger(c),triggersOf(c,"ponygirls_account_tokens")),((Some("v"),Some(view)),true,Nil))
+        assertEquals(held(c),List(
+          Held(foreign.id.toString,"a","another id in info",List("Read"),"2026-12-01T10:00:00.000000Z",false,false),
+          Held(operator.id.toString,"b","configured operator",List("Read","OperateJobs"),"2026-11-01T09:00:00.500000Z",false,true),
+          Held(reader.id.toString,"b","configured reader",List("Ingest"),"2026-11-01T09:00:00.123456Z",false,true),
+          Held(jobs.id.toString,"a","jobs",List("Raw","Read","OperateJobs"),"2026-12-01T10:00:00.120000Z",false,false),
+          Held(ofDisabled.id.toString,"c","of a disabled owner",List("Read"),"2026-12-01T10:00:00.000000Z",false,false),
+          Held(plain.id.toString,"a","plain",List("Read","Raw"),"2026-12-01T10:00:00.123456Z",false,false),
+          Held(revoked.id.toString,"a","revoked",List("Ingest"),"2026-12-01T10:00:00.000000Z",true,false),
+          Held(odd.id.toString,"a","tab\there",List("Read"),"2026-12-01T10:00:00.000000Z",false,false)),"each row carried, the time of plain cut and not rounded")
+        assert(List(plain,revoked,jobs,ofDisabled,odd,foreign,Planted(reader.id,readerSecret),Planted(operator.id,operatorSecret)).forall(token => digested(c,token.id,token.secret)),"the digests are the rows' hashes")
+      }
+      assertEquals(epoch(db),epochBefore,"the move writes no session and no user: the security epoch stands")
+      // This release's start on that database, with its declaration.
+      service(config)(_.initialize())
+      val auth=new Auth(db,config)
+      assertEquals(db.transaction(c => (under(c),ledger(c),triggersOf(c,"ponygirls_account_tokens"),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1)))),((Some("v"),Some(view)),true,Nil,Some(8)))
+      assertEquals(List(plain,revoked,jobs,ofDisabled,odd,foreign).map(token => bearer(auth,token.secret)),List(
+        Right(("a",Some(plain.id),List(Scope.Read,Scope.Raw),false)),Left("unauthorized"),Right(("a",Some(jobs.id),List(Scope.Raw,Scope.Read),true)),
+        Left("unauthorized"),Right(("a",Some(odd.id),List(Scope.Read),false)),Right(("a",Some(foreign.id),List(Scope.Read),false))),"as each was: the revoked one and the disabled owner's are refused")
+      assertEquals(List(readerSecret,operatorSecret).map(bearer(auth,_)),List(Right(("b",Some(reader.id),List(Scope.Ingest),false)),Right(("b",Some(operator.id),List(Scope.Read),true))))
+      // The lists: each token with the time of creation its row had, in the text the server prints for it; a
+      // configured token keeps its time through the move and the installation that follows it.
+      assertEquals(listed(auth,session(auth,"a")),Set(
+        Listed(plain.id,"plain",List(Scope.Read,Scope.Raw),"2026-12-01T10:00:00.123456Z",false,TokenSource.Issued),
+        Listed(revoked.id,"revoked",List(Scope.Ingest),"2026-12-01T10:00:00Z",true,TokenSource.Issued),
+        Listed(jobs.id,"jobs",List(Scope.Raw,Scope.Read),"2026-12-01T10:00:00.120Z",false,TokenSource.Issued),
+        Listed(odd.id,"tab\there",List(Scope.Read),"2026-12-01T10:00:00Z",false,TokenSource.Issued),
+        Listed(foreign.id,"another id in info",List(Scope.Read),"2026-12-01T10:00:00Z",false,TokenSource.Issued)))
+      val ofB=session(auth,"b")
+      assertEquals(listed(auth,ofB),Set(
+        Listed(reader.id,"configured reader",List(Scope.Ingest),"2026-11-01T09:00:00.123456Z",false,TokenSource.StaticConfig),
+        Listed(operator.id,"configured operator",List(Scope.Read),"2026-11-01T09:00:00.500Z",false,TokenSource.StaticConfig)))
+      // The account plane names the right, after the typed scopes, to a request that opted into every account scope.
+      assertEquals(auth.account(ofB,true)._2.map(token => token.name -> token.scopes).toMap,Map("configured reader"->Vector("Ingest"),"configured operator"->Vector("Read","OperateJobs")))
+      assertEquals(auth.account(session(auth,"a"),true)._2.find(_.name=="jobs").map(_.scopes),Some(Vector("Raw","Read","OperateJobs")))
+      // The disabled owner's token was kept: with the owner declared enabled it works again, as it was.
+      service(config.copy(users=base.users))(_.initialize())
+      assertEquals(bearer(new Auth(db,config.copy(users=base.users)),ofDisabled.secret),Right(("c",Some(ofDisabled.id),List(Scope.Read),false)))
+    }
+  }}
+
+  // Step 2 of the design's 4.2, with the classes of rows that scripts/check-shared-credentials.sql counts as not
+  // carriable (SharedCredentialsCheckTest plants the same): the migration's predicate is the script's, so for every
+  // class the start refuses exactly the rows that the script counts and lists, and the operator's remedy, the removal
+  // of the listed rows by id, lets the start through.
+  test("a token row that cannot be carried refuses the start before anything is written, for each class of such a row, the text OperateJobs among the scopes with the right and without it: migration-required with the number of rows and the remedy; the table, its rows and the library's table are as before; the check script counts and lists exactly those rows, and once they are removed by id the start moves the others") { left { (config,db) =>
+    val scopes16=(1 to 16).map(n => f"s$n%02d").toList
+    def list(scopes: List[String]): String = scopes.map(scope => "\""+scope+"\"").mkString("[",",","]")
+    val good=db.transaction(planted(_,"a",name="carried"))
+    val classes: List[(String,Connection => UUID)] = List(
+      "no name" -> (written(_,text(name=""))), "a null name" -> (written(_,text(name="null"))), "an empty name" -> (written(_,text(name="\"\""))), "a name that is a number" -> (written(_,text(name="7"))),
+      "no scopes" -> (written(_,text(scopes=""))), "scopes that are no array" -> (written(_,text(scopes="\"Read\""))), "no scope" -> (written(_,text(scopes="[]"))),
+      "a scope twice" -> (written(_,text(scopes=list(List("Read","Read"))))), "a scope that is no text" -> (written(_,text(scopes="[\"Read\",1]"))), "an empty scope" -> (written(_,text(scopes=list(List("Read",""))))),
+      "17 scopes" -> (written(_,text(scopes=list(scopes16:+"s17")))), "16 scopes and the right" -> (written(_,text(scopes=list(scopes16)),jobs=true)),
+      "a scope with a control character" -> (written(_,text(scopes="[\"Read\",\"ta\\tb\"]"))), "no scope, with the right" -> (written(_,text(scopes="[]"),jobs=true)),
+      "the text OperateJobs with the right" -> (written(_,text(scopes=list(List("Read","OperateJobs"))),jobs=true)),
+      "the text OperateJobs without the right" -> (written(_,text(scopes=list(List("Read","OperateJobs"))))),
+      "no time of creation" -> (written(_,text(created=""))), "a time that has not the form" -> (written(_,text(created="\"yesterday\""))), "the form, and no time" -> (written(_,text(created="\"2026-13-45T25:61:61Z\""))),
+      "a time with an offset" -> (written(_,text(created="\"2026-12-01T10:00:00+01:00\""))), "a time that is a number" -> (written(_,text(created="20261201"))),
+      "ten decimals of a second" -> (written(_,text(created="\"2026-12-01T10:00:00.1234567890Z\""))),
+      "a hash that is no digest" -> (written(_,text(),hash="not-a-digest")), "a hash in upper case" -> (written(_,text(),hash=Wire.hash(Wire.secret()).toUpperCase)),
+      "an info without any of them" -> (written(_,"{}",hash="also-not-a-digest")), "an info that is an array" -> (written(_,"[]")))
+    def state()=db.transaction(c => (kindUnder(c),ledger(c),tableState(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1))))
+    classes.foreach { (what,plant) =>
+      val id=db.transaction(plant)
+      val before=state()
+      assertEquals((before._1,before._2,before._3._1,before._4),(Some("r"),false,Some(2),Some(0)),what)
+      assertEquals(intercept[DomainError](db.initialize()),refusal(1),what)
+      assertEquals(state(),before,s"$what: nothing was written")
+      assertEquals(notCarriable(config),("1",List(id.toString)),s"$what: the check script counts and names the same row")
+      assertEquals(db.transaction(c => Sql.exec(c,"DELETE FROM ch_tokens WHERE id=?",id)),1)
+    }
+    // All of them at once, beside rows of every kind that the script calls carriable though no server writes them.
+    val refused=db.transaction(c => classes.map((_,plant) => plant(c)))
+    val carriable=db.transaction { c => List(written(c,text(scopes=list(List("Read","Custom")))),written(c,text(scopes=list(scopes16))),written(c,text(scopes=list(scopes16.take(15))),jobs=true),
+      written(c,text(name="\""+"n"*200+"\"")),written(c,text(created="\"2026-12-01T10:00:00.123456789Z\""))) }
+    val before=state()
+    val refusedStart=intercept[DomainError](db.initialize())
+    assertEquals(refusedStart,refusal(classes.size))
+    assertEquals(state(),before)
+    // The line such a start ends with, in its stage `migrate`: the count and the remedy, and nothing of a row.
+    assertEquals(Main.failureLine(ponygirls.runtime.StartFailure.StageFailure("migrate",None,refusedStart)),
+      s"chronicle failure stage=migrate code=migration-required error=DomainError message=\"ch_tokens holds ${classes.size} tokens that cannot be moved to the shared account tables; list them with chronicle/scripts/check-shared-credentials.sql (mode=list), remove them by id with the server stopped, then start again\"")
+    val (counted,named)=notCarriable(config)
+    assertEquals((counted,named),(classes.size.toString,refused.map(_.toString).sorted),"the script's rows are the migration's")
+    // The operator's remedy: the listed rows, by id, with the server stopped.
+    db.transaction(c => named.foreach(id => assertEquals(Sql.exec(c,"DELETE FROM ch_tokens WHERE id=?",UUID.fromString(id)),1)))
+    assertEquals(notCarriable(config),("0",Nil))
+    db.initialize()
+    assertEquals(db.transaction(c => (under(c),ledger(c),Sql.rows(c,"SELECT id FROM ponygirls_account_tokens ORDER BY id")(_.getString(1)))),((Some("v"),Some(view)),true,(good.id::carriable).map(_.toString).sorted))
+    assertEquals(bearer(new Auth(db,config),good.secret),Right(("a",Some(good.id),List(Scope.Read),false)))
+  }}
+
+  // The bound of 4.5: the move's lock on the earlier release's table is taken under the pool's lock timeout, and a
+  // start that cannot take it fails in its first phase, which leaves nothing. The start's own path runs, on a pool whose
+  // configuration gives it a short lock timeout (the production value, 35 s, is pinned by ChronicleJdbcRuntimeTest);
+  // the case asserts the kind of the failure and no duration.
+  test("a start that cannot take the earlier release's table within the pool's lock timeout fails by that timeout and leaves everything as it was: the table with its row, no view, no ledger row 35, the library's table empty; when the table is free again a start completes the move") { left { (config,db) =>
+    val token=db.transaction(planted(_,"a"))
+    def state()=db.transaction(c => (kindUnder(c),ledger(c),tableState(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1))))
+    val before=state()
+    assertEquals((before._1,before._2,before._3._1,before._4),(Some("r"),false,Some(1),Some(0)))
+    // Another connection uses the table, as a serving earlier release would: a lock that the start waits for.
+    val holder=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+    try {
+      holder.setAutoCommit(false)
+      exec(holder,"LOCK TABLE ch_tokens IN ACCESS SHARE MODE")
+      val bounded=config.copy(databaseLimits=config.databaseLimits.copy(lockTimeout=300.millis))
+      val failure=service(bounded)(starting => intercept[StorageFailure](starting.initialize()))
+      assertEquals((failure.failureClass,failure.state),(StorageFailureClass.LockTimeout,Some("55P03")))
+      assertEquals(state(),before)
+    } finally { try holder.rollback() finally holder.close() }
+    db.initialize()
+    assertEquals(db.transaction(c => (under(c),ledger(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1)))),((Some("v"),Some(view)),true,Some(1)))
+    assertEquals(bearer(new Auth(db,config),token.secret),Right(("a",Some(token.id),List(Scope.Read),false)))
+  }}
+
+  test("a repeated start changes nothing of the move: the same tokens under the same ids with the same times of creation, the view, the ledger row, no trigger; a token carried once works after every start, and so does a configured one, whose row no later start writes again") { OwnedDatabase.created("shared_tokens") { base =>
+    val (reader,readerSecret)=configured("b","configured",List(Scope.Ingest))
+    val config=base.copy(staticTokens=List(reader)); config.validate()
+    service(config) { db =>
+      db.initialize(); earlier(db)
+      val token=db.transaction { c => planted(c,"b",name="configured",scopes=List(Scope.Ingest),configured=true,created="2026-11-01T09:00:00Z",id=reader.id,secret=readerSecret); planted(c,"a") }
+      db.initialize()
+      // `xmin` of a row names the transaction that wrote it last: a row written again has another.
+      def state()=db.transaction(c => (held(c),Sql.rows(c,"SELECT xmin::text FROM ponygirls_account_tokens ORDER BY id")(_.getString(1)),under(c),ledger(c),triggersOf(c,"ponygirls_account_tokens")))
+      val first=state()
+      assertEquals((first._1.map(row => (row.id,row.created,row.managed)),first._3,first._4,first._5),
+        (List((reader.id.toString,"2026-11-01T09:00:00.000000Z",true),(token.id.toString,"2026-12-01T10:00:00.000000Z",false)),(Some("v"),Some(view)),true,Nil))
+      val auth=new Auth(db,config)
+      (1 to 2).foreach { _ =>
+        db.initialize()
+        assertEquals(state(),first)
+        assertEquals((bearer(auth,token.secret),bearer(auth,readerSecret)),(Right(("a",Some(token.id),List(Scope.Read),false)),Right(("b",Some(reader.id),List(Scope.Ingest),false))))
+      }
+    }
+  }}
+
+  // The statements of 005 and 030 that give `ch_tokens` its two later columns run in this release while the name is a
+  // table: a database that an older release left gets the columns the move reads, in the same phase, before the move.
+  test("a database of a layout before migration 005, and one before migration 030: the start gives the table the columns it lacks and moves its rows, none of them managed by configuration before 005, none with the job-operation right before 030; a configured token of the layout before 030 is carried as managed") { OwnedDatabase.created("shared_tokens") { base =>
+    val (reader,readerSecret)=configured("b","configured",List(Scope.Ingest))
+    val config=base.copy(staticTokens=List(reader)); config.validate()
+    def columns(c: Connection): List[String] = Sql.rows(c,"SELECT column_name::text FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ch_tokens' ORDER BY ordinal_position")(_.getString(1))
+    def issued(c: Connection,name: String): Planted = { val id=UUID.randomUUID(); val secret=Wire.secret()
+      Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) VALUES(?,'a',?,?::jsonb)",id,Wire.hash(secret),info(id,name,List(Scope.Read,Scope.Raw),"2026-10-01T08:00:00Z")); Planted(id,secret) }
+    // Before 005: the table of 001.sql alone. That release has no configured tokens: the declaration has none.
+    service(base) { db =>
+      db.initialize(); earlier(db,List(earlierTable))
+      val token=db.transaction { c => assertEquals(columns(c),List("id","owner","hash","info","revoked")); issued(c,"before 005") }
+      db.initialize()
+      assertEquals(db.transaction(c => (under(c)._1,held(c))),(Some("v"),List(Held(token.id.toString,"a","before 005",List("Read","Raw"),"2026-10-01T08:00:00.000000Z",false,false))))
+      assertEquals(bearer(new Auth(db,base),token.secret),Right(("a",Some(token.id),List(Scope.Read,Scope.Raw),false)))
+      // Before 030: the table with the column of 005, a configured token in it.
+      earlier(db,List(earlierTable,earlierConfigured))
+      val later=db.transaction { c =>
+        assertEquals(columns(c),List("id","owner","hash","info","revoked","static_config"))
+        Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,static_config) VALUES(?,'b',?,?::jsonb,true)",reader.id,Wire.hash(readerSecret),info(reader.id,"configured",List(Scope.Ingest),"2026-10-02T08:00:00Z"))
+        issued(c,"before 030")
+      }
+      service(config)(_.initialize())
+      assertEquals(db.transaction(c => (under(c)._1,held(c))),(Some("v"),List(Held(later.id.toString,"a","before 030",List("Read","Raw"),"2026-10-01T08:00:00.000000Z",false,false),
+        Held(reader.id.toString,"b","configured",List("Ingest"),"2026-10-02T08:00:00.000000Z",false,true))))
+      val auth=new Auth(db,config)
+      assertEquals((bearer(auth,later.secret),bearer(auth,readerSecret)),(Right(("a",Some(later.id),List(Scope.Read,Scope.Raw),false)),Right(("b",Some(reader.id),List(Scope.Ingest),false))))
+    }
+  }}
+
+  test("the earlier release cannot use a moved database: its CREATE TABLE IF NOT EXISTS is skipped and leaves the view, its column statements of 005 and 030 raise, and its bearer lookup, its list, its mint's insert, a revocation, the job operations' check and its reconciliation's read raise instead of answering as for no token") { left { (config,db) =>
+    val token=db.transaction(planted(_,"a",jobs=true))
+    db.initialize()
+    connected(config) { c =>
+      c.setAutoCommit(false)
+      // 001.sql: a relation of that name exists, so nothing is made and nothing raised.
+      exec(c,earlierTable)
+      assertEquals(under(c),(Some("v"),Some(view)))
+      // 005 and 030: `ch_tokens` is a view; it takes no column. (PostgreSQL: wrong_object_type.)
+      assertEquals(List(earlierConfigured,earlierJobs).map(raisedUpdate(c,_)),List.fill(2)(Some("42809")))
+      // The server's statements: the columns they name do not exist (undefined_column), a view of a constant takes no row.
+      assertEquals(raised(c,earlierLookup,Wire.hash(token.secret)),Some("42703"),"the lookup raises; it does not answer an empty result")
+      assertEquals(raised(c,earlierList,"a"),Some("42703"))
+      assertEquals(raisedUpdate(c,earlierInsert,UUID.randomUUID(),"a",Wire.hash(Wire.secret()),info(UUID.randomUUID(),"minted",List(Scope.Read),"2026-12-01T10:00:00Z"),false),Some("42703"))
+      assertEquals(raisedUpdate(c,earlierRevocation,token.id,"a"),Some("42703"))
+      assertEquals(raised(c,earlierJobCheck,Wire.hash(token.secret),"a"),Some("42703"))
+      // The reconciliation takes its lock on the view, which holds no table, and then fails at its first read.
+      assertEquals((raisedUpdate(c,earlierReconciliationLock),raised(c,earlierConfiguredIds)),(None,Some("42703")))
+      c.rollback()
+    }
+    // The line that release's start ends with: its first phase fails at the column statement of 005, in its stage
+    // `migrate`, and leaves nothing. (The code and the class are the runtime's for a statement the database refused.)
+    val failure=intercept[Throwable](db.transaction(c => exec(c,earlierConfigured)))
+    assertEquals(Main.failureLine(ponygirls.runtime.StartFailure.StageFailure("migrate",None,failure)),"chronicle failure stage=migrate code=jdbc-42809 error=JdbcFailure message=\"database-unavailable\"")
+    // And the token itself is where this release reads it.
+    assertEquals(bearer(new Auth(db,config),token.secret),Right(("a",Some(token.id),List(Scope.Read),true)))
+  }}
+
+  test("the earlier release's table there again although the ledger has row 35: the next start ends no token, carries the token made in between, and keeps the library's row of a configured token that the earlier release wrote again, with the time of creation it had") { OwnedDatabase.created("shared_tokens") { base =>
+    val (reader,readerSecret)=configured("b","configured",List(Scope.Ingest))
+    val config=base.copy(staticTokens=List(reader)); config.validate()
+    service(config) { db =>
+      db.initialize()
+      val auth=new Auth(db,config)
+      val owner=session(auth,"a")
+      val kept=mint(auth,owner,"from before"); val revoked=mint(auth,owner,"revoked before")
+      auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(revoked.token.id)))
+      val created=db.transaction(c => Sql.one(c,"SELECT created_at::text FROM ponygirls_account_tokens WHERE id=?",reader.id.toString)(_.getString(1)))
+      // The view removed by hand and the earlier release serving: its table is there, the ledger row and the library's
+      // tokens stay. That release found no token in its empty table: it wrote the configured token again, under its id
+      // and with a time of creation of its own, and minted one.
+      val between=db.transaction { c =>
+        exec(c,"DROP VIEW ch_tokens"); exec(c,earlierTokens*)
+        assert(ledger(c))
+        planted(c,"b",name="configured",scopes=List(Scope.Ingest),configured=true,created="2030-01-01T00:00:00Z",id=reader.id,secret=readerSecret)
+        planted(c,"a",name="made in between")
+      }
+      val epochBefore=epoch(db); db.initialize(); val quiet=epoch(db)-epochBefore
+      assertEquals(db.transaction(c => (under(c),ledger(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1)))),((Some("v"),Some(view)),true,Some(4)))
+      assertEquals(List(kept.secret.get,revoked.secret.get,between.secret,readerSecret).map(bearer(auth,_)),List(Right(("a",Some(kept.token.id),List(Scope.Read),false)),Left("unauthorized"),
+        Right(("a",Some(between.id),List(Scope.Read),false)),Right(("b",Some(reader.id),List(Scope.Ingest),false))),"nothing is ended and nothing revoked comes back")
+      assertEquals(db.transaction(c => Sql.one(c,"SELECT created_at::text FROM ponygirls_account_tokens WHERE id=?",reader.id.toString)(_.getString(1))),created,"the library's row of the configured token, not the earlier release's")
+      // What a start of this declaration advances the security epoch by: the same with nothing to move.
+      val again=epoch(db); db.initialize()
+      assertEquals(epoch(db)-again,quiet,"the move of tokens advances no epoch")
+    }
+  }}
+
+  // The copy's ON CONFLICT DO NOTHING: only in the state above can the library's table hold a row under an id or a
+  // digest of the earlier release's table. The library's row stays as it is, the other is not carried, nothing raises.
+  test("a row whose id, or whose hash, the library's table holds already is not carried and leaves the library's row as it is; the rows beside it are carried") { left { (config,db) =>
+    val (sameId,sameHash,other)=db.transaction(c => (planted(c,"a",name="the earlier release's, under a held id"),planted(c,"a",name="the earlier release's, under a held digest"),planted(c,"a",name="beside them")))
+    val (libraryDigest,libraryId)=(Wire.hash(Wire.secret()),UUID.randomUUID())
+    db.transaction { c =>
+      Fixtures.plantToken(c,TokenInfo(sameId.id,"the library's, under that id",List(Scope.Ingest),"2026-01-01T00:00:00Z",true),"b",libraryDigest)
+      Fixtures.plantToken(c,TokenInfo(libraryId,"the library's, under that digest",List(Scope.Ingest),"2026-01-01T00:00:00Z",false),"b",Wire.hash(sameHash.secret))
+    }
+    db.transaction { c =>
+      migrate(c)
+      assertEquals(under(c)._1,Some("v"))
+      assertEquals(held(c),List(Held(other.id.toString,"a","beside them",List("Read"),"2026-12-01T10:00:00.000000Z",false,false),
+        Held(libraryId.toString,"b","the library's, under that digest",List("Ingest"),"2026-01-01T00:00:00.000000Z",false,false),
+        Held(sameId.id.toString,"b","the library's, under that id",List("Ingest"),"2026-01-01T00:00:00.000000Z",true,false)))
+      assertEquals(Sql.one(c,"SELECT digest=? FROM ponygirls_account_tokens WHERE id=?",libraryDigest,sameId.id.toString)(_.getBoolean(1)),Some(true),"the library's digest under that id")
+    }
+  }}
+
+  // The ledger. The files whose statements for `ch_tokens` this move changed, 001, 005 and 030, never wrote a ledger
+  // row; those whose statements for `ch_sessions` the sessions' move changed, 009, 014 and 020, keep theirs. The whole
+  // ledger is pinned: on a new database, and on one that came through both moves from the earlier releases' tables.
+  test("the ledger after a start: every migration's row as before the moves, with 34 and 35; the same on a new database and on one whose sessions and tokens the two moves carried") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    def versions()=db.transaction(c => Sql.rows(c,"SELECT version FROM ch_schema_migrations ORDER BY version")(_.getInt(1)))
+    db.initialize()
+    val fresh=versions()
+    assertEquals(fresh,List(2,3,6,8,9,14,17,20,21,22,24,25,26,27,28,29,31,32,33,34,35))
+    earlier(db); beforeSessions(db)
+    assertEquals(versions(),fresh.filterNot(Set(34,35)))
+    db.initialize()
+    assertEquals(versions(),fresh)
+  }}}
+
+  // A step of the first phase that follows the two moves fails: the phase is one transaction, so the moves are undone
+  // with it. The step is the write of the users' projection inside the library's installation, after the tokens'
+  // refusals and the owners' exclusion: the declaration gives b the login that a, no longer declared, holds, which the
+  // store itself refuses (ArchiveLifecycle: a StorageFailure of the class Fault) once the installation has written users.
+  test("a first phase that fails after the move leaves everything as it was, on a database of the release before 035 and on one of the release before 034, where both moves run in that phase: the earlier tables with their rows and triggers, no view, no ledger row, the library's tables without a row and without Chronicle's triggers, the users as they were; the next start with a declaration that is taken completes both moves") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    val refused=config.copy(users=config.users.filterNot(_.id=="a").map(user => if(user.id=="b") user.copy(login="a") else user))
+    def state()=db.transaction(c => (List("ch_sessions","ch_tokens").map(kindUnder(c,_)),List(34,35).map(ledger(c,_)),tableState(c),
+      List("ponygirls_account_sessions","ponygirls_account_tokens","ponygirls_account_users").map(table => Sql.one(c,s"SELECT count(*) FROM $table")(_.getInt(1))),
+      triggersOf(c,"ponygirls_account_sessions"),Sql.rows(c,"SELECT id||' '||login||' '||enabled FROM ch_users ORDER BY id")(_.getString(1)),SecurityEpoch.current(c)))
+    def failing(): StorageFailure = service(refused)(starting => intercept[StorageFailure](starting.initialize()))
+    // The release before 035: the sessions have moved, the tokens are in its table.
+    db.initialize(); earlier(db)
+    val first=db.transaction(planted(_,"a",jobs=true))
+    val before=state()
+    assertEquals((before._1,before._2,before._3._1,before._4),(List(Some("v"),Some("r")),List(true,false),Some(1),List(Some(0),Some(0),Some(3))))
+    assertEquals((failing().failureClass,state()),(StorageFailureClass.Fault,before))
+    db.initialize()
+    val auth=new Auth(db,config)
+    assertEquals((db.transaction(c => (under(c),ledger(c))),bearer(auth,first.secret)),(((Some("v"),Some(view)),true),Right(("a",Some(first.id),List(Scope.Read),true))))
+    // The release before 034: its tables of sessions and of tokens, a session and a token in them.
+    earlier(db); beforeSessions(db)
+    val cookie=Wire.secret()
+    val second=db.transaction { c => Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) VALUES(?,'a')",Wire.hash(cookie)); assertEquals(triggersOf(c,"ch_sessions"),sessionTriggers); planted(c,"a",name="of the release before 034") }
+    val sessions=() => db.transaction(c => (Sql.one(c,"SELECT count(*) FROM ch_sessions WHERE hash=?",Wire.hash(cookie))(_.getInt(1)),triggersOf(c,"ch_sessions")))
+    val earlierState=(state(),sessions())
+    assertEquals((earlierState._1._1,earlierState._1._2,earlierState._1._3._1,earlierState._1._4,earlierState._1._5,earlierState._2),
+      (List(Some("r"),Some("r")),List(false,false),Some(1),List(Some(0),Some(0),Some(0)),Nil,(Some(1),sessionTriggers)))
+    assertEquals(failing().failureClass,StorageFailureClass.Fault)
+    assertEquals((state(),sessions()),earlierState,"both moves are undone with the phase")
+    db.initialize()
+    assertEquals(db.transaction(c => (List("ch_sessions","ch_tokens").map(kindUnder(c,_)),List(34,35).map(ledger(c,_)),triggersOf(c,"ponygirls_account_sessions"))),(List(Some("v"),Some("v")),List(true,true),sessionTriggers))
+    assertEquals((auth.browser(cookie).user.id,bearer(auth,second.secret)),("a",Right(("a",Some(second.id),List(Scope.Read),false))))
+  }}}
+
+  test("down-035 takes the move back: it copies back every token, issued and configured, active and revoked, of an enabled owner and of a disabled one, each with its id, its hash, its name, its scopes without the right's text, the right and the configured mark in their columns, and its time of creation in the text the server prints; it leaves the earlier release's table, the library's table empty and no ledger row; the earlier release's statements work on it and answer for each token as this release did, and a start of this release moves again") { OwnedDatabase.created("shared_tokens") { base =>
+    val (reader,readerSecret)=configured("b","configured",List(Scope.Read),jobs=true)
+    val config=base.copy(staticTokens=List(reader)); config.validate()
+    service(config) { db =>
+      db.initialize()
+      val auth=new Auth(db,config)
+      val owner=session(auth,"a")
+      val plain=mint(auth,owner,"plain",List(Scope.Read,Scope.Raw)); val thousandths=mint(auth,owner,"thousandths"); val whole=mint(auth,owner,"whole",List(Scope.Ingest))
+      val revoked=mint(auth,owner,"revoked")
+      auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(revoked.token.id)))
+      val operator=auth.issueAccountToken(owner,"operator",Vector("Read","OperateJobs"),Vector(ponygirls.auth.AccountJson.actor("a")),true)
+      val ofDisabled=mint(auth,session(auth,"c"),"of a disabled owner")
+      db.transaction { c =>
+        // Times of creation of each form the server prints: without decimals, with three, with six (the mint's own).
+        Sql.exec(c,"UPDATE ponygirls_account_tokens SET created_at='2026-12-01T10:00:00Z' WHERE id=?",whole.token.id.toString)
+        Sql.exec(c,"UPDATE ponygirls_account_tokens SET created_at='2026-12-01T10:00:00.120Z' WHERE id=?",thousandths.token.id.toString)
+        Sql.exec(c,"UPDATE ponygirls_account_tokens SET created_at='2026-12-01T10:00:00.123456Z' WHERE id=?",plain.token.id.toString)
+        // c's row disabled by other means than a declaration: its token is kept, and refused.
+        Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='c'")
+      }
+      val secrets=Map("plain"->plain.secret.get,"thousandths"->thousandths.secret.get,"whole"->whole.secret.get,"revoked"->revoked.secret.get,"operator"->operator.secret,"of a disabled owner"->ofDisabled.secret.get,"configured"->readerSecret)
+      val named=secrets.map((name,secret) => Wire.hash(secret) -> name)
+      val moved=db.transaction(c => (under(c),ledger(c)))
+      assertEquals(moved,((Some("v"),Some(view)),true))
+      // What this release answers and lists before the way back.
+      val answered=secrets.view.mapValues(bearer(auth,_)).toMap
+      assertEquals(answered.collect { case (name,Left(code)) => name -> code },Map("revoked"->"unauthorized","of a disabled owner"->"unauthorized"))
+      val listedOfA=listed(auth,owner); val listedOfB=listed(auth,session(auth,"b"))
+      assertEquals(listedOfA.map(token => token.name -> token.created).toMap--List("revoked","operator"),Map("plain"->"2026-12-01T10:00:00.123456Z","thousandths"->"2026-12-01T10:00:00.120Z","whole"->"2026-12-01T10:00:00Z"))
+      // The preflight: counts, a plan, no change; it prints no id, owner, name or digest.
+      val (preflightExit,preflight)=down(config)
+      assertEquals((preflightExit,printed(preflight)-"DOWN035.plan"),(0,Map("DOWN035.database"->OwnedDatabase.name(config),"DOWN035.tokens.held"->"7","DOWN035.tokens.refused.id_no_uuid"->"0",
+        "DOWN035.tokens.refused.owner_without_user"->"0","DOWN035.tokens.copied_back"->"7","DOWN035.ledger"->"1","DOWN035.result"->"preflight-complete")),preflight.mkString("\n"))
+      val text=preflight.mkString("\n")
+      assertEquals(("[0-9a-f]{64}".r.findFirstIn(text).map(_ => "a digest"),uuid.r.findFirstIn(text).map(_ => "an id"),List("plain","operator","configured").filter(name => text.linesIterator.exists(_.endsWith("|"+name)))),(None,None,Nil))
+      // An apply without the preflight's plan is refused before any change; a dry run changes nothing.
+      val (refusedExit,refusedLines)=down(config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->OwnedDatabase.name(config),"expect_plan"->"0")
+      assertEquals((refusedExit,refusedLines.contains("DOWN035.result|refused-unconfirmed")),(3,true),refusedLines.mkString("\n"))
+      val (unknownExit,unknown)=down(config,"mode"->"sideways")
+      assertEquals((unknownExit,unknown),(3,List("DOWN035.result|refused-unknown-mode")))
+      val (dryExit,dry)=down(config,"mode"->"dry-run")
+      assertEquals((dryExit,dry.last,db.transaction(c => (under(c),ledger(c))),db.transaction(c => Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1)))),(0,"DOWN035.result|dry-run-complete",moved,Some(7)))
+      val epochBefore=epoch(db)
+      assertEquals(applied(script,"DOWN035",config)("DOWN035.tokens.copied_back"),"7")
+      assertEquals(epoch(db),epochBefore,"no token's way back advances the security epoch")
+      // What it leaves: the earlier release's table with the seven tokens, the library's table empty, no ledger row.
+      db.transaction { c =>
+        assertEquals((under(c)._1,ledger(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1))),(Some("r"),false,Some(0)))
+        assertEquals(Sql.rows(c,"SELECT column_name||' '||data_type||' '||is_nullable||' '||coalesce(column_default,'-') FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ch_tokens' ORDER BY ordinal_position")(_.getString(1)),
+          List("id uuid NO -","owner text NO -","hash text NO -","info jsonb NO -","revoked boolean NO false","static_config boolean NO false","operate_jobs boolean NO false"))
+        assertEquals(Sql.rows(c,"SELECT k.conname||' '||pg_get_constraintdef(k.oid) FROM pg_constraint k WHERE k.conrelid='ch_tokens'::regclass AND k.contype IN('p','f','u') ORDER BY 1")(_.getString(1)),
+          List("ch_tokens_hash_key UNIQUE (hash)","ch_tokens_owner_fkey FOREIGN KEY (owner) REFERENCES ch_users(id)","ch_tokens_pkey PRIMARY KEY (id)"))
+        // Each row: its columns, and `info` as the earlier release's typed decode reads it. The time of creation is
+        // the text that this release listed.
+        val rows=Sql.rows(c,"SELECT hash,id,owner,info,revoked,static_config,operate_jobs FROM ch_tokens")(r =>
+          named(r.getString(1)) -> (r.getObject(2,classOf[UUID]),r.getString(3),Wire.decode(TokenInfo.codecJson,Sql.json(r,"info")),r.getBoolean(5),r.getBoolean(6),r.getBoolean(7))).toMap
+        def row(token: TokenInfo,owner: String,scopes: List[Scope],created: String,revoked: Boolean=false,configured: Boolean=false,jobs: Boolean=false) =
+          (token.id,owner,TokenInfo(token.id,token.name,scopes,created,false),revoked,configured,jobs)
+        val times=(listedOfA++listedOfB).map(token => token.id -> token.created).toMap
+        val disabledAt=Sql.one(c,"SELECT info->>'createdAt' FROM ch_tokens WHERE id=?",ofDisabled.token.id)(_.getString(1)).get
+        assertEquals(rows,Map(
+          "plain"->row(plain.token,"a",List(Scope.Read,Scope.Raw),"2026-12-01T10:00:00.123456Z"),"thousandths"->row(thousandths.token,"a",List(Scope.Read),"2026-12-01T10:00:00.120Z"),
+          "whole"->row(whole.token,"a",List(Scope.Ingest),"2026-12-01T10:00:00Z"),"revoked"->row(revoked.token,"a",List(Scope.Read),times(revoked.token.id),revoked=true),
+          "operator"->(UUID.fromString(operator.token.id),"a",TokenInfo(UUID.fromString(operator.token.id),"operator",List(Scope.Read),times(UUID.fromString(operator.token.id)),false),false,false,true),
+          "of a disabled owner"->row(ofDisabled.token,"c",List(Scope.Read),disabledAt),
+          "configured"->(reader.id,"b",TokenInfo(reader.id,"configured",List(Scope.Read),times(reader.id),false),false,true,true)))
+        assertEquals(disabledAt,ofDisabled.token.createdAt,"the time the mint answered")
+        // The earlier release's statements run on it: its migrations' own, and its lookup, which answers for each
+        // secret what this release answered: the owner, the token's id and the right.
+        exec(c,earlierTokens*)
+        val lookedUp=secrets.view.mapValues(secret => Sql.one(c,earlierLookup,Wire.hash(secret))(r => (r.getString(1),r.getObject(4,classOf[UUID]),Wire.decode(TokenInfo.codecJson,Sql.json(r,"info")).scopes,r.getBoolean(5)))).toMap
+        assertEquals(lookedUp,answered.view.mapValues(_.toOption.map((user,id,scopes,jobs) => (user,id.get,scopes,jobs))).toMap)
+        assertEquals(Sql.rows(c,earlierConfiguredIds)(_.getObject(1,classOf[UUID])),List(reader.id))
+      }
+      assertEquals(down(config)._2.last,"DOWN035.result|absent")
+      // The earlier release serves: it revokes one token and mints one. Then this release again: both moves hold.
+      val between=db.transaction { c => assertEquals(Sql.exec(c,earlierRevocation,whole.token.id,"a"),1); Sql.exec(c,"UPDATE ch_users SET enabled=true WHERE id='c'"); planted(c,"a",name="made in between") }
+      db.initialize()
+      assertEquals(db.transaction(c => (under(c),ledger(c))),moved)
+      assertEquals(secrets.view.mapValues(bearer(auth,_)).toMap,answered+("whole"->Left("unauthorized"))+("of a disabled owner"->Right(("c",Some(ofDisabled.token.id),List(Scope.Read),false))))
+      assertEquals(bearer(auth,between.secret),Right(("a",Some(between.id),List(Scope.Read),false)))
+      assertEquals(listed(auth,session(auth,"a")),listedOfA.map(token => if(token.name=="whole") token.copy(revoked=true) else token)+Listed(between.id,"made in between",List(Scope.Read),"2026-12-01T10:00:00Z",false,TokenSource.Issued),
+        "each token is listed as before the way back, with the same time")
+      assertEquals(listed(auth,session(auth,"b")),listedOfB)
+    }
+  }}
+
+  test("down-035 and then down-034 take both moves back, and a start of this release moves both again: the database of the release before 034 has that release's tables of sessions and of tokens, a session and a token from before answer its lookups, and after the start both work as before") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    val cookie=Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2
+    val token=mint(auth,auth.browser(cookie),"through both")
+    assertEquals(applied(script,"DOWN035",config)("DOWN035.tokens.copied_back"),"1")
+    assertEquals(applied(sessionsScript,"DOWN034",config)("DOWN034.sessions.copied_back"),"1")
+    db.transaction { c =>
+      assertEquals((List("ch_sessions","ch_tokens").map(kindUnder(c,_)),List(34,35).map(ledger(c,_)),triggersOf(c,"ch_sessions"),triggersOf(c,"ponygirls_account_sessions")),(List(Some("r"),Some("r")),List(false,false),sessionTriggers,Nil))
+      assertEquals(List("ponygirls_account_sessions","ponygirls_account_tokens").map(table => Sql.one(c,s"SELECT count(*) FROM $table")(_.getInt(1))),List(Some(0),Some(0)))
+      assertEquals((Sql.rows(c,earlierSessionLookup,Wire.hash(cookie))(_.getString(1)),Sql.rows(c,earlierLookup,Wire.hash(token.secret.get))(_.getObject(4,classOf[UUID]))),(List("a"),List(token.token.id)))
+    }
+    db.initialize()
+    assertEquals(db.transaction(c => (List("ch_sessions","ch_tokens").map(kindUnder(c,_)),List(34,35).map(ledger(c,_)))),(List(Some("v"),Some("v")),List(true,true)))
+    assertEquals((auth.browser(cookie).user.id,bearer(auth,token.secret.get),listed(auth,auth.browser(cookie)).map(_.created)),("a",Right(("a",Some(token.token.id),List(Scope.Read),false)),Set(token.token.createdAt)))
+  }}}
+
+  test("down-035 refuses, before any change and in every mode, a held token whose id is no UUID in its canonical text and one whose owner has no user row: DOWN035.result|refused-tokens with the two counts, exit 3, and the view, the ledger row and every token are as they were; without them it offers its plan") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    val token=mint(auth,session(auth,"a"),"kept")
+    val database=OwnedDatabase.name(config)
+    def state()=db.transaction(c => (under(c),ledger(c),held(c)))
+    def plant(id: String,owner: String): Unit = db.transaction { c =>
+      Sql.exec(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,?,?,'written by hand',now(),'{Read}')",id,owner,Wire.hash(Wire.secret())); () }
+    val modes=List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0"))
+    // The library's standard id; a UUID in upper case; a UUID without its hyphens; and an owner that has no row. Two
+    // of the rows are refused for their id, one for both, one for its owner.
+    List((List(s"issued-${UUID.randomUUID()}"->"a"),"1","0"),(List(UUID.randomUUID().toString.toUpperCase->"a",UUID.randomUUID().toString.replace("-","")->"nobody"),"2","1"),(List(UUID.randomUUID().toString->"nobody"),"0","1")).foreach { (rows,ids,owners) =>
+      rows.foreach(plant)
+      val before=state()
+      modes.foreach { variables =>
+        val (exit,lines)=down(config,variables*)
+        assertEquals((exit,lines),(3,List(s"DOWN035.database|$database",s"DOWN035.tokens.held|${1+rows.size}",s"DOWN035.tokens.refused.id_no_uuid|$ids",s"DOWN035.tokens.refused.owner_without_user|$owners","DOWN035.result|refused-tokens")),s"$rows $variables")
+        assertEquals(state(),before,s"$rows $variables: nothing changed")
+      }
+      db.transaction(c => rows.foreach((id,_) => assertEquals(Sql.exec(c,"DELETE FROM ponygirls_account_tokens WHERE id=?",id),1)))
+    }
+    val (exit,lines)=down(config)
+    assertEquals((exit,lines.last,printed(lines)("DOWN035.tokens.copied_back")),(0,"DOWN035.result|preflight-complete","1"),lines.mkString("\n"))
+    assertEquals(bearer(auth,token.secret.get).map(_._2),Right(Some(token.token.id)))
+  }}}
+
+  test("down-035 on a database whose tokens have not moved, or on which the earlier release's table stands: DOWN035.result|absent, exit 0, nothing changed; without the library's table under a view of that name it is refused") { left { (config,db) =>
+    val token=db.transaction(planted(_,"a"))
+    def state()=db.transaction(c => (under(c)._1,ledger(c),tableState(c)))
+    val before=state()
+    List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->OwnedDatabase.name(config),"expect_plan"->"0")).foreach { variables =>
+      val (exit,lines)=down(config,variables*)
+      assertEquals((exit,lines),(0,List(s"DOWN035.database|${OwnedDatabase.name(config)}","DOWN035.result|absent")),variables.toString)
+      assertEquals(state(),before)
+    }
+    assert(token.secret.nonEmpty)
+    // A view under the name in a database that has not the library's table: not what migration 035 left.
+    db.transaction { c => exec(c,"DROP TABLE ch_tokens","CREATE VIEW ch_tokens AS SELECT 'x'::text AS moved","DROP TABLE ponygirls_account_tokens") }
+    val (exit,lines)=down(config)
+    assertEquals((exit,lines.takeRight(2)),(3,List("DOWN035.missing|public.ponygirls_account_tokens","DOWN035.result|refused-missing-objects")),lines.mkString("\n"))
+  }}
+
+  test("down-035 takes back only the view that migration 035 left, which it knows from the catalog and without running a view's query: another view under the name, with every table of the move there, is refused in every mode with exit 3 before a plan is offered, and nothing changes: a view of other columns, one with the column and another text, one with the text and a second column, one that gives the migration's text from another query, the view that migration 034 leaves under its own name, and one whose query advances a sequence, which stays where it was; a view put there between the preflight and the apply's lock is refused inside the apply's transaction and stays, its query not run, with the tokens and the ledger row") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    assert(mint(auth,session(auth,"a"),"kept").secret.nonEmpty)
+    val database=OwnedDatabase.name(config)
+    // A sequence that a view's query advances when the view is evaluated: an advance survives any rollback, so the
+    // sequence shows whether the script ran the query of a view it then refused.
+    db.transaction(c => exec(c,"CREATE SEQUENCE shared_tokens_evaluated"))
+    val evaluating="CREATE VIEW ch_tokens AS SELECT nextval('shared_tokens_evaluated')::text AS moved"
+    /** What the script must leave alone: what is under the name with its columns, the ledger row, the library's token,
+      * and that no table of the earlier release is there; and whether the sequence was ever advanced. */
+    def state()=db.transaction(c => (kindUnder(c),Sql.rows(c,"SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid='ch_tokens'::regclass AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum")(_.getString(1)),
+      ledger(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1)),Sql.one(c,"SELECT is_called FROM shared_tokens_evaluated")(_.getBoolean(1))))
+    assertEquals(state(),(Some("v"),List("moved"),true,Some(1),Some(false)))
+    assertEquals(down(config)._2.last,"DOWN035.result|preflight-complete")
+    val modes=List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0"))
+    val sessionsView="moved to ponygirls_account_sessions by migration 034; before an older release starts, run chronicle/scripts/down-034-shared-sessions.sql"
+    List("CREATE VIEW ch_tokens AS SELECT 'x'::text AS other" -> List("other"),
+      "CREATE VIEW ch_tokens AS SELECT 'x'::text AS moved" -> List("moved"),
+      s"CREATE VIEW ch_tokens AS SELECT '$view'::text AS moved, 1 AS more" -> List("moved","more"),
+      evaluating -> List("moved"),
+      // The sessions' view under the tokens' name: of the same shape, with another text.
+      s"CREATE VIEW ch_tokens AS SELECT '$sessionsView'::text AS moved" -> List("moved"),
+      // The migration's text as the row, from a query that is not the migration's: the definition decides, not the row.
+      s"CREATE VIEW ch_tokens AS SELECT format('%s','$view') AS moved" -> List("moved")).foreach { (another,columns) =>
+      db.transaction(c => exec(c,"DROP VIEW ch_tokens",another))
+      assertEquals(state(),(Some("v"),columns,true,Some(1),Some(false)))
+      modes.foreach { variables =>
+        val (exit,lines)=down(config,variables*)
+        assertEquals((exit,lines),(3,List(s"DOWN035.database|$database","DOWN035.result|refused-another-view")),s"$another $variables")
+        assertEquals(state(),(Some("v"),columns,true,Some(1),Some(false)),s"$another $variables: nothing changed, and the view's query was not run")
+      }
+    }
+    // The view of 035 again, as its migration leaves it; its preflight offers a plan.
+    db.transaction { c => exec(c,"DROP VIEW ch_tokens"); migrate(c) }
+    val (preflightExit,preflight)=down(config)
+    assertEquals((preflightExit,preflight.last,db.transaction(under)),(0,"DOWN035.result|preflight-complete",(Some("v"),Some(view))),preflight.mkString("\n"))
+    // Between that preflight and the apply's lock another view is put under the name. A barrier in PostgreSQL, no
+    // timing: this connection holds the view shared, the apply's own first check passes beside it, its transaction
+    // waits for the view behind this lock, and only then is the view replaced here and the lock released.
+    val holder=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+    try {
+      holder.setAutoCommit(false)
+      exec(holder,"LOCK TABLE ch_tokens IN ACCESS SHARE MODE")
+      val pid=Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
+      val applying=Future(down(config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN035.plan")))(scala.concurrent.ExecutionContext.global)
+      McpTestFixtures.await(IO.blocking(db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1).unsafeRunSync()
+      exec(holder,"DROP VIEW ch_tokens",evaluating)
+      holder.commit()
+      val (exit,lines)=Await.result(applying,30.seconds)
+      assertEquals((exit,lines.last),(3,"DOWN035.result|refused-another-view"),lines.mkString("\n"))
+      assertEquals(state(),(Some("v"),List("moved"),true,Some(1),Some(false)),"refused inside the transaction, and the view's query was not run there either")
+    } finally { try holder.rollback() finally holder.close() }
+  }}}
+}
