@@ -864,4 +864,34 @@ FOR EACH ROW WHEN (
       (Some("r"),false,Some(0),List(token.token.id)))
     assertEquals(own(),ownBefore,"the caller's own schema is as it was")
   }}}
+
+  // The other bound of 4.5: the move's statement runs under the pool's statement timeout. The start's own path runs, on
+  // a pool whose configuration gives it a short one, as the lock's case gives it a short lock timeout (the production
+  // value is pinned by ChronicleJdbcRuntimeTest); the case asserts the kind of the failure and no duration. What the
+  // move's copy waits for is a lock on the library's token table that no other statement of this start needs: the
+  // initialiser's index statement takes that table shared, which the holder's shared lock admits, and with no configured
+  // token the installation writes none. So with the same lock held and the same bound a start on the moved database
+  // completes: the timeout ran out inside the move.
+  test("a start whose move cannot finish within the pool's statement timeout fails by that timeout and leaves everything as it was: the table with its row, no view, no ledger row 35, the library's table empty; when the move can write, a start completes it, and with the same lock held a start on the moved database completes") { left { (config,db) =>
+    val token=db.transaction(planted(_,"a"))
+    def state()=db.transaction(c => (kindUnder(c),ledger(c),tableState(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1))))
+    val before=state()
+    assertEquals((before._1,before._2,before._3._1,before._4),(Some("r"),false,Some(1),Some(0)))
+    val bounded=config.copy(databaseLimits=config.databaseLimits.copy(statementTimeout=2.seconds))
+    /** While another connection holds the library's token table shared: readers and another shared lock pass, a write
+      * waits. */
+    def holding[A](run: => A): A = {
+      val holder=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+      try { holder.setAutoCommit(false); exec(holder,"LOCK TABLE ponygirls_account_tokens IN SHARE MODE"); run } finally { try holder.rollback() finally holder.close() }
+    }
+    holding {
+      val failure=service(bounded)(starting => intercept[StorageFailure](starting.initialize()))
+      assertEquals((failure.failureClass,failure.state),(StorageFailureClass.DeadlineExceeded,Some("57014")))
+      assertEquals(state(),before)
+    }
+    db.initialize()
+    assertEquals(db.transaction(c => (under(c),ledger(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1)))),((Some("v"),Some(view)),true,Some(1)))
+    holding(service(bounded)(_.initialize()))
+    assertEquals(bearer(new Auth(db,config),token.secret),Right(("a",Some(token.id),List(Scope.Read),false)))
+  }}
 }
