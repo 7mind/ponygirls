@@ -190,12 +190,17 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     try Math.addExact(Math.multiplyExact(instant.getEpochSecond, RetrievalWrites.MicrosPerSecond), (instant.getNano / RetrievalWrites.NanosPerMicro).toLong)
     catch { case _: ArithmeticException => throw RetrievalError("invalid", "retrieval instant outside its bounds") }
 
-  private var learnt = Option.empty[Long]
+  private var learnt = Option.empty[Bound]
   private var checked = false
+  /** Whether this unit has taken a row out of the queue: a unit that writes, by a publication, a removal, a purge or
+    * a head that supersedes a job. What it finds of the queue's oldest row afterwards is true of its own state and
+    * not of the committed state at its head, which still holds that row: it leaves no bound. */
+  protected var unqueued = false
   /** What this unit found of the queue where it asked for a due job ([[queueHead]]), for the index to keep once the
-    * unit has ended well ([[ClickHouseRetrieval.keep]]): a head below which the queue holds no row, and whether the
-    * namespace was found laid out. Both are of the unit's state: the store's at once in a unit that only reads, and
-    * only once the unit has committed in one that writes. */
+    * unit has ended well ([[ClickHouseRetrieval.keep]]): a head below which the queue holds no row, with the head of
+    * the state it is true of from then on, which is this unit's own; and whether the namespace was found laid out.
+    * Both are of the unit's state: the store's at once in a unit that only reads, and only once the unit has
+    * committed in one that writes. */
   private[clickhouse] def learned: Learned = Learned(learnt, checked)
 
   /** The namespace is laid out as this binary writes it, else `config`: its layout's row says so, or it has none and
@@ -223,10 +228,16 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       // Back-off is kept to the microsecond and `now` read to the nearest one; the source's expiry is compared exactly.
       val retry = micros(if (now.getNano % RetrievalWrites.NanosPerMicro >= RetrievalWrites.NanosPerMicro / 2) now.plusNanos(RetrievalWrites.NanosPerMicro.toLong) else now)
       laidOut()
-      val (statement, decode) = statements.due(Moment.code(EpochSeconds.fromInstant(now)), retry, view.stamp, index.floor)
+      // The queue is declared from a bound that was learned at a state not later than this unit's own, in a look and
+      // in a unit that writes alike: `floorAt` says why this unit's head decides. A bound that another unit of the
+      // process learned at a later state (a commit of another engine, or of this one, lies between) is not used: this
+      // unit asks the whole queue at its own state. In a unit that writes, what it decides there it commits only if
+      // nothing was committed since its head, so a commit between its opening read and this statement costs it its
+      // slot (`conflict-with-writer`), never a claim on a state that is no longer the store's.
+      val (statement, decode) = statements.due(Moment.code(EpochSeconds.fromInstant(now)), retry, view.stamp, index.floorAt(view.head))
       val head = statements.answer(view.select(statement)(decode))
       // No row of the queue lies before the least one read; in an empty queue, none before the rows this head's units put.
-      learnt = Some(if (head.oldest.isEmpty) view.head else statements.queuedAt(head.oldest)._1)
+      learnt = Option.when(!unqueued)(Bound(if (head.oldest.isEmpty) view.head else statements.queuedAt(head.oldest)._1, view.head))
       head
     }
   }
@@ -459,14 +470,14 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     val wanted = source.flatMap(DueRow.of(job, _))
     val at = (job.queue, wanted) match {
       case (Some(held), Some(row)) => view.put(row.row(queueKey(job, held, key))); Some(held)
-      case (Some(held), None) => view.delete(Names.Due, queueKey(job, held, key)); None
+      case (Some(held), None) => unqueued = true; view.delete(Names.Due, queueKey(job, held, key)); None
       case (None, Some(row)) => view.put(row.row(queueKey(job, view.head, key))); Some(view.head)
       case (None, None) => None
     }
     view.put(job.copy(queue = at).row(key))
   }
   /** The job's row is deleted or gives way to another job's: its row of the queue goes with it. */
-  private def unqueue(key: String, job: JobRow): Unit = job.queue.foreach(at => view.delete(Names.Due, queueKey(job, at, key)))
+  private def unqueue(key: String, job: JobRow): Unit = job.queue.foreach { at => unqueued = true; view.delete(Names.Due, queueKey(job, at, key)) }
 
   def put(source: SourceProjection): Unit = write(projecting(source, this.source), allowed, job)
 
@@ -694,8 +705,11 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     retryAt
   }
 }
-/** What a unit's claims found of the queue ([[RetrievalWrites.learned]]). */
-private[clickhouse] final case class Learned(floor: Option[Long], laidOut: Boolean)
+/** A bound of the queue: no row of the queue has a key under a head below `floor`, in the state at the head `at` and
+  * in every state after it ([[ClickHouseRetrieval.floorAt]]). */
+private[clickhouse] final case class Bound(floor: Long, at: Long)
+/** What a unit's claims found of the queue ([[RetrievalViews.learned]]). */
+private[clickhouse] final case class Learned(floor: Option[Bound], laidOut: Boolean)
 private[clickhouse] object RetrievalWrites {
   val MicrosPerSecond = 1000000L
   val NanosPerMicro = 1000
