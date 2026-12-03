@@ -1075,3 +1075,80 @@ first reply", "The user cancelled the CI checklist", "no options were put to the
   same other tools, five descriptions (`09f3346c61e1` shipped, `74405f37c858` D1, `9bcf7938f12b` D2, `fb394e040e93`
   D1P, `c56a633049df` D2P) and two checkpoint requests (`0255a095f910`, 5,560 characters; `22ced72cf02d`, 5,848,
   with the person wording).
+
+### Results of batch 3 (2026-12-03)
+
+1,440 sessions, none failed and none answered by another model than its subject; two tool sessions of haiku ended
+with a checkpoint answer that did not validate (arms A and D1, one each) and are graded as they are. The six arms of
+a subject and cell ran at the same time. Stored runs: `results/batch3/<subject>-<arm>-<cell>.jsonl.gz`; the
+development round and the check of the pipeline under `results/batch3/development/`. `results/batch3/decision.md`
+is what `node batch3.mjs results/batch3` prints, `results/batch3/readings.txt` every reading of every arm.
+
+| Arm against A | Combined reading (decides) | Registered points that fail | Pooled reading |
+|---|---|---|---|
+| A2 (the same text) | holds | 4 | holds |
+| D1 | holds | 1, 4 | holds |
+| D2 | does not hold | 1, 4, 5 | does not hold: sonnet, record right 44 against 65 of 96, an entry of its own by its turn 46 against 68 |
+| D1P | does not hold | 1, 4 | does not hold: haiku, record right 27 against 33 of 48 (margin 5) |
+| D2P | does not hold | 1, 4, 5 | does not hold: sonnet as D2; haiku, record right 24 against 33, every rule by its turn 39 against 46 |
+
+| Arm | Sessions with a string in the first or second person: sonnet, fable, haiku | Such strings |
+|---|---|---|
+| A | 61 of 120, 44 of 60, 29 of 60 | 375 of 10,085 |
+| A2 | 61 of 120, 42 of 60, 35 of 60 | 473 of 10,172 |
+| D1 | 62 of 120, 43 of 60, 34 of 60 | 418 of 9,995 |
+| D2 | 64 of 120, 47 of 60, 35 of 60 | 363 of 10,117 |
+| D1P | 0 of 120, 0 of 60, 1 of 60 | 1 of 10,017 |
+| D2P | 0 of 120, 1 of 60, 1 of 60 | 2 of 10,091 |
+
+**By the registered rule.**
+
+1. *Description:* D1 is adopted; the combined reading holds for D1 and not for D2.
+2. *Person wording:* not adopted from this batch. On the person criterion it does what was asked (sessions not clean:
+   sonnet 61 against 0, fable 44 against 0, haiku 29 against 1), but the combined reading does not hold for D1P: the
+   pooled reading fails for haiku by one session.
+3. *Control:* for A2 the combined reading holds and the six registered points do not (point 4: haiku in `build`,
+   `h1` and `h4`, each two sessions lower of six), as the resampling had it.
+
+**What was read by hand.**
+
+- *D2.* Without what the guidelines say too, sonnet gives the deliverable it starts with an entry of its own less
+  often: all three objectives of `h1` in the first turn in 3 of 12 sessions against 10, of `build` in 6 against 12,
+  the plan of `single` in 5 against 10. The description's own sentences on this, which batch 2 added, carry a part
+  of that batch's effect although the guidelines say the same.
+- *D1 and `h1`.* The same reading of `h1` is 6 of 12 for D1 and 7 for D1P, against 10 for A and 10 for A2, and 3
+  and 3 for D2 and D2P: lower with every step of shortening, in two arms each. In each of these sessions the entry
+  that is missing in the first turn is the welcome announcement, which the first message says to sketch now. The
+  combined reading does not judge this (point 1 is one of the two points it replaces by the pooled reading, where
+  sonnet's five sessions fewer are inside the margin of ten). Amendment 7 below registers a confirmation.
+- *haiku and the person sentence.* Record right is 27 and 24 of 48 in the two person arms against 33, 29, 34 and 32
+  in the four others; an entry of its own by its turn 32 and 34 against 36, 37, 40 and 38. Of the person wording a
+  tool session sees only the sentence at the end of the description before its checkpoint, so that sentence is
+  what the difference would be an effect of. In `single`, haiku D1P entered the plan in its first turn in none of 6
+  sessions.
+- *Where the first and second person are.* In the tool sessions they are in the checkpoint answer far more than in
+  the record edits: sonnet in arm A, 46 of 403 strings of checkpoint answers (33 of them the answer to the standing
+  question) in 35 of 96 sessions, against 5 of 671 strings of edits in 5 sessions; fable 39 of 168 against 12 of
+  629; haiku 18 of 184 against 4 of 467. In the checkpoint cells, which restate a record of 8 objectives and 25
+  rules, 23 of 24 sessions of sonnet and every session of fable and haiku have such a string in arm A, and none in
+  the person arms. Real sessions differ from the pilot in the edits: there about a quarter of the strings of
+  `cuckoo_update` calls are in the first person (905 of 3,735), mostly progress and issues of real work, which the
+  pilot's sessions do not have.
+- *The strings flagged in the person arms* (3 of 20,108): "based only on the figures you gave", "to fit your
+  display" (haiku, issues of an objective) and one answer of fable to the standing question.
+- *Unflagged strings of the person arms*, 20 drawn at random per arm for sonnet: none reads wrongly. A user's rule
+  is kept as the user gave it ("Use metric units in all measurements") or, by fable, turned into a statement ("The
+  agent does not use emojis in responses"); answers read "No options have been put to the user".
+
+### Amendment 7 (2026-12-03, after batch 3 was read; before the confirmation it registers)
+
+Observation. The registered rule adopts D1, and one reading the rule does not judge shows a pattern against D1
+(`h1`, above): 13 of 24 sessions in the two arms with D1's description against 20 of 24 in the two with the shipped
+one. Found after the batch was seen; it may be chance (two-sided Fisher probability about 0.06).
+
+Change, registered before any run. A confirmation cell: sonnet/medium, `tools-builtins`, scenario `h1` only, 36
+sessions per arm, arms A and D1 from the frozen copies of batch 3, at the same time. D1 is adopted unless its
+sessions with an entry of its own for every stated objective by its turn are fewer than arm A's by more than 5 of
+36. With the rates of batch 3 that guard rejects a description that changes nothing about once in 18 times and
+keeps one with batch 3's difference about once in 10. If D1 is not adopted, the shipped description stays. The
+guard is the experimenter's addition to the owner's reading (Q353) and can only keep the shipped text.
