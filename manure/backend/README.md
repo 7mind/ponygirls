@@ -266,19 +266,21 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
     sweeper ends, a start ends with the stage and the class's code. One exception: recovery passes by an upload whose
     repair the store ends as `unit-too-long`, and the start says how many it left
     (`manure warning stage=reconcile left=N code=unit-too-long`). PostgreSQL raises none of the classes.
-  - *What a client is answered when the store fails* (owner decisions Q354 and Q355). The service knows a failure of
-    the store by one word, `LaterParts.ofStore`: the four classes and the failure type the wiring names for its store
-    (`StorageWiring.laterParts`; on PostgreSQL `JdbcFailure`). Every route answers it `503 unavailable` with
-    `Retry-After: 5`, whichever unit of the request failed. On the account plane (`/api/account/v1…`) that is one
-    predicate, `Http.saysWhen`: the sign-in route on every `503` of its own, every other route for a failure of the
-    store, each with the account protocol's value (`ImperativeAccountApi.UnavailableRetryAfterSeconds`); a `503` of
-    another cause there (the request's time, the pool's admission, a credential file that cannot be read, a refusal
-    of the account rules outside the dispatcher) carries none, as before. The routes' `5` and the protocol's are two
-    values that are equal. A finish that finds its artifact `publishing` recovers it and answers by what became of
-    the recovery (`Artifacts.finish`, one predicate, `handedOn`): `state-conflict` when it succeeded (the conflict is
-    real: this finish completed another publication's work) and when it failed with a file error or a refusal that
-    is not the store's; the store's failure, `503` with `Retry-After` at the route, when the store failed it. The
-    artifact stays `publishing` then, and the finish made again recovers it.
+  - *What a client is answered when the store fails* (owner decisions Q354, Q355 and Q373). Every route answers a
+    failure of the store `503 unavailable` with `Retry-After: 5`, whichever unit of the request failed. On the
+    account plane (`/api/account/v1…`) that is one rule with no condition, `Http.planeAnswer`: every `503` the plane
+    answers carries the account protocol's `Retry-After` (`ImperativeAccountApi.UnavailableRetryAfterSeconds`),
+    whatever raised it: a unit that the store or its admission refused, the request's time, a credential file that
+    cannot be read, a refusal of the account rules, a defect. The routes' `5` and the protocol's are two values that
+    are equal. A finish that finds its artifact `publishing` recovers it and answers by what became of the recovery
+    (`Artifacts.finish`, one predicate, `handedOn`): `state-conflict` when it succeeded (the conflict is real: this
+    finish completed another publication's work) and when it failed with a file error or a refusal that is neither
+    the store's nor its admission's; what the recovery failed with, `503` with `Retry-After` at the route, when the
+    recovery could not be made now. That is a failure of the store, for which the service has one word,
+    `LaterParts.ofStore` (the four classes and the failure type the wiring names for its store,
+    `StorageWiring.laterParts`; on PostgreSQL `JdbcFailure`), or a refusal of the store's admission (`RuntimeFailure`
+    `admission-full`, `admission-timeout`, `runtime-closed`). The artifact stays `publishing` then, and the finish
+    made again recovers it.
 - `AuthReads` and `AuthTxn` (`Auth.scala`), the accounts inside a unit of either port: what a unit reads
   (`StoreAuthReads` over the account library's reads of the unit, `ponygirls.auth.AccountReads`) and the view of a
   unit that may write. `AuthTxn` has one implementation on every store:
