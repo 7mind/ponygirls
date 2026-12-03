@@ -350,6 +350,23 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     more, which answers a number, and refused beyond a hundred. The count and the row are of one head: between two
     engines the second of two reports that would each make an owner's hundredth collector is refused for the other
     writer and, made again, finds a hundred. No other unit writes the row; Activity reads it in the unit of its read.
+  - **`ActivityIndex`** (`ClickHouseActivity`). Activity keeps no rows of its own on this store: a read is one unit
+    that only reads, of one state, over rows that the units of what it shows write already. An owner's collectors
+    (`ch.collector`: the unit of a newer report); its sources with their heads (`ch.srcby`: the ingest that makes a
+    revision the head); the jobs of those sources (`ch.jobby`: every unit that changes a job, `JobRows.put` in an
+    ingest, a claim, a renewal, a progress report, a failure's record, a start, in the block of that change); the
+    revisions that the jobs are of (`ch.rev`: once, by their ingest). The claim-order reads also read every owner
+    and every job that is Queued or Running (`ch.jobq`, with its row and its source's). So Activity adds nothing to
+    an ingest's or a claim's unit. **Evaluated in the process**: the expression's predicates, the sorts with their
+    keyset cursors, the collectors' union and counts and the claim-order view's reasons and ranks are
+    `ActivityEvaluation`'s and `MemoryActivityQueue`'s (main sources since this slice: one evaluation for the
+    in-memory reference and for this store), over all of an owner's rows, which are read for every page. Every
+    statement of a read is bounded: an owner's heads and jobs come in pages by key whose rows fit a sixth of what
+    the engine answers (`Paged`), the revisions' rows by key, 256 a statement and one by one where they measure too
+    much together. So a read does not fail by what an owner has; it lasts as long as reading it takes (below).
+    **Left** (slice A4c): statements that filter, sort and page on the server, which the design's 2.4 and 5.2 name. A read is
+    judged at the instant of the clock it is given, as PostgreSQL's. A source that its owner's prefix does not list
+    is not shown, nor are its jobs: a purge removes it there (slice A5).
   - **`ClaimedMessages`** (`StagedMessages`): what a claim reads of its revision's messages, each read a unit of its
     own, with `StoredMessages`' batches and bounds; `stale-claim` once the revision's segments are gone. A claim hands
     it out, with the binding id of the revision's row.
@@ -456,6 +473,8 @@ on a shared host whose 1-minute load was 33 to 37: they show the order and no mo
 | `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 8: 2 and each part's value, held to its hash outside the writers' queue; a unit of 4 | 107 ms (load 95) |
 | `CollectorProgressStore.update`: a collector the owner did not have; a newer report; a repeat or an older report | 1, writing | 5: the opening read, the user's row and the collector's in one statement, the owner's count, the block of 1 row, its read-back; 4 for a collector the owner has; 2 and no block for a report that is not newer | 154 ms; 115 ms; 58 ms (load 54) |
 | `CollectorProgressStore.status` | 1, reading | 2: the opening read, the range of the owner's collectors | 34 ms (load 54) |
+| `ActivityIndex.jobs`, `summary`: an owner of 5 jobs | 1, reading | 6: the opening read, the viewer and its target, its collectors, a page of its heads, a page of its jobs, the revisions' rows by key | 57 ms (load 20) |
+| `ActivityIndex.claimOrderSummary`, `claimOrderJobs` | 1, reading | 11: those 6, the targets and the users, a page of the queue's index, the rows of the other owners' unfinished jobs and of their sources | 116 ms (load 20) |
 | a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 24: 3 × 2, 4 × 4, 2 staged values; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
 
 **What Find and the context answer** (`ClickHouseFindTest`: the bytes of the answers, and the server's own count
@@ -467,6 +486,27 @@ of which read the message (3.7 MiB counted). An envelope of 3 MiB changes no ans
 statement; the server counts its bytes read with every statement of the read, the engine's and the storage's, the
 store of a case being one granule of `control`. Neither read adds anything to an ingest's or a claim's unit: both
 read rows that an ingest writes already (`ch_messages` with its `fold`).
+
+**An Activity page by the jobs of its owner** (`ActivityMeasurement`, run by hand on the suites' owned server: an
+owner whose sources have ten revisions each and a job for every one; one run each, with the host's 1-minute load).
+Every read reads all of the owner's rows, so the statements, the bytes and the time grow with them:
+
+| Jobs of the owner | Statements | Bytes answered | A page of the job list | `claimOrderSummary` | Load |
+|---|---|---|---|---|---|
+| 1,000 | 9 | 1.75 MB | 0.35 s | 0.40 s | 20 |
+| 10,000 | 46 | 17.5 MB | 2.4 s | 2.8 s | 20 |
+| 20,000 | 86 | 35.1 MB | 6.1 s | 7.7 s | 29 to 41 |
+| 30,000 | 126 | 52.6 MB | 9.9 s | 13.3 s | 36 |
+| 100,000 | 407 | 175 MB | 38 s | 97 s | 25 |
+
+A page passes the 5 seconds of an admitted read between 10,000 and 20,000 jobs of one owner. Nothing ends the read
+there: `ActivityIndex` takes no budget, no statement of the read is long (its largest answer is 6.1 MB, a page of
+10,000 jobs), and the read answers when it has read everything, 38 s at 100,000 jobs. What the caller gets beyond
+5 seconds is therefore the answer, late, or its own timeout: no class of the store's. The claim-order reads grow
+faster than the rows: `MemoryActivityQueue` looks through the whole queue for what holds up each of the viewer's
+jobs. Statements that filter, sort and page on the server, for an Activity page and for `claimOrderSummary`, are
+what removes this. They are a slice of their own, **A4c**, which has to be merged before a configuration can select
+this store: until then Activity stops answering in time for an owner of somewhere between 10,000 and 20,000 jobs.
 
 **What one queue carries.** The units of a claimed job, one after another on one engine (`ClickHouseJobCostsTest`,
 24 of each on the suites' owned server; the host's 1-minute load 71 to 96 during the run; median, and the 90th
