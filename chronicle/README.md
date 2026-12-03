@@ -317,8 +317,12 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     unit that only reads: whether the reader may read the source, the view and every value are of one head, whatever
     commits meanwhile. A reader reads a source while the reader is its owner and an enabled user and the source is
     not purged; any other id is `not-found`, "session not found", and nothing is charged for it. The default view
-    is the head revision; a view that names a generation is `not-found`, "content view not found", since this
-    store has published none, and so has no chunks: `pageChunks` answers the empty page. Every read begins with
+    is the source's published generation with that generation's revision, while its owner's indexing is on; a
+    source that shows none (nothing published yet, or its owner's indexing off) is read by its head revision
+    without a generation, which has no chunks: `pageChunks` answers the empty page (`Reads.selected`). A view that
+    names a generation is answered of it while it is a published generation of this session and of the view's
+    revision, and is `not-found`, "content view not found", otherwise (a staged one is none; the other refusals
+    of such a view are under "The passages and chunks of a view" below). Every read begins with
     one statement that says whether the reader may read the source (the source's row, the reader's and the
     indexing epoch: nothing of a revision), then charges the session's view. A revision's row holds the envelope,
     megabytes at the most ("Bounds"), which no page charges: `messages`, `pageChunks` and `locateMessage` read of
@@ -550,6 +554,16 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     its version on. A version shares every row outside its own ranges and stages none of them. The switch reads at
     most `StorageLimits.lineageSegments` open segments, 16 384, and is refused `unit-too-large` (state
     `lineage-segments`) beyond, before it has put a row.
+    Between its units a version reads rows of its parent (the summary and tags its pieces carry, the pieces it
+    writes again with their vectors). **Those reads and a retirement agree by the source's pointer**: a retirement
+    clears the names of a lineage's vectors only in a unit that reads the source's published generation off that
+    lineage, so a snapshot that shows cleared names shows the moved pointer, and a read of the parent checks the
+    pointer, in its own snapshot, before it reads a name. A parent that a root replaced while the publication was
+    under way therefore stops the parts and never reads `projection`: the publication goes to its switch, which
+    finds the parent no longer published, abandons the staged generation and answers false, as the port says of
+    the switch (`ClickHousePublicationTest`, with `retire` and with the maintenance's `retire`). No operation of a
+    port has a second job of one source and profile claimed beside a current claim on this store yet; an owner's
+    profile switch (A5) will.
   - **`publicationParent`**: one unit that only reads the source, its published generation's row and the extents of
     that generation's revision and of the claim's, by the port's conditions. No run is a rebuild's until A5.
   - **`retire`, and `sweepStaged` and `retire` of `StorageMaintenance`** (`Retiring`): logical deletes and rewrites
@@ -994,8 +1008,8 @@ What only this store has, by suite:
   server killed between a part's staged rows and its record; a lease that ends between two parts and inside the
   switch's unit; a claim whose job ended superseded and a claim of a replaced run; the two answers of a switch that
   need a retry or a rebuild elsewhere (a published generation of a newer revision: the job ends superseded; a
-  parent that is no longer published: the staged generation is abandoned); two calls of one claim that overlap, in
-  five places; what a generation holds under a profile whose joins are `ANY` by default; a reader beside a
+  parent that is no longer published: the staged generation is abandoned); a parent replaced by a root and its
+  lineage retired before a version reads the parent's pieces; two calls of one claim that overlap, in five places; what a generation holds under a profile whose joins are `ANY` by default; a reader beside a
   retirement; the maintenance's bounded units, what it deletes and what it leaves; a recorded part as progress of
   its attempt; discarded embedding parts; the published lineage's precedence in the reuse of accepted work.
 - `ClickHousePublicationCostsTest`: the statements of a publication, of a version's switch, of a retirement, of a

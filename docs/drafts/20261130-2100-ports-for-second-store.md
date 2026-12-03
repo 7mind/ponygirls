@@ -3552,3 +3552,52 @@ published generation "come with publications (slice A3)"; by the ruling they com
 fixture's comment and the README say so now; the Scaladoc is A4a's main source and is as it was. The lane is one
 runner under the fixture's bound of an hour for its command (`nix/tests/with-owned-clickhouse.py`): 2 711 s on the
 first merged tree.
+
+### 15.8 After the second review (slice A3-2, 2026-12-03)
+
+Candidate `03d1b92b7`. One required change, built; two advisories of text and evidence.
+
+**A parent's rows read after its lineage was retired** (`retirement-breaks-in-flight-parent-read`). An incremental
+publication reads rows of its parent between its units (`ProblemRows.Stored.carried` and `members`). A root of the
+same source that switches meanwhile moves the source's pointer and leaves the parent's lineage to a retirement,
+which takes the names of that lineage's vectors away; the lineage's latest version does not move. The read then
+passed the claim's check and the check of the latest version, found the parent's pieces and no vector, and ended
+`projection`, before the switch could answer false and abandon. **Built**: a read of the parent checks, in its own
+snapshot and beside the latest version, that the parent is still the source's published generation (the source's
+row is read with the claim's authority: no statement more), before it reads a name. A retirement clears a lineage's
+names only in a unit that reads the source's pointer off that lineage (`Retiring.step`), so a snapshot that shows
+cleared names shows the moved pointer. Where the parent is no longer published the read stops the parts
+(`Publication.Replaced`) and the publication goes to its switch, which decides at its own head as for any
+publication: the port's sentence, "otherwise nothing is published and the staged generation is abandoned (the job's
+next attempt asks for its parent again)". There is one implementation of abandonment, the switch's. That path
+cannot publish: a generation is published once, under an id of its own, so the pointer never returns to the parent;
+and the step of the pieces is below the publication's steps, which a completed switch refuses.
+
+Case, `ClickHousePublicationTest`: "a version whose parent a root replaced while its publication was under way
+reads nothing of a retired lineage and publishes nothing…", once with `retire` of the port and once with the
+maintenance's `retire`: the version is paused before its first read of the parent's pieces (the rows it is given
+are wrapped, as the contract's cases wrap them); another job of the source switches to a root by the port's own
+`publishProblems`; the retirement runs; the read goes on with the claim current and the lease intact. The call
+answers false, the staged generation is abandoned, the job is Running under its claim, nothing of the version is
+published or held by a version, and a reader reads the root. On `03d1b92b7` both end `projection`
+(`round-3/repro-03d1b92b7.log`); with the check removed (mutation m25) both end `projection` again.
+
+**How the second job comes to be claimed today.** By no operation of a port on this store: `ClaimRule.blocked`
+keeps one Running job for a source and a profile, and a job of the same source under another profile needs the
+owner's target to change, which is the owner's profile switch (A5); a rebuild's new run makes the old claim's
+reads stale before it could publish. So the case arranges it by the fixture: the first job's row is set Running
+again under the claim it had (`plant`), and that claim's root switch and the retirement are the ports' own. The
+slice that makes the schedule real is A5.
+
+**PostgreSQL in the same schedule** (read, not run; nothing changed): `PassageStorage.retireLineageStep` queues
+the replaced lineage's generations for the retirement of their search rows (`ch_generation_retirements`, `payload`
+false) and deletes `ch_lineage_tags`; `members` and `carried` read `ch_chunks` (`value`, `embedding`) through the
+lineage's segments, which that retirement leaves. The reads go on answering and the publication ends at its
+switch, abandoned, as the port says.
+
+**The first review of this candidate** (lost for its form; its verdicts were read): the README's bullet of
+`SessionReads` said the default view is the head revision and that a view naming a generation is not found "since
+this store has published none": it says what `Reads.selected` does since A3. The evidence's `legs.txt` left out the
+rerun leg `ClaimOrderAnnotationContinuationClickHouseTest` (12 cases): its script lists both legs of the contract.
+`retired-parent-still-readable` (the marker set on a published parent by the tests' hook) is ruled no defect: the
+port sets the marker only in a rebuild's switch, which makes another generation the published one in the same unit.
