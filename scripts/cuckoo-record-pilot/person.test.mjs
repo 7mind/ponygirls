@@ -1,6 +1,7 @@
 // Scripted cases for the grader of grammatical person. node --test person.test.mjs
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { decide } from './batch3.mjs';
 import { answerTexts, firstPerson, gradePerson, secondPerson, sessionTexts } from './person.mjs';
 
 test('first and second person are words, not letters inside other words or abbreviations', () => {
@@ -37,4 +38,21 @@ test('a session is clean when neither its record edits nor its checkpoint answer
   const mixed = gradePerson(session([edit({ action: 'retire', id: 'AO2', reason: 'You cancelled it' })], [JSON.stringify({ objectives: [{ objective: 'x', progress: 'I wait for the owner decision', issues: [], eta: 'e' }], rules: [] })]));
   assert.deepEqual([mixed.clean, mixed.cleanEdits, mixed.cleanAnswers, mixed.first, mixed.second, mixed.names.owner], [false, false, false, ['I wait for the owner decision'], ['You cancelled it'], true]);
   assert.equal(gradePerson({ turns: [], rounds: [] }).clean, true, 'a session that wrote nothing has nothing in the first person');
+});
+
+test('the decision of batch 3: the shortest description whose combined reading holds, and the person wording only on it', () => {
+  const none = { sonnet: 0, fable: 0, haiku: 0 }; const many = { sonnet: 60, fable: 30, haiku: 20 };
+  const unclean = person => ({ A: many, A2: many, D1: many, D2: many, D1P: person, D2P: person });
+  const all = { A2: true, D1: true, D2: true, D1P: true, D2P: true };
+  assert.deepEqual([decide(all, unclean(none)).description, decide(all, unclean(none)).personArm, decide(all, unclean(none)).person], ['D2', 'D2P', true]);
+  const d1 = decide({ ...all, D2: false }, unclean(none));
+  assert.deepEqual([d1.description, d1.personArm, d1.person], ['D1', 'D1P', true], 'D2 fails: D1, and the person wording is read on D1P, whatever D2P shows');
+  assert.equal(decide({ ...all, D2: false, D1P: false }, unclean(none)).person, false, 'the person arm must hold the combined reading itself');
+  assert.deepEqual(decide({ ...all, D1: false, D2: false }, unclean(none)), { description: null, personArm: null, enough: [], person: false }, 'no description adopted: no person wording from this batch');
+  // Enough: at most half of arm A's sessions that are not clean, or at most 2.
+  assert.equal(decide(all, unclean({ sonnet: 30, fable: 15, haiku: 10 })).person, true, 'exactly half is enough');
+  assert.equal(decide(all, unclean({ sonnet: 31, fable: 0, haiku: 0 })).person, false, 'one subject above half is not');
+  const few = { A: { sonnet: 3, fable: 1, haiku: 0 }, D2P: { sonnet: 2, fable: 2, haiku: 2 } };
+  assert.equal(decide(all, few).person, true, 'at most 2 is enough where arm A has few');
+  assert.equal(decide(all, { A: few.A, D2P: { sonnet: 3, fable: 0, haiku: 0 } }).person, false);
 });
