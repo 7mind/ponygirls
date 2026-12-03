@@ -308,3 +308,51 @@ test("settled gated owners and managed reviewers reject explicit reuse model ove
     }
   } finally { cleanup(); }
 });
+
+test("a reviewer that approves with an empty list of blockers passes the task; the reviews view shows its advisory", async () => {
+  const { sup, cleanup } = setup({
+    decide: (candidateId) => ({
+      schemaVersion: 1,
+      candidateId,
+      decision: "approve",
+      blockers: [],
+      advisories: [{ id: "ADV-EMPTY-1", target: "answer", problem: "the second case is not named", requiredChange: "name it", evidenceRefs: [`${candidateId}:answer`] }],
+    }),
+  });
+  try {
+    const res = await sup.spawn("governor", { taskName: "g", message: "do work", profile: "reader", gate: gateSpec() }, "req-1");
+    await until(() => sup.list("governor")[0]?.taskOutcome !== null, 8000, "gate terminal");
+    assert.equal(sup.list("governor")[0]?.taskOutcome, "passed");
+    assert.equal(sup.read("governor", res.agentId, "result", 0, 10, null).result?.outcome, "passed");
+    assert.equal(sup.gateController.inspect(res.taskRunId)?.roundsAdmitted, 1);
+    const reviews = sup.readReviews("governor", res.agentId, null, { offset: 0, length: null }, 0).result!;
+    assert.equal(reviews.reviewCount, 1);
+    assert.match(reviews.text, /"decision": "approve"/);
+    assert.match(reviews.text, /ADV-EMPTY-1/);
+    assert.match(reviews.text, /the second case is not named/);
+    assert.doesNotMatch(reviews.text, /blockers/);
+    assert.doesNotMatch(reviews.text, /Review failed/);
+  } finally { cleanup(); }
+});
+
+test("a reviewer that approves with one blocker ends the task gate_error; the reviews view carries the refusal", async () => {
+  const { sup, cleanup } = setup({
+    decide: (candidateId) => ({
+      schemaVersion: 1,
+      candidateId,
+      decision: "approve",
+      blockers: [{ id: "F1", target: "answer", problem: "missing case", requiredChange: "add it", evidenceRefs: [`${candidateId}:answer`] }],
+      advisories: [],
+    }),
+  });
+  try {
+    const res = await sup.spawn("governor", { taskName: "g", message: "do work", profile: "reader", gate: gateSpec() }, "req-1");
+    await until(() => sup.list("governor")[0]?.taskOutcome !== null, 8000, "gate terminal");
+    assert.equal(sup.list("governor")[0]?.taskOutcome, "gate_error");
+    assert.equal(sup.read("governor", res.agentId, "result", 0, 10, null).result?.outcome, "gate_error");
+    const reviews = sup.readReviews("governor", res.agentId, null, { offset: 0, length: null }, 0).result!;
+    assert.equal(reviews.reviewCount, 1);
+    assert.match(reviews.text, /Review failed: GATE_PROTOCOL_ERROR: approve must not carry blockers/);
+    assert.doesNotMatch(reviews.text, /"decision": "approve"/);
+  } finally { cleanup(); }
+});

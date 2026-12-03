@@ -18,13 +18,17 @@ import munit.FunSuite
 /** Actual http4s adapter + real FS, over the in-memory store and over real PG; target-process/socket/browser legs are
   * additional suites, not substituted by these controlled request tests.
   */
-abstract class HttpContract(postgres: Boolean) extends FunSuite:
+abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
   private def request(method: Method,path: String,token: Option[String] = None,origin: Option[String] = None): Request[IO] =
     var r = Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
     token.foreach(v => r = r.putHeaders(Header.Raw(CIString("Authorization"),"Bearer " + v)))
     origin.foreach(v => r = r.putHeaders(Header.Raw(CIString("Origin"),v)))
     r
   private val gate = CredentialGate.resource.use(IO.pure).unsafeRunSync()
+  /** The test hasher the helpers give their account planes, as the guard sees it (`UnitsOpen.hasher`): a hash or a
+    * check it makes on a thread that is running the work of a unit of the store fails the case. The helpers name it
+    * as they did. PBKDF2 needs no such passing: the guard sees it where it is computed. */
+  private val FastPasswordHasher: PasswordHasher = ponygirls.auth.UnitsOpen.hasher(ponygirls.auth.FastPasswordHasher)
   private def app(f: BackendFixture,adjust: Config => Config = c => c,hasher: PasswordHasher = FastPasswordHasher): Http =
     adapter(f,f.metadata,f.artifacts,adjust,hasher)
   private def adapter(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config,hasher: PasswordHasher): Http =
@@ -63,7 +67,7 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
     assertEquals(response.status.code,200)
     response.headers.headers.find(_.name == CIString("Set-Cookie")).get.value.takeWhile(_ != ';')
   }
-  private def run(body: (BackendFixture,Http) => IO[Unit]): Unit = BackendFixture.resource(postgres).use(f => body(f,app(f))).unsafeRunSync()
+  private def run(body: (BackendFixture,Http) => IO[Unit]): Unit = leg.resource.use(f => body(f,app(f))).unsafeRunSync()
   test("account settings requires browser authentication and static bearer cookies are not sessions") { run { (f,h) => for
     account <- h.app.run(request(Method.GET,"/api/account/v1"))
     _ <- IO(assertEquals(account.status.code,401))
@@ -1491,7 +1495,7 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
     (faults,new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp)))
   }
-  test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file; nothing of a refused unit is stored; a file whose head was answered ends its body with the failure of its second unit") { BackendFixture.resource(postgres).use { f => failingApp(f).flatMap { (faults,h) =>
+  test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file; nothing of a refused unit is stored; a file whose head was answered ends its body with the failure of its second unit") { leg.resource.use { f => failingApp(f).flatMap { (faults,h) =>
     /** The status, the failure's code and the Retry-After of `r` when the unit `skip` units on of `port` fails. */
     def answered(port: String,skip: Int,cause: Throwable,point: FaultPoint,r: Request[IO]): IO[(Int,Option[wire.ErrorCode],Option[String])] = for
       _ <- faults.fail(port,cause,point,skip)
@@ -1549,5 +1553,5 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
     yield ()
   }}.unsafeRunSync() }
 
-final class HttpMemorySuite extends HttpContract(false)
-final class HttpPostgresSuite extends HttpContract(true)
+final class HttpMemorySuite extends HttpContract(MemoryLeg)
+final class HttpPostgresSuite extends HttpContract(PostgresLeg)
