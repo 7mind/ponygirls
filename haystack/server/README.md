@@ -1272,9 +1272,9 @@ The procedure is the operator's, and each step is a deployment or a command:
    first case of step 4 (in the check: the generation of step 3 activated after going back, status 4, one line,
    the server not started). Where the set-up unit is still up, as right after 5.1, the server's own unit ends with
    that line and is started again as in the second case of step 4: in the check on NixOS it wrote that line at
-   each start and never listened, and was started again five times within 15 s, about every 2.6 s (a start took
-   about 2.5 s in the VM, so the start limit was not met), until the check stopped it. So make 5.1 and 5.2 in one
-   sitting, and do not start the server between them.
+   each start and never listened, and was started again five times within 12 s, a start about every 2.2 s (so
+   five starts did not fall within ten seconds, and the start limit was not met), until the check stopped it. So
+   make 5.1 and 5.2 in one sitting, and do not start the server between them.
    The ClickHouse database is to be emptied before a new migration: step 2's way for the managed provider.
 
    Where the ClickHouse server is lost or cannot be reached, 5.1 is `systemctl start
