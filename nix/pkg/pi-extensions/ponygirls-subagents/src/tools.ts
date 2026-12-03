@@ -250,46 +250,47 @@ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>):
   });
 }
 
-function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
-  const model = (description: string): S => T.Object({ provider: T.String(), id: T.String() }, { description });
+/**
+ * How a specification is declared. `full` describes every field: one place per tool list does (spawn_agent's gate).
+ * `fields` declares the same fields without their descriptions, for the other places that take a specification:
+ * a model fills the fields it is shown, and one that is shown none sends an empty object or leaves the argument out
+ * (measured: scripts/tool-definition-pilot), so the fields stay while their descriptions are said once.
+ */
+export type SpecificationDetail = "full" | "fields";
+
+function reviewProperties<S>(T: TypeBuilder<S>, detail: SpecificationDetail): Record<string, S> {
+  const said = (description: string): Record<string, unknown> => detail === "full" ? { description } : {};
+  const model = (description: string): S => T.Object({ provider: T.String(), id: T.String() }, said(description));
   return {
     model: T.Optional(model("The one reviewer's model (allowlisted); for several, reviewers")),
-    thinkingLevel: T.Optional(T.String({ description: "Shared thinking level; required here or for every reviewer" })),
-    prompt: T.Optional(T.String({ description: "Shared frozen rubric; required here or for every reviewer" })),
+    thinkingLevel: T.Optional(T.String(said("Shared thinking level; required here or for every reviewer"))),
+    prompt: T.Optional(T.String(said("Shared frozen rubric; required here or for every reviewer"))),
     reviewers: T.Optional(T.Array(T.Object({
       model: model("Allowlisted model"),
       thinkingLevel: T.Optional(T.String()),
-      prompt: T.Optional(T.String({ description: "Own rubric, replacing the shared prompt" })),
-    }), { minItems: 1, description: "Reviewer panel, instead of model. All evaluate the same candidate independently; feedback is concatenated in this order" })),
+      prompt: T.Optional(T.String(said("Own rubric, replacing the shared prompt"))),
+    }), { minItems: 1, ...said("Reviewer panel, instead of model. All evaluate the same candidate independently; feedback is concatenated in this order") })),
   };
 }
 
 /** One-shot advisory reviews: no gate, checks, rounds, or automatic repair. */
-export function reviewParameters<S>(T: TypeBuilder<S>): S {
-  return T.Object(reviewProperties(T));
+export function reviewParameters<S>(T: TypeBuilder<S>, detail: SpecificationDetail, description: string): S {
+  return T.Object(reviewProperties(T, detail), { description });
 }
 
 /** A validation gate specification (spawn_agent, send_message and manage_gate retry_review). */
-export function gateParameters<S>(T: TypeBuilder<S>, options: Record<string, unknown> = {}): S {
+export function gateParameters<S>(T: TypeBuilder<S>, detail: SpecificationDetail, description: string): S {
+  const said = (text: string): Record<string, unknown> => detail === "full" ? { description: text } : {};
   return T.Object({
-    ...reviewProperties(T),
-    maxRounds: T.Optional(T.Union([T.Integer({ minimum: 1 }), T.Null()], { description: "Review rounds (default 3; null: unlimited if policy allows)" })),
+    ...reviewProperties(T, detail),
+    maxRounds: T.Optional(T.Union([T.Integer({ minimum: 1 }), T.Null()], said("Review rounds (default 3; null: unlimited if policy allows)"))),
     checks: T.Optional(T.Array(T.Object({
-      id: T.String({ description: "Unique id; the reviewer cites its output as <id>:output" }),
-      command: T.String({ description: "bash command run in the writer's workspace" }),
-      timeoutMs: T.Optional(T.Integer({ minimum: 1, maximum: BASH_MAX_TIMEOUT_MS, description: `Default ${BASH_DEFAULT_TIMEOUT_MS}` })),
-    }), { description: "Writers only: commands the controller runs before every review; a non-zero exit forbids approval" })),
-    promisedOutputs: T.Optional(T.Array(T.String(), { description: "Writers only: workspace-relative files the deliverable must contain; part of the reviewed candidate" })),
-  }, options);
-}
-
-/**
- * A nested argument whose shape another declaration already gives the model (`description` names it). Declared open,
- * so that the shape is sent once per request and not once per tool; the tool that takes it checks the value against
- * the full schema before use.
- */
-export function declaredElsewhere<S>(T: TypeBuilder<S>, description: string): S {
-  return T.Object({}, { description });
+      id: T.String(said("Unique id; the reviewer cites its output as <id>:output")),
+      command: T.String(said("bash command run in the writer's workspace")),
+      timeoutMs: T.Optional(T.Integer({ minimum: 1, maximum: BASH_MAX_TIMEOUT_MS, ...said(`Default ${BASH_DEFAULT_TIMEOUT_MS}`) })),
+    }), said("Writers only: commands the controller runs before every review; a non-zero exit forbids approval"))),
+    promisedOutputs: T.Optional(T.Array(T.String(), said("Writers only: workspace-relative files the deliverable must contain; part of the reviewed candidate"))),
+  }, { description });
 }
 
 export function waitParameters<S>(T: TypeBuilder<S>): S {

@@ -1,12 +1,13 @@
 // Grades stored runs of the tool-definition pilot and prints the tables and the reading rules; no model is called.
-// Usage: node analyze.mjs [--runs] [--flagged] NAME=A_SOURCE,B_SOURCE ...
+// Usage: node analyze.mjs [--runs] [--flagged] [--v1] NAME=A_SOURCE,B_SOURCE ...
+//   --v1 grades by coding v1 (corrections 1 to 3 of the fixtures); the default is v2 (corrections 1 to 7).
 //   a source is a run directory of pilot.mjs (it holds summary.json) or a file written by export-results.mjs;
 //   several sources of one arm are joined with "+" (a top-up beside its batch).
 //   --runs prints one line per run; --flagged prints every call that is not good, as stored.
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { gradeRun } from './grade.mjs';
-import { GROUPS, SCENARIOS } from './scenarios.mjs';
+import { GROUPS, SCENARIOS, SCENARIOS_V1 } from './scenarios.mjs';
 
 /** The runs of one source, whichever form it has. */
 export function loadRuns(source) {
@@ -16,14 +17,14 @@ export function loadRuns(source) {
 const loadArm = sources => sources.split('+').flatMap(source => { if (!existsSync(source)) throw new Error(`No such source: ${source}`); return loadRuns(source); });
 
 /** One arm's runs, graded: failed runs and runs another model answered are set apart, not graded with their cell. */
-export function gradeArm(runs) {
+export function gradeArm(runs, v1 = false) {
   const graded = [], failed = [], foreign = [];
   for (const run of runs) {
-    const scenario = SCENARIOS.find(item => item.id === run.scenario);
+    const scenario = (v1 ? SCENARIOS_V1 : SCENARIOS).find(item => item.id === run.scenario);
     if (scenario === undefined) throw new Error(`Run ${run.id} names no scenario`);
     if (run.status !== 'completed') failed.push(run);
     else if (run.respondingModel !== undefined && run.respondingModel !== run.model) foreign.push(run);
-    else graded.push({ run, scenario, grade: gradeRun(scenario, run.calls) });
+    else graded.push({ run, scenario, grade: gradeRun(scenario, run.calls, !v1) });
   }
   return { graded, failed, foreign };
 }
@@ -88,12 +89,12 @@ function report(name, a, b, options) {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const args = process.argv.slice(2); const options = { runs: args.includes('--runs'), flagged: args.includes('--flagged') };
+  const args = process.argv.slice(2); const options = { runs: args.includes('--runs'), flagged: args.includes('--flagged'), v1: args.includes('--v1') };
   const subjects = args.filter(arg => !arg.startsWith('--'));
   if (subjects.length === 0) throw new Error('Usage: node analyze.mjs [--runs] [--flagged] NAME=A_SOURCE,B_SOURCE ...');
   for (const subject of subjects) {
     const [name, sources] = subject.split('='); const [aSource, bSource] = sources.split(',');
     const empty = { graded: [], failed: [], foreign: [] };
-    console.log(report(name, aSource === '' ? empty : gradeArm(loadArm(aSource)), bSource === undefined || bSource === '' ? empty : gradeArm(loadArm(bSource)), options));
+    console.log(report(`${name}${options.v1 ? ' (coding v1)' : ''}`, aSource === '' ? empty : gradeArm(loadArm(aSource), options.v1), bSource === undefined || bSource === '' ? empty : gradeArm(loadArm(bSource), options.v1), options));
   }
 }

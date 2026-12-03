@@ -216,14 +216,16 @@ export const BG_TASK_ACTIONS = ["spawn", "list", "read", "signal", "terminate", 
  */
 export const BgTaskParamsSchema = Type.Object({
   action: Type.Enum(BG_TASK_ACTIONS),
-  label: Type.Optional(Type.String({ description: "Short human-readable label" })),
+  // The one bound models do exceed (27 of 1,927 spawns in two weeks of sessions): it stays where pi checks it and is said in words.
+  label: Type.Optional(Type.String({ maxLength: MAX_LABEL_CHARS, description: `Short human-readable label, at most ${MAX_LABEL_CHARS} characters` })),
   command: Type.Optional(Type.String({ description: "Shell command, run with bash --noprofile --norc -c" })),
   cwd: Type.Optional(Type.String({ description: "Absolute working directory" })),
   notify: Type.Optional(Type.Boolean({ description: "true posts a completion notice and wakes you; false sends none: inspect the task yourself" })),
   cursor: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "nextCursor from the previous page; null (default): the newest page" })),
   limit: Type.Optional(Type.Integer({ description: `list: page size 1..${MAX_LIST_ITEMS} (default ${DEFAULT_LIST_LIMIT}); read: raw log bytes 1..${MAX_READ_BYTES}` })),
   id: Type.Optional(Type.String({ description: "Exact task ID" })),
-  offset: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.Literal("tail")], { description: "Byte offset into the terminal log, or \"tail\" for its last `limit` bytes" })),
+  // No quotation marks around the word: a small model copied them into the value (3 of 4 calls, scripts/tool-definition-pilot).
+  offset: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.Literal("tail")], { description: "Byte offset into the terminal log, or the word tail for its last `limit` bytes" })),
   signal: Type.Optional(Type.Enum(SIGNAL_NAMES)),
   enabled: Type.Optional(Type.Boolean({ description: "Completion notice on or off" })),
 }, { additionalProperties: false });

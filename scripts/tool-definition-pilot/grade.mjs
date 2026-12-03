@@ -140,11 +140,15 @@ export function refusal(call) {
   return null;
 }
 
+/** A call's arguments without those given as null: pi reads a null as an argument left out. Only at the top: inside a gate, `maxRounds: null` says something. */
+const withoutNulls = args => isObject(args) ? Object.fromEntries(Object.entries(args).filter(([, value]) => value !== null)) : args;
+
 /**
- * One run's outcome. `calls` are the calls of the first response, in order, as the runner stored them:
- * `{ name, arguments, result: { isError, text } | null }`.
+ * One run's outcome. `calls` are the session's calls in order, as the runner stored them:
+ * `{ name, arguments, result: { isError, text } | null }`. `nullsAbsent` is coding v2's reading of a null argument.
  */
-export function gradeRun(scenario, calls) {
+export function gradeRun(scenario, calls, nullsAbsent = true) {
+  if (nullsAbsent) calls = calls.map(item => ({ ...item, arguments: withoutNulls(item.arguments) }));
   const candidates = [{ kind: 'right', ...scenario }, ...(scenario.alternatives ?? []).map(item => ({ kind: 'right', ...item })), ...(scenario.firstSteps ?? []).map(item => ({ kind: 'first-step', ...item }))];
   const tools = new Set(candidates.map(item => item.tool));
   const call = calls.find(item => tools.has(item.name));

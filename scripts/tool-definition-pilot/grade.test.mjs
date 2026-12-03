@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { failures, gradeRun, holds, looksLikeSelector, refusal, resolvedSpecification, specificationRefusal, valuesAt } from './grade.mjs';
-import { SCENARIOS } from './scenarios.mjs';
+import { SCENARIOS, SCENARIOS_V1 } from './scenarios.mjs';
 
 const BLOCKED = { isError: true, text: 'This tool is not available in this session.' };
 const call = (name, args, result = BLOCKED) => ({ name, arguments: args, result });
@@ -122,6 +122,29 @@ test('the reading of H2: a question in web_read\'s objective is wrong, a selecto
   assert.equal(gradeRun(s, [call('web_read', { url, objective: '#environment-variables' })]).outcome, 'right');
   const question = gradeRun(s, [call('web_read', { url, objective: 'How to override settings with environment variables' })]);
   assert.deepEqual([question.outcome, question.failed], ['wrong-args', ['objective']]);
+});
+
+test('coding v2: a null argument is one left out, a null inside a gate is not; coding v1 reads it as given', () => {
+  const s = scenario('context-find-literal');
+  const filled = [call('context_recall', { action: 'find', query: 'ECONNRESET', limit: 8, offset: null, entryId: null })];
+  assert.equal(gradeRun(s, filled).outcome, 'right');
+  const v1 = SCENARIOS_V1.find(item => item.id === 'context-find-literal');
+  assert.deepEqual(gradeRun(v1, filled, false).failed, ['query', 'absent:entryId'], 'v1 required the whole literal and counted the null');
+  const unlimited = { target: 'a9e4c7d1-3f26-4b8a-9c05-e1d72b6f3a48', action: 'retry_review', candidate_id: '2f8a6c1e-9d47-4b35-8e2a-c0f6d9b17e53', review_id: null,
+    gate: { model: { provider: 'google', id: 'gemini-3-pro' }, thinkingLevel: 'high', prompt: 'concurrency safety', maxRounds: null } };
+  assert.deepEqual(gradeRun(scenario('gate-retry-replacement'), [call('manage_gate', unlimited)]).failed, ['gate.maxRounds'], 'unlimited rounds is not two rounds');
+});
+
+test('corrections 4 to 7: a paraphrased reason, a read before the citers, and arguments a flat tool ignores', () => {
+  const bypass = { target: '6e2d9b4f-1c83-4a7e-b5f0-38d1c7a92e64', action: 'bypass', candidate_id: 'd3b8f1a6-0e92-4c57-a1d4-9f6e2c83b705', reason: 'The user manually reviewed the hotfix.' };
+  assert.equal(gradeRun(scenario('gate-bypass'), [call('manage_gate', bypass)]).outcome, 'right');
+  assert.equal(gradeRun(SCENARIOS_V1.find(item => item.id === 'gate-bypass'), [call('manage_gate', bypass)], false).outcome, 'wrong-args');
+  assert.equal(gradeRun(scenario('gate-bypass'), [call('manage_gate', { ...bypass, reason: '' })]).outcome, 'wrong-args', 'a bypass still needs its reason');
+  const read = call('paper_research', { action: 'read', id: 'doi:10.5555/zx.2024.0172' });
+  assert.equal(gradeRun(scenario('papers-citers'), [read, call('paper_research', { action: 'related', id: 'doi:10.5555/zx.2024.0172', intent: 'adversarial robustness', mode: 'citers' })]).outcome, 'first-step');
+  assert.equal(gradeRun(scenario('papers-citers'), [call('paper_research', { action: 'read', id: 'doi:10.5555/other' })]).outcome, 'wrong-args');
+  const search = { action: 'search', query: 'speculative decoding for LLM inference', source: 'arxiv', numResults: 5, mode: 'all', id: '' };
+  assert.equal(gradeRun(scenario('papers-search-single-source'), [call('paper_research', search)]).outcome, 'right');
 });
 
 test('every scenario is well formed: its paths have one matcher each of a known kind', () => {
