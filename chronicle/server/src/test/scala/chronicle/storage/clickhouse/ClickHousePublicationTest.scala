@@ -424,6 +424,35 @@ final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseCont
     assertEquals(read(storage, receipt.sessionId), whole(storage, values))
   }}
 
+  test("a recorded part is progress of its attempt: an attempt that records a part of the pieces and fails in the next is held with a count of one; one that resumes in that part and fails in it again, having recorded nothing, adds to the count; one that records the part and stops at its switch starts the count again; the next publishes, and no window is asked twice") { ClickHouseFixture { fixture =>
+    val (faults, stop) = (new StoreFaults, new AtomicBoolean(false))
+    // The contract's case of this stops its third attempt in a publication's last phase, which this store does not have: here it stops at the switch.
+    val storage = fixture.storage(fixture.engine(), config, fixture.limits, new UnitSeam {
+      def unit[A](name: String, work: WriteView => A): WriteView => A =
+        if (name == Units.PublishSwitch && stop.getAndSet(false)) throw StorageFailure(StorageFailureClass.DeadlineExceeded, None, new java.io.IOException("synthetic")) else faults.unit(name, work)
+      def left(name: String): Unit = faults.left(name)
+      override def part(part: StagedPart): Unit = faults.part(part)
+    })
+    storage.start(declared(), _ => ())
+    val view = new ClickHouseStore(config, storage, () => storage, faults)
+    val values = dense(640); val receipt = storage.ingest("a", request(values)); val model = new Scripted
+    def refusing(): Unit = { view.failing(StoreFault(StoreOperation.StagePieces(600), StorageFailureClass.DeadlineExceeded, FaultEffect.Refused, 1)); () }
+    def held(consecutive: Int): Unit = {
+      val record = view.job(receipt.jobId)
+      assertEquals((record.state, record.error, record.attempts, record.consecutive), (JobState.Queued, Some(Jobs.transientCode), 0, consecutive))
+    }
+    def due(): Unit = view.advance(view.job(receipt.jobId).until.fold(Duration.Zero)(end => java.time.Duration.between(view.now, end).toNanos.nanos.max(Duration.Zero)) + 1.second)
+    def pieces: Int = batches(storage).count(_.kind == RowKind.Piece)
+    refusing(); assert(once(storage, config, model)); held(1)
+    assertEquals(pieces, 1, "the first part of the pieces is recorded")
+    refusing(); due(); assert(once(storage, config, model)); held(2)
+    assertEquals(pieces, 1, "the second attempt recorded nothing")
+    stop.set(true); due(); assert(once(storage, config, model)); held(1)
+    assertEquals(pieces, 2, "the third attempt recorded the part")
+    due(); assert(once(storage, config, model))
+    assertEquals((jobOf(storage, receipt.jobId).state, storage.session("a", receipt.sessionId).indexedRevision, model.calls.get), (JobState.Complete, Option(1), windows(values)))
+  }}
+
   test("the published lineage's accepted work is reused first: of two runs that hold different outputs for one content, the run that published the source's generation is taken before the run of a newer revision; where neither published, the newest revision's is taken") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
     def key(claim: Claim): CheckpointKey = IndexCheckpoints.key(claim, IndexingStage.Embedding, 0, 0, "synthetic-policy", Json.fromString("input"))
