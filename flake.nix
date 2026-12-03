@@ -1097,6 +1097,30 @@
             node --test tests/*.test.mjs
             touch $out
           '';
+          ponygirls-compaction = pkgs.runCommand "ponygirls-compaction-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-compaction} compaction
+            chmod -R u+w compaction
+            cd compaction
+            mkdir -p node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            mkdir -p node_modules/@earendil-works
+            ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$sdk/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$sdk/node_modules/typebox" node_modules/typebox
+            ln -s "$sdk/node_modules/@types" node_modules/@types
+            tsc -p tsconfig.json
+            node --test tests/*.test.mjs
+            touch $out
+          '';
           ponygirls-cuckoo = pkgs.runCommand "ponygirls-cuckoo-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_CUCKOO_EXTENSION = "${self.packages.${system}.ponygirls-pi-extensions}/ponygirls-cuckoo/index.ts";
