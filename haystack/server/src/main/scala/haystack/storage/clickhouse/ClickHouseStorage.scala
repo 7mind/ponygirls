@@ -103,7 +103,15 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     * Haystack's, of the accounts or of the index has a row. */
   def importState: IO[ImportState] = engine.createTables(retrieval.tables) *> engine.read { view =>
     ImportMarker.read(view) match {
-      case Some(marker) => if (marker.complete) ImportState.Complete(marker.source) else ImportState.Unfinished(marker.source, marker.progress)
+      case Some(marker) if ClickHouseStorage.retired(view) => ImportState.Retired(marker.source)
+      // The layout's row says which build's the import is: a later build's layout is not this binary's to change,
+      // and an earlier build's import that has not ended is not this binary's to go on with.
+      case Some(marker) => ClickHouseStorage.layoutNumber(view) match {
+        case Some(number) if number == HaystackKinds.LayoutVersion || (number < HaystackKinds.LayoutVersion && marker.complete) =>
+          if (marker.complete) ImportState.Complete(marker.source) else ImportState.Unfinished(marker.source, marker.progress)
+        case Some(number) if number < HaystackKinds.LayoutVersion => ImportState.OtherBuild(marker.source, later = false)
+        case _ => ImportState.OtherBuild(marker.source, later = true)
+      }
       case None => if (ClickHouseStorage.holdsNothing(view)) ImportState.Empty else ImportState.Occupied
     }
   }
@@ -120,7 +128,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
   /** One unit of an import: the import's row is read at the unit's head, the piece is the next one or the unit is
     * refused, and the rows of the piece and the import's row with the new progress are one block. */
   private def piece(sequence: Long, resume: String)(take: (WriteView, ImportMarker) => ImportMarker): IO[Unit] = engine.write { view =>
-    val marker = ImportMarker.unfinished(view)
+    val marker = ClickHouseStorage.importing(view)
     if (sequence != marker.progress.sequence + 1) throw TransferRefused(TransferRefusal.OutOfOrder)
     view.put(take(view, marker).copy(progress = ImportProgress(sequence, resume)).row)
   }
@@ -139,11 +147,21 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
   }
   /** The last unit of an import: the layout's row gets its number and the import's row says that it ended, together. */
   def completeImport(sequence: Long): IO[Unit] = engine.write { view =>
-    val marker = ImportMarker.unfinished(view)
+    val marker = ClickHouseStorage.importing(view)
     if (sequence != marker.progress.sequence) throw TransferRefused(TransferRefusal.OutOfOrder)
     if (marker.open.nonEmpty) throw TransferRefused(TransferRefusal.BrokenChain)
     view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.LayoutVersion.toString, Columns.empty))
     view.put(marker.copy(complete = true).row)
+  }
+  /** The engine's tables, where they do not exist yet (a store that holds nothing is asked too), then one unit: the
+    * import's row names `source`, or the unit is refused; then the layout's row as a store that was
+    * left has it ([[HaystackKinds.RetiredLayout]]), unless it holds that already. The import's row stays as it is:
+    * it names the store this one was left for. */
+  def retireImport(source: ImportSource): IO[Unit] = engine.createTables(retrieval.tables) *> engine.write { view =>
+    if (!ImportMarker.read(view).exists(_.source == source)) throw TransferRefused(TransferRefusal.NotOfSource)
+    // A store that a later build laid out is not marked by this one.
+    if (!ClickHouseStorage.retired(view) && !ClickHouseStorage.layoutNumber(view).exists(_ <= HaystackKinds.LayoutVersion)) throw TransferRefused(TransferRefusal.LaterLayout)
+    if (!ClickHouseStorage.retired(view)) view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.RetiredLayout, Columns.empty))
   }
 }
 object ClickHouseStorage {
@@ -165,9 +183,26 @@ object ClickHouseStorage {
     case Some(row) if row.body == value => ()
     case Some(_) => throw Fault("config", refusal)
   }
+  /** Whether the unit's state is of a store that was left for the store it was filled from. */
+  private[clickhouse] def retired(view: ReadView): Boolean = view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).exists(row => HaystackKinds.retiredLayout(row.body))
+  /** The number of the layout the unit's state is of, by its layout's row. */
+  private def layoutNumber(view: ReadView): Option[Int] = view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).flatMap(row => HaystackKinds.layoutNumber(row.body))
+  /** An origin as a store names itself: letters, digits and the marks of a name. Any other text of an import's row
+    * is no origin a line may print. */
+  private val Origin = "[A-Za-z0-9._:/-]{1,200}"
+  /** What a server is told of such a store: the configuration fault that names the store it was left for, by the
+    * origin its import's row holds (a store is left by `retireImport` only, which requires that row). */
+  private[clickhouse] def left(view: ReadView): Fault =
+    Fault("config", ImportMarker.read(view).map(_.source.origin).filter(_.matches(Origin)).fold("unknown database migration")(StoreImport.retiredText))
+  /** The import the unit's state is in the middle of; a store that was left is in the middle of none. */
+  private def importing(view: ReadView): ImportMarker = {
+    if (retired(view)) throw TransferRefused(TransferRefusal.NotImporting)
+    ImportMarker.unfinished(view)
+  }
   /** The layout's row: absent, it is written; this binary's number, found; the number before it, raised to this
     * binary's (the caller's unit lays the index out, `migrate`). A store in the middle of an import says so in the
-    * row, to this binary in words. Any other value is a configuration fault, and nothing is written. */
+    * row, to this binary in words, and so does one that was left for the store it was filled from. Any other value
+    * is a configuration fault, and nothing is written. */
   private def laidOut(view: WriteView): Unit = {
     val current = Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.LayoutVersion.toString, Columns.empty)
     view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
@@ -175,11 +210,12 @@ object ClickHouseStorage {
       case Some(body) if body == current.body => ()
       case Some(body) if body == HaystackKinds.PreviousLayout.toString => view.put(current)
       case Some(body) if body == HaystackKinds.ImportingLayout => throw Fault("config", StoreImport.UnfinishedText)
+      case Some(body) if HaystackKinds.retiredLayout(body) => throw left(view)
       case Some(_) => throw Fault("config", "unknown database migration")
     }
   }
   /** Whether the unit's state has no row of a kind of Haystack's, of the accounts or of the index: one bounded read for
-    * each kind. */
+  * each kind. */
   private def holdsNothing(view: ReadView): Boolean =
     (HaystackKinds.All ++ AccountKinds.All ++ ClickHouseRetrieval.Kinds).forall(kind => view.range(KeyRange(kind, "", None, 1, reverse = false)).isEmpty)
 }

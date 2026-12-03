@@ -116,15 +116,33 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   // Search.
   private final case class Candidate(head: MemoryHead,published: MemoryPublished,ordinal: Int,piece: IndexedChunk,lexical: Option[Double],distance: Double)
   private val candidateOrder: Ordering[Candidate] = Ordering.by((candidate: Candidate) => (candidate.head.id.toString,candidate.ordinal,candidate.piece.chunk.id.toString))
-  def search(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = read(reader) { state =>
+  /** The sessions of the reading that carry the producer's session id `id`, as the rule of names reads them. */
+  private def carrying(state: MemoryReading,id: String): List[ProducerSession] =
+    state.heads.filter(_.request.source.producerSessionId==id).map(head => ProducerSession(head.id,head.owner,head.request.source.subagentId))
+  /** The sessions a scope names among the reading's (SearchIndex, ''Scope''); None: no scope. */
+  private def scoped(state: MemoryReading,reader: String,scope: SessionScope): Option[Set[UUID]] = Option.when(!scope.isEmpty) {
+    SessionScopePolicy.validate(scope)
+    val readable=state.heads.map(_.id).toSet
+    val sessions=scope.sessionIds.filter(readable).toSet++scope.producerSessionIds.flatMap(id => SessionScopePolicy.named(reader,carrying(state,id)).map(_.id))
+    SessionScopePolicy.bounded(sessions.size)
+    sessions
+  }
+  def producerSessions(reader: String,producerSessionId: String,readBudget: ReadBudget): List[ProducerSession] = {
+    SessionScopePolicy.validateProducerId(producerSessionId)
+    val names=synchronized(SessionScopePolicy.named(reader,carrying(reading(reader),producerSessionId)).sortBy(_.id.toString))
+    SessionScopePolicy.bounded(names.size)
+    names
+  }
+  def search(reader: String,q: SearchQuery,scope: SessionScope,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = read(reader) { state =>
     SearchPolicy.validateQuery(q,false)
     val lexicalMode=q.mode==SearchMode.Lexical
     if(!lexicalMode) semantic(state)
+    val within=scoped(state,reader,scope)
     SearchPolicy.validate(q.filter)
     val wanted=if(lexicalMode) Nil else queryVector(vector)
     val times=timeBounds(q.filter)
     val text=Words.query(q.query)
-    val pieces=for { (head,published) <- corpus(state) if passes(q.filter,times,published); (piece,ordinal) <- published.pieces.zipWithIndex }
+    val pieces=for { (head,published) <- corpus(state) if within.forall(_(head.id)) && passes(q.filter,times,published); (piece,ordinal) <- published.pieces.zipWithIndex }
       yield Candidate(head,published,ordinal,piece,text.score(document(piece.chunk)),if(lexicalMode) 0.0 else distance(piece.vector,wanted))
     val limit=SearchPolicy.candidatesPerLeg
     val scored: List[(Candidate,Double)] = q.mode match {
@@ -161,11 +179,12 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   }
   /** A field's values with the count of distinct sessions that have each. */
   private def counted(values: List[(UUID,String)]): List[(String,Int)] = values.distinct.groupMapReduce(_._2)(_ => 1)(_+_).toList
-  def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult = read(reader) { state =>
+  def facets(reader: String,f: SearchFilter,scope: SessionScope,readBudget: ReadBudget): FacetsResult = read(reader) { state =>
     requireCurrent(state)
+    val within=scoped(state,reader,scope)
     SearchPolicy.validate(f)
     val times=timeBounds(f)
-    val selected=corpus(state).filter((_,published) => passes(f,times,published))
+    val selected=corpus(state).filter((head,published) => within.forall(_(head.id)) && passes(f,times,published))
     def field(values: List[(UUID,String)]): List[Facet] = counted(values).map(Facet.apply).sorted(using SearchPolicy.facetOrder).take(SearchPolicy.facetValuesPerField)
     val fields=List(
       field(selected.flatMap((head,published) => published.request.metadata.project.map(head.id -> _))),
@@ -177,11 +196,12 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
     FacetsResult(fields(0),fields(1),fields(2))
   }
   def tags(reader: String,q: TagSearchQuery,readBudget: ReadBudget): List[Facet] = {
-    TagSearchPolicy.validate(q); SearchPolicy.validate(q.filter)
+    TagSearchPolicy.validate(q); SearchPolicy.validate(q.filter); SessionScopePolicy.validate(q.scope)
     read(reader) { state =>
       requireCurrent(state)
+      val within=scoped(state,reader,q.scope)
       val times=timeBounds(q.filter)
-      val all=counted(corpus(state).filter((_,published) => passes(q.filter,times,published)).flatMap((head,published) => sessionTags(published).map(head.id -> _)))
+      val all=counted(corpus(state).filter((head,published) => within.forall(_(head.id)) && passes(q.filter,times,published)).flatMap((head,published) => sessionTags(published).map(head.id -> _)))
       val page=all.filter((tag,_) => TagSearchPolicy.matches(tag,q.query) && q.afterTag.forall(position => TagSearchPolicy.order.gt(tag,position)))
         .sortBy(_._1)(using TagSearchPolicy.order).take(q.limit).map((tag,count) => Facet(tag,TagSearchPolicy.count(count.toLong)))
       readBudget.admit(page.map(facet => ReadBudget.bytes(Json.obj("value"->Json.fromString(facet.value),"n"->Json.fromInt(facet.count)))).sum)

@@ -7,6 +7,7 @@ import java.util.concurrent.{CountDownLatch,TimeUnit}
 
 // Specified-origin: one behavioral blackbox contract, dummy and controllable PostgreSQL legs.
 abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   def withFixture(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private def request(texts: List[String]): IngestRequest = Fixtures.snapshot().copy(messages=texts.zipWithIndex.map { (text,i) => Message(s"m$i",None,"user",text,None,2) })
   private def find(f: ContractStore,id: UUID,view: ContentView,q: String,cursor: Option[String],reader: String,limit: Int): SessionMessageSearchResult =

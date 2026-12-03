@@ -60,7 +60,7 @@ object WindowReuseFixtures {
   * its parent's cut (PublicationContract has those). */
 abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite {
   import WindowReuseFixtures.*
-  override val munitTimeout=2.minutes
+  override val munitTimeout=adapter.caseBound(2.minutes)
   private def withStore(run: (ContractStore,SessionArchive,Config) => Unit): Unit = {
     val base=Fixtures.config()
     adapter.store(base.copy(indexing=base.indexing.copy(incrementalPublication=false)))(store => run(store,store.archive,store.config))

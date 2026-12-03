@@ -48,6 +48,8 @@ final case class ExportPiece[+A](records: Vector[A], next: Option[String])
 trait ExportView {
   def origin: String
   def activityProject: String
+  /** For which store the store was left, if it was ([[StoreRetirement]]): what the export's state says. */
+  def retirement: Option[Retirement]
   def revisions(after: Option[String]): IO[ExportPiece[RevisionSnapshot]]
   def writes(after: Option[String]): IO[ExportPiece[RecordedWrite]]
   /** The rows of the account storage (`ponygirls.auth.AccountRecord`: opaque rows of the account library, each with
@@ -63,6 +65,47 @@ trait ExportView {
 trait StoreExport {
   def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A]
 }
+
+/** For which store a store was left. `successor` names the store that holds what this one held, in a form a person
+  * reads and a line may print: the scheme, the host, the port and the database of where it is, never a credential;
+  * `content` is the SHA-256 of the content that was carried there, in hexadecimal ([[Retirement.of]]). */
+final case class Retirement(successor: String, content: String) {
+  /** Whether a store can record it: a name of the bounded form and a digest. */
+  def valid: Boolean = successor.matches(Retirement.Name) && content.matches(Retirement.Content)
+}
+object Retirement {
+  /** A store's name: what a URL of a host and a database's name hold, and no more than a row of a ledger takes. */
+  val Name = "[A-Za-z0-9._~%:/\\[\\]+-]{1,400}"
+  val Content = "[0-9a-f]{64}"
+  /** The retirement for `successor` of a store whose carried content, as one text, is `content`. */
+  def of(successor: String, content: String): Retirement =
+    Retirement(successor, MessageDigest.getInstance("SHA-256").digest(content.getBytes(UTF_8)).map(byte => f"${byte & 0xff}%02x").mkString)
+}
+
+/** A store that can be left for another one, which holds what it held, and taken back.
+  *
+  * '''Retired''', a store refuses every start (`HaystackStorage.migrate` fails as a configuration fault that names the
+  * successor), of this binary and of every earlier one, by what the store itself holds; what is already open on it
+  * goes on. Its export still opens, and says for what it was retired ([[ExportView.retirement]]).
+  *
+  * `retire` is one atomic write, made where a start reads: a start is before it or refused. The same retirement
+  * again changes nothing; a store that is retired otherwise, or is not laid out as this binary reads it, is refused
+  * with a [[TransferRefused]] and nothing is written. `restore` removes exactly this retirement, in one atomic write:
+  * the store starts again as it was. A store that is not retired is left as it is; one that is retired otherwise is
+  * refused. `restore`, as `standing`, takes a store that an earlier build of this binary laid out and retired: the
+  * next start brings its layout up as it does for any earlier store. */
+trait StoreRetirement {
+  /** The store's own name ([[ExportView.origin]]) and for what it is retired, if it is: one read, which changes
+    * nothing. Unlike the export it asks no more of the store's layout than that this binary or an earlier build of it
+    * wrote it, so that a store an earlier build retired is taken back by a later one; a layout that holds anything
+    * else is refused (`TransferRefusal.SourceNotCurrent`). */
+  def standing: IO[StoreStanding]
+  def retire(retirement: Retirement): IO[Unit]
+  def restore(retirement: Retirement): IO[Unit]
+}
+
+/** What a store says of itself to a run that goes back: its name and for what it is retired, if it is. */
+final case class StoreStanding(origin: String, retirement: Option[Retirement])
 
 /** What an import says of where its records come from: the store ([[ExportView.origin]]) and, as a text of the
   * importer's own, what that store held. A store keeps both from the first unit of an import. */
@@ -82,6 +125,15 @@ enum ImportState {
   case Unfinished(source: ImportSource, progress: ImportProgress)
   /** The store was filled by an import that ended: it is a store as any other, and takes no import. */
   case Complete(source: ImportSource)
+  /** The store was filled by an import, in part or whole, and then left for the store it was filled from
+    * (`StoreImport.retireImport`): it refuses a server and takes no import. */
+  case Retired(source: ImportSource)
+  /** The store holds an import of `source` under the layout of another build than this binary. `later` false: an
+    * earlier build's import that has not ended; this binary takes no piece of it and does not end it, and may leave
+    * the store for its source (`StoreImport.retireImport`). `later` true: the store is laid out by a later build,
+    * its import ended or not; this binary changes nothing of it. (An earlier build's import that ended is
+    * [[Complete]]: a start brings its layout up.) */
+  case OtherBuild(source: ImportSource, later: Boolean)
 }
 
 /** A store that can be filled from an export, while it holds nothing of the service.
@@ -112,11 +164,20 @@ trait StoreImport {
     * under each key the library keeps unique, and is one its row stores accept. */
   def importAccounts(sequence: Long, records: Vector[AccountRecord], resume: String): IO[Unit]
   def completeImport(sequence: Long): IO[Unit]
+  /** Leaves the store for the store its import came from: one unit, which takes effect only on a store that holds an
+    * import of `source`, ended or not, and makes it [[ImportState.Retired]]. From then on the store refuses a server
+    * (`HaystackStorage.migrate` and `initializeProjection` fail as a configuration fault that names the source), of
+    * this binary and of every earlier one, and takes neither a piece nor the import's last unit; nothing takes it
+    * back. On a store that was left for `source` already it changes nothing; any other store, and one that a later
+    * build than this binary laid out, is refused with a [[TransferRefused]] and nothing is written. */
+  def retireImport(source: ImportSource): IO[Unit]
 }
 
 object StoreImport {
   /** What a server is told of a store in the middle of an import: the text of the configuration fault. */
   val UnfinishedText = "the store is in the middle of a migration: run migrate-store again to finish it, or empty the store"
+  /** What a server is told of a store that was left for the store it was filled from, `origin`. */
+  def retiredText(origin: String): String = s"the store was left for the store it was migrated from, $origin, which is served again: empty this store before a new migration"
 }
 
 /** Why a store refused an export or an import by its own rules. `text` is fixed and carries no value of the store. */
@@ -125,8 +186,15 @@ enum TransferRefusal(val code: String, val text: String) {
   case SourceUnreadable extends TransferRefusal("source-unreadable", "the source holds a text this binary does not read: nothing can be carried until it is repaired")
   case SourceInconsistent extends TransferRefusal("source-inconsistent", "the source's rows contradict each other (an item's revisions are not 1 to its current one): nothing can be carried until it is repaired")
   case SourceChanged extends TransferRefusal("source-changed", "the source was written during the export")
+  case SourceRetired extends TransferRefusal("source-retired", "the source is retired for another store or with other content: nothing was written")
+  case SourceRetiredEarlier extends TransferRefusal("source-retired",
+    "the source is retired, and laid out by an earlier build of this server: this binary does not go on from it: finish the migration with the build that began it, or go back with revert-store")
+  case RetiredByLater extends TransferRefusal("source-retired",
+    "the source was retired by a later build of this server than this binary: nothing was done; finish the migration or go back with that build or a later one")
   case TargetOccupied extends TransferRefusal("target-not-empty", "the target holds rows of another origin: an import needs an empty store")
   case NotImporting extends TransferRefusal("target-not-importing", "the target has no unfinished import")
+  case NotOfSource extends TransferRefusal("target-other-source", "the target holds no import of this source: nothing was written")
+  case LaterLayout extends TransferRefusal("target-later-build", "the target is laid out by a later build of this server than this binary: nothing was written")
   case OutOfOrder extends TransferRefusal("piece-out-of-order", "the piece is not the next one of the import")
   case BrokenChain extends TransferRefusal("revisions-out-of-order", "the revisions of an item are not 1 to its current one, in order")
   case Duplicate extends TransferRefusal("duplicate-record", "the target holds a record under the same key")

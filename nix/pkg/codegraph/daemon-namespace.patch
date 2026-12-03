@@ -3,18 +3,19 @@
 @@ -40,6 +40,8 @@
   *   - The MCP protocol state machine — that's `./session.ts`.
   */
-
+ 
 +import { namespaceIdentity, tryKernelLock, releaseKernelLock } from '../kernel-lock';
 +import { localPidRecord, localDaemonRecord } from './process-identity';
  import * as fs from 'fs';
  import * as net from 'net';
  import * as path from 'path';
-@@ -50,12 +52,14 @@
+@@ -50,13 +52,15 @@
    DaemonLockInfo,
    decodeLockInfo,
    encodeLockInfo,
 +  configuredSocketDir,
    getDaemonPidPath,
+   getDaemonBindCandidates,
    getDaemonSocketCandidates,
 +  prepareDaemonSocketPath,
    getDaemonSocketPath,
@@ -25,7 +26,7 @@
  import {
    releaseWriterLock,
    swapWriterLock,
-@@ -215,6 +219,7 @@
+@@ -216,6 +220,7 @@
   * direct mode on mismatch rather than risk subtle wire incompatibilities.
   */
  export interface DaemonHello {
@@ -33,7 +34,7 @@
    codegraph: string; // package version (must match the proxy's own version)
    pid: number;       // daemon pid (informational; for `ps` debugging)
    socketPath: string; // echoed back so the proxy can log it
-@@ -231,6 +236,7 @@
+@@ -232,6 +237,7 @@
   * client's first JSON-RPC message.
   */
  export interface DaemonClientHello {
@@ -41,15 +42,15 @@
    codegraph_client: 1;
    pid: number;             // the proxy process's own pid
    hostPid: number | null;  // the MCP host pid (past any launcher shim), if known
-@@ -248,6 +254,7 @@
+@@ -249,6 +255,7 @@
  interface ClientHelloPeers {
    pid: number | null;
    hostPid: number | null;
 +  namespace?: string;
    challenge?: string;
  }
-
-@@ -275,7 +282,7 @@
+ 
+@@ -276,7 +283,7 @@
    private acceptedSockets = new Set<net.Socket>();
    private clients = new Set<MCPSession>();
    /** Per-client peer pids from the optional client-hello, for the liveness sweep. */
@@ -58,7 +59,7 @@
    private idleTimer: NodeJS.Timeout | null = null;
    private idleTimeoutMs: number;
    private maxIdleMs: number;
-@@ -343,11 +350,12 @@
+@@ -344,11 +351,12 @@
      let initialLockContents: string;
      try {
        initialLockContents = fs.readFileSync(this.pidPath, 'utf8');
@@ -72,11 +73,11 @@
 +      this.cleanupLockfile();
        throw new Error('Lost daemon lock ownership before startup.');
      }
-
-@@ -359,9 +367,12 @@
-     // before each attempt — safe because we hold the lockfile, so no live daemon
-     // owns it; without it `listen` would wedge on EADDRINUSE.
-     const candidates = getDaemonSocketCandidates(this.projectRoot);
+ 
+@@ -372,9 +380,12 @@
+         `[CodeGraph daemon] Other users can write to ${path.dirname(every[0]!)}; binding ${candidates[0]!} instead.\n`
+       );
+     }
 +    const attemptedSockets = new Set<string>();
      const listen = (socketPath: string): Promise<net.Server> =>
        new Promise<net.Server>((resolve, reject) => {
@@ -86,8 +87,8 @@
            try { fs.unlinkSync(socketPath); } catch { /* not-exists is fine */ }
          }
          const server = net.createServer((socket) => this.handleConnection(socket));
-@@ -378,6 +389,12 @@
-
+@@ -391,6 +402,12 @@
+ 
      let bound: { server: net.Server; socketPath: string };
      try {
 +      // Even an in-project socket needs the shared proof key. Check before
@@ -99,7 +100,7 @@
        bound = await bindFirstUsableSocket(candidates, listen, {
          onRelocate: (from, to, code) =>
            process.stderr.write(
-@@ -393,7 +410,7 @@
+@@ -406,7 +423,7 @@
        // cleanly and every launcher falls back to direct mode (#974).
        this.cleanupLockfile();
        if (process.platform !== 'win32') {
@@ -108,8 +109,8 @@
            try { fs.unlinkSync(candidate); } catch { /* may not exist */ }
          }
        }
-@@ -408,6 +425,8 @@
-
+@@ -421,6 +438,8 @@
+ 
      const lock: DaemonLockInfo = {
        pid: process.pid,
 +      namespace: namespaceIdentity(),
@@ -117,7 +118,7 @@
        version: CodeGraphPackageVersion,
        socketPath: this.socketPath,
        startedAt: Date.now(),
-@@ -495,13 +514,14 @@
+@@ -508,13 +527,14 @@
        this.server = null;
      }
      await this.engine.stop();
@@ -133,7 +134,7 @@
      // POSIX exits here; Windows drains first (engine.stop() above began closing
      // the file watcher, and exiting mid-teardown aborts the process). See
      // finalizeDaemonExit / DAEMON_SHUTDOWN_BACKSTOP_MS.
-@@ -517,6 +537,7 @@
+@@ -530,6 +550,7 @@
      const hello: DaemonHello = {
        codegraph: CodeGraphPackageVersion,
        pid: process.pid,
@@ -141,7 +142,7 @@
        socketPath: this.socketPath,
        protocol: 1,
      };
-@@ -701,6 +722,9 @@
+@@ -714,6 +735,9 @@
    backstopShouldExit(isAlive: (pid: number) => boolean): boolean {
      if (this.stopping || this.clients.size === 0) return false; // idle timer owns the no-client case
      if (Date.now() - this.lastActivityAt < this.maxIdleMs) return false; // still within the window
@@ -151,16 +152,16 @@
      this.reapDeadClients(isAlive);
      if (this.clients.size === 0) return false; // sweep cleared them — idle timer takes over
      const anyProvablyAlive = [...this.clients].some((session) => {
-@@ -731,7 +755,7 @@
+@@ -744,7 +768,7 @@
      return reaped;
    }
-
+ 
 -  private cleanupLockfile(): void {
 +  private cleanupLockfile(releaseFence = true): void {
      releaseWriterLock(this.projectRoot);
      try {
        if (fs.existsSync(this.pidPath)) {
-@@ -739,11 +763,13 @@
+@@ -752,11 +776,13 @@
          // already taken over while we were shutting down (extremely rare).
          const raw = fs.readFileSync(this.pidPath, 'utf8');
          const info = decodeLockInfo(raw);
@@ -174,8 +175,8 @@
 +    if (releaseFence) releaseDaemonFence(this.pidPath);
    }
  }
-
-@@ -841,6 +867,14 @@
+ 
+@@ -854,6 +880,14 @@
   * widened). The race's worst case is two daemons briefly; on a single external
   * drive that's strictly better than the daemon never starting at all.
   */
@@ -190,8 +191,8 @@
  export function tryAcquireDaemonLock(projectRoot: string): AcquireResult {
    const pidPath = getDaemonPidPath(projectRoot);
    // Make sure the .codegraph/ directory exists — the daemon may be the first
-@@ -849,11 +883,38 @@
-
+@@ -862,11 +896,38 @@
+ 
    const info: DaemonLockInfo = {
      pid: process.pid,
 +      namespace: namespaceIdentity(),
@@ -200,7 +201,7 @@
      socketPath: getDaemonSocketPath(projectRoot),
      startedAt: Date.now(),
    };
-
+ 
 +  if (process.platform === 'linux') {
 +    // Stable inode: NEVER unlink the flock sidecar. The writer lock is a
 +    // separate fence and cannot serialize daemon socket/record ownership.
@@ -229,7 +230,7 @@
    // Temp name is pid-scoped so racing candidates never collide on it.
    const tmp = `${pidPath}.${process.pid}.tmp`;
    let acquired = false;
-@@ -936,6 +997,8 @@
+@@ -949,6 +1010,8 @@
    expectedDeadPid?: number,
    opts: { allowLivePid?: boolean; expectedLockContents?: string } = {}
  ): boolean {
@@ -238,7 +239,7 @@
    try {
      const raw = fs.readFileSync(pidPath, 'utf8');
      // The identity record changed after the caller inspected it. Even the same
-@@ -943,6 +1006,7 @@
+@@ -956,6 +1019,7 @@
      // disproved and must not be deleted.
      if (opts.expectedLockContents !== undefined && raw !== opts.expectedLockContents) return false;
      const info = decodeLockInfo(raw);
@@ -246,16 +247,16 @@
      if (info) {
        // A different pid took over since we read it — not ours to clear.
        if (expectedDeadPid !== undefined && info.pid !== expectedDeadPid) return false;
-@@ -956,7 +1020,7 @@
+@@ -969,7 +1033,7 @@
      const e = err as NodeJS.ErrnoException;
      if (e.code === 'ENOENT') return true; // already gone
      return false;
 -  }
 +  } finally { if (fd !== null) releaseKernelLock(fd); }
  }
-
+ 
  /**
-@@ -1084,16 +1148,17 @@
+@@ -1097,16 +1161,17 @@
   */
  export function parseClientHelloLine(
    line: string,
@@ -275,7 +276,7 @@
    if (typeof o.challenge === 'string' && o.challenge.length > 0 && o.challenge.length <= MAX_CHALLENGE_LENGTH) {
      peers.challenge = o.challenge;
    }
-@@ -1106,12 +1171,14 @@
+@@ -1119,12 +1184,14 @@
   * basis — those clients rely on the socket-close path. Exported for testing.
   */
  export function peerIsDead(
@@ -292,7 +293,7 @@
 +  if (process.platform !== 'linux' && peers.hostPid !== null && !isAlive(peers.hostPid)) return true;
    return false;
  }
-
+ 
 --- a/src/mcp/daemon-registry.ts
 +++ b/src/mcp/daemon-registry.ts
 @@ -27,7 +27,6 @@
@@ -312,7 +313,7 @@
 +import { namespaceIdentity, tryKernelLock, releaseKernelLock, ownsKernelLock } from '../kernel-lock';
  import { isOlderRelease } from './version';
  import { WORKER_START_SETTLE_MS } from '../worker-teardown';
-
+ 
  export interface DaemonRecord {
 +  namespace?: string;
 +  lockProtocol?: 'flock-v1';
@@ -348,7 +349,7 @@
 +    : readWriterLock(root)?.pid === process.pid) return false;
    const claim = tryAcquireWriterLock(root, 'cleanup');
    if (claim.kind === 'taken') return false;
-
+ 
 @@ -194,6 +201,11 @@
  /** The removal behind {@link cleanupDaemonArtifacts}, for a caller already holding the writer slot. */
  function removeDaemonArtifacts(root: string, expectedLockContents: string | null): boolean {
@@ -367,7 +368,7 @@
    return true;
 +  } finally { if (fd !== null) releaseKernelLock(fd); }
  }
-
+ 
  /** Remove daemon artifacts only when no matching daemon answers the socket hello. */
 @@ -231,6 +244,10 @@
      lockContents = fs.readFileSync(pidPath, 'utf8');
@@ -383,7 +384,7 @@
 @@ -330,6 +347,13 @@
      if (rec) identity = rec;
    }
-
+ 
 +  if (!localDaemonRecord(identity) && (identity !== null || lockContents !== null)) {
 +    // A free daemon AND writer kernel fence proves a participating owner has
 +    // exited, even if its old PID namespace disappeared. Never probe that PID.
@@ -419,7 +420,7 @@
    };
 -  if (!sameLock()) return { root, pid, outcome: 'unverified', version };
 +  if (!localDaemonRecord(identity) || !sameLock()) return { root, pid, outcome: 'unverified', version };
-
+ 
    // POSIX: SIGTERM runs the daemon's graceful shutdown. Windows: TerminateProcess
    // (no graceful path), so we always sweep artifacts ourselves below.
 @@ -506,7 +533,16 @@
@@ -444,12 +445,12 @@
 @@ -18,6 +18,7 @@
   *     the direct-mode server uses; see issue #277.
   */
-
+ 
 +import { namespaceIdentity } from '../kernel-lock';
  import * as fs from 'fs';
  import * as net from 'net';
  import { findNearestCodeGraphRoot } from '../directory';
-@@ -199,7 +200,7 @@
+@@ -200,7 +201,7 @@
      socket.destroy();
      process.stderr.write(
        `[CodeGraph MCP] The daemon on ${socketPath} could not prove it runs as this user ` +
@@ -458,7 +459,7 @@
      );
      return 'unproven';
    }
-@@ -219,6 +220,7 @@
+@@ -220,6 +221,7 @@
  function sendClientHello(socket: net.Socket, challenge?: string): void {
    const clientHello: DaemonClientHello = {
      codegraph_client: 1,
@@ -466,7 +467,7 @@
      pid: process.pid,
      hostPid: parseHostPpid(process.env[HOST_PPID_ENV]) ?? EARLY_PPID,
      ...(challenge !== undefined ? { challenge } : {}),
-@@ -687,6 +689,11 @@
+@@ -695,6 +697,11 @@
            reject(new Error('daemon hello missing required fields'));
            return;
          }
@@ -546,7 +547,7 @@
  /** Shared synchronization ownership for projects accessed by MCP engines (#1835). */
  import { realpathSync } from 'fs';
  import * as path from 'path';
-@@ -185,6 +186,7 @@
+@@ -198,6 +199,7 @@
        const current = readWriterLock(root);
        if (!current || current.pid !== writer.existing.pid) return activate(root, project);
        if (current.ready !== false) break;
@@ -570,7 +571,7 @@
  } from './daemon-paths';
  import { getTelemetry } from '../telemetry';
  import { checkForUpdateInBackground } from '../upgrade/update-check';
-@@ -123,17 +124,23 @@
+@@ -125,17 +126,23 @@
   * legacy daemon. Plain-PID locks cannot prove daemon identity, but they still
   * prove that a process owns the legacy writer slot.
   */
@@ -596,7 +597,7 @@
    if (
      existing &&
      isProcessAlive(existing.pid) &&
-@@ -143,8 +150,11 @@
+@@ -145,8 +152,11 @@
        `Cannot start an in-process fallback while live legacy daemon pid ${existing.pid} holds the project lock.`
      );
    }
@@ -608,12 +609,14 @@
 +  if (writer && writer.pid > 0 && (!localPidRecord(writer) || isProcessAlive(writer.pid))) {
      // Another process owns updates. A fallback may still serve read-only WAL
      // queries without claiming a second writer or starting a watcher (#1963).
-     return readOnlyFallback(`writer lock held by PID ${writer.pid} (${writer.mode} mode)`);
-@@ -160,7 +170,16 @@
-       installChangedReason(CodeGraphPackageJsonPath, CodeGraphPackageVersion) !== null) {
-     return readOnlyFallback('this session\'s CodeGraph install was upgraded or removed; restart the session to use the current one');
+     return readOnlyFallback(root, `writer lock held by PID ${writer.pid} (${writer.mode} mode)`);
+@@ -164,9 +174,18 @@
    }
--  return new MCPEngine({ writerLockRoot: root, queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX });
+   // The MCP host's own process, which `codegraph index` must not stop: it steps
+   // aside for the rebuild and comes back after it.
+-  return new MCPEngine({
+-    writerLockRoot: root, queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX, rebuildHandover: { root },
+-  });
 +  // The daemon can hold its election fence before publishing a PID record or
 +  // taking the writer fence. Serialize writable admission against that window;
 +  // the constructor takes the writer fence synchronously before we release it.
@@ -622,12 +625,14 @@
 +    throw new Error('A shared daemon owns this project; refusing writable in-process fallback.');
 +  }
 +  try {
-+    return new MCPEngine({ writerLockRoot: root, queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX });
++    return new MCPEngine({
++      writerLockRoot: root, queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX, rebuildHandover: { root },
++    });
 +  } finally { if (daemonGuard !== null) releaseKernelLock(daemonGuard); }
  }
-
+ 
  /**
-@@ -408,6 +427,9 @@
+@@ -414,6 +433,9 @@
      );
      return 'stopped';
    }
@@ -637,7 +642,7 @@
    if (result.outcome === 'still-running') {
      process.stderr.write(`[CodeGraph MCP] Asked ${daemon} serving this project to stop, but it has not exited yet.\n`);
    } else if (answered) {
-@@ -437,7 +459,7 @@
+@@ -443,7 +465,7 @@
      if (!heldForUs()) return false;
      let holder: number | undefined;
      try { holder = decodeLockInfo(fs.readFileSync(getDaemonPidPath(root), 'utf8'))?.pid; } catch { holder = undefined; }
@@ -646,7 +651,7 @@
      await sleep(25);
    }
    return false;
-@@ -593,13 +615,20 @@
+@@ -599,13 +621,20 @@
      const writerRoot = resolveDaemonRoot(this.projectPath);
      if (writerRoot) {
        assertNoRebuild(writerRoot);
@@ -671,9 +676,9 @@
 +        this.writerLockRoot = writerRoot;
 +      } finally { if (daemonGuard !== null) releaseKernelLock(daemonGuard); }
      }
-
+ 
      this.engine = new MCPEngine({
-@@ -704,6 +733,10 @@
+@@ -714,6 +743,10 @@
        // Taken. If the holder is alive, another daemon already serves (or is
        // binding) — we're redundant; exit cleanly so the launcher proxies to it.
        const existing = lock.existing;
@@ -686,15 +691,7 @@
          // Give a newly-elected daemon time to bind, then require its socket hello
 --- a/src/mcp/daemon-paths.ts
 +++ b/src/mcp/daemon-paths.ts
-@@ -28,6 +28,7 @@
-  * converge on whichever the daemon bound with zero coordination.
-  */
-
-+import * as fs from 'fs';
- import * as net from 'net';
- import * as os from 'os';
- import * as path from 'path';
-@@ -56,10 +57,46 @@
+@@ -64,8 +64,43 @@
   * function of the root means the daemon and the proxy compute the identical
   * path without talking to each other.
   */
@@ -725,8 +722,8 @@
 +  const dir = configuredSocketDir();
 +  if (dir === null || path.dirname(socketPath) !== dir) return;
 +  checkDaemonSocketDir(dir, true);
- }
-
++}
++
 +/** Require the same private rendezvous directory for the Linux proof key. */
 +export function checkDaemonSocketDir(dir: string, create: boolean): void {
 +  if (create) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -736,13 +733,10 @@
 +      (stat.mode & 0o077) !== 0) {
 +    throw new Error('CODEGRAPH_SOCKET_DIR must be an owned private directory (mode 0700), not a symlink.');
 +  }
-+}
-+
-+
+ }
+ 
  /**
-  * Ordered socket / named-pipe path candidates the daemon should try to bind (and
-  * the proxy should try to connect) for `projectRoot`, most-preferred first.
-@@ -80,7 +117,7 @@
+@@ -88,7 +123,7 @@
    }
    const inProject = path.join(getCodeGraphDir(projectRoot), 'daemon.sock');
    const tmp = tmpdirSocketPath(projectRoot);
@@ -750,7 +744,7 @@
 +  if (Buffer.byteLength(inProject, 'utf8') > POSIX_SOCKET_PATH_LIMIT) return [tmp];
    return [inProject, tmp];
  }
-
+ 
 --- a/src/mcp/daemon-proof.ts
 +++ b/src/mcp/daemon-proof.ts
 @@ -23,6 +23,7 @@
@@ -758,12 +752,12 @@
  import * as os from 'os';
  import * as path from 'path';
 +import { checkDaemonSocketDir, configuredSocketDir } from './daemon-paths';
-
+ 
  const KEY_BYTES = 32;
  const PROOF_CONTEXT = 'codegraph-daemon-proof-v1';
 @@ -36,12 +37,31 @@
  }
-
+ 
  /** Where this user's daemon key lives. */
 +function sharedKeyDir(): string | null {
 +  return process.platform === 'linux' ? configuredSocketDir() : null;
@@ -786,7 +780,7 @@
 +    return null;
 +  }
  }
-
+ 
  /** The key, when the file holds one that only this user can read; null otherwise. Never creates. */
 -export function readDaemonKey(file: string = daemonKeyPath()): Buffer | null {
 +export function readDaemonKey(file?: string): Buffer | null {
@@ -813,10 +807,10 @@
  import * as net from 'net';
  import * as path from 'path';
 +import { namespaceIdentity } from '../kernel-lock';
- import { daemonOptOutSet, getDaemonSocketCandidates } from './daemon-paths';
+ import { daemonOptOutSet, getDaemonSocketCandidates, isDaemonSocketFolderPrivate } from './daemon-paths';
  import { daemonProofMatches, newDaemonChallenge, readDaemonKey } from './daemon-proof';
  import { PROMPT_EXPLORE_METHOD } from './prompt-explore';
-@@ -150,8 +151,9 @@
+@@ -149,8 +150,9 @@
          if (challenge === null) {
            // The daemon's hello. Another version gets no prompt: the hook explores itself.
            if (message.protocol !== 1 || message.codegraph !== CodeGraphPackageVersion) return finish(false);

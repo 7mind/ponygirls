@@ -2,7 +2,7 @@ package haystack.storage.postgres
 
 import cats.effect.IO
 import haystack.retrieval.ProjectionPolicy
-import haystack.storage.{ExportView, HaystackStorage, PieceBounds, StoreExport}
+import haystack.storage.{ExportView, HaystackStorage, PieceBounds, Retirement, StoreExport, StoreRetirement, StoreStanding}
 import ponygirls.auth.{AccountStorage, ConnectionTransactions, IdentityHistory, IndexingPolicy, IndexingService, SharedAccountStorage}
 import ponygirls.retrieval.{CandidatePolicy, RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions, SemanticScan}
@@ -31,7 +31,8 @@ private final class HaystackIdentityHistory(c:Connection,fingerprints:IdentityHi
   *
   * `retrieval`: the index of the database that commits project into under `policy`. `indexing`: the policy that binds
   * the free-text atoms of the item search to the accounts' preferences; none leaves them unbound. */
-final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, retrieval: PostgresRetrieval, indexing: Option[IndexingPolicy]) extends HaystackStorage with StoreExport {
+final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, retrieval: PostgresRetrieval, indexing: Option[IndexingPolicy])
+    extends HaystackStorage with StoreExport with StoreRetirement {
   private def units(transactions: JdbcDatabase): RetrievalStore = retrieval.units(new RetrievalTransactions {
     def transaction[A](run: Connection => A): IO[A] = transactions.transaction(run)
   })
@@ -46,6 +47,11 @@ final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, re
   /** One transaction of `database` that only reads, at one snapshot, for as long as `work` runs ([[PostgresExport]]):
     * it holds one connection of the pool and changes nothing, neither a row nor the layout. */
   def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] = PostgresExport.open(database, bounds, items.decodeOutcome)(work)
+  /** The retirement is one row of the schema's ledger, which every build's `migrate` reads first and refuses
+    * ([[Migrations]]): written and removed in a transaction of its own under the schema lock. */
+  def standing: IO[StoreStanding] = Migrations.standing(database)
+  def retire(retirement: Retirement): IO[Unit] = Migrations.retire(database, retirement)
+  def restore(retirement: Retirement): IO[Unit] = Migrations.restore(database, retirement)
 }
 object PostgresStorage {
   /** The storage as a server opens it: the account-controlled index of Haystack's namespace in the shared retrieval

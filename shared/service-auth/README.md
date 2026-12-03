@@ -47,6 +47,7 @@ contract suite that runs on all three ("Verification").
 | `IdentityHistory` | Whether the service still holds an identity under a name, read in the caller's transaction |
 | `IndexingPreferences` | One preference per service and exact account id. After `lock(owner)` no change that another unit of work makes to that preference takes effect before this unit ends: of two units that lock one owner, one takes effect after the other, or one fails with the store's `conflict-with-writer`. `epoch` never falls and advances exactly when a change turns effective indexing on or off. An id that UTF-8 cannot encode is `invalid` |
 | `ImperativeTransactions`, `IndexingAccountTransactions` | One unit of work per call, committed whatever `work` returns (a rejection is a value and may carry a failure counter), rolled back when it throws; the second gives the account core and the indexing preferences the same unit. No call is known to only read before it runs: an operation that answers a read may still exclude the other units of its owner or of the directory and delete expired enrollments, and one that is refused early does neither. A failure of the store itself is as `AccountStorage` states |
+| `AccountEffects` | What a service changes beside the account rows, told inside the unit of the change and taking effect with it or not at all: `installing`, `sessionEnded` ("The operations and the hook of a service that keeps its own credential boundary") |
 | `AccountRepository`, `ImperativeUserRepository` (`private[auth]`) | The rows beneath the module's own logic (`Accounts`, `ImperativeAccounts`), in the caller's transaction, with the keys that are unique and the refusals that are faults; `lockDirectory` and `lockOwner` exclude as `lockOwners` does, by their effect; a backend implements them inside the package (`ponygirls.auth.clickhouse` does, in a module of its own) |
 
 `PasswordHasher` and `DeclarativeLogin` are ports too, of a derivation's cost and of the service's declared login, not of
@@ -300,13 +301,88 @@ no default: a service states every rule, or the standard value.
 - **The limit over both kinds.** An owner holds at most 100 tokens that are not revoked, issued and managed together:
   an issue beyond it is `invalid`.
 
-Not built here (the next slice of the design, L2): the installation's managed part, which writes, rotates and removes
-managed rows, and its sweep of sessions past their end; `AccountEffects`; `lockOwners`, `pin`, `endSession`, `live`
-and `grant` on the storage's views (`grant` is the read of a bearer with its scopes and `managed`: today the row a
-bearer is read from holds them, and `AccountCredential` carries neither); the library's sessions as a public object
-on every store; in-memory rows in a caller's unit. Until then a managed row and a session's end reach a store only by
-a migration or by the rows' own calls, which is how the contract stores them. `DeclarativeAccountService` is built on
-the standard rules: its refusal of a bearer's secret as a password looks up canonical values only.
+`DeclarativeAccountService` is built on the standard rules: its refusal of a bearer's secret as a password looks up
+canonical values only.
+
+## The operations and the hook of a service that keeps its own credential boundary
+
+For a service that runs the units of work itself, keeps rows of its own beside the account rows and puts sessions of
+its own between the imperative core and the library's (Chronicle will; the design's sections 2.5 to 2.9, slice L2).
+The three services on the shared tables use none of it: under the standard rules, with no managed tokens and with
+`AccountEffects.none`, every entry point they call sends the statements it sent before (`PostgresAccountSuite` holds
+`install` against `installDeclared` with `reconcile`, statement for statement).
+
+**Where a service's unit reaches the library.** PostgreSQL: on the service's connection, `AccountSql.under(rules,
+effects)` (every operation below takes the connection), `new SharedAccountSessions(c, ownerKey, directory, rules,
+effects)` and `ImperativeAccountSql.accounts(c, ..., sessions, history, ...)`; `SharedAccountStorage` takes
+`effects: Connection => AccountEffects` for its own units. In memory: `MemoryAccountRows`, the facade for in-memory
+rows in a caller's unit (`unit`, `store(history, rules, effects)`, `reads(rules)`), which `MemoryAccountStorage` is
+over; the caller keeps one unit at a time under its own lock. ClickHouse: `ClickHouseAccounts.writing(view, clock,
+history, rules, effects)(work)` and `reading`, over the view of a unit the service runs. In memory and on ClickHouse
+the operations are the members of `AccountStore` and `AccountReads` below; each has a body that refuses
+(`UnsupportedOperationException`), so that a view that wraps a store keeps compiling: a view that states nothing of
+an operation does not have it, and one that should must pass the call on. Every store of the library states each.
+
+| Operation | Port sentence | PostgreSQL | In memory | ClickHouse |
+|---|---|---|---|---|
+| `AccountEffects` (`installing`, `sessionEnded`) | Every effect is called inside the unit of the change it belongs to and takes effect with it or not at all: what one throws ends the unit, and nothing of the unit exists. `installing` once in every installation that is not refused, after the owners' exclusion and the refusals and before the first write, also by an installation that changes nothing. `sessionEnded(owner, sessionId)` once for each session a unit removes, whichever operation removes it: `logout`, `endSession`, a sign-in that replaces the presented session, `revokeSessions` (also when the core asks it of the library's sessions behind a service's), an installation, its sweep; and by no unit that removed nothing (below) | on the unit's connection | under the caller's lock | on the thread of the unit's work |
+| `AccountStore.lockOwners` | the owners' exclusion of the lock order (`AccountSessions.lockOwners`), for a unit that will call an operation that takes an owner's exclusion after it has taken a credential's: it takes the owners' first, once | advisory locks, declarative owners sorted, then imperative | nothing to take | nothing to take |
+| `AccountStore.pin(users, credential)` | takes the credential's own exclusion and answers whether the credential is live; while the unit lasts no other unit ends that credential: of two units that pin or end one credential, one takes effect after the other, or one fails `conflict-with-writer`. It excludes no other credential and no other unit of the owner | a lock on the credential's row, `FOR UPDATE` on a session and `FOR SHARE` on a token; every removal of a session and every revocation, rewrite or removal of a token writes that row and waits for it | one unit at a time | nothing to take; of two units that write, the one that commits second is refused |
+| `AccountStore.endSession(users, session)` | a sign-out by the credential under the session's pin alone: it pins, judges and removes. A bearer's credential is `forbidden`, a session that is not live `unauthorized`. It neither takes the owner's exclusion nor waits for a unit that holds it | the row lock and the `DELETE` | as `pin` | as `pin` |
+| `AccountReads.live(users, credential)` | whether the credential is live, judged by its kind: one read of the one row, and the owner's fingerprint where the rules ask it | | | |
+| `AccountReads.grant` (by the secret, by the credential) | a bearer's credential with its token's scopes, in their order, and whether configuration manages it (`AccountGrant`): the row `bearer` reads, and no further read | | | |
+| `AccountStore.install(imperative, declared, users, managed)` | `installDeclared`, with the tokens that configuration manages (`None`: the service manages none in the store, and no token is read or written for it) and, under `AccountInstallation.Sweeping`, whether the imperative accounts are on | | | |
+| `AccountStore.sessions(directory)` | the library's own sessions of the unit, as an object to pass calls on to; also the library's part of the identity history | `SharedAccountSessions` | the rows' | the rows' |
+| `AccountStore.imperativeOver(...)` | the imperative core over the sessions and the history a service gives | `ImperativeAccountSql.accounts` | | |
+
+**The installation's managed part.** A managed token is a row of the token store marked `managed`
+(`ManagedToken`: id, owner, the digest of its secret, name, scopes). Under the directory's exclusion and, in the
+installation's one call of the lock order, the exclusion of every owner whose rows it writes, an installation refuses
+`config`, each judged on the rows as the unit finds them and before it writes anything: a listed id that a row of
+another owner holds, managed or issued; a listed id that an issued token holds; a listed digest that a row of another
+id holds, issued or managed, a row that the same installation would remove or write again included (a secret moved
+between two configured ids takes two installations); two of the list with one id or one digest; an owner whose issued
+tokens that are not revoked and listed tokens together exceed 100. A listed token that no row can hold (an empty id
+or owner, U+0000 in a text, a digest that is not 64 lower-case hexadecimal digits, a list of scopes that is not one)
+is refused before anything is read. Then each token of the list is added, or its row written again with its digest,
+name and scopes (`AccountRepository.updateToken`, which names neither the owner nor the creation time: a rotation
+keeps both), and is active; a managed token that the list no longer has is removed; issued tokens stay. A name is
+kept as the list gives it. A listed token whose row is as the list has it is not written and its owner not held:
+an installation that finds nothing to change reads the tokens once and takes no owner's exclusion.
+
+**The sweeping installation** (`AccountRules.installation = Sweeping`; the standard is `Scoped`). Besides the
+standard installation it ends every stored session that is not live under the merged directory: the declared users
+being installed and, while the imperative accounts are on, the active imperative accounts. With the accounts off no
+imperative account is in the directory and their sessions end; with them on, the session of an active imperative
+account stays. It reads the sessions once under the directory's exclusion; the owners of those not live join the
+installation's one call of the lock order (after the declared scope, as imperative owners are), and the sessions are
+read again and judged under it, the fingerprints from what the installation holds and the store's clock asked once.
+So a session is ended only under its owner's exclusion. Not covered, and the service's to gate by state the
+installing unit writes: a session that a unit of another owner makes after the first reading for an owner the
+installing process does not have of standing. An installation that is not given whether the accounts are on
+(`installDeclared`, `AccountSql.reconcile`, `DeclaredInstallation.Reconciled`) is refused `config` under this rule;
+the storages' `checked` installations are given it by the snapshot.
+
+**A session's end is told by the unit that removed it, and by no other.** Every removal of a session asks the store
+whether it removed a row (`AccountRepository.deleteSession`), and tells `sessionEnded` only then. It matters on
+PostgreSQL alone, and through `endSession` alone: every other remover reads the session by a plain read under its
+owner's exclusion, and a sign-out by the credential takes no owner's exclusion, so it can end the session between
+another unit's read of it and that unit's `DELETE`, or hold the row while that `DELETE` waits. The `DELETE` then
+removes no row (the answer is the count of that same statement: none is added), the unit tells nothing, and it
+answers what it answered before: a sign-out by the secret succeeds (the session it was given is ended), a sign-in
+answers the presented session as `replaced` (it was live when the unit judged it, and is ended; another unit removed
+it), a revocation, an installation and a sweep answer nothing. The account plane calls no `endSession`, so none of
+its units meets this. In memory a unit reads no row that an earlier unit removed. On ClickHouse the unit's own
+reading is the truth: a unit that removed a session which another unit removed first tells its service inside a unit
+that then loses its commit (`conflict-with-writer`), and nothing of it exists, what the effect wrote through the
+unit's view included (`AccountRaceSuite`, `ClickHouseAccountRaceSuite`; `AccountOperationsContract` holds each
+remover on every store over rows that lose a session between the read and the removal).
+
+**Not built.** An effect for a change of an indexing preference (the design's 9.2 names it for a store without
+triggers; the design of Chronicle on the engine has the unit that changes a preference entered through Chronicle's
+own bridge and decides no member): `AccountEffects` can gain a member with an empty body. A mapping of owner keys in
+`MemoryAccountRows` and on ClickHouse (owner keys are the user ids there, as in `SharedAccountStorage`).
+`DeclarativeAccountService` and the account plane call none of these operations.
 
 ## Export and import of the rows (a store's migration)
 

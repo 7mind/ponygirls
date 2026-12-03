@@ -143,7 +143,7 @@ final class GenerationLineageTest extends munit.FunSuite {
       val vectors=if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,vector))
       encode(Result.ArchiveSearch(f.index.sourceSearch(owner,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadBudget.unrestricted)))
     }
-    searches++filtered++archive++List(encode(Result.Facets(f.search.facets(owner,emptyFilter))),encode(Result.Facets(FacetsResult(Nil,Nil,f.search.tags(owner,TagSearchQuery("t-",emptyFilter,None,100))))))
+    searches++filtered++archive++List(encode(Result.Facets(f.search.facets(owner,emptyFilter))),encode(Result.Facets(FacetsResult(Nil,Nil,f.search.tags(owner,TagSearchQuery("t-",emptyFilter,None,100,SessionScope.none))))))
   }
   private def hits(f: Fixture,text: String,mode: SearchMode,tags: List[String]=Nil): List[(UUID,ContentView,String)] =
     f.search.search("a",SearchQuery(text,mode,emptyFilter.copy(tags=tags),10,0),Option.when(mode!=SearchMode.Lexical)(vector)).hits.map(hit => (hit.session.id,hit.session.view,hit.chunks.head.summary))

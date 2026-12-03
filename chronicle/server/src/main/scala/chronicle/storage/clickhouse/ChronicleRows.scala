@@ -1,9 +1,11 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{IndexProfile, OwnerTarget, StorageFailure, StorageFailureClass}
+import chronicle.{IndexProfile, OwnerTarget, ReadBudget, StorageFailure, StorageFailureClass, Wire}
+import chronicle.api.{IndexingFailureStage, IngestReceipt, IngestRequest, JobInfo, JobState}
 import io.circe.{Json, JsonObject}
 import io.circe.parser.parse
-import ponygirls.clickhouse.{Columns, Row}
+import java.util.UUID
+import ponygirls.clickhouse.{Columns, Row, WriteView}
 
 /** A stored row that this code cannot read is a broken invariant of the store, never a default: a storage failure of
   * the class `Fault`, whose state names the kind. */
@@ -16,14 +18,29 @@ private[clickhouse] object Stored {
     def whole(kind: Kind, name: String): Long = fields(name).flatMap(_.asNumber).flatMap(_.toLong).getOrElse(broken(kind))
     def json(kind: Kind, name: String): Json = fields(name).getOrElse(broken(kind))
   }
+  extension (fields: JsonObject) {
+    def id(kind: Kind, name: String): UUID = Stored.id(kind, fields.text(kind, name))
+    /** A member that is a text or `null`. */
+    def maybeText(kind: Kind, name: String): Option[String] = fields(name).filterNot(_.isNull).map(_.asString.getOrElse(broken(kind)))
+    def maybeWhole(kind: Kind, name: String): Option[Long] = fields(name).filterNot(_.isNull).map(_.asNumber.flatMap(_.toLong).getOrElse(broken(kind)))
+    def number(kind: Kind, name: String): Int = { val value = fields.whole(kind, name); if (value.isValidInt) value.toInt else broken(kind) }
+  }
   /** The one component of a key of a kind whose key is one text. */
   def text(kind: Kind, key: String): String = try Keys.textOf(key) catch { case _: IllegalArgumentException => broken(kind) }
+  def id(kind: Kind, text: String): UUID = try { val id = UUID.fromString(text); if (id.toString == text) id else broken(kind) } catch { case _: IllegalArgumentException => broken(kind) }
+  /** The components of a key of `kind`, as the key holds them: as many as the kind's parts. */
+  def parts(kind: Kind, key: String): Vector[String] = { val parts = key.split(Keys.Separator, -1).toVector; if (parts.size == kind.parts.size) parts else broken(kind) }
+  /** The number of a key's component of `digits` digits, which holds an `Int`: only as [[Keys.number]] writes it. */
+  def number(kind: Kind, text: String, digits: Int): Int = text.toLongOption.filter(value => value >= 0 && value.isValidInt && Keys.number(value, digits) == text).fold(broken(kind))(_.toInt)
+  def maybe(value: Option[String]): Json = value.fold(Json.Null)(Json.fromString)
 }
 
 /** How the rows of one kind are written and read: `row` is the row of a value and `value` the value of a stored row,
   * so that `value(row(a)) == a`. A body is one line of JSON with its fields in a fixed order, so equal values have
   * equal rows and a unit can tell an unchanged row by comparing; the typed columns repeat what a statement of the
-  * adapter filters or orders by, and are never read back in place of the body where the body holds the value. */
+  * adapter filters or orders by, and are never read back in place of the body where the body holds the value, but by
+  * a statement that must not fetch the body: a revision's, which holds megabytes ([[RevRow.extent]],
+  * `Reads.described`). */
 private[clickhouse] trait RowCodec[A] {
   def kind: Kind
   def row(value: A): Row
@@ -100,5 +117,267 @@ private[clickhouse] object ProfileRow {
   def same(row: Row, profile: IndexProfile): Boolean = {
     val body = fields(kind, row.body)
     body.text(kind, "space") == profile.embedding.id && body.text(kind, "policy") == profile.policy.toString && body.json(kind, "descriptor") == profile.descriptor
+  }
+}
+
+/** The engine's measure of a row, in an answer of several reads and in a block: 512 bytes and the row's text in UTF-8,
+  * 16 bytes more for each item of an array (`shared/clickhouse-runtime`: `ReadLimits`, `UnitLimits.bytes`). The engine
+  * answers a row that measures at most a sixth of its answer bound whatever the row's characters; its own function is
+  * private to it, so the rule is stated again here, and `ClickHouseIngestTest` holds the two equal on a refused read. */
+private[clickhouse] object Measure {
+  private def utf8(text: String): Long = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong
+  def of(row: Row): Long = 512L + utf8(row.kind) + utf8(row.key) + utf8(row.body) + utf8(row.columns.s1) + utf8(row.columns.s2) + (row.columns.a1 ++ row.columns.a2).map(item => utf8(item) + 16L).sum
+  /** The bytes of `text` as a string of a JSON line that the engine writes (circe's compact form): a quote and a
+    * backslash two, a control character with a short escape two and any other, U+007F to U+009F among them, six;
+    * every other character its UTF-8 bytes; and the two quotes around it. */
+  def json(text: String): Long = {
+    var (bytes, index) = (2L, 0)
+    while (index < text.length) {
+      val char = text.charAt(index)
+      bytes += (char match {
+        case '"' | '\\' | '\b' | '\f' | '\n' | '\r' | '\t' => 2L
+        case control if Character.isISOControl(control) => 6L
+        case ascii if ascii < 0x80 => 1L
+        case two if two < 0x800 => 2L
+        case surrogate if Character.isHighSurrogate(surrogate) => index += 1; 4L
+        case _ => 3L
+      })
+      index += 1
+    }
+    bytes
+  }
+}
+
+/** A source as the store keeps it ([[ChronicleKinds.Src]]): its owner, the digest of its source key, its head revision
+  * and the epoch that revision is in, its published generation (none before a publication, slice A3) and whether it
+  * was purged. Written with its first revision and at every head switch. */
+private[clickhouse] final case class StoredSource(id: UUID, owner: String, key: String, head: Int, epoch: UUID, published: Option[UUID], tombstone: Boolean)
+private[clickhouse] object SrcRow extends RowCodec[StoredSource] {
+  import Stored.*
+  val kind: Kind = ChronicleKinds.Src
+  def row(source: StoredSource): Row = Row(kind.name, kind.key(source.id), Json.obj("owner" -> Json.fromString(source.owner), "key" -> Json.fromString(source.key),
+    "head" -> Json.fromInt(source.head), "epoch" -> Json.fromString(source.epoch.toString), "published" -> maybe(source.published.map(_.toString)),
+    "tombstone" -> Json.fromBoolean(source.tombstone)).noSpaces, Columns.empty.copy(s1 = source.owner, n1 = source.head.toLong))
+  def value(row: Row): StoredSource = {
+    val body = fields(kind, row.body)
+    StoredSource(id(kind, row.key), body.text(kind, "owner"), body.text(kind, "key"), body.number(kind, "head"), body.id(kind, "epoch"),
+      body.maybeText(kind, "published").map(id(kind, _)), body.flag(kind, "tombstone"))
+  }
+}
+
+/** Which source an owner's source key names ([[ChronicleKinds.Source]]): the body is the key of the source's row. One
+  * for each source, put with its first revision and never again. */
+private[clickhouse] object SourceRow {
+  val kind: Kind = ChronicleKinds.Source
+  def key(owner: String, digest: String): String = kind.key(owner, digest)
+  def row(owner: String, digest: String, source: UUID): Row = Row(kind.name, key(owner, digest), SrcRow.kind.key(source), Columns.empty)
+  def source(row: Row): UUID = Stored.id(kind, row.body)
+}
+
+/** What a read of a revision's content needs of the revision, and no more: the epoch its content is in, how many of
+  * the epoch's segments it holds, the first that many, and its count of messages. The typed columns of the revision's
+  * row hold it ([[RevRow.extent]]), so that a read which pages or locates a revision's messages asks for it without
+  * the row's body, which holds the envelope. */
+private[clickhouse] final case class RevisionExtent(source: UUID, epoch: UUID, segments: Int, messages: Int)
+/** A raw file of a revision: its path, the digest the request gave for it and its UTF-8 bytes. */
+private[clickhouse] final case class StoredFile(path: String, sha256: String, bytes: Long)
+/** A revision as the store keeps it ([[ChronicleKinds.Rev]]). Put once, by the unit that makes it the head, and never
+  * again: a revision is immutable.
+  *
+  * @param binding the id of the revision's binding to a claim (`RevisionBinding`)
+  * @param epoch the epoch the revision's content is in, and `segments` how many of the epoch's segments it holds: the
+  *              first that many, by their numbers. A revision that appended nothing holds what its predecessor holds
+  * @param messages its count of messages; `records` of raw records; `messageBytes` the UTF-8 bytes of its stored message
+  *                 values; `fragments` the bound of its texts' fragments (`EpochWriter.fragmentTextBytes`)
+  * @param files its raw files in the request's order
+  * @param chain its message chain (`MessageChain`), in hexadecimal
+  * @param rawState the SHA-256 state after its one raw file (`ResumableSha256.state`), in hexadecimal, of a revision
+  *                 that a later one may extend: one file that is empty or ends with a line break. None for any other
+  * @param messageTime the latest time of its messages
+  * @param described what the members `metadata`, `source`, `completion` and `redacted` of its description cost a read
+  *                  ([[RevRow.described]])
+  * @param envelope the request as it is stored, without messages and files */
+private[clickhouse] final case class StoredRevision(source: UUID, revision: Int, binding: UUID, epoch: UUID, segments: Int, messages: Int, records: Int, messageBytes: Long,
+  fragments: Long, files: List[StoredFile], chain: String, rawState: Option[String], messageTime: Option[String], described: Long, envelope: Json) {
+  /** Where the revision's content is and how much of it there is: what its row's typed columns hold. */
+  def extent: RevisionExtent = RevisionExtent(source, epoch, segments, messages)
+  /** The envelope as a request without messages and files. */
+  def request: IngestRequest = Wire.decode(IngestRequest.codecJson, envelope.deepMerge(Json.obj("messages" -> Json.arr(), "files" -> Json.arr())))
+}
+private[clickhouse] object RevRow extends RowCodec[StoredRevision] {
+  import Stored.*
+  val kind: Kind = ChronicleKinds.Rev
+  private val nothing = new UUID(0L, 0L)
+  /** A revision of the request `snapshot` (as it is stored) whose row is as long as the row of any revision of that
+    * request can be: every fact that the request does not fix (counts, sizes, the digest state, the latest time) at
+    * the longest text its type has. So a request is decided by its row's size before anything is staged for it. */
+  def largest(snapshot: IngestRequest): StoredRevision = StoredRevision(nothing, Int.MaxValue, nothing, nothing, Int.MaxValue, Int.MaxValue, Int.MaxValue, Long.MaxValue, Long.MaxValue,
+    snapshot.files.map(file => StoredFile(file.path, file.sha256, Long.MaxValue)), "f" * 64, Some("f" * 256), Some(java.time.Instant.MAX.toString), Long.MaxValue,
+    Wire.parse(chronicle.EpochWriter.envelope(snapshot)))
+  /** What the four members of a description that are the revision's own cost together, as an object of the four
+    * (`ReadBudget.bytes`): stored, so that a read charges a description before it fetches the envelope. */
+  def described(request: IngestRequest): Long = ReadBudget.bytes(Json.obj("metadata" -> Wire.encode(chronicle.api.Metadata.codecJson, request.metadata),
+    "source" -> Wire.encode(chronicle.api.SourceIdentity.codecJson, request.source), "completion" -> Json.fromString(request.completion.toString),
+    "redacted" -> Json.fromBoolean(request.redacted)))
+  /** What the description row of the port costs (`SessionReads.readSession`): the four stored members and the three of
+    * the source, `owner`, `revision` (the head) and `indexed`. An object's cost is two braces, its members and a
+    * separator of two bytes between each two of them; the two objects' second pair of braces is the one separator
+    * that joining their members adds, so the cost of the row is the sum of the two. */
+  def description(described: Long, owner: String, head: Int, indexed: Option[Int]): Long =
+    described + ReadBudget.bytes(Json.obj("owner" -> Json.fromString(owner), "revision" -> Json.fromInt(head), "indexed" -> indexed.fold(Json.Null)(Json.fromInt)))
+  def key(source: UUID, revision: Int): String = kind.key(source, revision)
+  def row(value: StoredRevision): Row = Row(kind.name, key(value.source, value.revision), Json.obj(
+    "binding" -> Json.fromString(value.binding.toString), "epoch" -> Json.fromString(value.epoch.toString), "segments" -> Json.fromInt(value.segments),
+    "messages" -> Json.fromInt(value.messages), "records" -> Json.fromInt(value.records), "messageBytes" -> Json.fromLong(value.messageBytes),
+    "fragments" -> Json.fromLong(value.fragments),
+    "files" -> Json.fromValues(value.files.map(file => Json.obj("path" -> Json.fromString(file.path), "sha256" -> Json.fromString(file.sha256), "bytes" -> Json.fromLong(file.bytes)))),
+    "chain" -> Json.fromString(value.chain), "rawState" -> maybe(value.rawState), "messageTime" -> maybe(value.messageTime), "described" -> Json.fromLong(value.described),
+    "envelope" -> value.envelope).noSpaces, Columns.empty.copy(s1 = value.epoch.toString, s2 = value.segments.toString, n1 = value.messages.toLong, n2 = value.described))
+  /** The extent of the revision whose row is under `key`, from the row's typed columns as a statement answered them:
+    * `s1` the epoch, `s2` the count of segments in digits, `n1` the count of messages, as [[row]] wrote them. A row
+    * that holds anything else there is a broken row: one of the layout before this one has no count of segments. */
+  def extent(key: String, epoch: String, segments: String, messages: Long): RevisionExtent = {
+    val held = segments.toIntOption.filter(count => count >= 0 && count.toString == segments).getOrElse(broken(kind))
+    if (messages < 0 || !messages.isValidInt) broken(kind)
+    RevisionExtent(id(kind, parts(kind, key)(0)), id(kind, epoch), held, messages.toInt)
+  }
+  def value(row: Row): StoredRevision = {
+    val key = parts(kind, row.key)
+    val body = fields(kind, row.body)
+    val files = body.json(kind, "files").asArray.getOrElse(broken(kind)).toList.map { file =>
+      val of = file.asObject.getOrElse(broken(kind))
+      StoredFile(of.text(kind, "path"), of.text(kind, "sha256"), of.whole(kind, "bytes"))
+    }
+    StoredRevision(id(kind, key(0)), number(kind, key(1), 10), body.id(kind, "binding"), body.id(kind, "epoch"), body.number(kind, "segments"), body.number(kind, "messages"),
+      body.number(kind, "records"), body.whole(kind, "messageBytes"), body.whole(kind, "fragments"), files, body.text(kind, "chain"), body.maybeText(kind, "rawState"),
+      body.maybeText(kind, "messageTime"), body.whole(kind, "described"), body.json(kind, "envelope"))
+  }
+}
+
+/** The bytes of one raw file that a segment holds: from `offset` of the file, `bytes` of them. */
+private[clickhouse] final case class RawRange(file: Int, offset: Long, bytes: Long)
+/** One step of an epoch's growth ([[ChronicleKinds.Seg]]): the messages from position `first` on, the bytes of the raw
+  * files in `raw`, the records from `firstRecord` on, and `fragments` fragments of its messages' folds. `stages`: the
+  * stages of its rows in the tables of [[ChronicleTables.SegmentTables]], in their order, the empty text for a table it
+  * staged no row of. Put once, in the block of the revision that brought it. */
+private[clickhouse] final case class StoredSegment(source: UUID, epoch: UUID, number: Int, first: Int, messages: Int, raw: List[RawRange], firstRecord: Int, records: Int,
+  fragments: Int, stages: Vector[String])
+private[clickhouse] object SegRow extends RowCodec[StoredSegment] {
+  import Stored.*
+  val kind: Kind = ChronicleKinds.Seg
+  def row(value: StoredSegment): Row = {
+    require(value.stages.size == ChronicleTables.SegmentTables.size, "a segment names a stage for each of its tables")
+    Row(kind.name, kind.key(value.source, value.epoch, value.number), Json.obj(
+      "raw" -> Json.fromValues(value.raw.map(range => Json.arr(Json.fromInt(range.file), Json.fromLong(range.offset), Json.fromLong(range.bytes)))),
+      "firstRecord" -> Json.fromInt(value.firstRecord), "records" -> Json.fromInt(value.records), "fragments" -> Json.fromInt(value.fragments)).noSpaces,
+      Columns.empty.copy(n1 = value.first.toLong, n2 = value.messages.toLong, a1 = value.stages))
+  }
+  def value(row: Row): StoredSegment = {
+    val key = parts(kind, row.key)
+    val body = fields(kind, row.body)
+    val raw = body.json(kind, "raw").as[List[(Int, Long, Long)]].getOrElse(broken(kind)).map(RawRange.apply.tupled)
+    if (!row.columns.n1.isValidInt || !row.columns.n2.isValidInt || row.columns.a1.size != ChronicleTables.SegmentTables.size) broken(kind)
+    StoredSegment(id(kind, key(0)), id(kind, key(1)), number(kind, key(2), 10), row.columns.n1.toInt, row.columns.n2.toInt, raw, body.number(kind, "firstRecord"), body.number(kind, "records"),
+      body.number(kind, "fragments"), row.columns.a1)
+  }
+}
+
+/** What the archive index is to list of a source ([[ChronicleKinds.SrcBy]]), as far as slice A1 keeps it: the head
+  * revision, its count of messages, its latest time, and the stage of the fragments of the head's metadata values (the
+  * empty text where they have none). Written at every head switch. */
+private[clickhouse] final case class HeadDescription(owner: String, source: UUID, revision: Int, messages: Int, last: Option[String], metadataStage: String)
+private[clickhouse] object SrcByRow extends RowCodec[HeadDescription] {
+  import Stored.*
+  val kind: Kind = ChronicleKinds.SrcBy
+  def row(value: HeadDescription): Row = Row(kind.name, kind.key(value.owner, value.source), Json.obj("revision" -> Json.fromInt(value.revision),
+    "messages" -> Json.fromInt(value.messages), "last" -> maybe(value.last)).noSpaces, Columns.empty.copy(s1 = value.metadataStage, n1 = value.revision.toLong))
+  def value(row: Row): HeadDescription = {
+    val key = parts(kind, row.key)
+    val body = fields(kind, row.body)
+    HeadDescription(text(kind, key(0)), id(kind, key(1)), body.number(kind, "revision"), body.number(kind, "messages"), body.maybeText(kind, "last"), row.columns.s1)
+  }
+}
+
+/** The receipt of an ingest under its request id ([[ChronicleKinds.Receipt]]), with the digest of the request it was
+  * given for. Put once, in the block of the revision. */
+private[clickhouse] object ReceiptRow {
+  import Stored.*
+  val kind: Kind = ChronicleKinds.Receipt
+  def key(source: UUID, request: UUID): String = kind.key(source, request)
+  def row(digest: String, receipt: IngestReceipt): Row = Row(kind.name, key(receipt.sessionId, receipt.requestId),
+    Json.obj("digest" -> Json.fromString(digest), "receipt" -> Wire.encode(IngestReceipt.codecJson, receipt)).noSpaces, Columns.empty)
+  /** The digest and the receipt. */
+  def value(row: Row): (String, IngestReceipt) = {
+    val body = fields(kind, row.body)
+    body.text(kind, "digest") -> IngestReceipt.codecJson.decode(Wire.ctx, body.json(kind, "receipt")).getOrElse(broken(kind))
+  }
+}
+
+/** A job as the store keeps it ([[ChronicleKinds.Job]]). Slice A1 writes a job as an ingest leaves it: Queued when its
+  * revision became the head, and ended superseded when a newer one did. What a claim, a renewal and a failure's record
+  * make of it is A2's.
+  *
+  * @param until the end of its lease while Running and of its hold while Queued, on the store's clock in milliseconds
+  * @param failureStage the stage recorded with its last failure
+  * @param waitingSince since when it waits, and `bulk` its class (`JobClaims`)
+  * @param consecutive its failures in a row without progress */
+private[clickhouse] final case class StoredJob(id: UUID, source: UUID, owner: String, revision: Int, profile: String, state: JobState, fence: Long, run: UUID, attempts: Int,
+  until: Option[Long], error: Option[String], failureStage: Option[String], completed: Int, total: Option[Int], indexingEpoch: Long, targetEpoch: Long, waitingSince: Long,
+  bulk: Boolean, consecutive: Int) {
+  def unfinished: Boolean = state == JobState.Queued || state == JobState.Running
+  /** The job as a status page shows a job that is kept as it is shown. */
+  def info: JobInfo = JobInfo(id, source, revision, state, attempts, error, completed, total, failureStage.map(stage => IndexingFailureStage.parse(stage).getOrElse(Stored.broken(JobRows.kind))))
+}
+/** The rows of a job: [[ChronicleKinds.Job]] by its id, the same body under its owner ([[ChronicleKinds.JobBy]]) and
+  * under its source ([[ChronicleKinds.JobSrc]]), the row that says which job a source's revision has for a profile
+  * ([[ChronicleKinds.JobKey]]) and, while it is unfinished, the row a claim selects by ([[ChronicleKinds.JobQ]]). Every
+  * unit that changes a job writes them here, so that they never differ. */
+private[clickhouse] object JobRows {
+  import Stored.*
+  val kind: Kind = ChronicleKinds.Job
+  /** The states as `n1` holds them. */
+  def state(of: JobState): Long = of match { case JobState.Queued => 0L; case JobState.Running => 1L; case JobState.Failed => 2L; case JobState.Complete => 3L }
+  private def whole(value: Option[Int]): Json = value.fold(Json.Null)(Json.fromInt)
+  /** What a job's row costs a status page (`SessionReads.statuses`), of the job as it is kept. */
+  def cost(job: StoredJob): Long = ReadBudget.bytes(Json.obj("id" -> Json.fromString(job.id.toString), "session_id" -> Json.fromString(job.source.toString),
+    "revision" -> Json.fromInt(job.revision), "state" -> Json.fromString(job.state.toString), "attempts" -> Json.fromInt(job.attempts), "error" -> maybe(job.error),
+    "failure_stage" -> maybe(job.failureStage), "completed_windows" -> Json.fromInt(job.completed), "total_windows" -> whole(job.total)))
+  def body(job: StoredJob): String = Json.obj("id" -> Json.fromString(job.id.toString), "source" -> Json.fromString(job.source.toString), "owner" -> Json.fromString(job.owner),
+    "revision" -> Json.fromInt(job.revision), "profile" -> Json.fromString(job.profile), "state" -> Json.fromString(job.state.toString), "fence" -> Json.fromLong(job.fence),
+    "run" -> Json.fromString(job.run.toString), "attempts" -> Json.fromInt(job.attempts), "until" -> job.until.fold(Json.Null)(Json.fromLong), "error" -> maybe(job.error),
+    "failureStage" -> maybe(job.failureStage), "completed" -> Json.fromInt(job.completed), "total" -> whole(job.total), "indexingEpoch" -> Json.fromLong(job.indexingEpoch),
+    "targetEpoch" -> Json.fromLong(job.targetEpoch), "waitingSince" -> Json.fromLong(job.waitingSince), "bulk" -> Json.fromBoolean(job.bulk),
+    "consecutive" -> Json.fromInt(job.consecutive)).noSpaces
+  /** The job of a body that [[body]] wrote, whichever of the three kinds holds it. */
+  def value(of: Kind, text: String): StoredJob = {
+    val body = fields(of, text)
+    StoredJob(body.id(of, "id"), body.id(of, "source"), body.text(of, "owner"), body.number(of, "revision"), body.text(of, "profile"),
+      JobState.parse(body.text(of, "state")).getOrElse(broken(of)), body.whole(of, "fence"), body.id(of, "run"), body.number(of, "attempts"), body.maybeWhole(of, "until"),
+      body.maybeText(of, "error"), body.maybeText(of, "failureStage"), body.number(of, "completed"), body.maybeWhole(of, "total").map(total => if (total.isValidInt) total.toInt else broken(of)),
+      body.whole(of, "indexingEpoch"), body.whole(of, "targetEpoch"), body.whole(of, "waitingSince"), body.flag(of, "bulk"), body.number(of, "consecutive"))
+  }
+  private val micros = 1000L
+  def rows(job: StoredJob): List[Row] = {
+    val text = body(job)
+    List(Row(kind.name, kind.key(job.id), text, Columns.empty.copy(s1 = job.owner, s2 = job.source.toString, t1 = job.until.fold(0L)(_ * micros))),
+      Row(ChronicleKinds.JobBy.name, ChronicleKinds.JobBy.key(job.owner, job.id), text, Columns.empty.copy(n1 = state(job.state), n2 = cost(job))),
+      Row(ChronicleKinds.JobSrc.name, ChronicleKinds.JobSrc.key(job.source, job.id), text, Columns.empty.copy(n1 = state(job.state))))
+  }
+  /** The row a claim selects by, of an unfinished job: its owner and profile, its state, its revision, when it is due
+    * (0: at once) and its class with the time it waits since. */
+  def queue(job: StoredJob): Row = Row(ChronicleKinds.JobQ.name, ChronicleKinds.JobQ.key(job.id), "", Columns.empty.copy(s1 = job.owner, s2 = job.profile, n1 = state(job.state),
+    n2 = job.revision.toLong, t1 = job.until.fold(0L)(_ * micros), a1 = Vector(if (job.bulk) "bulk" else "fresh", job.waitingSince.toString)))
+  /** A job that a head switch queues: every row of it. */
+  def queued(view: WriteView, job: StoredJob): Unit = {
+    require(job.unfinished, "a queued job is unfinished")
+    view.put(Row(ChronicleKinds.JobKey.name, ChronicleKinds.JobKey.key(job.source, job.revision, job.profile), kind.key(job.id), Columns.empty))
+    rows(job).foreach(view.put)
+    view.put(queue(job))
+  }
+  /** A job that was unfinished and has ended as `job` says: its three rows written, the queue's row deleted. */
+  def ended(view: WriteView, job: StoredJob): Unit = {
+    require(!job.unfinished, "an ended job is Failed or Complete")
+    rows(job).foreach(view.put)
+    view.delete(ChronicleKinds.JobQ.name, ChronicleKinds.JobQ.key(job.id))
   }
 }
