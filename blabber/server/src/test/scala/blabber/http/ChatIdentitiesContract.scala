@@ -13,6 +13,8 @@ import scala.concurrent.duration.*
   * the account plane, by a sign-up under the name, on the in-memory composition and on PostgreSQL. Chat data that names
   * an id nobody was ever installed under is made through the chat store. */
 abstract class ChatIdentitiesContract(leg: StorageLeg) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = leg.bound
   private def check(name: String)(body: Routes => IO[Unit]): Unit =
     test(s"$name [${leg.label}]") { run(leg.backend.flatMap(Routes.create(Fixtures.limits, identity, Fixtures.live, _, told = true)).use(body)) }
 
@@ -75,15 +77,36 @@ abstract class ChatIdentitiesContract(leg: StorageLeg) extends ChatSuite {
     _ = assertEquals(left, (Some(creator), 0, 0))
   } yield ()
 
-  // PostgreSQL's guarantee, which the in-memory composition gives too: an id is retained exactly while a row names it.
-  // Whether a store may go on answering that it is retained is owner decision Q294; a slice that decides so restates
-  // this one case.
-  check("what retention removed is retained no longer: a sign-up under the name of a deleted session's owner, of a deleted message's account and of its recipient succeeds") { routes =>
+  // The port says that an id is retained at least while a row names it (owner decision Q294), and each store what it
+  // does afterwards, which the leg states (`StorageLeg.keepsIdentities`). PostgreSQL and the in-memory composition
+  // retain an id exactly while a row names it: this one case, as it always was. A store that records each named
+  // account once keeps the id: the same arrangement, with the two refusals of the decision and their remedy.
+  if (!leg.keepsIdentities) check("what retention removed is retained no longer: a sign-up under the name of a deleted session's owner, of a deleted message's account and of its recipient succeeds") { routes =>
     for {
       _ <- signingUp(routes)
       _ <- retained(routes, "r-swept", "creator2", "owner2", "sender2", "recipient2")
       answers <- signUps(routes, Vector("owner2", "sender2", "recipient2"))
       _ = assertEquals(answers, Vector(free("owner2"), free("sender2"), free("recipient2")))
+    } yield ()
+  }
+  if (leg.keepsIdentities) check("what retention removed stays retained on a store that keeps every name chat data has held: a sign-up under the name of a deleted session's owner, of a deleted message's account and of its recipient is username-unavailable; declared as an id new to the record, such a name is refused until auth.reinstatedIds lists it") { routes =>
+    def declaring(reinstated: Vector[String]) = routes.reload(Accounts.imperative(Accounts.config(
+      Accounts.users :+ Accounts.agent("owner2", "Owner Two", Accounts.Unknown, enabled = true), reinstated)))
+    for {
+      _ <- signingUp(routes)
+      _ <- retained(routes, "r-swept", "creator2", "owner2", "sender2", "recipient2")
+      answers <- signUps(routes, Vector("owner2", "sender2", "recipient2"))
+      _ = assertEquals(answers, Vector(taken("owner2"), taken("sender2"), taken("recipient2")))
+      // The decision's second refusal, and the remedy of both: the operator's statement that the same principal returns.
+      refused <- declaring(Vector.empty)
+      _ = assertEquals(refused.left.toOption.collect { case fault: ConfigFault => fault.message },
+        Some("invalid configuration: auth.users (declared ids that were removed or own chat data return only through auth.reinstatedIds: owner2)"))
+      before <- routes.storage.declaredIds
+      _ = assertEquals(before.get("owner2"), None, "a refused installation records nothing")
+      installed <- declaring(Vector("owner2"))
+      _ = assert(installed.isRight, "listed in auth.reinstatedIds, the id is installed")
+      after <- routes.storage.declaredIds
+      _ = assertEquals(after.get("owner2"), Some(false))
     } yield ()
   }
 
@@ -103,3 +126,4 @@ abstract class ChatIdentitiesContract(leg: StorageLeg) extends ChatSuite {
 
 final class MemoryChatIdentitiesSuite extends ChatIdentitiesContract(MemoryLeg)
 final class PostgresChatIdentitiesSuite extends ChatIdentitiesContract(PostgresLeg)
+final class ClickHouseChatIdentitiesSuite extends ChatIdentitiesContract(blabber.support.ClickHouseLeg)
