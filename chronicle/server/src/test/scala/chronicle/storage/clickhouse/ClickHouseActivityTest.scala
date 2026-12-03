@@ -90,11 +90,14 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     val storage = fixture.storage(fixture.engine(), config, fixture.limits, gate)
     storage.start(declared(), _ => ())
     val other = started(fixture)
-    val receipt = storage.ingest("a", Fixtures.snapshot())
+    val base = Fixtures.snapshot()
+    val receipt = storage.ingest("a", base.copy(messages = base.messages.map(_.copy(timestamp = Some("2026-01-02T03:04:05Z")))))
     val index = activity(storage)
     def shown: (JobState, Int, Option[String], Boolean, Option[String], Option[IndexingFailureStage]) = {
       val listed = index.jobs("a", jobs(10)).jobs
       assertEquals(listed.map(_.job.id), List(receipt.jobId))
+      // The latest time of the job's revision is its messages' where they have one, before its description's.
+      assertEquals((listed.head.lastTimestamp, listed.head.session.metadata.title, listed.head.session.revision), (Some("2026-01-02T03:04:05Z"), base.metadata.title, 1))
       (listed.head.job.state, listed.head.job.attempts, listed.head.leaseExpiresAt, listed.head.leaseActive, listed.head.job.error, listed.head.job.failureStage)
     }
     val queued = (JobState.Queued, 0, Option.empty[String], false, Option.empty[String], Option.empty[IndexingFailureStage])
