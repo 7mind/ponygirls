@@ -34,7 +34,13 @@ import scala.concurrent.duration.FiniteDuration
   * engine's `unit-too-long`), the class that PostgreSQL's cancelled statement has. The engine's reads of the same
   * unit keep the engine's bound of every statement (20 s in production, then `Unavailable`): the reader's row, the
   * collectors' range and the revisions' rows by key. The engine gives `get`, `range` and `getAll` no bound of their
-  * own, only a statement of the storage's (`SnapshotQuery.within`). */
+  * own, only a statement of the storage's (`SnapshotQuery.within`).
+  *
+  * '''Left to A4c''', with the statements on the server: those reads of the engine's, which A4c replaces by
+  * statements of its own, so that every statement of a hint has the 5 seconds; and the heap. A hint's read keeps
+  * every row it read until it answers, as Activity's does ([[ClickHouseActivity]], ''Left, and where''), and
+  * nothing ends an earlier hint's read when the next keystroke starts another: what one read may hold and what
+  * becomes of concurrent hint reads are A4c's. */
 final class ClickHouseExpressionHints private[clickhouse] (storage: ClickHouseStorage, activity: ClickHouseActivity, clock: Clock) extends ExpressionHintStore {
   import ChronicleKinds.{Rev, SrcBy, User}
   /** After how long the server ends a statement of a hint's own. */
