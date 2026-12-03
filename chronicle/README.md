@@ -203,7 +203,9 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   and `ch.partial`, the checkpoint in the key of `ch.ckhash`); since 5 the rows of a publication are as slice A3
   writes them (a source's row names its published generation with that generation's revision, lineage and version;
   `ch.batch`, `ch.lseg` and `ch.retire` are keyed as below; the staged tables of passages, spans and pieces have the
-  columns a read selects by). A store of layout 4 holds users, sources, revisions, jobs and accepted work, which this
+  columns a read selects by; a staged generation's row holds the count of its pieces' invalidations, which the
+  review of slice A3 added without another number, no store of layout 5 having been written outside the slice's own
+  suites). A store of layout 4 holds users, sources, revisions, jobs and accepted work, which this
   code would read as they are, no generation, and those three staged tables without the columns, which a start does
   not add (its statements leave an existing table as it is). No ClickHouse store of Chronicle exists outside the
   suites (nothing selects the store), so no upgrade is built: a start refuses a store of layout 2, 3 or 4,
@@ -241,7 +243,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   | `ch.ckref` | `<job>/<run>/<stage>/<window>/<part>` | input hash, the checkpoint of another run that it names, the output hash that checkpoint held | |
   | `ch.att` | `<job>/<run>/<retry epoch>/<window>/<attempt>` | input hash, the fence that reserved it, the reason of its answer, the hash of the kept parts and the chain of a kept answer, the kept answers before its acceptance | |
   | `ch.partial` | `<job>/<run>/<retry epoch>/<window>` | the window's partial answer (profile, hashes, attempt, fragments, continuations, stops, chain, format, the rows of its staged kept parts) and its chain marker | `s1` the stage of the kept parts |
-  | `ch.sgen` | `<job>/<run>` | a run's staged generation, which no reader selects: the generation, its source and lineage, the parent and the metadata horizon it was staged under, the phase and the step it resumes at, the publication's counts, for each kind of row the last point a recorded part added, the passages open at that step, the windows before the parent's cut that it wrote again, whether its pieces are to be written again, whether it is abandoned | |
+  | `ch.sgen` | `<job>/<run>` | a run's staged generation, which no reader selects: the generation, its source and lineage, the parent and the metadata horizon it was staged under, the phase and the step it resumes at, the publication's counts, for each kind of row the last point a recorded part added, the passages open at that step, the windows before the parent's cut that it wrote again, whether its pieces are to be written again, whether it is abandoned, and `invalidations`, the revision of its pieces' staging: how often discarded embedding parts invalidated them | |
   | `ch.batch` | `<lineage>/<kind of row>/<origin>/<n>` | a recorded part's rows of one kind (`piece`, `passage`, `span`, `context`): the part's last step, the rows the server acknowledged | `s1` the stage that holds them, `s2` of a part of pieces the stage of their vectors (empty once a retirement took its name), `a1` the range of points the part adds (lo major, lo, hi major, hi; the end exclusive), `a2` the origin |
   | `ch.gen` | `<source>/<generation>` | revision, profile, format, lineage, version (from its switch on), run, job, parent, counts of passages and pieces, the cut its lineage's next version continues from, retired | `s1` `staged` (from the last part of its passages) or `published` (by its switch, for good), `s2` run |
   | `ch.lseg` | `<lineage>/<kind of row>/<since>/<lo major>/<lo>` | none | a range of an origin's rows that the versions from `n1` to below `n2` hold (`n2` the largest number: the latest version holds it), `s1` the origin, `a1` the range |
@@ -408,7 +410,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     keystroke of a field: for the fields of the job list and of the collectors that is A4c's to replace by a
     statement on the server. In the archive: of the heads
     of the reader's own sources, each head revision's owner, project, branch, producer, model, recorded yolo
-    profile, tags and latest time (the tags of a published generation come with publications, slice A3; what is
+    profile, tags and latest time (the tags of a published generation come with the search's rows of a
+    publication, slice A4b: publications are on this store since A3 and write no tag row; what is
     shared, with groups, slice A5). Of Activity's collectors: the ids of the reader's reported collectors and of the
     collectors its heads are under, and the times its reports were received, in microseconds. Of Activity's jobs, in
     a scope and under a collector: each job's collector, profile and last failure's code, and of its own revision's
@@ -422,7 +425,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     collectors' range, the revisions' rows by key) have no bound of their own and keep the engine's bound of every
     statement, 20 seconds, after which the read fails `Unavailable`, as the source's two statements of Find and of
     the context do ("What is not built"). Of `ExpressionHintsContract`'s eleven cases seven run on
-    this store; one waits for the tags of a published generation (A3) and three for sharing or a purge (A5).
+    this store; one waits for the tags of a published generation (A4b: `StorePart.Search`) and three for sharing or
+    a purge (A5).
   - **`ClaimedMessages`** (`StagedMessages`): what a claim reads of its revision's messages, each read a unit of its
     own, with `StoredMessages`' batches and bounds; `stale-claim` once the revision's segments are gone. A claim hands
     it out, with the binding id of the revision's row.
@@ -515,6 +519,31 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     when it closes; while it is open the staged generation's row keeps its id and ordinal, by which the spans that
     later steps release of it are placed. This store has no last phase: a piece is found by a search when a
     published generation holds it (search is A4b), and a job's resume hint names nothing.
+
+    **A unit writes only on the staged generation as its call holds it.** The engine orders units; a part is formed
+    and staged between two of them, where it orders nothing. So every unit of a publication that writes for a part
+    (the record of a part of the passages and of the pieces, each unit that removes discarded pieces, and the
+    switch) compares the staged generation's row at its head with the row its call holds, whole: the row as the
+    call's start read it, or as the call's last unit left it. On a difference (another call of the claim wrote, or
+    embedding parts were discarded, in between) a part's unit stops before it records a stage or puts a row, as for
+    a staged generation its run no longer owns, and the call answers false; the switch publishes and abandons
+    nothing. The row carries `invalidations`, the revision of its pieces' staging, which every invalidation by
+    discarded embedding parts advances: the removal of discarded pieces that finds no recorded part to remove would
+    otherwise leave the very row that a call held before the discard, and that call would record pieces it had
+    formed from the discarded parts. No caller makes two calls of one claim at once today (a worker makes one, and a
+    repeat follows the call that failed); the unit is where a publication decides, so it is kept there.
+    `ClickHousePublicationTest` holds a call in five places while a second call of its claim goes on: before its
+    record of the passages, before its first and its last record of pieces, before a removal of discarded pieces
+    and before its switch. (Before this, the third of them published a generation whose first pieces no recorded
+    part named, and a read of them failed `projection`.)
+
+    **A switch in doubt** is passed on as the store's failure, class `OutcomeUnknown` (the port: "A failure of the
+    store inside a part is a `StorageFailure`"): the unit is whole or absent, never half, and the call does not
+    look for which. Whole, it is visible at once: a reader of another engine reads the generation as soon as its
+    block is in the log, also while the writer has been told nothing yet. The claim made again finds which: where
+    the switch is in the log it answers false and sends no block, since the job is Complete and no claim of it is
+    current (the port's own sentence: "False as well when an earlier call of the claim already switched ...: the
+    answer does not tell these apart"); where it is not, it switches to the staged generation.
   - **An incremental version** is the next version of its parent's lineage, as on PostgreSQL
     (`PublicationRules.ownRanges`): its switch closes each open segment of the lineage that its own ranges meet,
     puts the parts of that segment outside them again with their origin, and puts its own ranges, all held from
@@ -527,18 +556,30 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     of rows of `control`, in units that change at most `StorageLimits.maintenanceRows` recorded parts, 500, and one
     row more to end their entry. `sweepStaged` deletes each staged generation that no run continues (abandoned, or
     its job not Queued or Running with the run that staged it), in a unit that reads it and its job again and
-    advances the security epoch, and then the recorded parts of every deleted staged generation. A retirement
-    takes the names of the vectors' stages from the parts of a lineage that a root's switch replaced; its pieces,
-    passages and spans stay, and a view of a replaced generation reads as before. **What a pass leaves for the
-    engine's collection**, which is not run here: the superseded versions and tombstones of the rows it deleted or
-    rewrote, and the staged rows under stages that no row names any more (of a deleted staged generation, of a part
-    whose record never committed, of discarded pieces, and the vectors of a replaced lineage). Not unnamed: the
-    vectors of the pieces that a later version of a lineage wrote again, which share a stage with vectors that the
-    latest version reads, until the lineage is replaced. The other steps have no work on this store as built
-    (no candidate mask; no purge and no upload before A5 and A6; what reads cost is the engine's collection).
+    advances the security epoch, and then the recorded parts of every deleted staged generation. A retirement takes
+    the names of the vectors' stages from the parts of a lineage that a root's switch replaced; its pieces, passages
+    and spans stay, and a view of a replaced generation reads as before. **Two things are called retirement, and
+    this is the one place that tells them apart.** A *retirement*, `retire` of the port and of the maintenance and
+    every sentence here that says "retire" of a lineage, of parts or of stages, removes what a switch left without a
+    reader and changes no read (the port's paragraph *Retirement*: "Neither changes what a read of a session ...
+    answers"; `StorageMaintenanceContract`, "a retirement that nothing ran after the switch is completed by retire,
+    and the replaced generation's view reads as before"). A generation is *retired*, unreadable and answered
+    `indexed-view-retired`, only under the marker `retired` of its row, which the switch of an explicit rebuild's
+    publication sets for every other generation of its source (A5: no run of this store is a rebuild's yet, so only
+    the suites' fixture sets it; a reader's unit reads the marker with the view it selects). **What a pass leaves
+    for the engine's collection**, which is not run here: the superseded versions and tombstones of the rows it
+    deleted or rewrote, and the staged rows under stages that no row names any more (of a deleted staged generation,
+    of a part whose record never committed, of discarded pieces, and the vectors of a replaced lineage). Not
+    unnamed: the vectors of the pieces that a later version of a lineage wrote again, which share a stage with
+    vectors that the latest version reads, until the lineage is replaced. The other steps have no work on this store
+    as built (no candidate mask; no purge and no upload before A5 and A6; what reads cost is the engine's
+    collection).
   - **The passages and chunks of a view** (`Generations`): `pageChunks`, `passages` and `passageSpans` read what a
     version of a lineage holds by one statement each, which joins the lineage's segments valid at the version, the
-    recorded parts of their origins and the staged table, and compares each row's point with both ranges. A view's
+    recorded parts of their origins and the staged table, and compares each row's point with both ranges. Both joins
+    say `ALL`: a join without a strictness takes the server's `join_default_strictness`, which a profile of the
+    server's user can set to `ANY`, and a page across two recorded parts then read `projection`; the engine sends
+    no setting of SQL's meaning for an adapter's statement, so the statement says it. A view's
     generation is read by its key after the source: one that is not `published` of this session and revision is
     `not-found` (a staged one is none), then `indexed-view-retired`, `unavailable` (not a current format),
     `indexed-view-disabled`. A chunk's cost is stored beside it, so an admitted read charges a page before it
@@ -790,15 +831,23 @@ under a configuration whose default is off, and a Running job is shown parked on
 epoch than 0; the owner's retry, bulk retry and rebuild (A5), so a job's retry epoch stays 0, no job is bulk work
 for a rebuild, and a rebuild's run would still take another run's accepted work by reference; a publication's
 resume hint, which this store never has (it has no last phase: the port's sentence). Of publications: the tag
-counts of a lineage and the row of a search's scope (`ch.ltag`, `ch.gcount`, `ch.gtag`, `ch.pub`: no port reads
-them before search, A4b, which adds them to a part's record and to the switch); in the reuse of accepted work the
-precedence of a checkpoint that the published lineage's root took by reference (PostgreSQL prefers it; this store
-keeps no row by which a reference is found from the checkpoint it names); the retirement of the generations that
-an explicit rebuild's publication retires, and a rebuild's refusal of a parent (A5). In Activity's job rows
+counts of a lineage and the row of a search's scope (`ch.ltag`, `ch.gcount`, `ch.gtag`, `ch.pub`) are not written.
+No port reads them before search, and they are work of the search's slice (A4b), which is more than reads: it
+changes a part's record (the tags of the pieces a part adds) and the switch (the fold of the counts, the scope
+row), raises the layout number and moves the pinned costs of a publication; the hints' union of a head's tags with
+its published generation's waits for the same rows (`StorePart.Search`). In the reuse of accepted work the second
+precedence, of a checkpoint that the published lineage's root took by reference, is not built (PostgreSQL prefers
+it; this store keeps no row by which a reference is found from the checkpoint it names). Only a run that accepts
+work of its own while a candidate exists can show the difference, which here a rebuild's run alone does: it is a
+precondition of rebuilds on this store (A5), with a case on the leg. Also A5's: the retirement of the generations
+that an explicit rebuild's publication retires (the marker and the removal of their rows), and a rebuild's refusal
+of a parent. In Activity's job rows
 the revision that a source has published (`SessionInfo.indexedRevision`, which `ClickHouseActivity.corpus` leaves
 None: PostgreSQL and the in-memory reference show the revision of the source's published generation while its
 owner's indexing is on; built once A3 is merged, with a contract case that reads it of a job row after a
-publication, on the three stores, since no case reads it today); Activity's reads and the
+publication, on the three stores, since no case reads it today; the number is in the source's row, `ch.src`, the
+member `published` with the generation's revision, which the session's own description shows by the same rule);
+Activity's reads and the
 hints of the job list and of the collectors as statements on the server (A4c, before a configuration may select this
 store: above), and with them, also A4c's: what one read may keep in the heap (today every row it read until it
 answers: 175 MB of answers at 100,000 jobs with small envelopes, a revision's row bounded only at 11 MB; to be a
@@ -828,37 +877,48 @@ imperative account, and the indexing epoch never advances: nothing switches an o
 `ClickHouseSuites`); they are in no other lane, and a case fails without the runner's server. The contract suites
 take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
-accounts, uploads, Find, the context of a message) and is a case of the backends that have them. This store has the
-content, the jobs, the publications, Find and the context of a message, so the contracts of the first table have a
-leg here, which runs their cases of those parts with the assertions of the other two legs. A registration that waits
-needs the account plane (A5: sharing, an owner's indexing choice, a purge, a retry, a rebuild) or uploads (A6). A
+accounts, uploads, search, Find, the context of a message) and is a case of the backends that have them. This store
+has the content, the jobs, the publications, Find and the context of a message, so the contracts of the first table
+have a leg here, which runs their cases of those parts with the assertions of the other two legs. A registration
+that waits needs the account plane (A5: sharing, an owner's indexing choice, a purge, a retry, a rebuild), uploads
+(A6) or the search's rows of a published generation (A4b: one, the hints' union of a head's tags with its published
+generation's). A
 row's numbers need not add up: a registration that is written over several values is several cases, and a PostgreSQL
 leg may have cases of its own. A number written as a sum is of a contract that has two legs on that store.
 
 | Contract | In memory | PostgreSQL | ClickHouse | Registrations that wait on ClickHouse, by the part they wait for |
 |---|---|---|---|---|
-| `AccessEpochsContract` | 8 | 8 | 1 | 7: Accounts 5, Publications 5 |
+| `AccessEpochsContract` | 8 | 8 | 3 | 5: Accounts 5 |
 | `ActivityClaimOrderContract` | 18 | 19 | 14 | 4: Accounts 4 |
 | `ActivityContract` | 20 | 21 | 20 | none |
-| `AnnotationAttemptsContract` | 6 | 7 | 5 | 1: Accounts 1, Publications 1 |
-| `ArchiveContract` | 10 | 10 | 6 | 4: Publications 4 |
-| `ArchiveLifecycleContract` | 11 | 11 | 4 | 7: Accounts 4, Publications 4 |
+| `AnnotationAttemptsContract` | 6 | 7 | 5 | 1: Accounts 1 |
+| `AnnotationContinuationContract` | 14+14 | 34 | 12+12 | 2: Accounts 2 |
+| `ArchiveContract` | 10 | 10 | 10 | none |
+| `ArchiveLifecycleContract` | 11 | 11 | 7 | 4: Accounts 4 |
 | `ClaimOrderColumnsContract` | 8+8 | 15 | 2+2 | 6: Accounts 6 |
-| `ClaimOrderLaneContract` | 4 | 7 | 2 | 2: Accounts 1, Publications 1 |
-| `ClaimOrderLargeContract` | 5 | 5 | 1 | 4: Publications 4 |
-| `ClaimOrderQueueContract` | 7 | 7 | 4 | 3: Accounts 2, Publications 2 |
-| `ClaimOrderRerunContract` | 5 | 6 | 1 | 4: Accounts 2, Publications 3 |
+| `ClaimOrderLaneContract` | 4 | 7 | 3 | 1: Accounts 1 |
+| `ClaimOrderLargeContinuationContract` | 1 | 2 | 1 | none |
+| `ClaimOrderLargeContract` | 5 | 5 | 5 | none |
+| `ClaimOrderQueueContract` | 7 | 7 | 5 | 2: Accounts 2 |
+| `ClaimOrderReplayContract` | 4 | 4 | 1 | 3: Accounts 3 |
+| `ClaimOrderRerunContract` | 5 | 6 | 3 | 2: Accounts 2 |
 | `ClaimRuleContract` | 6 | 6 | 4 | 2: Accounts 2 |
 | `CollectorProgressContract` | 2 | 3 | 2 | none |
-| `ExpressionHintsContract` | 11 | 12 | 7 | 4: Accounts 3, Publications 1 |
-| `IndexCheckpointsContract` | 6 | 6 | 3 | 3: Accounts 1, Publications 3 |
+| `ExpressionHintsContract` | 11 | 12 | 7 | 4: Accounts 3, Search 1 |
+| `IndexCheckpointsContract` | 6 | 6 | 5 | 1: Accounts 1 |
 | `JobHoldsContract` | 34 | 34 | 31 | 3: Accounts 3 |
-| `MessageContextContract` | 15 | 16 | 12 | 3: Accounts 2, Publications 1 |
-| `SessionMessageSearchContract` | 15 | 20 | 9 | 6: Accounts 3, Publications 3 |
+| `MessageContextContract` | 15 | 16 | 13 | 2: Accounts 2 |
+| `ProviderBackoffContract` | 8 | 8 | 8 | none |
+| `ProviderCoolDownContract` | 9 | 9 | 9 | none |
+| `ProviderHoldContract` | 52 | 57 | 46 | 5: Accounts 5 |
+| `PublicationContract` | 16 | 16 | 5 | 5: Accounts 5 |
+| `SessionMessageSearchContract` | 15 | 20 | 12 | 3: Accounts 3 |
 | `SessionReadsBoundaryContract` | 2 | 2 | 2 | none |
-| `SessionReadsContract` | 33 | 34 | 9 | 24: Accounts 11, Publications 21 |
-| `StoreFailureContract` | 33 | 33 | 5 | 25: Accounts 4, Publications 25 |
-| `WindowReuseContract` | 6 | 12 | 1 | 4: Accounts 3, Publications 4 |
+| `SessionReadsContract` | 33 | 34 | 22 | 11: Accounts 11 |
+| `StorageMaintenanceContract` | 13 | 13 | 4 | 9: Accounts 5, Uploads 4 |
+| `StoreFailureContract` | 33 | 33 | 28 | 5: Accounts 5 |
+| `TransientRecordContract` | 25 | 25 | 24 | 1: Accounts 1 |
+| `WindowReuseContract` | 6 | 12 | 2 | 3: Accounts 3 |
 
 | Suite of the ClickHouse storage alone | Cases |
 |---|---|
@@ -869,14 +929,16 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHouseIngestTest` | 21 |
 | `ClickHouseJobCostsTest` | 2 |
 | `ClickHouseJobsTest` | 19 |
-| `ClickHouseKindsTest` | 11 |
+| `ClickHouseKindsTest` | 12 |
+| `ClickHousePublicationCostsTest` | 5 |
+| `ClickHousePublicationTest` | 23 |
 | `ClickHouseSessionReadsTest` | 13 |
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The ClickHouse lane: 34 suites, 247 cases: 23 legs of 22 contracts with 147 cases, and 11 suites of the storage alone with 100.
-The ClickHouse storage has the parts Content, Context, Find, Jobs. Registrations that wait, by part (one that waits for two counts for each): Accounts 57, Publications 82.
-Contract suites without a leg on ClickHouse: `AnnotationContinuationContract`, `ArchiveIndexContract`, `ClaimOrderLargeContinuationContract`, `ClaimOrderReplayContract`, `ContextWorkerRecoveryContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `ProviderBackoffContract`, `ProviderCoolDownContract`, `ProviderHoldContract`, `PublicationContract`, `RebuildRetirementContract`, `SearchIndexContract`, `SearchMaintenanceContract`, `StorageMaintenanceContract`, `TransientRecordContract`, `UploadStoreContract`.
+The ClickHouse lane: 46 suites, 458 cases: 33 legs of 31 contracts with 329 cases, and 13 suites of the storage alone with 129.
+The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications. Registrations that wait, by part (one that waits for two counts for each): Accounts 79, Search 1, Uploads 4.
+Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RebuildRetirementContract`, `SearchIndexContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
 over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
@@ -884,11 +946,12 @@ over the JUnit XML of the PostgreSQL lane and of this lane (the script's head sa
 the storage's own suites, the storage's parts and each case's parts from the test sources. A slice that adds a leg,
 a case or a part runs it again and replaces them, and edits no number by hand.
 
-A case of a publication's last phase (a fault of its search entries, the resume hint, and the two
-cases that stop a publication between its last part and its switch by such a fault) is a case of the stores whose
-publications have that phase (`StoreAdapter.lastPhase`); this store has none, and holds what those two cases hold
-by a stop at the switch (`ClickHousePublicationTest`). A case's bound on this leg is 5 minutes; three cases have a
-declared bound of their own there, each stated beside it with its measurement (owner decision Q328): the two cases
+A case of a publication's last phase (a fault of its search entries, the resume hint, the two cases that stop a
+publication between its last part and its switch by such a fault, and the case of a claim that is no longer current,
+whose second half stops a publication so and which waits for accounts as well) is a case of the stores whose
+publications have that phase (`StoreAdapter.lastPhase`); this store has none, and holds what the two cases of a stop
+hold by a stop at the switch (`ClickHousePublicationTest`). A case's bound on this leg is 5 minutes; three cases have
+a declared bound of their own there, each stated beside it with its measurement (owner decision Q328): the two cases
 of the restart's queue of `ClaimOrderLargeContract`, 20 and 15 minutes, and the case of
 `ClaimOrderLargeContinuationContract`, 15.
 
@@ -926,11 +989,15 @@ What only this store has, by suite:
 - `ClickHouseJobCostsTest`: the statements and the block of a claim and of every operation of a claimed job, pinned
   in their order; their times, printed with the host's load and pinned nowhere.
 - `ClickHousePublicationTest`: an incremental version read as a root of the same revision through every page; two
-  engines that publish one job; a switch whose outcome is unknown, found published and found absent; the server
-  killed between a part's staged rows and its record; a lease that ends between two parts and inside the switch's
-  unit; a claim whose job ended superseded and a claim of a replaced run; a reader beside a retirement; the
-  maintenance's bounded units, what it deletes and what it leaves; a recorded part as progress of its attempt;
-  discarded embedding parts; the published lineage's precedence in the reuse of accepted work.
+  engines that publish one job; a switch whose outcome is unknown, found published and found absent, and one whose
+  block landed unanswered while the server stayed, read whole through another engine before its caller is told; the
+  server killed between a part's staged rows and its record; a lease that ends between two parts and inside the
+  switch's unit; a claim whose job ended superseded and a claim of a replaced run; the two answers of a switch that
+  need a retry or a rebuild elsewhere (a published generation of a newer revision: the job ends superseded; a
+  parent that is no longer published: the staged generation is abandoned); two calls of one claim that overlap, in
+  five places; what a generation holds under a profile whose joins are `ANY` by default; a reader beside a
+  retirement; the maintenance's bounded units, what it deletes and what it leaves; a recorded part as progress of
+  its attempt; discarded embedding parts; the published lineage's precedence in the reuse of accepted work.
 - `ClickHousePublicationCostsTest`: the statements of a publication, of a version's switch, of a retirement, of a
   sweep and of the reads of a generation; a generation of 10 000 pieces; the refusal of a switch beyond the bound of
   its lineage's segments.

@@ -3110,3 +3110,133 @@ S2-ML; S2-B5) nothing met: nothing of it is under Chronicle's server or `shared/
 poll as a call of the retrieval store; S2-B5-4) the slice met R4 in this file alone, each with a section 13: R4's
 is 13 and this one 14. Chronicle's layout number on the integration branch was 4 at the four merges: this slice's
 is 5.
+
+### 14.7 After the first review, and the merge with A4a and C2a (slice A3-2, 2026-12-03)
+
+The slice's second author; the first one's candidate was `fd86dc4b6`. One review family approved with five
+advisories, the other required five changes; the integrator ruled on all ten. **No sentence of a port is changed.**
+Evidence: `round-2/` under the slice's evidence.
+
+**The merges.** At `21c960fe1` (A4a, C2a, S2-B3) the slice met A4a in its own package and C2a in the start. Four
+files conflicted, and both sides' work stays whole in each:
+
+| File | From this slice | From the integration branch |
+|---|---|---|
+| `UnbuiltPorts.scala` | the publications and the passages taken out | Find and the context of a message taken out; no member is left, and the trait says so |
+| `ClickHouseStorage.scala` | the units of a publication and of the maintenance in `Units`; `paged` answers the generation's row | `Units.CollectorReport`; `paged` takes the bound of the extent's statement (git merged this part of the file, and it did not compile: A4a's two callers take the tuple of five) |
+| `ClickHouseAdapter.scala` (test) | `StorePart.Publications`, `lastPhase`, the names of the statements over a generation | `StorePart.Find`, `StorePart.Context`, the names of A4a's statements |
+| `chronicle/README.md` | "What is not built": the sentences of publications | the same paragraph: Activity's reads, the hints and Find's index |
+
+This file merged without a conflict, and the section keeps its number. At `096b4a0f1` (A4a-2, S2-B3-2, the ninth
+landing) the README alone conflicted, in four places: the cost table's lead-in, "What is not built", and twice in
+"Tests.", which A4a-2 had given the form of two tables made by `chronicle/scripts/clickhouse-legs.py`. That form is
+kept, with this slice's parts, its sentences of a publication's last phase and of the declared bounds, and its two
+suites in the list; the tables are the script's output over the lanes of the final tree. The layout number is 5 (A4a
+added no kind).
+
+**Cases that began to run.** One run of the lane on the first merged tree (`b4cc10199`): 46 suites, 447 cases, one
+failure. Eight cases run there because both parts are on the store now. Seven pass: of
+`SessionMessageSearchContract` "historical text pin charges current view metadata without following HEAD",
+"published annotations and generated tags are excluded from selected text find" and "full generation pin echoed,
+old source and indexed pins survive append and replacement"; of `MessageContextContract` "exact old source and
+indexed pins survive append and republication; foreign pins never fall back"; of `SessionReadsContract` "an id the
+reader may not read is answered as an id that names no session, by every read, and nothing is charged for it"; of
+`StorageMaintenanceContract` "every step of a store without work succeeds…" and "a retirement that nothing ran
+after the switch is completed by retire, and the replaced generation's view reads as before". The eighth failed:
+`ExpressionHintsContract` "Archive uses authorized live HEAD metadata plus the published tag union, independent of
+clauses", at `ExpressionHintsTest.scala:75`, `assertEquals(labels(f,"a",archive,"tag:"),List("head-tag",
+"published-tag"))`, with `List("head-tag")`: it needs the tags of a head's published generation, which neither
+slice built (the tag rows of a publication are the search's, A4b; the hints read a head's description alone; the
+fixture plants no such tag). It is no defect of the publication and none of A4a's code.
+
+**Registrations changed (two), and one part added.**
+
+- `StorePart.Search` (A4b: the search index and what it keeps of a published generation, its tag counts and the
+  scope row), which the in-memory and the PostgreSQL store have as they have every part. The hints' case above is
+  registered `on(StorePart.Publications, StorePart.Search)`: it waited before, for publications, and goes on
+  waiting for the part it needs. No other case is under Search.
+- `PublicationContract` "a claim that is no longer current publishes nothing…" (the review's advisory A3) was
+  registered with Accounts alone, and its second half arms a part of a publication's last phase
+  (`StoreOperation.SearchEntries(0)`), which this store's fixture refuses: its registration is guarded by
+  `adapter.lastPhase`, as the three of 14.2 are. It is listed under the last phase and under Accounts.
+
+**The five required changes.**
+
+1. *A record formed before a rewrite passed after it* (`stale-batch-after-rewrite`): **built.** A unit of a
+   publication that writes for a part compares the staged generation's row at its head with the row its call
+   holds, whole, before it records a stage or puts a row (`Publication.held`, `SGenRow.same`); the switch takes the
+   staged generation by the same comparison; the row carries `invalidations`, which every invalidation advances
+   (`Publication.invalidate`). Comparing without the count is not enough: a call that has recorded no piece holds
+   the very row that a removal of no discarded piece leaves. No caller overlaps two publications of one claim
+   today; the unit is where the decision is made, so it is closed there. Cases: `ClickHousePublicationTest`, "a
+   unit of a publication writes only on the staged generation as its call holds it…", in five places of an overlap
+   (the first call held before its record of the passages; before its first record of pieces, the case of the
+   count; before its last, the reviewer's schedule; before a removal of discarded pieces; before its switch). On
+   `fd86dc4b6` all five fail (`round-2/repro-fd86dc4b6/`): the held call answers true, or an `internal` refusal
+   where the passages were recorded under it, and in the reviewer's schedule a page of the published generation
+   reads `projection`. The layout number stays 5: no store of that layout exists outside the slice's suites.
+2. *A switch in doubt is visible* (`ambiguous-switch-visible`): **not a defect; nothing built.** A unit whose
+   outcome is unknown is whole or absent, which is the engine's guarantee and what a commit with a lost answer is on
+   PostgreSQL, and the port says what the call does: "A failure of the store inside a part is a [[StorageFailure]];
+   whatever its class, the parts written before it stay staged." There is no reconciliation inside the call. Held
+   by three cases of `ClickHousePublicationTest`: "a switch whose block landed while its answer was lost, the
+   server away beyond the unit's deadline…" (the caller is told `OutcomeUnknown`; the generation, the view and the
+   job Complete are read through another engine, whole; the claim made again answers false and writes no block),
+   "a switch whose block never reached the server…" (found absent, and the claim made again switches), and, added
+   here, "a switch whose block landed while its answer and the answer to its repeat are withheld, the server there
+   all the time…" (the reviewer's schedule: the other engine's reader reads the generation whole before the caller
+   is told anything; then `OutcomeUnknown`; a further call through either engine answers false and sends no
+   block).
+3. *A lost answer is not recognised* (`lost-answer-not-recognised`): **not a defect; nothing built.** The port:
+   "False as well when an earlier call of the claim already switched (the claim is no longer current then): the
+   answer does not tell these apart." `PublicationContract`'s case "a repeat continues and publishes once: after a
+   failed part of its … a publication's next attempt asks its rows from the step the store kept, writes no
+   finished phase again, calls no model and switches to the staged generation; a further call of the claim
+   publishes nothing" asserts it on every leg (`assert(!store.archive.publishProblems(repeated.claim,
+   repeated.rows))` after the switch).
+4. *A retired generation stays readable* (`retired-generation-remains-readable`): **not a defect; nothing
+   built.** Two things are called retirement, and this is the place of this record that tells them apart. A
+   *retirement* (`retire` of the port, `retire` of the maintenance, `Retiring`, and every sentence of this section
+   that says "retire" of a lineage, of parts or of stages) removes what the switches left without a reader:
+   ''Retirement'' in `Core.scala`, "Neither changes what a read of a session or of a raw file answers, nor a hit of
+   a search". `StorageMaintenanceContract`'s case "a retirement that nothing ran after the switch is completed by
+   retire, and the replaced generation's view reads as before" asserts it, on this leg too since the merge. A
+   generation is *retired*, and unreadable (`indexed-view-retired`), only under the marker `retired` of its row,
+   which the switch of an explicit rebuild's publication sets (A5); a reader's unit reads the marker with the view
+   it selects (`Reads.selected`; "a reader's answer is of one state while a generation is retired beside it").
+5. *The joins take the server's default strictness* (`implicit-join-strictness`): **built.** Both joins of
+   `Generations.Held` state `ALL`. Case: "what a generation holds is read the same whatever strictness the
+   server's profile gives a join that states none…": over a wire that adds `join_default_strictness = ANY` to
+   every request, a page across the boundary of two recorded parts of a root and every page of its passages, spans
+   and chunks read as under the normal profile, also once the root's pieces are held in two segments (the outer
+   join's case: a stage in several ranges). On `fd86dc4b6` it fails: `projection`. The package has no other join.
+   Its `IN` subqueries (a claim's statement, the segments of a revision's content, the stages and the ordinals of
+   a generation's rows) compare columns that hold no `NULL`, and its `UNION`s say `ALL`. A4a's statements have no
+   join, no `IN` subquery and no `UNION`; their windows state their frames. **The engine pins no setting of this
+   kind**: `join_default_strictness`, `join_use_nulls`, `union_default_mode` and `transform_null_in` travel with no
+   request, and its README leaves them to the adapter's statement ("An adapter's own statement"). Nothing under
+   `shared/` is changed; whether the engine should send them for every adapter's statement is for its list.
+
+**The advisories.** A3: the registration above. A4: two cases of `ClickHousePublicationTest` for the answers of
+the switch that no case reached on this leg, arranged through the fixture (`storePublication`, `plant`): "a
+publication that meets a published generation of a newer revision at its switch publishes nothing and its job ends
+superseded…" and "a version whose parent is no longer the source's published generation at its switch publishes
+nothing and its staged generation is abandoned…" (the next attempt deletes it at its start with one step of the
+security epoch and publishes a root). A1 (the reuse's second precedence) and A2 (the tag counts and the scope row):
+no code; the README's "What is not built" names A1 as a precondition of rebuilds on this store (A5) and A2 as work
+of the search's slice (A4b), which changes a part's record and the switch, raises the layout number and moves the
+pinned costs. A5: `PublicationContract`'s "a repeat continues and publishes once: after a failed part of its
+passages…" keeps the leg's 5 minutes: 220.1 s in the lane on the first merged tree (load 16 to 54).
+
+**Mutations.** 24, each failing its cases on the leg and reverted (`round-2/mutations/`): the first candidate's
+fifteen, three of them made again because the text they change was changed (the record's comparison, the join,
+the invalidation), and nine new: the record of the passages, of the pieces, the removal of discarded pieces and the
+switch each taking the staged generation whatever its row; an invalidation that does not advance the count (the
+case of a call that has recorded no piece alone fails of it); each of the two joins without `ALL`; a switch that
+does not see a newer published revision; a replaced parent that leaves the staged generation unmarked.
+
+**Found, and not changed.** `ChronicleHints`' Scaladoc and the fixture of the hints said that the tags of a
+published generation "come with publications (slice A3)"; by the ruling they come with the search's rows (A4b). The
+fixture's comment and the README say so now; the Scaladoc is A4a's main source and is as it was. The lane is one
+runner under the fixture's bound of an hour for its command (`nix/tests/with-owned-clickhouse.py`): 2 711 s on the
+first merged tree.
