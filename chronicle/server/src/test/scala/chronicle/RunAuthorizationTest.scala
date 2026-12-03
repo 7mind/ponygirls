@@ -193,7 +193,8 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
   // ponygirls_account_sessions FOR EACH ROW EXECUTE FUNCTION ch_advance_security_epoch()`; before the sessions moved, the
   // same trigger on ch_sessions). A sign-out is one deletion (Auth.logout: the library's `DELETE FROM
   // ponygirls_account_sessions WHERE digest=?`). A configured user's sign-in inserts a row, a renewal locks and reads one,
-  // and a mint and a revocation write `ch_tokens`, which has no trigger.
+  // and a mint and a revocation write the tokens' table (`ponygirls_account_tokens` since the tokens moved), which has no
+  // trigger.
   test("a session's deletion alone advances the security epoch: the sign-out of an unrelated session by one, which invalidates captured authority; a statement by one for each row it deletes, inside its transaction; a sign-in, a renewal, a mint, a revocation and a token list by nothing") { withDatabaseFixture { (f,db) =>
     val auth=new Auth(db,Fixtures.config())
     def epoch(): Long = db.transaction(SecurityEpoch.current)

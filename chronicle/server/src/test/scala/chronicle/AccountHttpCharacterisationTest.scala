@@ -168,7 +168,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
   private def imperativeAccounts(key: java.nio.file.Path,requireApproval: Boolean): AccountsConfig =
     AccountsConfig(true,Some(key.toString),SignupConfig(true,requireApproval,AccountsConfig.defaultMaxUsers),EnrollmentConfig(false,AccountsConfig.defaultEnrollmentTtlSeconds),None,Nil)
   private def clearImperative(database: Database): Unit = database.transaction { c =>
-    List("ponygirls_account_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    List("ponygirls_account_sessions","ponygirls_account_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
     Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
   }
@@ -198,7 +198,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
-      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
       services.database.initialize()
     })
     // Indexing choices outlive a fixture otherwise: every case starts and ends without any.

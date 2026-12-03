@@ -50,7 +50,7 @@ class AccountHttpTest extends munit.FunSuite {
   }
   // Removes the accounts a case created together with their projections, so no later suite sees them.
   private def clearImperative(database: Database): Unit = database.transaction { c =>
-    List("ponygirls_account_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    List("ponygirls_account_sessions","ponygirls_account_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
     Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
   }
@@ -76,7 +76,7 @@ class AccountHttpTest extends munit.FunSuite {
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
-      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
       services.database.initialize()
     })
     _ <- if(accounts.isEmpty) Resource.unit[IO] else Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database)))
@@ -260,8 +260,8 @@ class AccountHttpTest extends munit.FunSuite {
           } yield () }
         }
         _ <- IO.blocking(f.services.database.transaction { c =>
-          assertEquals(Sql.one(c,"SELECT count(*) FROM ch_tokens WHERE info->>'name'='must-not-issue'")(_.getInt(1)).get,0)
-          assert(!Sql.one(c,"SELECT revoked FROM ch_tokens WHERE id=?",java.util.UUID.fromString(id))(_.getBoolean(1)).get)
+          assertEquals(Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens WHERE name='must-not-issue'")(_.getInt(1)).get,0)
+          assert(!Sql.one(c,"SELECT revoked FROM ponygirls_account_tokens WHERE id=?",java.util.UUID.fromString(id).toString)(_.getBoolean(1)).get)
         })
       } yield () } }
     }.unsafeRunSync()
@@ -298,7 +298,7 @@ class AccountHttpTest extends munit.FunSuite {
       _ <- Resource.make(IO.blocking {
         val c=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
         c.setAutoCommit(false)
-        Sql.exec(c,"LOCK TABLE ch_tokens IN ACCESS EXCLUSIVE MODE")
+        Sql.exec(c,"LOCK TABLE ponygirls_account_tokens IN ACCESS EXCLUSIVE MODE")
         c
       })(c => IO.blocking { try c.rollback() finally c.close() }).use { holder =>
         Resource.make(f.get(logged.cookie).start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel).use { request => for {
@@ -341,7 +341,7 @@ class AccountHttpTest extends munit.FunSuite {
       _ <- Resource.make(IO.blocking {
         val c=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
         c.setAutoCommit(false)
-        Sql.exec(c,"LOCK TABLE ch_tokens IN ACCESS EXCLUSIVE MODE")
+        Sql.exec(c,"LOCK TABLE ponygirls_account_tokens IN ACCESS EXCLUSIVE MODE")
         c
       })(c => IO.blocking { try c.rollback() finally c.close() }).use { holder =>
         // The backends that wait for the holder, directly or behind one that does.
@@ -488,19 +488,19 @@ class AccountHttpTest extends munit.FunSuite {
       def retained: (Option[String],Option[String],Option[String],Option[Int]) = f.services.database.transaction { c => (
         Sql.one(c,"SELECT login||' '||enabled||' '||credential FROM ch_users WHERE id=?",removed.id)(_.getString(1)),
         Sql.one(c,"SELECT owner FROM ch_sources WHERE id=?",source)(_.getString(1)),
-        Sql.one(c,"SELECT owner||' '||hash||' '||revoked FROM ch_tokens WHERE id=?",token)(_.getString(1)),
+        Sql.one(c,"SELECT owner||' '||digest||' '||revoked FROM ponygirls_account_tokens WHERE id=?",token.toString)(_.getString(1)),
         Sql.one(c,"SELECT (SELECT count(*) FROM ch_users)+(SELECT count(*) FROM ponygirls_imperative_users)")(_.getInt(1))) }
       Resource.make(IO.blocking {
         // Configured, used, then removed from configuration: the row stays, disabled.
         f.restart(f.config.copy(users=f.config.users:+removed))
         f.services.database.transaction { c =>
           Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,?,?)",source,removed.id,"retained")
-          Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) VALUES(?,?,?,?::jsonb)",token,removed.id,Wire.hash(Wire.secret()),Wire.encode(TokenInfo.codecJson,TokenInfo(token,"retained",List(Scope.Read),java.time.Instant.now().toString,false)).noSpaces)
+          Fixtures.plantToken(c,TokenInfo(token,"retained",List(Scope.Read),java.time.Instant.now().toString,false),removed.id,Wire.hash(Wire.secret()))
         }
         f.restart(f.config)
         retained
       })(_ => IO.blocking(f.services.database.transaction { c =>
-        List("ch_sources","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner=?",removed.id))
+        List("ch_sources","ponygirls_account_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner=?",removed.id))
         Sql.exec(c,"DELETE FROM ch_users WHERE id=?",removed.id); ()
       })).use { before => for {
         refused <- List(removed.id,removed.login).traverse(taken => f.signup(taken.toLowerCase,false))
@@ -529,7 +529,7 @@ class AccountHttpTest extends munit.FunSuite {
           val stored=f.services.database.transaction { c => (
             Sql.one(c,"SELECT enabled FROM ch_users WHERE id=?",name)(_.getBoolean(1)),
             Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions WHERE owner=?",name)(_.getInt(1)),
-            Sql.one(c,"SELECT t.hash||' '||t.revoked||' '||i.status FROM ch_tokens t JOIN ponygirls_imperative_users i ON i.id=t.owner WHERE t.owner=?",name)(_.getString(1))) }
+            Sql.one(c,"SELECT t.digest||' '||t.revoked||' '||i.status FROM ponygirls_account_tokens t JOIN ponygirls_imperative_users i ON i.id=t.owner WHERE t.owner=?",name)(_.getString(1))) }
           (stored._1,stored._2,stored._3,scala.util.Try(auth.bearer(secret)).isSuccess)
         }
         val token=Some(s"${Wire.hash(secret)} false active")

@@ -52,7 +52,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
       assertEquals(issued.status,Status.Ok,issued.body)
       (issued.json.hcursor.get[String]("secret").toOption.get,UUID.fromString(issued.json.hcursor.downField("token").get[String]("id").toOption.get))
     }
-    def operateJobs(id: UUID): Boolean = services.database.transaction(c => Sql.one(c,"SELECT operate_jobs FROM ch_tokens WHERE id=?",id)(_.getBoolean(1)).get)
+    def operateJobs(id: UUID): Boolean = services.database.transaction(c => Sql.one(c,"SELECT 'OperateJobs'=ANY(scopes) FROM ponygirls_account_tokens WHERE id=?",id.toString)(_.getBoolean(1)).get)
     def token(owner: String,scopes: String): String = {
       val issued=issue(owner,login(owner),scopes,List(allScopes)); assertEquals(issued.status,Status.Ok,issued.body)
       issued.json.hcursor.get[String]("secret").toOption.get
@@ -122,7 +122,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
     try {
       services.database.initialize()
       services.database.transaction { c =>
-        Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations,ch_collector_progress CASCADE")
+        Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations,ch_collector_progress CASCADE")
         Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
         Sql.exec(c,"UPDATE ch_users SET enabled=true")
       }
@@ -154,7 +154,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
       assertEquals(f.settings("a",cookie,header).status,Status.BadRequest)
       assertEquals(f.issue("a",cookie,"""["Read"]""",header).status,Status.BadRequest)
     }
-    assertEquals(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_tokens")(_.getInt(1)).get),1)
+    assertEquals(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1)).get),1)
   }}
 
   test("R-f S1: a token with OperateJobs lists its owner's jobs, retries one and retries failed, under the request-id receipts") { withFixture { f =>
@@ -194,7 +194,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
 
   test("R-f S3: with every scope and OperateJobs exactly the four job operations are admitted; every other Operation variant is refused before dispatch") { withFixture { f =>
     val secret=f.token("a","""["Ingest","Read","Raw","OperateJobs"]""")
-    def tables: List[String] = List("ch_mutations","ch_groups","ch_invites","ch_tokens","ch_sources").map { table =>
+    def tables: List[String] = List("ch_mutations","ch_groups","ch_invites","ponygirls_account_tokens","ch_sources").map { table =>
       f.services.database.transaction(c => Sql.one(c,s"SELECT coalesce(md5(string_agg(x::text,',' ORDER BY x::text)),'') FROM $table x")(_.getString(1)).get)
     }
     val before=tables

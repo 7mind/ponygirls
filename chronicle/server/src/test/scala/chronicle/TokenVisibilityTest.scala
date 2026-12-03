@@ -15,21 +15,20 @@ class TokenVisibilityTest extends munit.FunSuite {
   def database(f: (Config,Database,Auth,Identity) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
     val c=Fixtures.config(); val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
-    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () })
+    db.transaction(x => { Sql.exec(x,"TRUNCATE ponygirls_account_tokens,ch_mutations,ponygirls_account_sessions CASCADE"); () })
     val auth=new Auth(db,c); val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
     try f(c,db,auth,auth.browser(cookie)) finally db.close()
   }
   def issued(db: Database,n: Int,revoked: Boolean): Unit = db.transaction { c =>
     val info=TokenInfo(new UUID(0,n.toLong),s"issued-$n",List(Scope.Read),Instant.now().toString,revoked)
-    Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,revoked) VALUES(?,?,?,?::jsonb,?)",info.id,"a",Wire.hash(s"synthetic-issued-$n"),Wire.encode(TokenInfo.codecJson,info).noSpaces,revoked)
-    ()
+    Fixtures.plantToken(c,info,"a",Wire.hash(s"synthetic-issued-$n"))
   }
   test("regression: revoked history must not hide active issued or configured token metadata") { database { (c,db,auth,owner) =>
     (1 to 100).foreach(n => issued(db,n,true))
     val static=configured(UUID.fromString("7fffffff-ffff-4fff-bfff-ffffffffffff"))
     Fixtures.initialize(c.copy(staticTokens=List(static)))
     val active=TokenInfo(UUID.fromString("7fffffff-ffff-4fff-bfff-fffffffffffe"),"active",List(Scope.Read),Instant.now().toString,false)
-    db.transaction(x => Sql.exec(x,"INSERT INTO ch_tokens(id,owner,hash,info) VALUES(?,?,?,?::jsonb)",active.id,"a",Wire.hash("synthetic-active"),Wire.encode(TokenInfo.codecJson,active).noSpaces))
+    db.transaction(x => Fixtures.plantToken(x,active,"a",Wire.hash("synthetic-active")))
     val listed=auth.tokens(owner).tokens
     assert(listed.exists(t => t.info.id==static.id && t.source==TokenSource.StaticConfig),"actual Auth.tokens omitted configured token behind revoked history")
     assert(listed.exists(t => t.info.id==active.id && !t.info.revoked),"actual Auth.tokens omitted active issued token behind revoked history")
@@ -52,16 +51,16 @@ class TokenVisibilityTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("overflow",List(Scope.Read))))).code,"invalid")
   }}
   // Pinned before the credential store's move (slice C1): a mint is refused, `invalid`, when its owner has
-  // TokenPolicy.maximumPerOwner tokens that are not revoked, issued and configured together (Auth.mintToken: `SELECT count(*)
-  // FROM ch_tokens WHERE owner=? AND NOT revoked`). A revoked token counts for nothing, however many there are, and none is
-  // removed: no statement deletes an issued token.
+  // TokenPolicy.maximumPerOwner tokens that are not revoked, issued and configured together (since the tokens moved, the
+  // count of the shared account library's `issue`, whose refusal Auth.issueHeld answers "token limit"). A revoked token
+  // counts for nothing, however many there are, and none is removed: no statement deletes an issued token.
   test("a mint counts the owner's tokens that are not revoked, issued and configured, and no revoked one: beside a hundred revoked the hundredth active token is minted, the next is refused, and a revocation makes room for one") { database { (c,db,auth,owner) =>
     (1 to 100).foreach(n => issued(db,n,true))
     (101 to 198).foreach(n => issued(db,n,false))
     Fixtures.initialize(c.copy(staticTokens=List(configured(UUID.randomUUID()))))
     def mint(name: String): TokenResult = auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,List(Scope.Read)))).asInstanceOf[Result.Token].result
     /** The owner's rows: not revoked, revoked. */
-    def rows: (Int,Int) = db.transaction(x => Sql.one(x,"SELECT count(*) FILTER (WHERE NOT revoked),count(*) FILTER (WHERE revoked) FROM ch_tokens WHERE owner='a'")(r => (r.getInt(1),r.getInt(2))).get)
+    def rows: (Int,Int) = db.transaction(x => Sql.one(x,"SELECT count(*) FILTER (WHERE NOT revoked),count(*) FILTER (WHERE revoked) FROM ponygirls_account_tokens WHERE owner='a'")(r => (r.getInt(1),r.getInt(2))).get)
     assertEquals(rows,(99,100))
     val hundredth=mint("hundredth")
     assertEquals(auth.bearer(hundredth.secret.get).token.map(_.id),Some(hundredth.token.id))
