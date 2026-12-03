@@ -81,6 +81,8 @@ class Batch:
             time.sleep(0.05)
         self.embedding_url = f'http://127.0.0.1:{port_file.read_text()}/v1/embeddings'
         self.manifest = json.loads((self.conditions / 'manifest.json').read_text())
+        git = lambda *arguments: subprocess.run(['git', *arguments], cwd=REPOSITORY, capture_output=True, text=True).stdout.strip()
+        self.pilot = {'commit': git('rev-parse', 'HEAD'), 'dirty': bool(git('status', '--porcelain', '--', 'scripts/haystack-memory-pilot', 'nix/hm/haystack', 'nix/pkg/llm-contexts'))}
         (self.output / self.label).mkdir(parents=True, exist_ok=True)
 
     def close(self):
@@ -108,7 +110,7 @@ class Batch:
         for directory in (home / 'work', run / 'tmp', run / 'reqlog', run / 'out'): directory.mkdir(parents=True)
         meta = {'condition': condition, 'scenario': name, 'rep': rep, 'label': self.label, 'model': self.model, 'thinking': self.thinking,
                 'pi': self.runtime['pi'], 'closureSha256': self.runtime['closureSha256'], 'repositoryCommit': self.runtime['repositoryCommit'],
-                'conditionFiles': self.manifest[condition], 'started': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+                'pilot': self.pilot, 'conditionFiles': self.manifest[condition], 'started': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
         haystack = bridge = None
         try:
             (home / '.gitconfig').write_text(workspace.GITCONFIG)
