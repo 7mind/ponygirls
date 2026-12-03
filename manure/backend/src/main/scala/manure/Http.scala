@@ -132,7 +132,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       case e: AccountFailure => (e.code,None)
       case _ => ("unavailable",None)
     val response = envelope(id,CurrentWire.error(code,reason),CurrentWire.status(code))
-    if Set("unavailable","rate-limited","session-limit")(code) then response.putHeaders(raw("Retry-After","5")) else response
+    if Set("unavailable","rate-limited","session-limit")(code) then response.putHeaders(retryAfter(CurrentWire.RetryAfterSeconds.toLong)) else response
   /** Rejection has no credential/body effects and cannot retain a keep-alive slot. */
   def overloaded: Response[IO] = secure(failure(new UUID(0L,0L),DomainError("unavailable")),false)
     .putHeaders(raw("Connection","close"))
@@ -152,10 +152,20 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     path == "/api/account/v1" || path.startsWith("/api/account/v1/")
   /** The password sign-in route, decided on the raw path like the route itself. */
   private def signInRoute(req: Request[IO]): Boolean = req.method == Method.POST && req.uri.path.renderString == "/api/account/v1/login"
-  /** Every `503` of the sign-in route carries the protocol's `Retry-After`, also one raised outside the attempt. */
-  private def signInRetry(req: Request[IO])(response: Response[IO]): Response[IO] =
-    if signInRoute(req) then AccountReplies.unavailableRetryAfter(response) else response
   private def retryAfter(seconds: Long): Header.Raw = raw("Retry-After",seconds.toString)
+  /** The account plane's answer to a failure that was raised to the route, and when it says to come back.
+    *
+    * Every `503` of the sign-in route carries the protocol's `Retry-After`, also one raised outside the attempt and
+    * whatever its cause. On every other route of the plane a failure of the store itself ([[Accounts.ofStore]]: a
+    * unit of work that the store refused, ended or lost the answer of) carries the `Retry-After` of the other routes
+    * of the service ([[CurrentWire.RetryAfterSeconds]]; owner decision Q354): the store refused, and the same request
+    * is to be made again. A `503` of any other cause there (the request's time, a credential file that cannot be read,
+    * a refusal of the account rules) is answered without one, as it was. */
+  private def accountRefusal(req: Request[IO],error: Throwable): Response[IO] =
+    val response = accountFailure(error)
+    if signInRoute(req) then AccountReplies.unavailableRetryAfter(response)
+    else if accounts.ofStore(error) then response.putHeaders(retryAfter(CurrentWire.RetryAfterSeconds.toLong))
+    else response
   private def accountFailure(error: Throwable): Response[IO] =
     val code = error match
       case e: DomainError => e.code
@@ -915,12 +925,12 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       }
   val app: HttpApp[IO] = org.http4s.HttpApp[IO] { req =>
     IO(context(req)).attempt.flatMap {
-      case Left(error) => IO.pure(secure(if accountPath(req) then signInRetry(req)(accountFailure(error)) else failure(new UUID(0L,0L),error),false))
+      case Left(error) => IO.pure(secure(if accountPath(req) then accountRefusal(req,error) else failure(new UUID(0L,0L),error),false))
       case Right(ctx) =>
         val action = IO.defer(ctx.contentId match
           case Some(id) => contentNavigation(req,ctx,id)
           case None => if accountPath(req) then account(req,ctx) else api(req,ctx))
         action.timeoutTo(config.requestTimeout,IO.raiseError(DomainError("unavailable")))
-          .handleError(e => if accountPath(req) && !ctx.content then signInRetry(req)(accountFailure(e)) else failure(new UUID(0L,0L),e)).map(secure(_,ctx.content))
+          .handleError(e => if accountPath(req) && !ctx.content then accountRefusal(req,e) else failure(new UUID(0L,0L),e)).map(secure(_,ctx.content))
     }
   }
