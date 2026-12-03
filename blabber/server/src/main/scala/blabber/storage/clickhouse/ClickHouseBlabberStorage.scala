@@ -56,14 +56,16 @@ final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickH
     * ([[StoreAdmissions.background]]): one beyond the places of that admission waits for one, or is refused as the
     * engine's own admissions refuse, before it asks the engine for a reader's place. Its units that may write and
     * its pulls are the store's, as they come: the engine's queue of units that write is their bound. */
+  private val readers = new Places(admissions.background)
   val background: ChatStore = new ChatStore {
-    private val readers = new Places(admissions.background)
     def transaction[A](work: ChatTransaction => A): IO[A] = store.transaction(work)
     def read[A](work: ChatReads => A): IO[A] = readers.run(store.read(work))
     def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = store.pull(pull, judge)
   }
   /** How many pulls have read their answer and wait for a step to record them ([[PullSteps]]). */
   def pullsWaiting: IO[Int] = store.waiting
+  /** How many units of the background that only read hold a place of its admission or wait for one. */
+  def backgroundReads: IO[Int] = readers.held
   val accounts: ClickHouseAccountStorage =
     new ClickHouseAccountStorage(engine, clock, (view, fingerprints) => ClickHouseBlabberStorage.identities(view, fingerprints))
   def declared(check: (DeclaredIdRecords, BlabberAuth) => Unit): DeclaredInstallation[BlabberAuth] =
