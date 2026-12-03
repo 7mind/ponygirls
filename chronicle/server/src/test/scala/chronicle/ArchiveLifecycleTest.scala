@@ -274,7 +274,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals((s.partials(leased.jobId),s.chainMarkers(leased.jobId)),(Nil,Nil))
     assert(!archive.renew(attempt,300))
   }}
-  on(StorePart.Content,StorePart.Jobs)("a start that gives a user the login another user holds is refused by the store itself, the other declared with it or no longer declared, after it wrote users; it changes nothing, and a start that gives the user a free login is taken") { store { s =>
+  on(StorePart.Content,StorePart.Jobs)("a start that gives a user the login another user holds is refused: config before a user is written when the other is declared with it, by the store itself after it wrote users when the other is no longer declared; it changes nothing, and a start that gives the user a free login is taken") { store { s =>
     val archive=s.archive; val base=s.config
     val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
     val head=archive.ingest("a",revision(identity,1,answered))
@@ -286,15 +286,49 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     val twice=base.copy(users=base.users.map(user => if(user.id=="b") user.copy(enabled=false) else if(user.id=="c") user.copy(login="a") else user))
     // c is no longer declared and keeps its login; b is declared with it.
     val retained=base.copy(users=base.users.filterNot(_.id=="c").map(user => if(user.id=="b") user.copy(login="c") else user))
-    List("declared with it" -> twice,"no longer declared" -> retained).foreach { (what,declared) =>
-      val refused=intercept[StorageFailure](s.lifecycle.start(s.declaration(declared),line => fail(s"a refused start reported $line")))
-      assertEquals(refused.failureClass,StorageFailureClass.Fault,what)
-      assertEquals(state(),before,what)
-    }
+    // Two declared users with one login: the declaration's rule (DeclaredDirectoryRule), before anything is written.
+    assertEquals(code(s.lifecycle.start(s.declaration(twice),line => fail(s"a refused start reported $line"))),"config","declared with it")
+    assertEquals(state(),before,"declared with it")
+    // The login of a user that is no longer declared: the store's own refusal.
+    val refused=intercept[StorageFailure](s.lifecycle.start(s.declaration(retained),line => fail(s"a refused start reported $line")))
+    assertEquals(refused.failureClass,StorageFailureClass.Fault,"no longer declared")
+    assertEquals(state(),before,"no longer declared")
     assertEquals(started(s,base.copy(users=base.users.filterNot(_.id=="c").map(user => if(user.id=="b") user.copy(login="b-renamed") else user))),filled(1))
     assertEquals(List("a","b","c").map(s.queue.owners(_).enabled),List(true,true,false))
     assert(s.epochs.security()>before._2)
     assertEquals(s.job(older.jobId).error,Some(Jobs.supersededRevision))
+  }}
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("a declaration outside the directory's rule is refused config and changes nothing: an empty id, an id over 128 characters, an empty login, a login over 128 characters or with a control character, two users with one id; at the bounds it is taken") { store { s =>
+    val archive=s.archive; val base=s.config
+    val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
+    val head=archive.ingest("a",revision(identity,1,answered))
+    s.plant(older.jobId)(_.copy(state=JobState.Queued,error=None))
+    unordered(s,head.jobId)
+    def state()=(s.queue.owners.keySet,List("a","b","c").map(s.queue.owners(_).enabled),s.epochs.security(),s.epochs.indexing(),queue(s))
+    val before=state()
+    def added(id: String,login: String): Config = base.copy(users=base.users:+base.users.head.copy(id=id,login=login))
+    val long="x"*128
+    // An id with U+0000 is refused by the same rule (CoreTest holds it): PostgreSQL takes no such text, so this
+    // fixture could not take the id back.
+    List(
+      "an empty id" -> added("","synthetic-empty-owner"),
+      "an id over the bound" -> added(long+"x","e"),
+      "an empty login" -> added("e",""),
+      "a login over the bound" -> added("e",long+"x"),
+      "a login with a control character" -> added("e","e\u0007"),
+      "two users with one id" -> base.copy(users=base.users:+base.users.head.copy(login="another"))
+    ).foreach { (what,declared) =>
+      val refusal=intercept[DomainError](s.lifecycle.start(s.declaration(declared),line => fail(s"a refused start reported $line")))
+      assertEquals(refusal.code,"config",what)
+      // The refusal names the rule and no value of the declaration.
+      assert(!List("synthetic-empty-owner","another",long).exists(refusal.detail.contains),what)
+      assertEquals(state(),before,what)
+    }
+    // At the bounds: an id and a login of 128 characters, an id with a control character that is not U+0000.
+    assertEquals(started(s,added(long,long.replace('x','y'))),filled(1))
+    assert(s.queue.owners(long).enabled)
+    started(s,added("e\u0007","e"))
+    assert(s.queue.owners("e\u0007").enabled)
   }}
 }
 final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter)

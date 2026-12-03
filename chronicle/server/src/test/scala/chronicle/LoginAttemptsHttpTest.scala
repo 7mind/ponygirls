@@ -70,7 +70,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
               events.add(Recorded.Prepared(sql))
               fault.filter((start,_) => sql.startsWith(start)).foreach((_,state) => throw new SQLException("synthetic fault",state))
               before.filter((start,_) => sql.startsWith(start)).foreach((_,step) => step())
-              if(sql.startsWith("INSERT INTO ch_sessions")) session=true
+              if(sql.startsWith("INSERT INTO ponygirls_account_sessions")) session=true
             }
             val result=try method.invoke(delegate,arguments*) catch { case e: InvocationTargetException => throw e.getCause }
             if(method.getName=="setAutoCommit" && arguments(0)==java.lang.Boolean.FALSE) { events.add(Recorded.Began); session=false }
@@ -166,7 +166,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     } catch { case failure: Throwable => java.nio.file.Files.deleteIfExists(key); throw failure }
   })(key => IO.blocking(java.nio.file.Files.deleteIfExists(key)).void)
   private def clearImperative(database: Database): Unit = database.transaction { c =>
-    List("ch_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    List("ponygirls_account_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
     Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
   }
@@ -197,7 +197,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
-      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ch_sessions,ch_mutations CASCADE"))
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
       services.database.initialize()
     })
     _ <- if(settings.accounts) Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database))) else Resource.unit[IO]
@@ -402,7 +402,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
 
   // ---- what is counted ----
   /** The sessions of `owner` in the database. */
-  private def sessions(f: Fixture,owner: String): Int = f.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_sessions WHERE owner=?",owner)(_.getInt(1)).get)
+  private def sessions(f: Fixture,owner: String): Int = f.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions WHERE owner=?",owner)(_.getInt(1)).get)
   List(Route.Account,Route.Legacy).foreach { route =>
     val path=SignInPath(route,accounts=true)
     test(s"$path: an in-service account's sign-in gives its slot back; one whose transaction fails after its session was committed keeps it") {
@@ -485,7 +485,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     val path=SignInPath(Route.Legacy,accounts)
     test(s"$path: a verification whose database is unavailable answers 503 with Retry-After and keeps its slot") {
       fixture(Settings(accounts,approval=false),now()).use { f => for {
-        refused <- f.faulted("SELECT id,credential FROM ch_users","08006")(f.signIn(Route.Legacy,"192.0.2.130","a","synthetic"))
+        refused <- f.faulted("SELECT * FROM ponygirls_imperative_users","08006")(f.signIn(Route.Legacy,"192.0.2.130","a","synthetic"))
         _ <- IO {
           assertEquals(refused.status,503,"the status")
           assert(refused.body=="""{"code":"unavailable","message":"database unavailable"}""","the body differs")
@@ -517,7 +517,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
           _ <- IO(assertEquals(notJson.status,400,"a body that is not JSON")) *> kept(f,route,"192.0.2.42","a body that is not JSON")
           wrong <- f.signIn(route,"192.0.2.43","a","wrong synthetic")
           _ <- IO(assertEquals(wrong.status,401,"a wrong password")) *> kept(f,route,"192.0.2.43","a wrong password")
-          failed <- f.faulted("SELECT id,credential FROM ch_users","XX000")(f.signIn(route,"192.0.2.44","a","synthetic"))
+          failed <- f.faulted("SELECT * FROM ponygirls_imperative_users","XX000")(f.signIn(route,"192.0.2.44","a","synthetic"))
           _ <- IO {
             route match {
               case Route.Account => assertEquals((failed.status,failed.retryAfter),(503,Some("5")),"a sign-in whose database statement fails")
@@ -586,7 +586,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
       /** Every column of the account's row, and every column of each of its sessions; compared, never printed. */
       def stored(id: String): IO[(String,List[String])] = IO.blocking(f.database.transaction(c => (
         Sql.one(c,"SELECT row_to_json(u)::text FROM ponygirls_imperative_users u WHERE id=?",id)(_.getString(1)).get,
-        Sql.rows(c,"SELECT row_to_json(s)::text FROM ch_sessions s WHERE owner=? ORDER BY 1",id)(_.getString(1)))))
+        Sql.rows(c,"SELECT row_to_json(s)::text FROM ponygirls_account_sessions s WHERE owner=? ORDER BY 1",id)(_.getString(1)))))
       def lock(id: String): IO[Unit] = (1 to ponygirls.auth.LockSchedule.Password.threshold).toList.traverse_(_ =>
         f.signIn(Route.Account,client(),id,wrong).map(reply => assertEquals(reply.status,401,"a wrong password")))
       val labels=Vector("the code counter locked","a wrong password, a wrong code","the right password, a wrong code","a wrong password, a valid code","both right")
