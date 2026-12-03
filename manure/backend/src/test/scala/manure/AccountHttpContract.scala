@@ -814,8 +814,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
         _ <- IO {
           val unavailable = (503,failure("unavailable"))
           assertEquals(Vector(first,deciding).map(a => (a._1,a._2,a._3,a._4)),Vector.fill(2)((503,failure("unavailable"),retry,Nil)),cause.getMessage)
-          // The other account routes answer the failure without Retry-After, as they did before the slice.
-          assertEquals(Vector(account,out).map(a => (a._1,a._2,a._3,a._4)),Vector.fill(2)((unavailable._1,unavailable._2,Nil,Nil)),cause.getMessage)
+          // The other account routes answer the failure with the plane's Retry-After too (owner decision Q354).
+          assertEquals(Vector(account,out).map(a => (a._1,a._2,a._3,a._4)),Vector.fill(2)((unavailable._1,unavailable._2,retry,Nil)),cause.getMessage)
           assertEquals(still._1,200,cause.getMessage)
         }
       yield () }
