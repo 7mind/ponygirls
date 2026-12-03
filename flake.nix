@@ -1126,6 +1126,8 @@
             export HOME=$TMPDIR
             sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
             cp -r ${./nix/pkg/pi-extensions/ponygirls-compaction} compaction
+            # The defaults file's format and threshold rule, shared with ponygirls-subagents.
+            cp ${./nix/pkg/pi-extensions/compaction-defaults.ts} compaction-defaults.ts
             chmod -R u+w compaction
             cd compaction
             mkdir -p node_modules/@ponygirls
