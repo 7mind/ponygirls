@@ -51,13 +51,15 @@ trait RetrievalReads {
     * in the index: which of them, all, some or none, is the store's and is not specified; a source in its scope under
     * one of the prefixes is never left out, and no source outside its scope is ever found. A store may read only
     * what lies under the prefixes (ClickHouse, where they fit its statement) or ignore them (the in-memory index,
-    * PostgreSQL). At most [[IdPrefixes.Max]] prefixes: more is no [[IdPrefixes]]. */
+    * PostgreSQL). At most [[IdPrefixes.Max]] prefixes, each of at most as many bytes as a source id has
+    * ([[RetrievalChecks.MaxSourceIdBytes]]): more, or a longer one, is no [[IdPrefixes]]. */
   def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage
   /** Whether the source is in the query's scope now and, in an account-controlled index, could be found in the query's
     * mode: for a lexical query when each owner of the head allows indexing, for a semantic or hybrid query when it has
     * a publication under the profile whose owners each allow it. `invalid` for a `now` outside [[EpochSeconds]]'
-    * bounds, here and for a hit. The query's id prefixes ([[RetrievalQuery.under]]) take no part, here and for a
-    * hit: the answer is that of the same query without them, whether the source lies under them or not. */
+    * bounds and for an id beyond the bound of a source id ([[RetrievalUnit]], "The bound of a source id"), here and
+    * for a hit. The query's id prefixes ([[RetrievalQuery.under]]) take no part, here and for a hit: the answer is
+    * that of the same query without them, whether the source lies under them or not. */
   def visible(query: RetrievalQuery,id: String): Boolean
   /** As `visible` for the hit's source and, in an account-controlled index, for the hit itself: the head (lexical) or
     * the publication (semantic, hybrid) still is the version and the publication the hit names. For the delivery of a
@@ -73,7 +75,10 @@ trait RetrievalReads {
     * a source that is not among them, `put(source)` in that state leaves everything the index holds as it is: the
     * head with its version, its chunks, attributes, audience, eligibility, archive flag, expiry and owners, every
     * job, and the currency of every claim. A source that `put` would refuse (`invalid`, `conflict`) is among them,
-    * and so is one the index does not hold: a refusal is `put`'s to raise, not this call's.
+    * and so is one the index does not hold: a refusal is `put`'s to raise, not this call's. The bound of a source
+    * id ([[RetrievalChecks.MaxSourceIdBytes]]) is one of `put`'s refusals meant here: a source whose id is beyond
+    * it is named in `projection` and never in `attribution`, nothing is raised for it, and the store is asked
+    * nothing about it.
     * `attribution`: in an account-controlled index, the ids of the sources that have a publication without owners:
     * those for which `backfillPublishedOwners` calls `ownersForVersion`. Empty in an index without account control.
     *
@@ -116,6 +121,19 @@ trait RetrievalReads {
   * version under one profile). A version names one content: projecting a version again with other chunks is a
   * `conflict`. Ids, versions, chunk ids, chunk text, attribute values and audience labels are opaque: any Unicode
   * text that can be encoded as UTF-8, NUL included, is kept as written; other text is `invalid`.
+  *
+  * '''The bound of a source id.''' The UTF-8 form of a source's id has at most [[RetrievalChecks.MaxSourceIdBytes]]
+  * bytes (8 192: bytes, not characters). A longer text is no id of the port, on every store: a call that looks a
+  * source up or writes one by an id refuses a longer one as `invalid`, before it reads or writes anything by it:
+  * `put` and `putAll` (the projection's id), `remove`, `purge`, `purgeAll`, both `visible` (the hit's id), and
+  * every call with a claim, `fail` among them (the claim's source). That holds also where the call does nothing for
+  * an id the index does not hold. Where a call does not look at the id, it does not measure it either, as it does not
+  * ask whether it can be encoded: `backfillPublishedOwners` in an index without account control does nothing
+  * whatever the id, and `visible` for a semantic or hybrid query in an account-controlled index without a profile is
+  * false whatever the id. `outstanding` raises nothing for such an id and names its source as one that `put` would
+  * refuse. A store need not be able to hold every id within the bound: a unit that gives it one it cannot hold
+  * fails by the store itself and never as `invalid` (PostgreSQL: an id beyond about 2 000 bytes whose base64url form
+  * does not compress; `shared/retrieval-postgres/README.md`).
   *
   * '''Scope.''' A source is in a query's scope when it is eligible, not archived unless the query includes archived
   * sources, not expired at the query's own `now` (compared exactly, no rounding: [[EpochSeconds]] bounds the digits
@@ -161,32 +179,41 @@ trait RetrievalUnit extends RetrievalReads {
     * head: its chunks replace the earlier ones for lexical queries, unfinished jobs of the source are superseded and,
     * with a profile, a job for the head is queued; the publication of the earlier version keeps serving semantic and
     * hybrid queries until the new one is published. The same version again changes no head and queues nothing.
-    * At most [[RetrievalUnit.MaxSourceChunks]] chunks with distinct ids, attributes with distinct keys and an expiry
-    * within [[EpochSeconds]]' bounds, else `invalid`; the same version with other chunks, or in an account-controlled
-    * index with other owners than the version already has, is a `conflict`. */
+    * An id of at most [[RetrievalChecks.MaxSourceIdBytes]] bytes, at most [[RetrievalUnit.MaxSourceChunks]] chunks
+    * with distinct ids, attributes with distinct keys and an expiry within [[EpochSeconds]]' bounds, else `invalid`;
+    * the same version with other chunks, or in an account-controlled index with other owners than the version
+    * already has, is a `conflict`. */
   def put(source: SourceProjection): Unit
   /** `put` of each of `sources`, in their order, as one call: the heads, jobs and refusals of the calls made one after
     * another, and nothing else. A store may read what the projections need together instead of source by source. The
-    * first refusal in the order of `sources` is the call's, and the unit is to be abandoned as after any failed call. */
+    * first refusal in the order of `sources` is the call's, and the unit is to be abandoned as after any failed call.
+    * A store may refuse when the refused source's turn comes, with the sources before it projected in the unit (the
+    * in-memory index and PostgreSQL, which measure an id at its turn), or before it projects any (ClickHouse, for
+    * sources each given once): the refusal is the same, and nothing of an abandoned unit exists either way. */
   def putAll(sources: Seq[SourceProjection]): Unit
-  /** Account-controlled indexes only (nothing otherwise): attributes the source's publication when it has no owners,
-    * as one written before the index was bound to preferences. `ownersForVersion` gets the version the publication was
-    * built from and returns the accounts of exactly that version. A non-empty answer is stored once and never
-    * replaced. An empty answer leaves the publication hidden and, when no replacement is outstanding and the head has
-    * owners, queues one rebuild of the head. */
+  /** Account-controlled indexes only (nothing otherwise, whatever the id): attributes the source's publication when
+    * it has no owners, as one written before the index was bound to preferences. `ownersForVersion` gets the version
+    * the publication was built from and returns the accounts of exactly that version. A non-empty answer is stored
+    * once and never replaced. An empty answer leaves the publication hidden and, when no replacement is outstanding
+    * and the head has owners, queues one rebuild of the head. In an account-controlled index `invalid` for an id
+    * beyond the bound of a source id. */
   def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit
   /** Hides the source from every query and withdraws its publication and its jobs: no claim of it stays current. Its
     * attributes and the vectors accepted for it are kept. A later projection, of the same version too, starts a new
-    * head and is embedded again. Nothing for an unknown id. */
+    * head and is embedded again. Nothing for an unknown id; `invalid` for an id beyond the bound of a source id. */
   def remove(id: String): Unit
   /** Deletes everything the index holds of the source, in this namespace only, and nothing of another source. No claim
     * of it stays current and nothing binds a later projection of the id to the earlier content: the same version with
-    * other chunks is a new source. Nothing for an unknown id; repeating it changes nothing. */
+    * other chunks is a new source. Nothing for an unknown id; repeating it changes nothing. `invalid` for an id
+    * beyond the bound of a source id. */
   def purge(id: String): Unit
   /** `purge` of each of `ids`, in their order, as one call: what the calls made one after another delete, and nothing
     * else. A store may read what the purges need together instead of source by source. An id given twice is purged
     * once and an unknown id is nothing, as for `purge`. The first refusal in the order of `ids` is the call's, and the
-    * unit is to be abandoned as after any failed call. */
+    * unit is to be abandoned as after any failed call. A store may refuse when the refused id's turn comes, with the
+    * ids before it purged in the unit (the in-memory index and PostgreSQL, which measure an id at its turn), or
+    * before it purges any (ClickHouse, which measures every id first): the refusal is the same, and nothing of an
+    * abandoned unit exists either way. */
   def purgeAll(ids: Seq[String]): Unit
   /** Claims the due job of the first source by id, for `leaseSeconds` (1 to [[RetrievalUnit.MaxLeaseSeconds]], else
     * `invalid`) from now on the store's clock; None when no job is due or the index has no profile. A job is due
