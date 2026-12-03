@@ -481,4 +481,23 @@ FOR EACH ROW WHEN (
       assertEquals(state(),(Some("v"),List("moved"),true,triggers,Some(1),Some(false)),"refused inside the transaction, and the view's query was not run there either")
     } finally { try holder.rollback() finally holder.close() }
   }}}
+
+  // What is under the name decides before anything else, by its kind in the catalog: nothing or a table is the state
+  // before the move, a view is identified (the case above), and every other relation is refused, as
+  // down-035-shared-tokens.sql refuses one. Nothing is read from it: the script asks pg_class alone.
+  test("down-034 refuses, in every mode and before a plan, a relation under the name that is neither a table nor a view, here a materialized view: DOWN034.relation|m, DOWN034.result|refused-another-relation, exit 3, and nothing changes") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    assert(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2.nonEmpty)
+    val database=OwnedDatabase.name(config)
+    db.transaction(c => exec(c,"DROP VIEW ch_sessions","CREATE MATERIALIZED VIEW ch_sessions AS SELECT 'x'::text AS moved"))
+    def state()=db.transaction(c => (kindUnder(c),ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1),Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1))))
+    val before=state()
+    assertEquals(before,(Some("m"),true,triggers,Some(1)))
+    List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0")).foreach { variables =>
+      val (exit,lines)=down(config,variables*)
+      assertEquals((exit,lines),(3,List(s"DOWN034.database|$database","DOWN034.relation|m","DOWN034.result|refused-another-relation")),variables.toString)
+      assertEquals(state(),before,s"$variables: nothing changed")
+    }
+  }}}
 }
