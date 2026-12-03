@@ -1934,7 +1934,10 @@ no refusal that could be dropped: the mutation of that kind is the last one.
 
 `AccountsContract` and `AccountHttpContract` now run under `DerivationsOutsideUnits` on both legs, with every unit
 of both ports counted by the fixture. It sees every PBKDF2 computation (the declared sign-in's among them); the
-imperative core's test hasher is named inside the cases and is not reported to it.
+imperative core's test hasher is named inside the cases and is not reported to it. The guard's two test sources of
+the account module (`UnitsOpen.scala`, `Pbkdf2Probe.scala`) are inputs of Manure's checks for it
+(`manureSharedTestFixtures` in `nix/pkg/chronicle/source.nix`, as Blabber's checks have them): without them the
+first `scripts/verify manure` of the slice failed to compile Manure's test sources.
 
 ### 11.4 Found, and not changed
 
