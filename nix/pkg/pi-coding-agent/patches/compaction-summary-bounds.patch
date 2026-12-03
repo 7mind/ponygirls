@@ -1,12 +1,12 @@
 diff --git a/packages/coding-agent/docs/compaction.md b/packages/coding-agent/docs/compaction.md
-index 69c82e8..1af8263 100644
+index 69c82e8..a1d40d3 100644
 --- a/packages/coding-agent/docs/compaction.md
 +++ b/packages/coding-agent/docs/compaction.md
 @@ -40,6 +40,8 @@ A provider context-overflow error or an early final `stopReason: "length"` can s
  
  You can also trigger manually with `/compact [instructions]`, where optional instructions focus the summary.
  
-+After an automatic threshold compaction fails (not when it is aborted), Pi does not start another one until the context has grown by `max(4096, reserveTokens / 4)` tokens beyond its size at the failure, the model changes, or any compaction succeeds. The failure line says so. `/compact` and overflow recovery are not held back.
++After an automatic threshold compaction fails (not when it is aborted), Pi does not start another one until the context has grown by `max(4096, reserveTokens / 4)` tokens beyond its size at the failure, the model changes, or any compaction succeeds. The pause also ends when the session is replaced (new session, resume, fork) or `/tree` moves to another branch. The failure line says so, and the failure events carry the context size at which automatic compaction resumes as `resumeAtTokens`. `/compact` and overflow recovery are not held back.
 +
  ### How It Works
  
@@ -19,19 +19,19 @@ index 69c82e8..1af8263 100644
 +
 +A summary is one request, limited by the model's output limit, which thinking shares. Three mechanisms keep it inside that limit:
 +
-+- `compaction.summaryTokens` states a size limit in the summary request: `summaryTokens * 4` characters, the estimate Pi uses when it counts a summary in the context. The first-compaction request gains a size paragraph. In the repeated-compaction request the rules "PRESERVE all existing information from the previous summary" and "If something is no longer relevant, you may remove it" are replaced by rules to keep in full what is still needed and to condense finished work, and a size paragraph names the limit and the previous summary's size. The turn-prefix request of a split turn is unchanged. The limit is an instruction, not a check: a longer summary that was not cut off is accepted. With `0` (the default) the requests are the stock ones.
++- `compaction.summaryTokens` states a size limit in the summary request: `summaryTokens * 4` characters, the estimate Pi uses when it counts a summary in the context. The first-compaction request gains a size paragraph. In the repeated-compaction request the rules "PRESERVE all existing information from the previous summary" and "If something is no longer relevant, you may remove it" are replaced by rules to keep in full what is still needed and to condense finished work, and a size paragraph names the limit and the previous summary's size. That size is the text the model wrote: the `<read-files>` and `<modified-files>` lists Pi appended at the end of the stored summary are not counted, and the request says so, since the model cannot shorten them. The turn-prefix request of a split turn is unchanged. The limit is an instruction, not a check: a longer summary that was not cut off is accepted. With `0` (the default) the requests are the stock ones.
 +- `compaction.thinkingLevel` sets the thinking level of the summary requests instead of the session's level, clamped to what the model supports.
 +- A summary request that stops with `length` (history summary or turn-prefix summary) is not persisted. Pi issues one more request at the lowest thinking level the model supports, with a note at the end of the prompt that states a limit in characters: half the configured limit, or without one as many characters as the model has output tokens, and never more than that. If the retry is cut off too, the compaction fails with `generation hit the token cap and the summary is incomplete`. The usage of both requests is recorded on the compaction entry or reported on the failure events.
 +
  On repeated compactions, the summarized span starts at the previous compaction's kept boundary (`firstKeptEntryId`), not at the compaction entry itself, falling back to the entry after the previous compaction if that kept entry cannot be found in the path. A retain-none compaction records its own ID as `firstKeptEntryId`; repeated compaction starts after that entry. This preserves messages that survived the earlier compaction by including them in the next summarization pass as well. Pi also recalculates `tokensBefore` from the rebuilt, context-edited session projection before writing the new `CompactionEntry`, so the token count reflects the actual pre-compaction context being replaced. Omitted raw entries remain stored but do not affect cut selection, summaries, checkpoints, or token estimates.
  
  ### Overflow and Length Recovery Ordering
-@@ -373,15 +383,23 @@ Fired when manual or automatic compaction fails or is aborted. This is useful fo
+@@ -373,15 +383,24 @@ Fired when manual or automatic compaction fails or is aborted. This is useful fo
  
  ```typescript
  pi.on("session_compact_failed", async (event, ctx) => {
 -  const { reason, errorMessage, aborted, willRetry, fromExtension } = event;
-+  const { reason, errorMessage, aborted, willRetry, fromExtension, usage, stopReason } = event;
++  const { reason, errorMessage, aborted, willRetry, fromExtension, usage, stopReason, resumeAtTokens } = event;
    // reason - "manual" (/compact), "threshold", or "overflow"
    // errorMessage - present for non-abort failures
    // aborted - true for canceled/aborted compactions
@@ -39,6 +39,7 @@ index 69c82e8..1af8263 100644
    // fromExtension - whether extension-provided compaction content was being used
 +  // usage - sum over the attempt's summary requests, when one returned a response
 +  // stopReason - "length" (cut off at the output limit) or "error", when a summary response failed
++  // resumeAtTokens - set when the failure pauses automatic compaction: the context size at which it resumes
  });
  ```
  
@@ -51,7 +52,7 @@ index 69c82e8..1af8263 100644
  ### session_before_tree
  
  Fired before `/tree` navigation. Always fires regardless of whether user chose to summarize. Can cancel navigation or provide custom summary.
-@@ -423,7 +441,9 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
+@@ -423,7 +442,9 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
    "compaction": {
      "enabled": true,
      "reserveTokens": 16384,
@@ -62,7 +63,7 @@ index 69c82e8..1af8263 100644
    }
  }
  ```
-@@ -433,6 +453,10 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
+@@ -433,6 +454,10 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
  | `enabled` | `true` | Enable auto-compaction |
  | `reserveTokens` | `16384` | Free context tokens below which auto-compaction starts |
  | `keepRecentTokens` | `20000` | Recent tokens to keep (not summarized) |
@@ -74,7 +75,7 @@ index 69c82e8..1af8263 100644
  Disable auto-compaction with `"enabled": false`. You can still compact manually with `/compact`.
  
 diff --git a/packages/coding-agent/docs/extensions.md b/packages/coding-agent/docs/extensions.md
-index be32028..e605e48 100644
+index be32028..98b62ab 100644
 --- a/packages/coding-agent/docs/extensions.md
 +++ b/packages/coding-agent/docs/extensions.md
 @@ -397,6 +397,7 @@ Other operations change the current session without replacing the runtime:
@@ -102,12 +103,13 @@ index be32028..e605e48 100644
  });
  
  pi.on("session_compact_failed", async (event, ctx) => {
-@@ -569,9 +571,30 @@ pi.on("session_compact_failed", async (event, ctx) => {
+@@ -569,9 +571,31 @@ pi.on("session_compact_failed", async (event, ctx) => {
    // event.aborted - true for cancelled/aborted compactions
    // event.willRetry - whether the aborted turn would have retried after compaction
    // event.fromExtension - whether extension-provided compaction content was being used
 +  // event.usage - usage of the failed attempt's summary requests, when one returned a response
 +  // event.stopReason - "length" (cut off at the output limit) or "error", when a summary response failed
++  // event.resumeAtTokens - set when the failure pauses automatic compaction: the context size at which it resumes
  });
  ```
  
@@ -133,7 +135,7 @@ index be32028..e605e48 100644
  #### session_before_tree / session_tree
  
  Fired on `/tree` navigation. See [Sessions](sessions.md) for tree navigation concepts.
-@@ -1285,6 +1308,15 @@ if (usage?.tokens != null && usage.tokens > 100_000) {
+@@ -1285,6 +1309,15 @@ if (usage?.tokens != null && usage.tokens > 100_000) {
  }
  ```
  
@@ -150,7 +152,7 @@ index be32028..e605e48 100644
  
  Trigger compaction without awaiting completion. Use `onComplete` and `onError` for follow-up actions.
 diff --git a/packages/coding-agent/docs/json.md b/packages/coding-agent/docs/json.md
-index ca76d63..49381cc 100644
+index ca76d63..3c572ee 100644
 --- a/packages/coding-agent/docs/json.md
 +++ b/packages/coding-agent/docs/json.md
 @@ -147,6 +147,7 @@ The `entry` value uses a persisted [session entry type](session-format.md#entry-
@@ -165,7 +167,7 @@ index ca76d63..49381cc 100644
  
  If compaction was aborted, `result` is absent and `aborted` is true. If it failed, `result` is absent, `aborted` is false, and `errorMessage` describes the failure. Successful overflow recovery sets `willRetry` to true before Pi retries the prompt.
  
-+`result.lengthRetries` counts the summary requests Pi repeated because the answer was cut off at the output limit. When a summary request of a failed compaction returned a response, the event also has `usage` (the sum over the attempt's requests) and `stopReason` (`"length"` or `"error"`). A failed `"threshold"` compaction has `backoffMessage`, the sentence that says when automatic compaction resumes.
++`result.lengthRetries` counts the summary requests Pi repeated because the answer was cut off at the output limit. When a summary request of a failed compaction returned a response, the event also has `usage` (the sum over the attempt's requests) and `stopReason` (`"length"` or `"error"`). A failed `"threshold"` compaction pauses automatic compaction and has `backoffMessage`, the sentence that says when it resumes, and `resumeAtTokens`, the context size in tokens at which it resumes. Both are absent for aborted, manual and overflow compactions.
 +
  See [Compaction and Branch Summaries](compaction.md) for result semantics.
  
@@ -210,7 +212,7 @@ index 3e76a4c..24e18ef 100644
            "type": "object",
            "patternProperties": {
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 73b7c19..8d1b08b 100644
+index 73b7c19..d04e5a2 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -69,6 +69,7 @@ import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
@@ -229,7 +231,7 @@ index 73b7c19..8d1b08b 100644
  	shouldCompact,
  } from "./compaction/index.ts";
  import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
-@@ -231,6 +233,12 @@ export type AgentSessionEvent =
+@@ -231,6 +233,14 @@ export type AgentSessionEvent =
  			aborted: boolean;
  			willRetry: boolean;
  			errorMessage?: string;
@@ -239,10 +241,12 @@ index 73b7c19..8d1b08b 100644
 +			stopReason?: "length" | "error";
 +			/** Set when this failure pauses automatic threshold compaction: when it resumes. */
 +			backoffMessage?: string;
++			/** Set with `backoffMessage`: the context size in tokens at which automatic compaction resumes. */
++			resumeAtTokens?: number;
  	  }
  	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
  	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
-@@ -455,6 +463,11 @@ export class AgentSession {
+@@ -455,6 +465,11 @@ export class AgentSession {
  	private _compactionAbortController: AbortController | undefined = undefined;
  	private _autoCompactionAbortController: AbortController | undefined = undefined;
  	private _overflowRecoveryAttempted = false;
@@ -254,7 +258,7 @@ index 73b7c19..8d1b08b 100644
  
  	// Branch summarization state
  	private _branchSummaryAbortController: AbortController | undefined = undefined;
-@@ -846,20 +859,57 @@ export class AgentSession {
+@@ -846,20 +861,57 @@ export class AgentSession {
  	}
  
  	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
@@ -315,7 +319,7 @@ index 73b7c19..8d1b08b 100644
  			return { ...context, messages: projection.messages };
  		}
  		await this._runAutoCompaction("threshold", false);
-@@ -917,7 +967,7 @@ export class AgentSession {
+@@ -917,7 +969,7 @@ export class AgentSession {
  			}
  			// The route stands: the router already decided this request. The state entry does not change
  			// the projection.
@@ -324,7 +328,7 @@ index 73b7c19..8d1b08b 100644
  				await this._runAutoCompaction("threshold", false);
  				({ previous, context } = await prepare());
  			}
-@@ -1132,6 +1182,15 @@ export class AgentSession {
+@@ -1132,6 +1184,15 @@ export class AgentSession {
  		});
  	}
  
@@ -340,7 +344,16 @@ index 73b7c19..8d1b08b 100644
  	private async _emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void> {
  		if (this._extensionRunner.hasHandlers("session_compact_failed")) {
  			await this._extensionRunner.emit({ type: "session_compact_failed", ...event });
-@@ -3105,7 +3164,7 @@ export class AgentSession {
+@@ -2799,6 +2860,8 @@ export class AgentSession {
+ 		source: "set" | "cycle" | "restore",
+ 	): Promise<void> {
+ 		if (modelsAreEqual(previousModel, nextModel)) return;
++		// A back-off after a failed automatic compaction ends with the model it failed for.
++		this._autoCompactionBackoff = undefined;
+ 		await this._extensionRunner.emit({
+ 			type: "model_select",
+ 			model: nextModel,
+@@ -3105,7 +3168,7 @@ export class AgentSession {
  				throw new Error(formatNoModelSelectedMessage());
  			}
  
@@ -349,7 +362,7 @@ index 73b7c19..8d1b08b 100644
  			const pathEntries = this.sessionManager.getBranch();
  
  			const preparation = prepareCompaction(pathEntries, settings);
-@@ -3147,6 +3206,7 @@ export class AgentSession {
+@@ -3147,6 +3210,7 @@ export class AgentSession {
  			let tokensBefore: number;
  			let usage: Usage | undefined;
  			let details: unknown;
@@ -357,7 +370,7 @@ index 73b7c19..8d1b08b 100644
  
  			if (extensionCompaction) {
  				// Extension provided compaction content
-@@ -3155,6 +3215,7 @@ export class AgentSession {
+@@ -3155,6 +3219,7 @@ export class AgentSession {
  				tokensBefore = extensionCompaction.tokensBefore;
  				usage = extensionCompaction.usage;
  				details = extensionCompaction.details;
@@ -365,7 +378,7 @@ index 73b7c19..8d1b08b 100644
  			} else {
  				// Shared default summary generator, also used by automatic compaction.
  				const result = await this._runDefaultCompaction(
-@@ -3169,6 +3230,7 @@ export class AgentSession {
+@@ -3169,6 +3234,7 @@ export class AgentSession {
  				tokensBefore = result.tokensBefore;
  				usage = result.usage;
  				details = result.details;
@@ -373,7 +386,7 @@ index 73b7c19..8d1b08b 100644
  			}
  
  			if (this._compactionAbortController.signal.aborted) {
-@@ -3176,6 +3238,8 @@ export class AgentSession {
+@@ -3176,6 +3242,8 @@ export class AgentSession {
  			}
  
  			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
@@ -382,7 +395,7 @@ index 73b7c19..8d1b08b 100644
  			const newEntries = this.sessionManager.getEntries();
  			this._refreshFinalizedContext();
  			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
-@@ -3192,6 +3256,7 @@ export class AgentSession {
+@@ -3192,6 +3260,7 @@ export class AgentSession {
  					fromExtension,
  					reason: "manual",
  					willRetry: false,
@@ -390,7 +403,7 @@ index 73b7c19..8d1b08b 100644
  				});
  			}
  
-@@ -3201,6 +3266,7 @@ export class AgentSession {
+@@ -3201,6 +3270,7 @@ export class AgentSession {
  				tokensBefore,
  				estimatedTokensAfter,
  				usage,
@@ -398,7 +411,7 @@ index 73b7c19..8d1b08b 100644
  				details,
  			};
  			// compaction_end listeners may submit queued prompts, so expose idle state before notifying them.
-@@ -3217,6 +3283,7 @@ export class AgentSession {
+@@ -3217,6 +3287,7 @@ export class AgentSession {
  			const message = error instanceof Error ? error.message : String(error);
  			const aborted = this._compactionAbortController.signal.aborted || cancelledByExtension;
  			const errorMessage = aborted ? undefined : `Compaction failed: ${message}`;
@@ -406,7 +419,7 @@ index 73b7c19..8d1b08b 100644
  			this._clearManualCompactionState();
  			this._emit({
  				type: "compaction_end",
-@@ -3225,6 +3292,7 @@ export class AgentSession {
+@@ -3225,6 +3296,7 @@ export class AgentSession {
  				aborted,
  				willRetry: false,
  				errorMessage,
@@ -414,7 +427,7 @@ index 73b7c19..8d1b08b 100644
  			});
  			await this._emitSessionCompactFailed({
  				reason: "manual",
-@@ -3232,6 +3300,7 @@ export class AgentSession {
+@@ -3232,6 +3304,7 @@ export class AgentSession {
  				aborted,
  				willRetry: false,
  				fromExtension,
@@ -422,7 +435,7 @@ index 73b7c19..8d1b08b 100644
  			});
  			throw error;
  		} finally {
-@@ -3276,7 +3345,7 @@ export class AgentSession {
+@@ -3276,7 +3349,7 @@ export class AgentSession {
  	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
  	 */
  	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
@@ -431,7 +444,7 @@ index 73b7c19..8d1b08b 100644
  		if (!settings.enabled) return false;
  
  		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
-@@ -3423,7 +3492,7 @@ export class AgentSession {
+@@ -3423,7 +3496,7 @@ export class AgentSession {
  	 */
  	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
  		const model = this.model;
@@ -440,7 +453,7 @@ index 73b7c19..8d1b08b 100644
  		let abortController: AbortController | undefined;
  		let started = false;
  		let fromExtension = false;
-@@ -3433,6 +3502,10 @@ export class AgentSession {
+@@ -3433,6 +3506,10 @@ export class AgentSession {
  			if (!model) {
  				return false;
  			}
@@ -451,7 +464,7 @@ index 73b7c19..8d1b08b 100644
  
  			const pathEntries = this.sessionManager.getBranch();
  			const preparation = prepareCompaction(pathEntries, settings);
-@@ -3476,6 +3549,7 @@ export class AgentSession {
+@@ -3476,6 +3553,7 @@ export class AgentSession {
  			let tokensBefore: number;
  			let usage: Usage | undefined;
  			let details: unknown;
@@ -459,7 +472,7 @@ index 73b7c19..8d1b08b 100644
  
  			if (extensionCompaction) {
  				// Extension provided compaction content
-@@ -3484,6 +3558,7 @@ export class AgentSession {
+@@ -3484,6 +3562,7 @@ export class AgentSession {
  				tokensBefore = extensionCompaction.tokensBefore;
  				usage = extensionCompaction.usage;
  				details = extensionCompaction.details;
@@ -467,7 +480,7 @@ index 73b7c19..8d1b08b 100644
  			} else {
  				// Shared default summary generator, also used by manual compaction.
  				const compactResult = await this._runDefaultCompaction(
-@@ -3498,10 +3573,13 @@ export class AgentSession {
+@@ -3498,10 +3577,13 @@ export class AgentSession {
  				tokensBefore = compactResult.tokensBefore;
  				usage = compactResult.usage;
  				details = compactResult.details;
@@ -481,7 +494,7 @@ index 73b7c19..8d1b08b 100644
  			const newEntries = this.sessionManager.getEntries();
  			this._refreshFinalizedContext();
  			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
-@@ -3518,6 +3596,7 @@ export class AgentSession {
+@@ -3518,6 +3600,7 @@ export class AgentSession {
  					fromExtension,
  					reason,
  					willRetry,
@@ -489,7 +502,7 @@ index 73b7c19..8d1b08b 100644
  				});
  			}
  
-@@ -3527,6 +3606,7 @@ export class AgentSession {
+@@ -3527,6 +3610,7 @@ export class AgentSession {
  				tokensBefore,
  				estimatedTokensAfter,
  				usage,
@@ -497,38 +510,43 @@ index 73b7c19..8d1b08b 100644
  				details,
  			};
  			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
-@@ -3545,6 +3625,13 @@ export class AgentSession {
+@@ -3545,6 +3629,17 @@ export class AgentSession {
  					: reason === "overflow"
  						? `Context overflow recovery failed: ${message}`
  						: `Auto-compaction failed: ${message}`;
 +				const failure = this._getCompactionFailureDetails(error);
-+				let backoffMessage: string | undefined;
++				let backoff: { backoffMessage: string; resumeAtTokens: number } | undefined;
 +				if (!aborted && reason === "threshold" && model) {
 +					const step = Math.max(4096, Math.ceil(settings.reserveTokens / 4));
-+					this._autoCompactionBackoff = { model, resumeAtTokens: this._getBackoffContextTokens() + step };
-+					backoffMessage = `Automatic compaction is paused until the context has grown by ${step} tokens, the model changes or a compaction succeeds. /compact is not held back.`;
++					const resumeAtTokens = this._getBackoffContextTokens() + step;
++					this._autoCompactionBackoff = { model, resumeAtTokens };
++					backoff = {
++						backoffMessage: `Automatic compaction is paused until the context has grown by ${step} tokens, the model changes or a compaction succeeds. /compact is not held back.`,
++						resumeAtTokens,
++					};
 +				}
  				this._emit({
  					type: "compaction_end",
  					reason,
-@@ -3552,6 +3639,8 @@ export class AgentSession {
+@@ -3552,6 +3647,8 @@ export class AgentSession {
  					aborted,
  					willRetry: false,
  					errorMessage,
 +					...failure,
-+					...(backoffMessage ? { backoffMessage } : {}),
++					...backoff,
  				});
  				await this._emitSessionCompactFailed({
  					reason,
-@@ -3559,6 +3648,7 @@ export class AgentSession {
+@@ -3559,6 +3656,8 @@ export class AgentSession {
  					aborted,
  					willRetry: false,
  					fromExtension,
 +					...failure,
++					...(backoff ? { resumeAtTokens: backoff.resumeAtTokens } : {}),
  				});
  			}
  			return false;
-@@ -3784,6 +3874,7 @@ export class AgentSession {
+@@ -3784,6 +3883,7 @@ export class AgentSession {
  					this._extensionShutdownHandler?.();
  				},
  				getContextUsage: () => this.getContextUsage(),
@@ -536,8 +554,18 @@ index 73b7c19..8d1b08b 100644
  				compact: (options) => {
  					void (async () => {
  						try {
+@@ -4479,6 +4579,9 @@ export class AgentSession {
+ 				this.sessionManager.appendLabelChange(targetId, label);
+ 			}
+ 
++			// The branch is replaced: a back-off after a failed automatic compaction belonged to the old one.
++			this._autoCompactionBackoff = undefined;
++
+ 			// Update finalized context from the canonical session projection.
+ 			this._refreshFinalizedContext();
+ 			this._restoreToolsFromTranscript();
 diff --git a/packages/coding-agent/src/core/compaction/compaction.ts b/packages/coding-agent/src/core/compaction/compaction.ts
-index fe367a7..b0fff01 100644
+index fe367a7..7ec2a74 100644
 --- a/packages/coding-agent/src/core/compaction/compaction.ts
 +++ b/packages/coding-agent/src/core/compaction/compaction.ts
 @@ -23,7 +23,7 @@ import type {
@@ -615,7 +643,7 @@ index fe367a7..b0fff01 100644
  }
  
  export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
-@@ -580,6 +632,65 @@ const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW conversation mes
+@@ -580,6 +632,86 @@ const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW conversation mes
  
  ${UPDATE_SUMMARIZATION_INSTRUCTIONS}`;
  
@@ -627,9 +655,26 @@ index fe367a7..b0fff01 100644
 +}
 +
 +/**
++ * `summary` without the file lists Pi appended at its very end (see formatFileOperations). The model
++ * wrote the rest; a block of the same shape elsewhere in the text is the model's and stays.
++ */
++function stripAppendedFileLists(summary: string): string {
++	let text = summary;
++	for (const tag of ["modified-files", "read-files"]) {
++		const open = `\n\n<${tag}>\n`;
++		const close = `\n</${tag}>`;
++		if (!text.endsWith(close)) continue;
++		const start = text.lastIndexOf(open, text.length - close.length - open.length);
++		if (start !== -1) text = text.slice(0, start);
++	}
++	return text;
++}
++
++/**
 + * Instructions of a history summary request. Without a limit these are the stock prompts. With one,
 + * the request states it; an update also states the previous summary's size and may drop what is
-+ * no longer needed instead of preserving everything.
++ * no longer needed instead of preserving everything. The size is that of the text the model wrote:
++ * the file lists Pi appended are not counted, since the model cannot shorten them.
 + */
 +function getSummarizationPrompt(limit: number | undefined, previousSummary: string | undefined): string {
 +	if (limit === undefined) return previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
@@ -639,8 +684,12 @@ index fe367a7..b0fff01 100644
 +			`SIZE: the summary may use up to ${limit} characters and must not exceed that.\n\n${SUMMARY_FORMAT_HEADING}`,
 +		);
 +	}
-+	const previous = previousSummary.length;
-+	const previousSize = `The previous summary has ${previous} characters${previous > limit ? ", which is over the limit: shorten it while updating." : "."}`;
++	const previous = stripAppendedFileLists(previousSummary).length;
++	const overLimit = previous > limit;
++	const previousSize =
++		previous === previousSummary.length
++			? `The previous summary has ${previous} characters${overLimit ? ", which is over the limit: shorten it while updating." : "."}`
++			: `The previous summary has ${previous} characters, not counting the file lists at its end (Pi keeps those separately).${overLimit ? " That is over the limit: shorten it while updating." : ""}`;
 +	return UPDATE_SUMMARIZATION_PROMPT.replace(
 +		"- PRESERVE all existing information from the previous summary",
 +		"- KEEP in full what is still needed to continue the work: goals, constraints and preferences still in force, work in progress, blockers, next steps and the data they need",
@@ -681,7 +730,7 @@ index fe367a7..b0fff01 100644
  /**
   * Returns an error message when a summarization response cannot safely be persisted.
   * A length stop contains partial text and must not become a session checkpoint.
-@@ -659,6 +770,52 @@ export async function completeSummarization(
+@@ -659,6 +791,52 @@ export async function completeSummarization(
  	return retryAssistantCall(produce, retry, requestOptions.signal, callbacks);
  }
  
@@ -734,7 +783,7 @@ index fe367a7..b0fff01 100644
  /**
   * Generate a summary of the conversation using the LLM.
   * If previousSummary is provided, uses the update prompt to merge.
-@@ -731,9 +888,11 @@ export async function generateSummaryWithUsage(
+@@ -731,9 +909,11 @@ export async function generateSummaryWithUsage(
  	retry?: RetryPolicy,
  	callbacks?: RetryCallbacks,
  	sessionId?: string,
@@ -748,7 +797,7 @@ index fe367a7..b0fff01 100644
  	if (customInstructions) {
  		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
  	}
-@@ -752,7 +911,7 @@ export async function generateSummaryWithUsage(
+@@ -752,7 +932,7 @@ export async function generateSummaryWithUsage(
  
  	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
  
@@ -757,7 +806,7 @@ index fe367a7..b0fff01 100644
  		model,
  		buildSummarizationContext(promptText),
  		completionOptions,
-@@ -760,18 +919,28 @@ export async function generateSummaryWithUsage(
+@@ -760,18 +940,28 @@ export async function generateSummaryWithUsage(
  		retry,
  		callbacks,
  	);
@@ -789,7 +838,7 @@ index fe367a7..b0fff01 100644
  }
  
  // ============================================================================
-@@ -994,10 +1163,16 @@ export async function compact(
+@@ -994,10 +1184,16 @@ export async function compact(
  		previousSummary,
  		fileOps,
  	} = preparation;
@@ -806,7 +855,7 @@ index fe367a7..b0fff01 100644
  
  	if (isSplitTurn && turnPrefixMessages.length > 0) {
  		let historyText = previousSummary ?? "No prior history.";
-@@ -1018,9 +1193,11 @@ export async function compact(
+@@ -1018,9 +1214,11 @@ export async function compact(
  				retry,
  				callbacks,
  				sessionId,
@@ -818,7 +867,7 @@ index fe367a7..b0fff01 100644
  		}
  		const turnPrefixResult = await generateTurnPrefixSummary(
  			turnPrefixMessages,
-@@ -1035,10 +1212,15 @@ export async function compact(
+@@ -1035,10 +1233,15 @@ export async function compact(
  			callbacks,
  			sessionId,
  			customInstructions,
@@ -835,7 +884,7 @@ index fe367a7..b0fff01 100644
  	} else {
  		// Just generate history summary
  		const result = await generateSummaryWithUsage(
-@@ -1056,9 +1238,11 @@ export async function compact(
+@@ -1056,9 +1259,11 @@ export async function compact(
  			retry,
  			callbacks,
  			sessionId,
@@ -847,7 +896,7 @@ index fe367a7..b0fff01 100644
  	}
  
  	// Compute file lists and append to summary
-@@ -1074,6 +1258,7 @@ export async function compact(
+@@ -1074,6 +1279,7 @@ export async function compact(
  		firstKeptEntryId,
  		tokensBefore,
  		usage: summaryUsage,
@@ -855,7 +904,7 @@ index fe367a7..b0fff01 100644
  		details: { readFiles, modifiedFiles } as CompactionDetails,
  	};
  }
-@@ -1094,7 +1279,8 @@ async function generateTurnPrefixSummary(
+@@ -1094,7 +1300,8 @@ async function generateTurnPrefixSummary(
  	callbacks?: RetryCallbacks,
  	sessionId?: string,
  	customInstructions?: string,
@@ -865,7 +914,7 @@ index fe367a7..b0fff01 100644
  	const llmMessages = convertToLlm(messages);
  	const conversationText = serializeConversation(llmMessages);
  	let promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-@@ -1102,10 +1288,22 @@ async function generateTurnPrefixSummary(
+@@ -1102,10 +1309,22 @@ async function generateTurnPrefixSummary(
  		promptText = `${promptText}\n\nAdditional focus: ${customInstructions}`;
  	}
  
@@ -890,7 +939,7 @@ index fe367a7..b0fff01 100644
  		streamFn,
  		retry,
  		callbacks,
-@@ -1113,14 +1311,15 @@ async function generateTurnPrefixSummary(
+@@ -1113,14 +1332,15 @@ async function generateTurnPrefixSummary(
  
  	const failure = getSummarizationFailure(response, "Turn prefix summarization");
  	if (failure) {
@@ -1032,7 +1081,7 @@ index eb1ae1d..96b2db9 100644
  		const ctx = this.createContext();
  		let currentMessage = event.message;
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index f942ead..9e85da6 100644
+index f942ead..99acbf9 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
 @@ -60,7 +60,12 @@ import type { Static, TSchema } from "typebox";
@@ -1070,7 +1119,7 @@ index f942ead..9e85da6 100644
  }
  
  /** Fired after context compaction fails or is aborted */
-@@ -875,6 +887,24 @@ export interface SessionCompactFailedEvent {
+@@ -875,6 +887,29 @@ export interface SessionCompactFailedEvent {
  	willRetry: boolean;
  	/** True when the failing compaction content came from a session_before_compact handler. */
  	fromExtension: boolean;
@@ -1078,6 +1127,11 @@ index f942ead..9e85da6 100644
 +	usage?: Usage;
 +	/** How the failing summary response stopped: cut off at the output limit, or a provider error. */
 +	stopReason?: "length" | "error";
++	/**
++	 * Set when this failure pauses automatic threshold compaction: the context size in tokens at
++	 * which it resumes, unless the model changes or a compaction succeeds first.
++	 */
++	resumeAtTokens?: number;
 +}
 +
 +/**
@@ -1095,7 +1149,7 @@ index f942ead..9e85da6 100644
  }
  
  /** Fired before an extension runtime is torn down due to quit, reload, or session replacement. */
-@@ -924,6 +954,7 @@ export type SessionEvent =
+@@ -924,6 +959,7 @@ export type SessionEvent =
  	| SessionBeforeCompactEvent
  	| SessionCompactEvent
  	| SessionCompactFailedEvent
@@ -1103,7 +1157,7 @@ index f942ead..9e85da6 100644
  	| SessionShutdownEvent
  	| SessionBeforeTreeEvent
  	| SessionTreeEvent;
-@@ -1573,6 +1604,12 @@ export interface SessionBeforeCompactResult {
+@@ -1573,6 +1609,12 @@ export interface SessionBeforeCompactResult {
  	compaction?: CompactionResult;
  }
  
@@ -1116,7 +1170,7 @@ index f942ead..9e85da6 100644
  export interface SessionBeforeTreeResult {
  	cancel?: boolean;
  	summary?: {
-@@ -1700,6 +1737,10 @@ export interface ExtensionAPI {
+@@ -1700,6 +1742,10 @@ export interface ExtensionAPI {
  	): () => void;
  	on(event: "session_compact", handler: ExtensionHandler<SessionCompactEvent>): () => void;
  	on(event: "session_compact_failed", handler: ExtensionHandler<SessionCompactFailedEvent>): () => void;
@@ -1127,7 +1181,7 @@ index f942ead..9e85da6 100644
  	on(event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): () => void;
  	on(event: "mcp_servers_change", handler: ExtensionHandler<McpServersChangeEvent>): () => void;
  	on(
-@@ -2329,6 +2370,8 @@ export interface ExtensionContextActions {
+@@ -2329,6 +2375,8 @@ export interface ExtensionContextActions {
  	hasPendingMessages: () => boolean;
  	shutdown: () => void;
  	getContextUsage: () => ContextUsage | undefined;
@@ -1272,10 +1326,10 @@ index bb10de6..e8f053f 100644
  				}
 diff --git a/packages/coding-agent/test/compaction-bounds-backoff.test.ts b/packages/coding-agent/test/compaction-bounds-backoff.test.ts
 new file mode 100644
-index 0000000..c18ae14
+index 0000000..6f52c87
 --- /dev/null
 +++ b/packages/coding-agent/test/compaction-bounds-backoff.test.ts
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,374 @@
 +import {
 +	type AssistantMessage,
 +	createAssistantMessageEventStream,
@@ -1460,6 +1514,70 @@ index 0000000..c18ae14
 +		expect(summariser.calls).toBe(2);
 +	});
 +
++	it("tries again after a change to another model and back, at the same context size", async () => {
++		const { harness, internals, summariser } = await createBackoffHarness();
++		const first = harness.getModel();
++		const other = harness.getModel("faux-2");
++		if (!other) throw new Error("faux-2 is not registered");
++
++		await internals._runAutoCompaction("threshold", false);
++		await internals._runAutoCompaction("threshold", false);
++		expect(summariser.calls).toBe(1);
++
++		// No attempt is weighed while the other model is selected: the change itself ends the back-off.
++		await harness.session.setModel(other);
++		await harness.session.setModel(first);
++		await internals._runAutoCompaction("threshold", false);
++		expect(summariser.calls).toBe(2);
++
++		// Selecting the model that is already selected is no change.
++		await harness.session.setModel(first);
++		await internals._runAutoCompaction("threshold", false);
++		expect(summariser.calls).toBe(2);
++	});
++
++	it("tries again after tree navigation replaced the branch", async () => {
++		const { harness, internals, summariser } = await createBackoffHarness();
++		const assistantEntryId = harness.sessionManager.getLeafId();
++		if (!assistantEntryId) throw new Error("the seeded session has no leaf");
++		growContext(harness, 10);
++
++		await internals._runAutoCompaction("threshold", false);
++		await internals._runAutoCompaction("threshold", false);
++		expect(summariser.calls).toBe(1);
++
++		// Back to the assistant response: a smaller context on another branch.
++		await expect(harness.session.navigateTree(assistantEntryId)).resolves.toMatchObject({ cancelled: false });
++		await internals._runAutoCompaction("threshold", false);
++		expect(summariser.calls).toBe(2);
++	});
++
++	it("tries again at a smaller context after an automatic compaction succeeded", async () => {
++		const { harness, internals, summariser } = await createBackoffHarness();
++
++		await internals._runAutoCompaction("threshold", false);
++		await internals._runAutoCompaction("threshold", false);
++		expect(summariser.calls).toBe(1);
++
++		// Overflow recovery is not held back; its success ends the back-off.
++		summariser.outcome = "stop";
++		await internals._runAutoCompaction("overflow", false);
++		expect(summariser.calls).toBe(2);
++		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({ reason: "overflow", aborted: false });
++		expect(harness.eventsOfType("compaction_end").at(-1)?.result?.summary).toContain("## Goal\ncompacted");
++
++		// Far below the size of the failure: without the reset this attempt would still be held back.
++		growContext(harness, 10);
++		harness.sessionManager.appendMessage({
++			...fauxAssistantMessage("after compaction"),
++			usage: createUsage(50),
++		});
++		growContext(harness, 10);
++		summariser.outcome = "error";
++		await internals._runAutoCompaction("threshold", false);
++		expect(summariser.calls).toBe(3);
++	});
++
 +	it("never holds back /compact, and a successful compaction ends the back-off", async () => {
 +		const { harness, internals, summariser } = await createBackoffHarness();
 +
@@ -1516,6 +1634,8 @@ index 0000000..c18ae14
 +		harness.session.abortCompaction();
 +		await expect(attempt).resolves.toBe(false);
 +		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({ reason: "threshold", aborted: true });
++		expect(harness.eventsOfType("compaction_end").at(-1)).not.toHaveProperty("backoffMessage");
++		expect(harness.eventsOfType("compaction_end").at(-1)).not.toHaveProperty("resumeAtTokens");
 +
 +		summariser.outcome = "error";
 +		await internals._runAutoCompaction("threshold", false);
@@ -1526,16 +1646,35 @@ index 0000000..c18ae14
 +		const { harness, internals } = await createBackoffHarness();
 +
 +		await internals._runAutoCompaction("threshold", false);
-+		const thresholdEnd = harness.eventsOfType("compaction_end").at(-1) as { backoffMessage?: string } | undefined;
++		const thresholdEnd = harness.eventsOfType("compaction_end").at(-1);
 +		expect(thresholdEnd?.backoffMessage).toContain(`${STEP} tokens`);
 +		expect(thresholdEnd?.backoffMessage).toContain("/compact");
++		// The context size at the failure plus the step.
++		expect(thresholdEnd?.resumeAtTokens).toBe(CONTEXT_TOKENS + STEP);
 +
 +		await internals._runAutoCompaction("overflow", false);
-+		const overflowEnd = harness.eventsOfType("compaction_end").at(-1) as
-+			| { reason: string; backoffMessage?: string }
-+			| undefined;
++		const overflowEnd = harness.eventsOfType("compaction_end").at(-1);
 +		expect(overflowEnd?.reason).toBe("overflow");
-+		expect(overflowEnd?.backoffMessage).toBeUndefined();
++		expect(overflowEnd).not.toHaveProperty("backoffMessage");
++		expect(overflowEnd).not.toHaveProperty("resumeAtTokens");
++	});
++
++	it("resumes exactly at resumeAtTokens", async () => {
++		const { harness, internals, summariser } = await createBackoffHarness();
++
++		await internals._runAutoCompaction("threshold", false);
++		const resumeAtTokens = harness.eventsOfType("compaction_end").at(-1)?.resumeAtTokens ?? Number.NaN;
++		growContext(harness, resumeAtTokens - CONTEXT_TOKENS - 1);
++		expect(harness.session.getContextUsage()?.tokens).toBe(resumeAtTokens - 1);
++		await internals._runAutoCompaction("threshold", false);
++		expect(summariser.calls).toBe(1);
++
++		growContext(harness, 1);
++		expect(harness.session.getContextUsage()?.tokens).toBe(resumeAtTokens);
++		await internals._runAutoCompaction("threshold", false);
++		expect(summariser.calls).toBe(2);
++		// The second failure moves the mark by the step again.
++		expect(harness.eventsOfType("compaction_end").at(-1)?.resumeAtTokens).toBe(resumeAtTokens + STEP);
 +	});
 +
 +	it("issues one summary request over several turns of a session that stays over the threshold", async () => {
@@ -1567,18 +1706,21 @@ index 0000000..c18ae14
 +});
 diff --git a/packages/coding-agent/test/compaction-bounds-events.test.ts b/packages/coding-agent/test/compaction-bounds-events.test.ts
 new file mode 100644
-index 0000000..d0ab450
+index 0000000..316e6ff
 --- /dev/null
 +++ b/packages/coding-agent/test/compaction-bounds-events.test.ts
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,597 @@
++import type { AgentTool } from "@earendil-works/pi-agent-core";
 +import {
 +	type AssistantMessage,
 +	createAssistantMessageEventStream,
 +	fauxAssistantMessage,
++	fauxToolCall,
 +	getCurrentSystemPrompt,
 +	type SimpleStreamOptions,
 +	type TranscriptContext,
 +} from "@earendil-works/pi-ai";
++import { Type } from "typebox";
 +import { afterEach, describe, expect, it } from "vitest";
 +import { type CompactionSettings, SUMMARIZATION_SYSTEM_PROMPT } from "../src/core/compaction/index.ts";
 +import type {
@@ -1774,6 +1916,92 @@ index 0000000..d0ab450
 +		expect(errors).toEqual([]);
 +	});
 +
++	it.each([
++		{ handler: false, compacts: false },
++		{ handler: true, compacts: true },
++	])(
++		"decides the between-turn check with the handler's reserve (handler: $handler)",
++		async ({ handler, compacts }) => {
++			// A tool result of about 2000 tokens in a 100000-token window. settings.json's reserve of 16384
++			// leaves the context far below the threshold; the handler's reserve puts the threshold at 2200.
++			const order: string[] = [];
++			const observedSettings: CompactionSettings[] = [];
++			const largeTool: AgentTool = {
++				name: "large_result",
++				label: "Large result",
++				description: "Returns enough content to cross the handler's compaction threshold",
++				parameters: Type.Object({}),
++				execute: async () => {
++					order.push("tool");
++					return { content: [{ type: "text", text: `large-tool-result:${"x".repeat(8000)}` }], details: {} };
++				},
++			};
++			const harness = await createHarness({
++				models: [{ id: "faux-1", contextWindow: CONTEXT_WINDOW, maxTokens: 100 }],
++				settings: { compaction: { enabled: true, keepRecentTokens: 1750 } },
++				tools: [largeTool],
++				extensionFactories: [
++					(pi) => {
++						if (handler) pi.on("compaction_settings", () => ({ reserveTokens: CONTEXT_WINDOW - 2200 }));
++						pi.on("session_before_compact", (event) => {
++							order.push("compaction");
++							observedSettings.push(event.preparation.settings);
++							return {
++								compaction: {
++									summary: "compacted history",
++									firstKeptEntryId: event.preparation.firstKeptEntryId,
++									tokensBefore: event.preparation.tokensBefore,
++									details: {},
++								},
++							};
++						});
++					},
++				],
++			});
++			harnesses.push(harness);
++			let resumedRequest = "";
++			harness.setResponses([
++				fauxAssistantMessage(`old-history:${"a".repeat(800)}`),
++				fauxAssistantMessage(`recent-history:${"b".repeat(800)}`),
++				fauxAssistantMessage(fauxToolCall("large_result", {}), { stopReason: "toolUse" }),
++				(context) => {
++					order.push("provider");
++					resumedRequest = JSON.stringify(context.messages);
++					return fauxAssistantMessage("finished");
++				},
++			]);
++
++			await harness.session.prompt("seed old history");
++			await harness.session.prompt("seed recent history");
++			expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
++			const agentStartsBefore = harness.eventsOfType("agent_start").length;
++			await harness.session.prompt("run the large tool");
++
++			expect(harness.session.getLastAssistantText()).toBe("finished");
++			expect(harness.eventsOfType("agent_start")).toHaveLength(agentStartsBefore + 1);
++			if (compacts) {
++				// Between the tool result and the next assistant request of the same run.
++				// (The check after the run may compact once more; only the first compaction is of interest.)
++				expect(order.slice(0, 3)).toEqual(["tool", "compaction", "provider"]);
++				expect(observedSettings[0]).toEqual({
++					enabled: true,
++					reserveTokens: CONTEXT_WINDOW - 2200,
++					keepRecentTokens: 1750,
++				});
++				expect(harness.eventsOfType("compaction_start")[0]).toEqual({
++					type: "compaction_start",
++					reason: "threshold",
++				});
++				expect(resumedRequest).toContain("compacted history");
++				expect(resumedRequest).toContain("large-tool-result");
++			} else {
++				expect(order).toEqual(["tool", "provider"]);
++				expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
++				expect(resumedRequest).not.toContain("compacted history");
++			}
++		},
++	);
++
 +	it("fires compaction_settings for /compact and applies the result to the request", async () => {
 +		const events: CompactionSettingsEvent[] = [];
 +		const { harness } = await createEventsHarness(
@@ -1939,13 +2167,35 @@ index 0000000..d0ab450
 +			stopReason: "length",
 +			usage: { input: 20, totalTokens: 20 },
 +		});
-+		expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
++		const end = harness.eventsOfType("compaction_end").at(-1);
++		expect(end).toMatchObject({
 +			reason: "threshold",
 +			result: undefined,
 +			errorMessage: failed[0].errorMessage,
 +			stopReason: "length",
 +			usage: { input: 20, totalTokens: 20 },
 +		});
++		// The failure starts a back-off: both events say at which context size it ends.
++		const contextTokens = harness.session.getContextUsage()?.tokens ?? Number.NaN;
++		expect(contextTokens).toBeGreaterThanOrEqual(CONTEXT_TOKENS);
++		expect(failed[0].resumeAtTokens).toBe(contextTokens + 4096);
++		expect(end?.resumeAtTokens).toBe(contextTokens + 4096);
++	});
++
++	it("computes the step of resumeAtTokens from the reserve a handler sets", async () => {
++		const failed: SessionCompactFailedEvent[] = [];
++		const { harness, internals } = await createEventsHarness((pi) => {
++			pi.on("compaction_settings", () => ({ reserveTokens: 60_000 }));
++			pi.on("session_compact_failed", (event) => {
++				failed.push(event);
++			});
++		});
++		useSummariser(harness, ["error"]);
++
++		await internals._runAutoCompaction("threshold", false);
++
++		const contextTokens = harness.session.getContextUsage()?.tokens ?? Number.NaN;
++		expect(failed[0].resumeAtTokens).toBe(contextTokens + 15_000);
 +	});
 +
 +	it("reports stopReason error for a failed request, also for /compact", async () => {
@@ -1968,6 +2218,8 @@ index 0000000..d0ab450
 +			usage: { totalTokens: 10 },
 +		});
 +		expect(harness.eventsOfType("compaction_end").at(-1)).not.toHaveProperty("backoffMessage");
++		expect(harness.eventsOfType("compaction_end").at(-1)).not.toHaveProperty("resumeAtTokens");
++		expect(failed[0]).not.toHaveProperty("resumeAtTokens");
 +	});
 +
 +	it("reports neither usage nor stopReason for a cancelled compaction", async () => {
@@ -1986,6 +2238,7 @@ index 0000000..d0ab450
 +		expect(failed[0].aborted).toBe(true);
 +		expect(failed[0]).not.toHaveProperty("usage");
 +		expect(failed[0]).not.toHaveProperty("stopReason");
++		expect(failed[0]).not.toHaveProperty("resumeAtTokens");
 +	});
 +
 +	it("reports lengthRetries on session_compact and in the result", async () => {
@@ -2143,10 +2396,10 @@ index 0000000..04e78b4
 +});
 diff --git a/packages/coding-agent/test/compaction-bounds-prompts.test.ts b/packages/coding-agent/test/compaction-bounds-prompts.test.ts
 new file mode 100644
-index 0000000..c320869
+index 0000000..c3ad00c
 --- /dev/null
 +++ b/packages/coding-agent/test/compaction-bounds-prompts.test.ts
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,391 @@
 +import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 +import type { AssistantMessage, Model, TranscriptContext } from "@earendil-works/pi-ai";
 +import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -2318,6 +2571,95 @@ index 0000000..c320869
 +		expect(await historyPrompt(1000, "p".repeat(4000))).not.toContain("over the limit");
 +	});
 +
++	describe("previous size without the file lists Pi appended", () => {
++		const NOT_COUNTED = "not counting the file lists at its end (Pi keeps those separately).";
++		const readFiles = `\n\n<read-files>\n${Array.from({ length: 400 }, (_, i) => `/repo/src/read-${i}.ts`).join("\n")}\n</read-files>`;
++		const modifiedFiles = `\n\n<modified-files>\n${Array.from({ length: 400 }, (_, i) => `/repo/src/modified-${i}.ts`).join("\n")}\n</modified-files>`;
++		const modelText = `## Goal\n${"g".repeat(292)}`;
++		// 1000 tokens: a limit of 4000 characters.
++		const sizeParagraph = async (previousSummary: string) => {
++			const prompt = await historyPrompt(1000, previousSummary);
++			// The previous summary is passed to the model unchanged, lists included.
++			expect(prompt).toContain(`<previous-summary>\n${previousSummary}\n</previous-summary>`);
++			const instructions = prompt.slice(prompt.indexOf("</previous-summary>"));
++			return instructions.split("\n").find((line) => line.includes("4000 characters")) ?? "";
++		};
++
++		it("does not call a short summary with long lists over the limit", async () => {
++			expect(modelText).toHaveLength(300);
++			expect(readFiles.length).toBeGreaterThan(4000);
++			expect(modifiedFiles.length).toBeGreaterThan(4000);
++
++			const paragraph = await sizeParagraph(`${modelText}${readFiles}${modifiedFiles}`);
++
++			expect(paragraph).toContain(`The previous summary has 300 characters, ${NOT_COUNTED} Spend the room`);
++			expect(paragraph).not.toContain("over the limit");
++		});
++
++		it.each([
++			["a read-files block", readFiles],
++			["a modified-files block", modifiedFiles],
++		])("leaves out %s alone", async (_label, block) => {
++			const paragraph = await sizeParagraph(`${modelText}${block}`);
++
++			expect(paragraph).toContain(`The previous summary has 300 characters, ${NOT_COUNTED}`);
++			expect(paragraph).not.toContain("over the limit");
++		});
++
++		it("says that the model's text is over the limit in a sentence of its own", async () => {
++			const longText = `## Goal\n${"g".repeat(4993)}`;
++			const paragraph = await sizeParagraph(`${longText}${readFiles}${modifiedFiles}`);
++
++			expect(paragraph).toContain(
++				`The previous summary has 5001 characters, ${NOT_COUNTED} That is over the limit: shorten it while updating. Spend the room`,
++			);
++		});
++
++		it("keeps the sentence as before for a summary without lists", async () => {
++			const paragraph = await sizeParagraph(modelText);
++
++			expect(paragraph).toContain("The previous summary has 300 characters. Spend the room");
++			expect(paragraph).not.toContain("not counting");
++			expect(await sizeParagraph(`## Goal\n${"g".repeat(4993)}`)).toContain(
++				"The previous summary has 5001 characters, which is over the limit: shorten it while updating. Spend the room",
++			);
++		});
++
++		it("counts a read-files block in the middle of the text", async () => {
++			const previousSummary = `${modelText}${readFiles}\n\n## Next Steps\n1. continue`;
++			const paragraph = await sizeParagraph(previousSummary);
++
++			expect(paragraph).toContain(
++				`The previous summary has ${previousSummary.length} characters, which is over the limit`,
++			);
++			expect(paragraph).not.toContain("not counting");
++		});
++
++		it("counts the model's own block before the lists Pi appended", async () => {
++			const withOwnBlock = `${modelText}${readFiles}\n\n## Next Steps\n1. continue`;
++			const paragraph = await sizeParagraph(`${withOwnBlock}${readFiles}${modifiedFiles}`);
++
++			expect(paragraph).toContain(
++				`The previous summary has ${withOwnBlock.length} characters, ${NOT_COUNTED} That is over`,
++			);
++		});
++
++		it("strips only the exact trailing form", async () => {
++			// Text after the closing tag, the lists in the other order, and a block that is not closed.
++			for (const previousSummary of [
++				`${modelText}${readFiles}\n`,
++				`${modelText}${modifiedFiles}${readFiles}`,
++				`${modelText}\n\n<read-files>\n/repo/a.ts`,
++			]) {
++				const paragraph = await sizeParagraph(previousSummary);
++				const counted = previousSummary.endsWith("</read-files>")
++					? previousSummary.length - readFiles.length
++					: previousSummary.length;
++				expect(paragraph).toContain(`The previous summary has ${counted} characters`);
++			}
++		});
++	});
++
 +	it("keeps the additional focus after the bounded instructions", async () => {
 +		const prompt = await historyPrompt(30000, "previous", "keep migration decisions");
 +
@@ -2451,10 +2793,10 @@ index 0000000..c320869
 +});
 diff --git a/packages/coding-agent/test/compaction-bounds-retry.test.ts b/packages/coding-agent/test/compaction-bounds-retry.test.ts
 new file mode 100644
-index 0000000..a33bf5d
+index 0000000..a8ef269
 --- /dev/null
 +++ b/packages/coding-agent/test/compaction-bounds-retry.test.ts
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,295 @@
 +import type { AgentMessage } from "@earendil-works/pi-agent-core";
 +import type { AssistantMessage, Model, TranscriptContext, Usage } from "@earendil-works/pi-ai";
 +import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -2698,6 +3040,33 @@ index 0000000..a33bf5d
 +			"Turn prefix summarization failed: generation hit the token cap and the summary is incomplete",
 +		);
 +		expect(error?.usage).toMatchObject({ input: 120, output: 70, totalTokens: 190 });
++		expect(error?.stopReason).toBe("length");
++	});
++
++	it("does not retry when the signal is aborted while the cut-off answer arrives", async () => {
++		const controller = new AbortController();
++		completeSimpleMock.mockImplementationOnce(async () => {
++			controller.abort();
++			return cutOff();
++		});
++		completeSimpleMock.mockResolvedValue(complete());
++
++		const error = await generateSummaryWithUsage(
++			messages,
++			createModel(),
++			undefined,
++			"test-key",
++			undefined,
++			controller.signal,
++		).then(
++			() => undefined,
++			(failure: unknown) => failure as Error & { usage?: Usage; stopReason?: string },
++		);
++
++		// The cut-off answer is not accepted, and no second request is spent on a cancelled compaction.
++		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
++		expect(error?.message).toBe("Summarization failed: generation hit the token cap and the summary is incomplete");
++		expect(error?.usage).toMatchObject({ input: 100, output: 50, totalTokens: 150 });
 +		expect(error?.stopReason).toBe("length");
 +	});
 +
