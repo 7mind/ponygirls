@@ -1959,6 +1959,132 @@ and `members` as statements (S2-B4); whether the bound of 512 rooms and the sear
 (S2-B5, with the six seconds); the native lanes (S2-B6); the migration (S2-BM), whose import writes `blabber.due`
 rows with the server stopped, which is what a start's empty memory is for.
 
+### 9.18 Blabber's pull on ClickHouse in two parts, its acknowledgements in steps, and the storage's admissions (slice S2-B2, 2026-12-03)
+
+Branch `agent/blabber-pull-in-steps`, base `7a0d4ccfe`. The specification is the Blabber ClickHouse design: 2.3, 2.5,
+2.6 (a) and (b), 2.7, 3.2, 3.3, 4.2, 4.3 with the amendments 13.4, 13.5, 15 (as 18 restates it), 16 (i) and (ii), 17
+and 18. No sentence of a port changed, `shared/` is untouched, no statement of PostgreSQL changed, the in-memory store
+and the test store that writes later are as they were. No kind is added and no row's form changes: the layout number
+stays 3 (the count `n2` of a participant's description was written since S2-B1 and is read now). Evidence:
+`.local/storage-ports/evidence/blabber-pull-in-steps/` (`verification.txt` is its index).
+
+**1. The pull in two parts** (`blabber.storage.clickhouse.PullSteps`). The answer is `PullRule.atSnapshot` in a unit
+that only reads, with the participant's mark as that state has it; what was decided waits in the storage; a step is
+one unit that may write, and steps run one at a time, driven by a fiber that the first waiting pull starts and that
+ends when nothing waits. A step takes what waits *when its work begins on the writer's thread* (what came while its
+unit waited for its turn is in it), reads every row it decides from in one statement before it decides anything, and
+records each pull inside a scope of the unit by `PullRule.Decided.written`. A pull is cancelable while it reads its
+answer and not from then to its step's end. A step's failure is each of its pulls'. A step whose unit never began
+(refused by the queue of units that write, or it waited there too long) has taken nothing: it then takes what waits
+at that moment, as far as a step reaches, and fails those pulls with its failure, so that no pull is taken by two
+steps, no step runs while nothing waits, and a pull that came when `n` waited before it is answered or failed by the
+`n + 1`-th step after its arrival.
+
+Every sentence of 2.5's table for a pull holds by the mechanism named there, with two differences from the design:
+
+- *A step's size.* 2.3 has a step of 256 pulls read in one `getAll` of 1 024 keys; the engine's bound is 256 keys a
+  call. A step takes as many pulls as the keys of one call hold (`PullSteps.StepKeys`: four rows a pull, shared where
+  pulls have them in common: 127 pulls of one room's sessions, 64 of sessions of 64 rooms), chosen against 256 pulls
+  in three calls by measurement: 2 120 against 2 170 pulls a second, half the hold of the queue, and one statement
+  for a group commit to declare.
+- *Where the queue's bound is counted.* The storage holds as many pulls as the service has connections from a
+  pull's beginning, not from its answer: one beyond them is refused before it reads.
+
+**2. The mark** (2.6 (a)) is the participant's id with the count `n2` of its description row, read in the answer's
+snapshot and in the step. Equal: `Since.OnlyAcknowledgements`, the answer stands whatever the head has become, and
+the reach is written. Otherwise (`Since.Written`; also where the participant is gone or another has the session): the
+pull is decided again. The storage never passes `Since.Unknown`, so it never compares the head. 13.5's three points:
+(i) the standings of a step's pulls are counted, not read together (the README's figures: three statements and 22 ms
+a pull that is decided again; reading them together is the shared account adapter's to offer); (ii) a step fails a
+pull `conflict-with-writer` in one process where it would be decided again with more than a page above its cursor,
+without judging its caller again, and the README lists it; (iii) the gate is a constructor hook, below.
+
+**3. The hook** (`StepHook`, a constructor value of the storage and no part of a port; `Main` names
+`StepHook.None`, which is `transaction(work)` and nothing else). `unit(transaction)(work)` runs the unit of work of
+one step: a suite waits there for its gate, so a step is held before its unit arrives in the queue of units that may
+write, with nothing of the engine held, and a suite puts `FailingChatStore` there so that a failure armed for a pull
+is the step's. `taken(pulls)` is told how many pulls a step whose unit ended well took, those that came out empty
+among them. It holds nothing inside a step: what falls there is shown by the engine's fixtures (a second engine, the
+server killed, the queue full).
+
+**4. The admissions** (3.3; `StoreAdmissions`) are constructor values of the storage that `Main` derives from
+`maxConnections`, with no member of the configuration: 32 units that only read at once (by measurement: the server
+answers 32 of a pull's reads at once as fast as one, 18 ms against 16, and 64 half as slow again) and as many
+waiting as there are connections; as many units that may write waiting, and 16 more for what no connection waits
+for; as many pulls; and for `background` an admission of its units that only read, 8 of the 32 places with as many
+waiting, which refuses as the engine's admissions do. `background` is therefore another object than `chat` in front
+of the same store; nothing in main sources relied on the two being one. What each caller of `background.read` does
+with such a refusal is what it did with the engine's: the hub's dispatcher logs a line and offers the batch to the
+sockets without the members' read; a socket's authorisation of a hint raises and the socket closes; a sweep's pass
+ends and is made at the next interval; a start's projection ends the start.
+
+**5. Existing cases that pinned what this slice replaces**, each restated in a commit of its own after its failing
+run was kept (`failing-first/`), by the owner's standing rule for a case of the ClickHouse leg alone that pins how
+the adapter runs an operation (Q358): `ClickHouseStorageSuite`'s pull held across a second engine's detach (old: the
+pull fails `conflict-with-writer`; new: it is decided again in its step, judged twice, and answers empty), whose old
+assertion a new case shows for a step that is open across the other process's commit; the same suite's pinned
+statements of a pull (old: four and five; new: the reading unit's and the step's, six and seven);
+`ClickHouseBlabberStorageSuite`'s "background is chat" (old: `background eq chat`; new: a read through `background`
+of what a request stored through `chat`), with the admission's own case in `ClickHouseStorageSuite`. And one fixture
+change by the owner's rule for a case whose store moves into a fixture (Q359): `BatchingPullCases` and the routes'
+held case take their store through `HeldStore`, three lines of one case among it; the legs of the test store ran the
+same 30 cases with the same results before and after (`fixture/by-leg.txt`).
+
+**6. Cases.** On the adapter with its steps held: `ClickHouseHeldPullSuite` (the 15 cases of the form that goes by
+the store's mark, the cursor beyond the head and the failed step with both failure points among them) and
+`ClickHouseHeldRoutesSuite` (1). `ChatPullContract`, `StoreFailureContract` and `StoreFailureHttpContract` on this
+leg with the failing store under the steps. `ClickHousePullSuite` (11): two pulls of one participant in one step; an
+attach of the session and messages in the gap, with more than a page above the cursor `conflict-with-writer`, and
+through the routes `503` with `Retry-After: 1`; an archive and the absence sweep in the gap; a pull's work that
+throws after it wrote; a step refused by the queue of units that write; a pull beyond those the storage holds; the
+server killed after a step's block landed and before it is whole; two engines on one database, each way; a step at
+its size. `ClickHouseStorageSuite`: the background's admission and the production admissions.
+
+**7. The design's 16 (i) and (ii).** The port states each of the three sentences, so each is now a case of a
+contract on every leg, and passes on PostgreSQL and in memory as they are: a second message of one sender and request
+id is refused and nothing of its unit exists (`ChatStoreContract`); every participant of a room of sixteen sessions
+and a person is read, by session, in the roster and in the room list's counts (`ChatStoreContract`); a pull far
+behind its room with a limit below what lies above its cursor answers the newest and counts the others
+(`ChatPullContract`). On the ClickHouse leg they cross the request row's read, three pages of participants and the
+count over the buckets' typed columns; the mutations that only `ClickHouseStorageSuite` caught fail them now.
+
+**8. Measured** (`blabber/README.md`, "The pull, in steps, and the admissions", with the loads): a step of 127 pulls
+of one room 66 ms; a post beside 64 waiting sessions 167 ms and beside 256 249 ms, where it is 115 ms alone and where
+S2-B1's pulls put 2.4 to 24 s of units before the next post; 371 and 518 pulls recorded a second in those rooms;
+256 attaches at once all served within 10.4 s, of 1 000 a quarter refused after the queue's 30 s; the standings of a
+step of 127 pulls decided again 2.8 s; the worker's look 65 to 72 ms at 3 000 parked or expired jobs, a claim 192 ms.
+The figures confirm that the report as an operation of the port (2.8, item 7) is needed for the reason the design
+gives (each report is a unit of the queue); its size was not measured (one person reported).
+
+**Mutations** (`mutations/summary.txt`; 17, each applied alone and reverted, each failing a case on the ClickHouse
+leg). The three of 2.6 (a) as they apply here: the cursor written in place of the reach; the mark not compared, which
+takes the place of "the head not compared", since the storage never passes `Since.Unknown`; the mark not raised by a
+`reattach` that changes nothing. Those of 9.9's follow-up that apply: an answer returned before its step; every pull
+of a step given the first one's outcome; a failed step answered as success for one of its pulls; a pull cancelable
+between its answer and its step. And: a step that takes one more than its size; pulls of one participant written out
+of their order; a step that fails before its work leaving its pulls waiting; a `background` without its admission; a
+pull decided again reading beyond a page inside the queue; no scope around a pull of a step, and a dropped scope not
+forgotten by the unit; and the three that only `ClickHouseStorageSuite` caught before (a page of participants that
+drops its last row, the count of a pull far behind counting its own messages, the request row not read before a
+message is stored), which fail the contracts' new cases on this leg.
+
+**PostgreSQL unchanged.** No main source outside `blabber.storage.clickhouse` changed but a Scaladoc of `ChatService`
+and `Main`'s ClickHouse branch. The statement trace by the method of 9.5 (`trace/`), four suites at the base
+`7a0d4ccfe` and at `d9cc962d0` without this slice's three contract cases: `PostgresChatSuite` identical (14 828 units,
+111 shapes); `PostgresChatStoreSuite` (51 shapes), `PostgresChatPullSuite` (24) and `PostgresSemanticsSuite` (65) the
+same shapes, their counts differing only for units of cases that race (a pull beside posts, the pool's resets of a
+connection, the probe for a waiting lock), as two runs of one tree differ (9.9).
+
+**Where the design and the code differ** (the code holds): 2.3's step of 256 pulls and 1 024 keys (above); 2.3's
+"the queue admits" counted from a pull's beginning; 3.3's `background` "is the same store as `chat`" is the same
+store behind an admission, another object; 2.5 and 3.2 say a unit is refused `conflict-with-writer` only while a
+second process writes (13.5 (ii) already corrects it); 4.2's `a` and `b` of a step are 33 ms and 0.26 ms a pull,
+not 50 and 0.33; 13.5 (i)'s "several seconds at W = 256" is 2.8 s for the 127 pulls a step takes.
+
+**Left**: the report as an operation and the reads in few statements (S2-B4); the route table measured again (Q327);
+whether the 30 s of the queue becomes a member of the configuration; the standings of a step's pulls in one statement
+(shared); group commit, in which a step is one member with its one read declared.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
