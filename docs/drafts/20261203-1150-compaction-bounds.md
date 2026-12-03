@@ -241,13 +241,18 @@ summary (text the model wrote and the lists Pi appended, split by the rule of 3.
 size at which automatic attempts resume, an error text cut at 300 characters, and for a success
 the id of Pi's compaction entry. No summary text and nothing of the conversation.
 
+An attempt begins with `session_before_compact`. A failure event with no such beginning is Pi
+refusing or giving up before any summary was asked for (`/compact` with nothing to compact or right
+after a compaction; overflow recovery that already used its one compaction): it is not an attempt,
+leaves no record, and changes neither the counts nor the badge. Pi shows its own line for it.
+
 Compactions made before the extension was loaded are read from Pi's `compaction` entries on the
 branch, which hold no duration, no trigger and no failed attempts; the panes show a dot for what
 was not recorded. The clock is a parameter of the extension's registration function.
 
 ### 4.3 Panes, badge, commands
 
-As in the mock-up, with these differences:
+As in the mock-up, with these differences (1 to 5 agreed before the work, 6 added in review):
 
 1. The summary line compares the model's text with the limit, since the limit applies to it:
    `model text 83.0k of 120k characters · file lists 11.1k`.
@@ -262,9 +267,13 @@ As in the mock-up, with these differences:
 5. The attempts table drops secondary columns at narrow widths and names them
    (`hidden at this width: …`); number, time and result stay.
 
+6. A fourth short command, `keep`, beside the three of the mock-up: every field of the settings
+   pane has a short form, and a faulty session entry can be passed over by setting or inheriting
+   all four fields in the session (the settings pane does not open under a fault).
+
 Commands: `/compaction` (status pane; as text where there is no terminal UI), `/compaction settings`,
 `/compaction [project|default] at <75%|750k|inherit>`, `… limit <30k|0|inherit>`,
-`… thinking <level|session|inherit>`, with argument completion. The badge has its place in
+`… thinking <level|session|inherit>`, `… keep <20k|inherit>`, with argument completion. The badge has its place in
 `BORDER_ORDER` and is shown only while the last automatic attempt on the branch failed, or on a
 fault.
 
@@ -292,6 +301,12 @@ extension instead, by model id:
   `{ "version": 1, "compactAtTokens": { "<model id>": 750000, … } }`;
 - read by the extension as part of its managed layer (4.1), under the rule that a token value
   applies only where the window can hold it. On a 1M window this is the reserve of 250k.
+
+Named sandbox profiles get the file like the other files Home Manager writes into the agent
+directory: it is in the default of `smind.hm.dev.llm.yolo.piSharedAssets` (`nix/hm/yolo.nix`; a
+flake assertion requires every such file to be listed there) and in the two launchers' built-in
+lists that apply when that option's export is absent. The extension's own writable files
+(`compaction.json`) are not shared: they stay per profile, as the other extensions' are.
 
 Consequences, stated: the threshold of 750k holds only in processes that load the extension
 (subagent workers do not, and keep 900k; the size limit of 5.1 holds for them too); a model that is
@@ -329,9 +344,17 @@ not in the pinned catalogue keeps 900k until the catalogue is refreshed with a P
 | final (`4cbc2dcbe`) | scann-cd, kept out of the tuning | 147,006, a quarter of it a copied list | ok, no retry | 2 (split turn) | 64,101 (19,113) | 99,618 | 37,225 | 559 s | 3.95 dollars |
 
   In the second, the new summary holds Pi's lists once and no copy by the model.
-- Not exercised against the real model: the retry of a cut-off summary (unit tests only; a run
-  needs a cut-off first, about 20 dollars and 25 minutes), the back-off in a live session, and the
-  `compaction_settings` event with a real extension (unit E).
+- In a real terminal (private tmux server, disposable agent directory, the built package of
+  `4cbc2dcbe`, no extension) against a scripted provider with a window of 20000 tokens, 2026-12-03
+  13:25 UTC: a summary cut off at the output limit got one more request, at the lowest thinking
+  level and with the retry note, whose limit was 4000 characters (the model's output tokens, no
+  limit being configured); cut off again, the failure line carried the pause ("Automatic compaction
+  is paused until the context has grown by 4096 tokens, …"); the next turn, below the resume size,
+  made no summary request; overflow recovery on the turn after it and `/compact` were not held
+  back; `/compact` with the provider answering normally compacted; Pi exited with status 0.
+- Not exercised against the real model: the retry of a cut-off summary and the back-off (unit
+  tests and the scripted provider above; a run with the real model needs a cut-off first, about 20
+  dollars and 25 minutes).
 
 ## 8. Prompt wording and measurements
 
