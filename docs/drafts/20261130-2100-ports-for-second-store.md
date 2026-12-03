@@ -1527,7 +1527,9 @@ refused start would be a behaviour PostgreSQL does not have; bodies always count
 eight rows for every installation). **The store records the largest `limits.bodyBytes` it was migrated with**, in its
 layout row beside the bucket (`{"layout":3,"bucket":1024,"bodyBytes":8192}`), and a page is counted from the larger
 of the record and the configured limit, where a process learns its layout: once, with its first unit that needs a
-message's key or a page, or from its own `migrate`. `migrate` raises the record where the configuration's limit is
+message's key or a page, or from its own `migrate`. (A `migrate` beside a serving process may raise the record; the
+serving process keeps the page it counted, which stays sufficient because it stores no body above its own limit and
+one process serves a database, Q293.) `migrate` raises the record where the configuration's limit is
 larger, in its unit, and puts nothing where it is not; nothing lowers it; no start is refused for a lowered limit. A
 process whose limit is above the record and which has not migrated is refused where it first needs the layout ("the
 store's record of limits.bodyBytes is N, below this configuration's: migrate it first"), as one on a store without a
@@ -1577,6 +1579,164 @@ record, whose heaviest row one answer cannot hold is refused: the limit when the
 when the layout is learned and at `migrate`. At the default 256 rows; eight for a store that took bodies of 1 MiB,
 whatever its limit is now." 13.5 (ii) then says eight where it says ten, and 2.2's row of `blabber.layout` gains the
 record and the number 3.
+
+### 9.14 Blabber's store is selected by its configuration (slice S2-B5, 2026-12-03)
+
+Branch `agent/blabber-store-selection`, base `3785928dd`. The specification is the Blabber ClickHouse design, its
+sections 6.1 and 6.2 with the amendments of sections 13 to 15; the precedent is Haystack's selection
+(`haystack/server/README.md`, "Selecting it"). No sentence of a port and no route's answer changed; nothing under
+`shared/` or `nix/` changed. Evidence: `.local/storage-ports/evidence/blabber-store-selection/` (`verification.txt` is
+its index).
+
+**Built.** `Config`: the optional key `storage` (absent: `postgresql`) and the section `clickhouse` (`url`,
+`database`, `user`, optional absolute `passwordFile`, optional `startWaitMs`; no other member), each section validated
+when it is present; `database` is optional once ClickHouse is selected. `Config` has `store`, `postgresql` and
+`clickhouse` in place of `database`, `databaseStartWait` and `databasePool`. `Main`: one function (`opened`) names the
+two backends and gives the storage of the selected one with what ends a serving process from below the ports; the
+stages keep their names; on ClickHouse `database-wait` is `ClickHouseWait`, `database` the process's one engine with
+`EngineConfig.production`, `migrate` the storage's (the tables, then one unit for the three layouts), and `serve` is
+raced with `engine.faulted`. `StartFailure.Known` takes the engine's names from `ClickHouseStart.known`. Three
+commands, as before. `ConfigSuite` has the selector's and the section's cases (48 new, 61 in all);
+`ClickHouseMainSuite` (6 cases, the ClickHouse lane) starts `Main` in a child JVM on an owned ClickHouse.
+
+**The existing cases that followed the selector** (five expressions of two cases of `ConfigSuite`, nothing else of any
+case): in "the example configuration loads and carries the production values", `config.database.limits.maxConnections`,
+`config.databasePool` with `config.database.limits`, and `config.databaseStartWait` read the same values through
+`config.postgresql`; in "the optional database members are those of the shared runtime", `config.databaseStartWait` and
+`config.databasePool` likewise.
+
+**Where it differs from Haystack's selection, and why.** A refusal names the member (`invalid configuration:
+clickhouse.url`, `clickhouse.(unknown member)`, `storage`), because every refusal of Blabber's configuration does;
+the engine's rules for an endpoint are asked one member at a time for that. No `$CREDENTIALS_DIRECTORY/`: Blabber's
+files are absolute paths. No `migrate-store`, no `revert-store` (S2-BM). `known` names the engine's failures and
+`ConfigFault` only: `AccountFailure` and `RetrievalError` at a start stay `code=internal`, as on PostgreSQL, where
+Haystack names them (Q274); naming them changes a line of PostgreSQL's start. The suite does not kill the owned
+server: its unreachable server is an address at which nothing listens, with a `database` section beside it that is
+not asked; a server that comes back during a wait and under a serving process are Haystack's cases only (the wait is
+the engine's `ClickHouseWaitSuite`; what the routes answer for a store that is away is 9.4's and its contracts').
+
+**Where it differs from the design.** 6.2's row `database` says "with Blabber's readers' admission": the engine is
+built with its production configuration and the admissions are left to S2-B2 (3.3). 6.2's refusal of a store in the
+middle of a migration and the fourth command are S2-BM's. 3.3 leaves to this slice whether the queue's 30 s becomes a
+member of `clickhouse`: no member is proposed, because nothing measured here waits in an admission; it is S2-B2's
+measurement of a burst that can say. 6.1 does not say how a missing section is told: with PostgreSQL selected the
+required members are exactly those of before (the same refusal for the same file, also for a file with two faults);
+with ClickHouse selected `clickhouse` takes the place of `database` among them.
+
+**PostgreSQL unchanged**, shown twice (`postgres/`). *The lines*: `blabber.Main` of the base and of this slice, each
+from its jar on one classpath, ran the same 42 commands and starts on an owned cluster (the usage line, `check-config`,
+`migrate` twice, `serve` twice with six requests and SIGTERM, an occupied port, the database away for `startWaitMs`, a
+wrong password, a database the server does not have, and ten faulty configurations through the three commands, among
+them a file without `database` and with a second fault): the output is identical line for line, the access log's
+request ids and durations apart, and a second run of the base is identical too. *The statements*, by the method of
+9.5 over those same runs: 478 statements in 38 sessions, 168 units of 27 shapes, the same shapes with the same counts
+before and after. The PostgreSQL lane runs no suite of the ClickHouse configuration.
+
+**Measured** (`measure/`; the README's "Measured at a start"): a start on a database that holds nothing is ready
+3.0 to 3.9 s after the process began, on a store with 2 000 messages 28 to 29 s, of which the projection is 24.5 to
+25.8 s (12 to 13 ms a message, at every start, until S2-B3); the accounts' reload is 43.5 to 46.3 ms at the median
+on an idle server, 4.2 to 4.4 % of the writers' queue at the example's `authReloadMs` (the design: 3 %; Q-B6:
+nothing changed, and nothing asks for a change); a post through HTTP 130 ms. Loads of 61 to 113. The figure of the
+design's section 14 for a member of 512 rooms (about 2 s) is restated, not measured again: a search has no deadline
+of its own in the server, and the store's bounds (20 s a statement, 60 s a unit) hold it; the 512-room bound stands.
+
+**Mutations** (`mutations/summary.txt`; six, each applied alone and reverted, each failing a case): the selector
+ignored (all six cases of `ClickHouseMainSuite`, the one with a `database` section beside by its lines); an unknown
+member of `clickhouse` accepted (two cases of `ConfigSuite`); `database` required although ClickHouse is selected (37
+cases of `ConfigSuite`); `engine.faulted` not raced (the fault's case: the process does not end); the layout unit
+skipped at `migrate` (three cases of `ClickHouseMainSuite`); another layout read as this one (the layout's case).
+
+**Found, not changed.** (i) `AccountFailure` and `RetrievalError` at a start are `code=internal` on both stores
+(above); on ClickHouse that is also how account rows of another layout end `migrate`. (ii) Nothing in the store
+refuses a second `serve` (Q293 says one; the README says so). (iii) A start projects through the index's `put` of
+each message, 12 to 13 ms each: a store of 100 000 messages would bind after about 20 minutes at every start until
+S2-B3. (iv) A wrong password is `clickhouse-194` on the suites' server; `clickhouse-516` (an unknown user) is the
+engine's README's and has no case here.
+
+**Proposed amendments of the design**: 6.1 says how a refusal names its member and that paths are absolute; 6.2's row
+`database` loses "with Blabber's readers' admission" until S2-B2; 6.2 says that account rows or an index of another
+layout end a start `code=internal` unless the owner has them named; 4.3's 3 % for the reload is 4.2 to 4.4 %; 5's
+"100 000 messages 12 minutes at every start" is about 20 minutes by this measurement.
+
+**Left**: the admissions and the pull in steps (S2-B2); the projection that costs what changed, the scope hint,
+`purgeAll`, the semantic suite (S2-B3); the reads in few statements (S2-B4); the native lanes, the module's options
+and the provider's check (S2-B6); the migration and its refusals (S2-BM).
+
+### 9.15 Follow-up of the review of S2-B5 (slice S2-B5-2, 2026-12-03)
+
+The review approved `288d2f7a2` and left four advisories; each is built as it was decided. No sentence of a port and
+no route's answer changed; nothing under `shared/` or `nix/` changed. Evidence:
+`.local/storage-ports/evidence/blabber-store-selection/followup-1/`.
+
+- **A1, the reverse isolation.** `ConfigSuite` has one case more (62): `migrate` through `Main.run` with no `storage`
+  (and with `"postgresql"`), the database away for a `startWaitMs` of 1000 and a `clickhouse` section beside it ends
+  with PostgreSQL's two lines alone, as without the section; at an address where the case listens nobody connects.
+  Mutation, reverted: `Main` waiting for the file's `clickhouse` section on a PostgreSQL start fails it
+  (`clickhouse-unreachable` in place of `jdbc-08001`). Its limit: without a server it cannot show what a start does
+  after PostgreSQL has answered.
+- **A2, account rows and an index of another layout.** Reproduced first: the layout case of `ClickHouseMainSuite`
+  gained two arrangements (its one existing arrangement and assertions as they were), each a database with the row
+  `account.layout`, or `retrieval.layout` of the namespace, under another number, and ended `blabber failure
+  stage=migrate code=internal error=AccountFailure|RetrievalError message="unexpected failure"`. Then the mapping, on
+  the ClickHouse branch of `Main`'s `opened` alone: `code=config error=ConfigFault message="the account rows are of
+  another layout"` and `… "the index is of another layout"`, nothing written. Haystack in the same two states, read
+  in its `Main.known` and its storage's `migrate` and not run (no case of Haystack's arranges them): `haystack
+  failure stage=migrate code=config error=AccountFailure message="config"` and `… error=RetrievalError
+  message="config"`. PostgreSQL's branch passes its storage's `migrate` as it is.
+- **A3, the README.** The two ranges are those of the kept report (`migrate` 0.11 to 0.12 s where it finds the store
+  laid out; `accounts` after the first installation measured on the store with messages only); a database's name
+  does not begin with a digit.
+- **A4, the server away under a serving process.** A seventh case of `ClickHouseMainSuite`, with the fixture's `kill`
+  and `start` (started again in the case's own `finally`): `503` `unavailable` while it is away; the reload's two
+  lines, once each; the same process serving again; the first write after the return refused once more and then
+  stored. The README's sentences are of that case or marked as read.
+
+**Found, not changed.** While the reload of the accounts is refused a request is answered before its body is read,
+and the listener then closes the connection although the answer says `Connection: keep-alive` (seen with a raw
+socket that sends its headers first; with the JDK's client the next request on that connection ended `HTTP/1.1
+header parser received no bytes` twice). It is the listener's handling of an unread body and not the store's; a
+client has to connect again. Whether an answer given before the body should say `Connection: close` is open.
+
+### 9.16 The selection on the storage's record of the largest body, and the review of S2-B5-2 (slice S2-B5-3, 2026-12-03)
+
+S2-B5 and S2-B5-2 were approved and not merged: S2-B1-3 changed the layout row under them (9.13: layout 3, the
+record of the largest `limits.bodyBytes`). This slice merged `agent/blabber-message-page` at `88a4a3066` and is built
+on it. No sentence of a port, no route's answer, no member of `Config` and nothing of how a page is counted changed;
+`Main`'s call of `StoreShape.production` keeps its two arguments. Evidence:
+`.local/storage-ports/evidence/blabber-store-selection/followup-2/`.
+
+- **The expectations that followed the storage** (the only existing ones that changed): `ClickHouseMainSuite`'s
+  `LayoutRow`, `{"layout":1,"bucket":1024}`, is `{"layout":3,"bucket":1024,"bodyBytes":8192}` (two cases: "serve on a
+  database that holds nothing", "check-config reaches no store; migrate lays out"). Its row of a layout to refuse,
+  `{"layout":2,"bucket":1024}`, stays, and is refused for its number (`StoreLayout.laid` compares the number before
+  it reads a member); the layout case arranges beside it a row with every member this binary writes under a later
+  number, `{"layout":4,"bucket":1024,"bodyBytes":8192}`, refused with the same line. The README's row `migrate` of
+  "A start" names the record.
+- **The two starts, through `Main`** (a case of `ClickHouseMainSuite`, 31 s at a load of 68 to 46). One database,
+  three serving processes. Under `limits.bodyBytes` 8 192 the store is laid out with that record. A start under
+  1 MiB raises the record in its own `migrate` stage (`Main.run` runs `stage("migrate", …)` for `serve` before it
+  serves) and stores, through `POST /api/v1/post`, ten bodies of 1 MiB of control characters: the heaviest a body
+  can be, a page of such rows is 8, and ten are beyond one answer of the store (70 MiB against 64). A start under
+  8 192 again leaves the record (the layout row holds its two versions, 8 192 and 1 048 576, after each start), and
+  a history, a pull of another session and the room list answer: every byte of the ten bodies is counted in the
+  history's and in the pull's answer. Full megabytes fit the leg's bound; nothing was made smaller.
+- **The README** says what an operator must know of the record ("Selecting it": raising takes effect at the next
+  start's `migrate` stage; lowering never makes the pages larger again; 256 rows a page at 8 KiB, 8 at 1 MiB).
+  S2-B1-3's advisory (documentation only): `StoreLayout`'s Scaladoc, the README and 9.13 say that a `migrate` beside
+  a serving process may raise the record and why the serving process's page stays sufficient.
+- **The review of S2-B5-2.** A1: "every request" is a request that needs a credential; `health` and `versions` reach
+  neither the accounts nor the store (read from `Http.dispatch`), so `health` does not tell that the store is away;
+  the older sentence on a refused reload has the same exception. A2: `PostgresMainSuite` (the PostgreSQL lane, one
+  case): `Main` in a child JVM on the lane's own database with a `clickhouse` section beside `database` at an address
+  where the case listens: `migrate` exit 0, `serve` to its ready line and exit 0, no line of ClickHouse, nobody
+  connects. Mutation, reverted: `Main` waiting for that section after PostgreSQL's pool is opened fails it
+  (`clickhouse-unreachable`). A3: `database-wait` is 0.24 to 0.32 s, as the kept report has it.
+- **The listener of 9.15's "found"** is the service's own: Ember's server as `Main` builds it (`Main.scala`,
+  `EmberServerBuilder` in the stage `bind`) over `http.Connections`' sockets, which only read. `Http.callWithin`
+  admits a caller before it reads the body; a request refused there is answered with its body unread. A client then
+  sees its `503` say `Connection: keep-alive` and the server close the connection: its next request on that
+  connection gets no answer (the JDK's client: `HTTP/1.1 header parser received no bytes`) and has to be sent on a
+  new one. Why Ember closes was not read in its code here; seen with a raw socket (9.15).
 
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
@@ -2437,5 +2597,6 @@ At `d0c47dc4c` (A2-2: the sentence of `JobClaims` on what a claim ends on its wa
 unfinished job clears the stage of its last failure) nothing met: git merged `ClaimOrderLargeTest.scala`, where A2-2
 had written beside the declared bound of the flag-off case and this slice below it, and Chronicle's README. At
 `069d20b7c` (G3+, S2-B1-3, the provider's notice) the slice met G3+ in this file alone: each had appended a section
-12. Both are kept, G3+'s as 12 and this one as 13. Chronicle's layout number on the integration branch was 4 at both
-merges: this slice's is 5.
+12. Both are kept, G3+'s as 12 and this one as 13. At `4f8306468` (H12, the collector's spool wait; S2-ML; S2-B5)
+nothing met: nothing of it is under Chronicle's server or `shared/`. Chronicle's layout number on the integration
+branch was 4 at the three merges: this slice's is 5.
