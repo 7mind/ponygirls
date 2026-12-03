@@ -64,8 +64,9 @@ summariser instead, but then every caller that does not load our extension (work
 keeps the defect, and file lists and cut points would have to be re-implemented. The patch
 therefore repairs the default path; the extension supplies settings and shows statistics.
 
-Without configuration the patch changes one behaviour only: a cut-off summary gets one stricter
-retry (3.4). Everything else is off or neutral by default.
+Without configuration the patch changes two behaviours: a cut-off summary gets one stricter retry
+(3.4), and a failed automatic compaction is not repeated at once (3.5). Everything else is off or
+neutral by default.
 
 ### 3.1 Settings (`settings.json`, block `compaction`)
 
@@ -74,8 +75,10 @@ retry (3.4). Everything else is off or neutral by default.
 | `thinkingLevel` | thinking level | unset | Thinking level of compaction summary requests. Unset: the session's level (as before). Clamped to what the model supports. |
 | `summaryTokens` | non-negative safe integer | `0` | Size limit of the summary in estimated tokens, 4 characters per token (the estimate Pi uses when it counts a summary in the context). `0`: no limit, the prompts are the stock ones. |
 
-`CompactionSettings` gains `thinkingLevel?: ThinkingLevel` and `summaryTokens: number`; both travel
-in `preparation.settings`. Neither has a per-model form in `modelOverrides` (per-model and per-scope
+`CompactionSettings` gains `thinkingLevel?: ThinkingLevel` and `summaryTokens?: number`, each
+present only when `settings.json` or a handler sets it (an absent `summaryTokens` and `0` both mean
+no limit; existing assertions compare the settings object exactly, so a default `0` cannot be
+added). Both travel in `preparation.settings`. Neither has a per-model form in `modelOverrides` (per-model and per-scope
 values come from extensions, 3.7). Invalid values fail when read, like the existing token settings.
 Schema artifact regenerated; `docs/settings.md` and `docs/compaction.md` updated.
 
@@ -91,6 +94,12 @@ With `summaryTokens > 0` the limit in characters is `summaryTokens * 4`.
 
 The limit is an instruction, not a check: an over-long summary that fits the output limit is
 accepted. Only a cut-off answer is a failure.
+
+The limit applies to the text the model writes. The file lists Pi appends to a stored summary
+(`<read-files>`, `<modified-files>`) are not counted: `{previous}` is the previous summary's length
+without them, and when lists were left out the sentence ends `characters, not counting the file
+lists at its end (Pi keeps those separately).` Without this a session whose lists alone exceed the
+limit (1.05M characters in one of ours) would be told to shorten a summary it cannot shorten.
 
 ### 3.3 Thinking level
 
@@ -114,14 +123,19 @@ before, and the error carries the usage of both.
 
 After an automatic `threshold` compaction failed (not aborted), Pi does not start another one until
 the context has grown by `max(4096, reserveTokens / 4)` tokens beyond the size at the failure, the
-model changed, or any compaction succeeded. The failure line says so. `/compact` and overflow
-recovery are not held back.
+model changed, or any compaction succeeded. `/compact` and overflow recovery are not held back.
+The failure event carries the pause as `backoffMessage` (the interactive mode appends it to the
+failure line, whose own text an existing test pins) and as `resumeAtTokens`, the context size at
+which automatic attempts resume. The back-off ends when the session's model is changed and when
+the session or its branch is replaced, at that moment, not only when the next attempt is weighed.
 
 ### 3.6 Failed attempts are observable
 
 `session_compact_failed` (extension event) and `compaction_end` (session event) gain optional
-`usage` (all requests of the failed attempt) and `stopReason` (`"length"`, `"error"`). A successful
-compaction reports `lengthRetries` (0 or more) on `session_compact` and in `CompactionResult`.
+`usage` (all requests of the failed attempt that returned a response; absent when a request threw)
+and `stopReason` (`"length"`, `"error"`), and `resumeAtTokens` when the failure starts a back-off
+(3.5). A successful compaction reports `lengthRetries` (0 or more) on `session_compact` and in
+`CompactionResult`.
 
 ### 3.7 Settings from extensions
 
@@ -129,9 +143,32 @@ compaction reports `lengthRetries` (0 or more) on `session_compact` and in `Comp
   compaction settings (threshold checks, `/compact`, automatic compaction). `base` is what
   `settings.json` gives for `model`; `settings` is `base` changed by earlier handlers. A handler
   returns a partial `{ reserveTokens?, keepRecentTokens?, thinkingLevel?, summaryTokens? }` or
-  nothing. `enabled` cannot be changed. A result with an invalid value is ignored as a whole and
-  reported as an extension error.
+  nothing. `enabled` and properties that are not settings are ignored, so a handler may return
+  `{ ...event.settings, summaryTokens }`. A result with an invalid value is ignored as a whole and
+  reported as an extension error. For a virtual model the event carries the selection, the model
+  `base` is resolved for.
 - `ctx.getCompactionSettings()`: the `base` values for the current model, synchronous.
+
+### 3.8 Changes after the first review (2026-12-03, binding)
+
+The first candidate (commit `cd3bec12f`) was approved with recorded findings. The coordinator's
+reading of the non-test code and those findings give four changes; the text above already states
+the result.
+
+1. `{previous}` and the "over the limit" decision use the previous summary without the file lists
+   Pi appended (3.2). Wrong result before: with lists larger than the limit the model is told to
+   shorten what it cannot.
+2. `resumeAtTokens` on `compaction_end` and `session_compact_failed` when a back-off starts (3.5,
+   3.6); the extension shows it.
+3. The back-off is cleared where the session's model changes and where the session or its branch
+   is replaced (3.5), so that "the model changed" also holds for a change there and back.
+4. Tests for three behaviours that had none: no retry when the signal is aborted between the
+   cut-off answer and the retry; the back-off ends after a successful automatic compaction; a
+   `compaction_settings` handler changes the threshold decision made between turns.
+
+Not changed, recorded: when a summary request throws instead of returning a response, the usage of
+an earlier request of the same attempt is not reported (needs a stream function that throws; the
+built-in providers return an error response).
 
 ## 4. Extension `ponygirls-compaction`
 
