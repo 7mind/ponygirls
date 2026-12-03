@@ -108,7 +108,7 @@ final class MessageWeightSuite extends munit.FunSuite {
   }
 
   test("a page is as many of the heaviest rows as one answer of the engine holds, the shape's most rows at the most: 256 at the example's limit of a body and 8 at bodies of 1 MiB on production's answers, where the first form's ten rows are beyond the answer; the recipients and the outlooks are counted at the most a configuration admits") {
-    assertEquals(StoreShape.production(Production, 8192), StoreShape(1024, 256, 256, 8, Production, 8192))
+    assertEquals(StoreShape.production(Production, 8192), StoreShape(1024, 256, 256, 256, Production, 8192))
     /** The page of a store that was served with this limit of a body and no larger one. */
     def page(answer: Long, body: Int): Int = StoreShape.production(answer, body).page(body)
     assertEquals((page(Production, 8192), page(Production, 65536), page(Production, Limits.MaxBodyBytes)), (256, 105, 8))
