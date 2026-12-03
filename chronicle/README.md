@@ -472,8 +472,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 
   The members of the two ports that later slices build raise `NotBuilt` (`UnbuiltPorts`).
 
-**What an operation costs** (statements on the engine's wire, held by `ClickHouseStartTest`, `ClickHouseIngestTest`,
-`ClickHouseSessionReadsTest` and, for a claim and the operations of a claimed job, `ClickHouseJobCostsTest`; a unit
+**What an operation costs** (statements on the engine's wire, each row held by one of the seven suites that
+"Tests." below names for it: `ClickHouseStartTest`, `ClickHouseIngestTest`, `ClickHouseSessionReadsTest`,
+`ClickHouseFindTest`, `ClickHouseJobCostsTest` for a claim and the operations of a claimed job,
+`ClickHouseCollectorsTest` and `ClickHouseActivityTest`; a unit
 that only reads is its opening read and its reads, a unit that writes adds
 its block and the block's read-back when it put a row). The times are of one run each on the suites' owned server,
 on a shared host whose 1-minute load was 33 to 37: they show the order and no more.
