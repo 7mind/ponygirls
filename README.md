@@ -681,7 +681,7 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
     answers `503` for what needs the store and serves again afterwards.
   - `database` is optional. Given too, it is rendered beside the ClickHouse
     section, so that one file names both stores (the migration between them
-    will read both), and the service does not use it; not given, nothing of
+    reads both), and the service does not use it; not given, nothing of
     PostgreSQL is rendered. The same holds for `clickhouse` while PostgreSQL is
     selected. A store that is configured and not selected is not waited for,
     and its password file is not read: to prepare a cut-over, a host that
@@ -690,8 +690,28 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
     activation restarts Haystack's set-up and server units once, because their
     configuration file changes, and the service serves again without a start
     by hand; nothing of the unselected store is waited for or read.
-  - Selecting a store moves no data: a start on a new store starts empty (the
-    migration tool is not built yet).
+  - Selecting a store moves no data: a start on a new store starts empty. The
+    data is carried by `haystack-server migrate-store`, offline, which
+    `migrateStore.enable` gives a unit that only an operator starts
+    (`<prefix>-haystack-migrate-store.service`, on NixOS
+    `haystack-migrate-store.service`): deploy both sections with PostgreSQL
+    still selected, stop the server, start that unit and read its result,
+    then deploy `storage = "clickhouse"`. A run that verified its copy
+    writes one row into PostgreSQL's ledger of schema migrations, which
+    retires that store: a generation that selects PostgreSQL does not start
+    on it any more (its set-up unit fails with a line that names the
+    ClickHouse store, and the server is not started). The way back is the
+    command `revert-store`, for which the option gives two more units
+    (`…-haystack-revert-store.service`, and
+    `…-haystack-revert-store-target-unreachable.service` for a ClickHouse
+    server that is gone): stop the server, start the unit, then deploy
+    `storage = "postgresql"`. PostgreSQL starts again as it was when it was
+    migrated; what was written on ClickHouse since is not carried back. The
+    server's guide has the procedure and what each step's failure leaves
+    (`haystack/server/README.md`, "Through the Nix modules").
+  - `maxHeapMb` bounds the native server's heap (`-Xmx<n>m`); without it the
+    executable takes up to 80 % of the memory it sees. On ClickHouse the heap
+    follows the corpus (the same guide, "Heap").
   - **A start takes time that grows with what it has to project.** The
     server visits every item before it listens. On ClickHouse an item whose
     projection the index holds costs a share of a page's reads, 1.5 to 1.8 s

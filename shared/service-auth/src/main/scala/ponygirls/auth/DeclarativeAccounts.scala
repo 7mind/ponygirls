@@ -241,10 +241,12 @@ trait AccountStore extends AccountReads {
   // refuses it (`AccountReads.unstated`). ----
 
   /** `installDeclared`, with what a service states beyond the standard installation, in the one unit of work.
-    * `imperative`: whether the imperative accounts are on (the settings while the master switch is on), as the reads
-    * of the directory are given it; asked by an installation that sweeps and by no other
-    * ([[AccountInstallation]]). `managed`: the tokens that configuration manages, all of them, or `None` for a
-    * service that manages none in the store, whose installation reads and writes no token for it.
+    * `imperativeAccountsOn`: whether imperative accounts are on: under `AccountInstallation.Sweeping` the merged
+    * directory holds the active imperative accounts exactly then, and an installation that does not sweep does not
+    * ask it ([[AccountInstallation]]). It is the switch, not the accounts' settings: `ImperativeSettings` hold the
+    * vault of the second factors and exist only once its key file is read, and an installation is made without it.
+    * `managed`: the tokens that configuration manages, all of them, or `None` for a service that manages none in the
+    * store, whose installation reads and writes no token for it.
     *
     * The managed part runs under the directory's exclusion and, in the installation's one call of the lock order,
     * the exclusion of every owner whose rows it writes. Refused `config`, each judged on the rows as the unit finds
@@ -257,7 +259,7 @@ trait AccountStore extends AccountReads {
     * changes a row's owner, and applies no rule to a listed name. `revoke` refuses a managed token (`forbidden`).
     *
     * Without managed tokens and under the standard rules it is `installDeclared(declared, users)`. */
-  def install(imperative: Option[ImperativeSettings], declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
+  def install(imperativeAccountsOn: Boolean, declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
     AccountReads.unstated("install")
   /** The owners' exclusion of the lock order (`AccountSessions.lockOwners` states it), for a unit that will call an
     * operation that takes an owner's exclusion (a sign-in, `issue`, `revoke`, an operation of the core) after it has
@@ -349,7 +351,7 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
     * configuration being installed, then the reconciliation. An error `check` raises refuses the installation, and
     * nothing of it is written. */
   def checked[S <: AccountSnapshot[S]](check: (Connection, S) => Unit): DeclaredInstallation[S] = DeclaredInstallation.Own(s =>
-    transactions.transaction(c => AccountSql.under(rules, effects(c)).installChecked(c, s.imperative, s.declared, s.users, None)(check(c, s))))
+    transactions.transaction(c => AccountSql.under(rules, effects(c)).installChecked(c, s.imperative.isDefined, s.declared, s.users, None)(check(c, s))))
   /** [[AccountReads]] on `connection`, in the transaction its owner runs: for a transaction of the service's own on the
     * database of the shared tables that reads the accounts beside its own rows (a unit of the service that judges its
     * caller), with the statements of a unit of work that only reads. Nothing is committed, rolled back or closed here:
@@ -377,8 +379,8 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
     private val unitEffects = effects(c)
     private val writing = AccountSql.under(rules, unitEffects)
     override protected def sql: AccountSqlOperations = writing
-    override def install(imperative: Option[ImperativeSettings], declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
-      sql.install(c, imperative, declared, users, managed)
+    override def install(imperativeAccountsOn: Boolean, declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
+      sql.install(c, imperativeAccountsOn, declared, users, managed)
     override def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = sql.lockOwners(c, declarative, imperative)
     override def pin(users: Vector[AccountUser], credential: AccountCredential): Boolean = sql.pin(c, users, credential)
     override def endSession(users: Vector[AccountUser], session: AccountCredential): Unit = sql.endSession(c, users, session)

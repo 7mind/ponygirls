@@ -1,6 +1,6 @@
 package blabber.storage.clickhouse
 
-import blabber.domain.ConfigFault
+import blabber.domain.{ConfigFault, Limits}
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
@@ -56,8 +56,10 @@ private[clickhouse] object BlabberKinds {
   *   ([[StoreLayout]]). 1 024 in production.
   * @param participantPage how many participants of a room one statement reads: a room's participants are read to the
   *   end, a page a statement. At most 256.
-  * @param messagePage how many messages one statement reads: at most 256, and few enough that a page of the largest
-  *   bodies is within what one answer of the engine may hold ([[StoreShape.messagePage]]).
+  * @param messagePage how many messages one statement reads: at most 256, and few enough that a page of the heaviest
+  *   rows the service admits is within what one answer of the engine may hold ([[StoreShape.messagePage]], which a
+  *   serving process takes it from). A value given otherwise is the giver's to hold against the engine: the suites'
+  *   fixture gives a small one to an engine of production's answers.
   * @param expiryPart how many messages and participants one call of `expire` deletes at the most. */
 final case class StoreShape(bucket: Int, participantPage: Int, messagePage: Int, expiryPart: Int) {
   require(bucket >= 1, "a bucket holds a sequence")
@@ -78,13 +80,35 @@ object StoreShape {
     * of 100 000 messages is 391 parts. Its block is six row versions a message with a profile: 1 537 of the
     * 1 048 448 a unit may change. */
   val ProductionExpiryPart = 256
-  /** JSON may write a byte of a body as six: a page of messages of `bodyBytes` each is within an answer of
-    * `maxAnswerBytes` when it has at most this many rows (the design's B9). */
-  def messagePage(maxAnswerBytes: Long, bodyBytes: Int): Int = (maxAnswerBytes / (6L * bodyBytes.max(1))).min(PageRows.toLong).max(1L).toInt
+  /** How many messages one statement reads, for an engine that accepts answers of `maxAnswerBytes` and a service
+    * of these three limits (the design's B9): as many of the heaviest row those limits admit as one answer holds
+    * ([[MessageWeight.row]]: seven bytes for each byte of a body, and what the rest of a row weighs with every
+    * recipient and every outlook it can have), at most 256. So no range of messages is answered beyond the engine's
+    * bound, whatever the service admitted into its rows: every such range asks for a page at the most
+    * ([[ClickHouseChatReads]]).
+    *
+    * A configuration whose heaviest message does not fit an answer by itself, as a point read returns it
+    * ([[MessageWeight.Alone]]), is refused here, where the shape is built, and not by the first read of such a
+    * message: no page of it could be read, on any attempt.
+    *
+    * The limits are those the store's messages were admitted under: a store that was served with larger ones can
+    * hold rows heavier than the row counted here, and a page of such rows can be beyond an answer.
+    * @throws ConfigFault that names the weight of that message and the engine's bound */
+  def messagePage(maxAnswerBytes: Long, bodyBytes: Int, participantsPerRoom: Int, recipients: Int): Int = {
+    require(bodyBytes >= 1 && participantsPerRoom >= 2 && recipients >= 1, "the limits of a service admit a message")
+    val row = MessageWeight.row(bodyBytes, participantsPerRoom, recipients)
+    val alone = row + MessageWeight.Alone
+    if (alone > maxAnswerBytes) throw ConfigFault("limits.bodyBytes, limits.participantsPerRoom, limits.recipients: a message they admit weighs up to " +
+      s"$alone bytes in an answer of the store, and the store's engine takes answers of $maxAnswerBytes bytes")
+    (maxAnswerBytes / row).min(PageRows.toLong).toInt
+  }
   /** The shape of a serving process whose engine accepts answers of `maxAnswerBytes` and whose service stores bodies
-    * of at most `bodyBytes`. */
-  def production(maxAnswerBytes: Long, bodyBytes: Int): StoreShape =
-    StoreShape(ProductionBucket, PageRows, messagePage(maxAnswerBytes, bodyBytes), ProductionExpiryPart)
+    * of at most `bodyBytes`, in rooms of at most `participantsPerRoom` active participants, for at most `recipients`
+    * recipients. Without the last two it holds for every value of them that a configuration admits, and so whatever
+    * those two limits are and were.
+    * @throws ConfigFault for limits whose heaviest message one answer of the engine cannot hold ([[messagePage]]) */
+  def production(maxAnswerBytes: Long, bodyBytes: Int, participantsPerRoom: Int = Limits.MaxParticipantsPerRoom, recipients: Int = Limits.MaxRecipients): StoreShape =
+    StoreShape(ProductionBucket, PageRows, messagePage(maxAnswerBytes, bodyBytes, participantsPerRoom, recipients), ProductionExpiryPart)
 }
 
 /** The store's layout row: the layout's number and the size of a bucket. A process reads it once, with the first unit
