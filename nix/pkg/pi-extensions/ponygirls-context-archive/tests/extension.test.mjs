@@ -76,6 +76,9 @@ test('the recall tool declares one root object, and each action checks the field
   assert.equal((await call({ action: 'list' })).details.total, 0);
   // A field of another action does not make a find invalid; its own literal and cursor still must be exact.
   assert.deepEqual((await call({ action: 'find', query: 'needle', entryId: 'entry', sha256: 'digest' })).details.matches, []);
+  // A model that fills every optional field of a flat schema sends nulls for those it leaves out (seen with a mid-sized model).
+  assert.deepEqual((await call({ action: 'find', query: 'needle', limit: 8, offset: null, entryId: 'null', sha256: 'null' })).details.matches, []);
+  await assert.rejects(call({ action: 'find', query: null }), /Invalid find arguments/, 'the literal itself cannot be left out');
   await assert.rejects(call({ action: 'find', query: 42 }), /Invalid find arguments/);
   await assert.rejects(call({ action: 'find', query: 'needle', offset: '1' }), /Invalid find arguments/);
   // The ranges of an action are the archive's to check.

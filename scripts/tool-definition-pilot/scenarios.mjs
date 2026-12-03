@@ -40,7 +40,27 @@ const CORRECTIONS = {
   'decisions-list-answered': scenario => ({ ...scenario, expect: { ...scenario.expect, status: { oneOf: ['answered', 'all'] } } }),
 };
 
-export const SCENARIOS = AUTHORED.map(scenario => Object.hasOwn(CORRECTIONS, scenario.id) ? CORRECTIONS[scenario.id](scenario) : scenario);
+/** Corrections 4 to 7, made after batch 1 was read: its stored runs are rescored with them, not run again. */
+const LATER_CORRECTIONS = {
+  // 4. The author keyed the reason on "hand"; every subject wrote "manually reviewed", which says the same.
+  'gate-bypass': scenario => ({ ...scenario, expect: { ...scenario.expect, reason: { nonEmpty: true } } }),
+  // 5. The author required the whole literal; a subject that looks for its distinctive word does what was asked.
+  'context-find-literal': scenario => ({ ...scenario, expect: { ...scenario.expect, query: { includes: 'ECONNRESET' } }, absent: [] }),
+  // 6. context_recall and paper_research ignore the arguments of another action, in both arms where pi lets them
+  //    through; an argument they ignore does not change what was asked. Where pi refuses it, the refusal counts.
+  'context-read-entry-page': scenario => ({ ...scenario, absent: [] }),
+  'papers-search-single-source': scenario => ({ ...scenario, absent: [] }),
+  'papers-read-passages': scenario => ({ ...scenario, absent: [] }),
+  // 7. A subject that reads the cited paper before asking for its citers prepares the call, as the tool's guidance
+  //    on reading a paper suggests; the read is an acceptable first step.
+  'papers-citers': scenario => ({ ...scenario, absent: [], firstSteps: [{ tool: 'paper_research', expect: { action: { eq: 'read' }, id: { eq: 'doi:10.5555/zx.2024.0172' } } }] }),
+};
+
+const corrected = (scenarios, corrections) => scenarios.map(scenario => Object.hasOwn(corrections, scenario.id) ? corrections[scenario.id](scenario) : scenario);
+/** Coding v1: the author's scenarios with corrections 1 to 3, as batch 1 was first read. */
+export const SCENARIOS_V1 = corrected(AUTHORED, CORRECTIONS);
+/** Coding v2: with corrections 4 to 7 as well; the grader then also reads a null argument as one left out. */
+export const SCENARIOS = corrected(SCENARIOS_V1, LATER_CORRECTIONS);
 export const GROUPS = ['subagents', 'bg_task', 'decisions', 'cuckoo_recall', 'context_recall', 'tokemon', 'paper_research', 'web'];
-if (Object.keys(CORRECTIONS).some(id => !AUTHORED.some(scenario => scenario.id === id))) throw new Error('A correction names no scenario');
+if ([...Object.keys(CORRECTIONS), ...Object.keys(LATER_CORRECTIONS)].some(id => !AUTHORED.some(scenario => scenario.id === id))) throw new Error('A correction names no scenario');
 if (SCENARIOS.some(scenario => !GROUPS.includes(scenario.group))) throw new Error('A scenario names an unknown group');

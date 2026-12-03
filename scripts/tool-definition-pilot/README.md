@@ -133,6 +133,48 @@ The fixture check also showed, with one session each: `papers-search-single-sour
 place of `numResults`, and `papers-citers` called with no arguments at all and refused by pi. Both are arm A's
 declaration reaching the subject without parameters (H1), not defects of the fixtures.
 
+## Amendment 2 (2026-12-03, after batch 1 was read; before the final batch)
+
+Observation. Batch 1 ran as registered: 992 sessions; the three Claude subjects completed all of theirs, and the
+fourth subject's provider refused 97 of 248 with a rate limit. Reading it showed four things.
+
+1. A defect of arm B. `spawn_agent.review` was declared as an object without fields whose description named the
+   gate's fields. `claude-sonnet-5-5` sent `review: {}` in 2 of 4 sessions (once with the reviewers put into `gate`),
+   and the fourth subject left the review out in the one session in which it reached the call. The gate declared the same way on
+   `send_message` and `manage_gate` was filled correctly by the three Claude subjects in 24 of 24 sessions; for the
+   fourth subject no such session completed.
+2. A defect of the definitions in both arms. `bg_task`'s `offset` was described with the word tail in quotation
+   marks, and `claude-haiku-5-5` put the marks into the value in 3 of 4 sessions of each arm; pi refuses that.
+3. A defect of a tool in arm B. `claude-sonnet-5-5` fills optional arguments it does not need with null;
+   `context_recall` refused a find with `offset: null` in 2 of 4 sessions, although pi reads a null as an argument
+   left out.
+4. Defects of fixtures, which made right calls count as wrong in both arms (corrections 4 to 7 below).
+
+Beside the batch, a survey of real sessions on the experimenter's host since 2026-11-20 (`survey.py`, aggregates
+only) showed that models exceed the 200 characters of a `bg_task` label (27 of 1,927 spawns refused by pi); arm B
+had dropped that bound from the declaration.
+
+Change. Batch 1 is development: its numbers are reported as such and decide nothing. Arm B becomes the packages
+built from the commit that makes this amendment, with four changes to the candidate: every place that takes a gate
+or a review declares the specification's fields again, without their descriptions (they are described once, on
+`spawn_agent.gate`); `bg_task`'s `offset` is described without quotation marks, and its `label` has its bound
+again, in the schema and in words; `context_recall` reads a null as an argument left out. Arm A is unchanged. The
+final batch runs every scenario again for every subject under the registered rules and coding v2; for the fourth
+subject at most two sessions run at a time, and arms one after the other. The scenarios have now been seen with
+their results: the final batch is a confirmation on fixtures that were used in development, not a held-out test.
+
+Corrections of fixtures 4 to 7 (coding v2; `SCENARIOS_V1` keeps coding v1, and `analyze.mjs --v1` grades by it;
+stored runs are rescored, never run again):
+
+4. `gate-bypass`: the author keyed the reason on the word "hand"; every subject wrote "manually reviewed". The
+   reason must be given; its wording is free.
+5. `context-find-literal`: the author required the whole literal `ECONNRESET 10.0.4.17:5432`; a subject that
+   searches for `ECONNRESET` does what was asked.
+6. `context_recall` and `paper_research` ignore the arguments of another action; the scenarios of these two tools
+   no longer list such arguments as forbidden. Where an arm's declaration makes pi refuse them, the refusal counts.
+   The grader reads an argument given as null as one left out, as pi does.
+7. `papers-citers`: reading the cited paper first is an acceptable first step.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the

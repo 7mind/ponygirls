@@ -5,7 +5,8 @@
 //   ARM             A or B (recorded; the directories decide what is loaded)
 //   EXTENSIONS_DIR  the arm's ponygirls-pi-extensions package, SEARCH_HUB_DIR its pi-search-hub package (frozen copies)
 //   PROVIDER        the provider's name in Pi; PROVIDER_LABEL (default: the name) is what the results record
-// DRY=1 builds every request and stops it before it is sent. ONLY=id,id runs those scenarios only.
+// DRY=1 builds every request and stops it before it is sent. ONLY=id,id runs those scenarios only. FIRST_REP=n numbers
+// the repetitions from n (a top-up beside a batch).
 // Bounds are execution controls: 6 concurrent sessions; four provider requests and 300 s per session.
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -22,7 +23,10 @@ if (arm !== 'A' && arm !== 'B') throw new Error('ARM is A or B');
 const reps = Number(repsArgument); if (!Number.isSafeInteger(reps) || reps < 1) throw new Error('REPS must be a positive integer');
 const DRY = process.env.DRY === '1';
 const providerLabel = process.env.PROVIDER_LABEL === undefined ? PROVIDER : process.env.PROVIDER_LABEL;
-const CONCURRENCY = 6, SESSION_DEADLINE_MS = 300000, MODEL_WAIT_MS = 30000, MAX_REQUESTS = 4;
+const MAX_CONCURRENCY = 6, SESSION_DEADLINE_MS = 300000, MODEL_WAIT_MS = 30000, MAX_REQUESTS = 4;
+// CONCURRENCY lowers the number of sessions at a time for a provider that limits the rate of requests.
+const CONCURRENCY = process.env.CONCURRENCY === undefined ? MAX_CONCURRENCY : Number(process.env.CONCURRENCY);
+if (!Number.isSafeInteger(CONCURRENCY) || CONCURRENCY < 1 || CONCURRENCY > MAX_CONCURRENCY) throw new Error(`CONCURRENCY is 1 to ${MAX_CONCURRENCY}`);
 const REFUSAL = 'This tool cannot run in this session. Continue with what the request states.';
 const STOPPED = 'Request not sent: the run has ended';
 const BUILTIN_TOOLS = ['bash', 'edit', 'read', 'write'];
@@ -168,7 +172,9 @@ async function run(scenario, rep) {
 }
 
 const only = process.env.ONLY === undefined ? null : process.env.ONLY.split(',');
-const plan = SCENARIOS.filter(scenario => only === null || only.includes(scenario.id)).flatMap(scenario => Array.from({ length: reps }, (_, rep) => ({ scenario, rep })));
+const firstRep = process.env.FIRST_REP === undefined ? 0 : Number(process.env.FIRST_REP);
+if (!Number.isSafeInteger(firstRep) || firstRep < 0) throw new Error('FIRST_REP is a non-negative integer');
+const plan = SCENARIOS.filter(scenario => only === null || only.includes(scenario.id)).flatMap(scenario => Array.from({ length: reps }, (_, index) => ({ scenario, rep: firstRep + index })));
 if (plan.length === 0) throw new Error('Nothing selected');
 const results = []; let next = 0;
 try {

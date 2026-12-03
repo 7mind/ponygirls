@@ -108,14 +108,16 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   }, { additionalProperties: false });
   /** The request an action's own fields make; a field of another action is ignored, since some models fill every optional field of a flat schema. */
   const requestOf = (params: Static<typeof parameters>): RecallRequest => {
-    const offset = params.offset === undefined ? 0 : params.offset;
-    if (params.action === "list") return { action: "list", offset, limit: params.limit === undefined ? DEFAULT_LIST_ITEMS : params.limit };
+    // A null is an argument left out, here as in prepareArguments.
+    const or = (value: number | null | undefined, fallback: number): number => value === undefined || value === null ? fallback : value;
+    const offset = or(params.offset, 0);
+    if (params.action === "list") return { action: "list", offset, limit: or(params.limit, DEFAULT_LIST_ITEMS) };
     if (params.action === "find") {
-      if (params.query === undefined) throw new Error("find requires query: the literal to look for");
-      return { action: "find", query: params.query, offset, limit: params.limit === undefined ? DEFAULT_FIND_ITEMS : params.limit };
+      if (params.query === undefined || params.query === null) throw new Error("find requires query: the literal to look for");
+      return { action: "find", query: params.query, offset, limit: or(params.limit, DEFAULT_FIND_ITEMS) };
     }
-    if (params.entryId === undefined || params.sha256 === undefined) throw new Error("read requires entryId and sha256, as list or a find hit gives them");
-    return { action: "read", entryId: params.entryId, sha256: params.sha256, offset, limit: params.limit === undefined ? DEFAULT_READ_CHARS : params.limit };
+    if (params.entryId === undefined || params.entryId === null || params.sha256 === undefined || params.sha256 === null) throw new Error("read requires entryId and sha256, as list or a find hit gives them");
+    return { action: "read", entryId: params.entryId, sha256: params.sha256, offset, limit: or(params.limit, DEFAULT_READ_CHARS) };
   };
   const recall = defineTool({
     name: RECALL_TOOL, label: "Recall context archive", description: RECALL_DESCRIPTION, parameters,
@@ -123,7 +125,8 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
     prepareArguments(args) {
       if (typeof args === "object" && args !== null && "action" in args && args.action === "find") {
         const { action, query, offset, limit } = args as Record<string, unknown>;
-        const given = Object.fromEntries(Object.entries({ action, query, offset, limit }).filter(([, value]) => value !== undefined));
+        // A null is an argument left out, as the host reads it: a model that fills every optional field sends them.
+        const given = Object.fromEntries(Object.entries({ action, query, offset, limit }).filter(([, value]) => value !== undefined && value !== null));
         if (!Check(findArguments, given)) throw new Error("Invalid find arguments: use a literal string and integer pagination");
       }
       return args as Static<typeof parameters>;
