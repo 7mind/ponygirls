@@ -322,10 +322,12 @@ FOR EACH ROW WHEN (
     assertEquals(bearer(new Auth(db,config),good.secret),Right(("a",Some(good.id),List(Scope.Read),false)))
   }}
 
-  // The bound of 4.5: the move's lock on the earlier release's table is taken under the pool's lock timeout, and a
-  // start that cannot take it fails in its first phase, which leaves nothing. The start's own path runs, on a pool whose
-  // configuration gives it a short lock timeout (the production value, 35 s, is pinned by ChronicleJdbcRuntimeTest);
-  // the case asserts the kind of the failure and no duration.
+  // The bound of 4.5: the first phase takes the earlier release's table under the pool's lock timeout, and a start that
+  // cannot take it fails in that phase, which leaves nothing. The statement that waits here is the guarded ALTER TABLE
+  // of 005, which asks for the same lock earlier in the phase than migration 035's own LOCK TABLE: the case covers the
+  // phase's bound and not that statement, without which the phase holds the same lock. The start's own path runs, on a
+  // pool whose configuration gives it a short lock timeout (the production value, 35 s, is pinned by
+  // ChronicleJdbcRuntimeTest); the case asserts the kind of the failure and no duration.
   test("a start that cannot take the earlier release's table within the pool's lock timeout fails by that timeout and leaves everything as it was: the table with its row, no view, no ledger row 35, the library's table empty; when the table is free again a start completes the move") { left { (config,db) =>
     val token=db.transaction(planted(_,"a"))
     def state()=db.transaction(c => (kindUnder(c),ledger(c),tableState(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1))))
