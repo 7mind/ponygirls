@@ -1,10 +1,11 @@
 package blabber.storage.clickhouse
 
+import blabber.application.SearchService
 import blabber.domain.*
 import blabber.http.{Accounts, Routes}
-import blabber.storage.{ChatStore, ChatTransaction, HistoryPage, NewParticipant, Pending, SessionPull}
+import blabber.storage.{ChatStore, ChatTransaction, HistoryPage, NewParticipant, Pending, Reading, SessionPull}
 import blabber.support.{ChatSuite, ClickHouseAdapter, Fixtures, NoAccounts, World}
-import blabber.support.Fixtures.{Alice, Bob, MainRoom, RetentionDays, Start, agentOf}
+import blabber.support.Fixtures.{Alice, AlicePerson, Bob, MainRoom, RetentionDays, Start, agentOf}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import java.nio.charset.StandardCharsets.UTF_8
@@ -438,6 +439,39 @@ final class ClickHouseStorageSuite extends ChatSuite {
         // The standing of a credential in the account rows: the merged directory and two point reads, the account adapter's.
         _ = assertEquals((serving.count(_ == "opening read"), serving.count(_.startsWith("account: ")), serving.count(_ == "block"), serving.last), (1, 3, 1, "read-back"), serving.mkString(", "))
         _ = assertEquals(serving.take(2), List("opening read", "several reads"), "the room and its participants before the judgement")
+      } yield ()
+    })
+  }
+
+  /** The shape of a serving process for a service of `limits`, over an engine that takes answers of `answerBytes`. */
+  private def serving(answerBytes: Long, limits: Limits): StoreShape = StoreShape.production(answerBytes, limits.bodyBytes)
+  /** One process whose engine takes answers of `answerBytes` at the most, its storage of the shape of a serving
+    * process for `limits` and laid out. */
+  private def answering(answerBytes: Long, limits: Limits): Resource[IO, ClickHouseBlabberStorage] =
+    ClickHouseAdapter.database.flatMap(database => ClickHouseAdapter.engine(database, ClickHouseAdapter.config(database).copy(maxAnswerBytes = answerBytes)))
+      .evalMap(migrated(_, serving(answerBytes, limits)))
+  /** What a read answered, or the code of the store's failure it ended with. */
+  private def told[A](read: IO[A]): IO[Either[String, A]] = read.attempt.map(_.left.map(error => Engines.storeCode(error).getOrElse(error.toString)))
+
+  // The review's example (A1 of S2-B1's review): answers of 1 MiB and bodies of 16 384 bytes, of which a page was ten.
+  test("ten messages of the heaviest body the service admits, control characters to limits.bodyBytes, on an engine whose answer holds fewer of them: a history, a pull, the room list's unread count, the projection's read of the room and the projection at start answer as on any store") {
+    val limits = Fixtures.limits.copy(bodyBytes = 16384, recipients = 2, participantsPerRoom = 4)
+    // Each byte is a control character, which travels in the most bytes; the last differs, because the service
+    // refuses a body that its sender repeats at once.
+    def body(seq: Int): String = "\u0001" * (limits.bodyBytes - 1) + (0x0e + seq).toChar
+    val posted = (1 to 10).toVector
+    run(answering(1024L * 1024, limits).use { storage =>
+      for {
+        world <- World.create(storage.chat, limits)
+        _ <- world.join(AlicePerson) *> world.attach(Alice, "pi:a1", "api") *> world.attach(Bob, "pi:b1", "api")
+        _ <- posted.traverse_(seq => world.post(Bob, "pi:b1", body(seq)))
+        history <- told(world.read(Alice, limit = 10).map(_.messages.map(message => message.seq -> (message.body == body(message.seq)))))
+        pull <- told(world.pull(Alice, "pi:a1", after = 0).map(pulled => (pulled.messages.map(_.seq), pulled.omitted, pulled.next)))
+        unread <- told(world.entry(AlicePerson).map(_.reading))
+        room <- told(storage.chat.read(_.chatMessages(MainRoom, None, 0, SearchService.ProjectionBatch).map(_.seq)))
+        start <- told(world.search.reproject)
+        _ = assertEquals((history, pull, unread, room, start),
+          (Right(posted.map(_ -> true)), Right((posted, 0, 10)), Right(Some(Reading(0, 10, 0))), Right(posted), Right(())))
       } yield ()
     })
   }
