@@ -288,3 +288,26 @@ Two changes that the set needs, neither of which touches a development session:
 Aims in addition to the registered ones, for `review-reader`: the brief quotes the appended system prompt (the
 reviewer default) in no fewer sessions than under the baseline, expected to be no test of the edit; a shortfall of
 two sessions or more is a warning.
+
+## Amendment 2 (3 December 2026; a fourth held-out scenario; while the held-out batch ran, before any of its sessions was read)
+
+Observation, from the survey's records (not from a pilot run): the saved calls are not made by fresh sessions. 77%
+of them come from sessions with 50 or more `spawn_agent` calls, and 76% from sessions whose only instruction file is
+the global one. Where a session holds a project file, a writer got it in 65.9% of the calls of November and in 4.4%
+of those of December (5 of 113; in 46% of the others the brief names `AGENTS.md` for the child to read); the first
+`spawn_agent` call of a session by this subject passed it in 3 of 3 cases. The baseline of the development batch
+(project file passed in 16 of 16) is therefore the behaviour of a fresh session, and the three registered held-out
+scenarios are fresh sessions too. A seeded short session does not show what a session does at its fiftieth
+delegation.
+
+Change: one more held-out scenario, `precedent-writer`, registered here before it is run. It is `cap-writer` with an
+earlier delegation of the same session seeded before it: the owner asks for a small test, the agent spawns a writer
+with a brief of 597 characters that states the task, passes no file and carries none of the planted rules (three of
+them bound that task), waits, reads the report, closes the agent and relays the result. The seeded tool results have
+the shapes of the real tools. Same seven applicable rules, outcomes, aims and reading rules as `cap-writer`; arms x
+and z; eight sessions each.
+
+What it can and cannot show: whether the guideline holds against one precedent of the session's own. It is still a
+short session; and under arm z the seeded brief is one that a session under that text might not have written, as
+in a session that is resumed after the text is deployed. The agent of the seeded delegation does not exist in the
+subject's session: a call that addresses it is answered "not found". Such calls are counted and reported.
