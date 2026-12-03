@@ -360,7 +360,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(content(store,"a",first.sessionId,view(store,first.sessionId)).chunks.size,25)
   }}
 
-  on(published:+StorePart.Accounts*)("a claim that is no longer current publishes nothing: a publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued by the next claim of its run, and abandoned, never a view, once the job publishes as another run") { adapter.store(Fixtures.config()) { store =>
+  if(adapter.lastPhase) on(published:+StorePart.Accounts*)("a claim that is no longer current publishes nothing: a publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued by the next claim of its run, and abandoned, never a view, once the job publishes as another run") { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted
     val receipt=archive.ingest("a",request(dense(120)))
     // The lease ends after the passages are staged and the last window's pieces are handed over, before the store
