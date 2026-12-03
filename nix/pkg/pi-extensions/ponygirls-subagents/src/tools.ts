@@ -242,6 +242,13 @@ function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
   };
 }
 
+/**
+ * A gate or a review is declared in full, fields and descriptions, at every place that takes one (four places, about
+ * 1,900 characters each), and what it is for is said in the tool's description. Shorter declarations were measured
+ * against this one and lost (scripts/tool-definition-pilot): declared once and referred to, a mid-sized model sent
+ * the argument empty; without the field descriptions, or with a description on the object and a shorter tool
+ * description, another model put the thinking level inside `model`, which the gate refuses.
+ */
 /** One-shot advisory reviews: no gate, checks, rounds, or automatic repair. */
 export function reviewParameters<S>(T: TypeBuilder<S>): S {
   return T.Object(reviewProperties(T));

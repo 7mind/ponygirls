@@ -230,10 +230,10 @@ export default function (pi: ExtensionAPI): void {
       name: "tokemon",
       label: "Provider quotas",
       description:
-        "List the model providers this pi is configured for (auth.json logins and keys, API-key environment variables, models.json providers) with each account's plan, login, and quota windows: used and limit with their unit, state (ok, low at 90%+, EXHAUSTED, unlimited), and reset time. Providers without a quota endpoint or whose query failed are listed with a note or error. Set include_models to list each provider's latest available model generations and their effort levels. With include_models, set include_older_models to true for the full list. Set include_quotas to false to drop the quota windows; the calling session's context size and usage ride along unless include_context is false. Anthropic quotas share a cross-process cache (five-minute refresh, at least 30-minute backoff after rate limits). Last known values remain visible when stale; see each provider's fetchedAt, ageSeconds, stale, and nextRefreshAt. The top-level fetchedAt is the report assembly time.",
+        "List the model providers this pi is configured for with each account's plan, login, and quota windows: used and limit with their unit, state (ok, low at 90%+, EXHAUSTED, unlimited), and reset time. Providers without a quota endpoint or whose query failed are listed with a note or error. Values can be cached; last known ones remain visible when stale: see each provider's fetchedAt, ageSeconds, stale, and nextRefreshAt. The top-level fetchedAt is the report assembly time.",
       parameters: Type.Object({
         include_models: Type.Optional(Type.Boolean({ description: "Also list each provider's latest available model generations with effort levels (default false)" })),
-        include_older_models: Type.Optional(Type.Boolean({ description: "Include older generations in the model list; only applies with include_models: true (default false)" })),
+        include_older_models: Type.Optional(Type.Boolean({ description: "With include_models: the older generations too (default false)" })),
         include_quotas: Type.Optional(Type.Boolean({ description: "Include the quota windows (default true)" })),
         include_context: Type.Optional(Type.Boolean({ description: "Include the calling session's context size and usage (default true)" })),
       }),

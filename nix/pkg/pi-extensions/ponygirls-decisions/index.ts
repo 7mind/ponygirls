@@ -355,24 +355,26 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
 
   const tool = defineTool({
     name: "decisions", label: "Decisions",
-    description: "Ask the user a persistent, asynchronous project-scoped question, list/get questions and answers, or record the user's explicit chat response with answer/dismiss. ask returns immediately with Q1, Q2, etc.; it never waits for user input. Include context, alternatives/tradeoffs and a recommendation when useful. list returns summaries; get retrieves full context and answer. answer requires id, revision and answer text; dismiss requires id and revision and is not approval. Read the current revision with list/get before saving; on conflict reread and reconcile, never blindly retry. Do not invent a user answer or treat an unanswered question as authorization.",
+    description: "Ask the user a persistent, asynchronous question in this project's decision inbox, read questions and answers, or record the user's explicit chat response. The user reads it in an inbox, apart from this conversation, so write question, context, options and recommendation in the third person: \"the assistant\" and \"the user\", never I, we or you. ask returns immediately with the question's id (Q1, Q2, etc.); it never waits for user input. list returns summaries; get retrieves full context and answer. answer and dismiss take the id and the current revision from list or get: on a conflict reread and reconcile, never blindly retry. Never invent a user answer; an unanswered or dismissed question is not approval.",
     promptGuidelines: [
       "Prefer decisions to a blocking ask-user dialog. When user input is needed, create a focused question with context and possible solutions, then continue only independent work. Read current decisions with list/get; do not repeatedly poll or assume an answer.",
       "When the user answers in chat instead of the inbox, record their explicit response yourself with decisions answer, or use dismiss when they explicitly dismiss the question or make it obsolete. Read the full question and current revision with get first; preserve the user's meaning and scope. Clarify ambiguous replies; never supply your own answer, infer approval from silence, dismiss an unresolved question for convenience, or overwrite a newer response without reconciling it with the user. Dismissal is not approval.",
     ],
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    // The store checks lengths and the revision's range itself (validateAsk, validateResolution): the declaration keeps
+    // the budgets a model composes against and leaves the rest to it.
     parameters: Type.Object({
-      action: Type.Union([Type.Literal("ask"), Type.Literal("list"), Type.Literal("get"), Type.Literal("answer"), Type.Literal("dismiss")]),
-      question: Type.Optional(Type.String({ maxLength: 2000, description: "Question text only (ask): no question IDs, status, or session-origin labels; the inbox assigns metadata separately" })),
-      context: Type.Optional(Type.String({ maxLength: 12000, description: "Background, constraints and tradeoffs; Markdown supported" })),
-      options: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 2000 }), { maxItems: 9, description: "Potential answers/solutions" })),
-      recommendation: Type.Optional(Type.String({ maxLength: 4000, description: "Recommended solution and rationale" })),
-      id: Type.Optional(Type.String({ description: "Q number (get/answer/dismiss)" })),
-      revision: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER - 1, description: "Current revision from list/get, required for answer/dismiss; stale writes fail" })),
-      answer: Type.Optional(Type.String({ minLength: 1, maxLength: DECISION_LIMITS.answer, description: "The user's explicit chat answer (answer only); preserve their meaning and scope" })),
-      status: Type.Optional(Type.Union([Type.Literal("pending"), Type.Literal("answered"), Type.Literal("dismissed"), Type.Literal("all")])),
+      action: Type.String({ enum: ["ask", "list", "get", "answer", "dismiss"] }),
+      question: Type.Optional(Type.String({ maxLength: DECISION_LIMITS.question, description: "ask: the question text only, with no question IDs, status, or session-origin labels (the inbox adds them)" })),
+      context: Type.Optional(Type.String({ maxLength: DECISION_LIMITS.context, description: "ask: background, constraints and tradeoffs; Markdown" })),
+      options: Type.Optional(Type.Array(Type.String({ maxLength: DECISION_LIMITS.option }), { maxItems: DECISION_LIMITS.options, description: "ask: possible answers" })),
+      recommendation: Type.Optional(Type.String({ maxLength: DECISION_LIMITS.recommendation, description: "ask: the answer you recommend, and why" })),
+      id: Type.Optional(Type.String({ description: "get, answer, dismiss: the Q number" })),
+      revision: Type.Optional(Type.Integer({ description: "answer, dismiss: the current revision from list or get; a stale one fails" })),
+      answer: Type.Optional(Type.String({ maxLength: DECISION_LIMITS.answer, description: "answer: the user's explicit chat answer, with its meaning and scope preserved" })),
+      status: Type.Optional(Type.String({ enum: ["pending", "answered", "dismissed", "all"], description: "list: which questions (default pending)" })),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
-      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE, description: `list: page size (default ${PAGE_SIZE})` })),
     }),
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       if (signal?.aborted) throw new Error("Question operation cancelled");

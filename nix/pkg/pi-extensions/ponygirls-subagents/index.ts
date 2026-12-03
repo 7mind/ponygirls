@@ -584,7 +584,7 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "close_agent",
       label: "Close subagent",
-      description: "Permanently close any subordinate subtree, including nested agents, and its managed reviewers after interruption/cleanup. The governing session may target any descendant. Each closed identity releases one open-agent admission slot (default cap 32); repeated closes do not release extra slots. Closed identities cannot resume. Sessions, results, dirty worktrees, and cumulative usage are preserved; closing does not resolve uncertain external effects or delete retained files.",
+      description: `Permanently close any subordinate subtree, including nested agents, and its managed reviewers after interruption/cleanup. The governing session may target any descendant. Each closed identity releases one open-agent admission slot (default cap ${DEFAULT_LIMITS.maxOpenAgents}); repeated closes do not release extra slots. Closed identities cannot resume. Sessions, results, dirty worktrees, and cumulative usage are preserved; closing does not resolve uncertain external effects or delete retained files.`,
       parameters: Type.Object({ target: Type.String() }),
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {

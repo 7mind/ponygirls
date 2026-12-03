@@ -261,13 +261,13 @@ export async function runBgTask(host: ToolHost, request: BgTaskRequest, signal: 
 const DESCRIPTION = [
   "Run and manage local background shell commands in this session. Each task gets its own PTY and process group;",
   "output is kept on disk until explicitly cleared. Pass `action` plus that action's fields:",
-  "spawn {label, command, cwd (absolute), notify} returns immediately after launch;",
-  "list {cursor (default null = newest page), limit (default 50)} pages through all retained tasks;",
-  "read {id, offset (byte offset or \"tail\"), limit} returns sanitized output and the next offset;",
+  "spawn {label, command, cwd, notify}, all four required, returns immediately after launch;",
+  "list {cursor, limit}, both optional, pages through all retained tasks;",
+  "read {id, offset, limit} returns sanitized output and the next offset;",
   "signal {id, signal} sends one POSIX signal to the task's group; terminate {id} sends TERM, escalates to KILL, and reports the observed outcome;",
   "notify {id, enabled} changes the completion-notice policy; clear {id} deletes a finished task's record and log.",
   "With notify: true you will receive a completion message and a new turn: continue independent work and end your turn instead of sleeping or polling.",
-  "notify: false sends no notice; inspect such tasks explicitly. Finished tasks are completed, failed, or dead (supervision interrupted).",
+  "Finished tasks are completed, failed, or dead (supervision interrupted).",
 ].join(" ");
 
 export function createBgTaskTool(host: ToolHost): ToolDefinition<typeof BgTaskParamsSchema, BgTaskDetails> {
