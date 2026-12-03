@@ -31,19 +31,24 @@ The project is the activity project that `haystack whoami` names.
      `skill-evidence-<yyyymmdd>-<slug>`, with `fields.for_skill` (the skill's
      name), `observation` (md), `not_shown`, `attention_reason`, and a link
      `["evidence-for","<draft key>"]` when the target is a draft.
-4. Analysis: delegate to a subagent when one is available, and put the
-   evidence and the overlapping drafts into its task, because a subagent
-   inherits neither this skill nor the memory tools. Review its candidate
-   against what was observed. Without subagents, do the analysis yourself and
-   say so.
+4. Analysis: delegate to a subagent when one is available: a focused
+   analysis of the evidence, the reusable procedure, its triggers, boundaries
+   and counterexamples, and its own check of installed skills and of drafts
+   for overlap. Put the evidence and the drafts you found into its task: it
+   does not inherit this skill, and it can read Haystack only where its tools
+   are granted. Review its candidate against what was observed. Without
+   subagents, do the analysis yourself and say so.
 5. Document: `status: actual`, `human-attention: required` on the first
    write. A draft or an amendment has `type: skill-draft` and `fields.skill` =
    `{"type":"md","content":"<complete SKILL.md with frontmatter, its text
-   exactly as it would be installed>"}` with the siblings `skill_name`,
+   exactly as it would be installed, examples inside it in Markdown fences
+   with a language>"}` with the siblings `skill_name`,
    `triggers`, `rationale`, `evidence` (`observed`, `hypothesis`,
    `recurrence`), `benefit`, `boundaries`, `overlap`, `review` (who analysed
-   and who reviewed). An evidence record has `type: skill-evidence` and the
-   fields of step 3, no `fields.skill`. When you update an existing record,
+   and who reviewed). Where the work the draft came from has a record in
+   another project, link it (`["related","<project:item>"]`); the draft itself
+   lives in the activity project only. An evidence record has
+   `type: skill-evidence` and the fields of step 3, no `fields.skill`. When you update an existing record,
    keep edits a person made and do not set cleared attention back to
    `required` without a materially new reason.
 6. Read the record back once and check its revision. If recording fails,
