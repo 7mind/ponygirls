@@ -230,9 +230,13 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       }
     }
   /** Whether a finish hands on what its recovery of a `publishing` artifact failed with, in the place of the
-    * conflict it answers otherwise ([[finish]]). The one place that decides it, and its one member is a failure of
-    * the store itself ([[LaterParts.ofStore]]: the notion of it that the account plane's routes ask for too). */
-  private def handedOn(refused: Throwable): Boolean = later.ofStore(refused)
+    * conflict it answers otherwise ([[finish]]): whether the recovery could not be made now, and may be made
+    * later as it is. The one place that decides it. Its members are two: a failure of the store itself
+    * ([[LaterParts.ofStore]]; owner decision Q354), and a refusal of the store's admission
+    * ([[Artifacts.AdmissionRefusals]]; owner decision Q373), which no wiring calls a failure of its store. */
+  private def handedOn(refused: Throwable): Boolean = later.ofStore(refused) || (refused match
+    case ponygirls.runtime.RuntimeFailure(code) => Artifacts.AdmissionRefusals(code)
+    case _ => false)
   /** Publishes an upload whose bytes are all there, and answers the ready artifact; a ready artifact is answered as
     * it is.
     *
@@ -243,12 +247,14 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     *  - `state-conflict` when the recovery succeeded. The conflict is real: this finish found another publication's
     *    work and completed it (or, where no tree of the artifact was whole, took it back to `uploading`). The finish
     *    made again answers the artifact as it is then.
-    *  - '''The store's failure, as the store gave it''', when the recovery failed with one ([[handedOn]]: any of its
-    *    classes, or the failure type the wiring names). A route answers it `503 unavailable` with `Retry-After`
-    *    (owner decision Q354): the store refused, and nothing the caller sent is in conflict with anything. The
+    *  - '''What the recovery failed with, as it was raised''', when the recovery could not be made now
+    *    ([[handedOn]]): a failure of the store, of any of its classes or of the failure type the wiring names, and
+    *    a refusal of the store's admission. A route answers it `503 unavailable` with `Retry-After` (owner
+    *    decisions Q354 and Q373): the store refused, and nothing the caller sent is in conflict with anything. The
     *    artifact is still `publishing`, and a finish made again recovers it.
-    *  - `state-conflict` when the recovery failed otherwise, with a file error or a refusal that is not the store's,
-    *    as it always did. The artifact is still `publishing`; what it lacks is not a later moment.
+    *  - `state-conflict` when the recovery failed otherwise, with a file error or a refusal that is neither the
+    *    store's nor its admission's, as it always did. The artifact is still `publishing`; what it lacks is not a
+    *    later moment.
     */
   def finish(identity: Identity,id: String): IO[Artifact] = mutating {
     read { tx =>
@@ -464,3 +470,9 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         }.onCancel(cleanup)
       }(_ => cleanup)
     }
+object Artifacts:
+  /** The refusals of a store's admission, by their codes (`ponygirls.runtime.RuntimeFailure`): the queue of its
+    * units was full, a unit waited for its turn too long, or the store is closing. The unit did not begin, and
+    * nothing of it exists. PostgreSQL's pool raises them, and so do the writers' queue and the readers' admission
+    * of the ClickHouse engine. No wiring calls them a failure of its store. */
+  private[manure] val AdmissionRefusals: Set[String] = Set("admission-full","admission-timeout","runtime-closed")
