@@ -1,10 +1,11 @@
 package blabber.storage.clickhouse
 
-import cats.effect.{IO, Resource, SyncIO}
-import cats.effect.std.Semaphore
-import java.util.concurrent.atomic.AtomicInteger
+import cats.effect.{Deferred, IO}
+import cats.syntax.all.*
+import java.util.concurrent.atomic.AtomicReference
 import ponygirls.clickhouse.EngineConfig
 import ponygirls.runtime.{AdmissionConfig, RuntimeFailure}
+import scala.collection.immutable.TreeMap
 import scala.concurrent.duration.*
 
 /** How many units of work of each kind a storage lets run and wait at once (the design's 3.3). The engine has one
@@ -25,8 +26,8 @@ import scala.concurrent.duration.*
   * @param background the admission of the units that only read which the storage's `background` store makes (the
   *   live hints' reads, retention's read of the room ids): `maxActive` of them are in the engine at once, running or
   *   waiting there for a reader's place; `maxQueued` more wait for one of these places, in the order in which they
-  *   came, each for `queueTimeout` at the most. So they cannot take every reader's place from the pulls and the
-  *   requests. One beyond those that hold a place and wait fails `admission-full`, one that waited too long
+  *   came, each for `queueTimeout` at the most, and one that is cancelled while it waits leaves that line at once
+  *   ([[Places]]). So they cannot take every reader's place from the pulls and the requests. One beyond those that hold a place and wait fails `admission-full`, one that waited too long
   *   `admission-timeout`: the refusals of the engine's own admissions, by the same failure. It bounds nothing else:
   *   the background's units that may write (a part of retention, a batch of the projection at a start, the worker's
   *   units) are in the engine's queue of units that write, which is their bound. */
@@ -80,22 +81,74 @@ object StoreAdmissions {
 /** An admission of the storage's own, as the engine's are (`ponygirls.runtime.Admission`): `maxActive` units at
   * once, `maxQueued` more waiting for a place in the order in which they came, each for `queueTimeout` at the most.
   * One beyond those fails `admission-full` and one that waited too long `admission-timeout`, the runtime's failure
-  * with the runtime's codes, so that a caller meets nothing here that it does not meet from the engine. A unit that
-  * is cancelled while it waits leaves its place in the line. It is built where the storage is, without an effect. */
+  * with the runtime's codes, so that a caller meets nothing here that it does not meet from the engine.
+  *
+  * '''One state.''' The free places and the line of the units that wait are one value ([[Places.Line]]), and each
+  * of the three things that happen to it is one atomic step: a unit arrives (it has a place, or it stands in the
+  * line, or it is refused as one beyond the line); a place is given back (the first of the line has it from that
+  * instant and stands in the line no longer; with nobody in the line the place is free); a unit's wait ends
+  * otherwise than by a place, by its time or by a cancellation. Such a unit either still stands in the line, and
+  * then it leaves it, and no place was its; or it stands there no longer, which says that it was given a place in
+  * that instant, and then it passes the place on, as a place that is given back. So who has a place and who has
+  * left the line is decided once, in that value, and never by which of two effects ended first: whatever ends a
+  * wait, and in whatever order two endings meet, every place is afterwards held by a unit that runs, or free.
+  *
+  * '''Cancellation.''' A unit is cancelable while it waits, and one that is cancelled there leaves the line at once:
+  * it is counted no longer, one more may wait where it stood, and whoever cancelled it waits for nothing. A unit
+  * that is cancelled when it has its place gives the place back as one that ended does.
+  *
+  * It is built where the storage is, without an effect. */
 private[clickhouse] final class Places(config: AdmissionConfig) {
+  import Places.Line
   config.validate()
-  private val places = Semaphore.in[SyncIO, IO](config.maxActive.toLong).unsafeRunSync()
-  /** The units that hold a place and those that wait for one. */
-  private val admitted = new AtomicInteger(0)
-  private val reserve = IO(if (admitted.incrementAndGet() > config.maxActive + config.maxQueued) { admitted.decrementAndGet(); throw RuntimeFailure(Places.Full) })
+  private val line = new AtomicReference(Line(config.maxActive, 0L, TreeMap.empty))
   /** How many units hold a place or wait for one. */
-  def held: IO[Int] = IO(admitted.get)
-  def run[A](work: IO[A]): IO[A] = Resource.make(reserve)(_ => IO(admitted.decrementAndGet()).void).surround {
-    // Acquired cancelably: a unit that is cancelled, or that waited too long, holds no place.
-    Resource.makeFull[IO, Unit](poll => poll(places.acquire).timeoutTo(config.queueTimeout, IO.raiseError(RuntimeFailure(Places.Timeout))))(_ => places.release).surround(work)
+  def held: IO[Int] = IO { val now = line.get; config.maxActive - now.free + now.waiting.size }
+  def run[A](work: IO[A]): IO[A] = IO.uncancelable { poll =>
+    arrive.flatMap {
+      case None => IO.unit
+      // Cancelable while it waits, and nowhere else between its arrival and its work.
+      case Some((number, place)) => poll(place.get.as(true).timeoutTo(config.queueTimeout, IO.pure(false))).onCancel(leave(number)).flatMap { had =>
+        if (had) IO.unit else leave(number) *> IO.raiseError(RuntimeFailure(Places.Timeout))
+      }
+    } *> poll(work).guarantee(release)
   }
+  /** A unit arrives. It has a place at once; or it stands in the line, as the last, and is told when a place is its
+    * (the number it arrived as, and where it is told); or it is refused, as one beyond those that may wait. */
+  private val arrive: IO[Option[(Long, Deferred[IO, Unit])]] = IO {
+    val place = Deferred.unsafe[IO, Unit]
+    var arrived = Option.empty[Option[(Long, Deferred[IO, Unit])]]
+    line.updateAndGet { now =>
+      if (now.free > 0) { arrived = Some(None); now.copy(free = now.free - 1) }
+      else if (now.waiting.size >= config.maxQueued) { arrived = None; now }
+      else { arrived = Some(Some((now.next, place))); now.copy(next = now.next + 1, waiting = now.waiting.updated(now.next, place)) }
+    }
+    arrived.getOrElse(throw RuntimeFailure(Places.Full))
+  }
+  /** A place is given back. The first of the line has it and stands in the line no longer, in one step, and is
+    * told; with nobody in the line the place is free. */
+  private val release: IO[Unit] = IO {
+    var first = Option.empty[Deferred[IO, Unit]]
+    line.updateAndGet { now =>
+      first = now.waiting.headOption.map(_._2)
+      if (first.isEmpty) now.copy(free = now.free + 1) else now.copy(waiting = now.waiting.tail)
+    }
+    first
+  }.flatMap(_.traverse_(_.complete(())))
+  /** The wait of the unit that arrived as `number` has ended otherwise than by a place: its time has passed, or it
+    * was cancelled. Where it still stands in the line, it leaves it. Where it does not, a place was given to it in
+    * that instant, which nobody will use: it is passed on. */
+  private def leave(number: Long): IO[Unit] = IO {
+    var left = false
+    line.updateAndGet { now => left = now.waiting.contains(number); if (left) now.copy(waiting = now.waiting - number) else now }
+    left
+  }.flatMap(left => if (left) IO.unit else release)
 }
 private[clickhouse] object Places {
   val Full = "admission-full"
   val Timeout = "admission-timeout"
+  /** The places of an admission that no unit holds, and the units that wait for one, in the order in which they
+    * came: each under the number it arrived as (`next` is the number of the unit that arrives next), with where it is
+    * told that a place is its. A unit waits only while no place is free. */
+  final case class Line(free: Int, next: Long, waiting: TreeMap[Long, Deferred[IO, Unit]])
 }
