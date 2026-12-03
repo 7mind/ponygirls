@@ -2,7 +2,7 @@
 
 Part of the proposal `../20261203-1620-agentic-memory-proposal.md`. Source: the corpus audit of unit
 `haystack-types` (`units/haystack-types.md`), reconciled by the coordinator with the other units. Where the
-two differ, this file states the proposal: provenance is not a member of `fields` (section 4.5 of the proposal),
+two differ, this file states the proposal: provenance is not a member of `fields` (section 4.4 of the proposal),
 ticket tags are bare IDs, and the types are grouped into those to ship first and those to add later.
 
 Nothing here is enforced by the server today. Every example parses as JSON and contains the members the
@@ -13,13 +13,17 @@ to a service.
 
 **Title and description.** The title states the finding, not the category ("X accepts only Y", not "Notes
 on X"): search summaries return the title and no description. The description holds the two or three
-sentences a reader needs to decide whether to open the record. Ranked retrieval sees only title, description
-and tags, so the answer belongs there and the detail in `fields`.
+sentences a reader needs to decide whether to open the record. Under the default configuration ranked
+retrieval sees title, description and tags only, so the answer belongs there and the detail in `fields`.
 
-**Keys.** `<project>:<type>-<slug>`, lower-case ASCII letters, digits and hyphens, at most 80 characters.
-Subject-first keys (`fact-<subject>-<aspect>`) are for timeless records: a later writer who derives the same
-key gets `conflict` on create, reads the record and updates it, which is the wanted outcome. Date-first keys
-(`<type>-<yyyymmdd>-<slug>`) are for events: they do not collide and sort by time. No session IDs in keys.
+**Keys.** `<project>:<type>-<slug>`. The slug of the general types is lower-case ASCII letters, digits and
+hyphens, at most 60 characters; every other character of a ticket ID or a branch name (a `/`, for example)
+becomes a hyphen. (The deterministic keys of GitHub accounting are longer and keep their own rule.) The six
+types to ship first have subject-first keys (`fact-<subject>-<aspect>`, `decision-<subject>`): a later
+writer who derives the same key gets `conflict` on create, reads the record and updates it, which is the
+wanted outcome, and a changed decision or fact on the same subject is a new revision of the same record,
+with the earlier text in its history. Date-first keys (`<type>-<yyyymmdd>-<slug>`) are for the event types
+of section 4: they sort by time; two events of one day need different slugs. No session IDs in keys.
 
 **`status`**: five values with one meaning in every type. The state of the work a record stands for is in
 `status`; the state of an external object (a pull request, a ticket) and the verification state stay in
@@ -58,7 +62,7 @@ not add to it by default.
 | `attention_reason` | string | why a person must look, whenever a writer sets `human-attention: required` on a type whose default is `cleared` |
 
 Provenance of the write (session, harness, host, working directory, repository, branch, commit) is not typed
-by the writer and is not a member of `fields`: section 4.5 of the proposal.
+by the writer and is not a member of `fields`: section 4.4 of the proposal.
 
 **Links**: pairs `[kind, "project:item"]`; targets are Haystack keys, URLs go into `refs` or `sources`.
 
@@ -66,12 +70,13 @@ by the writer and is not a member of `fields`: section 4.5 of the proposal.
 |---|---|
 | `related` | any → any (in use today; the fallback) |
 | `amends` | amendment draft → base draft (in use today) |
-| `supersedes` / `superseded-by` | new → old / old → new (both written: the old record is rewritten anyway to change its status) |
+| `supersedes` / `superseded-by` | new → old / old → new. The one pair written in both directions: the old record is rewritten anyway to change its status, and its reader should see where to go without a query |
 | `evidence-for` | `skill-evidence` → draft |
-| `derived-from` | `fact`, `pitfall` → the `investigation` or `handoff` it came from |
+| `derived-from` | a record → the record it was distilled from (an `investigation`, a `handoff`, a retired skill draft) |
 | `about` | any → the accounting or `reference` record of an external object |
 
-No inverse is stored: `linked-to:"<key>"` in `search` gives the reverse direction.
+Apart from supersession no inverse link is written: `linked-to:"<key>"` in `search` lists every record
+that links to a key, of any type, so add `type:` when one kind is wanted.
 
 **Tags**: lower-case topics, at most six; never the type; reuse before inventing (`haystack values tags`).
 A ticket is tagged by its ID exactly as its tracker writes it (`EX-123`); the same rule holds for Manure, so
@@ -85,8 +90,13 @@ exact, case-sensitive `tag:` filter misses the others.
 2. One project per repository, for knowledge about that repository: the last path component of
    `git remote get-url origin` without `.git`, in lower case; without a remote, the name of the directory
    that owns the Git common directory (so a worktree maps to its main checkout).
-3. A short list of workspace projects configured by the owner in the Home Manager module and printed in the
-   agent text, for knowledge that spans repositories. An agent never invents a project of this kind.
+3. Optionally, a short list of workspace projects configured by the owner in the Home Manager module and
+   printed in the agent text, for knowledge that spans repositories. An agent never invents a project of
+   this kind; where none is configured, such knowledge goes to the activity project.
+
+Two repositories with the same name share a project under rule 2; the remote that tells them apart is part
+of the provenance (section 4.4 of the proposal). Naming projects `<owner>-<name>` avoids that and makes a
+fork differ from its upstream.
 
 The alternative, everything in the activity project with tags, keeps one name to know and loses the only
 scope that ranked retrieval has: `retrieve` takes `project` and nothing else.
@@ -106,12 +116,14 @@ What the owner (or a named authority) decided or set as a direction, in their wo
   "what did we decide"; an inbox answer that later sessions must respect.
 - Not: the agent's own choices; a pending question (→ decision inbox); a rule for all sessions (→ propose
   an AGENTS.md change). The record is evidence of what was said, not an instruction to its reader.
-- Key: `decision-<yyyymmdd>-<slug>`, in the repository project or a workspace project (section 1).
+- Key: `decision-<subject>`, in the repository project, or for a direction that spans repositories in a
+  workspace project or the activity project (section 1).
 - Fields: required `statement` (typed `text`, verbatim, names replaced by roles), `stated_by` (role),
   `decided_at`; recommended `decides_now` (md), `does_not_decide` (md), `alternatives` (md), `refs`.
-  This is the shape of the one existing record.
-- Lifecycle: `open` (recorded, awaiting the owner's confirmation; attention `required`) → `actual` →
-  `superseded` by a later decision (link `supersedes`). Never archive an `actual` decision.
+  Adapted from the one existing record, which names some of these members differently.
+- Lifecycle: `open` (recorded, awaiting the owner's confirmation; attention `required`) → `actual`. A later
+  decision on the same subject is a new revision; a decision replaced by one on another subject becomes
+  `superseded` (link `supersedes`). Never archive an `actual` decision.
 - Importance `medium`; attention `required` only while `open`.
 - Read: `type:decision status:actual project:<repo>`; `retrieve "<subject>"`.
 
@@ -198,10 +210,10 @@ The state of unfinished work for whoever continues it: one living record per tas
   asks for a prompt for another session, while work is unfinished.
 - Not: the running state log (stays a file; the handoff points to it), a transcript, finished work.
 - Key: repository project, `handoff-<task>`; `<task>` is the ticket key in lower case, else the branch
-  name, else a topic slug. The next session derives the same key and rewrites the record; the revision
+  name with every character outside letters, digits and hyphens replaced by a hyphen, else a topic slug. The next session derives the same key and rewrites the record; the revision
   history is the chain of handoffs.
 - Fields: required `state` (md: what is done, with evidence), `next` (array of strings, ordered), `where`
-  (object: `repo`, `branch`, `commit`, `worktree`, `state_file`); recommended `open_questions` (array),
+  (object: `repo`, `branch`, `commit`; optional `worktree`, `state_file`); recommended `open_questions` (array),
   `do_not` (array: things tried and failed, limits the user set), `running` (array: background jobs with
   how to check them).
 - Lifecycle: `open` → `closed` (work delivered or dropped; set `fields.disposition`) → `archived`.
@@ -216,7 +228,7 @@ The state of unfinished work for whoever continues it: one living record per tas
   "where":{"repo":"git.example/team/example-service","branch":"ex-123-pagination","commit":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678","state_file":"docs/drafts/20261201-1000-ex-123-state.md"},
   "do_not":["Offset pagination was rejected by the owner on 2026-11-30"]},
  "type":"handoff","status":"open","importance":"medium","human-attention":"cleared",
- "links":[["about","activity:ref-gitlab-team-example-service-mr-512"]],"tags":["EX-123"]}
+ "links":[["about","activity:ref-gitlab-mr-team-example-service-512"]],"tags":["EX-123"]}
 ```
 
 ### `note`
@@ -225,7 +237,7 @@ The declared fallback: something worth keeping that fits no other type.
 
 - Trigger: you would otherwise choose `fact` for something that is not one.
 - Not: anything that fits another type; scratch.
-- Key: `note-<yyyymmdd>-<slug>`. Fields: required `body` (typed `md`). Lifecycle `actual` → `archived`.
+- Key: `note-<subject>`. Fields: required `body` (typed `md`). Lifecycle `actual` → `archived`.
 - A review of notes shows which type is missing; the lack of a named fallback made `fact` the catch-all.
 
 ```json
@@ -297,7 +309,7 @@ One observation that supports or contradicts an installed skill or a draft, with
   members in one.
 - Attention `required` (a person decides whether it becomes a rule), with `attention_reason`; archive with
   `disposition` when the skill is amended or the evidence is rejected.
-- Read: `type:skill-evidence field["/for_skill"] = "<name>"`; `linked-to:"<draft key>"`.
+- Read: `type:skill-evidence field["/for_skill"] = "<name>"`; `type:skill-evidence linked-to:"<draft key>"`.
 
 ```json
 {"title":"Evidence: verify-release, a digest published on the same server as the artifact",
@@ -388,23 +400,26 @@ A pointer to something outside Haystack, with what it is and its state when last
   or ticket filed outside GitHub, a dashboard, a design document, a Manure artifact, a request register.
 - Not: GitHub issues and pull requests (`github-issue` and `github-pr`); a copy of the content; anything with a secret in
   its URL.
-- Key: deterministic from the external identity: `ref-<system>-<id>`, with `<id>` in lower case and every
-  run of other characters replaced by one hyphen (`ref-gitlab-team-example-service-mr-512`,
-  `ref-linear-ex-123`, `ref-manure-0123abcd`). Activity namespace when the agent filed it, else the
-  repository project.
+- Key: deterministic from the external identity: `ref-<system>-<kind>-<id>`, where `<kind>` is `mr`,
+  `issue`, `ticket`, `dashboard`, `doc` or `artifact`, and `<id>` is the object's identifier in its system
+  (for a merge request the project path and the number) in lower case with every run of other characters
+  replaced by one hyphen: `ref-gitlab-mr-team-example-service-512`, `ref-linear-ticket-ex-123`,
+  `ref-manure-artifact-0123abcd`. Activity project when the agent filed it, else the repository project.
 - Fields: required `ref` (object: `system`, `id`, `url`), `kind` (string: `merge-request`, `ticket`,
   `dashboard`, `document`, `artifact`), `relation` (`agent-filed` | `referenced`); recommended `state`
   (object: `value`, `observed_at`), `summary`.
 - Lifecycle: `actual`; archive when the object is gone. External state lives in `fields.state`, never in
   `status` (the rule the accounting text already has).
-- Attention `required` when `agent-filed` (as GitHub accounting does), else `cleared`.
+- Attention `required` when `agent-filed` (as GitHub accounting does), with `attention_reason`; else
+  `cleared`.
 - Read: `get` by the derived key; `type:reference tag:"EX-123"`.
 
 ```json
 {"title":"MR team/example-service!512: keyset pagination for the list endpoint",
  "description":"Agent-filed merge request for EX-123; open, one approval missing when last read.",
  "fields":{"ref":{"system":"gitlab","id":"team/example-service!512","url":"https://git.example/team/example-service/-/merge_requests/512"},
-  "kind":"merge-request","relation":"agent-filed","state":{"value":"opened","observed_at":"2026-12-02T12:00:00Z"}},
+  "kind":"merge-request","relation":"agent-filed","state":{"value":"opened","observed_at":"2026-12-02T12:00:00Z"},
+  "attention_reason":"Filed by an agent in the owner's name; the owner reviews what was filed."},
  "type":"reference","status":"actual","importance":"low","human-attention":"required","links":[],"tags":["EX-123"]}
 ```
 
@@ -451,7 +466,7 @@ Proposed: one file of type definitions in the repository (purpose, trigger, key 
 types, status values, defaults) as the single source for the skill text, `haystack/docs/types.md`, the
 dashboard's constants and, later, the server's templates and warnings. Strict only where identity is at
 stake: a `github-*` key must equal the digest of the stored `kind` and `node_id`; the helper exists in
-`haystack/server/src/main/scala/haystack/domain/GithubIdentity.scala` and nothing calls it. Unknown types
+`haystack/server/src/main/scala/haystack/domain/GithubIdentity.scala` and no production code calls it. Unknown types
 stay accepted.
 
 ## 8. What the dashboard would show
@@ -460,7 +475,8 @@ Today: five navigation presets (Browse, Inbox, Upstream, Skill drafts, Archive),
 and seven type suggestions in the editor; a record cannot be created in the dashboard.
 
 1. Views as saved queries: Handoffs (`type:handoff status:open`), Decisions, Knowledge
-   (`type:fact OR type:pitfall OR type:procedure`), and a project switcher that prefixes `project:<name>`.
+   (`(type:fact OR type:pitfall OR type:procedure)`, in parentheses, because a prefixed condition binds
+   tighter than OR), and a project switcher that prefixes `project:<name>`.
 2. A per-type summary in the table: `fact` → verification state and a "review due" mark; `handoff` → branch
    and number of next steps; `decision` → date.
 3. A provenance panel: session (linked to Chronicle where configured), harness and model, host, repository
