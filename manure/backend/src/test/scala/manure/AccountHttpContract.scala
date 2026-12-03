@@ -29,7 +29,7 @@ import scala.jdk.CollectionConverters.*
   * The cases here state the account plane's behaviour and run on the in-memory store and on PostgreSQL. Those that
   * observe the database itself are in [[AccountHttpPostgresSuite]].
   */
-abstract class AccountHttpContract(postgres: Boolean) extends FunSuite:
+abstract class AccountHttpContract(postgres: Boolean) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
   protected val Origin = "http://127.0.0.1:47329"
   protected val Root = "/api/account/v1"
   private val Renewed = "; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000"

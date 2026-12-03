@@ -11,7 +11,7 @@ import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,DerivationRe
 /** Specified-origin behavioral blackbox contract; same cases against the
   * handwritten metadata dummy and production PostgreSQL/root/FS adapter.
   */
-abstract class AccountsContract(postgres: Boolean) extends FunSuite:
+abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
   private def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(postgres).use(body).unsafeRunSync()
   private def code(error: Throwable): String = error match
     case e: DomainError => e.code
