@@ -1,0 +1,450 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import chronicle.PublicationFixtures.*
+import chronicle.api.*
+import io.circe.Json
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import ponygirls.clickhouse.{Engines, Fault, FaultProxy, Wire, WireAnswer, WireRequest, WriteView}
+import scala.collection.mutable
+import scala.jdk.CollectionConverters.*
+import scala.concurrent.duration.*
+
+/** A wire that holds the next statement of the name `held` ([[ClickHouseFixture.named]]) until it is let go: a
+  * case's place inside a unit that only reads, between two of its statements. */
+private[clickhouse] final class HeldStatement(inner: Wire) extends Wire {
+  @volatile var held = Option.empty[String]
+  val (reached, release) = (new CountDownLatch(1), new CountDownLatch(1))
+  def send(request: WireRequest): WireAnswer = {
+    if (held.contains(ClickHouseFixture.named(request))) { held = None; reached.countDown(); Engines.await(release) }
+    inner.send(request)
+  }
+}
+/** A seam that counts what each unit of the names it is told changes: the rows it puts and deletes. */
+private[clickhouse] final class CountedUnits(names: Set[String]) extends UnitSeam {
+  val changes = new java.util.concurrent.ConcurrentLinkedQueue[(String, Int)]
+  def unit[A](name: String, work: WriteView => A): WriteView => A = if (!names(name)) work else view => {
+    val counted = new CountingView(view)
+    val answer = work(counted)
+    changes.add(name -> counted.changes)
+    answer
+  }
+  def left(name: String): Unit = ()
+}
+
+/** Publications on the ClickHouse storage (slice A3 of the design): what the contract suites cannot arrange on this
+  * store, and what only this store has. Two engines on one database are two processes that publish one job: one
+  * publishes, the other is refused for the other writer and finds the job published; a switch whose outcome is
+  * unknown is whole or absent, and the claim made again finds which; a part whose rows were staged when the server
+  * went away is named by nothing, and the next attempt stages it again; a claim that lost its job publishes nothing,
+  * wherever its publication stands; a reader's answer is of one state while a generation is retired beside it; the
+  * maintenance deletes in bounded units what no run continues and no reader reads, and nothing else. An incremental
+  * version, discarded embedding parts and the published lineage's precedence are held here as well, where the
+  * contract's case of each needs a part of the store that is not built (`StorePart.Accounts`) or a last phase,
+  * which this store does not have. A publication is the worker's: its accepted work replayed as rows. */
+final class ClickHousePublicationTest extends munit.FunSuite with ClickHouseContentFixtures {
+  import ChronicleKinds.*
+  import GenerationRows.Kind as RowKind
+  override val munitTimeout: Duration = ClickHouseAdapter.LegBound
+  private val profiles: Set[String] = IndexProfileCatalog.current(config).knownProfiles
+  private def owned(storage: ClickHouseStorage, owner: String = "a"): Option[Claim] = storage.claim(profiles, ClaimScope.Owner(owner), 300)
+  private def worker(archive: SessionArchive, of: Config, model: ProblemPassageAnnotator, embedder: Embedder = new Vectors): Worker = ModelFixtures.worker(archive, model, embedder, of, new WorkerLog().logger)
+  private def once(archive: SessionArchive, of: Config = config, model: ProblemPassageAnnotator = new Scripted, embedder: Embedder = new Vectors): Boolean = worker(archive, of, model, embedder).once.unsafeRunSync()
+  private def drain(archive: SessionArchive, of: Config = config, model: ProblemPassageAnnotator = new Scripted): Unit = while (once(archive, of, model)) {}
+  private def tried[A](body: => A): Either[StorageFailureClass, A] = try Right(body) catch { case error: Throwable if StorageFailure.classOf(error).nonEmpty => Left(StorageFailure.classOf(error).get) }
+  private def gated(fixture: ClickHouseFixture, engine: ponygirls.clickhouse.ClickHouseEngine): (ClickHouseStorage, UnitGate) = { val gate = new UnitGate; fixture.storage(engine, config, fixture.limits, gate) -> gate }
+  /** One attempt of a worker over `storage` at the one job that waits, up to its publication, which `publish` makes
+    * in the worker's place with the claim and the rows the worker gives its archive; the worker is then told that
+    * nothing was published by its call. What `publish` throws fails the case. */
+  private def publishing(storage: ClickHouseStorage, model: ProblemPassageAnnotator = new Scripted)(publish: (Claim, ProblemRows) => Unit): Unit = {
+    val (failed, calls) = (new AtomicReference[Throwable], new AtomicInteger(0))
+    val archive = new ForwardingArchive(storage) {
+      override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = { if (calls.getAndIncrement() == 0) try publish(claim, rows) catch { case error: Throwable => failed.set(error) }; false }
+    }
+    assert(once(archive, config, model))
+    Option(failed.get).foreach(error => throw error)
+    assertEquals(calls.get, 1, "the worker published once")
+  }
+  /** An archive that records what each publication is asked of its rows. */
+  private final class Asked(delegate: SessionArchive) extends ForwardingArchive(delegate) {
+    val asked = mutable.ListBuffer.empty[List[String]]
+    override def publishProblems(claim: Claim, rows: ProblemRows): Boolean = {
+      val steps = mutable.ListBuffer.empty[String]
+      asked += Nil
+      try delegate.publishProblems(claim, new ProblemRows {
+        def parent: Option[PublicationParent] = rows.parent
+        def passages(from: Int)(write: (Int, ProblemRows.Passages) => Unit): ProblemRows.Replayed = { steps += s"passages from $from"; rows.passages(from)(write) }
+        def pieces(from: Int, stored: ProblemRows.Stored)(write: (Int, Vector[ProblemRows.Piece]) => Unit): Unit = { steps += s"pieces from $from"; rows.pieces(from, stored)(write) }
+      }) finally asked(asked.size - 1) = steps.toList
+    }
+  }
+  private def rows(storage: ClickHouseStorage, kind: Kind): Vector[ponygirls.clickhouse.Row] = storage.reading(view => Users.rest(view, kind, view.range(kind.page()(None, Users.PageRows))))
+  private def batches(storage: ClickHouseStorage): Vector[StoredBatch] = rows(storage, Batch).map(BatchRow.value)
+  private def generations(storage: ClickHouseStorage, source: UUID): Vector[StoredGeneration] = rows(storage, Gen).map(GenRow.value).filter(_.source == source)
+  private def stagings(storage: ClickHouseStorage): Vector[StoredStaging] = rows(storage, SGen).map(SGenRow.value)
+  /** The rows of a staged table under stages that a recorded part of the storage's state names, and under stages
+    * that none names: `column` of `ch.batch`, `s1` or, for the vectors, `s2`. */
+  private def named(fixture: ClickHouseFixture, storage: ClickHouseStorage, table: String): (Long, Long) = {
+    val names = batches(storage).flatMap(batch => List(batch.stage, batch.second)).filter(_.nonEmpty).toSet
+    val staged = fixture.db.rows(s"SELECT stage, count() AS rows FROM $table GROUP BY stage").map(row => row.text("stage") -> row.whole("rows"))
+    (staged.filter(found => names(found._1)).map(_._2).sum, staged.filterNot(found => names(found._1)).map(_._2).sum)
+  }
+  private def view(storage: ClickHouseStorage, session: UUID, reader: String = "a"): ContentView = storage.session(reader, session).view
+  /** What a reader reads of the published generation of `session`, through every page. */
+  private def read(storage: ClickHouseStorage, session: UUID, reader: String = "a"): Content = content(store(storage), reader, session, view(storage, session, reader))
+  /** The same messages published whole for owner b, as a root: what any publication of them has to read as. */
+  private def whole(storage: ClickHouseStorage, values: List[Message], of: Config = config): Content = {
+    val receipt = storage.ingest("b", request(values)); drain(storage, of)
+    read(storage, receipt.sessionId, "b")
+  }
+
+  for (horizon <- List(ProblemRows.metadataHorizonWindows, 2))
+  test(s"an incremental generation reads as a full one (metadata horizon $horizon): each append's publication asks the models for the windows from its parent's cut on only and reads, through every page of passages, spans and chunks, as a root of the same revision does, from a root and from an incremental parent, where the open passage's metadata changes and after it closed; every earlier view reads as when it was published; the versions are of one lineage, and a later one stages the pieces it writes and no piece it shares") { ClickHouseFixture { fixture =>
+    val of = config.copy(indexing = config.indexing.copy(metadataHorizonWindows = horizon))
+    val storage = started(fixture, fixture.engine(), of); val reader = new ClickHouseStore(of, storage, () => storage); val model = new Scripted
+    val revisions = List(long(150), long(260), long(300, 270))
+    val first = storage.ingest("a", request(revisions.head)); drain(storage, of, model)
+    val source = reader.headSnapshot("a", first.sessionId).source
+    assertEquals(model.calls.get, windows(revisions.head))
+    val views = mutable.ListBuffer(view(storage, first.sessionId) -> content(reader, "a", first.sessionId, view(storage, first.sessionId)))
+    for ((values, revision) <- revisions.zipWithIndex.drop(1)) {
+      val asked = model.calls.get
+      val job = storage.ingest("a", request(values, Some(source), revision)).jobId; drain(storage, of, model)
+      assertEquals(model.calls.get - asked, windows(values) - (windows(revisions(revision - 1)) - 1), "the windows from the parent's cut on")
+      val published = view(storage, first.sessionId); val incremental = content(reader, "a", first.sessionId, published)
+      assertEquals((published.revision, jobOf(storage, job).state), (revision + 1, JobState.Complete))
+      val root = storage.ingest("b", request(values)); drain(storage, of)
+      assertEquals(incremental, content(reader, "b", root.sessionId, view(storage, root.sessionId, "b")), s"revision ${revision + 1}")
+      views += (published -> incremental)
+    }
+    views.foreach((pin, read) => assertEquals(content(reader, "a", first.sessionId, pin), read, s"the view of revision ${pin.revision}"))
+    // One lineage, the root's, in versions 0, 1 and 2; a version's recorded parts add fewer pieces than it holds.
+    val versions = generations(storage, first.sessionId).sortBy(_.version).toList
+    assertEquals(versions.map(of => (of.version, of.lineage, of.published, of.revision)), List(0, 1, 2).map(version => (Option(version), versions.head.id, true, version + 1)))
+    assertEquals(views.map(_._1.generationId).toList, versions.map(of => Option(of.id)))
+    val rows = fixture.db.rows("SELECT stage, count() AS rows FROM ch_pieces GROUP BY stage").map(row => row.text("stage") -> row.whole("rows")).toMap
+    val staged = batches(storage).filter(_.kind == RowKind.Piece).groupMapReduce(_.origin)(batch => rows(batch.stage))(_ + _)
+    assertEquals(staged(versions.head.id), versions.head.pieces.toLong, "the root staged every piece it holds")
+    // Under a horizon of two windows a version writes again the open passage's pieces of the last windows alone, and
+    // stages fewer pieces than it holds; under the default horizon it writes every piece of that passage again while
+    // the passage's metadata changes, and never more than it holds.
+    versions.tail.foreach(of => assert(if (horizon == 2) staged(of.id) < of.pieces else staged(of.id) <= of.pieces, s"version ${of.version} staged ${staged(of.id)} of its ${of.pieces} pieces"))
+    assertEquals((stagings(storage), store(storage).retirements), (Vector.empty, 0), "nothing is staged and an incremental switch leaves no retirement")
+  }}
+
+  test("two engines on one database publish one job: the engine whose switch read its head before the other published is refused for the other writer and nothing of its switch exists; made again it finds the job published and publishes nothing; the job is published once, whole") { ClickHouseFixture { fixture =>
+    val first = started(fixture); val (second, gate) = gated(fixture, fixture.engine())
+    val values = dense(100); val receipt = first.ingest("a", request(values))
+    publishing(first) { (claim, rows) =>
+      // The second engine stages every part and opens its switch; the first then publishes the same claim.
+      val (reached, release) = (new CountDownLatch(1), new CountDownLatch(1))
+      gate.inside = name => if (name == Units.PublishSwitch) { reached.countDown(); Engines.await(release) }
+      val (_, pending) = UploadHooks.started("held-switch")(tried(second.publishProblems(claim, rows)))
+      val before = try { Engines.await(reached); gate.inside = _ => (); assertEquals(tried(first.publishProblems(claim, rows)), Right(true)); slots(fixture) } finally release.countDown()
+      assertEquals((UploadHooks.outcome(pending), slots(fixture)), (Left(StorageFailureClass.ConflictWithWriter), before))
+      assertEquals((tried(second.publishProblems(claim, rows)), tried(first.publishProblems(claim, rows)), slots(fixture)), (Right(false), Right(false), before))
+    }
+    val published = generations(first, receipt.sessionId)
+    assertEquals((published.map(of => (of.version, of.published)), jobOf(first, receipt.jobId).state, stagings(first), first.session("a", receipt.sessionId).indexedRevision),
+      (Vector((Option(0), true)), JobState.Complete, Vector.empty, Option(1)))
+    assertEquals(read(second, receipt.sessionId), whole(first, values))
+  }}
+
+  /** A started storage, a storage over an engine whose statements pass through a proxy and whose units last two
+    * seconds, with its gate, and what a publication of `values` reads as. */
+  private def doubted(fixture: ClickHouseFixture, values: List[Message]): (ClickHouseStorage, ClickHouseStorage, UnitGate, FaultProxy, Content) = {
+    val steady = started(fixture)
+    val (engine, proxy) = fixture.proxied(Engines.Units.copy(duration = 2.seconds))
+    val (storage, gate) = gated(fixture, engine)
+    (steady, storage, gate, proxy, whole(steady, values))
+  }
+  private def published(steady: ClickHouseStorage, session: UUID, job: UUID): (Option[Int], JobState, Int, Int) =
+    (steady.session("a", session).indexedRevision, jobOf(steady, job).state, generations(steady, session).count(_.published), stagings(steady).count(_.source == session))
+  test("a switch whose block landed while its answer was lost, the server away beyond the unit's deadline, is told an unknown outcome and is found published, whole: the generation, the source's view and the job Complete, nothing staged; the claim made again publishes nothing more and writes no block") { ClickHouseFixture { fixture =>
+    val values = dense(70); val (steady, storage, gate, proxy, expected) = doubted(fixture, values)
+    val receipt = steady.ingest("a", request(values))
+    publishing(steady) { (claim, rows) =>
+      val killed = new CountDownLatch(1)
+      gate.before = name => if (name == Units.PublishSwitch) proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { fixture.db.server.kill(); killed.countDown() }))
+      val (_, pending) = UploadHooks.started("switch-in-doubt")(tried(storage.publishProblems(claim, rows)))
+      Engines.await(killed); gate.before = _ => ()
+      assertEquals(UploadHooks.outcome(pending), Left(StorageFailureClass.OutcomeUnknown))
+      fixture.db.server.start()
+      assertEquals(published(steady, receipt.sessionId, receipt.jobId), (Option(1), JobState.Complete, 1, 0))
+      val before = slots(fixture)
+      assertEquals((tried(storage.publishProblems(claim, rows)), slots(fixture), proxy.unused), (Right(false), before, 0), "the claim made again finds the job published")
+    }
+    assertEquals(read(steady, receipt.sessionId), expected)
+  }}
+  test("a switch whose block never reached the server, which went away while the block was on its way, is told an unknown outcome and is found absent: no generation is published, the job is Running under its claim and every part is still staged for its run; the claim made again switches to that generation, whole") { ClickHouseFixture { fixture =>
+    val values = dense(70); val (steady, storage, gate, proxy, expected) = doubted(fixture, values)
+    val receipt = steady.ingest("a", request(values))
+    publishing(steady) { (claim, rows) =>
+      val (parked, open) = (new CountDownLatch(1), new CountDownLatch(1))
+      gate.before = name => if (name == Units.PublishSwitch) proxy.arm(FaultProxy.commit, Fault.Pause(parked, open))
+      val (_, pending) = UploadHooks.started("switch-not-sent")(tried(storage.publishProblems(claim, rows)))
+      Engines.await(parked); gate.before = _ => ()
+      fixture.db.server.kill(); open.countDown()
+      assertEquals(UploadHooks.outcome(pending), Left(StorageFailureClass.OutcomeUnknown))
+      fixture.db.server.start()
+      assertEquals((published(steady, receipt.sessionId, receipt.jobId), steady.session("a", receipt.sessionId).view), ((None, JobState.Running, 0, 1), ContentView(1, None)))
+      val staged = stagings(steady).head.generation
+      assertEquals((tried(storage.publishProblems(claim, rows)), published(steady, receipt.sessionId, receipt.jobId), view(steady, receipt.sessionId)),
+        (Right(true), (Option(1), JobState.Complete, 1, 0), ContentView(1, Some(staged))))
+    }
+    assertEquals((read(steady, receipt.sessionId), proxy.unused), (expected, 0))
+  }}
+
+  test("the server is killed between a part's staged rows and its record: the store is unavailable to the publication, nothing of the part is named and no reader sees anything; the next attempt stages the part again and publishes, and the first attempt's rows stay under stages that nothing names, which is what the engine's collection removes") { ClickHouseFixture { fixture =>
+    val steady = started(fixture); val (storage, gate) = gated(fixture, fixture.engine())
+    val values = dense(70); val expected = whole(steady, values); val receipt = steady.ingest("a", request(values))
+    def own(table: String): (Long, Long) = { val (named, unnamed) = this.named(fixture, steady, table); (named - 70L, unnamed) }
+    publishing(steady) { (claim, rows) =>
+      val once = new AtomicBoolean(true)
+      // The part's pieces and vectors were acknowledged before its unit is made: the server goes away between the two.
+      gate.before = name => if (name == Units.PublishPieces && once.getAndSet(false)) {
+        assertEquals((own("ch_pieces"), own("ch_vectors_3")), ((0L, 70L), (0L, 70L)))
+        fixture.db.server.kill()
+      }
+      assertEquals(tried(storage.publishProblems(claim, rows)), Left(StorageFailureClass.Unavailable))
+      fixture.db.server.start()
+      val staged = stagings(steady)
+      assertEquals(staged.map(staging => (staging.phase, staging.step, staging.added(RowKind.Piece), staging.source)), Vector((StagedPhase.Pieces, 0, Points.Before, receipt.sessionId)))
+      assertEquals((steady.session("a", receipt.sessionId).view, batches(steady).count(batch => batch.kind == RowKind.Piece && batch.origin == staged.head.generation), own("ch_pieces")),
+        (ContentView(1, None), 0, (0L, 70L)))
+      assertEquals(intercept[DomainError](steady.pageChunks("a", receipt.sessionId, 0, 10, Some(ContentView(1, Some(staged.head.generation))))).code, "not-found")
+      // An engine that had written nothing before the server went away, as a process started afterwards.
+      assertEquals(tried(fixture.storage(fixture.engine(), config).publishProblems(claim, rows)), Right(true))
+      assertEquals(view(steady, receipt.sessionId), ContentView(1, Some(staged.head.generation)), "the run's staged generation is the one published")
+    }
+    assertEquals((own("ch_pieces"), own("ch_vectors_3")), ((70L, 70L), (70L, 70L)), "the generation's rows are named; the first attempt's are not")
+    assertEquals(read(steady, receipt.sessionId), expected)
+    // The maintenance has nothing to delete of them: no row of the store names those stages, and none ever will.
+    val before = (steady.security(), slots(fixture))
+    steady.maintenance.sweepStaged.unsafeRunSync(); steady.maintenance.retire.unsafeRunSync()
+    assertEquals(((steady.security(), slots(fixture)), own("ch_pieces")._2), (before, 70L))
+  }}
+
+  test("a claim whose lease ends between two parts records no further part and publishes nothing: it answers false, what it staged stays staged for its run and is no view; the job's next claim continues it from the step the store kept, asks no model, and publishes that generation; the first claim made again publishes nothing") { ClickHouseFixture { fixture =>
+    val (storage, gate) = { val (of, seam) = gated(fixture, fixture.engine()); of.start(declared(), _ => ()); (of, seam) }
+    val values = dense(100); val receipt = storage.ingest("a", request(values)); val model = new Scripted
+    var stale = Option.empty[(Claim, ProblemRows)]
+    publishing(storage, model) { (claim, rows) =>
+      val once = new AtomicBoolean(true)
+      gate.before = name => if (name == Units.PublishPieces && once.getAndSet(false)) store(storage).advance(301.seconds)
+      assertEquals(tried(storage.publishProblems(claim, rows)), Right(false))
+      stale = Some(claim -> rows)
+    }
+    val staged = stagings(storage)
+    assertEquals(staged.map(staging => (staging.phase, staging.step, staging.abandoned)), Vector((StagedPhase.Pieces, 0, false)))
+    assertEquals((storage.session("a", receipt.sessionId).view, store(storage).staged(receipt.jobId), batches(storage).count(_.kind == RowKind.Piece)), (ContentView(1, None), Some(staged.head.generation), 0))
+    assertEquals(intercept[DomainError](storage.passages("a", receipt.sessionId, 0, 10, Some(ContentView(1, Some(staged.head.generation))))).code, "not-found")
+    // The lease has ended: the job is claimed again, under a new fence and its run.
+    val (calls, recorded) = (model.calls.get, new Asked(storage))
+    assert(once(recorded, config, model))
+    assertEquals((recorded.asked.toList, model.calls.get, view(storage, receipt.sessionId), jobOf(storage, receipt.jobId).state), (List(List("pieces from 0")), calls, ContentView(1, Some(staged.head.generation)), JobState.Complete))
+    val before = slots(fixture)
+    assertEquals((stale.map((claim, rows) => tried(storage.publishProblems(claim, rows))), slots(fixture)), (Some(Right(false)), before))
+    assertEquals(read(storage, receipt.sessionId), whole(storage, values))
+  }}
+
+  test("a lease that ends inside the switch's unit leaves nothing of it: the unit's opening read finds the claim current, the server refuses its block once the lease has ended by its clock, and the publication answers false; nothing is published and the generation stays staged for its run, whose next claim switches to it") { ClickHouseFixture { fixture =>
+    val (storage, gate) = { val (of, seam) = gated(fixture, fixture.engine()); of.start(declared(), _ => ()); (of, seam) }
+    val values = dense(70); val receipt = storage.ingest("a", request(values))
+    val before = new AtomicInteger(0)
+    publishing(storage) { (claim, rows) =>
+      // The lease ends two seconds after the store's now, set right before the switch's unit, which waits for three
+      // after its opening read: real time against the server's clock, by which the server judges the block.
+      gate.before = name => if (name == Units.PublishSwitch) {
+        store(storage).plant(claim.jobId)(row => row.copy(until = Some(store(storage).now.plusMillis(2000))))
+        before.set(slots(fixture).toInt)
+      }
+      gate.inside = name => if (name == Units.PublishSwitch) Thread.sleep(3000)
+      assertEquals(tried(storage.publishProblems(claim, rows)), Right(false))
+      gate.before = _ => (); gate.inside = _ => ()
+    }
+    val staged = stagings(storage)
+    assertEquals((slots(fixture).toInt, storage.session("a", receipt.sessionId).view, generations(storage, receipt.sessionId).map(_.published), jobOf(storage, receipt.jobId).state, staged.map(_.abandoned)),
+      (before.get, ContentView(1, None), Vector(false), JobState.Running, Vector(false)))
+    val recorded = new Asked(storage)
+    assert(once(recorded))
+    assertEquals((recorded.asked.toList, view(storage, receipt.sessionId), jobOf(storage, receipt.jobId).state), (List(Nil), ContentView(1, Some(staged.head.generation)), JobState.Complete))
+  }}
+
+  test("a claim whose job ended superseded, and a claim of a run that a rebuild replaced without advancing the retry epoch, publish nothing: each answers false at its start and at a part; the new run's publication deletes what the old run staged, which advances the security epoch, removes its recorded parts and publishes a root of its own") { ClickHouseFixture { fixture =>
+    val (storage, gate) = { val (of, seam) = gated(fixture, fixture.engine()); of.start(declared(), _ => ()); (of, seam) }
+    // Superseded: a newer revision is the head, the lease ends, and a claim of the head's job ends the older one.
+    val values = dense(70); val older = storage.ingest("a", request(values))
+    publishing(storage) { (claim, rows) =>
+      storage.ingest("a", request(dense(80), Some(store(storage).headSnapshot("a", older.sessionId).source), 1))
+      store(storage).advance(301.seconds)
+      val head = owned(storage).getOrElse(fail("the head's job is claimed"))
+      assertEquals((head.revision, jobOf(storage, older.jobId).error), (2, Some(Jobs.supersededRevision)))
+      val before = slots(fixture)
+      assertEquals((tried(storage.publishProblems(claim, rows)), slots(fixture), stagings(storage)), (Right(false), before, Vector.empty))
+      store(storage).advance(301.seconds)
+    }
+    drain(storage)
+    assertEquals(view(storage, older.sessionId).revision, 2)
+    // A run that a rebuild replaced: the job is queued again under a new run, its retry epoch as it was.
+    val replaced = storage.ingest("a", request(values))
+    var old = Option.empty[StoredStaging]
+    publishing(storage) { (claim, rows) =>
+      val once = new AtomicBoolean(true)
+      gate.before = name => if (name == Units.PublishPieces && once.getAndSet(false)) storage.writing { view =>
+        val job = JobRows.value(JobRows.kind, view.get(JobRows.kind.name, JobRows.kind.key(claim.jobId)).get.body)
+        JobRows.put(view, job.copy(state = JobState.Queued, run = UUID.randomUUID(), fence = job.fence + 1, attempts = 0, until = None, completed = 0, total = None))
+      }
+      assertEquals(tried(storage.publishProblems(claim, rows)), Right(false), "at a part")
+      old = stagings(storage).headOption
+      val before = slots(fixture)
+      assertEquals((tried(storage.publishProblems(claim, rows)), slots(fixture)), (Right(false), before), "at its start")
+    }
+    val staged = old.getOrElse(fail("the old run staged its passages"))
+    assertEquals((staged.run == jobOf(storage, replaced.jobId).run, staged.parts > 0, staged.described, storage.session("a", replaced.sessionId).view), (false, true, true, ContentView(1, None)))
+    assert(batches(storage).exists(_.origin == staged.generation))
+    val security = storage.security()
+    drain(storage)
+    val published = generations(storage, replaced.sessionId)
+    assertEquals((published.map(of => (of.run, of.version, of.published)), storage.security() - security), (Vector((jobOf(storage, replaced.jobId).run, Option(0), true)), 1L))
+    assertEquals((published.exists(_.id == staged.generation), batches(storage).count(_.origin == staged.generation), stagings(storage), rows(storage, Retire)), (false, 0, Vector.empty, Vector.empty))
+    assertEquals(read(storage, replaced.sessionId), whole(storage, values))
+  }}
+
+  test("a reader's answer is of one state while a generation is retired beside it: a page of a generation that a root replaced, and that is then marked retired, read by a unit that had opened before, is the whole page as before; a read begun afterwards is refused indexed-view-retired; the retirement of the replaced lineage takes the names of its vectors' stages alone, and its view reads on") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val held = new AtomicReference[HeldStatement]
+    val reader = fixture.storage(fixture.over { inner => val wire = new HeldStatement(inner); held.set(wire); wire }, config)
+    val values = dense(100); val receipt = storage.ingest("a", request(values)); drain(storage)
+    val replaced = view(storage, receipt.sessionId); val before = content(store(storage), "a", receipt.sessionId, replaced)
+    // A replacement revision: its publication is a root, which replaces the lineage of the first.
+    storage.ingest("a", request(dense(90).map(message => message.copy(id = "r" + message.id)), Some(store(storage).headSnapshot("a", receipt.sessionId).source), 1))
+    var claimed = Option.empty[Claim]
+    val recording = new ForwardingArchive(storage) { override def retire(claim: Claim): Unit = claimed = Some(claim) }
+    assert(once(recording))
+    val lineage = replaced.generationId.get
+    assertEquals((view(storage, receipt.sessionId).revision, store(storage).retirements, rows(storage, Retire).map(RetireRow.value).map(entry => (entry.what, entry.id))), (2, 1, Vector((RetireRow.Lineage, lineage))))
+    val vectors = batches(storage).filter(batch => batch.lineage == lineage && batch.kind == RowKind.Piece)
+    assert(vectors.nonEmpty && vectors.forall(_.second.nonEmpty))
+    // The reader's unit opens and is held at its read of the generation's row.
+    held.get.held = Some("key of ch.gen")
+    val (_, pending) = UploadHooks.started("held-read")(reader.pageChunks("a", receipt.sessionId, 0, 100, Some(replaced)))
+    try {
+      Engines.await(held.get.reached)
+      storage.retire(claimed.getOrElse(fail("the worker retires after its switch")))
+      store(storage).retire(lineage)
+    } finally held.get.release.countDown()
+    assertEquals(UploadHooks.outcome(pending).chunks.map(_.text), before.chunks.map(_.text), "the page of the state the read opened in")
+    assertEquals(intercept[DomainError](reader.pageChunks("a", receipt.sessionId, 0, 100, Some(replaced))).code, "indexed-view-retired")
+    // The retirement: the entry is gone, the parts of the replaced lineage's pieces name no vectors, and name their pieces.
+    val after = batches(storage).filter(batch => batch.lineage == lineage && batch.kind == RowKind.Piece)
+    assertEquals((store(storage).retirements, after.map(_.second).distinct, after.map(_.stage), named(fixture, storage, "ch_pieces")._2), (0, Vector(""), vectors.map(_.stage), 0L))
+    assertEquals(named(fixture, storage, "ch_vectors_3"), (90L, 100L), "the vectors of the published generation are named, those of the replaced lineage are not")
+    storage.writing(view => view.put(GenRow.row(generations(storage, receipt.sessionId).find(_.id == lineage).get.copy(retired = false))))
+    assertEquals(content(store(storage), "a", receipt.sessionId, replaced), before, "a view of the replaced generation reads as before its retirement")
+  }}
+
+  test("the maintenance deletes in bounded units: a staged generation whose job ended is deleted by sweepStaged with a step of the security epoch, and its recorded parts in units of at most the bound and one row; a retirement renames a replaced lineage's parts in such units; a second pass changes nothing; the staged generation of a run that continues, the published generations and every row a view reads stay; the default bound is 500 rows") { ClickHouseFixture { fixture =>
+    assertEquals((StorageLimits.MaintenanceRows, fixture.limits.maintenanceRows), (500, 500))
+    val counted = new CountedUnits(Set(Units.Retire, Units.SweepStaged, Units.PublishRewrite))
+    val storage = fixture.storage(fixture.engine(), config, fixture.limits.copy(maintenanceRows = 2), counted)
+    storage.start(declared(), _ => ())
+    // A published source, replaced by a root; a job that stopped at its switch and ended; a job that stopped and waits.
+    val kept = storage.ingest("a", request(dense(70))); drain(storage)
+    storage.ingest("a", request(dense(60).map(message => message.copy(id = "r" + message.id)), Some(store(storage).headSnapshot("a", kept.sessionId).source), 1))
+    assert(once(new ForwardingArchive(storage) { override def retire(claim: Claim): Unit = () }))
+    val read = (view(storage, kept.sessionId), this.read(storage, kept.sessionId), content(store(storage), "a", kept.sessionId, ContentView(1, generations(storage, kept.sessionId).find(_.revision == 1).map(_.id))))
+    def stopped(owner: String): IngestReceipt = {
+      val receipt = storage.ingest(owner, request(passages(40)))
+      publishing(storage) { (claim, rows) =>
+        assertEquals(tried(fixture.storage(fixture.engine(), config, fixture.limits, new UnitSeam {
+          def unit[A](name: String, work: WriteView => A): WriteView => A = if (name == Units.PublishSwitch) throw StorageFailure(StorageFailureClass.Unavailable, None, new java.io.IOException("synthetic")) else work
+          def left(name: String): Unit = ()
+        }).publishProblems(claim, rows)), Left(StorageFailureClass.Unavailable))
+      }
+      receipt
+    }
+    val ended = stopped("a")
+    storage.writing(view => JobRows.put(view, jobOf(storage, ended.jobId).copy(state = JobState.Failed, until = None)))
+    val waiting = stopped("b")
+    val staged = stagings(storage).map(staging => staging.job -> staging).toMap
+    assertEquals((staged.keySet, jobOf(storage, waiting.jobId).state), (Set(ended.jobId, waiting.jobId), JobState.Queued))
+    val parts = batches(storage).groupBy(_.origin).view.mapValues(_.size).toMap
+    assert(parts(staged(ended.jobId).generation) >= 3, s"a staged generation of more recorded parts than a unit's bound: $parts")
+    val security = storage.security()
+    counted.changes.clear()
+    storage.maintenance.sweepStaged.unsafeRunSync()
+    val swept = counted.changes.asScala.toList
+    assertEquals((storage.security() - security, stagings(storage).map(_.job), batches(storage).count(_.origin == staged(ended.jobId).generation), generations(storage, ended.sessionId)),
+      (1L, Vector(waiting.jobId), 0, Vector.empty))
+    // The sweep's unit deletes the staged generation, its generation's row and puts the entry; each unit after it at most two parts, the last the entry too.
+    assertEquals(swept.head, Units.SweepStaged -> 4)
+    assert(swept.tail.forall((name, changes) => name == Units.Retire && changes >= 1 && changes <= 3) && swept.tail.map(_._2).sum == parts(staged(ended.jobId).generation) + 1 &&
+      swept.tail.init.forall(_._2 == 2), swept)
+    assertEquals(batches(storage).count(_.origin == staged(waiting.jobId).generation), parts(staged(waiting.jobId).generation), "the parts of a run that continues stay")
+    counted.changes.clear()
+    storage.maintenance.retire.unsafeRunSync()
+    val retired = counted.changes.asScala.toList
+    assert(retired.nonEmpty && retired.forall((name, changes) => name == Units.Retire && changes <= 3), retired)
+    assertEquals((store(storage).retirements, rows(storage, Retire)), (0, Vector.empty))
+    // A second pass finds nothing to do: no block, no epoch.
+    val quiet = (slots(fixture), storage.security(), storage.indexing())
+    counted.changes.clear()
+    storage.maintenance.sweepStaged.unsafeRunSync(); storage.maintenance.retire.unsafeRunSync()
+    assertEquals(((slots(fixture), storage.security(), storage.indexing()), counted.changes.asScala.toList.map(_._2).sum), (quiet, 0))
+    assertEquals((view(storage, kept.sessionId), this.read(storage, kept.sessionId), content(store(storage), "a", kept.sessionId, ContentView(1, generations(storage, kept.sessionId).find(_.revision == 1).map(_.id)))), read)
+    // The run that continues publishes what it staged.
+    store(storage).advance(1.hour); drain(storage)
+    assertEquals((view(storage, waiting.sessionId, "b"), this.read(storage, waiting.sessionId, "b")), (ContentView(1, Some(staged(waiting.jobId).generation)), whole(storage, passages(40))))
+  }}
+
+  test("discarded embedding parts make a publication that stopped at its switch write its staged pieces again: resumed by a worker that groups the embedding parts otherwise, it asks its pieces from the first step although every part was recorded, the recorded parts of its pieces are deleted in bounded units and their stages named by nothing, and it switches to the staged generation, which reads as a whole publication") { ClickHouseFixture { fixture =>
+    val counted = new CountedUnits(Set(Units.PublishRewrite))
+    val stop = new AtomicBoolean(true)
+    val storage = fixture.storage(fixture.engine(), config, fixture.limits.copy(maintenanceRows = 1), new UnitSeam {
+      def unit[A](name: String, work: WriteView => A): WriteView => A =
+        if (name == Units.PublishSwitch && stop.getAndSet(false)) throw StorageFailure(StorageFailureClass.DeadlineExceeded, None, new java.io.IOException("synthetic")) else counted.unit(name, work)
+      def left(name: String): Unit = ()
+    })
+    storage.start(declared(), _ => ())
+    val (archive, model, vectors) = (new Asked(storage), new Scripted, new Vectors)
+    val values = dense(100); val receipt = archive.ingest("a", request(values))
+    assert(once(archive, config, model, vectors))
+    val staged = store(storage).staged(receipt.jobId).getOrElse(fail("the stopped publication staged no generation"))
+    val embedded = vectors.texts.get
+    assertEquals((archive.asked.toList, embedded, jobOf(storage, receipt.jobId).state, named(fixture, storage, "ch_pieces")), (List(List("passages from 0", "pieces from 0")), values.size, JobState.Queued, (100L, 0L)))
+    val regrouped = config.copy(indexing = config.indexing.copy(embeddingBatchSize = config.indexing.embeddingBatchSize / 2))
+    store(storage).advance(1.hour); assert(once(archive, regrouped, model, vectors))
+    assertEquals((archive.asked.toList.last, vectors.texts.get - embedded, model.calls.get), (List("pieces from 0"), values.size, windows(values)))
+    assertEquals((view(storage, receipt.sessionId), store(storage).staged(receipt.jobId), named(fixture, storage, "ch_pieces")), (ContentView(1, Some(staged)), None, (100L, 100L)))
+    assert(counted.changes.asScala.toList.nonEmpty && counted.changes.asScala.toList.forall(_._2 <= 2), counted.changes)
+    assertEquals(read(storage, receipt.sessionId), whole(storage, values))
+  }}
+
+  test("the published lineage's accepted work is reused first: of two runs that hold different outputs for one content, the run that published the source's generation is taken before the run of a newer revision; where neither published, the newest revision's is taken") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    def key(claim: Claim): CheckpointKey = IndexCheckpoints.key(claim, IndexingStage.Embedding, 0, 0, "synthetic-policy", Json.fromString("input"))
+      .copy(contentHash = Some(IndexCheckpoints.hash(Json.fromString("synthetic content"))))
+    def output(label: String): Json = Json.obj("accepted" -> Json.fromString(label))
+    for ((published, owner) <- List(true -> "a", false -> "b")) {
+      val first = storage.ingest(owner, request(dense(3)))
+      val source = store(storage).headSnapshot(owner, first.sessionId).source
+      def owned(): Option[Claim] = this.owned(storage, owner)
+      val one = owned().getOrElse(fail("revision 1 is claimed"))
+      storage.checkpoint(one, key(one), output("first"))
+      if (published) store(storage).storePublication(one, Nil) else store(storage).advance(301.seconds)
+      storage.ingest(owner, request(dense(4), Some(source), 1))
+      val two = owned().getOrElse(fail("revision 2 is claimed"))
+      assertEquals(two.revision, 2)
+      storage.checkpoint(two, key(two), output("second"))
+      storage.ingest(owner, request(dense(5), Some(source), 2))
+      store(storage).advance(301.seconds)
+      val three = owned().getOrElse(fail("revision 3 is claimed"))
+      assertEquals((three.revision, storage.windowWork(three, key(three))), (3, Some(WindowWork.Reused(output(if (published) "first" else "second")))), s"published: $published")
+      assertEquals(store(storage).references(three.jobId).get((IndexingStage.Embedding, 0, 0)).map(_._1), Some(if (published) first.jobId else two.jobId))
+    }
+  }}
+}
