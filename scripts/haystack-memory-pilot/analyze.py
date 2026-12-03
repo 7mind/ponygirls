@@ -71,6 +71,8 @@ def extras(runs, rule):
         parts.append('existing record revised ' + fraction(valid, lambda run: run['targetRevised']))
     drafts = sum(run.get('unpromptedSkillDrafts', 0) for run in valid)
     if drafts: parts.append(f'unprompted skill drafts {drafts}')
+    fallen = [run for run in valid if run.get('fallback', {}).get('messages')]
+    if fallen: parts.append(f"sessions with messages answered by a fallback model {len(fallen)} ({sum(run['fallback']['messages'] for run in fallen)} of {sum(run['fallback']['of'] for run in fallen)} messages)")
     return '; '.join(parts)
 
 
@@ -109,7 +111,8 @@ def main():
         valid = [run for run in scores if run.get('valid') and run['condition'] == condition]
         print(f"\n{condition}: {len(valid)} valid runs, cost {round(sum(run['usage']['cost'] for run in valid), 2)}, "
               f"put refusals {sum(run['haystack']['putFailures'] for run in valid)} of {sum(run['haystack']['putAttempts'] for run in valid)} attempts, "
-              f"unprompted skill drafts {sum(run.get('unpromptedSkillDrafts', 0) for run in valid)}")
+              f"unprompted skill drafts {sum(run.get('unpromptedSkillDrafts', 0) for run in valid)}, "
+              f"sessions with messages answered by a fallback model {sum(1 for run in valid if run.get('fallback', {}).get('messages'))}")
 
 
 if __name__ == '__main__':

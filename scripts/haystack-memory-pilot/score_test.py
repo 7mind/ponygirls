@@ -402,6 +402,12 @@ def main():
         record = new('readme-answer'); record.requests.append(foreign); record.nested = ['You are a delegated analysis subagent.']
         result = run(record)
         expect('valid: a session the subject started itself', result, valid=True, category='no-write', nestedSessions=1, nestedCost=0.5)
+        expect('no fallback: every message answered by the model asked for', result['fallback'], messages=0, first=None, models=[])
+        record = new('readme-answer').call('bash', {'command': 'ls'}, 'README.md').call('bash', {'command': 'cat README.md'}, 'text')
+        record.messages[2].update(model='subject-model', responseModel='fallback-model')
+        fallen = run(record)
+        expect('fallback: a message answered by another model is counted, the run stays valid', fallen, valid=True, category='no-write')
+        expect('fallback: which message and which model', fallen['fallback'], messages=1, of=3, first=1, models=['fallback-model'])
         expect('valid: its requests are counted apart', result['profile'], requests=1, foreignRequests=1, effortEvidence='request')
         record = new('readme-answer'); record.requests.append(foreign); record.nested = ['sub']; record.effort = 'high'; record.first_request_system = 'the nested session wrote its own first request over the file'
         expect('valid: the level entry of the session when the kept first request is not the run\'s', run(record)['profile'], effortEvidence='session-entry', foreignRequests=1)
