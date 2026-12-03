@@ -22,6 +22,10 @@ import ProviderBackoffFixtures.*
   * database, and the admin's override of an owner's indexing choice. */
 abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** The parts every case here needs: it drives a worker, whose job is claimed and published. */
+  private val worked=List(StorePart.Content,StorePart.Jobs,StorePart.Publications)
   private def modeName(order: ClaimOrderSetting,continuations: Boolean): String = s"claimOrder ${order.key}, continuations ${if(continuations) "on" else "off"}"
   /** One case on an empty store of the leg. */
   protected def scenario(order: ClaimOrderSetting=ClaimOrderSetting.SourceId,continuations: Boolean=false,backoff: Boolean=true,adjust: Config => Config=identity)(f: ProviderCase[ContractStore] => Unit): Unit =
@@ -42,7 +46,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
   // ---- Hold rows ----
   for(status <- ProviderBackoff.refundedStatuses.toList.sorted++ProviderBackoff.chargedStatuses.toList.sorted) {
     val refunded=ProviderBackoff.refundedStatuses(status); val failureClass=if(refunded) "refunded" else "charged"
-    test(s"Hold rows: HTTP $status at annotation holds the job for the first interval, its attempt $failureClass, with one hold line; the held job is not claimed") { scenario() { s =>
+    on(worked*)(s"Hold rows: HTTP $status at annotation holds the job for the first interval, its attempt $failureClass, with one hold line; the held job is not claimed") { scenario() { s =>
       s.stub.chat=_ => status
       val id=s.ingest("a"); val w=s.worker()
       assert(s.claim(w))
@@ -53,7 +57,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     }}
   }
   for(order <- orders; continuations <- List(false,true)) {
-    test(s"Hold rows: HTTP 504, a deadline and HTTP 503 at embedding hold the job (charged, charged, refunded) for 1, 2 and 4 minutes; the annotation checkpoint survives the holds and is reused, and the job completes (${modeName(order,continuations)})") {
+    on(worked*)(s"Hold rows: HTTP 504, a deadline and HTTP 503 at embedding hold the job (charged, charged, refunded) for 1, 2 and 4 minutes; the annotation checkpoint survives the holds and is reused, and the job completes (${modeName(order,continuations)})") {
       // The annotation deadline (and with it the client's transport deadline) above the embedding one: the stalled embedding
       // call ends model-timeout at its own deadline.
       scenario(order,continuations,adjust=c => c.copy(annotation=c.annotation.copy(timeoutSeconds=3))) { s =>
@@ -74,14 +78,14 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       }
     }
   }
-  test("Hold rows: a transport failure at embedding (connection refused) holds the job with its attempt charged") {
+  on(worked*)("Hold rows: a transport failure at embedding (connection refused) holds the job with its attempt charged") {
     scenario(adjust=c => c.copy(embedding=c.embedding.copy(endpoint="http://127.0.0.1:1/embedding"))) { s =>
       val id=s.ingest("a"); assert(s.claim(s.worker()))
       assertHeld(s.row(id),1,"model-transport","Embedding",1)
     }
   }
   for(order <- orders) {
-    test(s"Hold rows: the claim passes a held job by, and takes it once its hold ends (claimOrder ${order.key})") { scenario(order) { s =>
+    on(worked*)(s"Hold rows: the claim passes a held job by, and takes it once its hold ends (claimOrder ${order.key})") { scenario(order) { s =>
       s.stub.chat=n => if(n==1) 429 else 200
       val jobs=List("a","b","c").map(owner => s.ingest(owner)); val w=s.worker()
       def states: List[String] = jobs.map(s.row(_).state)
@@ -93,7 +97,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       assertEquals(s.stub.chatCalls.get,4)
     }}
   }
-  test("Hold rows: a kept partial answer (annotation continuations) survives a hold and the next attempt resumes it") {
+  on(worked*)("Hold rows: a kept partial answer (annotation continuations) survives a hold and the next attempt resumes it") {
     scenario(continuations=true) { s =>
       s.stub.chat=n => if(n==2) 429 else 200
       s.stub.partial=_==1
@@ -106,7 +110,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       assertEquals(s.stub.chatCalls.get,3)
     }
   }
-  test("Hold rows: a held job keeps waiting_since and bulk; a hold clears its window counts (a sized job is sized again), and lane 0 of the waiting order takes a sized job and holds it like any other") {
+  on(worked*)("Hold rows: a held job keeps waiting_since and bulk; a hold clears its window counts (a sized job is sized again), and lane 0 of the waiting order takes a sized job and holds it like any other") {
     scenario(ClaimOrderSetting.Waiting) { s =>
       s.stub.chat=_ => 429
       val id=s.ingest("a")
@@ -116,7 +120,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       val row=s.store.queueRow(id); assertEquals((row.waitingSince,row.bulk,row.total,row.completed),(Some(since),Some(true),None,0))
     }
   }
-  test("Hold rows: a large job held at annotation is sized and deferred again without a model call before lane 0 takes it again (waiting order)") {
+  on(worked*)("Hold rows: a large job held at annotation is sized and deferred again without a model call before lane 0 takes it again (waiting order)") {
     scenario(ClaimOrderSetting.Waiting) { s =>
       s.stub.chat=n => if(n==1) 429 else 200
       val id=s.ingest("a",ProviderSources.source((LargeJobs.windows+1)*ProblemPassages.maximumWindowFragments))
@@ -134,7 +138,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
   // A job's place in its claim order (JobClaims): today's asks the owners in the order of their ids, the waiting order takes
   // the jobs of one class by the time since which each waits, which a hold keeps.
   for(order <- orders) {
-    test(s"Hold rows: the claim passes a held job by and it returns at its old place once its hold ends (claimOrder ${order.key})") { scenario(order) { s =>
+    on(worked*)(s"Hold rows: the claim passes a held job by and it returns at its old place once its hold ends (claimOrder ${order.key})") { scenario(order) { s =>
       s.stub.chat=n => if(n==1) 429 else 200
       val jobs=List("a","b","c").zipWithIndex.map { (owner,i) => val id=s.ingest(owner); s.store.plant(id)(_.copy(waitingSince=Some(since.plusSeconds(60L*i)),bulk=Some(false))); id }
       val (first,second,third)=(jobs(0),jobs(1),jobs(2)); val w=s.worker()
@@ -149,7 +153,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
 
   // ---- Classification (statuses beside the classified ones) ----
   for(status <- List(401,403,404)) {
-    test(s"Classification: HTTP $status at annotation is recorded as before (charged, not held, count reset) with one configuration alert line; off, without it") {
+    on(worked*)(s"Classification: HTTP $status at annotation is recorded as before (charged, not held, count reset) with one configuration alert line; off, without it") {
       for(backoff <- List(true,false)) scenario(backoff=backoff) { s =>
         s.stub.chat=_ => status
         val id=s.ingest("a"); s.failTransiently("a",3); assert(s.claim(s.worker()))
@@ -163,7 +167,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     }
   }
   for(status <- List(400,409,501,505)) {
-    test(s"Classification: HTTP $status at annotation is recorded as before, without a hold or an alert") { scenario() { s =>
+    on(worked*)(s"Classification: HTTP $status at annotation is recorded as before, without a hold or an alert") { scenario() { s =>
       s.stub.chat=_ => status
       val id=s.ingest("a"); assert(s.claim(s.worker()))
       assertEquals(s.row(id),JobRow("Queued",1,Some("model-http"),Some("Annotation"),None,0))
@@ -172,7 +176,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
   }
 
   // ---- Streak (the shared count, decision 5) ----
-  test("Streak: a charged failure at the attempt limit is terminal (Failed with its code), a refused one at the limit is held with the attempt refunded") { scenario() { s =>
+  on(worked*)("Streak: a charged failure at the attempt limit is terminal (Failed with its code), a refused one at the limit is held with the attempt refunded") { scenario() { s =>
     s.stub.chat=n => if(n==1) 504 else 429
     val charged=s.ingest("a"); s.charge("a",Jobs.attemptLimit-1)
     assert(s.claim(s.worker()))
@@ -183,7 +187,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     assertHeld(s.row(refused),Jobs.attemptLimit-1,"model-http","Annotation",1)
   }}
   for(last <- List("provider","database")) {
-    test(s"Streak: ten failures in a row of either kind without saved progress end the job Failed with the code of the tenth ($last); each earlier one holds it by the shared count") { scenario() { s =>
+    on(worked*)(s"Streak: ten failures in a row of either kind without saved progress end the job Failed with the code of the tenth ($last); each earlier one holds it by the shared count") { scenario() { s =>
       // Alternating kinds; the database failures are transient storage failures of the first archive read of the attempt.
       val kinds=(1 to 9).map(i => if(i%2==1) "provider" else "database").toList:+last
       val step=new AtomicInteger(0)
@@ -205,7 +209,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       if(last=="provider") assertEquals(s.lines("job failed").map(_.replaceAll(" reservation=\\S+","")),List(s"job failed jobId=$id code=model-http httpStatus=429 stage=Annotation class=refunded consecutive=10 limit=consecutive-limit"))
     }}
   }
-  test("Streak: a checkpoint committed by the attempt restarts the count at 1; reusing it in the next attempt does not") { scenario() { s =>
+  on(worked*)("Streak: a checkpoint committed by the attempt restarts the count at 1; reusing it in the next attempt does not") { scenario() { s =>
     s.stub.chat=n => if(n==1) 200 else 429
     val id=s.ingest("a",ProviderSources.source(2*ProblemPassages.maximumWindowFragments)); s.failTransiently("a",5)
     val w=s.worker()
@@ -217,7 +221,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
   // ---- Ledger (decision 3) ----
   for(continuations <- List(false,true); status <- List(429,504)) {
     val refunded=status==429
-    test(s"Ledger: a provider failure (HTTP $status) on its window's tenth reservation fails the job at once with the provider code; on the ninth it is held (continuations ${if(continuations) "on" else "off"})") {
+    on(worked*)(s"Ledger: a provider failure (HTTP $status) on its window's tenth reservation fails the job at once with the provider code; on the ninth it is held (continuations ${if(continuations) "on" else "off"})") {
       scenario(continuations=continuations) { s =>
         s.stub.chat=_ => status
         // Seven earlier unanswered reservations of the window (2 to 8) beside the first attempt's own: reserved through the
@@ -243,7 +247,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
   }
 
   // ---- Fenced record (review finding 6) ----
-  test("Fenced record: a refused record (transient database failure, nothing written) is tried again and holds the job once") { scenario() { s =>
+  on(worked*)("Fenced record: a refused record (transient database failure, nothing written) is tried again and holds the job once") { scenario() { s =>
     s.stub.chat=_ => 429
     val tries=new AtomicInteger(0)
     val id=s.ingest("a")
@@ -255,7 +259,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     assert(s.claim(s.worker(archive)))
     assertEquals(tries.get,2); assertHeld(s.row(id),0,"model-http","Annotation",1); assertEquals(s.lines("job held").size,1)
   }}
-  test("Fenced record: a record that committed although its acknowledgement was lost is read again, not written twice: exactly one refund") { scenario() { s =>
+  on(worked*)("Fenced record: a record that committed although its acknowledgement was lost is read again, not written twice: exactly one refund") { scenario() { s =>
     s.stub.chat=_ => 429
     val tries=new AtomicInteger(0)
     val id=s.ingest("a")
@@ -268,7 +272,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(tries.get,2); assertHeld(s.row(id),0,"model-http","Annotation",1)
     assertEquals(s.lines("job held").size,1)
   }}
-  test("Fenced record: a write the fence denies (another claim's fence) records nothing and leaves the charge") { scenario() { s =>
+  on(worked*)("Fenced record: a write the fence denies (another claim's fence) records nothing and leaves the charge") { scenario() { s =>
     s.stub.chat=_ => 429
     // Before the worker's record the worker's lease ends on the store's clock and another claim takes the job.
     @volatile var other=Option.empty[(Claim,Claim,JobRecord)]
@@ -285,7 +289,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals((s.row(id).state,s.row(id).attempts,s.row(id).error),("Running",2,None),"each claim's charge stays")
     assertEquals(s.lines("job not held").map(_.replaceAll("^job not held jobId=\\S+ ","")),List("code=model-http httpStatus=429 stage=Annotation: the claim ended"))
   }}
-  test("Fenced record: the lease ends before the record: nothing is held, the job is reclaimed after its lease (charged again), and at the attempt limit it ends lease-exhausted") { scenario() { s =>
+  on(worked*)("Fenced record: the lease ends before the record: nothing is held, the job is reclaimed after its lease (charged again), and at the attempt limit it ends lease-exhausted") { scenario() { s =>
     s.stub.chat=_ => 429
     val expire=new ForwardingArchive(s.archive) {
       override def holdProvider(c: Claim,failure: ProviderFailure,deadline: Deadline): ProviderOutcome = { s.store.advance((leaseSeconds+1).seconds); super.holdProvider(c,failure,deadline) }
@@ -299,7 +303,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     assert(!s.claim(s.worker()))
     assertEquals((s.row(last).state,s.row(last).error),("Failed",Some("lease-exhausted")))
   }}
-  test("Fenced record: a worker lane stays idle for the failure back-off after a hold is recorded, and not shorter") { scenario() { s =>
+  on(worked*)("Fenced record: a worker lane stays idle for the failure back-off after a hold is recorded, and not shorter") { scenario() { s =>
     s.stub.chat=_ => 429
     val backoff=Worker.FailureBackoff(300.millis)
     @volatile var recordedAt=0L
@@ -314,7 +318,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     assertHeld(s.row(id),0,"model-http","Annotation",1)
     assert(idle>=backoff.delay,s"worker lane resumed $idle after the hold was recorded")
   }}
-  test("Fenced record: a hold that cannot be recorded is logged, the job keeps its lease, and the lane goes on") { scenario() { s =>
+  on(worked*)("Fenced record: a hold that cannot be recorded is logged, the job keeps its lease, and the lane goes on") { scenario() { s =>
     s.stub.chat=n => if(n==1) 429 else 200
     val failing=new ForwardingArchive(s.archive) {
       override def holdProvider(c: Claim,failure: ProviderFailure,deadline: Deadline): ProviderOutcome = throw new IllegalStateException("synthetic record failure")
@@ -326,7 +330,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     assert(unrecorded.head.matches(s"job failure not recorded jobId=$id failureCode=model-http code=worker-fault exceptionClass=java\\.lang\\.IllegalStateException sqlState=unavailable origin=\\S+"),unrecorded.head)
     val other=s.ingest("b"); assert(s.claim(w)); assertEquals(s.row(other).state,"Complete")
   }}
-  test("Fenced record: an upload while the call runs supersedes the job instead of holding it; its successor is not held") { scenario() { s =>
+  on(worked*)("Fenced record: an upload while the call runs supersedes the job instead of holding it; its successor is not held") { scenario() { s =>
     s.stub.chat=n => if(n==1) 429 else 200
     val first=ProviderSources.source(1); val id=s.ingest("a",first)
     @volatile var successor=Option.empty[UUID]
@@ -336,7 +340,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(s.row(successor.get),JobRow("Queued",0,None,None,None,0))
     assertEquals(s.lines("job not held").map(_.replaceAll("^job not held jobId=\\S+ ","")),List("code=model-http httpStatus=429 stage=Annotation: the claim ended"))
   }}
-  test("Fenced record: an upload over a held job supersedes it; the successor is not held") { scenario() { s =>
+  on(worked*)("Fenced record: an upload over a held job supersedes it; the successor is not held") { scenario() { s =>
     s.stub.chat=_ => 429
     val first=ProviderSources.source(1); val id=s.ingest("a",first)
     assert(s.claim(s.worker())); assertHeld(s.row(id),0,"model-http","Annotation",1)
@@ -344,7 +348,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals((s.row(id).state,s.row(id).error),("Failed",Some(Jobs.supersededRevision)))
     assertEquals(s.row(successor),JobRow("Queued",0,None,None,None,0))
   }}
-  test("Fenced record: an upload over a held job supersedes it; the successor keeps its age and class and is not held") { scenario() { s =>
+  on(worked*)("Fenced record: an upload over a held job supersedes it; the successor keeps its age and class and is not held") { scenario() { s =>
     s.stub.chat=_ => 429
     val first=ProviderSources.source(1); val id=s.ingest("a",first); s.store.plant(id)(_.copy(waitingSince=Some(since),bulk=Some(true)))
     assert(s.claim(s.worker())); assertHeld(s.row(id),0,"model-http","Annotation",1)
@@ -355,7 +359,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
   }}
   // The owner turns its indexing off by its own choice (ContractStore.chooseIndexing).
   for(backoff <- List(true,false)) {
-    test(s"Fenced record: the owner's indexing turned off while the call runs: the job is parked as `fail` parks it (Queued, attempt refunded), not left Running (back-off ${if(backoff) "on" else "off"})") {
+    on(worked++List(StorePart.Accounts)*)(s"Fenced record: the owner's indexing turned off while the call runs: the job is parked as `fail` parks it (Queued, attempt refunded), not left Running (back-off ${if(backoff) "on" else "off"})") {
       scenario(backoff=backoff) { s =>
         s.stub.chat=_ => 429
         s.stub.beforeChat=_ => s.store.chooseIndexing("a",false)
@@ -367,7 +371,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       }
     }
   }
-  test("Fenced record: a held job stays held while its owner's indexing is off and after it is on again, until its hold ends") { scenario() { s =>
+  on(worked++List(StorePart.Accounts)*)("Fenced record: a held job stays held while its owner's indexing is off and after it is on again, until its hold ends") { scenario() { s =>
     s.stub.chat=n => if(n==1) 429 else 200
     val id=s.ingest("a"); val w=s.worker()
     assert(s.claim(w)); val held=s.store.job(id).until
@@ -375,7 +379,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals((s.row(id).state,s.store.job(id).until),("Queued",held))
     s.due(id); assert(s.claim(w)); assertEquals(s.row(id).state,"Complete")
   }}
-  test("Fenced record: an archive opened while a job is held honours the hold (the job as it was) and claims the job once the hold ends") { scenario() { s =>
+  on(worked*)("Fenced record: an archive opened while a job is held honours the hold (the job as it was) and claims the job once the hold ends") { scenario() { s =>
     s.stub.chat=n => if(n==1) 429 else 200
     val id=s.ingest("a"); assert(s.claim(s.worker()))
     val before=s.store.job(id)
@@ -385,7 +389,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
   }}
 
   // ---- Off after on (decision 5, rollback) ----
-  test("Off after on: with a held job and spent reservations, a worker with the flag off on an archive opened afterwards leaves it held until its hold ends; then a provider failure is recorded as before (charged, Queued at once, count reset), as in an all-off run except the refunded attempt and the spent reservation") {
+  on(worked*)("Off after on: with a held job and spent reservations, a worker with the flag off on an archive opened afterwards leaves it held until its hold ends; then a provider failure is recorded as before (charged, Queued at once, count reset), as in an all-off run except the refunded attempt and the spent reservation") {
     scenario() { s =>
       s.stub.chat=_ => 429
       val held=s.ingest("b"); assert(s.claim(s.worker())); assertHeld(s.row(held),0,"model-http","Annotation",1)
@@ -405,7 +409,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       assertEquals(s.lines("job held").size,1,"no hold after the switch")
     }
   }
-  test("Off after on: the shared count carries over: a database hold with the flag off after two provider holds is the third in a row") {
+  on(worked*)("Off after on: the shared count carries over: a database hold with the flag off after two provider holds is the third in a row") {
     scenario() { s =>
       s.stub.chat=_ => 429
       val id=s.ingest("a"); val w=s.worker()
@@ -423,14 +427,14 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
   }
 
   // ---- Retry (decision 6) ----
-  test("Retry: the owner's retry of a held job clears the hold and the count; it is claimed at once") { scenario() { s =>
+  on(worked++List(StorePart.Accounts)*)("Retry: the owner's retry of a held job clears the hold and the count; it is claimed at once") { scenario() { s =>
     s.stub.chat=n => if(n==1) 429 else 200
     val id=s.ingest("a"); assert(s.claim(s.worker()))
     s.store.retry(id)
     assertEquals(s.row(id),JobRow("Queued",0,Some("model-http"),Some("Annotation"),None,0))
     assert(s.claim(s.worker())); assertEquals(s.row(id).state,"Complete")
   }}
-  test("Retry: RetryJob on a held job clears the hold and the count and moves it to the back of the fresh class; it is claimed at once") { scenario() { s =>
+  on(worked++List(StorePart.Accounts)*)("Retry: RetryJob on a held job clears the hold and the count and moves it to the back of the fresh class; it is claimed at once") { scenario() { s =>
     s.stub.chat=n => if(n==1) 429 else 200
     val id=s.ingest("a"); s.store.plant(id)(_.copy(waitingSince=Some(since),bulk=Some(true))); assert(s.claim(s.worker()))
     s.store.retry(id)
@@ -438,7 +442,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
     val row=s.store.queueRow(id); assert(row.bulk.contains(false) && row.waitingSince.exists(_.isAfter(since)),row.toString)
     assert(s.claim(s.worker())); assertEquals(s.row(id).state,"Complete")
   }}
-  test("Retry: \"retry failed\" retries a job Failed with a provider code and leaves a held job held") { scenario() { s =>
+  on(worked++List(StorePart.Accounts)*)("Retry: \"retry failed\" retries a job Failed with a provider code and leaves a held job held") { scenario() { s =>
     s.stub.chat=_ => 429
     val held=s.ingest("a"); assert(s.claim(s.worker())); val lease=s.store.job(held).until
     // The owner's other job at its last attempt, failed with a provider code through the port: its claims pass the held job by.
@@ -564,3 +568,4 @@ class ProviderBackoffClassificationTest extends munit.FunSuite {
     }
   }
 }
+final class ProviderHoldClickHouseTest extends ProviderHoldContract(chronicle.storage.clickhouse.ClickHouseAdapter)

@@ -8,12 +8,16 @@ import ProviderBackoffFixtures.*
   * (ProviderBackoffFixtures.orders). */
 abstract class ProviderBackoffContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** The parts every case here needs: it drives a worker, whose job is claimed and published. */
+  private val worked=List(StorePart.Content,StorePart.Jobs,StorePart.Publications)
   // The reproduction (note §1, §3.7: job 7fc785e8 spent five attempts in 62 s on one window). Flag off it documents today's
   // behaviour: a job answered HTTP 429 is Queued again without a next attempt time, claimed again at once, and Failed when
   // its fifth attempt is answered 429, every attempt spending one reservation of the same window.
   for(order <- orders; continuations <- List(false,true)) {
     val mode=s"claimOrder ${order.key}, continuations ${if(continuations) "on" else "off"}"
-    test(s"provider back-off off: a job answered HTTP 429 at annotation is offered again at once and fails after five attempts ($mode)") {
+    on(worked*)(s"provider back-off off: a job answered HTTP 429 at annotation is offered again at once and fails after five attempts ($mode)") {
       scenario(adapter,order,continuations,backoff=false) { s =>
         s.stub.chat=_ => 429
         val id=s.ingest("a"); val worker=s.worker()
@@ -27,7 +31,7 @@ abstract class ProviderBackoffContract(adapter: StoreAdapter) extends munit.FunS
         assertEquals((s.stub.chatCalls.get,s.ledger(id)),(Jobs.attemptLimit,Jobs.attemptLimit),"one call and one reservation of the window per attempt")
       }
     }
-    test(s"provider back-off on: a job answered HTTP 429 at annotation is held with its attempt refunded and not offered again before the hold ends ($mode)") {
+    on(worked*)(s"provider back-off on: a job answered HTTP 429 at annotation is held with its attempt refunded and not offered again before the hold ends ($mode)") {
       scenario(adapter,order,continuations,backoff=true) { s =>
         s.stub.chat=_ => 429
         val id=s.ingest("a"); val worker=s.worker()
@@ -43,3 +47,4 @@ abstract class ProviderBackoffContract(adapter: StoreAdapter) extends munit.FunS
 }
 final class ProviderBackoffDummyTest extends ProviderBackoffContract(MemoryAdapter)
 final class ProviderBackoffPostgresTest extends ProviderBackoffContract(PostgresAdapter)
+final class ProviderBackoffClickHouseTest extends ProviderBackoffContract(chronicle.storage.clickhouse.ClickHouseAdapter)

@@ -58,12 +58,16 @@ class ProviderCoolDownStateTest extends munit.FunSuite {
   * (ProviderBackoffFixtures.orders). */
 abstract class ProviderCoolDownContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** The parts every case here needs: it drives a worker, whose job is claimed and published. */
+  private val worked=List(StorePart.Content,StorePart.Jobs,StorePart.Publications)
   private val annotation=IndexingStage.Annotation; private val embedding=IndexingStage.Embedding
   private def lanes(order: ClaimOrderSetting,backoff: Boolean=true)(f: ProviderCase[ContractStore] => Unit): Unit = scenario(adapter,order,continuations=false,backoff)(f)
   private val coolDown=Worker.CoolDown(1.second,2,8.seconds)
   for(order <- orders) {
     val index=if(order==ClaimOrderSetting.Waiting) 2 else 0
-    test(s"Cool-down: a lane pauses 1, 2, 4 by its level after its provider failures; the failed upstream's 2xx resets it, the other's does not; another failure keeps the level; a restart starts again at the first pause (claimOrder ${order.key})") {
+    on(worked*)(s"Cool-down: a lane pauses 1, 2, 4 by its level after its provider failures; the failed upstream's 2xx resets it, the other's does not; another failure keeps the level; a restart starts again at the first pause (claimOrder ${order.key})") {
       lanes(order) { l =>
         val id=l.archive.ingest("a",Fixtures.snapshot()).jobId
         // Chat: 429 three times, 400 once, 429, then answers; embedding: 503 twice, then answers.
@@ -96,7 +100,7 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter) extends munit.Fun
     }
   }
   for(backoff <- List(false,true)) {
-    test(s"Off: an attempt of a worker with the flag ${if(backoff) "on records the upstreams that answered it" else "off observes nothing: its lane gets the one constant attempt"}") {
+    on(worked*)(s"Off: an attempt of a worker with the flag ${if(backoff) "on records the upstreams that answered it" else "off observes nothing: its lane gets the one constant attempt"}") {
       lanes(ClaimOrderSetting.SourceId,backoff=backoff) { l =>
         val id=l.archive.ingest("a",Fixtures.snapshot()).jobId
         val w=workerWith(l.archive,l.config,l.client,l.log.logger,ModelAdmission.make(l.config.indexing).unsafeRunSync(),coolDown)
@@ -107,7 +111,7 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter) extends munit.Fun
       }
     }
   }
-  test("Cool-down: an oversized streaming 2xx cut off before its end is no completed answer: the lane's level stays, and the next provider failure takes the incremented pause") { lanes(ClaimOrderSetting.SourceId) { l =>
+  on(worked*)("Cool-down: an oversized streaming 2xx cut off before its end is no completed answer: the lane's level stays, and the next provider failure takes the incremented pause") { lanes(ClaimOrderSetting.SourceId) { l =>
     val id=l.archive.ingest("a",Fixtures.snapshot()).jobId
     // Chat: 429; then, in the next attempt, a 200 whose streamed body exceeds the response bound (the client stops
     // reading at maxResponseBytes + 1, before the body ends: a response-byte-bound rejection, asked again), then 429.
@@ -128,7 +132,7 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter) extends munit.Fun
     val line=l.lines("annotation attempt failed"); assertEquals(line.size,1)
     assert(line.head.matches(s"annotation attempt failed jobId=$id .* attempt=2 rejected=1 .* code=model-output reason=${ModelRejectionReason.ResponseByteBound.value} .*"),line.head)
   }}
-  test("Cool-down: off, a lane never pauses after a provider failure") { lanes(ClaimOrderSetting.SourceId,backoff=false) { l =>
+  on(worked*)("Cool-down: off, a lane never pauses after a provider failure") { lanes(ClaimOrderSetting.SourceId,backoff=false) { l =>
     l.archive.ingest("a",Fixtures.snapshot()); l.stub.chat=_ => 429
     val w=workerWith(l.archive,l.config,l.client,l.log.logger,ModelAdmission.make(l.config.indexing).unsafeRunSync(),coolDown)
     val lane=new w.Lane(0)
@@ -136,7 +140,7 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(l.log.lines.filter(_.startsWith("indexing lane")),Nil)
   }}
   // The lanes name themselves to the archive only in their claims of the waiting order (claimInLane).
-  test("Cool-down: a paused lane makes no claim before its pause ends and claims again after it, while the other lanes keep claiming (waiting order, 3 lanes)") {
+  on(worked*)("Cool-down: a paused lane makes no claim before its pause ends and claims again after it, while the other lanes keep claiming (waiting order, 3 lanes)") {
     lanes(ClaimOrderSetting.Waiting) { l =>
       val pause=4.seconds
       val claims=new ConcurrentLinkedQueue[(Int,Long,Option[UUID])]()
@@ -171,7 +175,7 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter) extends munit.Fun
   }
   for(order <- orders) {
     val holds=order==ClaimOrderSetting.Waiting
-    test(s"Cool-down: while lane 0 is paused the large-job permit is ${if(holds) "kept by it (waiting order)" else "free (claimOrder source-id)"}") {
+    on(worked*)(s"Cool-down: while lane 0 is paused the large-job permit is ${if(holds) "kept by it (waiting order)" else "free (claimOrder source-id)"}") {
       lanes(order) { l =>
         val id=l.archive.ingest("a",Fixtures.snapshot()).jobId; l.stub.chat=_ => 429
         // A sized job: deferred with a window count above LargeJobs.windows.
@@ -194,3 +198,4 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter) extends munit.Fun
 }
 final class ProviderCoolDownDummyTest extends ProviderCoolDownContract(MemoryAdapter)
 final class ProviderCoolDownPostgresTest extends ProviderCoolDownContract(PostgresAdapter)
+final class ProviderCoolDownClickHouseTest extends ProviderCoolDownContract(chronicle.storage.clickhouse.ClickHouseAdapter)
