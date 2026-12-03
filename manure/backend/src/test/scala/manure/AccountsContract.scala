@@ -580,15 +580,43 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
           signOut <- failedAt(skip,point)(accounts.logout(session.secret))
           ended <- (accounts.browser(session.secret).map(_.isEmpty),left(a.id,ofSession)).tupled
           refusedAgain <- accounts.logout(session.secret).attempt.map(_.left.toOption.map(code))
+          // A sign-in that replaces a session: the unit without a derivation, the unit that decides and ends the
+          // prior session with the first part, then the later parts, one unit further on than the other two.
+          (_,prior) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+          priorIdentity <- accounts.browser(prior.secret).map(_.get)
+          ofPrior <- granted(priorIdentity,a.id)
+          made <- cats.effect.Deferred[IO,ponygirls.auth.AccountSession]
+          (replacingFailure,replacingBegun) <- failedAt(skip+1,point)(SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(prior.secret))).flatMap((_,next) => made.complete(next)))
+          replacement <- made.get
+          replaced <- (accounts.browser(prior.secret).map(_.isEmpty),left(a.id,ofPrior)).tupled
+          live <- accounts.browser(replacement.secret).map(_.nonEmpty)
+          replacedAgain <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(replacement.secret))).attempt
           _ <- IO {
             val label = s"unit $skip, $point"
-            Vector("revocation" -> (revocation,revoked),"sign-out" -> (signOut,ended)).foreach { case (operation,((failure,begun),(credentialEnded,(count,answers)))) =>
+            assertEquals((live,replacedAgain.isRight),(true,true),s"sign-in, $label")
+            Vector("revocation" -> (revocation,revoked),"sign-out" -> (signOut,ended),"sign-in" -> ((replacingFailure,replacingBegun-1),replaced)).foreach { case (operation,((failure,begun),(credentialEnded,(count,answers)))) =>
               assertEquals((failure,begun,credentialEnded,count),(Option.empty[Throwable],skip+1,true,stored),s"$operation, $label")
               assert(answers.forall(_ == "grant-required") && (stored < 4 || answers.nonEmpty),s"$operation, $label: a grant that is left: $answers")
             }
             assertEquals((again.isRight,removed._1,refusedAgain),(true,0,Option("unauthorized")),label)
           }
         yield () }
+        // With no unit failed, a replacing sign-in's later parts run to their end: every grant of the prior session
+        // is removed, and those of another credential and of the new session are kept.
+        (_,prior) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+        priorIdentity <- accounts.browser(prior.secret).map(_.get)
+        ofPrior <- granted(priorIdentity,a.id)
+        ofToken <- granted(f.identity,a.id)
+        _ <- faults.units
+        (_,next) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(prior.secret)))
+        begun <- faults.units.map(_.size)
+        nextIdentity <- accounts.browser(next.secret).map(_.get)
+        ofNext <- granted(nextIdentity,a.id)
+        kept <- (left(a.id,ofPrior),left(a.id,ofToken),left(a.id,ofNext)).tupled
+        _ <- IO {
+          assertEquals(begun,4,"the unit without a derivation, the unit that decides, and two later parts")
+          assertEquals((kept._1._1,kept._2,kept._3),(0,(6,Vector.fill(3)("honoured")),(6,Vector.fill(3)("honoured"))))
+        }
       yield ()
     }.unsafeRunSync()
   }

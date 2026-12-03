@@ -23,11 +23,10 @@ object NoFaults extends Faults:
   */
 final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   clock: DomainClock, auth: Auth, root: RootLease, gate: Gate, faults: Faults, later: LaterParts):
-  /** The service where no wiring names its store's own failure type ([[LaterParts.classified]]). */
-  def this(metadata: Metadata, payloads: Payloads, limits: Limits, clock: DomainClock, auth: Auth, root: RootLease, gate: Gate, faults: Faults) =
-    this(metadata,payloads,limits,clock,auth,root,gate,faults,LaterParts.classified)
   /** The service behind a gate of the single kind over `gate`, a semaphore of one permit: the gate as it was before
-    * it had sides ([[Gate.single]]). */
+    * it had sides ([[Gate.single]]), and where no wiring names its store's own failure type
+    * ([[LaterParts.classified]]). The shape the suites' cases built before the gate had kinds; it hides both
+    * choices, and goes with the fixture for three stores. */
   def this(metadata: Metadata, payloads: Payloads, limits: Limits, clock: DomainClock, auth: Auth, root: RootLease, gate: Semaphore[IO], faults: Faults) =
     this(metadata,payloads,limits,clock,auth,root,Gate.single(gate),faults,LaterParts.classified)
   /** The gate's side of an operation that only reads: held from before its unit until its file, if any, is open. */
