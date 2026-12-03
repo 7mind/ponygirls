@@ -35,14 +35,14 @@ trait SharedKinds extends munit.FunSuite:
     assertEquals(BackendFixture.resource(false).use(f => IO(f.lease.kind)).unsafeRunSync(),RootLeaseKind.Shared)
   }
 
-final class AccountHttpMemorySharedSuite extends AccountHttpContract(false) with SharedKinds
-final class AccountsMemorySharedSuite extends AccountsContract(false) with SharedKinds
-final class ArtifactsMemorySharedSuite extends ArtifactsContract(false) with SharedKinds
-final class MemorySharedCatalogueSuite extends CatalogueContract(false) with SharedKinds
-final class HttpMemorySharedSuite extends HttpContract(false) with SharedKinds
-final class IndexingPreferenceSearchMemorySharedSuite extends IndexingPreferenceSearchContract(false) with SharedKinds
-final class RootBindingMemorySharedSuite extends RootBindingContract(false) with SharedKinds
-final class RootBindingPolicyMemorySharedSuite extends RootBindingPolicyContract(false) with SharedKinds
-final class RootMigrationMemorySharedSuite extends RootMigrationContract(false) with SharedKinds
-final class RuntimeMemorySharedSuite extends RuntimeContract(false) with SharedKinds
-final class SearchMemorySharedSuite extends SearchContract(false) with SharedKinds
+final class AccountHttpMemorySharedSuite extends AccountHttpContract(MemoryLeg) with SharedKinds
+final class AccountsMemorySharedSuite extends AccountsContract(MemoryLeg) with SharedKinds
+final class ArtifactsMemorySharedSuite extends ArtifactsContract(MemoryLeg) with SharedKinds
+final class MemorySharedCatalogueSuite extends CatalogueContract(MemoryLeg) with SharedKinds
+final class HttpMemorySharedSuite extends HttpContract(MemoryLeg) with SharedKinds
+final class IndexingPreferenceSearchMemorySharedSuite extends IndexingPreferenceSearchContract(MemoryLeg) with SharedKinds
+final class RootBindingMemorySharedSuite extends RootBindingContract(MemoryLeg) with SharedKinds
+final class RootBindingPolicyMemorySharedSuite extends RootBindingPolicyContract(MemoryLeg) with SharedKinds
+final class RootMigrationMemorySharedSuite extends RootMigrationContract(MemoryLeg) with SharedKinds
+final class RuntimeMemorySharedSuite extends RuntimeContract(MemoryLeg) with SharedKinds
+final class SearchMemorySharedSuite extends SearchContract(MemoryLeg) with SharedKinds
