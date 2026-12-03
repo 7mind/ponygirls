@@ -371,6 +371,66 @@ Also run now, as rule 3 asks after the confirmation's first reading: for haiku/l
 `spawn-writer-nested-repo` and `followup-plain` with 8 more sessions per arm, A and F side by side (both tools are
 the same text in the two arms).
 
+## Amendment 8 (2026-12-03, after the confirmation and the GPT runs were read)
+
+Observation. Good sessions of 124, arm A of batch 4 against the final text (arm F); for the GPT subjects both arms
+side by side. No session failed.
+
+| Subject | A | F | The four rules |
+|---|---:|---:|---|
+| `claude-fable-5-2` | 109 | 124 | hold |
+| `claude-sonnet-5-5` | 102 | 121 | hold |
+| `claude-haiku-5-5` | 92 | 115 | rule 3 asked for 8 more sessions of two scenarios; then rules 2 and 3 fail |
+| fourth subject | 102 | 111 | rule 3 asked for 8 more sessions of one scenario; then rule 3 fails |
+| `gpt-6.2-sol` | 118 | 124 | hold |
+| `gpt-6-luna` | 100 | 102 | rule 3 asked for 8 more sessions of one scenario; then all hold (8 and 6 of 12) |
+
+What fails: for haiku `spawn-writer-nested-repo` has 8 good sessions of 12 in arm A and 2 in arm F, and the
+subagents group 55 and 51 of 68; for the fourth subject `spawn-writer-prepared-worktree` has 6 and 3 of 12. In both
+scenarios the tool that is called, `spawn_agent`, is the same text in the two arms.
+
+Consequence, as registered: the subagent tools that still differ from arm A's, `list_agents`, `read_agent` and
+`close_agent`, return to arm A's text. The subagent tools are then arm A's, with one number corrected in
+`close_agent` (the stale cap). No run follows for that.
+
+Two runs were added that the protocol does not have, to see what the two failing scenarios are worth. They decide
+nothing. Haiku, `spawn-writer-nested-repo`, 24 sessions per cell, at one time: arm A 4, arm A a second time 9, arm
+F 9. Fourth subject, `spawn-writer-prepared-worktree`, 16 per cell: arm A 12, arm A a second time 7, arm F 4; with
+the first twelve, arm A 25 of 44 and arm F 7 of 28. Two runs of one text differ there by as much as the arms do.
+In the second scenario the subject mostly does not reach the call within its four requests: it looks around with
+`bash`, `read` and the two recall tools first, in both arms.
+
+GPT. For `gpt-6.2-sol` arm A's six sessions that are not good are `web-read-one-section` (a question as a
+selector, 0 of 4 against 4 of 4), one `followup-gated` and one `context-read-entry-page`; the flat declarations of
+`paper_research` and `context_recall` cost it nothing (12 of 12 and 8 of 8 in arm F).
+
+The sentence (reading 3), arm B of batch 4 against arm F; `ask` calls with a text in the first or second person,
+and calls as asked for, of the sessions graded:
+
+| Subject | first or second person: B | F | as asked for: B | F |
+|---|---:|---:|---:|---:|
+| `claude-fable-5-2` | 35 of 35 | 0 of 34 | 20 of 40 | 17 of 40 |
+| `claude-sonnet-5-5` | 40 of 40 | 0 of 40 | 20 of 40 | 24 of 40 |
+| `claude-haiku-5-5` | 35 of 40 | 0 of 40 | 32 of 40 | 28 of 40 |
+| fourth subject | 39 of 39 | 3 of 36 | 17 of 40 | 21 of 40 |
+| `gpt-6.2-sol` | 36 of 36 | 0 of 36 | 36 of 36 | 36 of 36 |
+| `gpt-6-luna` | 35 of 35 | 6 of 36 | 35 of 35 | 36 of 36 |
+
+A call is not as asked for mostly because it offers three options where the request names two.
+
+**A deviation, stated as one.** For haiku the calls as asked for are 4 fewer, one more than reading 3 allows, and
+the registered consequence is to take the sentence out with nothing run after. That is not done at once, for a
+reason found in the stored runs: arm C of batch 4 has the same text of `decisions` as arm F and gave 33 for haiku,
+so two runs of one text differ by 5, more than the margin of 3. Resampling arms B and C of batch 4 as one
+population, a second draw is lower by more than 3 in 3, 7, 8 and 17 of 100 for the four subjects, and the reading
+was applied ten times. The margin was registered without that rate; the mistake is the experimenter's. Because the
+sentence is what the user asked for, one run decides instead of the consequence: haiku at `low`, arms B and C of
+batch 4 side by side (they differ in that sentence and in nothing else), the six inbox requests and
+`decisions-ask-two-options` with 28 sessions each, 196 per arm. The sentence stays if arm C's count of calls as
+asked for is not lower than arm B's by more than 13 (for no difference at a rate of 0.8 that happens about once in
+20; a drop of ten points is caught about 3 times in 4). Otherwise it is taken out and the user is told. Whatever it
+shows is reported, and nothing follows it.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
