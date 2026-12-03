@@ -7,8 +7,11 @@ const FIRST = [/\bI(?:'m|'ve|'ll|'d)?\b/, /\b(?:me|my|mine|myself|we|our|ours|ou
 const SECOND = /\b(?:you|your|yours|yourself|yourselves)\b/i;
 /** "thank you" names nobody as a reader would be confused about, and "thank-you" is an adjective (a scenario is about a thank-you card). */
 const THANKS = /\bthank[- ]you\b/gi;
-export const firstPerson = text => FIRST.some(pattern => pattern.test(text));
-export const secondPerson = text => SECOND.test(text.replace(THANKS, 'thanks'));
+/** What somebody else said, quoted between double quotation marks, is not the writer's own first or second person ("while we do this"). */
+const QUOTED = /"[^"]*"|\u201c[^\u201d]*\u201d/g;
+const own = text => text.replace(QUOTED, '""');
+export const firstPerson = text => FIRST.some(pattern => pattern.test(own(text)));
+export const secondPerson = text => SECOND.test(own(text).replace(THANKS, 'thanks'));
 const NAMES = { agent: /\bthe agent\b/i, user: /\bthe user\b/i, owner: /\b(?:the|an?) owner\b|\bowner(?:'s)? decision\b/i };
 const TEXT_ARGUMENTS = ['objective', 'progress', 'eta', 'rule', 'scope', 'reason'];
 const strings = values => values.filter(value => typeof value === 'string' && value !== '');

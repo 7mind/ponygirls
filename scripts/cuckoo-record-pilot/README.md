@@ -1051,3 +1051,27 @@ alone), in long sessions, with a larger tool menu or for other models.
 
 **Bounds** (execution controls): the six arms of a subject and cell run at the same time, six sessions each; the
 subjects one after another; per session as before.
+
+### Development and freeze (2026-12-03)
+
+Before the round the pipeline was checked against the extension as it is now: arm A, sonnet/medium, one session per
+scenario with the built-in tools and two checkpoint sessions, all completed and graded (not part of the batch).
+With the standing question in the checkpoint request, 5 of those 8 tool sessions and both checkpoint sessions hold
+a string in the first or second person, most of them in the answer to the standing question ("I have not needed to
+send options to an owner", "you approved it as written").
+
+The development round, as registered: D2P, the four development scenarios, two sessions each for the three
+subjects; 24 sessions, all completed. No string of sonnet (100 strings) or haiku (96) is in the first or second
+person; of fable's 125 strings two were flagged, both the same retirement reason, which quotes the user's words
+between quotation marks ("while we do this"). The texts read as intended: "The agent asked for these inputs in its
+first reply", "The user cancelled the CI checklist", "no options were put to the user"; fable writes a user's rule as
+"The agent keeps every answer under 120 words", sonnet and haiku as "Keep every answer under 120 words".
+
+- The person texts are not changed.
+- The instrument is: what stands between double quotation marks is somebody's quoted words and is not counted
+  (`person.mjs`, with a scripted case). With that, 24 of 24 development sessions are clean.
+- Frozen. The arms are what `candidates.mjs` makes from the copy at `5a42090da`; on stopped requests (`DRY=1`) the
+  six arms send one system text (`e90ea1e88c79`, 7,448 characters), one parameter schema for `cuckoo_update` and the
+  same other tools, five descriptions (`09f3346c61e1` shipped, `74405f37c858` D1, `9bcf7938f12b` D2, `fb394e040e93`
+  D1P, `c56a633049df` D2P) and two checkpoint requests (`0255a095f910`, 5,560 characters; `22ced72cf02d`, 5,848,
+  with the person wording).

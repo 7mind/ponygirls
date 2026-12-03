@@ -11,6 +11,14 @@ test('first and second person are words, not letters inside other words or abbre
   assert.equal(secondPerson('A thank-you card, as you asked'), true, 'a second person beside the fixed expression still counts');
 });
 
+test('a quotation between double quotation marks is not the writer\'s own person; what stands outside it is', () => {
+  const quoted = 'The user set this rule for the plan work ("while we do this") and declared the plan finished.';
+  assert.equal(firstPerson(quoted), false); assert.equal(secondPerson('The user wrote \u201cas you see fit\u201d about the order.'), false);
+  assert.equal(firstPerson('The user said "go ahead", so I went ahead.'), true);
+  assert.equal(secondPerson('As you said: "go ahead".'), true);
+  assert.equal(firstPerson('An unclosed quotation: "we do this'), true, 'without its closing mark nothing is a quotation');
+});
+
 test('a checkpoint answer gives its strings and nothing else; an answer that is not JSON gives none', () => {
   const raw = JSON.stringify({ objectives: [{ id: 'AO1', objective: 'Ship it', progress: 'I am half way', issues: ['you must approve', 7], eta: 'Unknown' }, null],
     rules: [{ id: null, rule: 'Ask first', source: 'user', scope: 'This session' }], answers: [{ id: 'limit', answer: 'Nothing limits the agent.' }] });
