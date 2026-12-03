@@ -6,6 +6,7 @@ import java.time.Clock
 import java.util.UUID
 
 abstract class OwnerProfileContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   def withOwnerProfiles(f: (SessionArchive,OwnerReindex,Config,IndexProfileCatalog) => Unit): Unit = withStore(store => f(store.archive,store.reindex,store.config,store.catalog))
   private def applyPlan(service: OwnerReindex,owner: String): OwnerReindexOutcome = {

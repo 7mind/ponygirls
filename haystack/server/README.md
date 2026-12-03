@@ -305,8 +305,9 @@ selected. `clickhouse` takes the connection of a key of the managed provider,
 host does not provision; the root README has an example for each module family ("Haystack on ClickHouse"). On NixOS
 the selected store's password is loaded as a credential (ClickHouse's as `clickhouse-password`, which the file names as
 `$CREDENTIALS_DIRECTORY/clickhouse-password`); the other section, when given, names its place there too, and the
-units that set up and serve do not load it, since no command they run reads it. Under Home Manager the file names the
-paths.
+units that set up and serve do not load it, since no command they run reads it. The unit of the migration between
+the stores loads both ("Migrating a PostgreSQL store to ClickHouse", "Through the Nix modules"). Under Home Manager
+the file names the paths.
 
 - The unit that runs `check-config` and `migrate` (`haystack-setup`, under Home Manager `<prefix>-haystack-migrate`) is
   ordered after and requires `clickhouse.readinessUnit`, the provider's `ponygirls-clickhouse-database-<key>.service`:
@@ -324,7 +325,14 @@ paths.
   under Home Manager). The server's unit sets no `Type=` and has no readiness protocol: by systemd's default (`exec`
   on the pinned NixOS's systemd 262, `simple` on older ones) it counts as started once its process runs, so a start
   of minutes is neither killed nor marked failed, and the unit is `active` while the port is not yet bound
-  (the modules' proxies answer `503` `unavailable` meanwhile). Nothing bounds the executable's heap either.
+  (the modules' proxies answer `503` `unavailable` meanwhile).
+- The executable's heap has a bound only where the option `maxHeapMb` gives one: megabytes, rendered as `-Xmx<n>m`
+  before `serve`, before `migrate-store` and before `revert-store`, 32 to 32 768 (the executable refuses more: its image addresses a heap of
+  32 GB at the most). Null, the default, renders no argument, and the command lines are what they were: the
+  executable then takes up to 80 % of the memory it sees. No default is proposed: on ClickHouse the bound a server
+  needs follows its corpus ("Heap"), so no one number is safe for every store, and a default would change the memory
+  behaviour of the PostgreSQL deployments that run today. "The native executable" has what was measured under
+  bounds.
 - The options refuse at evaluation what `check-config` would refuse at the unit's start: ClickHouse selected without
   its options, PostgreSQL without `database`, a `url` outside the rule above, a database or user name the section
   refuses (the options admit visible ASCII in a user's name; the server also admits U+00A0 to U+00FF), a start wait
@@ -698,7 +706,10 @@ together they can hold eight times that: about 0.6 GB at 20 000 items of this si
 the server needs otherwise. S2-H2 sizes the heap for the store it expects (eight calls, each four times the bytes of
 the current items), or gives the engine fewer readers at once: searches then wait for each other, 30 s at the most
 before one fails `admission-timeout`. Start-up holds a page of at most 1 000 items and 8 MiB with their projections,
-and a commit one item.
+and a commit one item. The modules give the bound with `maxHeapMb` ("From the Nix modules"); by this rule a store of
+3 000 items of 940 bytes needs 90 MB for the eight calls beside what the server needs otherwise, and the native
+executable under `-Xmx128m` answered sixteen searches, eight at once, on such a store, while under `-Xmx64m` it
+ended with an out-of-memory error ("The native executable").
 
 ### Measured through the routes
 
@@ -803,7 +814,39 @@ suites' owned ClickHouse server and a PostgreSQL 18 cluster made by `initdb`. Mi
   process below 100 MB at 3 000 items; eight at once, the engine's readers, left 439 MB. The executable takes the
   bound as its first argument: with `haystack-server -Xmx256m serve CONFIG.json` the same run answered every
   request and ended at 179 MB (peak 240 MB), the eight searches at once at 1 190 (1 298) ms. The sizing rule of
-  "Heap" stands; nothing sets a bound today (the Nix modules, "What is not built").
+  "Heap" stands, and the modules give the bound with `maxHeapMb` ("From the Nix modules"; null by default: no
+  bound). A bound above 32 GB is refused by the executable before it reads a command (`Error: The specified maximum
+  heap size (32769m) must not be larger than the largest possible heap address space (32g)`, exit 1: the image is
+  built with compressed references), and a text that is no size likewise (`Invalid option`).
+- **Under a bound, at 3 000 items** (measured on 2026-12-02 for the modules' option: the executable of `2eb60af6`,
+  3 000 items of 940 bytes with one revision and one recorded write each, a 1-minute load average of 30 to 168; the
+  peak of a run is the process's `ru_maxrss`, a serving process's resident set is `VmRSS` with `VmHWM` in brackets;
+  each bound once, 96 MB twice):
+
+  | `-Xmx` | `migrate-store`: the run, its peak | The first `serve` on the migrated store until ready, its resident set | The next `serve`; after sixteen searches, eight at once |
+  |---|---|---|---|
+  | none | 153 s, 95 MB | 113 s, 78 MB | 1.9 s; every search answered, 222 MB (peak 304) |
+  | 512 MB | 150 s, 93 MB | 109 s, 72 MB | 1.8 s; answered, 199 MB (265) |
+  | 256 MB | 159 s, 90 MB | 122 s, 73 MB | 2.2 s; answered, 165 MB (197) |
+  | 128 MB | 139 s, 80 MB | 77 s, 63 MB | 1.5 s; answered, 102 MB (153) |
+  | 96 MB | 139 s, 81 MB; 163 s, 82 MB | 86 s, 56 MB; 108 s, 58 MB | 1.6 s, and the process had ended after the searches (its status and last lines not kept); 2.1 s, answered, 72 MB (124) |
+  | 64 MB | 171 s, 72 MB | 101 s, 56 MB | 1.9 s; no search answered: the process ended, exit 1 |
+  | 48 MB | 149 s, 72 MB | 80 s, 42 MB | 1.9 s; the same |
+  | 32 MB | 133 s, 55 MB | 82 s, 47 MB | 2.1 s; the same |
+
+  A heap that is too small ends the serving process: `java.lang.OutOfMemoryError: Garbage-collected heap size
+  exceeded. Consider increasing the maximum Java heap size, for example with '-Xmx'.` on standard error and exit
+  status 1, with the requests under way unanswered; the modules' units start the server again (`Restart=on-failure`).
+  The rule of "Heap" asks 90 MB for eight searches at once on this store beside what the server needs otherwise:
+  128 MB carried them, 96 MB once did and once did not, 64 MB and less did not. A server on PostgreSQL with the
+  same items was ready under `-Xmx32m` and under `-Xmx16m` (18 s and 15 s, 45 and 42 MB resident; searches were
+  not sent).
+
+  So the migration needs less heap than a server of the same store: it holds the current items of both stores once
+  while it compares their answers, and a piece of at most 256 records and 8 MiB while it copies, where a server holds
+  them once for each search that runs. The run ended under every bound, down to 32 MB, its resident set never above
+  95 MB, and so did the first start after it; a bound that carries the server carries the run. Raw output and the probe:
+  `.local/storage-ports/evidence/haystack-migrate-store-modules/measure/` of the main checkout, outside git.
 - **The suite takes as long on both stores**: its floor is the case that watches two real 30-second heartbeats.
   The other 41 cases take half as long again on ClickHouse.
 
@@ -860,7 +903,7 @@ haystack migrate-store complete pieces=10
 | `config` | the file, as for a server; both sections | `code=config` |
 | `database-wait`, `database` | waits for PostgreSQL, then for ClickHouse, as a start waits (`startWaitMs` of each section), and opens the pool (connections on use) and the engine | the codes of a start on each store |
 | `source` | opens the export: one `REPEATABLE READ, READ ONLY` transaction, which stays open until the last piece is copied. Checks the layout (Haystack's migrations, all of this binary's and no other; the account tables at the account library's versions) and the activity project. Reads everything once and counts and digests it by kind: the *content* of the run | `source-not-current` (run `migrate` with this binary first); `config` `activity namespace mismatch`; `source-retired` (the store was retired by a migration to another store than the file names, or holds other content than was carried: the line names that store; nothing is written anywhere); `source-unreadable` (a text outside the write envelope, a recorded outcome that is none); `source-inconsistent` (an item's revisions are not 1 to its current one, a revision without its item, an item without revisions, an item's row that is not its current revision's); `jdbc-<SQLSTATE>` |
-| `target` | asks the target in which state it is. Empty: its first unit records where the records come from (the source's cluster, database and first migration, and the content) and makes it a store in the middle of a migration. In the middle of a migration of this source with this content: goes on after the last piece it holds | `target-not-empty` (rows of another origin, a layout row of `migrate` among them: empty the database); `target-other-source` (an unfinished migration of another store, or the source changed since it began: empty the database); `target-complete` (a completed migration: nothing is done); the engine's codes |
+| `target` | asks the target in which state it is. Empty: its first unit records where the records come from (the source's cluster, database and first migration, and the content) and makes it a store in the middle of a migration. In the middle of a migration of this source with this content: goes on after the last piece it holds | `target-not-empty` (rows of another origin, a layout row of `migrate` among them: empty the database); `target-other-source` (an unfinished migration of another store, or the source changed since it began: empty the database); `target-complete` (a completed migration: nothing is done); `target-retired` (`revert-store` left it: "Going back"); `target-other-build` (its migration is under another build's layout), in three lines that each say what to do: with a retired source, "…finish the migration with the build that began it, or go back with revert-store" ("With which build"); for an earlier build's run that ended before `retire`, "…an unfinished migration under the layout of an earlier build of this server, and the source is not retired: this binary does not go on with it; empty the target store and run the command again, or finish the migration with the build that began it"; for a target under a later build's layout and a source that is not retired, "…laid out by a later build of this server, and the source is not retired: this binary cannot tell whether that build's migration ended; use the build that laid the target out, and empty the target store only if that build's run is known not to have completed" (`revert-store` has nothing to go back from there); the engine's codes |
 | `copy` | piece by piece: at most 256 records and 8 MiB of texts, each one unit of the engine (one block) with the progress in it | the engine's codes (`store-unavailable`, `conflict-with-writer` beside another writer, …); `duplicate-record`, `revisions-out-of-order`, `invalid-record` if the target's own rules refuse a piece |
 | `verify` | reads the target back through its own readers, at one state of it, and compares its content with the source's, kind by kind; compares what `items` answers on both stores (all current items, each item's history and every revision, the four value sets); exports the source once more, outside the first transaction, and compares its content | `target-changed` (another writer committed to the target while it was read back: nothing was compared); `verification-failed`; `source-changed` |
 | `retire` | the one write to PostgreSQL: one row of `schema_migrations`, in a transaction of its own under the schema lock a start takes. From here on no server starts on PostgreSQL | `jdbc-<SQLSTATE>`; `source-retired` or `source-not-current` if the ledger was changed during the run |
@@ -914,23 +957,39 @@ backup taken before the run, which has no such row; and the Node server that the
 which read no row it did not write.
 
 **With which build.** A retired store is *completed* by the build that retired it, and *taken back* by that build
-or any later one:
+or a later one. A build of another age is never sent in a circle: each line below names what works with this
+binary, or the build to use. "Completed" is a run that ended; "killed" one that ended between `retire` and
+`complete`, so that neither store starts. Every line is `haystack failure stage=… code=…`, exit 1, and changes
+nothing, unless it says "goes back".
 
-| A store that an earlier build retired, met by a later build (one with a further migration of PostgreSQL, a higher version of the account tables, or a higher layout number on ClickHouse) | |
-|---|---|
-| `serve`, `migrate` on PostgreSQL | refused as on every retired store, with the line above |
-| `migrate-store`, after a completed run or one that ended between `retire` and `complete` | `haystack failure stage=source code=source-retired error=TransferRefused message="the source is retired, and laid out by an earlier build of this server: this binary does not go on from it; the store it was migrated to is the one to start, and the way back is revert-store"`, exit 1, before the target is asked. To finish that run, use the build that began it |
-| `revert-store` | goes back as below: it asks of PostgreSQL's ledger only that its rows are migrations of this binary, not necessarily all of them, and the one row of the retirement, and it leaves the ClickHouse store by this build's own mark (`3/retired`) whichever number its layout row holds, ended (`2`) or in the middle (`2/importing`). Then `migrate` on PostgreSQL brings its layout up as for any earlier store |
+| This build, compared with the one that ran `migrate-store` | State | `migrate` (and `serve`) on PostgreSQL | `migrate-store` | `revert-store` |
+|---|---|---|---|---|
+| later by a PostgreSQL migration or the account tables' version | completed | `stage=migrate code=config`, "the store was migrated to … and retired: start the server on that store, or go back with revert-store" | `stage=target code=target-complete`, "the target holds a completed migration: nothing was done" | goes back; `migrate` then brings PostgreSQL's layout up |
+| | killed | the same line (the target's own start then says that it is in the middle of a migration) | `stage=source code=source-retired`, "the source is retired, and laid out by an earlier build of this server: this binary does not go on from it: finish the migration with the build that began it, or go back with revert-store" | goes back, as above |
+| later by the ClickHouse layout number alone | completed | the same line | `target-complete` | goes back: the target is left by this build's mark (`3/retired`) |
+| | killed | the same line; the ClickHouse store's own start prints `unknown database migration` for this build (its layout row is the earlier build's, `2/importing`): `revert-store`, or the build that began the run, is the way | `stage=target code=target-other-build`, "the target holds a migration under the layout of another build of this server: this binary does not go on with it; finish the migration with the build that began it, or go back with revert-store", before any copy | goes back, as above |
+| earlier by a PostgreSQL migration | either | `stage=migrate code=config`, "the store was migrated to … at … and retired by a later build of this server than this binary: use that build or a later one" | `stage=source code=source-retired`, "the source was retired by a later build of this server than this binary: nothing was done; finish the migration or go back with that build or a later one" | the same line as `migrate-store` |
+| earlier by the account tables' version | either | the line of a retired store, as in the first row: the ledger is this build's, and a start reads no further | `source-retired`, "…retired by a later build…", as above | the same line, before any effect on either store |
+| earlier by the ClickHouse layout number alone | either | the line of a retired store, as in the first row | `target-other-build`, as above | `haystack revert-store source retired`, then `stage=target code=target-later-build`, "the target is laid out by a later build of this server than this binary: nothing was done; go back with that build or a later one": the target is not marked, the source stays retired |
 
-A ledger that holds any other row (a later build's migration, a second row of a retirement's form) is refused by
-all three, `source-not-current` or `unknown database migration`, as before: a build never takes back what a later
-one retired. A ClickHouse store that a build of any layout number left (`N/retired`) stays left for every build.
+In the row "earlier by a PostgreSQL migration" the build that retired the store is the later one, and the ledger
+tells it: exactly one row of the retirement's form beside rows named as migrations (`NNNN-words`) that this binary
+does not have. A row of neither form, or a second row of the
+retirement's form, is of no build: `unknown database migration` at a start, `source-not-current` from the two
+commands, as for a store that is not retired and holds a row this binary does not know. In the last two rows the
+line of `migrate` names `revert-store`, whose own line then names the build to use.
+
+A build takes back only what it can read, where it can tell: by PostgreSQL's ledger, by the account tables'
+version and, when the target is reached, by its layout number. With `--target-unreachable` the target is not asked:
+a build that is earlier by the ClickHouse layout number alone then cannot tell, and takes the source back. A
+ClickHouse store that a build of any layout number left (`N/retired`) stays left for every build.
 
 **A failed or interrupted run** leaves the target in the middle of the migration, which no server starts on, and
 PostgreSQL as it was, unless the run came as far as `retire`: then PostgreSQL is retired for this target, and the
 next run completes. Run the command again: it reads the source's content again and, if the target's marker names the
 same store with the same content, goes on after the last piece the target holds (a piece is whole or absent). After
-`target-other-source`, `verification-failed` or `source-changed`, start over: empty the target (`DROP DATABASE`, then
+`target-other-source`, `verification-failed` or `source-changed`, and after the line of `target-other-build` that
+says "…an unfinished migration under the layout of an earlier build…, and the source is not retired…", start over: empty the target (`DROP DATABASE`, then
 `CREATE DATABASE`) and run again.
 
 **The target must have no other writer.** The run reads the target back at one state of it, and a commit of another
@@ -998,7 +1057,8 @@ DATABASE`, then `CREATE DATABASE`).
 |---|---|
 | `stage=source code=source-not-retired` | the PostgreSQL store is not retired: there is nothing to go back from (also a second run) |
 | `stage=source code=source-retired`, `message="the source was retired by a migration to <name>, which is not the store of this file's section clickhouse: nothing was done; give the command the file that names that store"` | it was retired for another store than the section `clickhouse` names |
-| `stage=source code=source-not-current` | its ledger holds a row that is neither a migration of this binary nor the one row of a retirement |
+| `stage=source code=source-not-current` | its ledger holds a row of neither form, a second row of a retirement's form, or a migration this binary does not know with no retirement row |
+| `stage=source code=source-retired`, "…retired by a later build…"; `stage=target code=target-later-build` | a later build retired the store ("With which build"): use that build or a later one |
 | `stage=target code=target-other-source` | the ClickHouse database holds something else than the migration the source was retired for (another source's, or what a server laid out): it is not the store to leave. If the migrated store is gone, empty the database and run again |
 | `stage=target code=target-unreachable`, after `haystack revert-store target not reached code=<what the wait met>` | the ClickHouse server did not accept statements within `clickhouse.startWaitMs` (away, a wrong password, a database that was dropped): the target cannot be left, so nothing is done |
 
@@ -1007,6 +1067,258 @@ Where the ClickHouse server is lost or cannot be reached, say so: `haystack-serv
 target not retired: empty it before it is ever started`, then the source is restored, exit 0. That store, if it
 ever comes back, still takes a server with the old file and would be served beside PostgreSQL: empty it first. A
 server that is reached is left as without the option.
+
+**Through the Nix modules.** The option `migrateStore.enable` (`smind.services.haystack` on NixOS,
+`smind.hm.services.agentic.haystack` under Home Manager) adds three units that run the two commands on the
+service's own configuration file, under Home Manager each under the prefix (`<prefix>-haystack-migrate-store.service`
+and so on):
+
+| Unit | Runs |
+|---|---|
+| `haystack-migrate-store.service` | `migrate-store CONFIG.json` |
+| `haystack-revert-store.service` | `revert-store CONFIG.json` |
+| `haystack-revert-store-target-unreachable.service` | `revert-store CONFIG.json --target-unreachable`: the word is given by starting this unit, and by nothing else |
+
+The option asks for both sections (an assertion), and `storage` may select either. What follows says "the
+migration's unit"; it holds for the two units of the way back as well, which are that unit with another command,
+except where one of them is named.
+
+- **What it is.** A oneshot without a bound of time, as the service's user, under the heap bound if one is set
+  (`maxHeapMb`, "From the Nix modules"). On NixOS it loads what the server loads and the password of the store that
+  is not selected (the units that set up and serve still load the selected store's alone); under Home Manager the
+  file names both password files. It is ordered after both stores' readiness units and brings them up if they are
+  down (`Wants`, not `Requires`: a restart of a store's unit starts no run, and a readiness unit whose start fails
+  does not keep the run from starting: the run begins when that start has ended). It ends with the command's exit
+  status, and the command's lines are in its journal (`journalctl -u haystack-migrate-store.service`).
+- **The unit named for an unreachable target needs nothing of the ClickHouse side to start.** It is ordered after
+  PostgreSQL's readiness unit alone and names no unit of ClickHouse: a start of it neither brings that side up nor
+  waits for it, and the command's own wait for the server is the only one (`clickhouse.startWaitMs`, 120 s where
+  the option is not set; a server that answers within it is left as by the plain unit). The plain unit, like the
+  migration's, starts the ClickHouse store's readiness unit and through it, with the managed provider, the
+  provider's server (the key's unit requires it), and waits until that start has ended, however it ends: up to
+  180 s for the key's unit itself (its `TimeoutStartSec`), and before that for as long as the provider's server
+  takes to come up, which has no bound of time: a start attempt of it that fails is tried again every 5 s, and the
+  key's unit stays queued behind it (`nix/clickhouse/README.md`, "Lifecycle"). That wait is for nothing where the
+  operator already knows that the server is gone, and bringing its unit up is not wanted there, so the unit that
+  says so does neither. (Shown with stand-ins for the readiness units in the Home Manager check: the plain unit
+  ran when a failing readiness unit's start had ended, and waited while that start lasted; the other ran and ended
+  meanwhile and started nothing. On NixOS the unit's file is read at evaluation: it names PostgreSQL's readiness
+  unit and nothing of ClickHouse but the credential.)
+
+  Nor does it need the file of the ClickHouse password, which can well have gone with the server. On NixOS the
+  three units load both stores' passwords as systemd credentials, and a credential whose file is absent keeps a unit
+  from starting: the plain unit, with that file moved away, is `failed` before its question to the service manager
+  and its command (in the check: the control process's exit status 243, `CREDENTIALS`; its mark, made before the
+  credentials are asked for, was gone again). The unit named for an unreachable target has a default in that
+  credential's place (`SetCredential=`, which systemd takes only where the file cannot be loaded), and starts. The
+  default is no password: it is of two lines, which no password file may hold, so the command builds no request
+  with it and takes the target at once as not reached, as it takes a password file that is absent. In the check,
+  on a store that a second migration had retired, with the ClickHouse server's unit stopped and the password's
+  file moved away: `haystack revert-store source retired`, `haystack revert-store target not reached
+  code=credential-file`, `haystack revert-store target not retired: empty it before it is ever started`, the line
+  of the restored source, exit status 0; nothing of ClickHouse was started, and PostgreSQL then served what it had
+  served before that migration. Where the file is there the command waits for the server with the unit's password:
+  in the check, with the server's unit stopped, it waited with the unit's mark standing, a start of the server was
+  refused by its assertion, and the unit, asked for again, was the same run (it was then stopped in that wait,
+  which changes nothing: the next run found the store still retired).
+
+  So this unit is the one way to go back past a target that is away, and nothing is to be run by hand beside the
+  units: a command outside them holds no mark, or a unit's own mark, which that unit's end or its own would take
+  from under the other (an earlier form of this section gave such a line for the missing password; the default
+  replaces it). Under Home Manager no unit loads a credential: the file names the password files, and an absent one
+  is met by the command in the same way.
+- **Only an operator starts it.** No target wants it and no unit names it. An activation starts neither a unit that
+  never ran nor one whose last run failed, and leaves a running one as it is, also where the unit's file changes
+  (NixOS: `restartIfChanged = false`, which keeps an activation from stopping and starting a running unit whose
+  file changed; Home Manager: `X-SwitchMethod=keep-old`). Nothing changes `storage`, and nothing starts a run because a section or the
+  option was added. For the two units of the way back: under Home Manager each ran through a switch that changed
+  its file, the same process, and a switch started neither one whose last run had failed nor one whose run had
+  ended; on NixOS none of the five activations that follow the migration's run started one of the three (three of
+  them after the run of `haystack-revert-store.service`; before one, a unit of the three had failed), and a run
+  through an activation was made for the migration's unit alone (the two others have the same
+  `restartIfChanged = false`, read at evaluation).
+- **Never beside the server.** The server's unit and each of the three units have a runtime directory of their own:
+  `/run/haystack-serving`, and `/run/haystack-migrating`, `/run/haystack-reverting` and
+  `/run/haystack-reverting-target-unreachable` (under Home Manager `$XDG_RUNTIME_DIR/<prefix>-haystack-serving` and
+  so on). systemd makes a unit's directory when the unit starts and removes it when the unit has stopped, and no
+  unit's end touches another's. The server's unit asserts that the three are absent, and each of the three that
+  the server's is (`AssertPathExists=!…`). So a start of the migration's unit while the server runs is refused by systemd
+  (`Assertion failed on job for haystack-migrate-store.service.`): the command does not run, and the server is not
+  touched; and while the migration runs, a start of the server by hand or by an activation is refused the same way.
+  An assertion alone leaves three cases open, and each is closed beside it:
+  - *The server waits for an automatic restart* (after a failed exit: 5 s under Home Manager, 100 ms on NixOS; a
+    server in a loop of out-of-memory exits is in that wait again and again). Its directory is kept over the wait
+    (`RuntimeDirectoryPreserve=restart`), so the migration's unit is refused then as while the server runs. Without
+    that the directory is gone in the wait, the unit is admitted, and the restart starts the server beside the run:
+    systemd tests no assertion for a unit that is already `activating` (seen on systemd 262 before the correction).
+  - *An automatic restart of the server.* The server's unit tests the three units' directories with a condition of
+    its own as well (`ExecCondition=`), which runs at every start, automatic ones included, where an assertion does
+    not: with one of them there the restart is skipped, the unit is `inactive` with the result `exec-condition`, not
+    failed, and nothing tries again (in the check: for each of the three directories).
+  - *A server without its directory, and both units started at once.* Before its command the migration's unit asks
+    the service manager for the state of the server's unit and goes on only if that is `inactive` or `failed`
+    (`migrate-store refused: haystack.service is active, …`, the unit `failed`, the command not run). That holds
+    whatever directory there is (a server that step 1's activation did not restart has none: Home Manager restarts
+    changed units only with `systemd.user.startServices = "sd-switch"`), and for a server that is being started in
+    the same moment: the migration's own directory exists before it asks, and the server's unit is `activating`
+    from the moment its start is taken up, so one of the two sees the other. Which of the two then runs is not
+    said: in the check's run the migration ran and the server did not, and a server whose start was refused or
+    skipped stays down until it is started.
+
+  **The marks, and one that is left behind.** They are directories of the service manager's, under `/run`
+  (Home Manager: `$XDG_RUNTIME_DIR`), and a boot clears them. A unit of the three leaves none behind, whatever
+  ended it: the manager removes the directory when the unit has stopped, also after a kill (in the Home Manager
+  check each of the three was killed with `SIGKILL` while its command ran: `failed` with the result `signal`, no
+  mark, and the server started), and none of the three keeps its directory over a restart. So a mark of the three
+  that stands while its unit is down was made by hand, or left by a service manager that was lost with its units,
+  and it holds the server and the three off until it is removed by hand, with the unit's process known to be gone.
+  That is as it was with one mark. On NixOS, with the option, `/run/haystack-serving`
+  is a link to `private/haystack-serving` (a dynamic user's directory that is kept over restarts): a stop of the
+  server removes the directory and leaves the link, which then leads nowhere, so the migration's assertion finds
+  nothing, and the server's next start makes the directory under it again. The server's directory outlives its
+  process in one case that is not a wait: a restart whose start does not come (in the check, a `systemctl restart`
+  of the server and its migrate unit, which failed: the stop of a restart keeps the directory, and nothing removes
+  it when the start is given up). The server is then down and the migration's unit is still refused by its
+  assertion, with the line `Assertion failed on job for …-haystack-migrate-store.service.`; starting and stopping
+  the server, or removing the directory, takes the mark away. Shown under Home Manager; what a server that systemd
+  gives up after its start limit leaves on NixOS was not run, and the same two ways out apply.
+
+  `Conflicts=` was not used: by it a start of the migration stops the server, so a start by mistake is an outage and
+  a migration, and on a host that has been cut over it stops the serving server for a run that ends
+  `target-complete`; and a start of the server, which every activation asks for, stops a running migration. A
+  deployment without the option has none of this: its units are what they were.
+- **No two of the three run together, and each has its own mark.** Each of the three asserts that the three marks
+  are absent, beside the server's, and asks the service manager, in its question before the command, that the
+  other two are stopped. Of two of them one is therefore always refused: the one whose start is taken up after the
+  other's mark was made, by its assertion, before anything of it exists (`Assertion failed on job for …`); the one
+  whose start was taken up before, by its question, which finds the other starting. The end of a unit removes its
+  own mark and no other, so a third start changes nothing between two (with one mark for the three it could: two
+  started together, one refused, and a third start taken up before the survivor's last test made the mark anew,
+  which the late unit's end then removed under the survivor's command; `nix/lib/service-clickhouse-options.nix` has
+  the argument). Its own mark a unit asserts absent too: one that stands while the unit is down is none of the
+  service manager's making, and the unit does not start over it. Nothing but the four units makes or holds a mark.
+  In the Home Manager check:
+  - each of the three against each of the other two: one started while another runs is refused before anything of
+    it runs, makes no mark, and the runner's mark stands, the runner runs on, and a start of the server is refused
+    until the runner has ended;
+  - two of them started in one request, in either order, and all three: at most one runs its command, one that runs
+    has its mark, and no mark is left when all have ended;
+  - the late start: the plain unit of the way back and the unit named for an unreachable target in one request
+    while the ClickHouse store's readiness unit is being started, so that the second runs first every time; the
+    plain unit, when its start is taken up and when it is asked for again, is refused by its assertion on the
+    runner's mark;
+  - the end of a refused unit beside a runner, which only a start taken up before the runner's mark is made can
+    bring about and no script can time: the plain unit's assertions are taken away for one start (a drop-in of the
+    check), it starts beside the runner, is refused by its question and ends; its own mark is gone, the runner's
+    stands, the runner runs on, and the server is still refused.
+
+  In the recorded run of the starts in one request, four of the seven requests ended with one unit running its
+  command, with its mark and no other, and the other one or two refused by their questions, each having found
+  another of the units starting (the runner; in the request of all three, where the plain unit ran, the unit named
+  for an unreachable target found the migration's unit, which was refused in its turn); in three, every unit was
+  refused so, and no mark was left. None
+  was refused by its last test: a unit's mark is taken away by no other unit's end. Start them one at a time all the
+  same: of starts asked for together none may run.
+- A `clickhouse` section that names the managed key of another service is refused at evaluation, with or without
+  the option: the key that the store section of Manure, Blabber or Chronicle names (as
+  `ponygirls-database-<key>.service` or `ponygirls-clickhouse-database-<key>.service`) is that service's under both
+  providers, and the command would fill a database provisioned for it, since that database is empty too.
+
+The procedure is the operator's, and each step is a deployment or a command:
+
+1. **Deploy the generation with both sections**: the ClickHouse database (with the managed provider, a key of
+   Haystack's own: `nix/clickhouse/README.md`), the `clickhouse` options, `migrateStore.enable = true`, and `storage`
+   still `"postgresql"`. The activation restarts the set-up unit and the server once, because their file changed; the
+   set-up unit runs this version's `migrate` on PostgreSQL, which the command requires, and the server serves from
+   PostgreSQL as before. A failure here is a failure of an activation on PostgreSQL: nothing of the migration has
+   happened, and the generation before it is the way back.
+2. **Stop the server and start the unit**: `systemctl stop haystack.service`, then
+   `systemctl start haystack-migrate-store.service`, which returns when the run has ended (Home Manager:
+   `systemctl --user`, the units under the prefix). Read the result. Exit status 0, the unit `inactive`, and the
+   lines `haystack migrate-store retire source` and `haystack migrate-store complete pieces=N`: the store is
+   carried and PostgreSQL is retired, go on to step 3. Anything else leaves the unit `failed` with the command's
+   failure line, and the target untouched or in the middle of the migration; PostgreSQL is as it was unless the run
+   had come to the line `retire source`:
+   - a run that was stopped (`systemctl stop`, a shutdown: `code=interrupted`) or that lost a store
+     (`store-unavailable`, `jdbc-…`, the wait's codes): start the unit again, with nothing reset. It goes on after
+     the last piece the target holds (`target resumed after piece=N`); one that ended between `retire source` and
+     `complete` has left both stores refused, and the next run completes;
+   - `target-not-empty`, `target-other-source`, `verification-failed`, `source-changed`: empty the target and start
+     the unit again. With the managed provider the key's user may drop nothing: as the provider's administrator
+     (`nix/clickhouse/README.md`, "Accounts") `DROP DATABASE`, then restart the key's unit, which makes the database
+     again, empty, with the user's rights;
+   - `source-not-current`, `config`: the generation is not the one of step 1.
+
+   To give up at this step before the line `retire source`, start the server again: it serves from PostgreSQL,
+   where nothing was changed. A target that holds pieces is then no longer of use once the server has written
+   anything (`target-other-source` at the next run): empty it before another attempt. After that line the server
+   does not start on PostgreSQL (step 4): start the unit again to complete, or go back (step 5).
+3. **Deploy `storage = "clickhouse"`.** Both sections and the option may stay. The activation runs the set-up unit
+   on ClickHouse and starts the server, whose first start projects every item ("After" above); nothing is started by
+   hand. If the run had not ended, the target is in the middle of the migration: the set-up unit fails with the
+   marker's line ("The target's marker"), the activation ends with status 4 for that failed unit, the server is
+   not started and nothing tries again, and a run that is under way is left as it is. Start the migration's unit
+   (or let it end), then the server; or, before the line `retire source`, deploy the generation of step 1 again. A NixOS activation forgets the `failed` state of
+   every unit (`reset-failed` is part of it): a migration's unit whose last run ended with a refusal (a second
+   start on a completed target, `target-complete`) is `inactive` after it, and not started; its lines stay in the
+   journal.
+
+4. **From the line `retire source` on, PostgreSQL takes no server.** The roll-back by habit (the generation of step 1
+   deployed again, or a boot into it) and a start by hand are refused by the store itself, with the line that names
+   the ClickHouse store and the way back ("The source is retired" above), and nothing is written to either store.
+   The generation of step 3, deployed again, serves ClickHouse as it was left (in the check: every answer, a write
+   made after the cut-over among them). What the units make of the refusal:
+   - *The set-up unit runs first*: at an activation or a boot of a generation with `storage = "postgresql"`, whose
+     set-up unit is new or changed, and at a start of the server while that unit is down. It runs `migrate`, which
+     ends with the line, exit status 1. The unit (`haystack-setup.service`; Home Manager
+     `<prefix>-haystack-migrate.service`) is `failed`; the server's unit, which requires it, is not started, so
+     nothing of its restart policy comes into play; a NixOS activation ends with status 4 for the failed unit; and
+     nothing tries again. One line for each attempt: in the check the activation and a `systemctl start
+     haystack.service` after it, two lines with the same time (the ledger's row's), the server's unit `inactive`
+     with `NRestarts=0`, no job left, nothing listening.
+   - *The set-up unit is still up*: a start of the server by hand right after step 2, in the generation of step 1,
+     whose set-up unit ran before the run and stays `active`. `serve` then meets the store itself and ends with the
+     same line, exit status 1, and the server's unit is started again by its restart policy, `Restart=on-failure`:
+     100 ms after each end on NixOS, 5 s after it under Home Manager, one line for each start. systemd's start
+     limit (five starts within ten seconds) ends that with the unit `failed` only where a start takes less than
+     about two seconds; where it takes longer, and always under Home Manager, the unit is started again until it is
+     stopped. It never listens, and a start reads the ledger and writes nothing: stop the unit. (Not run on a
+     retired PostgreSQL store. The server's unit on a store that refuses it is in the check where the store is the
+     ClickHouse one after going back, step 5; under Home Manager a server that ends at every start, started again
+     every 5 s without meeting the limit, is in the unit-graph check.)
+5. **Going back**, at any time after the run. The generation in use is the one of step 3 (or the one of step 1, where
+   step 3 was not made: both have the units; a generation from before step 1 has none, and there the command is
+   run by hand, "Going back" above).
+   1. `systemctl stop haystack.service`, then `systemctl start haystack-revert-store.service`, which returns when
+      the command has ended: exit status 0, the unit `inactive`, and its three lines ("Going back" above; the
+      second is `target retired already` or `target empty` where that is what it found). A start of that unit while
+      the server runs is refused as the migration's is, and the server serves on. From the second line on the
+      ClickHouse store takes no server, and with the third PostgreSQL takes one again.
+   2. Deploy `storage = "postgresql"` (the generation of step 1). The activation runs the set-up unit on PostgreSQL
+      and starts the server, which answers what it answered before the migration. What was written on ClickHouse
+      since the cut-over is not there, and nothing carries it: that is what going back means (in the check an
+      item's revision written on ClickHouse is absent, a request recorded before the migration answers its recorded
+      outcome, and writes go on from the revisions PostgreSQL held).
+
+   Between the two the generation in use still selects ClickHouse, and a start of the server is refused by the
+   executable itself, not by a mark: the store was left, and `migrate` and `serve` on it end with the line that
+   names the PostgreSQL store ("Going back" above). Where its set-up unit runs first, that unit fails as in the
+   first case of step 4 (in the check: the generation of step 3 activated after going back, status 4, one line,
+   the server not started). Where the set-up unit is still up, as right after 5.1, the server's own unit ends with
+   that line and is started again as in the second case of step 4: in the check on NixOS it wrote that line at
+   each start and never listened, and was started again five times within 12 s, a start about every 2.2 s (so
+   five starts did not fall within ten seconds, and the start limit was not met), until the check stopped it. So
+   make 5.1 and 5.2 in one sitting, and do not start the server between them.
+   The ClickHouse database is to be emptied before a new migration: step 2's way for the managed provider.
+
+   Where the ClickHouse server is lost or cannot be reached, 5.1 is `systemctl start
+   haystack-revert-store-target-unreachable.service` in the place of the plain unit (above, "The unit named for an
+   unreachable target"): the command waits for the server as long as a start would, goes on without it (`haystack
+   revert-store target not retired: empty it before it is ever started`), and takes PostgreSQL back. A server that
+   answers within the wait is left as by the plain unit. In the check the unit took PostgreSQL back past a target it
+   did not reach where the password's file was gone, and its wait for a server whose unit was stopped was begun and
+   not sat out; the whole of that wait and what follows it is in the executable's own tests
+   (`BothStoresMigrateStoreTest`).
 
 **Secrets.** The command reads the configuration's credential files as a start does (to judge the file) and the two
 stores' password files. It carries, as stored and without opening anything, the digests of sessions and tokens, the
@@ -1053,6 +1365,8 @@ haystack/scripts/test.sh both-stores                              # the same run
 nix build .#checks.x86_64-linux.haystack-both-stores-jvm          # the check, a member of verify-haystack and verify-all
 haystack/scripts/test.sh migrate-store-native                     # the command as the native ELF, on both owned stores
 nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a member of verify-haystack and verify-all
+nix build .#checks.x86_64-linux.haystack-migrate-store-vm         # the cut-over and the way back through the NixOS module, in a VM: verify-haystack and verify-all
+nix build .#checks.x86_64-linux.hm-haystack-migrate-store-unit-graph-vm   # the units of the Home Manager module in a user manager: verify-all
 ```
 
 - **The ports' contracts** (`StoreTransferContractTest.scala`): `StoreExportContract` on three stores (4 cases
@@ -1102,7 +1416,7 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, ten statements to open, two for each piece of
   revisions, one for each piece of recorded writes and of account rows, every one a range of a primary key with a
   `LIMIT`, the same texts at 3 items and at 60.
-- **`BothStoresMigrateStoreTest`** (11 cases): the commands as `Main` runs them in a child JVM. A server on
+- **`BothStoresMigrateStoreTest`** (17 cases): the commands as `Main` runs them in a child JVM. A server on
   PostgreSQL takes writes, a sign-in and an issued token through HTTP, answers every request that changes nothing,
   and is stopped; the command's lines and exit code; of PostgreSQL every row version of a carried table is the one
   that was there and the ledger holds one row more; `serve` and `migrate` on PostgreSQL end with the line of a
@@ -1124,7 +1438,14 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   version before; the target's layout row the earlier build's), after the completed cut-over and after a run that
   ended between `retire` and `complete`: the three commands of "With which build", then `migrate`.
   `ClickHouseRetiredLayoutTest` (2 cases, `ClickHouseSuites`) has the layout rows of other builds: an import an
-  earlier build made is left by this build's mark, and a store left under any number stays left.
+  earlier build made is left by this build's mark, and a store left under any number stays left; a later
+  build's layout is told as that and not marked. Three more cases of `BothStoresMigrateStoreTest` are the rows of
+  "With which build" that the ClickHouse layout number or a later account version makes: the run refused at the
+  target before any copy, and `revert-store` refused before any effect on either store. Two more: a store that a
+  later build retired by a PostgreSQL migration this build does not have (the three commands, both states), and an
+  earlier build's unfinished import of a source that is not retired; `laterBuild` also runs `migrate-store` toward
+  another database than the source was retired for. And a later build's run that ended before `retire`: the
+  third line of `target-other-build`, which does not name `revert-store`.
   And the runs that are disturbed, each held at a request to ClickHouse by the engine's fault proxy until the
   disturbance is made: a signal (its line at once, `code=interrupted`, exit 1, and the next run goes on); another
   text put under a copied revision before the run reads the target back (`verify content differs in revisions`,
@@ -1139,6 +1460,56 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   PostgreSQL store refused by `serve` and `migrate` and passed by `check-config`, the server on ClickHouse, and
   `revert-store` with both stores afterwards.
 - The account rows' own contract is the account library's (`shared/service-auth/README.md`).
+- **Through the modules** ("Through the Nix modules"). `haystack-migrate-store-vm`: Haystack's NixOS module with the
+  native server on the managed PostgreSQL and the managed ClickHouse, under real systemd in one VM. Items of several
+  revisions by two authors, a refused write, a person's sign-in and a token that the session issues are written
+  through the service on PostgreSQL; the generation with both sections serves on and starts nothing; the
+  migration's unit is refused while the server runs, by the assertion and, with the server's directory taken away,
+  by its own question to systemd (asked as the service's dynamic user); the server, restarted, is stopped over its
+  mark as systemd keeps it (the directory gone, the link left) and the unit admitted; the server is refused while
+  the unit runs;
+  the generation with `storage = "clickhouse"` is activated too early, beside the run (every statement to a store
+  slowed for it): the running unit is left as it is though its file changed, the set-up unit fails on the marker's
+  line, the server stays down with no restart; the run is then stopped, ends with exit status 1 and
+  `code=interrupted`, goes on at the next start after the pieces it had copied and ends with status 0; a further
+  start ends `target-complete`; the server is started and answers the same items, history, session and tokens,
+  each retried write with its recorded outcome, and new writes from the carried revisions. Then the retirement and
+  the way back: the generation on PostgreSQL, activated again, is refused by the store (the set-up unit failed with
+  the retirement's line, one for the activation and one for a start by hand; the server not started, nothing
+  restarted); the generation on ClickHouse serves what it served; the two units of the way back are refused while
+  the server serves; with the server stopped `haystack-revert-store.service` writes its
+  three lines; a start by hand on the store it left is refused by the executable, the server's unit started again
+  until it is stopped; the generation on PostgreSQL answers what it answered before the migration, without the
+  write made on ClickHouse; with the ClickHouse password's file gone the plain unit is not started, and the unit
+  named for an unreachable target starts and runs the executable with its word; the generation on ClickHouse is
+  refused as a store that was left; no activation starts a unit of the three. Then the target is emptied as the
+  provider's administrator and a second run retires PostgreSQL again; with the ClickHouse server's unit stopped
+  the unit named for an unreachable target waits for the server, its mark standing and a start of the server
+  refused, and is stopped; with the password's file gone too it takes PostgreSQL back past a target it does not
+  reach. Each of the three units has its own mark there, and the server's
+  unit tests the three. No secret is in the journal. The executable runs under `maxHeapMb = 256` there.
+  `hm-haystack-migrate-store-unit-graph-vm`: the three units of the Home Manager module in the user manager of a
+  lingering user, with a stand-in for the executable and for the stores' readiness units (their graph, no store).
+  For the migration's unit: nothing starts it; the two refusals; the unit refused while the server waits for its
+  automatic restart after a failed exit, and the server back alone; that restart skipped, and a start by hand
+  refused, while the directory of one of the three is there, each in turn; the unit refused by its question to the
+  manager for a server whose directory was taken away; both units started in one request, never both; the
+  server's directory left behind by a restart whose start does not come, the refusal then, and the start and stop
+  that take it away; a start brings up both readiness units first; the command's exit status; a start after a
+  failure; a restart of a readiness unit and a switch that changes its file start nothing, and a switch leaves a
+  running one as it is; the heap bound before the command. That a switch does not start a unit whose last run
+  failed and whose file changed is this check's case alone: the NixOS check has the activation beside a running
+  unit. For the two units of the way back: nothing starts them; what each asks the executable (`revert-store`, and
+  `--target-unreachable` after the file in the unit named for it); each through a switch that changes its file;
+  each refused while the server runs, by the assertion and by its question. For the three among each other: the
+  cases of "No two of the three run together" above, and each killed while its command runs, which leaves no mark.
+  And the ClickHouse store's readiness unit failing or lasting: the plain unit waits for its start and then runs,
+  the unit named for an unreachable target neither starts it nor waits. The evaluation checks
+  (`haystack-nixos-eval`, `agentic-services-hm-eval`) hold the three units' shapes in both families, the assertions
+  of each on the server's mark and on the three marks, the server's on the three, and the heap bound's values, and
+  `haystack-module-config` gives the migration's unit's file, with exactly what the unit loads, and its command
+  line up to the command to the native `check-config` (the two units of the way back load the same and name the
+  same file: evaluation).
 
 Twenty-four mutations of the export, the import and the migration each failed cases of these suites (the list and
 the logs: `.local/storage-ports/evidence/haystack-migrate-store/mutations/`), and five more since (the layout's row
@@ -1269,16 +1640,20 @@ the revision, the recorded write not read, the projection put in a unit after th
 
 Next, for Haystack:
 
-- **A heap bound for the native executable**: nothing gives it one, and the modules have no option for it yet ("The
-  native executable").
 - **`https` to the ClickHouse server**: the configuration accepts the scheme and the native executable speaks it
   ("The native executable"), but nothing gives it a trust store or tests the path, and a certificate it does not
   trust reads as a server that is away.
 
 Then:
 
-- **Of the migration** ("Migrating a PostgreSQL store to ClickHouse"): the Nix modules do not run it, so the
-  procedure is the operator's by hand; its verification reads two ranges of keys for each item and its copy looks
+- **Of the migration** ("Migrating a PostgreSQL store to ClickHouse"): the Nix modules give it three units that an
+  operator starts and nothing else does, the migration's and the two of the way back, `haystack-revert-store` and
+  `haystack-revert-store-target-unreachable` ("Through the Nix modules"). A completed run retires PostgreSQL, and
+  a start there is refused; what the units do not do is end a server at the first such refusal: one started by hand
+  while its set-up unit is still up meets the store in `serve` and is started again by `Restart=on-failure`, until
+  systemd's start limit ends that or it is stopped (step 4 there). Before the line `retire source` nothing but the
+  units' marks, while a unit runs, keeps a server off PostgreSQL. Its
+  verification reads two ranges of keys for each item and its copy looks
   up each recorded write and each item whose key does not follow the ones before it, a statement each (the engine
   reads several keys in one statement since, `ReadView.getAll`, which the import does not use yet: a piece of 256
   recorded writes is 256 statements and 1.4 to 2.3 s); nothing carries a store back to PostgreSQL; the other services'

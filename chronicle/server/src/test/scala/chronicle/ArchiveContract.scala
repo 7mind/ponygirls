@@ -830,11 +830,13 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     val line=synchronized {
       // One atomic phase: a refusal at any point of it leaves the archive as it was. What the phase changes before its
       // last point of refusal (the tokens' reading) is put back; the registry and the targets are written after it.
-      val before=(jobs.toList.map((id,job) => id -> job.copy()),waiting.toMap,partials.toMap,activeChains.toMap,users.toList,securityEpoch)
+      val before=(jobs.toList.map((id,job) => id -> job.copy()),waiting.toMap,partials.toMap,activeChains.toMap,users.toList,securityEpoch,failedStages.toMap)
       try {
-        // 001.sql: the unfinished jobs of older revisions end superseded, whatever their lease; the stage of a last failure stays.
+        // 001.sql: the unfinished jobs of older revisions end superseded, whatever their lease. 010_index_checkpoints.sql,
+        // at every start: a job that ended so has no stage of a last failure (every other supersession here removes it
+        // as it ends the job).
         jobs.values.filter(j => unfinished(j) && j.claim.revision<headRevision(j.claim)).foreach { j =>
-          j.state=JobState.Failed; j.error=Some(Jobs.supersededRevision); j.claim=j.claim.copy(fence=j.claim.fence+1); j.until=None
+          j.state=JobState.Failed; j.error=Some(Jobs.supersededRevision); j.claim=j.claim.copy(fence=j.claim.fence+1); j.until=None; failedStages.remove(j.claim.jobId)
         }
         // ClaimOrderSeed.startFill: only what is missing, all from one time.
         val at=now
@@ -869,6 +871,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         partials.clear(); partials++=before._3; activeChains.clear(); activeChains++=before._4
         users.clear(); users++=before._5
         securityEpoch=before._6
+        failedStages.clear(); failedStages++=before._7
         throw refused
       }
     }
@@ -885,6 +888,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = 0
 }
 abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   /** A case's archive and configuration, and its store for what the archive's port does not read. */
   def withArchive(f: (SessionArchive,Config,ContractStore) => Unit): Unit = adapter.store(Fixtures.config())(store => f(store.archive,store.config,store))
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */

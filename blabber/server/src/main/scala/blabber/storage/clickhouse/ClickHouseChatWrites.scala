@@ -1,0 +1,221 @@
+package blabber.storage.clickhouse
+
+import blabber.domain.*
+import blabber.storage.{Acknowledgement, ChatTransaction, ExpiredPart, NewParticipant, RowChecks, SearchSource, Seen}
+import java.time.Instant
+import ponygirls.clickhouse.{KeyRange, Row, WriteView}
+import ponygirls.retrieval.{RetrievalReads, RetrievalUnit, SourceProjection}
+import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+
+/** [[ChatTransaction]] over one unit of work of the engine that may write: the reads of [[ClickHouseChatReads]] and
+  * the primitives that write. What the unit puts and deletes is one block of the engine's log when the unit ends, or
+  * nothing.
+  *
+  * '''Exclusion''' (the design's B4). Every two units that may write are ordered by the engine: in this process they
+  * run one at a time, each on the state the one before it left, and a unit of another process that read the same head
+  * fails `conflict-with-writer`. So [[lockRoom]], [[lockOrCreateRoom]] and [[lockParticipants]] take nothing; the
+  * first two are the occasion to read the room, its head and its participants in one statement, which every caller
+  * asks for next.
+  *
+  * '''Uniqueness''' (B5) is a read at the unit's head: one participant of a room, an owner and a session key, and one
+  * person of a room and an owner, are one key each; one active holder of a handle is decided over the room's
+  * participants, which the unit has; one message of a sender and a request id is the row `blabber.request`.
+  *
+  * '''Acknowledgements''' ([[seen]], [[markRead]], [[touch]], [[withdraw]]) put the row `blabber.seen` of their
+  * participant and nothing else. The participant and the head of its room are of the unit's one state, so the head
+  * they use is the room's when the participant is written. Every other write of a participant puts its description,
+  * whose count it raises ([[ChatUnit.describe]]).
+  *
+  * '''Identities.''' The first unit that names an account as a room's creator, as who archived it, as a
+  * participant's owner, or as a message's account or a recipient's, puts the row `blabber.identity` of that account;
+  * no unit deletes it. An account that owns a participant of the room has its row, so a post asks nothing.
+  *
+  * `index`: the retrieval adapter, which writes a message's source through this unit's view. */
+private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: WriteView, shape: StoreShape, index: ClickHouseRetrieval, standing: CallerStanding)
+    extends ClickHouseChatReads(unit, index, standing) with ChatTransaction {
+  import BlabberKinds.{Counter, CounterKey, Due, Identity, Member, Request}
+  /** A write that breaks an invariant of the store. */
+  private def refuse(invariant: String): Nothing = throw new IllegalStateException("store invariant: " + invariant)
+  private lazy val writing: RetrievalUnit = index.on(view)
+  override protected def retrieval: RetrievalReads = writing
+
+  private def existingRoom(id: String): Room = unit.room(id).getOrElse(refuse("unknown room"))
+  private def existingParticipant(id: Long): Participant = unit.participantById(id).getOrElse(refuse("unknown participant"))
+  /** Records that chat data names the account, unless it is known to be recorded: `named` when a participant of a
+    * room the unit has read is the account's. */
+  private def name(account: String, named: Boolean): Unit =
+    if (!named && unit.get(Identity, Keys.identity(account)).isEmpty) unit.put(BlabberRows.identity(account))
+  /** What takes the room's other participants to decide, and what the row breaks by itself. */
+  private def check(participant: Participant): Unit = {
+    val others = unit.participants(participant.room).filter(_.id != participant.id)
+    if (participant.active && others.exists(other => other.active && other.handle == participant.handle)) refuse("active handle taken")
+    if (participant.kind == ParticipantKind.Human && others.exists(other => other.kind == ParticipantKind.Human && other.owner == participant.owner)) refuse("second person")
+    RowChecks.participant(participant).foreach(refuse)
+  }
+
+  def lockRoom(id: String): Option[Room] = { unit.enter(id); unit.room(id) }
+  // Units that may write are ordered by the engine, whatever they name.
+  def lockParticipants(ids: Vector[Long]): Unit = ()
+  def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = {
+    if (!Keys.part(id)) refuse("room shape")
+    // The room, its head, the counter of participant ids, the creator's identity and the room's participants: one statement.
+    unit.enter(id, Vector(Counter -> CounterKey, Identity -> Keys.identity(createdBy)))
+    unit.room(id).getOrElse {
+      RowChecks.room(id, retentionDays).foreach(refuse)
+      val created = Room(id, "", retentionDays, 0, createdBy, createdAt, None)
+      unit.put(BlabberRows.room(created))
+      unit.put(BlabberRows.head(id, 0))
+      name(createdBy, named = false)
+      created
+    }
+  }
+  def setTopic(room: String, topic: String): Unit = unit.put(BlabberRows.room(existingRoom(room).copy(topic = topic)))
+  def setArchived(room: String, archived: Option[Archive]): Unit = {
+    unit.put(BlabberRows.room(existingRoom(room).copy(archived = archived)))
+    archived.foreach(archive => name(archive.by, named = false))
+  }
+
+  def insertParticipant(participant: NewParticipant): Participant = {
+    existingRoom(participant.room)
+    val present = unit.participants(participant.room)
+    // Refused for an owner or a session key that a key cannot hold, before anything is written.
+    Keys.participant(participant.room, participant.owner, participant.sessionKey)
+    if (participant.sessionKey.exists(key => present.exists(other => other.owner == participant.owner && other.sessionKey.contains(key)))) refuse("session key taken")
+    val id = unit.get(Counter, CounterKey).fold(1L)(_.columns.n1)
+    val created = Participant(id, participant.room, participant.owner, participant.nick, participant.kind, participant.displayName, participant.agent,
+      participant.sessionKey, participant.about, ParticipantState.Active, participant.accept, participant.ackedSeq, participant.lastSeenAt, participant.activeSince,
+      Activity.Unknown, None, None)
+    check(created)
+    unit.put(BlabberRows.counter(id + 1))
+    unit.describe(created, acknowledged = true)
+    unit.put(BlabberRows.participantId(id, Keys.participant(created.room, created.owner, created.sessionKey)))
+    val owned = present.count(_.owner == created.owner)
+    unit.put(BlabberRows.member(created.owner, created.room, owned + 1))
+    name(created.owner, named = owned > 0)
+    created
+  }
+  def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant = {
+    val before = existingParticipant(id)
+    if (before.kind != ParticipantKind.Agent) refuse("unknown participant")
+    val after = before.copy(nick = nick, agent = Some(agent), about = about, accept = accept, activity = activity.getOrElse(before.activity),
+      lastSeenAt = Some(seenAt), activeSince = seenAt, state = ParticipantState.Active, leftAt = None)
+    check(after)
+    // A write of the description whatever it changes: its count is raised.
+    unit.describe(after, acknowledged = true)
+    after
+  }
+  def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant = {
+    val before = existingParticipant(id)
+    if (before.kind != ParticipantKind.Human) refuse("unknown participant")
+    val after = before.copy(displayName = displayName, about = about, activeSince = at, state = ParticipantState.Active, leftAt = None)
+    check(after)
+    unit.describe(after, acknowledged = false)
+    after
+  }
+  def leave(id: Long, at: Instant): Unit = {
+    val after = existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at))
+    RowChecks.participant(after).foreach(refuse)
+    unit.describe(after, acknowledged = false)
+  }
+
+  /** The head of the participant's room in the unit's state, which is the room's when the participant is written. */
+  private def head(participant: Participant): Int = existingRoom(participant.room).lastSeq
+  private def acknowledge(participant: Participant): Unit = {
+    RowChecks.participant(participant).foreach(refuse)
+    unit.acknowledge(participant)
+  }
+  def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] =
+    unit.participantById(id).filter(p => p.active && p.kind == ParticipantKind.Human && !p.reportedAt.exists(_.isAfter(unlessAfter))).map { participant =>
+      acknowledge(participant.copy(lastSeenAt = Some(at), reportedAt = Some(at)))
+      head(participant)
+    }
+  def withdraw(id: Long): Option[Int] = unit.participantById(id).filter(_.reportedAt.nonEmpty).map { participant =>
+    acknowledge(participant.copy(reportedAt = None))
+    head(participant)
+  }
+  def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = unit.participantById(id).flatMap { participant =>
+    // The rule answers nothing for a participant that is not active.
+    val seen = Acknowledgement(id, after, at, activity).recorded(participant, head(participant))
+    seen.foreach(recorded => acknowledge(recorded.participant))
+    seen
+  }
+  def markRead(id: Long, seq: Int): Option[Int] = unit.participantById(id).filter(_.active).map { participant =>
+    val marked = Acknowledgement.sequence[Acknowledgement.Read](participant.ackedSeq, seq, head(participant))
+    acknowledge(participant.copy(ackedSeq = marked))
+    marked
+  }
+
+  def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = {
+    val room = existingRoom(message.room)
+    if (room.lastSeq == Int.MaxValue || message.seq != room.lastSeq + 1) refuse("sequence is not the head plus one")
+    val present = unit.participants(room.id)
+    (message.sender.map(_.participantId).toVector ++ message.to.map(_.participantId)).foreach { id =>
+      if (!present.exists(_.id == id)) refuse(if (unit.participantById(id).isEmpty) "unknown participant" else "participant of another room")
+    }
+    RowChecks.message(message, requestId).foreach(refuse)
+    if (requestId.exists(id => message.sender.exists(sender => postByRequest(sender.participantId, id).nonEmpty))) refuse("request id taken")
+    val stored = StoredMessage(message, requestId, outlooks)
+    unit.put(BlabberRows.head(room.id, message.seq))
+    unit.put(BlabberRows.message(stored, unit.bucket))
+    for (id <- requestId; sender <- message.sender) unit.put(BlabberRows.request(sender.participantId, id, room.id, message.seq))
+    unit.put(BlabberRows.due(stored))
+    (message.actor +: message.to.map(_.owner)).distinct.foreach(account => name(account, named = present.exists(_.owner == account)))
+  }
+
+  def indexSource(source: SourceProjection): Unit = writing.put(source)
+  // The index's `put` for each source, in the order given: this slice asks the index nothing beforehand.
+  def indexSources(sources: Vector[SourceProjection]): Unit = sources.foreach(indexSource)
+  def purgeSource(id: String): Unit = writing.purge(id)
+
+  def absent(room: String, seenBefore: Instant, at: Instant): Int = {
+    val gone = unit.participants(room).filter(p => p.active && p.lastSeenAt.fold(p.activeSince)(seen => if (seen.isAfter(p.activeSince)) seen else p.activeSince).isBefore(seenBefore))
+    gone.foreach(participant => leave(participant.id, at))
+    gone.size
+  }
+
+  /** The rows of `blabber.due` of the room whose messages were created before `cutoff`, at most `most`, in the order
+    * of their keys, which is that of the creation times: a range from the beginning of the room's rows, which ends at
+    * the first row of a later millisecond than the cutoff's. */
+  private def due(room: String, cutoff: Instant, most: Int): Vector[Row] = {
+    val last = Math.floorDiv(Math.addExact(Math.multiplyExact(cutoff.getEpochSecond, 1000000000L), cutoff.getNano.toLong), 1000000L)
+    val whole = cutoff.getNano % 1000000 == 0
+    // No row of the cutoff's own millisecond is due when the cutoff is a whole millisecond, and none of a later one.
+    def passed(row: Row): Boolean = { val millis = Keys.due(row.key)._1; millis > last || (whole && millis == last) }
+    def from(beyond: Option[String], found: Vector[Row]): Vector[Row] = {
+      val asked = most - found.size
+      val page = unit.range(KeyRange(Due, Keys.dues(room), beyond, asked, reverse = false))
+      val all = found ++ page.filter(BlabberRows.dueBefore(_, cutoff))
+      if (all.size >= most || page.size < asked || page.lastOption.exists(passed)) all else from(Some(page.last.key), all)
+    }
+    from(None, Vector.empty)
+  }
+  /** A part of what retention names: at most [[StoreShape.expiryPart]] messages, those created first, each with its
+    * request row, its `due` row and its source in the index; then, where the part has room left, participants that
+    * left before the cutoff, each with its rows. `more` exactly when the range of due rows returned one beyond the
+    * part or such a participant is left: a call that answers it has deleted a whole part.
+    *
+    * The range begins at the beginning of the room's `due` rows in every call, so it reads past the rows that earlier
+    * parts deleted for as long as the engine has not collected their versions: what the README states as the cost of
+    * a backlog. */
+  def expire(room: String, cutoff: Instant): ExpiredPart = if (unit.room(room).isEmpty) ExpiredPart(0, 0, more = false) else {
+    val named = due(room, cutoff, shape.expiryPart + 1)
+    val messages = named.take(shape.expiryPart)
+    messages.foreach { row =>
+      val seq = Keys.due(row.key)._2
+      unit.delete(BlabberKinds.Message, unit.messageKey(room, seq.toLong))
+      BlabberRows.dueRequest(row).foreach(unit.delete(Request, _))
+      unit.delete(Due, row.key)
+      writing.purge(SearchSource.id(room, seq))
+    }
+    val present = unit.participants(room)
+    val left = present.filter(_.leftAt.exists(_.isBefore(cutoff)))
+    val gone = left.take(shape.expiryPart - messages.size)
+    gone.foldLeft(present) { (remaining, participant) =>
+      unit.forget(participant)
+      val owned = remaining.count(other => other.owner == participant.owner && other.id != participant.id)
+      if (owned == 0) unit.delete(Member, Keys.member(participant.owner, room)) else unit.put(BlabberRows.member(participant.owner, room, owned))
+      remaining.filter(_.id != participant.id)
+    }
+    ExpiredPart(messages.size, gone.size, more = named.size > shape.expiryPart || left.size > gone.size)
+  }
+}

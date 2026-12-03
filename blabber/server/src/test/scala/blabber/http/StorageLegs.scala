@@ -8,6 +8,13 @@ import cats.effect.{IO, Resource}
   * as `Main`'s stand on the storage it builds. */
 trait StorageLeg {
   def label: String
+  /** How long one case on this leg may run (owner decision Q297). */
+  def bound: scala.concurrent.duration.FiniteDuration = blabber.support.ChatSuite.Bound
+  /** Whether the storage goes on retaining an account id after retention has deleted the last row of chat data that
+    * named it. The port says "at least while" (`blabber.storage.BlabberStorage.accounts`, owner decision Q294): the
+    * in-memory composition and PostgreSQL release such an id, a store that records each named account once keeps
+    * it. */
+  def keepsIdentities: Boolean = false
   def backend: Resource[IO, Backend]
   /** A backend on which no second unit of work of the store can begin while one is open. In memory that is the
     * composition as it is (its one lock); on PostgreSQL a pool of one connection, where a unit that asked for a

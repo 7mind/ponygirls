@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { decodeTextResult } from './text_presentation_v1.mjs';
+import { decodeTextResult, resolvedSession } from './text_presentation_v1.mjs';
 const bytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
 export const terminal = state => !['Queued', 'Running'].includes(state);
 
@@ -70,7 +70,7 @@ export function evaluationTrace(events, taskId) {
         const wrapper = JSON.parse(content.content[0].text);
         assert.equal(Object.keys(wrapper).length, 1);
         const body = Object.values(wrapper)[0];
-        result.push({ ...call, result: Object.hasOwn(body, 'result') ? body.result : body });
+        result.push({ ...call, ...resolvedSession(content), result: Object.hasOwn(body, 'result') ? body.result : body });
       }
     }
   }

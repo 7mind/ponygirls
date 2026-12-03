@@ -17,6 +17,8 @@ import scala.concurrent.duration.*
   * Each case's test store is where the adapter puts it ([[StoreAdapter.around]]): on the leg of a store that writes a
   * pull's acknowledgement later it is under that store, which the service's units then reach first. */
 abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = adapter.bound
   private final class Failing(val world: World, val store: FailingChatStore)
   private def check(name: String, limits: Limits = Fixtures.limits)(body: Failing => IO[Unit]): Unit = test(s"$name [${adapter.label}]") {
     run(adapter.around(new FailingChatStore(_)).use { (store, failing) =>
@@ -292,3 +294,4 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
 final class MemoryStoreFailureSuite extends StoreFailureContract(MemoryAdapter)
 final class PostgresStoreFailureSuite extends StoreFailureContract(PostgresAdapter)
 final class BatchingStoreFailureSuite extends StoreFailureContract(BatchingAdapter)
+final class ClickHouseStoreFailureSuite extends StoreFailureContract(ClickHouseAdapter)

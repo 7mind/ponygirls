@@ -29,6 +29,28 @@ class SourceContract(unittest.TestCase):
         self.assertNotIn('\x00', observed.text)
         self.assertEqual(observed.kind, 'whole-message')
 
+    def test_a_read_named_by_the_producer_id_is_observed_of_the_session_its_result_resolved(self):
+        by_id = whole()
+        named = copy.deepcopy(by_id); del named['arguments']['sessionId']; named['arguments']['producerSessionId'] = 'pi-session'; named['sessionId'] = SID
+        self.assertEqual(self.observe(named).observations, self.observe(by_id).observations)
+        unresolved = copy.deepcopy(named); del unresolved['sessionId']
+        both = copy.deepcopy(named); both['arguments']['sessionId'] = SID
+        stray = copy.deepcopy(by_id); stray['sessionId'] = SID
+        empty = copy.deepcopy(named); empty['arguments']['producerSessionId'] = ''
+        for event in (unresolved, both, stray, empty):
+            with self.assertRaises(EvidenceIntegrityError):
+                self.observe(event)
+        # get_session: the resolved session is the session the result describes.
+        session = {'taskId': 'opaque', 'tool': 'get_session', 'arguments': {'producerSessionId': 'pi-session'}, 'sessionId': SID,
+                   'result': {'session': {'id': SID, 'view': VIEW}, 'chunks': []}}
+        self.assertEqual(self.observe(session).observations, ())
+        other = copy.deepcopy(session); other['sessionId'] = '00000000-0000-0000-0000-00000000ffff'
+        with self.assertRaises(EvidenceIntegrityError):
+            self.observe(other)
+        chunks = {'taskId': 'opaque', 'tool': 'get_chunks', 'arguments': {'producerSessionId': 'pi-session', 'offset': 0, 'limit': 5}, 'sessionId': SID,
+                  'result': {'view': VIEW, 'offset': 0, 'total': 0, 'chunks': []}}
+        self.assertEqual(self.observe(chunks).observations, ())
+
     def test_context_keeps_explicit_utf8_ranges_and_role(self):
         observed = self.observe(context()).observations[0]
         self.assertEqual(observed.text, 'Approved 4319')
