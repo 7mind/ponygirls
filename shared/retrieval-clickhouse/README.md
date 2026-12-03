@@ -15,7 +15,7 @@ index.migrate(engine): IO[Unit]                      // the namespace's rows at 
 index.migrate(view: WriteView, beyond): Option[String] // one unit of the same, inside a unit of the caller
 index.on(view: WriteView): RetrievalUnit             // inside the caller's unit of work
 index.reads(view: ReadView): RetrievalReads          // inside a unit of the caller that only reads
-index.units(engine): RetrievalStore                  // unit, read, failureCode: for code with units of its own (the worker)
+index.units(engine): RetrievalStore                  // unit, read, claim, failureCode: for code with units of its own (the worker)
 PreferenceRows(kind, prefix, key: String => String, enabled: String, epoch: String, defaultEnabled)
 ```
 
@@ -131,7 +131,9 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
   the block, its read-back. **A poll that finds nothing due** sends the opening read and the statement, and no
   block: it takes no slot of the log. The same at 10 and at 10 000 jobs in the queue, and whatever the namespace
   holds beside them. The first claim of an object also reads the namespace's layout row, and where there is none,
-  every job of the namespace once (below).
+  every job of the namespace once (below). This is `claim` in a unit of the caller. The indexing worker's poll is
+  the store's own claim, which sends the same two statements for a poll that finds nothing due, from a unit that
+  only reads ("The worker's poll").
 - **What it still costs.** The statement reads every row of the queue from the bound on, with every version of it
   that `control` still holds. The bound is the oldest row that is left, so two things grow a poll. *The jobs that
   are unfinished*: each has a row, read at every poll. *The history since the oldest of them*: a job that was
@@ -162,10 +164,46 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
   - Not such jobs: one whose source is not eligible or was removed (it has no row), one of another profile
     (another queue), a claimed job whose worker is gone (it is claimed again once its lease has ended).
 
-  A poll is still a unit that may write, and waits in the
-  process's queue of writers: the port's `claim` is a call inside a unit that its caller opened
-  (`RetrievalStore.unit`), which runs its work once, so the index cannot look at a snapshot first and open a
-  writing unit only for a job that is due. What it holds the queue for is in "Measured".
+  A poll reads all of this at each `pollIntervalMs`, and since slice R4 outside the queue of writing units ("The
+  worker's poll"; the figures are in "Measured").
+
+### The worker's poll: a look, then a unit
+
+The indexing worker polls by the store's own claim, `index.units(engine).claim(leaseSeconds, now)`
+(`RetrievalStore.claim`, slice R4), and no longer by `claim` inside a unit that it opens: such a unit may write, so
+it waited in the process's queue of writing units and held it for as long as its statement ran, whether or not a job
+was due. `ClickHousePollSuite` holds what follows.
+
+- **The look.** A unit that only reads asks what a claim asks first: the claim's refusals in the claim's order (a
+  lease outside its bounds; with a profile, an instant outside its bounds and the namespace's layout), then the
+  claim's own statement over the queue, at the look's snapshot and with the server's clock of its opening read. It
+  is one function for both (`RetrievalViews.queueHead`, which `RetrievalViews.due` and `RetrievalWrites.claim` go
+  through), so the look finds a job due by the predicate the claim takes one by. What it finds of the queue's
+  oldest row and of the layout it leaves the index's object, as a unit with a claim does: a poll moves the bound
+  that the next one reads from.
+- **Nothing due: nothing in the writers' queue.** The call answers None after the look: the opening read and the
+  statement, and for the first poll of an object the layout's row and the namespace's jobs, as before. No unit that
+  may write is opened, whatever the queue holds. So the poll neither waits in the queue of writing units nor holds
+  it: it returns while a unit that writes is held open in the same engine and another waits behind it, and an
+  engine that has only polled has not registered its writer.
+- **A job due: the claim is decided again.** Only then is a unit that writes opened, and it makes `claim` as any
+  unit does: its own statement, at its own state, takes the first due job by id that it finds itself. That is the
+  job the look found, or another one when that job was claimed, published, removed or purged meanwhile, or none.
+  Nothing is written on what the look saw, so no job is claimed twice, and a call that finds nothing left counts no
+  attempt and no fence. Two processes whose looks found the same job each open a unit: one claims the job, and the
+  other is refused `conflict-with-writer` where it read the same head, or decides again at the later head and
+  takes the next job.
+- **What becomes due between the two** (a lease that ends after the look's opening read, a job queued meanwhile)
+  is found by the unit where one is opened at all, and by the next poll otherwise.
+- **Refusals and failures.** A call that `claim` refuses (`invalid`, `config`) is refused by the look, where
+  nothing is due and where a job is, and opens no unit that writes. The look fails as a unit that only reads fails
+  (`unit-too-long`, `store-unavailable`, `store-fault`, the readers' admission) and leaves nothing; the unit fails
+  as every unit does. `failureCode` names all of them.
+- **What it costs.** A poll that finds nothing due reads what it read, outside the queue: every row of the queue
+  from the bound on, with its history ("What it still costs", above). It takes one of the engine's reading slots
+  for that long (8 at once in production, beside the service's queries). A poll that finds a job costs the look
+  more than a claim in a unit of the caller does: one opening read and one statement over the queue, before the
+  unit and outside the queue ("The poll as the store's own claim" in "Measured").
 
 ### The layout, and a store that an earlier binary wrote
 
@@ -397,13 +435,16 @@ JSON body.
   the engine's answer bound fails its claim each time, and because the first due source by id is always tried first,
   every job behind it waits: no size-aware paging is built. Haystack bounds a chunk (`maxChunkBytes`), which keeps a
   page far below the bound.
-- **A worker's poll is a unit that may write**, and holds the process's queue of writing units for its opening
-  read and one statement over the queue of the jobs that can be claimed. While no unfinished job precedes the
-  history that the statement reads, that is 36 ms at 100 000 sources and 28 ms at 1 000, where it was 319 ms and
-  39 ms while a poll read every job and every source of the namespace ("The worker's units, and what a poll
-  reads"). With one job that cannot be claimed queued before 100 000 others were finished it is 213 ms: until the
-  engine collects, a poll grows with the queue's history since the oldest unfinished job, and after it with the
-  unfinished jobs alone, 173 ms at 100 000 of them ("A queue that holds jobs which cannot be claimed").
+- **A worker's poll reads the queue's history at each `pollIntervalMs`, outside the queue of writing units.** It is
+  the store's own claim ("The worker's poll"): a unit that only reads, its opening read and one statement over the
+  queue of the jobs that can be claimed. It holds the writers' queue for nothing; it costs the server its read, and
+  one of the engine's reading slots for as long. While no unfinished job precedes the history that the statement
+  reads, that is 34 ms at 100 000 sources (it was 319 ms, in the writers' queue, while a poll read every job and
+  every source of the namespace). With one job that cannot be claimed queued before 100 000 others were finished
+  it is 191 ms: until the engine collects, a poll grows with the queue's history since the oldest unfinished job,
+  and after it with the unfinished jobs alone (173 ms at 100 000 of them, measured in a unit of the caller: "A
+  queue that holds jobs which cannot be claimed"). A poll that finds a job due is that look and then the claim's
+  unit, which holds the queue as a claim did ("The poll as the store's own claim").
 
 ## Measured
 
@@ -500,6 +541,11 @@ an index with a profile of 768 dimensions and without account control. The progr
 load is 64 or more (twenty minutes at the most); the load was 59 to 64 when each line of the larger run was taken
 and 61 to 80 for the smaller. One host at one time, not a benchmark.
 
+The polls and the claims of this section and of the next were made in a unit of the caller
+(`store.unit(_.claim(...))`), as the worker polled when they were taken: the time of such a unit is how long it
+holds the writers' queue. Since slice R4 the worker's poll is the store's own claim, which reads the same and holds
+no queue of writers ("The poll as the store's own claim").
+
 The corpus: sources that were all embedded before, each with the rows and the history that a projection, a claim,
 an acceptance and a publication leave in `control` (its row, three versions of its job's row, three of its row of
 the queue, of which the last is the delete, an accepted row and a publication), written by the index's own row
@@ -579,8 +625,48 @@ of a source of three chunks in the same queue:
   unfinished jobs are, 51 ms at 10 000 and 173 ms at 100 000 of them (a third of the writers' queue at a poll
   each 500 ms), and grows again with what is finished until the next pass. An index with `defaultEnabled = false`
   has such a job for every parked head, and one whose service keeps expired sources for each of those.
-- No remedy is built: the history is the engine's to collect, which production use needs already; a poll outside
-  the writers' queue, which would take all of these out of it, needs the port ("What is not built").
+- The poll is outside the writers' queue since slice R4, which takes all of these out of it: the shares above are
+  what a poll in a unit of the caller held ("The poll as the store's own claim"). What a poll reads is as it was:
+  the history is the engine's to collect, which production use needs already.
+
+### The poll as the store's own claim
+
+By `scripts/measure-queue.sh call 100000 30` (`MeasureQueue`'s third section), 2026-12-03, the same server and host,
+through `index.units(engine)` with the engine's production bounds; the program waits while the 1-minute load is 64
+or more, and the load was 32 to 54 when each line was taken. Two namespaces of one database, written as the corpus of
+the section above, each read by an index's object of its own after that object's first poll: 100 000 sources that
+were all finished; and one job that cannot be claimed (its source expired and was not purged) queued before
+100 000 finished sources. Median / 90th percentile of 30 of each. "In a unit of the caller" is the poll as the
+worker made it until slice R4 and as the two sections above measured it: its time is how long it holds the
+writers' queue. One host at one time, not a benchmark.
+
+| | No unfinished job | One job that cannot be claimed, before the history |
+|---|---|---|
+| a poll that finds nothing due, in a unit of the caller | 33 / 44 ms: 6.7 % of the writers' queue at a poll each 500 ms | 183 / 203 ms: 36.5 % |
+| the same poll by the store's own claim | 34 / 39 ms, and no unit that writes: 0 % of the writers' queue | 191 / 207 ms, 0 % |
+| 30 such polls while a unit that writes was held open in the engine | 32 / 42 ms; none waited (the unit was held for 1.0 s) | 189 / 220 ms; none waited (5.8 s) |
+| statements of a poll, and rows the server read for it, either way | 2; 42 378 | 2; 376 085 |
+| a claim in a unit of the caller | 108 / 131 ms, 6 statements | 355 / 476 ms |
+| a claim by the store's own claim, the look and the unit together | 139 / 152 ms, 8 statements | 518 / 587 ms |
+| of it the look, outside the writers' queue | 41 / 48 ms | 189 / 225 ms |
+| of it the unit that writes | 97 / 107 ms | 329 / 381 ms |
+| the first poll of an index's object, by the store's own claim | 385 ms | 283 ms |
+
+- **A poll that finds nothing due holds the writers' queue for nothing.** It held it for 33 ms each half second
+  here (7 %; 36 ms in "The worker's units, and what a poll reads") and for 183 ms once a job that cannot be claimed
+  precedes the history (37 %; 213 to 243 ms, 43 to 49 %, in the section above). Thirty polls were answered while
+  another caller's unit held the queue for one to six seconds.
+- **The look costs what the poll cost.** It is the same two statements and reads the same rows, in the same time
+  within the spread: the read moved out of the queue and did not shrink. Each poll still costs the server that
+  read, and one of the engine's reading slots for as long: a fifth of a second each half second behind the pinned
+  history, until the engine collects.
+- **A claim costs the look more.** Together 139 ms where a claim in a unit of the caller is 108 ms, and 518 ms
+  against 355 ms behind the pinned history: the look is paid before the unit, outside the queue, and the unit that
+  writes holds the queue for what a claim held it (97 against 108 ms; 329 against 355 ms). A worker that finds a
+  job at every poll, as while a namespace is embedded for the first time, pays the look each time: 31 ms a job
+  here, a tenth of its three units together (314 ms above), beside the embedding call.
+- Not measured: the look beside the posts of a chat and beside a service's queries, which share the readers'
+  admission with it (8 at once in production); and more than one poll at a time.
 
 `purgeAll` of 256 sources that are neighbours (the first 256 of a room of 1 000) against `purge` of each of 256
 such sources, each in one unit that writes, in turn on rooms of one size (eight turns; load 21 to 59 when a turn began):
@@ -609,6 +695,7 @@ shared/retrieval-clickhouse/scripts/measure.sh 768 1000 3 150 50  # the first me
 shared/retrieval-clickhouse/scripts/measure-scope.sh 100000 20 30 # the second: three quarters of an hour of loading
 shared/retrieval-clickhouse/scripts/measure-queue.sh 100000 30 10000 # the worker's units, and what a poll reads
 shared/retrieval-clickhouse/scripts/measure-queue.sh pinned 100000 30 # a queue that holds jobs which cannot be claimed
+shared/retrieval-clickhouse/scripts/measure-queue.sh call 100000 30 # the poll as the store's own claim
 ```
 
 The suites never start a server: the runner owns one (`nix/tests/with-owned-clickhouse.py`, the engine's fixture) and
@@ -619,7 +706,12 @@ they fail without its environment.
   `SemanticWindowTest`, `ProjectedAgainTest`) and what they ask of a store (`Backend`, `IndexFixture`, `FailingStore`) are test sources of
   `shared/model-http` (`ponygirls.retrieval.contract`). `shared/retrieval-postgres` runs them on the in-memory index
   and on PostgreSQL (`Memory…`, `Postgres…` classes, with the PostgreSQL-only cases), this module on ClickHouse
-  (`ClickHouse…` classes): the same cases, none left out or changed. `ClickHouseBackend` gives each suite one engine
+  (`ClickHouse…` classes): the same cases, none left out or changed. A case that claims a job in a unit of work of
+  its own runs twice on each store: with the claim in a unit of the caller (`store.unit(_.claim(...))`) and, under
+  the case's name and "[claimed by the store's own call]", with the store's own claim (`claimCase`, `Claiming`: 37
+  cases of the contract, 34 that were there and three of the call itself: a lease outside its bounds whatever the
+  index holds, a job that becomes due after a claim found none, and a claim after another unit took, finished or
+  withdrew the job that was due). `ClickHouseBackend` gives each suite one engine
   over a database of its own and each fixture a namespace; the accounts' preferences are a stand-in of the account
   adapter (`TestPreferences`); "the end of leases" is a commit that moves the running jobs' leases into the past of
   the server's clock.
@@ -644,6 +736,22 @@ they fail without its environment.
   second engine; a namespace as layout 1 left it, refused, migrated over two units and after an interruption, and
   claimed in the port's order. The same check of the queue runs after every case of the contract suites on this
   store (`OnClickHouse.afterEach`), over every namespace the case opened.
+- **The worker's poll** (`ClickHousePollSuite`, six cases, beside the contract's cases of a claim): the store's own
+  claim, read on the engine's wire and against a queue of writers that is held. A poll that finds nothing due, the
+  store's and the worker's, in a queue that holds an expired source's job, a claimed job and a returned one: the
+  opening read and the statement over the queue, in an engine whose writer has not registered and sends no block;
+  three polls of each return while a unit that writes is held open in that engine and a second one waits behind it,
+  which has not run when they have returned; the look leaves the index the bound it found, and the next look
+  declares the queue from it. A job that the look found due and another caller's unit took before the unit that
+  writes began (an effect of the case between the two units, `units(engine, found)`): the claim takes the next job,
+  or none where the other unit took both, published the job or purged its source, and the jobs' attempts and fences
+  count each claim once. Two engines that poll one index, whose first looks find the same job: every due job is
+  held by one claim. The look finds a job due exactly when a claim does, each asked at one state: a returned job
+  before and at its retry time, a claimed job while its lease runs and once it has ended, an expired source, a job
+  that fails at each of three attempts; in an account-controlled index a claimed job whose owner's preference
+  changed, a head without owners, a parked head. The refusals are the look's: a lease outside its bounds where
+  nothing is due and where a job is, without a unit that writes; a namespace of layout 1 is refused `config` by the
+  store's own claim as by a claim in a unit.
 - **Sources projected again** (`ClickHouseProjectedAgainSuite`, two cases, beside the contract's
   `ProjectedAgainTest`): the statements of a unit, read on the engine's wire. `outstanding` of 120 held sources is
   the unit's opening read, one range of the sources' rows and one of the publications'; sources at both ends of the
@@ -683,20 +791,23 @@ Wall time of the contract suites on ClickHouse (the forked test JVM's own figure
 
 | Suite | Cases | Host's load 47 to 73 | Host's load 16 to 24 |
 |---|---|---|---|
-| `RetrievalContractTest` | 29 | 71.7 s | 70.2 s |
+| `RetrievalContractTest` | 44 | 71.7 s | 70.2 s |
 | of it "caller-owned page limits above 100 …": 805 units that write (201 projections; a claim, an acceptance and a publication for each; one claim that finds nothing) and 12 that read | 1 | | 46.8 s |
 | `AuthorizedCandidateTest` | 3 | 49.5 s | 50.6 s |
 | of it "ACL and typed filters precede each candidate-window leg": 6 units, about 2 200 statements, 480 of them synced staged `INSERT`s (240 sources projected in one unit, claimed, accepted and published in another) | 1 | | 29.8 s |
-| `IndexingWorkerTest` | 15 | 16.9 s | |
-| `IndexingPreferenceGateTest` | 9 | 13.7 s | |
-| `PublicationFenceTest` | 16 | 6.7 s | |
-| `PurgeTest` | 5 | 6.0 s | |
+| `IndexingWorkerTest` | 20 | 16.9 s | |
+| `IndexingPreferenceGateTest` | 14 | 13.7 s | |
+| `PublicationFenceTest` | 28 | 6.7 s | |
+| `PurgeTest` | 7 | 6.0 s | |
 | `SemanticWindowTest` | 1 | 1.1 s | |
-| `ProjectedAgainTest` | 8 | | 7.1 s |
+| `ProjectedAgainTest` | 10 | | 7.1 s |
 
 The cases are counted as the suites are today; the times are of the runs named, when `RetrievalContractTest` had 22
 cases and `PurgeTest` 3. The three cases of the bound of a source id, added since, took 6.8 s, 4.4 s and 2.2 s in a run
-of the suite of 104.8 s (the host's load 31 to 38). The same suites take 0.1 to 9 s on the in-memory index and 1 to 14 s on PostgreSQL (the worker's cases wait for real
+of the suite of 104.8 s (the host's load 31 to 38). Since slice R4 a suite holds its cases of a claim twice, and
+`IndexingWorkerTest` one case more: in a run of 2026-12-03 at a load of 41 to 65 the eight suites took 177.4, 61.8,
+30.8, 32.8, 21.6, 22.9, 1.4 and 13.4 s in the table's order, "caller-owned page limits above 100 …" 72.7 s of it (the
+case is as it was and claims in units of the caller). The same suites take 0.1 to 9 s on the in-memory index and 1 to 14 s on PostgreSQL (the worker's cases wait for real
 leases on every store).
 
 ## What is not built
@@ -710,9 +821,9 @@ leases on every store).
   for each message of a chat"). A query's id prefixes narrow what is read of the sources' rows and of the
   publications, not what the statement does with the rows in scope.
 - One vector scan for a hybrid query (it reads the candidates' vectors a second time).
-- A poll outside the writers' queue. It needs the port: a call of the store that looks for a due job at a snapshot
-  and opens a unit that writes only for one, or a read that says whether a job is due, which the worker asks
-  before it claims. And a bound that a job which cannot be claimed does not hold back (the queue's last item).
+- A poll that does not read the queue's history since the oldest unfinished job: a bound that a job which cannot be
+  claimed does not hold back (the queue's last item). The poll itself is outside the writers' queue since slice R4
+  ("The worker's poll"): what is left is what its look reads, on the server and in a reading slot of the engine.
 - One staged `INSERT` for the new heads of a unit. The engine stages under a stage of one source, so each new head
   of `putAll` costs a synced statement of its own, 16 to 18 ms here and four fifths of what a unit of 32 new heads takes.
   It needs a stage that holds rows of several sources (the engine's `Staging`; the heads would name one stage, each
