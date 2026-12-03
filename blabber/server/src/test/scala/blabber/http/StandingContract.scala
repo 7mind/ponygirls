@@ -19,6 +19,8 @@ import scala.concurrent.duration.*
   * credentials are made and ended through the routes; the judgements are asked of the chat store itself. No assertion
   * shows a secret: a judgement is shown as its account, its credential's id, its display name and its role. */
 abstract class StandingContract(leg: StorageLeg) extends ChatSuite {
+  /** The bound of a case is the leg's (owner decision Q297). */
+  override protected def bound: scala.concurrent.duration.FiniteDuration = leg.bound
   private def check(name: String)(body: Routes => IO[Unit]): Unit =
     test(s"$name [${leg.label}]") { run(leg.backend.flatMap(Routes.create(Fixtures.limits, identity, Fixtures.live, _, told = true)).use(body)) }
   private def ok(what: String)(reply: Reply): Reply = { assert(reply.status == 200, s"$what: ${reply.status} ${reply.code}"); reply }
@@ -267,3 +269,4 @@ abstract class StandingContract(leg: StorageLeg) extends ChatSuite {
 
 final class MemoryStandingSuite extends StandingContract(MemoryLeg)
 final class PostgresStandingSuite extends StandingContract(PostgresLeg)
+final class ClickHouseStandingSuite extends StandingContract(blabber.support.ClickHouseLeg)
