@@ -194,7 +194,10 @@ prints one line, `blabber failure stage=… code=… error=… message="…"`, a
 
 Every member of `docs/config.example.json` is required and no other member is accepted, except the three optional
 ones of the shared database runtime under `database.limits` (`startWaitMs`, `requestConnections`,
-`backgroundConnections`). Credential files are named by absolute paths. A refusal names the member, never its value.
+`backgroundConnections`), and except what selects a store: the key `storage` and the section `clickhouse` ("The
+storage on ClickHouse", "Selecting it"; with ClickHouse selected `database` is the optional one). A configuration
+without `storage` is a PostgreSQL configuration, as every configuration was before the key existed. Credential files
+are named by absolute paths. A refusal names the member, never its value.
 
 - `listenHost` is an IP address or a host name (`check-config` refuses anything else); `listenPort` 47333 (47328 to
   47332 belong to other services); `maxConnections` is Ember's limit: every attached session holds one connection
@@ -744,11 +747,183 @@ replica), like the pull signals.
 ## The storage on ClickHouse
 
 `blabber.storage.clickhouse` is Blabber's storage on the ClickHouse storage engine (`shared/clickhouse-runtime`), behind
-the same ports as the PostgreSQL one (`blabber.storage.BlabberStorage`). **No configuration selects it yet**: a server
-runs on PostgreSQL, and nothing of `Main` or `Config` names this package. It is built and verified through the ports'
-contract suites (the check `blabber-clickhouse-jvm`, "Tests" below). Its first slice made it correct; the second is
-search at a chat's size ("Search at a chat's size" below); the pull that writes its acknowledgement with others' and
-the reads in few statements are to come. The design is `docs/drafts/20261202-0055-blabber-clickhouse-design.md`.
+the same ports as the PostgreSQL one (`blabber.storage.BlabberStorage`). The server's configuration selects it
+("Selecting it"), and `Main` is the one place that names it. **It is not for production** ("What is not there yet").
+It is verified through the ports' contract suites and a suite that starts `Main` on it (the check
+`blabber-clickhouse-jvm`, "Tests" below). The storage's first slice made it correct; the second is search at a
+chat's size ("Search at a chat's size" below); the pull that writes its acknowledgement with others' and the reads in
+few statements are to come. The design is `docs/drafts/20261202-0055-blabber-clickhouse-design.md`.
+
+### Selecting it
+
+```json
+"storage": "clickhouse",
+"clickhouse": {"url": "http://127.0.0.1:8123", "database": "blabber", "user": "blabber",
+               "passwordFile": "/var/lib/blabber/credentials/clickhouse-password", "startWaitMs": 120000}
+```
+
+beside the other keys of the configuration, where a PostgreSQL deployment has `"database": {…}` and no `storage`
+(or `"storage": "postgresql"`).
+
+- `url`: the HTTP interface of the server, `http` or `https`, a host and optionally a port, nothing else.
+  `database`: a name of letters, digits and `_`, not beginning with a digit, at most 64. `user`: at most 128 characters, no control character and
+  nothing beyond U+00FF, since it travels as an HTTP header. `passwordFile`: optional (a user without a password), an
+  absolute path, read for every statement; a password that cannot be the value of an HTTP header is refused when it
+  is read, as an unreadable file is, and no line or failure holds it. `startWaitMs`: optional, 1 000 to 3 600 000,
+  120 000 without the key, as `database.limits.startWaitMs`. Nothing else: a member the section does not have is
+  refused, so that a misspelt `passwordFile` is not a server asked without its password. These are the engine's own
+  rules for an endpoint (`ponygirls.clickhouse.Endpoint`) and Haystack's members; what differs from Haystack is
+  Blabber's own: a refusal names the member (`invalid configuration: clickhouse.url`, `clickhouse.(unknown member)`,
+  `storage`), and a path is absolute, with no `$CREDENTIALS_DIRECTORY/` to expand.
+- A section that is present is validated whichever store is selected, so one file can hold both. `serve` and
+  `migrate` use the selected one only. An unknown `storage`, `"clickhouse"` without its section, PostgreSQL without
+  `database` and a section with a member missing or malformed are configuration faults (`stage=config code=config`),
+  at `check-config` too, which reaches no store.
+- `database.limits.*` is the PostgreSQL pool's and means nothing on ClickHouse. The engine's bounds are not
+  configured: they are its production values (`EngineConfig.production`: 20 s a statement, 60 s a unit, one unit
+  that may write at a time with 64 waiting, 8 units that only read at once with 64 waiting, 30 s in either queue).
+  **They are not sized for Blabber yet**: a room's waiters beyond those bounds are answered `503` (`admission-full`
+  carries no class); the admissions derived from `maxConnections` come with the pull's own slice (S2-B2).
+- **`limits.bodyBytes` and the store's record of it.** The store records with its layout the largest
+  `limits.bodyBytes` a `migrate` was given, and counts a page of messages from the larger of that record and the
+  configured limit ("What the storage is"). Raising the limit takes effect at the next start: the start's own
+  `migrate` stage, which `serve` runs before it serves as the command `migrate` does (`Main.run`), raises the record,
+  and bodies of the larger size are stored from then on. **Lowering it later bounds what is stored and does not make
+  the store's pages larger again**: the record is never lowered. What that costs is rows a page, by the weight of the
+  heaviest row in an answer (`MessageWeight`): 233 126 bytes at a limit of 8 KiB, where a page is 256 rows, and
+  7 515 817 at 1 MiB, where it is 8. A store that was once migrated with 1 MiB reads its messages 8 a statement for
+  good, also for bodies of a few bytes: a history of 100 messages is 13 ranges where it was one (counted from the
+  page, not measured). `ClickHouseMainSuite` holds both starts through `Main`: a start under 1 MiB on a store laid
+  out under 8 192 raises the record and stores ten bodies of 1 MiB, more than one answer of the store holds; a start
+  under 8 192 again leaves the record, and a history, a pull and the room list answer them.
+- **What a deployment provides.** One self-hosted, non-replicated ClickHouse server reachable at its HTTP interface,
+  a user that may create tables and read and write in the database, and **the database itself**: the engine makes
+  tables, never a database, and a start against a server without it ends at once (`code=clickhouse-81`). **One
+  `serve` for a database, on either store** (owner decision Q293): `check-config` at any time and `migrate` beside it
+  are allowed; nothing in the store refuses a second `serve`, which would lose units to the first
+  (`conflict-with-writer`) and wake none of its pulls or sockets.
+- **By hand only.** The Home Manager module has no option for it and the native executable is not checked on it (the
+  module and the native lanes are another slice, S2-B6); no tool carries a PostgreSQL store over (S2-BM), and there
+  is no production store of Blabber to carry (owner decision Q311).
+
+**A start** has the stages it has on PostgreSQL, each with the same meaning, and prints the same lines; the codes
+are this store's. `Main`'s `StartFailure.Known` takes the engine's names from `ClickHouseStart.known`.
+
+| Stage | On ClickHouse | Ends a start with |
+|---|---|---|
+| `config`, `web-root` | as for PostgreSQL | `code=config` |
+| `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `blabber database-wait code=<code>` once and `blabber database-wait ready seconds=<n>` after a wait | at the bound `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure message="database-wait-timeout"` (the code is what the last attempt met). At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-194` a password the server refuses, `clickhouse-81` no such database (both held by `ClickHouseMainSuite`), `clickhouse-516` a user the server does not know (the engine's README). At once too, `code=credential-file error=RuntimeFailure`: the password file cannot be read |
+| `database` | the process's one engine is made (`ClickHouseEngine.resource(EngineConfig.production(endpoint))`); it sends nothing before its first statement | |
+| `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout of the chat kinds (its number, the size of a bucket, 1 024, and the store's record of the largest `limits.bodyBytes`, raised where this configuration's is larger), the layout of the account kinds, the index's. A second `migrate` writes nothing | `blabber failure stage=migrate code=config error=ConfigFault message="unknown database migration"` for chat rows of another layout, `… message="the account rows are of another layout"` and `… message="the index is of another layout"` for those two (all three held by `ClickHouseMainSuite`); `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
+| `accounts` | the installation of the declared directory with the record of declared ids, one unit | the engine's codes; a refused declaration as on PostgreSQL |
+| `projection` | `reproject`: every retained message through the index, before the server binds (the cost is below) | the engine's codes |
+| `wiring`, `bind` | as for PostgreSQL | |
+| `serve` | as for PostgreSQL, and the process ends by itself when the engine raises its fault (`ClickHouseEngine.faulted`: its log contradicts itself, or it cannot tell what became of a unit whose block it sent), after which every unit fails | `blabber failure stage=serve code=store-fault error=ClickHouseFailure message="store-fault"`, exit 1; the supervisor starts the service again |
+
+So `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure
+message="database-wait-timeout"` is this store's `… code=jdbc-08001 error=JdbcFailure message="database-wait-timeout"`.
+No line carries the URL, a name, a password or a text of the server. Account rows and an index of another layout are
+refused by the shared adapters with failures of their own (`AccountFailure`, `RetrievalError`), which this start
+names on the ClickHouse branch alone, as Haystack's start names them `code=config`; before, they ended
+`code=internal … message="unexpected failure"`. Every other failure of the account library or of the index at a
+start still ends so, on either store: naming those changes a line of PostgreSQL's start, which is the owner's.
+
+**While the ClickHouse server is away, and after it is back** (each sentence held by `ClickHouseMainSuite`, which
+kills and starts the suites' server under a serving process, unless it says otherwise):
+
+- A request that needs a credential is answered `503` `unavailable` (the case: a history and a post of a configured
+  token), and the request log says `blabber failure route=<route> error=ClickHouseFailure`. The answer carries
+  `Retry-After: 5`, the account protocol's wait (read in `Http.scala` and seen in the diagnosis, not asserted).
+  Read from `Http.dispatch`, not shown: `GET /api/v1/health` and `GET /api/versions` reach neither the accounts nor
+  the store and answer as always, so **`health` does not tell that the store is away**; and a refusal that precedes
+  the credential (a version mismatch, an unknown operation) is not `503` either.
+- The next reload of the accounts (every `authReloadMs`) meets the store away and is published as refused: the
+  server says once `blabber: accounts: configuration reload refused: ClickHouseFailure`, however many reloads
+  follow, and until a reload succeeds every account decision fails closed, so requests that need a credential stay
+  `503`.
+- **The process needs no restart.** Once the server answers again the next reload is applied (`blabber: accounts:
+  configuration reload applied`, once) and the same process serves again: a history holds what was stored before.
+- **The first write after the server's return is answered `503` once more and writes nothing** (the engine's writer
+  was registered with the server that died, and registers again); the same request sent again is stored, under the
+  next sequence and not as a replay. The case shows it for a post. A pull is a unit that may write on this store, so
+  a pull's acknowledgement can be that first write (read from the code, not shown).
+- **A connection does not survive an answer that came before the request's body was read.** While the reload is
+  refused a request is answered before its body arrives, and the listener then closes the connection although the
+  answer says `Connection: keep-alive`: a client that sends its next request on it at once meets a closed
+  connection and has to connect again. Seen with a raw socket that sends its headers first
+  (`followup-1/a4-diagnosis-split.log` in the slice's evidence); no case asserts it, and the suite's requests travel
+  on connections of their own from the kill on. Where the body arrives with the headers the connection stays open.
+  Nothing of this is the store's: by the listener's rule for an unread body it would hold for every refusal at
+  admission, on PostgreSQL too (inferred, not run).
+- What the engine's own fault does is the row `serve` above: that process ends, by itself.
+
+**What is not there yet: not for production.**
+
+- **The engine does not collect** (X1): every pull, post and read mark leaves row versions that every later read of
+  the room pays for ("Nothing that is replaced or deleted is collected yet" below), and the text of an expired
+  message stays in the table's files.
+- **The keys of one ClickHouse server are not isolated from each other** (`nix/clickhouse/README.md`): a database of
+  Blabber on a server that other services share is readable by whoever holds another key of that server, and a cold
+  copy of that server's state holds every message past its retention.
+- **The pull and the reads are as the storage's first slice left them.** A pull is a unit that may write and waits
+  in the one queue (S2-B2: the pull at a snapshot, its acknowledgements in steps, the readers' and writers'
+  admissions). The room list and the members' read are a statement a room, and a search page reads each of its hits
+  (S2-B4). Search at a chat's size is built ("Search at a chat's size" below: a start that costs what changed, the
+  scope hint, a retention part of 256 messages, semantic and hybrid search in a suite), with what it leaves: a
+  start is two units a room and a staged `INSERT` for each message it projects, and a member of 512 rooms waits six
+  seconds for a search.
+- **The module, the native executable and a migration** are other slices ("By hand only" above). The Scala lane
+  shows `Main` on this store in a JVM; nothing shows the native image on it.
+
+**Measured at a start, and what the accounts' reload costs** (the server as `Main` runs it in a JVM, from a
+configuration that selects ClickHouse, on a server of the suites' build on this host, 128 cores, shared; the 1-minute
+load is given with each figure; each start once or twice, the stages timed inside the process).
+
+| Stage | A database that holds nothing (load 61 to 113) | A store with 2 000 messages in 4 rooms, nothing to project (load 95 to 104) |
+|---|---|---|
+| the JVM before the first stage | 0.7 to 0.9 s | 0.9 s |
+| `config`, `web-root` | 0.3 to 0.4 s, 7 ms | 0.4 s, 8 ms |
+| `database-wait` | 0.24 to 0.32 s | 0.30 s |
+| `database` | 0.05 to 0.08 s | 0.07 s |
+| `migrate` | 0.19 to 0.25 s where it lays the store out, 0.11 to 0.12 s where it finds it laid out | 0.18 to 0.20 s |
+| `accounts` | 0.25 to 0.34 s (the first installation on a store; a later one was measured on the store with messages only) | 0.15 s |
+| `wiring` before the projection | 0.4 to 0.5 s | 0.6 to 0.7 s |
+| `projection` | 0.07 to 0.10 s | **24.5 and 25.8 s: 12 to 13 ms a message** |
+| `bind` to `ready` | 0.4 to 0.5 s | 0.4 to 0.5 s |
+| **`ready`, from the start of the process** | **3.0 to 3.9 s** | **28.1 and 29.3 s** |
+
+- **A start costs what the store holds, at every start.** When this table was taken the projection asked the index
+  for each retained message whether it was projected (the index's `put`, a point read where nothing changed): by its
+  figure 100 000 messages were about 20 minutes before the server binds, on every start. Since the search slice a
+  start asks the index a batch at a time and writes what changed alone: 149 s for 100 000 messages in 1 024 rooms
+  where nothing changed, most of it the two units a room ("Search at a chat's size" below). The table's `projection`
+  row is of the earlier code and was not taken again.
+  The same 2 000 messages were stored through `POST /api/v1/post` one after another in 260 s: 130 ms a post, 7.7 a
+  second (load 62 to 92).
+- **The accounts' reload** (every `authReloadMs`; the design's Q-B6) is a unit in the queue of the units that write,
+  also when the configuration is unchanged and it writes nothing. Timed around the whole reload, of which reading
+  the configuration and its credential files is 1.5 to 3.7 ms: 43.5 to 46.3 ms at the median on an idle server (28
+  and 38 reloads; the least 35 ms, the most 70 ms; the same on a store without messages and with 2 000; load 62 to
+  95). At the example's `authReloadMs` of 1 000 that is **4.2 to 4.4 % of the writers' queue** (the design had
+  estimated 3 %); at the least value the configuration admits, 100 ms, it would be 30 %. Beside posts that follow
+  one another a reload takes 100 ms at the median (235 reloads), because it waits behind the post in the queue.
+  Nothing was changed: the period and its default are as on PostgreSQL.
+- **A search of a member of 512 rooms**, the most a search covers (`SearchService.MaxRooms`): the shared index
+  measured about two seconds for it at 100 000 sources in 1 024 rooms, with and without the scope hint (2 008 and
+  2 115 ms, lexical, without an embedding profile and without account control, load 22 to 64:
+  `shared/retrieval-clickhouse/README.md`, "An index with a source for each message of a chat"), against 76 to
+  161 ms for a member of 3 rooms. **Measured since through the service on Blabber's index, which is
+  account-controlled: 6.05 s with the hint and 6.22 s without, of which the index's statement is 5.2 and 5.5 s**
+  (100 000 messages in 1 024 rooms, load 32 to 40; "Search at a chat's size" below, where a member of 3 rooms is
+  0.57 s). A search has no deadline of its own in the server: what bounds it is the store's bound of a statement and
+  of a unit, 20 s and 60 s on this store (`database.limits.statementTimeoutMs` on PostgreSQL, 30 s in the example),
+  and a page is read at most three times (`SearchService.Attempts`). The sentence that **the bound of 512 rooms and
+  those deadlines stand as they are on this store at that size** was written at two seconds; at six the statement
+  and the unit of one read of a page are still within both bounds, and neither was changed. Whether six seconds for
+  such a search is to stand is not decided here. What is not known is the same search with an embedding profile, and
+  at more sources than 100 000.
+
+### What the storage is
 
 **One engine, three adapters.** The chat rows (kinds `blabber.*`), the shared account adapter (`account.*`) and the
 shared retrieval adapter (`retrieval.*`, with its staged tables) share one database's `control` table. A unit of work
@@ -796,7 +971,9 @@ counted nothing else; its ten rows of such bodies were 70 MiB.
   1 MiB holds heavy rows; when the limit is lowered, the next start goes on reading them in pages of 8, where the
   lowered limit alone would count a larger page (105 rows at 64 KiB) and every read of those rows would fail.
   `migrate` raises the record where the configuration's limit is larger, in its unit, and writes nothing where it is
-  not; nothing lowers it, and no start is refused for a limit that was lowered. A process whose limit is above the
+  not; nothing lowers it, and no start is refused for a limit that was lowered. A `migrate` beside a serving process
+  may raise the record under it; the serving process keeps the page it counted, which stays sufficient because it
+  stores no body above its own limit and one process serves a database (owner decision Q293). A process whose limit is above the
   record and which has not migrated is refused where it first needs the layout (`the store's record of
   limits.bodyBytes is N, below this configuration's: migrate it first`), as a process on a store without a layout
   is. The two other limits are not recorded: they are not counted from the configuration.
@@ -891,7 +1068,9 @@ pulls leave are read by every read of a room's participants.
   be measured again after the slice that reads in few statements (S2-B4), and the bound brought back to the leg's
   five minutes if the case then fits.** 1 001 posts one after another with two room lists and a read mark ("unread
   counts stop at 1000") take 116 to 141 s at loads of 53 to 140, where the design had counted 75 to 95 s. No other
-  case is above 91 s. The lane as a whole is 13 to 17 minutes for 13 suites.
+  case is above 91 s. The lane as a whole is 13 to 17 minutes for those 13 suites;
+  `ClickHouseMainSuite`, the fourteenth, adds a minute and a half (eight cases, 98 s at loads of 46 to 68; its
+  case of the record's three starts, with ten bodies of 1 MiB in and out through HTTP, 31 s of them).
 
   | The accounts' route table, where run | The fixture's read of the account rows | Load of the host | Seconds |
   |---|---|---|---|
@@ -1053,8 +1232,9 @@ the most the configuration admits), plus what the pass takes to reach its room (
 the store ends. **A message whose job is unfinished when it expires** (posted while the worker was behind or the
 endpoint was down, or parked by its owner's preference) **keeps its row of the worker's queue (`retrieval.due`) for
 that long**: the worker never claims it, and a start's projection changes no job. While the row is there, every poll
-of the worker reads the queue's history from it on (the shared adapter's figures: 213 ms a poll with one such job
-queued before 100 000 others were finished, 36 ms without one). **What frees it is the retention part**: `purgeAll`
+of the worker reads the queue's history from it on (the shared adapter's figures: 191 ms a poll with one such job
+queued before 100 000 others were finished, 34 ms without one; a claim's unit 329 ms against 97). The poll is the
+store's own claim and holds the writers' queue for none of that; a claim's unit does. **What frees it is the retention part**: `purgeAll`
 deletes the job's row and its row of the queue with the source, the accepted vectors and the publication
 (`ClickHouseSearchSuite`). An owner's preference parks and frees a job without a write of the index: the claim reads
 the preference rows that the account adapter writes for Blabber beside the queue, at each claim.
@@ -1163,7 +1343,8 @@ storage composition (`storage.BlabberStorage`, "Behaviour of the server").
   Blabber's declared ids, the reconciliation, one transaction), then every `authReloadMs` reads the configuration file
   again (after its symbolic links it must be a regular file, opened without following a link and read to a bound: a
   FIFO or a device in its place is refused without being opened, so it cannot hold the reload): `reloaded(load, publish)` installs, publishes the result, then tells. A refused reload publishes its failure:
-  every request is `unavailable` (503) until the file is repaired; the log has one line when the outcome changes. Every
+  every request that needs a credential is `unavailable` (503) until the file is repaired (`health` and `versions`
+  reach no account and answer as always); the log has one line when the outcome changes. Every
   caller is judged against the published configuration.
 - **A declared id names one principal** (design 4.3): installing a configuration is refused, with a named error and
   nothing written, when it declares an id that `declared_ids` records as removed, or an id new to the table that owns
@@ -1209,7 +1390,18 @@ nix build .#checks.x86_64-linux.blabber-clickhouse-jvm
 `ClickHouseSuites` of the server's build (`blabberServer/ClickHouseSuites/testFull`: the classes of the test sources
 whose names hold `ClickHouse`, which run in no other configuration) under `nix/tests/with-owned-clickhouse.py`, which
 starts a ClickHouse server of the pinned build on loopback ports with its data in a private directory and stops it
-afterwards; the check `blabber-clickhouse-jvm` is that lane in the sandbox. Inner loop on the host:
+afterwards; the check `blabber-clickhouse-jvm` is that lane in the sandbox. `ClickHouseMainSuite` is in it: `Main` in
+a child JVM, as deployed, from a configuration that selects ClickHouse and has no `database` section, on a database of
+the case's own (`serve` on a database that holds nothing and on the store it left, with an attach, a post and a
+history through HTTP; `check-config` and `migrate` as commands; the engine's fault under a serving process; the
+server killed under a serving process and started again; a server that does not answer within
+`clickhouse.startWaitMs`, with a `database` section beside that is not asked; a refused password and a database the
+server does not have; chat rows, account rows and an index of another layout). The selector's and the section's
+cases, which need no server, are `ConfigSuite`'s (the PostgreSQL lane), with the reverse isolation: a start on
+PostgreSQL asks nothing of a `clickhouse` section beside it, held where the database is away (`ConfigSuite`, without a
+server) and where it answers (`PostgresMainSuite`: `Main` in a child JVM on the lane's own database, `migrate` and
+`serve` to its ready line, with the section at an address where the case listens). `ClickHouseMainSuite` also holds
+the store's record of the largest body over three starts ("Selecting it"). Inner loop on the host:
 
 ```bash
 nix develop .#backend --command bash blabber/scripts/test-clickhouse.sh

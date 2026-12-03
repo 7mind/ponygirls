@@ -1,11 +1,15 @@
 package ponygirls.retrieval.clickhouse
 
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import java.time.Instant
-import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import ponygirls.auth.{IndexingChoice, IndexingPolicy}
-import ponygirls.clickhouse.{Columns, Engines, OwnedServer, Parameter, Record, Row, SnapshotQuery, SnapshotTable, TestDatabase, Wire, WireAnswer, WireRequest}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, OwnedServer, Parameter, Record, Row, SnapshotQuery, SnapshotTable, TestDatabase, Wire, WireAnswer, WireRequest}
 import ponygirls.retrieval.*
+import scala.concurrent.Await
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.Random
 
@@ -31,6 +35,11 @@ import scala.util.Random
   * Arguments: the sources, the rounds of each measurement, and optionally a backlog: so many jobs more, queued and
   * due, of sources without chunks, beside which a claim is measured again, as while a namespace is embedded for the
   * first time.
+  *
+  * The polls and the claims of the first two sections are made in a unit of work of the caller
+  * (`store.unit(_.claim)`), as a worker polled when their figures were taken: the time of such a unit is how long it
+  * holds the writers' queue. A worker's poll is the store's own claim since (`RetrievalStore.claim`), which the
+  * third section measures beside it ([[call]]).
   */
 object MeasureQueue {
   private val profile = RetrievalProfile(EmbeddingSpace("measured", "immutable-v1", 768, false, "", "", "cosine"), "measured-v1")
@@ -44,8 +53,10 @@ object MeasureQueue {
     def send(request: WireRequest): WireAnswer = { val answer = inner.send(request); seen.add(request -> answer.summary); answer }
     def size: Int = seen.size
     /** Of the statements since `from`: how many, and the rows the server read for them. */
-    def since(from: Int): (Int, Long) = {
-      val sent = seen.asScala.toList.drop(from)
+    def since(from: Int): (Int, Long) = between(from, seen.size)
+    /** The same of the statements from `from` until `until`. */
+    def between(from: Int, until: Int): (Int, Long) = {
+      val sent = seen.asScala.toList.slice(from, until)
       (sent.size, sent.flatMap(_._2).flatMap(summary => io.circe.parser.parse(summary).toOption.flatMap(_.hcursor.get[String]("read_rows").toOption).flatMap(_.toLongOption)).sum)
     }
   }
@@ -82,7 +93,179 @@ object MeasureQueue {
         record.texts("source_terms"), record.texts("source_owners")))))
   }
 
-  def main(args: Array[String]): Unit = if (args.headOption.contains("pinned")) pinned(args(1).toInt, args(2).toInt) else units(args)
+  /** What the second and the third section write and measure in the queues of one database: histories of finished
+    * sources, jobs that cannot be claimed, and timed polls and claims. */
+  private final class Queues(engine: ClickHouseEngine, wire: Observed, rounds: Int, random: Random) {
+    val past = Moment.code(EpochSeconds(BigDecimal(1000)))
+    val terms = Vector(SourceRow.principal("r:measured"))
+    def ids(room: String, count: Int): Vector[String] = Vector.tabulate(count)(n => f"$room${n / 1000}%04d:${n % 1000}%06d")
+    /** Jobs that are queued and cannot be claimed while `source` is as it is: for each id the source's row, its job's and the job's row of the queue. */
+    def stuck(index: ClickHouseRetrieval, named: Seq[String], source: SourceRow): Unit = named.grouped(Batch).foreach { group =>
+      engine.write { view =>
+        group.foreach { id =>
+          val key = index.statements.key(Names.base64(id))
+          val job = JobRow.queued(s"job-$id", s"run-$id", source.epoch, profile.id).copy(queue = Some(view.head))
+          view.put(source.row(key))
+          view.put(job.row(key))
+          view.put(DueRow.of(job, source).get.row(index.statements.queued(profile.id, view.head, Names.base64(id))))
+        }
+      }.unsafeRunSync()
+    }
+    /** Sources that were embedded: the rows and the versions a projection, a claim, an acceptance and a publication leave, in a unit for each step. */
+    def finished(index: ClickHouseRetrieval, named: Seq[String], owners: Vector[String]): Unit = named.grouped(Batch).foreach { group =>
+      def key(id: String): String = index.statements.key(Names.base64(id))
+      def job(id: String): JobRow = JobRow.queued(s"job-$id", s"run-$id", 1L, profile.id)
+      val head = engine.write { view =>
+        group.foreach { id =>
+          val staged = Some(Staged(s"stage-$id", 1))
+          val source = SourceRow("version-1", "digest", profile.id, 1L, "generation", eligible = true, archived = false, "", owners, parked = false, terms, staged, staged)
+          val queued = job(id).copy(queue = Some(view.head))
+          view.put(source.row(key(id)))
+          view.put(queued.row(key(id)))
+          view.put(DueRow.of(queued, source).get.row(index.statements.queued(profile.id, view.head, Names.base64(id))))
+        }
+        view.head
+      }.unsafeRunSync()
+      engine.write { view =>
+        group.foreach { id =>
+          val running = job(id).copy(queue = Some(head), state = JobState.Running, attempts = 1, fence = 1L, preference = Some(0L), lease = Some(view.stamp + 30000L))
+          view.put(running.row(key(id)))
+          view.put(DueRow(running.state, running.instant, 0L, "", owners).row(index.statements.queued(profile.id, head, Names.base64(id))))
+        }
+      }.unsafeRunSync()
+      engine.write { view =>
+        group.foreach { id =>
+          view.put(AcceptedRow(s"vectors-$id", Vector(0 -> ("d" * 64))).row(s"${key(id)}/job-$id/vectors-$id"))
+          view.put(PublicationRow(s"publication-$id", "version-1", profile.id, profile.space.id, owners, Some(Staged(s"stage-$id", 1)), Vector(s"vectors-$id")).row(key(id)))
+          view.put(job(id).copy(state = JobState.Complete, attempts = 1, fence = 1L, preference = Some(0L)).row(key(id)))
+          view.delete(Names.Due, index.statements.queued(profile.id, head, Names.base64(id)))
+        }
+      }.unsafeRunSync()
+    }
+    def expired(owners: Vector[String]): SourceRow =
+      SourceRow("version-1", "digest", profile.id, 1L, "generation", eligible = true, archived = false, past, owners, parked = false, terms, None, None)
+    def timed[A](unit: => A): (A, Double, Int, Long) = {
+      val (from, began) = (wire.size, System.nanoTime())
+      val result = unit
+      val elapsed = (System.nanoTime() - began) / 1e6
+      val (sent, read) = wire.since(from)
+      (result, elapsed, sent, read)
+    }
+    def report(what: String, measured: Seq[(Any, Double, Int, Long)]): Unit = {
+      val median = at(measured.map(_._2).sorted, 0.5)
+      println(f"$what%-92s ${shown(measured.map(_._2))}%-22s ${median / 5}%5.1f %% of the writers' queue at a poll each 500 ms; statements ${measured.map(_._3).distinct.sorted.mkString("/")}%-4s rows read ${measured.map(_._4).min}%d to ${measured.map(_._4).max}%d (median ${at(measured.map(_._4.toDouble).sorted, 0.5).toLong}%d); load ${load()}")
+    }
+    /** The polls of one object: the first, which reads the whole queue, and then `rounds` of them. Returns the median of the rows read. */
+    def polls(what: String, store: RetrievalStore): Long = {
+      def poll(): Unit = assert(store.unit(_.claim(30, now)).unsafeRunSync().isEmpty)
+      poll()
+      calm()
+      val measured = List.fill(rounds)(timed(poll()))
+      report(what, measured)
+      at(measured.map(_._4.toDouble).sorted, 0.5).toLong
+    }
+    def claims(what: String, store: RetrievalStore, room: String, owners: Set[String]): Unit = {
+      val text = () => List.fill(150)(f"w${random.nextInt(2000)}%04d").mkString(" ")
+      (0 until rounds).foreach { n =>
+        store.unit(_.put(SourceProjection(f"$room:new$n%04d", "version-1", List.tabulate(3)(chunk => InputChunk(s"chunk-$chunk", text(), provenance)), Vector.empty, Set("r:measured"),
+          eligible = true, archived = false, None, owners))).unsafeRunSync()
+      }
+      calm()
+      report(what, List.fill(rounds)(timed(assert(store.unit(_.claim(30, now)).unsafeRunSync().nonEmpty))))
+    }
+  }
+
+  def main(args: Array[String]): Unit =
+    if (args.headOption.contains("pinned")) pinned(args(1).toInt, args(2).toInt) else if (args.headOption.contains("call")) call(args(1).toInt, args(2).toInt) else units(args)
+
+  /** The third section (`measure-queue.sh call SOURCES ROUNDS`): the worker's poll as the store's own claim
+    * (`RetrievalStore.claim`), which looks for a due job in a unit that only reads and enters the writers' queue only
+    * for a job it found due.
+    *
+    * Two namespaces of one database, written as the second section writes its histories, each read by an index's
+    * object of its own: `sources` sources that were all finished, and nothing else; and one job that cannot be
+    * claimed (its source expired and was not purged) queued before `sources` finished sources, which keeps the bound
+    * the queue is read from at its row. In each, after the first poll of the object, `rounds` of each:
+    *  - a poll that finds nothing due in a unit of the caller, as a worker polled until the store had the call: its
+    *    time is how long it holds the writers' queue;
+    *  - the same poll by the store's own claim: its time is the look's, which reads what the unit read and is in no
+    *    queue of writers;
+    *  - the same polls while a unit that writes of another caller is held open in the engine: a unit that may write
+    *    would wait for it;
+    *  - a claim of a source of three chunks in a unit of the caller, and by the store's own claim, with the look and
+    *    the unit that writes timed apart (by the effect the store runs between the two). */
+  private def call(sources: Int, rounds: Int): Unit = {
+    val random = new Random(20261205L)
+    val db = new TestDatabase(OwnedServer.required)
+    val wire = new Observed(db.wire())
+    val (engine, release) = Engines.over(db, Engines.Units, wire).allocated.unsafeRunSync()
+    try {
+      val queues = new Queues(engine, wire, rounds, random)
+      import queues.*
+      def plain(namespace: String): ClickHouseRetrieval = new ClickHouseRetrieval(namespace, Some(profile), ClickHouseRetrieval.CandidatesPerLeg, None)
+      engine.createTables(plain("tables").tables).unsafeRunSync()
+      type Timed = (Any, Double, Int, Long)
+      def line(what: String, measured: Seq[Timed], queue: String): Unit =
+        println(f"  $what%-84s ${shown(measured.map(_._2))}%-20s $queue%-58s statements ${measured.map(_._3).distinct.sorted.mkString("/")}%-4s rows read ${measured.map(_._4).min}%d to ${measured.map(_._4).max}%d (median ${at(measured.map(_._4.toDouble).sorted, 0.5).toLong}%d); load ${load()}")
+      def share(measured: Seq[Timed]): String = f"${at(measured.map(_._2).sorted, 0.5) / 5}%.1f %% of the writers' queue at one each 500 ms"
+      val outside = "outside the writers' queue"
+      def measure(title: String, index: ClickHouseRetrieval, room: String): Unit = {
+        println(title)
+        val (mark, sentAtMark) = (new AtomicLong(), new AtomicInteger())
+        // The store as a worker has it; between the look and the unit of a claim, the instant and the statements sent so far are noted.
+        val store = index.units(engine, IO { sentAtMark.set(wire.size); mark.set(System.nanoTime()) })
+        def inUnit(): Option[WorkClaim] = store.unit(_.claim(30, now)).unsafeRunSync()
+        def byCall(): Option[WorkClaim] = store.claim(30, now).unsafeRunSync()
+        calm()
+        line("the first poll of the index's object, by the store's own claim", List(timed(assert(byCall().isEmpty))), outside)
+        calm()
+        val before = List.fill(rounds)(timed(assert(inUnit().isEmpty)))
+        line("a poll that finds nothing due, in a unit of the caller (a worker's poll until R4)", before, share(before))
+        calm()
+        line("a poll that finds nothing due, by the store's own claim (a worker's poll now)", List.fill(rounds)(timed(assert(byCall().isEmpty))), "no unit that writes: 0 % of the writers' queue")
+        // The same polls while a unit that writes of another caller holds the engine's queue of writers.
+        val (begun, released) = (new CountDownLatch(1), new CountDownLatch(1))
+        val held = engine.write { _ => val from = System.nanoTime(); begun.countDown(); released.await(120, TimeUnit.SECONDS); (System.nanoTime() - from) / 1e6 }.unsafeToFuture()
+        assert(begun.await(60, TimeUnit.SECONDS), "the unit that is held open began")
+        val during = try List.fill(rounds)(timed(assert(byCall().isEmpty))) finally released.countDown()
+        val heldFor = Await.result(held, 150.seconds)
+        line(f"the same $rounds polls while a unit that writes was held open, for $heldFor%.0f ms", during, "none waited for the unit that was held")
+        // Sources of three chunks of 150 words: half are claimed in a unit of the caller, half by the store's own claim.
+        val text = () => List.fill(150)(f"w${random.nextInt(2000)}%04d").mkString(" ")
+        (0 until 2 * rounds).foreach { n =>
+          store.unit(_.put(SourceProjection(f"$room:new$n%04d", "version-1", List.tabulate(3)(chunk => InputChunk(s"chunk-$chunk", text(), provenance)), Vector.empty, Set("r:measured"),
+            eligible = true, archived = false, None))).unsafeRunSync()
+        }
+        calm()
+        val claimed = List.fill(rounds)(timed(assert(inUnit().nonEmpty)))
+        line("a claim in a unit of the caller", claimed, share(claimed))
+        calm()
+        val parts = List.fill(rounds) {
+          val (from, began) = (wire.size, System.nanoTime())
+          assert(byCall().nonEmpty)
+          val ended = System.nanoTime()
+          val (look, unit) = (wire.between(from, sentAtMark.get), wire.since(sentAtMark.get))
+          (((), (mark.get - began) / 1e6, look._1, look._2): Timed, ((), (ended - mark.get) / 1e6, unit._1, unit._2): Timed, ((), (ended - began) / 1e6, look._1 + unit._1, look._2 + unit._2): Timed)
+        }
+        line("a claim by the store's own claim: the look and the unit together", parts.map(_._3), "")
+        line("  of it the look", parts.map(_._1), outside)
+        line("  of it the unit that writes", parts.map(_._2), share(parts.map(_._2)))
+        println(s"  the bound the index reads the queue from: head ${index.floor}; the store's head ${engine.read(_.head).unsafeRunSync()}")
+      }
+      println(s"call: $sources finished sources in each history, $rounds rounds; server ${OwnedServer.required.uri}; load ${load()}")
+      val all = ids("room", sources)
+      val finishedOnly = plain("finished")
+      finished(finishedOnly, all, Vector.empty)
+      measure(s"$sources sources finished, no unfinished job", finishedOnly, "room0000")
+      val pinnedFirst = plain("expired-first")
+      stuck(pinnedFirst, Vector("a-stuck"), expired(Vector.empty))
+      finished(pinnedFirst, all, Vector.empty)
+      measure(s"one job that cannot be claimed (its source expired), queued before $sources sources were finished", pinnedFirst, "room0000")
+    } finally {
+      release.unsafeRunSync()
+      db.close()
+    }
+  }
 
   /** The second section (`measure-queue.sh pinned SOURCES ROUNDS`): a poll that finds nothing due, and a claim, in
     * queues that hold jobs which are unfinished and cannot be claimed. Such a job's row stays in the queue, and the
@@ -110,83 +293,8 @@ object MeasureQueue {
       engine.createTables(plain("tables").tables).unsafeRunSync()
       engine.write(TestPreferences.choose(_, policy, "ann", IndexingChoice.Disable)).unsafeRunSync()
       val (ann, bob) = (Vector(Names.digest("ann")), Vector(Names.digest("bob")))
-      val past = Moment.code(EpochSeconds(BigDecimal(1000)))
-      val terms = Vector(SourceRow.principal("r:measured"))
-      def ids(room: String, count: Int): Vector[String] = Vector.tabulate(count)(n => f"$room${n / 1000}%04d:${n % 1000}%06d")
-      /** Jobs that are queued and cannot be claimed while `source` is as it is: for each id the source's row, its job's and the job's row of the queue. */
-      def stuck(index: ClickHouseRetrieval, named: Seq[String], source: SourceRow): Unit = named.grouped(Batch).foreach { group =>
-        engine.write { view =>
-          group.foreach { id =>
-            val key = index.statements.key(Names.base64(id))
-            val job = JobRow.queued(s"job-$id", s"run-$id", source.epoch, profile.id).copy(queue = Some(view.head))
-            view.put(source.row(key))
-            view.put(job.row(key))
-            view.put(DueRow.of(job, source).get.row(index.statements.queued(profile.id, view.head, Names.base64(id))))
-          }
-        }.unsafeRunSync()
-      }
-      /** Sources that were embedded: the rows and the versions a projection, a claim, an acceptance and a publication leave, in a unit for each step. */
-      def finished(index: ClickHouseRetrieval, named: Seq[String], owners: Vector[String]): Unit = named.grouped(Batch).foreach { group =>
-        def key(id: String): String = index.statements.key(Names.base64(id))
-        def job(id: String): JobRow = JobRow.queued(s"job-$id", s"run-$id", 1L, profile.id)
-        val head = engine.write { view =>
-          group.foreach { id =>
-            val staged = Some(Staged(s"stage-$id", 1))
-            val source = SourceRow("version-1", "digest", profile.id, 1L, "generation", eligible = true, archived = false, "", owners, parked = false, terms, staged, staged)
-            val queued = job(id).copy(queue = Some(view.head))
-            view.put(source.row(key(id)))
-            view.put(queued.row(key(id)))
-            view.put(DueRow.of(queued, source).get.row(index.statements.queued(profile.id, view.head, Names.base64(id))))
-          }
-          view.head
-        }.unsafeRunSync()
-        engine.write { view =>
-          group.foreach { id =>
-            val running = job(id).copy(queue = Some(head), state = JobState.Running, attempts = 1, fence = 1L, preference = Some(0L), lease = Some(view.stamp + 30000L))
-            view.put(running.row(key(id)))
-            view.put(DueRow(running.state, running.instant, 0L, "", owners).row(index.statements.queued(profile.id, head, Names.base64(id))))
-          }
-        }.unsafeRunSync()
-        engine.write { view =>
-          group.foreach { id =>
-            view.put(AcceptedRow(s"vectors-$id", Vector(0 -> ("d" * 64))).row(s"${key(id)}/job-$id/vectors-$id"))
-            view.put(PublicationRow(s"publication-$id", "version-1", profile.id, profile.space.id, owners, Some(Staged(s"stage-$id", 1)), Vector(s"vectors-$id")).row(key(id)))
-            view.put(job(id).copy(state = JobState.Complete, attempts = 1, fence = 1L, preference = Some(0L)).row(key(id)))
-            view.delete(Names.Due, index.statements.queued(profile.id, head, Names.base64(id)))
-          }
-        }.unsafeRunSync()
-      }
-      def expired(owners: Vector[String]): SourceRow =
-        SourceRow("version-1", "digest", profile.id, 1L, "generation", eligible = true, archived = false, past, owners, parked = false, terms, None, None)
-      def timed[A](unit: => A): (A, Double, Int, Long) = {
-        val (from, began) = (wire.size, System.nanoTime())
-        val result = unit
-        val elapsed = (System.nanoTime() - began) / 1e6
-        val (sent, read) = wire.since(from)
-        (result, elapsed, sent, read)
-      }
-      def report(what: String, measured: Seq[(Any, Double, Int, Long)]): Unit = {
-        val median = at(measured.map(_._2).sorted, 0.5)
-        println(f"$what%-92s ${shown(measured.map(_._2))}%-22s ${median / 5}%5.1f %% of the writers' queue at a poll each 500 ms; statements ${measured.map(_._3).distinct.sorted.mkString("/")}%-4s rows read ${measured.map(_._4).min}%d to ${measured.map(_._4).max}%d (median ${at(measured.map(_._4.toDouble).sorted, 0.5).toLong}%d); load ${load()}")
-      }
-      /** The polls of one object: the first, which reads the whole queue, and then `rounds` of them. Returns the median of the rows read. */
-      def polls(what: String, store: RetrievalStore): Long = {
-        def poll(): Unit = assert(store.unit(_.claim(30, now)).unsafeRunSync().isEmpty)
-        poll()
-        calm()
-        val measured = List.fill(rounds)(timed(poll()))
-        report(what, measured)
-        at(measured.map(_._4.toDouble).sorted, 0.5).toLong
-      }
-      def claims(what: String, store: RetrievalStore, room: String, owners: Set[String]): Unit = {
-        val text = () => List.fill(150)(f"w${random.nextInt(2000)}%04d").mkString(" ")
-        (0 until rounds).foreach { n =>
-          store.unit(_.put(SourceProjection(f"$room:new$n%04d", "version-1", List.tabulate(3)(chunk => InputChunk(s"chunk-$chunk", text(), provenance)), Vector.empty, Set("r:measured"),
-            eligible = true, archived = false, None, owners))).unsafeRunSync()
-        }
-        calm()
-        report(what, List.fill(rounds)(timed(assert(store.unit(_.claim(30, now)).unsafeRunSync().nonEmpty))))
-      }
+      val queues = new Queues(engine, wire, rounds, random)
+      import queues.*
       println(s"pinned: $sources finished sources in each history, $rounds rounds; server ${OwnedServer.required.uri}; load ${load()}")
 
       val one = plain("expired-first")

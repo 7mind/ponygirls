@@ -4,7 +4,7 @@ import cats.effect.{IO,Resource}
 import java.time.Instant
 import manure.storage.RootLease
 import ponygirls.auth.{AccountEffects,AccountRules,IndexingPolicy,IndexingPreference,IndexingService,MemoryAccountRows}
-import ponygirls.retrieval.{CandidatePolicy,IndexingAllowance,MemoryRetrieval,RetrievalReads,RetrievalStore,RetrievalUnit}
+import ponygirls.retrieval.{CandidatePolicy,IndexingAllowance,MemoryRetrieval,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
 
 /** Manure's own rows. The account rows are not among them: they are the account library's in-memory rows
   * (`MemoryAccountRows`), which the store holds beside these and keeps or undoes with each unit. */
@@ -121,6 +121,7 @@ final class MemoryMetadata(store: MemoryStore,root: RootLease,config: Config) ex
       val controlsIndexing: Boolean = true
       def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(MemoryMetadata.this.unit(tx => work(tx.index)))
       def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(MemoryMetadata.this.unit(tx => work(tx.index)))
+      def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds,now))
       def failureCode(error: Throwable): Option[String] = None
     def reproject(): IO[Unit] = IO.blocking(unit(tx => tx.stored.foreach(projection.backfill(tx,_))))
 object MemoryMetadata:

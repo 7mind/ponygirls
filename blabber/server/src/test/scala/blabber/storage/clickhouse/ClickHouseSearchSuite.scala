@@ -418,7 +418,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
     }
   }
 
-  test("the worker embeds a message through the storage's index in three units of the engine that write, a claim, an acceptance and a publication, each one block, with two units between that only read; a poll that finds nothing due is one unit that reads and puts nothing; the message counts as pending until it is published and is found by meaning afterwards, and the endpoint received its text once") {
+  test("the worker embeds a message through the storage's index in three units of the engine that write, a claim, an acceptance and a publication, each one block, with units that only read before and between them; a poll that finds nothing due is one unit that reads and puts nothing; the message counts as pending until it is published and is found by meaning afterwards, and the endpoint received its text once") {
     run(embedded(IndexingPolicy.defaults)(e => for {
       _ <- e.world.attach(Alice, "pi:a1", "api")
       _ <- e.world.post(Alice, "pi:a1", "harbour kestrel in the room")
@@ -428,9 +428,10 @@ final class ClickHouseSearchSuite extends ChatSuite {
       published <- (answers(e.world, Alice, Common), held(e.engine)).tupled
       _ = assertEquals((worked, idle), (true, false))
       _ = assertEquals(queued, (Vector.fill(2)((Set.empty[Int], 0L, 1L)), Map("source" -> 1, "job" -> 1, "due" -> 1, "accepted" -> 0, "publication" -> 0)))
-      // Whether a unit committed a block, and whether it staged rows: the claim; two units that only read (what the
-      // job has accepted, and its chunks); the acceptance, which stages the vectors; the publication.
-      _ = assertEquals(units(embedding).map(unit => (unit.count(_ == "block"), unit.count(_ == "index: staged insert"))), List((1, 0), (0, 0), (0, 0), (1, 1), (1, 0)), units(embedding).toString)
+      // Whether a unit committed a block, and whether it staged rows: the look for a job that is due, which only
+      // reads (the poll is the store's own claim); the claim; two units that only read (what the job has accepted,
+      // and its chunks); the acceptance, which stages the vectors; the publication.
+      _ = assertEquals(units(embedding).map(unit => (unit.count(_ == "block"), unit.count(_ == "index: staged insert"))), List((0, 0), (1, 0), (0, 0), (0, 0), (1, 1), (1, 0)), units(embedding).toString)
       _ = assertEquals(units(poll).map(unit => (unit.size, unit.count(_ == "block"))), List((2, 0)), units(poll).toString)
       _ = assertEquals(published, (Vector.fill(2)((Set(1), 1L, 0L)), Map("source" -> 1, "job" -> 1, "due" -> 0, "accepted" -> 1, "publication" -> 1)))
       _ = assertEquals(e.embedding.sent, Vector("harbour kestrel in the room"))
