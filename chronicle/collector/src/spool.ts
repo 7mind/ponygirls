@@ -177,15 +177,26 @@ function secureFile(path: string): void {
   closeSync(fd); rejectSymlinks(path); chmodSync(path, 0o600);
 }
 const SPOOL_FILE = 'spool.sqlite';
+/** How long a statement of the spool waits for a lock that another connection holds before it gives up: a control
+ * command or the daemon waits for a short transaction of another process instead of failing. */
+const SPOOL_BUSY_TIMEOUT_MS = 10_000;
+/** SQLite's result code for a database that another connection keeps locked; an extended result code holds it in its low byte. */
+const SQLITE_BUSY = 5;
+/** Whether `error` is SQLite giving up on a statement of the spool after that wait. node:sqlite throws a failure of
+ * SQLite as an Error with `code` ERR_SQLITE_ERROR and SQLite's extended result code in `errcode`; the storage lets it
+ * through as it is. */
+export const spoolBusy = (error: unknown): boolean => error instanceof Error && 'code' in error && error.code === 'ERR_SQLITE_ERROR'
+  && 'errcode' in error && typeof error.errcode === 'number' && (error.errcode & 0xff) === SQLITE_BUSY;
 export class SqliteStorage implements Storage {
   private readonly db: DatabaseSync;
-  /** `create` makes and secures the directory, database and table when absent; `read-only` opens an existing database and changes nothing. */
-  constructor(directory: string, access: 'create' | 'read-only' = 'create') {
+  /** `create` makes and secures the directory, database and table when absent; `read-only` opens an existing database and changes nothing.
+   * `busyTimeoutMs` is the wait of its statements for another connection's lock: the commands give none, a test may give a short one. */
+  constructor(directory: string, access: 'create' | 'read-only' = 'create', busyTimeoutMs: number = SPOOL_BUSY_TIMEOUT_MS) {
     const path = join(directory, SPOOL_FILE);
-    if (access === 'read-only') { rejectSymlinks(path); this.db = new DatabaseSync(path, { readOnly: true }); this.db.exec('PRAGMA busy_timeout=1000;'); return; }
+    if (access === 'read-only') { rejectSymlinks(path); this.db = new DatabaseSync(path, { readOnly: true }); this.db.exec(`PRAGMA busy_timeout=${busyTimeoutMs};`); return; }
     secureDirectory(directory);
     secureFile(path); this.db = new DatabaseSync(path);
-    this.db.exec('PRAGMA busy_timeout=1000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS kv (bucket TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(bucket,key));');
+    this.db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS kv (bucket TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(bucket,key));`);
   }
   initialized(): boolean { return this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv'").get() !== undefined; }
   get<T>(bucket: string, key: string): T | undefined {
@@ -491,7 +502,8 @@ class DurableSpool implements Spool {
   close(): void { this.storage.close(); }
 }
 export class MemorySpool extends DurableSpool { constructor() { super(new InMemoryStorage()); } }
-export class SqliteSpool extends DurableSpool { constructor(directory: string) { super(new SqliteStorage(directory)); } }
+/** `busyTimeoutMs` as for `SqliteStorage`. */
+export class SqliteSpool extends DurableSpool { constructor(directory: string, busyTimeoutMs?: number) { super(new SqliteStorage(directory, 'create', busyTimeoutMs)); } }
 /** The spool in `directory` opened read-only: nothing is created, initialised or chmod-ed and writes fail; null when there is no initialised spool. */
 export function readOnlySpool(directory: string): Spool | null {
   if (!existsSync(join(directory, SPOOL_FILE))) return null;
