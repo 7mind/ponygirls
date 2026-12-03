@@ -75,6 +75,30 @@ class RetrievalCoreTest extends munit.FunSuite {
     assertEquals(IdPrefixes.of(Set("a","b")).hashCode,IdPrefixes.of(Set("b","a")).hashCode)
     assertNotEquals(IdPrefixes.one("a"),IdPrefixes.one("b"))
   }
+  test("BA: a source id has at most 8 192 bytes of UTF-8, counted in bytes and not in characters, and so has an id prefix of a query: one byte more is invalid, whatever the number of its characters") {
+    import java.nio.charset.StandardCharsets.UTF_8
+    assertEquals(RetrievalChecks.MaxSourceIdBytes,8192)
+    /** Some("invalid") for a refused id, None for one that passes. */
+    def refusal(id: String): Option[String] = try { RetrievalChecks.sourceId(id); None } catch { case e: RetrievalError => Some(e.code) }
+    // Exactly the bound, in characters of one, two, three and four bytes (the last are two UTF-16 units each).
+    val longest=List("a"*8192,"я"*4096,"€"*2730+"ab","😀"*2048)
+    assertEquals(longest.map(id => (id.getBytes(UTF_8).length,id.length)),List((8192,8192),(8192,4096),(8192,2732),(8192,4096)))
+    // One byte more: the second has a third of the bound's characters, and is refused as the first is.
+    val beyond=List("a"*8193,"€"*2731,"я"*4096+"a","😀"*2048+"a","€"*8192,"a"*1000000)
+    assertEquals(beyond.take(4).map(id => (id.getBytes(UTF_8).length,id.length)),List((8193,8193),(8193,2731),(8193,4097),(8193,4097)))
+    (longest++List("","a","room-1/7")).foreach(id => assertEquals((refusal(id),RetrievalChecks.idWithinBound(id)),(None,true),id.take(8)))
+    beyond.foreach(id => assertEquals((refusal(id),RetrievalChecks.idWithinBound(id)),(Some("invalid"),false),id.take(8)))
+    // A prefix of exactly the bound begins the one id that is equal to it; a longer text begins no id and is no prefix.
+    longest.foreach { prefix =>
+      val one=IdPrefixes.one(prefix)
+      assertEquals((one.values,one.holds(prefix),one.holds(prefix.dropRight(1))),(Set(prefix),true,false),prefix.take(8))
+    }
+    assertEquals(IdPrefixes.of(longest.toSet).values,longest.toSet)
+    beyond.foreach { prefix =>
+      assertEquals(intercept[RetrievalError](IdPrefixes.one(prefix)).code,"invalid",prefix.take(8))
+      assertEquals(intercept[RetrievalError](IdPrefixes.of(Set("room-1/",prefix,"room-2/"))).code,"invalid",prefix.take(8))
+    }
+  }
   test("BA: exact binary64 expiry never rounds to microsecond") {
     val x=1000.0000001
     val seconds=EpochSeconds.fromDouble(x)

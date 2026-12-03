@@ -1907,3 +1907,196 @@ and no source of the product changed with the merge. **Found and not changed:** 
 pass purges a source and reads what the purge left (`purge`, `leftBehind`: slice A5 on that storage) and names
 `Content`, `Jobs` and `Publications` only; it becomes a case of the ClickHouse leg with A3 and needs `Accounts`
 then.
+
+## 11. The bound of a source id (slice R3, 2026-12-02, owner decision Q307)
+
+Branch `agent/retrieval-source-id-bound`, from the integration branch at `827f49b9`. The shared retrieval port
+checked of a source id only that it is not empty, and each store failed in its own way on a long one (measured by
+slice R1): the in-memory index had no bound; PostgreSQL keeps the id in the keys of its indexes and refuses one whose
+key does not fit an entry (SQLSTATE 54000, a failure of the store); ClickHouse's engine refuses a key from about
+98 000 bytes of id on with a bare argument error. The owner decided (Q307, the first option) a bound of 8 192 bytes
+of UTF-8 at the port: it refuses nothing a service builds, and a longer id has one answer on every store.
+PostgreSQL's own refusal of ids within the bound stays what it was, a failure of the store, and is stated.
+
+### 11.1 The sentence and the check
+
+`RetrievalChecks.MaxSourceIdBytes` (8192) with one measure, `RetrievalChecks.idWithinBound`, and one check,
+`RetrievalChecks.sourceId`: the bytes of the UTF-8 form, not the characters (2 731 three-byte characters are 8 193
+bytes and refused). `IdPrefixes.of` measures each prefix of a query the same way: a longer text begins no id. The
+sentence is a paragraph of `RetrievalUnit`'s Scaladoc ("The bound of a source id"), with a clause at `put`,
+`remove`, `purge`, `backfillPublishedOwners`, `visible`, `outstanding`, `search` and `IdPrefixes`, and in the three
+READMEs. Each store makes the check where it already asked whether the id can be encoded, which is before its first
+read or statement by that id: the in-memory index and ClickHouse by one function beside `encodable`, PostgreSQL in
+`Jdbc.sourceKey`, where a caller's id becomes its key.
+
+### 11.2 The calls that take a source id
+
+An empty id is what it was, on every store (read in the code, not changed): `invalid` at `put` and `putAll`, named
+by `outstanding`, and an id the index does not hold everywhere else (nothing, false, `stale-claim`, None).
+
+| Call | A long id before: in memory | PostgreSQL | ClickHouse | An id beyond 8 192 bytes now, on every store |
+|---|---|---|---|---|
+| `put`, `putAll` | an id as any other | kept where the entries of its key fit the indexes, else SQLSTATE 54000 | an id as any other up to about 98 000 bytes, then the engine's `IllegalArgumentException` at the first read of the key | `invalid`, nothing sent for it; in `putAll` the first refusal in the order of the sources, as every refusal of `put` |
+| `outstanding` | as any id | its statements: the source's row and, under account control, its publication | its key in the range that reads the sources' rows; the engine's exception | named in `projection`, never in `attribution`; nothing raised (the refusal is `put`'s to raise: the port's sentence stands, 11.3); nothing sent for it |
+| `backfillPublishedOwners`, account-controlled | as any id | a statement | a read; the engine's exception | `invalid`, nothing sent |
+| `backfillPublishedOwners`, without account control | nothing | nothing | nothing | nothing, whatever the id |
+| `remove`, `purge` | as any id | a statement that finds nothing unless the id is held | a read; the engine's exception | `invalid`, nothing sent |
+| `purgeAll` | as `purge` of each | as `purge` of each | ranges of keys; the engine's exception at the first | `invalid`: in memory and on PostgreSQL at that id, after the purges of the ids before it, in a unit that is to be abandoned as after every refusal; on ClickHouse before any read |
+| both `visible` | as any id | a statement; false unless the id is held | a read; the engine's exception | `invalid`, nothing sent |
+| `requireCurrent`, `renew`, `accepted`, `accept`, `publish` (the claim's source) | as any id | a statement, two for `publish`; `stale-claim` unless the id is held | reads; the engine's exception | `invalid`, nothing sent |
+| `fail` (the claim's source) | as any id | a statement; None | reads; the engine's exception | `invalid`, nothing sent |
+| `search` (the query's id prefixes) | ignored | ignored | beginnings of keys; the namespace's statement where they travel in more than 131 072 bytes | no `IdPrefixes` holds a prefix beyond the bound (`invalid` at `IdPrefixes.of`); for the others as before |
+
+`claim` takes no id. No service calls one of these with an id it did not build or read back from the index, so no
+caller relied on "nothing" for a longer id (11.5).
+
+### 11.3 Where the principle met a sentence of the port
+
+"Too long is `invalid`" is said of a call that looks at the id. Three calls do not, in a mode, and the owner's rule
+for them (asked for the first two, applied to the third): the bound is treated as the call treats today an id that
+cannot be encoded, unless that leaves the stores answering differently or sends the id.
+
+- **`outstanding`.** The port said and says: a source that `put` would refuse is among `projection`, and the refusal
+  is `put`'s to raise. So a source whose id is beyond the bound is named there and never in `attribution`, and
+  nothing is raised. What changed is that nothing is sent for it: PostgreSQL skipped the statement of `attribution`
+  for an id that cannot be encoded and now skips it for one beyond the bound too, and the three statements of the
+  source's row are not reached; ClickHouse read the range of the sources' rows with the key of every text it was
+  given and now asks for the keys of ids only.
+- **`backfillPublishedOwners` in an index without account control.** "Account-controlled indexes only (nothing
+  otherwise)" stands, with "whatever the id": none of the stores looked at the id there, for one that cannot be
+  encoded either, and none does now.
+- **`visible` for a semantic or hybrid query in an account-controlled index without a profile.** No source can be
+  found by vectors there, every store answered false without looking at the id, an id that cannot be encoded
+  included, and does so for one beyond the bound. In every other mode and index the id is looked at, and `invalid`.
+
+One defect was found in the same lines and is corrected with them, on ClickHouse only: `outstanding` computed a key
+for a text that cannot be encoded by replacing what cannot be encoded, read the row of the source that key names, and
+named the text in `attribution` when that other source had a publication without owners (the in-memory index and
+PostgreSQL never did). A text that is no id has no key now; the contract case of `outstanding` holds it on three
+stores.
+
+### 11.4 PostgreSQL
+
+Read before the change: every place where `PostgresRetrieval` turns a caller's source id into its key (`put`, the
+check behind `outstanding`, `backfillPublishedOwners`, `remove`, `purge`, the claim's currency, `publish`, the
+visibility check) and the one statement that `outstanding` guarded for an id that cannot be encoded. The check is
+made there and nowhere else, so for an id within the bound no statement and no parameter differs (11.5), and the
+refusal of a longer one is the slice's one change of behaviour on PostgreSQL, the one the owner decided.
+
+What PostgreSQL holds of an id within the bound depends on how the id's key compresses, because an entry of an index
+has 2 704 bytes after compression: a key without a repetition up to about 2 000 bytes of id, a key that repeats up to
+the bound. `shared/retrieval-postgres/README.md` ("The bound of a source id") has the table, measured on the pinned
+PostgreSQL 18.7 with `pageinspect`, and `PostgresRetrievalContractTest` holds the edge (2 100 bytes of letters and
+digits drawn at random: SQLSTATE 54000, no class, nothing of the unit kept).
+
+### 11.5 Evidence
+
+The evidence is under `.local/storage-ports/evidence/retrieval-source-id-bound/` (untracked; `verification.txt` is
+its index).
+
+**Cases.** No existing case was changed.
+
+- `RetrievalCoreTest`, one case: the constant; ids of exactly 8 192 bytes in characters of one, two, three and four
+  bytes pass; ids of one byte more are `invalid`, 2 731 three-byte characters among them; a prefix alike.
+- `RetrievalContractTest`, three cases, on three stores (the `Memory…`, `Postgres…` and `ClickHouse…` classes). Ids of
+  exactly 8 192 bytes, one character of one to four bytes repeated, through every call: projected alone and among
+  others, claimed in the order of ids, checked, renewed, returned, embedded, published, found in every mode, visible
+  as a source and as a hit, found under itself as a query's id prefix, attributed under account control, removed and
+  purged. Ids of 8 193 bytes, and one of 200 000, `invalid` at every call of 11.2 in a unit that writes and in one
+  that only reads, with nothing changed: what every mode finds, the vector of a held claim, what is left to project,
+  and the claim publishes afterwards. And the three calls of 11.3, for ids beyond the bound and for a text that
+  cannot be encoded.
+- `PostgresRetrievalContractTest`, two cases of PostgreSQL alone: the edge of 11.4; and a connection that counts
+  statements, on which each refused call prepares none and `outstanding` none for such a source.
+- `ClickHouseSourceIdBoundSuite`, one case: on the engine's recorded wire each refused call is the opening read of
+  its unit and nothing else, for an id of 8 193 bytes and for one of 200 000; `putAll` and `outstanding` read the
+  rows of the other sources they are given.
+
+**PostgreSQL's statements are the same for an id within the bound** (the method of the slices before: an owned
+cluster with `log_statement=all`, random ids replaced; `postgres-trace/comparison.txt`). A probe makes every call
+that takes a source id, with and without account control, for ids of 7, 513, 4 609 and 8 192 bytes: 747 statements
+with their parameters, 1 257 lines, of which none differs between the base and the slice once 24 readings of the
+wall clock are replaced. The suites of `shared/retrieval-postgres`: the base twice, 62 620 and 62 627 statements,
+the same 679 distinct, seven counts differing between the two runs; the slice's main sources under the base's test
+sources, 62 621 statements, the same 679 distinct, three counts differing from the base's first run (`COMMIT`,
+`ROLLBACK` and a renewal's `UPDATE`: one renewal by the wall clock that found its claim current where the base's run
+found it published); the slice with its own test sources, 64 182 statements and 681 distinct. The two more are
+the statement by which the new PostgreSQL case reads how a key is stored, and `outstanding`'s statement for a
+projection without owners under account control, which the adapter had and no case had sent (that case's control
+asked it for an id the index does not hold; it now asks as the other cases do).
+
+**Mutations** (`mutations/`), each reverted. The check removed where each store makes it: seven places of the
+in-memory index, nine of PostgreSQL (among them the two halves of `outstanding`, which only the case that counts
+statements holds, as it does `publish`'s), ten of ClickHouse (among them the two reads of rows together, which the
+wire's case holds, and the contract's by the id of 200 000 bytes); the bound in characters instead of bytes; the
+bound one byte less and one byte more; the check of a prefix removed. Thirty of the thirty-one fail one to seven
+cases, of the store they change or of all three. The one that fails none is the in-memory index's own line in
+`publish`: that call goes on to the check of the claim's currency, which measures the id again, so no caller can
+tell; removed together with it, the contract's case fails.
+
+**The services** build no id and no prefix beyond the bound; none of them was changed.
+
+| Service | The id it gives the index | Bytes at the most | Where |
+|---|---|---|---|
+| Manure | an artifact's id: 16 random bytes in hex | 32 | `SecretCodec.artifactId` (`Auth.scala`), the one place an `Artifact` is made (`Artifacts.scala`); `Artifacts.get` refuses any other text before a deletion reaches `remove`; `Search.scala` projects, removes and attributes by `a.id` |
+| Blabber | `SearchSource.id(room, seq)`: 63 digits of the room and 6 of the sequence, ASCII | 69 | `ChatStore.scala` (a room id is at most 63 characters, `Syntax.RoomId`); `MessageProjection.of`, and the retention's `purge` |
+| Haystack | an item's key, `QualifiedId.encodeKey`: two components of at most 256 UTF-16 units, percent-encoded, with `:` between | 4 609 (256 three-byte characters a component); 513 for letters and digits | `QualifiedId.scala`, `ItemKey.qualified`; `ProjectionPolicy.project`, `HaystackRetrieval.attribute`, both storages |
+| Chronicle | none: it uses `CandidateSql`, `CandidatePolicy`, `EmbeddingSpace` and the model client of the shared modules, and no index of the port | | |
+
+No service gives a query id prefixes yet (`RetrievalQuery.under` is set nowhere outside `shared/`), and each calls
+`remove`, `purge`, `visible` and `backfillPublishedOwners` only with an id it built or read back from the index.
+
+**Verification.** The inner-loop runners of the shared modules (the JVM lane with the in-memory and PostgreSQL legs
+of the contract, and the ClickHouse lane of the retrieval adapter), of Haystack, Manure and Blabber, on the branch's
+final commit with the integration branch merged: the figures are in the evidence index and in the slice's report.
+
+### 11.6 Found, and not changed
+
+- **Haystack's longest ids on PostgreSQL.** They are inside the port's bound, and PostgreSQL does not hold all of
+  them, before the slice and after it alike (the table in `shared/retrieval-postgres/README.md`; `id-length/` in the
+  evidence). For an item whose key has two components of 256 different CJK ideographs the source's row is kept with
+  an entry of 2 552 to 2 608 of 2 704 bytes, and the publication's key was refused for one of ten such ids: that
+  source is found by words and each attempt of its job ends in the database's error. For two components of 256
+  different three-byte characters of the whole plane the primary key itself is refused, for each of ten ids: the
+  item's commit fails on PostgreSQL. With 220 such characters a component everything is kept. R1's "Haystack's
+  longest id is kept" was one sample. Whether Haystack bounds a key's encoded form, or names such an item otherwise,
+  is its own slice; the port's bound neither causes nor cures it.
+- **A source under a longer id that a store already holds** (none can come from a service) is still found by a
+  query and its job still claimed, and every call that takes its id refuses it: it cannot be removed through the
+  port.
+- **An empty id** is `invalid` only where a source is projected, and an id the index does not hold everywhere else,
+  on every store, as before.
+- **An existing case of the contract fails by the host's load on the in-memory index**: "a unit of work that only
+  reads sees of a unit that runs beside it everything or nothing" (slice S2-P) asserts that its two readers observed
+  something while a writer made 40 units. In memory those 40 units can end before either reader has made its first
+  read, and then the case fails at `assert(observed.nonEmpty)`. It did so once in the runs of this slice, beside a
+  mutation that does not concern it, at a load of 117; its body run 4 000 times in a loop found the readers empty
+  291 times at a load of 187 (`found-existing-case/` in the evidence). The case is not changed.
+- **The id prefixes of a query are not measured again by an index**, as its principals are: `IdPrefixes` has no way
+  around `of`, and R1 left it so.
+- **The contract's ids at the bound are kept by PostgreSQL because they repeat.** An id of 8 192 bytes of words, or
+  of percent-encoded text, is refused by its indexes (4 784 and 4 128 bytes for an entry of 2 704): on PostgreSQL the
+  bound is reached only by keys that compress to a third or less.
+
+### 11.7 Follow-up of the review, and the merge with the integration branch (2026-12-03)
+
+The review found nothing to revise. Its three advisories are decided, and none changes the code.
+
+- **The calls of many measure an id when its turn comes.** `purgeAll` of a held id and then one beyond the bound
+  purges the held source in the unit and then refuses, in memory and on PostgreSQL, where ClickHouse measures every id
+  first; `putAll` alike. Accepted as the port's sentence "the first refusal in the order" of the ids or the sources:
+  the refusal is the same on every store and nothing of an abandoned unit exists. `putAll`'s and `purgeAll`'s
+  Scaladoc say so now, in a sentence each.
+- **ClickHouse's `outstanding` and `putAll` compute no key for a text that cannot be encoded** (11.3). Accepted as a
+  correction of that store toward the other two; the contract's case of `outstanding` holds it on three stores.
+- **`visible` answers false, not `invalid`, for an id beyond the bound when the query is semantic or hybrid in an
+  account-controlled index without a profile** (11.3). Accepted by the integrator as the rule of that paragraph: no
+  store looks at the id there, an id that cannot be encoded included, and the three stores answer alike. Were
+  `invalid` wanted there, the three stores' `visible` and the expectation of the contract's third case would change
+  together.
+
+The merge of the integration branch at `4431f90c` met the slice in two files. In
+`shared/retrieval-postgres/src/test/.../RetrievalContractTest.scala` H9 gave `PostgresRetrievalContractTest` a
+declared bound for a case (`CaseBound`, 120 s, decision Q319) where the slice added its two PostgreSQL cases: both are
+kept, the bound of the class as H9 wrote it and the cases unchanged. In this file S2-PC1-2 appended 10.7 where the
+slice appended section 11: both are kept, in that order.

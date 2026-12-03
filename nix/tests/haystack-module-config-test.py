@@ -3,7 +3,9 @@
 Usage: haystack-module-config-test.py SERVER SPEC
 SPEC (JSON): `nixos` and `hm`, a name to {configuration: path of the rendered file, credentials: the unit's
 LoadCredential entries (NixOS only)}; `values`, a member of the ClickHouse section to the values the server admits
-(`admitted`, `serverOnly`) and refuses (`refused`). Every file a configuration names is synthetic."""
+(`admitted`, `serverOnly`) and refuses (`refused`); `migrations`, for each family a name to the migration unit's
+{configuration, command: its ExecStart, credentials (NixOS only)}; `heap`, megabytes of a heap bound by who takes them
+(`admitted`, `executableRefuses`, `moduleOnly`). Every file a configuration names is synthetic."""
 import base64
 import copy
 import hashlib
@@ -189,3 +191,64 @@ expect(True, 'a section without a passwordFile', without('clickhouse', 'password
 expect(False, 'a refused URL in the section of the store that is not selected', member('url', 'http://host:8123/path'), 'postgresqlWithClickhouse')
 expect(False, 'a database section without its limits beside the selected ClickHouse', without('database', 'limits'), 'clickhouseWithDatabase')
 print(f'check-config judged {cases} changed configurations as expected')
+
+# The migration's unit. Its command line is the unit's own, with check-config in the place of migrate-store (which
+# needs both stores): the executable takes what stands before the command, a heap bound among it, and judges the file
+# the unit names. NixOS: the directory holds exactly what the unit loads, and that is everything the file names, both
+# stores' passwords among it: migrate-store reads both sections.
+def unit_command(name, command, configuration):
+    """The executable under test with what the unit's command line holds before its command (the fixtures' package is
+    not the server)."""
+    words = command.split(' ')
+    assert words[0].endswith('/bin/haystack-server') and words[-2:] == ['migrate-store', configuration], (name, words)
+    assert all(word.startswith('-Xmx') for word in words[1:-2]), (name, words)
+    return [server] + words[1:-2]
+
+
+bounds = set()
+for name, case in sorted(spec['migrations']['nixos'].items()):
+    configuration = json.loads(pathlib.Path(case['configuration']).read_text())
+    loaded = [entry.split(':', 1)[0] for entry in case['credentials']]
+    named = {holder[member][len(PLACE):]: member for holder, member in files(configuration, [])}
+    passwords = sorted(credential for credential, member in named.items() if member == 'passwordFile')
+    if set(named) != set(loaded) or len(set(loaded)) != len(loaded) or passwords != ['clickhouse-password', 'database-password']:
+        sys.exit(f'nixos migration {name}: the configuration names {sorted(named)} and the unit loads {sorted(loaded)}')
+    directory = root / f'nixos-migration-{name}'
+    directory.mkdir()
+    for index, (credential, member) in enumerate(sorted(named.items())):
+        provide(directory / credential, member, index)
+    before = unit_command(name, case['command'], case['configuration'])
+    bounds.update(before[1:])
+    result = subprocess.run(before + ['check-config', case['configuration']], capture_output=True, text=True, timeout=60, env={**ENVIRONMENT, 'CREDENTIALS_DIRECTORY': str(directory)})
+    if result.returncode != 0:
+        sys.exit(f'nixos migration {name}: {" ".join(before[1:])} check-config refused the file of the unit: {result.returncode} {result.stdout}{result.stderr}')
+    print(f'nixos migration {name}: the unit loads both stores\' passwords, and {" ".join(before[1:] + ["check-config"])} accepted its file')
+for name, case in sorted(spec['migrations']['hm'].items()):
+    configuration = json.loads(pathlib.Path(case['configuration']).read_text())
+    assert 'passwordFile' in configuration['database'] and 'passwordFile' in configuration['clickhouse'], name
+    for index, (holder, member) in enumerate(files(configuration, [])):
+        assert holder[member].startswith('/'), (name, member)
+        path = root / f'hm-migration-{name}-{index}'
+        provide(path, member, index)
+        holder[member] = str(path)
+    path = root / f'hm-migration-{name}.json'
+    path.write_text(json.dumps(configuration))
+    before = unit_command(name, case['command'], case['configuration'])
+    bounds.update(before[1:])
+    result = subprocess.run(before + ['check-config', str(path)], capture_output=True, text=True, timeout=60, env=ENVIRONMENT)
+    if result.returncode != 0:
+        sys.exit(f'hm migration {name}: {" ".join(before[1:])} check-config refused the file of the unit: {result.returncode} {result.stdout}{result.stderr}')
+    print(f'hm migration {name}: {" ".join(before[1:] + ["check-config"])} accepted its file')
+if bounds != {'-Xmx256m'}:
+    sys.exit(f'the migration units\' command lines hold the heap bounds {sorted(bounds)}')
+
+# The heap bound's values: the executable takes every value the option admits, refuses the ones the option refuses for
+# its sake, and takes the ones the option refuses on its own account.
+accepted_file = spec['nixos']['postgresql']['configuration']
+for megabytes, taken in [(value, True) for value in spec['heap']['admitted'] + spec['heap']['moduleOnly']] + [(value, False) for value in spec['heap']['executableRefuses']]:
+    result = subprocess.run([server, f'-Xmx{megabytes}m', 'check-config', accepted_file], capture_output=True, text=True, timeout=60, env=directories['postgresql'])
+    if taken and result.returncode != 0:
+        sys.exit(f'the executable refused -Xmx{megabytes}m: {result.returncode} {result.stderr}')
+    if not taken and (result.returncode != 1 or 'maximum heap size' not in result.stderr or 'haystack failure' in result.stderr):
+        sys.exit(f'the executable did not refuse -Xmx{megabytes}m as a heap it cannot have: {result.returncode} {result.stderr}')
+print(f'the executable takes -Xmx<n>m for {spec["heap"]["admitted"] + spec["heap"]["moduleOnly"]} and refuses it for {spec["heap"]["executableRefuses"]}')
