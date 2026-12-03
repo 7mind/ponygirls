@@ -226,7 +226,7 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
       // Nor is a store that was left for the store it was filled from: the one read of the layout's row says both.
       if (after.isEmpty) view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
         case Some(HaystackKinds.ImportingLayout) => throw Fault("config", StoreImport.UnfinishedText)
-        case Some(HaystackKinds.RetiredLayout) => throw ClickHouseStorage.left(view)
+        case Some(body) if HaystackKinds.retiredLayout(body) => throw ClickHouseStorage.left(view)
         case _ => ()
       }
       val read = ItemRow.page(view, after, rows, pageBytes)

@@ -4,7 +4,7 @@ import java.time.Instant
 import scala.collection.mutable
 import scala.util.Try
 
-abstract class AccountContract extends munit.FunSuite with AccountRulesContract {
+abstract class AccountContract extends munit.FunSuite with AccountRulesContract with AccountOperationsContract {
   protected def withRepository(body: AccountRepository => Unit): Unit
   private lazy val passwordHash = Password.hash("synthetic-account-password".toCharArray)
   protected def users: Vector[AccountUser] = Vector(
@@ -302,12 +302,17 @@ final class MemoryAccountSuite extends AccountContract {
   }
 }
 
-/** Records repository calls so a contract can assert that an operation takes no locks and writes nothing. */
+/** Records repository calls so a contract can assert that an operation takes no locks and writes nothing; `locked`
+  * are the owners whose exclusion was taken, in the order of the calls. */
 private final class RecordingAccounts(underlying: AccountRepository) extends AccountRepository {
   val calls = mutable.ArrayBuffer.empty[String]
+  val locked = mutable.ArrayBuffer.empty[String]
   private def record[A](name: String)(value: => A): A = { calls += name; value }
   def lockDirectory(): Unit = record("lockDirectory")(underlying.lockDirectory())
-  def lockOwner(owner: String): Unit = record("lockOwner")(underlying.lockOwner(owner))
+  def lockOwner(owner: String): Unit = record("lockOwner") { locked += owner; underlying.lockOwner(owner) }
+  def pinSession(digest: String): Option[StoredSession] = record("pinSession")(underlying.pinSession(digest))
+  def pinToken(digest: String): Option[StoredToken] = record("pinToken")(underlying.pinToken(digest))
+  def updateToken(id: String, digest: String, name: String, scopes: Vector[String]): Unit = record("updateToken")(underlying.updateToken(id, digest, name, scopes))
   def now: Instant = record("now")(underlying.now)
   def allUsers: Vector[StoredUser] = record("allUsers")(underlying.allUsers)
   def user(owner: String): Option[StoredUser] = record("user")(underlying.user(owner))

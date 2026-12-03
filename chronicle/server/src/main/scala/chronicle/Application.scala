@@ -19,7 +19,7 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
       case Operation.Hello(versions) => IO { Wire.negotiate(versions); Result.Hello(Wire.versions,i.user) }
       case Operation.Ping(nonce) => IO { Check.text(nonce,128); Result.Pong(nonce) }
       case Operation.Pong(nonce) => IO.pure(Result.Pong(nonce))
-      case Operation.Whoami() | Operation.Search(_) => read(ReadAccess.current(i),e.operation)
+      case Operation.Whoami() | Operation.Search(_) | Operation.ScopedSearch(_,_) | Operation.ScopedFacets(_,_) => read(ReadAccess.current(i),e.operation)
       case Operation.Archive(q) =>
         i.requireScope(Scope.Read)
         archivePlan(uid,q).flatMap { (parsed,values) => IO.blocking(Result.Archive(archiveIndex.browse(uid,q,parsed,values))) }
@@ -64,6 +64,22 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
     }
   def searchTags(access: ReadAccess,query: TagSearchQuery): IO[Result] =
     access.blocking(i => Result.Facets(FacetsResult(Nil,Nil,searchIndex.tags(i.user.id,query,access.budget))))
+  /** The scope of a scoped operation. It names at least one id: a read of the whole corpus is `Search` or `Facets`. */
+  private def named(scope: SearchScope): SessionScope = {
+    val value=SessionScope(scope.sessionIds,scope.producerSessionIds)
+    Check(!value.isEmpty,"invalid","a session scope names at least one id")
+    SessionScopePolicy.validate(value); value
+  }
+  /** `Search` confined to the sessions `scope` names (SearchIndex, ''Scope''). */
+  def search(access: ReadAccess,q: SearchQuery,scope: SessionScope): IO[Result] = query(access,q,scope).map(Result.Search.apply)
+  /** `Facets` confined to the sessions `scope` names. */
+  def facets(access: ReadAccess,f: SearchFilter,scope: SessionScope): IO[Result] =
+    access.blocking(i => Result.Facets(searchIndex.facets(i.user.id,f,scope,access.budget)))
+  /** The one session a read by the producer's session id `producerSessionId` takes for the caller
+    * (ArchiveIndex.producerSessions, SessionScopePolicy.single): a read of its own, before the session's read, which
+    * decides again whether the caller may read the session. */
+  def sessionNamed(access: ReadAccess,producerSessionId: String): IO[UUID] =
+    access.blocking(i => SessionScopePolicy.single(archiveIndex.producerSessions(i.user.id,producerSessionId)))
   def read(access: ReadAccess,operation: Operation): IO[Result] = IO.defer {
     val budget=access.budget
     operation match {
@@ -71,7 +87,9 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
         budget.admit(JsonUtf8Size(Wire.encode(UserInfo.codecJson,identity.user)))
         Result.Whoami(identity.user)
       }
-      case Operation.Search(q) => query(access,q).map(Result.Search.apply)
+      case Operation.Search(q) => query(access,q,SessionScope.none).map(Result.Search.apply)
+      case Operation.ScopedSearch(q,scope) => search(access,q,named(scope))
+      case Operation.ScopedFacets(f,scope) => facets(access,f,named(scope))
       case Operation.ArchiveSearch(q) =>
         ArchiveSearchPolicy.page(q.limit)
         access.identity.flatMap(i => archivePlan(i.user.id,q)).flatMap { (parsed,values) =>
@@ -88,10 +106,10 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
         IO.blocking(epochs.indexing()).flatMap { epoch =>
           access.blocking(i => archive.pageChunks(i.user.id,id,0,1,None,budget).chunks.headOption.map(_.summary).getOrElse("")).flatMap { text =>
             if(text.isEmpty) IO.pure(Result.Related(RelatedResult(Nil)))
-            else query(access,SearchQuery(text.take(2048),SearchMode.Lexical,emptyFilter,math.min(limit+1,100),0)).map(r => Result.Related(RelatedResult(r.hits.filterNot(_.session.id==id).take(limit))))
+            else query(access,SearchQuery(text.take(2048),SearchMode.Lexical,emptyFilter,math.min(limit+1,100),0),SessionScope.none).map(r => Result.Related(RelatedResult(r.hits.filterNot(_.session.id==id).take(limit))))
           }.flatTap(_ => IO.blocking(epochs.requireIndexing(epoch)))
         }
-      case Operation.Facets(f) => access.blocking(i => Result.Facets(searchIndex.facets(i.user.id,f,budget)))
+      case Operation.Facets(f) => access.blocking(i => Result.Facets(searchIndex.facets(i.user.id,f,SessionScope.none,budget)))
       case Operation.IngestStatus(offset,limit) => access.blocking(i => Result.Status(archive.statuses(i.user.id,offset,limit,budget)))
       case _ => IO.raiseError(DomainError("invalid","operation is not a source read tool"))
     }
@@ -103,11 +121,11 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
       else parsed.textOperands.traverse(text => embedder.query(reader,text).map(values => ArchiveVector(text,values))).handleErrorWith(_ => IO.raiseError(DomainError("unavailable","query embedding unavailable")))
     vectors.map(values => (parsed,values))
   }
-  private def query(access: ReadAccess,q: SearchQuery): IO[SearchResult] = IO.defer {
+  private def query(access: ReadAccess,q: SearchQuery,scope: SessionScope): IO[SearchResult] = IO.defer {
     SearchPolicy.validateQuery(q,false)
     access.identity.flatMap { identity =>
       val vector = if(q.mode==SearchMode.Lexical) IO.pure(None) else embedder.query(identity.user.id,q.query).map(Some(_))
-      vector.flatMap(v => access.blocking(i => searchIndex.search(i.user.id,q,v,access.budget)))
+      vector.flatMap(v => access.blocking(i => searchIndex.search(i.user.id,q,scope,v,access.budget)))
     }
   }
 }

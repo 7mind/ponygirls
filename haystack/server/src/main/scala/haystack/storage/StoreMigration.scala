@@ -26,6 +26,12 @@ enum StoreMigrationRefusal(val code: String, val text: String) {
   /** `successor`: the store the source was left for, as its retirement names it. */
   case SourceRetired(successor: String) extends StoreMigrationRefusal("source-retired",
     s"the source was retired by a migration to $successor, which is not the configured target with what the source holds: nothing was done; give the command that store, or go back with revert-store first")
+  /** What going back says of a source that was left for another store than the one it was given. */
+  case RetiredForAnother(successor: String) extends StoreMigrationRefusal("source-retired",
+    s"the source was retired by a migration to $successor, which is not the store of this file's section clickhouse: nothing was done; give the command the file that names that store")
+  /** A target that going back left: it holds an import and takes no other, whatever became of that run. */
+  case TargetRetired extends StoreMigrationRefusal("target-retired",
+    "the target was left for the store it was migrated from and takes no migration: if that store is still retired, finish going back with revert-store; empty the target store before a new migration")
   case SourceNotRetired extends StoreMigrationRefusal("source-not-retired", "the source is not retired: there is nothing to go back from, and nothing was done")
   case TargetNotOfSource extends StoreMigrationRefusal("target-other-source",
     "the target holds something other than the migration this source was retired for: nothing was done; empty the target store and run the command again")
@@ -142,7 +148,8 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
       // A target that takes no import is refused before the source is read through.
       state <- stage("target", target.importState.flatTap {
         case ImportState.Complete(_) => refuse(StoreMigrationRefusal.TargetComplete)
-        case ImportState.Occupied | ImportState.Retired(_) => refuse(StoreMigrationRefusal.TargetOccupied)
+        case ImportState.Occupied => refuse(StoreMigrationRefusal.TargetOccupied)
+        case ImportState.Retired(_) => refuse(StoreMigrationRefusal.TargetRetired)
         case _ => IO.unit
       })
       carried <- content(view)
@@ -227,9 +234,10 @@ object StoreMigration {
   * source starts again with what it held when it was retired.
   *
   * '''One run''', in this order, so that at no instant both stores take a server:
-  *  1. `source`. The source's export says for what the source was retired: not retired, there is nothing to go back
-  *     from (`SourceNotRetired`); retired for another store than `successor`, the configured target, the run is
-  *     refused (`SourceRetired`, which names that store).
+  *  1. `source`. The source says for what it was retired ([[StoreRetirement.standing]], which also takes a store
+  *     that an earlier build laid out and retired): not retired, there is nothing to go back from
+  *     (`SourceNotRetired`); retired for another store than `successor`, the configured target, the run is refused
+  *     (`RetiredForAnother`, which names that store).
   *  2. `target`. The target is asked in which state it is, and one unit leaves it for the source
   *     (`StoreImport.retireImport`): from here on no server starts on either store. A target that holds the source's
   *     import, ended or not, is left; one that was left for this source already, by a run that died after this step,
@@ -240,15 +248,14 @@ object StoreMigration {
   *  3. `restore`. The source's retirement is removed ([[StoreRetirement.restore]]): a server starts on it again.
   * A run that dies between steps 2 and 3 leaves both stores refused; the next run finds the target left and
   * completes. `report` gets one line for each step; `after` runs when a step has ended, with which one. */
-final class StoreReturn(source: StoreExport & StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, bounds: PieceBounds, report: String => IO[Unit],
-    after: StoreReturn.Step => IO[Unit]) {
+final class StoreReturn(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit]) {
   private def refuse[A](refusal: StoreMigrationRefusal): IO[A] = IO.raiseError(StoreMigrationRefused(refusal))
 
   def run: IO[Unit] = for {
-    found <- stage("source", source.exporting(bounds)(view => IO.pure(view.origin -> view.retirement)).flatMap {
-      case (_, None) => refuse[(String, Retirement)](StoreMigrationRefusal.SourceNotRetired)
-      case (_, Some(held)) if held.successor != successor => refuse[(String, Retirement)](StoreMigrationRefusal.SourceRetired(held.successor))
-      case (origin, Some(held)) => report("source retired").as(origin -> held)
+    found <- stage("source", source.standing.flatMap {
+      case StoreStanding(_, None) => refuse[(String, Retirement)](StoreMigrationRefusal.SourceNotRetired)
+      case StoreStanding(_, Some(held)) if held.successor != successor => refuse[(String, Retirement)](StoreMigrationRefusal.RetiredForAnother(held.successor))
+      case StoreStanding(origin, Some(held)) => report("source retired").as(origin -> held)
     })
     (origin, retirement) = found
     // The import of this source that the source was retired for: its origin, and the content that was carried.

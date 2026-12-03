@@ -175,10 +175,14 @@ object ClickHouseStorage {
     case Some(_) => throw Fault("config", refusal)
   }
   /** Whether the unit's state is of a store that was left for the store it was filled from. */
-  private[clickhouse] def retired(view: ReadView): Boolean = view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).exists(_.body == HaystackKinds.RetiredLayout)
+  private[clickhouse] def retired(view: ReadView): Boolean = view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).exists(row => HaystackKinds.retiredLayout(row.body))
+  /** An origin as a store names itself: letters, digits and the marks of a name. Any other text of an import's row
+    * is no origin a line may print. */
+  private val Origin = "[A-Za-z0-9._:/-]{1,200}"
   /** What a server is told of such a store: the configuration fault that names the store it was left for, by the
     * origin its import's row holds (a store is left by `retireImport` only, which requires that row). */
-  private[clickhouse] def left(view: ReadView): Fault = Fault("config", ImportMarker.read(view).fold("unknown database migration")(marker => StoreImport.retiredText(marker.source.origin)))
+  private[clickhouse] def left(view: ReadView): Fault =
+    Fault("config", ImportMarker.read(view).map(_.source.origin).filter(_.matches(Origin)).fold("unknown database migration")(StoreImport.retiredText))
   /** The import the unit's state is in the middle of; a store that was left is in the middle of none. */
   private def importing(view: ReadView): ImportMarker = {
     if (retired(view)) throw TransferRefused(TransferRefusal.NotImporting)
@@ -195,7 +199,7 @@ object ClickHouseStorage {
       case Some(body) if body == current.body => ()
       case Some(body) if body == HaystackKinds.PreviousLayout.toString => view.put(current)
       case Some(body) if body == HaystackKinds.ImportingLayout => throw Fault("config", StoreImport.UnfinishedText)
-      case Some(body) if body == HaystackKinds.RetiredLayout => throw left(view)
+      case Some(body) if HaystackKinds.retiredLayout(body) => throw left(view)
       case Some(_) => throw Fault("config", "unknown database migration")
     }
   }

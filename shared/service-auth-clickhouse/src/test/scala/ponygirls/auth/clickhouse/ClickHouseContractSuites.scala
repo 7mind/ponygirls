@@ -2,8 +2,8 @@ package ponygirls.auth.clickhouse
 
 import cats.effect.unsafe.implicits.global
 import java.time.Clock
-import ponygirls.auth.{AccountContract, AccountRepository, AccountRules, AccountStorage, AccountStorageContract, AccountUser, Accounts, CheckedInstallation, DeclaredDirectory,
-  ImperativeAccountContract, ImperativeBackend, ImperativeUserRepository, IndexingPolicy, IndexingPreferences, IndexingPreferencesContract, IndexingService, StoredSession,
+import ponygirls.auth.{AccountContract, AccountEffects, AccountRepository, AccountRules, AccountSessions, AccountStorage, AccountStorageContract, AccountStore, AccountUser,
+  Accounts, CheckedInstallation, DeclaredDirectory, DeclaredInstallation, Derived, IdentityHistory, ImperativeAccountContract, ImperativeAccounts, ImperativeSettings, LibraryParts, ImperativeBackend, ImperativeUserRepository, IndexingPolicy, IndexingPreferences, IndexingPreferencesContract, IndexingService, StoredSession,
   StoredToken, StoredUser}
 import ponygirls.auth.http4s.PlaneSnapshot
 import scala.util.{Failure, Success, Try}
@@ -61,6 +61,36 @@ final class ClickHouseImperativeAccountSuite extends ImperativeAccountContract {
   }
 }
 
+/** The imperative-account contract on ClickHouse once more, over the public parts of the module
+  * ([[ClickHouseAccounts.writing]]): the contract's sessions pass every call on to the library's own sessions over the
+  * unit's rows (`AccountStore.sessions`), and the core is the store's over a caller's sessions
+  * (`AccountStore.imperativeOver`). The contract's own reads and writes of the rows go through row stores of the same
+  * unit, as in the suite above. */
+final class ClickHouseImperativeOverLibrarySessionsSuite extends ImperativeAccountContract {
+  private var current = Option.empty[AccountStore]
+  private def store: AccountStore = current.getOrElse(fail("no unit of work is running"))
+  override protected def library: Option[LibraryParts] = Some(new LibraryParts {
+    def sessions(directory: () => Vector[AccountUser]): AccountSessions = store.sessions(directory)
+    def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts =
+      store.imperativeOver(settings, declared, sessions, history, derived, clock)
+  })
+  protected def withBackend(body: ImperativeBackend => Unit): Unit = TestStores.engine { (_, engine) =>
+    body(new ImperativeBackend {
+      def transaction[A](work: (ImperativeUserRepository, AccountRepository) => A): A = TestStores.inline(engine) { view =>
+        val rows = new UnitRows(view, Some(view))
+        ClickHouseAccounts.writing(view, Clock.systemUTC(), fingerprints => fingerprints) { public =>
+          current = Some(public)
+          try {
+            val result = work(new ImperativeRows(rows), new AccountRows(rows))
+            rows.verify()
+            result
+          } finally current = None
+        }
+      }
+    })
+  }
+}
+
 /** The preferences' contract on ClickHouse: [[PreferenceRows]] of two services in one unit of work of the engine, as
   * the PostgreSQL leg has them on one connection. */
 final class ClickHouseIndexingPreferencesSuite extends IndexingPreferencesContract {
@@ -80,5 +110,10 @@ final class ClickHouseAccountStorageSuite extends AccountStorageContract {
     val storage = new ClickHouseAccountStorage(engine, Clock.systemUTC(), (_, fingerprints) => fingerprints, rules)
     storage.initialize.unsafeRunSync()
     body(storage, CheckedInstallation(storage.checked[PlaneSnapshot]((_, _) => ())))
+  }
+  protected def withEffects(rules: AccountRules, effects: AccountEffects)(body: (AccountStorage, DeclaredInstallation[PlaneSnapshot]) => Unit): Unit = TestStores.engine { (_, engine) =>
+    val storage = new ClickHouseAccountStorage(engine, Clock.systemUTC(), (_, fingerprints) => fingerprints, rules, _ => effects)
+    storage.initialize.unsafeRunSync()
+    body(storage, storage.checked[PlaneSnapshot]((_, _) => ()))
   }
 }
