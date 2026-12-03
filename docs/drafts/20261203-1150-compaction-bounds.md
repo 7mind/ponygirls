@@ -241,6 +241,13 @@ summary (text the model wrote and the lists Pi appended, split by the rule of 3.
 size at which automatic attempts resume, an error text cut at 300 characters, and for a success
 the id of Pi's compaction entry. No summary text and nothing of the conversation.
 
+A success is recorded for the compaction entry Pi just saved, taken from the session: the newest
+`compaction` entry on the branch when the success event arrives. The event's own entry is not
+relied on for this: Pi looks the saved entry up by equal summary text and returns the first such
+entry, so with two equal summaries it carries the oldest (seen in a real terminal with a scripted
+provider: three records linked to the session's first compaction). If the two entries differ in
+their summary text, the extension warns and records nothing for that event.
+
 An attempt begins with `session_before_compact`. A failure event with no such beginning is Pi
 refusing or giving up before any summary was asked for (`/compact` with nothing to compact or right
 after a compaction; overflow recovery that already used its one compaction): it is not an attempt,
