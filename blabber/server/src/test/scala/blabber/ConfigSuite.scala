@@ -461,6 +461,39 @@ final class ConfigSuite extends munit.FunSuite {
     }
   }
 
+  // Real time: the start wait of the configuration, given short.
+  test("a start on PostgreSQL asks nothing of a clickhouse section beside it: with the database away for database.limits.startWaitMs, migrate ends with PostgreSQL's two lines alone, whether nothing listens at the section's address or a listener of the case's own counts who connects") {
+    val credentials = blabber.support.Credentials.create(temp)
+    val password = credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")
+    val digest = credentials.file("ci.sha256", credentials.digestHex(credentials.token()) + "\n")
+    val credentialed = exampleJson.hcursor.downField("auth").downField("users").downArray.downField("passwordHashFile").set(Json.fromString(password)).up.up
+      .downN(1).downField("tokens").downArray.downField("hashFile").set(Json.fromString(digest)).top.get
+    // A PostgreSQL server that is not there, asked as a user whose password file is readable, and waited for a second.
+    val away = credentialed.hcursor.downField("database").withFocus(_.mapObject(_.add("jdbcUrl", Json.fromString("jdbc:postgresql://127.0.0.1:1/blabber_synthetic"))
+      .add("passwordFile", Json.fromString(credentials.file("database.password", "synthetic-not-a-secret")))))
+      .downField("limits").withFocus(_.mapObject(_.add("startWaitMs", Json.fromInt(1000)))).top.get
+    val PostgresLines = "blabber database-wait code=jdbc-08001\nblabber failure stage=database-wait code=jdbc-08001 error=JdbcFailure message=\"database-wait-timeout\"\n"
+    def started(json: Json): Unit = {
+      val began = System.nanoTime()
+      val (exit, lines) = startFailure("migrate", write(json).toString)
+      assertEquals((exit, lines), (cats.effect.ExitCode.Error, PostgresLines))
+      assert(!lines.toLowerCase.contains("clickhouse"), lines)
+      assert((System.nanoTime() - began).nanos >= 1.second)
+    }
+    // The file without the section, then with it: a start that asked the section would end within its own second, with
+    // lines of its own.
+    started(away)
+    val unheard = clickhouse("startWaitMs" -> Json.fromInt(1000))
+    started(beside(away, unheard))
+    started(storage(beside(away, unheard), Json.fromString("postgresql")))
+    // At an address where the case listens, nobody connects.
+    scala.util.Using.resource(new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))) { listener =>
+      listener.setSoTimeout(250)
+      started(beside(away, clickhouse("url" -> Json.fromString(s"http://127.0.0.1:${listener.getLocalPort}"), "startWaitMs" -> Json.fromInt(1000))))
+      intercept[java.net.SocketTimeoutException](listener.accept())
+    }
+  }
+
   test("check-config reads the web root as serve does: a symbolic link inside it is refused, named relative to it") {
     val credentials = blabber.support.Credentials.create(temp)
     val password = credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")
