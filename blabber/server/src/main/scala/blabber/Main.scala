@@ -164,7 +164,8 @@ object Main extends IOApp {
       Http.json, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
     val indexer = messageIndexer(config)
     // Requests through the storage's chat store; retention through its background one (where the store separates
-    // one: the background admission of the same pool on PostgreSQL). The live hints learn of commits through `commits`.
+    // one: the background admission of the same pool on PostgreSQL; on ClickHouse an admission of the background's
+    // units that only read). The live hints learn of commits through `commits`.
     val service = new ChatService(storage.chat, storage.background, signals,
       new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
       time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, commits, indexer, notice)
