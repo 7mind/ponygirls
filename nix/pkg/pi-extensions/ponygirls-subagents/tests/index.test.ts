@@ -62,6 +62,7 @@ async function loadExtension(agentDir: string): Promise<{ tools: Map<string, Too
       getRegisteredNativeProvider: () => undefined,
     },
     ui: { notify: () => {}, setWidget: () => {}, theme: { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text, bold: (text: string) => text } },
+    isProjectTrusted: () => true,
   };
   return { tools, schemas, descriptions, commands, handlers, sent, ctx, events };
 }
@@ -504,6 +505,55 @@ test("repo_path is exposed only by the governing schema and mapped to source sel
     assert.equal(git("worktree", "list", "--porcelain"), registrations);
     const status = await extension.tools.get("list_agents")!("status", {}, undefined, undefined, ctx);
     assert.deepEqual((JSON.parse(status.content[0]!.text) as { agents: unknown[] }).agents, []);
+  } finally {
+    await extension.handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the supervisor the extension builds gives workers the governing session's compaction settings: settings.json, the trusted project's file, the defaults file", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-worker-compaction-wiring-"));
+  const agentDir = join(dir, "agent");
+  const project = join(dir, "project");
+  mkdirSync(agentDir);
+  mkdirSync(join(project, ".pi"), { recursive: true });
+  const supervisors: Supervisor[] = [];
+  const list = Supervisor.prototype.listWithCapacity;
+  t.mock.method(Supervisor.prototype, "listWithCapacity", function (this: Supervisor, ...args: Parameters<Supervisor["listWithCapacity"]>) {
+    supervisors.push(this);
+    return list.apply(this, args);
+  });
+  const extension = await loadExtension(agentDir);
+  let trusted = false;
+  const ctx = { ...(extension.ctx as object), cwd: project, isProjectTrusted: () => trusted };
+  const governingCall = () => extension.tools.get("list_agents")!("governing-call", {}, undefined, undefined, ctx);
+  const wide = { provider: "gateway", id: "wide-1", thinkingLevel: "off" };
+  const narrow = { provider: "gateway", id: "narrow-1", thinkingLevel: "off" };
+  try {
+    await governingCall();
+    assert.equal(supervisors.length, 1);
+    const supervisor = supervisors[0]!;
+    assert.deepEqual(supervisor.workerCompactionFor(wide), { reserveTokens: 16384, keepRecentTokens: 20000 }, "no files: what Pi resolves from nothing");
+
+    writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { reserveTokens: 100000, keepRecentTokens: 20000, summaryTokens: 30000,
+      modelOverrides: { "gateway/narrow-1": { reserveTokens: 50000 } } } }));
+    writeFileSync(join(agentDir, "compaction-defaults.json"), JSON.stringify({ version: 1, compactAtTokens: { "wide-1": 750000 } }));
+    writeFileSync(join(project, ".pi", "settings.json"), JSON.stringify({ compaction: { thinkingLevel: "low" } }));
+    // Read at each call, for the model asked about; the project is not trusted yet.
+    assert.deepEqual(supervisor.workerCompactionFor(wide), { reserveTokens: 100000, keepRecentTokens: 20000, summaryTokens: 30000, compactAtTokens: 750000 });
+    assert.deepEqual(supervisor.workerCompactionFor(narrow), { reserveTokens: 50000, keepRecentTokens: 20000, summaryTokens: 30000 });
+
+    // The project's trust is what the governing session's context said at its last call, not a context read at a launch.
+    trusted = true;
+    assert.deepEqual(supervisor.workerCompactionFor(wide), { reserveTokens: 100000, keepRecentTokens: 20000, summaryTokens: 30000, compactAtTokens: 750000 });
+    await governingCall();
+    assert.deepEqual(supervisor.workerCompactionFor(wide), { reserveTokens: 100000, keepRecentTokens: 20000, summaryTokens: 30000, thinkingLevel: "low", compactAtTokens: 750000 });
+
+    writeFileSync(join(agentDir, "compaction-defaults.json"), "{");
+    assert.throws(() => supervisor.workerCompactionFor(wide), (error: Error) => error.message.includes(join(agentDir, "compaction-defaults.json")));
+    writeFileSync(join(agentDir, "compaction-defaults.json"), JSON.stringify({ version: 1, compactAtTokens: {} }));
+    writeFileSync(join(agentDir, "settings.json"), "{");
+    assert.throws(() => supervisor.workerCompactionFor(wide), (error: Error) => error.message.includes(join(agentDir, "settings.json")));
   } finally {
     await extension.handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
     rmSync(dir, { recursive: true, force: true });
