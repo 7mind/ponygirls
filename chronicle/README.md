@@ -356,8 +356,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     taken and ended nothing, and is made again by its caller. No unit holds a job against another, so no candidate
     is passed and no claim ends `Contended`. The claimed revision's row (the envelope) is read before the take's
     unit, outside the writers' queue: it never changes. A job whose lease ends between a claim's units is found by
-    the claim's last unit only, which ends it superseded in its own block, with the take, where the port names a
-    unit of its own; a claim that then fails has ended nothing of it, and a later claim does.
+    the claim's last unit only, which ends it superseded in its own block, with the take, as the port allows; a
+    claim that then fails has ended nothing of it, and a later claim does.
   - **The claim's authority** (`Authority`, `Standing`): every operation of a claim reads, in one statement with
     whatever else it compares, the four rows the claim's standing is judged by, the job, its source, the owner's user
     row and the owner's target, and judges them by the unit's stamp: the claim is *current* while the owner is
