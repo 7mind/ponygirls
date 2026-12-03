@@ -533,8 +533,15 @@ initialize payload says that the governing session trusts its project.
   governing tool call. It is the value the reading of the parent's compaction settings (5.4)
   already uses for the parent's own project file.
 
+A port that throws, or that returns something else than a boolean, fails the launch with the cause
+before a worker process exists: no worker is started on a decision nobody made. (The governing
+extension's port returns a recorded value and cannot throw; the sentence binds the supervisor.)
+
 A running worker keeps the decision it was launched with; its next launch reads it again. Pi itself
-fixes a session's trust when it loads resources (session start and reload).
+fixes a session's trust when it loads resources (session start and reload); the extension is bound
+again then (a retained binding is attached to the new context), which is where the decision is
+recorded for launches that no governing tool call precedes (a queued task's reload, a recovery, a
+queued reviewer).
 
 **Placement.** The property belongs to the one place that creates a worker's settings, the worker,
 and the decision to the side that holds it, the supervisor in the governing session. The supervisor
@@ -562,6 +569,35 @@ does not reach a worker there.
   directory (searched four levels deep on 2026-12-03, worktrees left out).
 - The reading of the parent's compaction settings (5.4) is unchanged; what a worker is given of
   them still goes before the worker's own settings, read or not.
+
+### 5.7 Unit T after its first review (2026-12-03, binding)
+
+The first candidate (commit `3cf723bbb`) was reviewed in full; the reviewer's verdict was to
+approve, with four recorded findings (R1 to R4). The gate did not record it: the reviewer's
+submission carried an empty list of blockers beside the approval, which the gate's protocol refuses
+(`approve must not carry blockers`), and a refused submission ends the review. The findings were
+read from the reviewer's session. The coordinator read the candidate's non-test code against 5.6
+(it is as stated) and ran the mutation list fixed before the code: 10 of 11 entries and the control
+were killed; the survivor is the reviewer's R3. No production code changes. Corrections:
+
+1. **The decision recorded when the session is bound again has no test** (R3; the list's surviving
+   entry: with that recording disabled every test passes, because in the tests every launch
+   follows a governing tool call, which records the decision itself). A test: a retained binding
+   is attached to a context whose decision differs from the one last recorded, and a launch that
+   no governing tool call precedes carries the new decision.
+2. **A port that throws has no test** (R1). A test of the sentence added to 5.6 above: the launch
+   fails with the port's text and no worker process is made.
+3. **A test that cannot fail for its reason is removed** (R2): "a project that is not trusted and
+   a settings file that is not JSON" passes whether the worker reads the file or not (Pi turns a
+   file it cannot parse into empty settings), and passed on the base. The coordinator's brief had
+   asked for it. It is deleted, with what only it used.
+
+Recorded and left: R4, a launch that restores a checkpoint is not tested apart from a reload
+(read: both go through the one function that reads the port and the one that builds the payload).
+
+Seen with this, outside the unit and not changed: a reviewer's submission that the gate's protocol
+refuses ends the review with an error instead of being returned to the reviewer for another
+submission, and an approval with an empty list of blockers is such a submission.
 
 ## 6. Out of scope, named
 
