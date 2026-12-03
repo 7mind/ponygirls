@@ -101,7 +101,8 @@ private[retrieval] enum FailurePoint {
   * [[StorageFailure]] of the class, refused or after its commit. `refuse`: of the units of work that make `call`,
   * counted from 1, those that `which` names are refused with the class, and `refused` then runs with the unit's
   * number, after the unit and outside it. Only an unknown outcome can follow a commit: the other classes say that
-  * nothing of the unit exists. A unit that `work` itself fails is not refused. Every other unit is the inner store's. */
+  * nothing of the unit exists. A unit that `work` itself fails is not refused. Every other unit is the inner store's,
+  * and so is its own `claim`, failed as a unit that makes [[IndexCall.Claim]] (its Scaladoc says how). */
 private[retrieval] final class FailingStore(inner: RetrievalStore) extends RetrievalStore {
   private final class Plan(val call: IndexCall,val failureClass: StorageFailureClass,val point: FailurePoint,val which: Int => Boolean,val refused: Int => Unit) {
     val units=new AtomicInteger
@@ -166,6 +167,18 @@ private[retrieval] final class FailingStore(inner: RetrievalStore) extends Retri
   }
   def unit[A](work: RetrievalUnit => A): IO[A] = failing[A]((made,ended) => inner.unit(view => ended(work(new Whole(view,made)))))
   def read[A](work: RetrievalReads => A): IO[A] = failing[A]((made,ended) => inner.read(view => ended(work(new Reads(view,made)))))
+  /** The store's own claim, failed as a unit of work that makes [[IndexCall.Claim]] is, and counted among them. It is
+    * the inner store's call, whatever units that is made of, so the failure falls around the call and not inside a
+    * unit: refused, the inner store is not asked, and nothing of the call exists; after a commit, the inner store's
+    * call has ended, claim and all, and the caller is told the failure instead. */
+  def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = IO.defer {
+    val taken=armed.get.filter(_.call==IndexCall.Claim).flatMap { plan => val number=plan.units.incrementAndGet(); Option.when(plan.which(number))((plan,number)) }
+    taken match {
+      case Some((plan,number)) if plan.point==FailurePoint.Refused => IO.blocking(plan.refused(number)) *> IO.raiseError(StorageFailure(plan.failureClass,None))
+      case Some((plan,_)) => inner.claim(leaseSeconds,now) *> IO.raiseError(StorageFailure(plan.failureClass,None))
+      case None => inner.claim(leaseSeconds,now)
+    }
+  }
 }
 /** One namespace of a backend for one case. `index`: as a service without account control opens it. */
 private[retrieval] final class IndexFixture(val backend: Backend,val profile: Option[RetrievalProfile],val candidatesPerLeg: Int) {

@@ -5,7 +5,7 @@ import haystack.domain.*
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
 import ponygirls.auth.{AccountReads, AccountStorage, AccountStore}
-import ponygirls.retrieval.{RetrievalReads, RetrievalStore, RetrievalUnit}
+import ponygirls.retrieval.{RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** The operations of a storage that a case can make fail. */
@@ -82,6 +82,9 @@ final class FailingStorage(inner: HaystackStorage, val failures: StoreFailures) 
     export store.{namespace, controlsIndexing, failureCode}
     def unit[A](work: RetrievalUnit => A): IO[A] = failures.unit(unitOperation, store.unit[A])(work)
     def read[A](work: RetrievalReads => A): IO[A] = failures.unit(readOperation, store.read[A])(work)
+    // The store's own claim is a unit of work of the index to a case that arms one, and one call of the store: refused,
+    // the store is not asked, whatever units its claim is made of.
+    def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = failures.call(unitOperation)(store.claim(leaseSeconds, now))
   }
   val index: RetrievalStore = failing(inner.index, StorageOperation.IndexUnit, StorageOperation.IndexRead)
   val background: RetrievalStore = failing(inner.background, StorageOperation.BackgroundUnit, StorageOperation.BackgroundRead)
