@@ -69,9 +69,15 @@ object StoreShape {
   val ProductionBucket = 1024
   /** The most rows of a page. */
   val PageRows = 256
-  /** A message's source is purged from the index by four statements, so a part of eight holds the writers' queue for
-    * about a quarter of a second (the design's 2.8, item 6). */
-  val ProductionExpiryPart = 8
+  /** A part's sources are purged from the index in one call, by ranges of its keys whatever their number up to the
+    * thousand rows one range of the index reads, so a part's unit is nine statements at 8 messages and at 256.
+    * Measured through the storage on an owned server at a load of 43 to 47 (`blabber/README.md`, "The storage on
+    * ClickHouse"): a part of 256 messages holds the writers' queue for 147 ms at the median (169 at the most) where
+    * each message has a job, an accepted vector and a publication, and for 112 ms in an index without a profile; a
+    * part of 8 for 117 and 89 ms. So a request waits behind a part for about as long as behind a post, and a backlog
+    * of 100 000 messages is 391 parts. Its block is six row versions a message with a profile: 1 537 of the
+    * 1 048 448 a unit may change. */
+  val ProductionExpiryPart = 256
   /** JSON may write a byte of a body as six: a page of messages of `bodyBytes` each is within an answer of
     * `maxAnswerBytes` when it has at most this many rows (the design's B9). */
   def messagePage(maxAnswerBytes: Long, bodyBytes: Int): Int = (maxAnswerBytes / (6L * bodyBytes.max(1))).min(PageRows.toLong).max(1L).toInt

@@ -22,7 +22,7 @@ import scala.concurrent.duration.*
   * '''The store's shape in the suites''' ([[Shape]]) is small where production's is large, so that the cases cross
   * what the adapter does in pages and in buckets: a bucket of 16 sequences (1 024 in production: no case of the
   * contract stores 1 024 messages in a room, so with production's bucket nearly no line that names a bucket would
-  * run), a page of 5 participants and of 7 messages (256 in production), and a part of one row for retention (8).
+  * run), a page of 5 participants and of 7 messages (256 in production), and a part of one row for retention (256).
   * The production values are held by the storage's own suite (`ClickHouseStorageSuite`).
   *
   * '''The bound of a case''' on this leg is five minutes (owner decision Q297; [[bound]]), where the three other
