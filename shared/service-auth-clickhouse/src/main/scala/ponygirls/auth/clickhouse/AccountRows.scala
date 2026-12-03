@@ -88,6 +88,10 @@ private[clickhouse] final class AccountRows(rows: UnitRows) extends AccountRepos
     lookup(digest)
     storedSession(digest)
   }
+  /** Holds by construction, as `lockOwner` does: nothing to take. The unit reads the row at its one state, and a
+    * unit that writes lands only on that state: of two units that pin or end one session, the one that commits
+    * second is refused (`conflict-with-writer`). */
+  def pinSession(digest: String): Option[StoredSession] = session(digest)
   def insertSession(row: StoredSession): Unit = rows.call {
     RowChecks.session(row)
     wellFormed(row.id, row.owner)
@@ -97,13 +101,19 @@ private[clickhouse] final class AccountRows(rows: UnitRows) extends AccountRepos
     rows.put(SessionId, row.id, row.digest)
     rows.put(SessionOwner, under(row.owner, row.digest), body)
   }
-  def deleteSession(digest: String): Unit = rows.call {
+  /** Whether the unit's state holds the session, which is then removed with its three rows. The unit's own reading
+    * is the truth here: its writes land only on the state it read, so a unit that removes a session which another
+    * unit removed first loses its commit (`conflict-with-writer`) and nothing of it exists, what it told a service
+    * through the unit's view included; a unit that begins after that removal reads no row and answers false. */
+  def deleteSession(digest: String): Boolean = rows.call {
     lookup(digest)
-    storedSession(digest).foreach { row =>
+    val stored = storedSession(digest)
+    stored.foreach { row =>
       rows.delete(Session, row.digest)
       rows.delete(SessionId, row.id)
       rows.delete(SessionOwner, under(row.owner, row.digest))
     }
+    stored.nonEmpty
   }
 
   private def readToken(kind: String, body: String): StoredToken = AccountCodecs.token(kind, body)
@@ -131,6 +141,8 @@ private[clickhouse] final class AccountRows(rows: UnitRows) extends AccountRepos
     lookup(digest)
     storedToken(digest)
   }
+  /** Holds by construction, as `pinSession` does. */
+  def pinToken(digest: String): Option[StoredToken] = tokenByDigest(digest)
   def token(id: String): Option[StoredToken] = rows.call {
     lookup(id)
     tokenOf(id)
@@ -160,6 +172,24 @@ private[clickhouse] final class AccountRows(rows: UnitRows) extends AccountRepos
       rows.delete(Token, row.digest)
       rows.delete(TokenId, row.id)
       rows.delete(TokenOwner, under(row.owner, row.id))
+    }
+  }
+  /** A token that is not stored stays absent. The stored row is written again with the digest, the name and the
+    * scopes given and as not revoked; its owner, its creation time and whether configuration manages it are taken
+    * from the stored row. A new digest moves the row of `account.token`: the old key is removed, and a digest that
+    * another token holds is refused as a fault. */
+  def updateToken(id: String, digest: String, name: String, scopes: Vector[String]): Unit = rows.call {
+    lookup(id)
+    tokenOf(id).foreach { row =>
+      val next = row.copy(digest = digest, name = name, scopes = scopes, revoked = false)
+      RowChecks.token(next)
+      wellFormed(next.name)
+      wellFormed(next.scopes*)
+      if (next.digest != row.digest) {
+        if (rows.get(Token, next.digest).nonEmpty) refuse("a token with this digest is stored")
+        rows.delete(Token, row.digest)
+      }
+      store(next)
     }
   }
 }

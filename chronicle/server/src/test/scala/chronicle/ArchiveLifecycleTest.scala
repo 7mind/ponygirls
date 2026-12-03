@@ -18,6 +18,7 @@ import scala.collection.mutable
   * A third store, on ClickHouse, runs the cases whose parts it has (StorePart); what only that store has of a start is
   * chronicle.storage.clickhouse.ClickHouseStartTest. */
 abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import ArchiveStateFixtures.*
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private def code(body: => Any): String = intercept[DomainError](body).code
@@ -103,6 +104,32 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     // The heads the older jobs held up are claimed now.
     assertEquals(claim(s,"a").jobId,head.jobId); assertEquals(claim(s,"b").jobId,waiting.jobId)
   }}
+  on(StorePart.Content,StorePart.Jobs)("a start that ends an unfinished job of an older revision superseded leaves it without the stage of its last failure; a job that failed of its own keeps its verdict and its stage") { store { s =>
+    val archive=s.archive
+    // a: the job of revision 1 failed once with a stage and was claimed again; a newer head left it Running under its
+    // valid lease, as a previous process left it.
+    val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
+    archive.fail(claim(s,"a"),"model-timeout",IndexingStage.Embedding)
+    assertEquals(claim(s,"a").jobId,older.jobId)
+    val head=archive.ingest("a",revision(identity,1,answered))
+    val left=s.job(older.jobId)
+    assertEquals((left.state,left.error,left.stage),(JobState.Running,Some("model-timeout"),Some(IndexingStage.Embedding)))
+    // b: an older revision's job that failed of its own, with a stage.
+    val failedSource=source(); val failed=archive.ingest("b",revision(failedSource,0,question))
+    archive.fail(claim(s,"b"),IndexingBudget.exceededCode,IndexingStage.Embedding)
+    archive.ingest("b",revision(failedSource,1,answered))
+    val verdict=s.job(failed.jobId)
+    assertEquals((verdict.state,verdict.error,verdict.stage),(JobState.Failed,Some(IndexingBudget.exceededCode),Some(IndexingStage.Embedding)))
+    started(s,s.config)
+    val ended=s.job(older.jobId)
+    assertEquals((ended.state,ended.error,ended.stage),(JobState.Failed,Some(Jobs.supersededRevision),None))
+    // What the owner's status read shows of the job is what the store keeps of it.
+    val shown=archive.statuses("a",0,100).jobs.find(_.id==older.jobId).get
+    assertEquals((shown.state,shown.error,shown.failureStage),(JobState.Failed,Some(Jobs.supersededRevision),None))
+    assertEquals(s.job(failed.jobId),verdict,"a job that failed of its own keeps its verdict and its stage")
+    assertEquals(claim(s,"a").jobId,head.jobId)
+  }}
+
   on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("a start gives every unfinished job the claim-order values it lacks, from one time: bulk for a current rebuild's member and for a retried job, fresh otherwise") { store { s =>
     val plain=queued(s,"a")
     val retried=queued(s,"a"); s.retry(retried.jobId)
@@ -196,7 +223,7 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(s.epochs.indexing(),indexing)
     assertEquals(List("a","b","c").map(s.queue.owners(_).enabled),List(true,true,true))
   }}
-  on(StorePart.Content,StorePart.Jobs)("a start that its declaration refuses in the first phase changes nothing and reports nothing; the next start does it all") { store { s =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Find,StorePart.Context)("a start that its declaration refuses in the first phase changes nothing and reports nothing; the next start does it all") { store { s =>
     val archive=s.archive; val base=s.config
     val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
     val head=archive.ingest("a",revision(identity,1,answered))

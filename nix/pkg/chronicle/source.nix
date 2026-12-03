@@ -26,9 +26,11 @@ let
     "shared/service-auth-clickhouse/src/main" "shared/retrieval-clickhouse/src/main" ];
   manure = [ "manure/server/src" "manure/server/native-image" ];
   manureScripts = [ "scripts/manure-native-image.sh" "scripts/manure-probe-classpath.sh" ];
-  # The shared test-only password hasher, which Manure's suites give their account plane on both stores (sbt test->test
-  # dependency). The shared in-memory account stores are main sources and come with `shared`.
-  manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ];
+  # What Manure's suites take of the account module's test sources (sbt test->test dependency): the test-only password
+  # hasher, which they give their account plane on both stores, and the guard of the password derivations with the
+  # probe of PBKDF2 it rests on, which its two account suites run every case under. The shared in-memory account stores
+  # are main sources and come with `shared`.
+  manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ] ++ accountGuardTestFixtures;
   # The guard alone, which Blabber's suites run every case under (sbt test->test dependency): the guard and the probe of
   # PBKDF2 it rests on.
   accountGuardTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/UnitsOpen.scala"
@@ -118,10 +120,16 @@ in {
     # The runner, and the launcher and tool pins that test_current_target_harness.py reads.
     "manure/scripts/target-suite.py" "manure/scripts/run-owned-target.sh" "manure/scripts/acceptance-tools-x86_64-linux.json"
     "manure/pyproject.toml" "shared/account-web" "shared/ui-web" ]);
-  # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only.
-  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ accountGuardTestFixtures ++ [ "blabber/generated/scala"
+  # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only. The server's
+  # test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures (sbt
+  # test->test): they compile here and run in blabber-clickhouse-jvm.
+  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ accountGuardTestFixtures ++ [ "blabber/generated/scala"
     "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json" "blabber/scripts/test-postgres.sh"
     "scripts/junit-gate.py" ]);
+  # The suites of Blabber's ClickHouse storage: the same test sources, their runner and the fixture it starts.
+  blabberClickhouseJvmTests = backendSource "blabber-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ accountGuardTestFixtures ++ [
+    "blabber/generated/scala" "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json"
+    "blabber/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   # The native executable: the server's main sources, its generated contract code and the migrations it embeds.
   blabberServer = backendSource "blabber-native-source" (common ++ shared ++ [ "blabber/generated/scala" "blabber/server/src/main" "blabber/migrations" ]);
   # The native check's runner and its HTTP driver; the executable comes from the package.

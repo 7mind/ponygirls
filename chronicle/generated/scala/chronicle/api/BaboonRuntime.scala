@@ -23,6 +23,7 @@ package chronicle.api {
     register("chronicle.api/:#LoginRequest", Lazy(LoginRequest_JsonCodec))
     register("chronicle.api/:#GroupInfo", Lazy(GroupInfo_JsonCodec))
     register("chronicle.api/:#CollectorProgressAck", Lazy(CollectorProgressAck_JsonCodec))
+    register("chronicle.api/:#SearchScope", Lazy(SearchScope_JsonCodec))
     register("chronicle.api/:#ArchiveSort", Lazy(ArchiveSort_JsonCodec))
     register("chronicle.api/:#CollectorStatus", Lazy(CollectorStatus_JsonCodec))
     register("chronicle.api/:#MutationReceipt", Lazy(MutationReceipt_JsonCodec))

@@ -13,6 +13,7 @@ import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 
 abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   protected def suiteConfig(): Config = { val base=Fixtures.config(); base.copy(annotation=base.annotation.copy(timeoutSeconds=900,requestPolicy=AnnotationRequestPolicy.GlmMaxReasoning),indexing=IndexingCapacity(2,2,3)) }
   /** A case's configuration, catalog and archive, and the change of an owner's target profile. */
   protected def withArchive(f: (Config,IndexProfileCatalog,SessionArchive & PassageReader,(String,String) => Unit) => Unit): Unit =

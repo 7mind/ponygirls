@@ -100,7 +100,7 @@ object Main extends IOApp {
       _<-Resource.eval(stage("database-wait",IO.interruptibleMany(DatabaseWait.await(source.database,source.startWait,waitLine))))
       database<-JdbcDatabase.service(source.database,JdbcPoolSizing.compatible(source.database.limits)).adaptError(staged("database"))
     }yield PostgresStorage(database,config.retrieval.policy,profile(config),config.indexingPolicy)
-    stores.use(from=>new StoreReturn(from,reached,name,PieceBounds.production,say,_=>IO.unit).run)
+    stores.use(from=>new StoreReturn(from,reached,name,say,_=>IO.unit).run)
   }
 
   /** The one place that names a backend: the storage of the store the configuration selects, opened for the process;
@@ -129,10 +129,18 @@ object Main extends IOApp {
     }
   }
 
-  /** Fault texts are fixed only for configuration faults; a migration refusal is fixed text and a row count. Two texts
-    * name a store, in the bounded form the migration tool recorded (scheme, host, port, database: never a
-    * credential): the configuration fault of a start on a retired store, which also says when it was retired, and the
-    * tool's `source-retired`. The
+  /** Fault texts are fixed only for configuration faults; a migration refusal is fixed text and a row count.
+    *
+    * '''What a message may carry besides fixed text''' (the runtime's rule for a service's known failures is "no
+    * value"; these are the exceptions, and there is no other): a count of rows (`MigrationRefused`); the name of the
+    * store a PostgreSQL store was retired for, as the ledger's row holds it, and the time of that row (the
+    * configuration fault of a start on a retired store; the tool's two `source-retired` texts that name a store);
+    * and the origin of the store a ClickHouse store was left for, as its import's row holds it (the configuration
+    * fault of a start on such a store). The name reaches a message only out of a row that matches the whole form the
+    * tool writes (`Migrations`: a scheme, a host, a port and a database's name in 400 characters of a URL's
+    * alphabet, which leaves no place for a user, a password or a query), the time is the database's own, and the
+    * origin only when it is of the letters an origin is made of (`ClickHouseStorage`); a row of any other form is
+    * told as an unknown migration, with no value. Nothing a request or a document holds reaches a message. The
     * ClickHouse engine's own failures and its start wait's are named by the engine's module. A refusal of the index
     * or of the embedding client (`RetrievalError`) is named by its code, as a refusal of the accounts is, never by its
     * text, which may hold a value: a start that the index refuses says `conflict`, `invalid` or `config`. */

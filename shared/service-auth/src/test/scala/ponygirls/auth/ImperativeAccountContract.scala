@@ -11,6 +11,14 @@ private[auth] trait ImperativeBackend {
   def transaction[A](work: (ImperativeUserRepository, AccountRepository) => A): A
 }
 
+/** A store's public parts for a service that puts sessions of its own in front of the library's (design
+  * `20261201-1843`, 2.8), in the transaction of the backend that is running: the library's own sessions as the object
+  * a service passes calls on to, and the imperative core over the sessions it is given. */
+private[auth] trait LibraryParts {
+  def sessions(directory: () => Vector[AccountUser]): AccountSessions
+  def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory, derived: Derived, clock: Clock): ImperativeAccounts
+}
+
 /** The behaviour of imperative accounts, specified once against the user store and the service ports.
   * Sessions and tokens are the shared `Accounts` over the backend's account store, so liveness is the real rule.
   */
@@ -20,6 +28,11 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
 
   /** Starts from empty stores. */
   protected def withBackend(body: ImperativeBackend => Unit): Unit
+  /** How the contract's sessions reach the session store. None: over the shared `Accounts`, and the core is built
+    * over the contract's sessions directly. A store's public parts: the contract's sessions pass every call on to the
+    * library's own sessions as the store gives them to a service, and the core is the store's over a caller's
+    * sessions; every case then holds with the same answers (design 7.3, case 13). */
+  protected def library: Option[LibraryParts] = None
 
   private val password = "synthetic account password"
   private val newPassword = "synthetic replacement password"
@@ -47,43 +60,59 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     def advance(by: Duration): Unit = now = now.plus(by)
   }
 
-  /** `AccountSessions` over the shared session store. It also enforces the port protocol of design D22:
-    * owner locks are taken in one call, and no owner is touched without its lock.
+  /** `AccountSessions` over the shared session store: what the contract's sessions pass on to when the suite gives
+    * no public parts of a store. */
+  private final class OverAccounts(shared: Accounts, rows: AccountRepository, directory: () => Vector[AccountUser]) extends AccountSessions {
+    def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = shared.lockOwners(declarative, imperative)
+    def sessionOwner(secret: String): Option[String] = Some(secret).filter(Secrets.canonical).flatMap(value => rows.session(Secrets.digest(value))).map(_.owner)
+    def live(session: AccountCredential): Boolean = shared.live(directory(), session.userId, session.tokenId, session.digest)
+    def establish(user: AccountUser, replaced: Option[String]): AccountSession = shared.establish(directory().filterNot(_.id == user.id) :+ user, user.id, replaced).session
+    def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = shared.revokeSessions(userId, keep)
+    def revokeTokens(userId: String): Unit = shared.revokeTokens(userId)
+    def activated(user: AccountUser): Unit = ()
+    def updated(user: AccountUser): Unit = ()
+  }
+  /** The contract's sessions, a service's own: they pass every call on to `inner` (the shared session store, or the
+    * library's own sessions as a store gives them) and add the contract's part. They also enforce the port protocol
+    * of design D22: owner locks are taken in one call, and no owner is touched without its lock.
     */
-  private final class SharedSessions(shared: Accounts, rows: AccountRepository, directory: () => Vector[AccountUser], world: World) extends AccountSessions {
+  private final class SharedSessions(inner: AccountSessions, world: World) extends AccountSessions {
     private var locked = Option.empty[Set[String]]
     private def holding(owner: String): Unit = assert(locked.exists(_(owner)), s"owner $owner is used without its lock")
     def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = {
       assert(locked.isEmpty, "owner locks are acquired in one call")
-      shared.lockOwners(declarative, imperative)
+      inner.lockOwners(declarative, imperative)
       locked = Some((declarative ++ imperative).toSet)
     }
-    def sessionOwner(secret: String): Option[String] = Some(secret).filter(Secrets.canonical).flatMap(value => rows.session(Secrets.digest(value))).map(_.owner)
+    def sessionOwner(secret: String): Option[String] = inner.sessionOwner(secret)
     def live(session: AccountCredential): Boolean = {
       holding(session.userId)
-      shared.live(directory(), session.userId, session.tokenId, session.digest)
+      inner.live(session)
     }
     def establish(user: AccountUser, replaced: Option[String]): AccountSession = {
       (Vector(user.id) ++ replaced.flatMap(sessionOwner)).foreach(holding)
-      shared.establish(directory().filterNot(_.id == user.id) :+ user, user.id, replaced).session
+      inner.establish(user, replaced)
     }
     def revokeSessions(userId: String, keep: Option[AccountCredential]): Unit = {
       holding(userId)
-      shared.revokeSessions(userId, keep)
+      inner.revokeSessions(userId, keep)
     }
     def revokeTokens(userId: String): Unit = {
       holding(userId)
-      shared.revokeTokens(userId)
+      inner.revokeTokens(userId)
     }
     def activated(user: AccountUser): Unit = {
       holding(user.id)
       if (world.failActivation) throw AccountFailure("username-unavailable")
       world.hooks += s"activated:${user.id}"
+      inner.activated(user)
     }
     def updated(user: AccountUser): Unit = {
       holding(user.id)
       world.hooks += s"updated:${user.id}:${user.enabled}"
+      inner.updated(user)
     }
+    override def adminChanged(userId: String): Unit = inner.adminChanged(userId)
   }
 
   private final class Scope(val core: ImperativeAccounts, shared: Accounts, val users: ImperativeUserRepository, val rows: AccountRepository) {
@@ -114,8 +143,14 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     def scope[A](work: Scope => A): A = derivations.blocking { derived =>
       backend.transaction { (users, rows) =>
         val shared = new Accounts(rows, clock)
-        lazy val core: ImperativeAccounts = new ImperativeAccounts(users, settings, declared, sessions, name => retained(name), derived, clock)
-        lazy val sessions: AccountSessions = new SharedSessions(shared, rows, () => core.directory, this)
+        lazy val core: ImperativeAccounts = library match {
+          case None => new ImperativeAccounts(users, settings, declared, sessions, name => retained(name), derived, clock)
+          case Some(parts) => parts.core(settings, declared, sessions, name => retained(name), derived, clock)
+        }
+        lazy val sessions: AccountSessions = new SharedSessions(library match {
+          case None => new OverAccounts(shared, rows, () => core.directory)
+          case Some(parts) => parts.sessions(() => core.directory)
+        }, this)
         work(new Scope(core, shared, users, rows))
       }
     }

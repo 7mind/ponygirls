@@ -109,7 +109,9 @@ class MigrationsTest extends ContractSuite {
     _ <- legacy(db)
     _ <- db.transaction(c => Sql.update(c, "INSERT INTO schema_migrations(version) VALUES('9999-future')"))
     before <- snapshot(db)
-    _ <- expectFault(Migrations.initialize(db, Activity), "config")
+    unknown <- expectFault(Migrations.initialize(db, Activity), "config")
+    // The text of a refused schema, as every build has told it: the store is not retired, and no line says more.
+    _ = assertEquals(unknown.message, "unknown database migration")
     after <- snapshot(db); _ = assertEquals(after, before)
     versions <- db.transaction(c => Sql.rows(c, "SELECT version FROM schema_migrations ORDER BY version")(_.getString(1)))
     _ = assertEquals(versions, Vector("0001-initial", "0002-search", "0003-tags", "9999-future"))
@@ -135,6 +137,8 @@ class MigrationsTest extends ContractSuite {
     _ <- storage.retire(retirement)
     _ <- (snapshot(db), ledger).tupled.map(assertEquals(_, retired))
     _ <- storage.exporting(PieceBounds.production)(view => IO.pure(view.retirement)).map(assertEquals(_, Some(retirement)))
+    origin <- storage.exporting(PieceBounds.production)(view => IO.pure(view.origin))
+    _ <- storage.standing.map(assertEquals(_, StoreStanding(origin, Some(retirement))))
     other = Retirement.of("http://clickhouse.example:8123/another", "content")
     _ <- refusal(storage.retire(other)).map(assertEquals(_, Some(TransferRefusal.SourceRetired)))
     _ <- refusal(storage.restore(other)).map(assertEquals(_, Some(TransferRefusal.SourceRetired)))
@@ -144,6 +148,15 @@ class MigrationsTest extends ContractSuite {
     _ <- invalid.traverse_(held => (storage.retire(held).attempt, storage.restore(held).attempt).mapN((retire, restore) =>
       assert(retire.left.exists(_.isInstanceOf[IllegalArgumentException]) && restore.left.exists(_.isInstanceOf[IllegalArgumentException]), held)))
     _ <- (snapshot(db), ledger).tupled.map(assertEquals(_, retired))
+    // A build takes back only what it can read: account tables at a version above this binary's are a later build's.
+    _ <- Vector("ponygirls_account_schema" -> 2, "ponygirls_imperative_schema" -> 1).traverse_ { (table, own) => for {
+      _ <- db.transaction(c => Sql.update(c, s"UPDATE $table SET version=${own + 1}"))
+      _ <- refusal(storage.standing.void).map(assertEquals(_, Some(TransferRefusal.RetiredByLater)))
+      _ <- refusal(storage.restore(retirement)).map(assertEquals(_, Some(TransferRefusal.RetiredByLater)))
+      _ <- refusal(storage.exporting(PieceBounds.production)(_ => IO.unit)).map(assertEquals(_, Some(TransferRefusal.RetiredByLater)))
+      _ <- db.transaction(c => Sql.update(c, s"UPDATE $table SET version=$own"))
+    } yield () }
+    _ <- (snapshot(db), ledger).tupled.map(assertEquals(_, retired))
     _ <- storage.restore(retirement)
     _ <- (snapshot(db), ledger).tupled.map(assertEquals(_, before))
     _ <- storage.restore(retirement) *> Migrations.initialize(db, Activity)
@@ -152,9 +165,45 @@ class MigrationsTest extends ContractSuite {
     _ <- db.transaction(c => Sql.update(c, "INSERT INTO schema_migrations(version) VALUES('9999-future')"))
     _ <- refusal(storage.retire(retirement)).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
     _ <- refusal(storage.restore(retirement)).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
-    // Beside such a row, a row of the retirement's form is told as every unknown row is.
+    _ <- refusal(storage.standing.void).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
     _ <- db.transaction(c => Sql.update(c, "INSERT INTO schema_migrations(version) VALUES(?)", "migrated-to=http://clickhouse.example:8123/haystack content=" + retirement.content))
-    unknown <- expectFault(Migrations.initialize(db, Activity), "config"); _ = assertEquals(unknown.message, "unknown database migration")
+    // One row of the retirement's form beside a row named as a migration that this binary does not have: a later build retired the store.
+    time <- db.transaction(c => Sql.rows(c, "SELECT applied_at FROM schema_migrations WHERE version LIKE 'migrated-to=%'")(_.getTimestamp(1).toInstant.truncatedTo(java.time.temporal.ChronoUnit.SECONDS)).head)
+    later <- expectFault(Migrations.initialize(db, Activity), "config")
+    _ = assertEquals(later.message, s"the store was migrated to http://clickhouse.example:8123/haystack at $time and retired by a later build of this server than this binary: use that build or a later one")
+    all = Vector(storage.standing.void, storage.restore(retirement), storage.exporting(PieceBounds.production)(_ => IO.unit))
+    _ <- all.traverse_(refusal(_).map(assertEquals(_, Some(TransferRefusal.RetiredByLater))))
+    // A row of neither form beside them, or a second row of the retirement's form, is of no build: unknown, as before.
+    _ <- Vector("a row of no form", "migrated-to=http://clickhouse.example:8123/another content=" + retirement.content).traverse_ { row => for {
+      _ <- db.transaction(c => Sql.update(c, "INSERT INTO schema_migrations(version) VALUES(?)", row))
+      unknown <- expectFault(Migrations.initialize(db, Activity), "config"); _ = assertEquals(unknown.message, "unknown database migration")
+      _ <- all.traverse_(refusal(_).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent))))
+      _ <- db.transaction(c => Sql.update(c, "DELETE FROM schema_migrations WHERE version=?", row))
+    } yield () }
+    _ <- all.traverse_(refusal(_).map(assertEquals(_, Some(TransferRefusal.RetiredByLater))))
+  } yield () }) }
+
+  test("a store that an earlier build laid out and retired, its ledger short of this binary's later migrations: it says for what it is retired and is taken back as it is, and the next start applies what is missing; it is not exported, which says that it is retired and names the way back, and not retired anew; an unretired store of an earlier layout is told as before") { run(emptyDatabase.use { db => for {
+    _ <- legacy(db, throughFive)
+    storage = postgres.PostgresStorage(db, TransferSupport.policy, None, TransferSupport.indexing)
+    refusal = (unit: IO[Unit]) => unit.attempt.map(_.left.toOption.collect { case TransferRefused(found) => found })
+    exported = refusal(storage.exporting(PieceBounds.production)(_ => IO.unit))
+    retirement = Retirement.of("http://clickhouse.example:8123/haystack", "content")
+    // Not retired, of an earlier layout: nothing new.
+    _ <- exported.map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
+    _ <- refusal(storage.retire(retirement)).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
+    earlier <- storage.standing; _ = assertEquals(earlier.retirement, None)
+    // As the earlier build retired it: its migrations and the one row.
+    _ <- db.transaction(c => Sql.update(c, "INSERT INTO schema_migrations(version) VALUES(?)", "migrated-to=http://clickhouse.example:8123/haystack content=" + retirement.content))
+    _ <- storage.standing.map(assertEquals(_, StoreStanding(earlier.origin, Some(retirement))))
+    _ <- exported.map(assertEquals(_, Some(TransferRefusal.SourceRetiredEarlier)))
+    _ <- refusal(storage.retire(retirement)).map(assertEquals(_, Some(TransferRefusal.SourceNotCurrent)))
+    fault <- expectFault(Migrations.initialize(db, Activity), "config"); _ = assert(fault.message.startsWith("the store was migrated to http://clickhouse.example:8123/haystack at "), fault.message)
+    _ <- storage.restore(retirement)
+    versions <- db.transaction(c => Sql.rows(c, "SELECT version FROM schema_migrations ORDER BY version")(_.getString(1))); _ = assertEquals(versions, throughFive)
+    _ <- Migrations.initialize(db, Activity)
+    _ <- storage.standing.map(assertEquals(_, StoreStanding(earlier.origin, None)))
+    _ <- storage.exporting(PieceBounds.production)(view => IO.pure(view.retirement)).map(assertEquals(_, None))
   } yield () }) }
 
   test("injected cutover ledger failure rolls back schema changes and successful retry installs once") { run(emptyDatabase.use { db => for {

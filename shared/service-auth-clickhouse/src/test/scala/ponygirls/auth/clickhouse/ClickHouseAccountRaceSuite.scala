@@ -7,7 +7,7 @@ import java.nio.file.Files
 import java.time.{Clock, Duration, Instant, ZoneOffset}
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.*
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, TestDatabase, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, Row, TestDatabase, WriteView}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** ClickHouse only: what this store does where PostgreSQL makes one transaction wait for a lock another holds
@@ -403,6 +403,97 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
         Option.when(!standing && sessions.nonEmpty)(slot)
       }
       assertEquals(violations, Vector.empty, s"slots in which the disabled user had a session; sign-in and reconciliation of each round ended: $counts")
+    }
+  }
+
+  // ---- pin and endSession (design `20261201-1843`, 2.9; 7.3 case 9). Nothing is taken here: a unit reads the
+  // credential at its one state, and of two units that write, the one that commits second is refused. ----
+  {
+    /** A mint as a service makes one: the owner's exclusion, the session's pin, and the library's issue by it. */
+    def mint(storage: ClickHouseAccountStorage, session: AccountSession)(gate: Held): IO[(Boolean, Option[String])] = storage.transaction { store =>
+      gate.pass()
+      store.lockOwners(Vector("alice"), Vector.empty)
+      val pinned = store.pin(Synthetic.users, session.credential)
+      (pinned, Option.when(pinned)(store.issue(Synthetic.users, session.credential, "Minted").token.id))
+    }
+    def end(storage: ClickHouseAccountStorage, session: AccountSession)(gate: Held): IO[Unit] = storage.transaction { store =>
+      gate.pass()
+      store.endSession(Synthetic.users, session.credential)
+    }
+    def prepared(storage: ClickHouseAccountStorage): AccountSession = storage.transaction { store =>
+      store.installDeclared(Synthetic.declared, Synthetic.users)
+      store.loginReplacing(Synthetic.users, "alice", Synthetic.Secret, Synthetic.verified, None).session
+    }.unsafeRunSync()
+
+    test("a unit pins a session and writes by its authority, then another process ends that session by its credential and commits first: the pinning unit fails conflict-with-writer and nothing of it exists; made again, its pin answers that the session is not live") {
+      processes { (db, first, second) =>
+        val (minting, ending) = (TestStores.storage(first, clock), TestStores.storage(second, clock))
+        val session = prepared(minting)
+        val (lost, _) = overtaken(mint(minting, session), end(ending, session)(unheld))
+        conflict(lost)
+        assertEquals((kinds(db, AccountKinds.Session), kinds(db, AccountKinds.Token)), (Vector.empty, Vector.empty))
+        assertEquals(mint(minting, session)(unheld).unsafeRunSync(), (false, None))
+        assertEquals(kinds(db, AccountKinds.Token), Vector.empty)
+      }
+    }
+
+    test("a unit reads the state to end a session by its credential, then another process pins that session, writes by its authority and commits first: the ending unit fails conflict-with-writer and the session stays; made again it ends the session, after the unit that pinned it") {
+      processes { (db, first, second) =>
+        val (minting, ending) = (TestStores.storage(first, clock), TestStores.storage(second, clock))
+        val session = prepared(minting)
+        val (lost, minted) = overtaken(end(ending, session), mint(minting, session)(unheld))
+        conflict(lost)
+        assertEquals((minted._1, minted._2.nonEmpty, kinds(db, AccountKinds.Session), kinds(db, AccountKinds.Token).size), (true, true, Vector(session.credential.digest), 1))
+        end(ending, session)(unheld).unsafeRunSync()
+        assertEquals((kinds(db, AccountKinds.Session), kinds(db, AccountKinds.Token).size), (Vector.empty, 1))
+      }
+    }
+
+    test("two units of one process that pin one session and write run one after the other, and a unit that only pins commits nothing: no conflict") {
+      TestStores.engine { (db, engine) =>
+        val storage = TestStores.storage(engine, clock)
+        val session = prepared(storage)
+        val before = head(db)
+        assertEquals(storage.transaction(_.pin(Synthetic.users, session.credential)).unsafeRunSync(), true)
+        assertEquals(head(db), before, "a unit that pins and writes nothing takes no slot of the log")
+        val minted = Vector.fill(4)(mint(storage, session)(unheld)).parSequence.unsafeRunSync()
+        assertEquals((minted.map(_._1), kinds(db, AccountKinds.Token).size), (Vector.fill(4)(true), 4))
+      }
+    }
+
+    // sessionEnded is told only for a session the unit removed. Here a unit's own reading is the truth: a unit that
+    // removes a session which another unit removed first has removed a row of the state it read and tells its service
+    // so, inside the unit, and that unit does not commit; a unit that begins afterwards reads no row.
+    Vector[(String, (AccountStore, AccountSession) => Unit, Either[String, Unit])](
+      ("a revocation of the owner's sessions", (store, _) => store.sessions(() => Synthetic.users).revokeSessions("alice", None), Right(())),
+      ("a sign-out by the secret", (store, session) => store.logout(Synthetic.users, session.secret), Left("unauthorized"))).foreach { (what, remove, again) =>
+      test(s"sessionEnded: $what reads the session, then another process ends that session by its credential and commits first: the unit behind is refused conflict-with-writer and nothing of it exists, what its service's effect wrote through the unit's view included; made again it reads no session and tells nothing") {
+        processes { (db, first, second) =>
+          val Told = "service.session-ended"
+          /** A storage whose service keeps, with the account rows, a row of its own for each session it is told of. */
+          def telling(engine: ClickHouseEngine, by: String): ClickHouseAccountStorage = {
+            val storage = new ClickHouseAccountStorage(engine, clock, (_, fingerprints) => fingerprints, AccountRules.standard, view => new AccountEffects {
+              def installing(): Unit = ()
+              def sessionEnded(owner: String, sessionId: String): Unit = view.put(Row(Told, sessionId, s"$owner, told by $by", Columns.empty))
+            })
+            storage.initialize.unsafeRunSync()
+            storage
+          }
+          def told: Vector[(String, String)] = first.read(_.range(KeyRange(Told, "", None, 1000, reverse = false)).map(row => row.key -> row.body)).unsafeRunSync()
+          val (removing, ending) = (telling(first, "the unit behind"), telling(second, "the sign-out by the credential"))
+          val session = prepared(removing)
+          def removal(gate: Held): IO[Unit] = removing.transaction { store =>
+            gate.pass()
+            remove(store, session)
+          }
+          val (lost, _) = overtaken(removal, end(ending, session)(unheld))
+          conflict(lost)
+          val once = Vector(session.credential.tokenId -> "alice, told by the sign-out by the credential")
+          assertEquals((kinds(db, AccountKinds.Session), told), (Vector.empty, once))
+          assertEquals(removal(unheld).attempt.unsafeRunSync().left.map { case AccountFailure(code) => code; case other => other.toString }, again)
+          assertEquals(told, once)
+        }
+      }
     }
   }
 }

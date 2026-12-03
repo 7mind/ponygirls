@@ -1352,7 +1352,8 @@
           chronicle-backend = self.packages.${system}.chronicle.backendValidation;
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
-            chronicle-backend-full chronicle-clickhouse-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm shared-jvm
+            chronicle-backend-full chronicle-clickhouse-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
+            blabber-clickhouse-jvm shared-jvm
             clickhouse-runtime-jvm
             service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
@@ -1385,6 +1386,21 @@
             inherit pkgs;
             haystackModule = self.nixosModules.haystack;
             haystackPackage = self.packages.${system}.haystack;
+          };
+          # The cut-over of that module from PostgreSQL to ClickHouse as an operator makes it: the generation with both
+          # sections, the migration's unit (refused beside the server, stopped, started again, ended), the generation
+          # that selects ClickHouse; the server under a heap bound. And the way back: the generation on the retired
+          # PostgreSQL store refused, the unit of revert-store, the generation on PostgreSQL serving again.
+          haystack-migrate-store-vm = import ./nix/tests/haystack-migrate-store-vm.nix {
+            inherit pkgs;
+            haystackModule = self.nixosModules.haystack;
+            haystackPackage = self.packages.${system}.haystack;
+          };
+          # The migration's unit of the Home Manager module and the two of the way back in a user manager: their
+          # graph, with a stand-in for the server.
+          hm-haystack-migrate-store-unit-graph-vm = import ./nix/tests/hm-haystack-migrate-store-unit-graph-vm.nix {
+            inherit pkgs;
+            agenticHmModule = self.homeManagerModules.agenticServicesServer;
           };
           haystack-browser = import ./nix/tests/haystack-browser.nix {
             inherit pkgs;
@@ -1558,7 +1574,9 @@
                 haystack-clickhouse-native
                 # The migration from PostgreSQL to ClickHouse (haystack-server migrate-store) on both owned stores: the
                 # suites of the JVM, and the command as the native executable runs it.
-                haystack-both-stores-jvm haystack-migrate-store-native;
+                haystack-both-stores-jvm haystack-migrate-store-native
+                # That migration as the unit of the NixOS module, in the cut-over of a deployment under real systemd.
+                haystack-migrate-store-vm;
               inherit (packages) haystack-cli;
             };
             manure = {
@@ -1567,7 +1585,10 @@
             };
             blabber = {
               inherit (checks) blabber blabber-jvm blabber-native blabber-contract-native blabber-browser blabber-contract-suite blabber-hm-eval blabber-hm-server blabber-proxy
-                ponygirls-blabber shared-jvm account-web-browser;
+                ponygirls-blabber shared-jvm account-web-browser
+                # Blabber's ClickHouse storage, which no configuration selects yet, and the engine and the two shared
+                # adapters it is built on (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
+                blabber-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
@@ -1576,7 +1597,9 @@
                 # The managed ClickHouse provider (nix/clickhouse), check for check beside the PostgreSQL provider's.
                 shared-clickhouse shared-clickhouse-modules clickhouse-unit-graph-vm hm-clickhouse-unit-graph-vm clickhouse-unit-restart-policy-vm
                 # Haystack on that provider under real systemd, beside the unit-graph checks of both providers.
-                haystack-clickhouse-vm;
+                haystack-clickhouse-vm
+                # The unit of Haystack's migration between the stores as the Home Manager stack renders it, in a user manager.
+                hm-haystack-migrate-store-unit-graph-vm;
             };
           in {
             verify-chronicle = pkgs.linkFarm "verify-chronicle" chronicle;

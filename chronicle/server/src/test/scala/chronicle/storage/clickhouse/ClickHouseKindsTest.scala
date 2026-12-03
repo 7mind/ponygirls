@@ -64,7 +64,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
     val keys = revisions.map(revision => Rev.key(source, revision))
     assertEquals(keys.sortWith((one, other) => bytes(one, other) < 0), keys)
     assertEquals(Rev.key(source, 7), s"$source/0000000007")
-    assertEquals(Att.key(source, Long.MaxValue, 0, 1), s"$source/${Long.MaxValue}/0000000000/0000000001")
+    assertEquals(Att.key(source, source, Long.MaxValue, 0, 1), s"$source/$source/${Long.MaxValue}/0000000000/0000000001")
     intercept[IllegalArgumentException](Rev.key(source, -1))
     intercept[IllegalArgumentException](Seg.key(source, source, 10000000000L))
   }
@@ -168,17 +168,19 @@ final class ClickHouseKindsTest extends munit.FunSuite {
       assertEquals(SrcByRow.value(SrcByRow.row(described)), described)
       assertEquals((SrcByRow.row(described).key, SrcByRow.row(described).columns), (SrcBy.key(owner, source), Columns.empty.copy(s1 = "a-stage", n1 = 3L)))
       assertEquals(SrcByRow.value(SrcByRow.row(described.copy(last = None, metadataStage = ""))), described.copy(last = None, metadataStage = ""))
-      val kept = StoredJob(job, source, owner, 3, "profile/1", JobState.Running, 4L, epoch, 2, Some(1700000000123L), Some("model-http"), Some("Embedding"), 1, Some(3), 5L, 6L, 1700000000000L, bulk = true, 2)
-      List(kept, kept.copy(state = JobState.Queued, until = None, error = None, failureStage = None, total = None, bulk = false)).foreach { job =>
+      val kept = StoredJob(job, source, owner, 3, "profile/1", JobState.Running, 4L, epoch, 2, Some(1700000000123L), Some("model-http"), Some("Embedding"), 1, Some(3), 5L, 6L, Some(1700000000000L), bulk = Some(true), 2)
+      List(kept, kept.copy(state = JobState.Queued, until = None, error = None, failureStage = None, total = None, bulk = Some(false))).foreach { job =>
         val List(byId, byOwner, bySource) = JobRows.rows(job)
         assertEquals(List(byId, byOwner, bySource).map(_.body).distinct, List(JobRows.body(job)))
         List(Job -> byId, JobBy -> byOwner, JobSrc -> bySource).foreach((kind, row) => assertEquals((row.kind, JobRows.value(kind, row.body)), (kind.name, job)))
         assertEquals((byId.key, byId.columns), (job.id.toString, Columns.empty.copy(s1 = owner, s2 = source.toString, t1 = job.until.fold(0L)(_ * 1000L))))
-        assertEquals((byOwner.key, byOwner.columns), (JobBy.key(owner, job.id), Columns.empty.copy(n1 = JobRows.state(job.state), n2 = JobRows.cost(job))))
+        assertEquals((byOwner.key, byOwner.columns), (JobBy.key(owner, job.id), Columns.empty.copy(n1 = JobRows.state(job.state), n2 = JobRows.cost(job),
+          a1 = Vector(JobRows.cost(job.parked).toString, "5"))))
         assertEquals((bySource.key, bySource.columns), (JobSrc.key(source, job.id), Columns.empty.copy(n1 = JobRows.state(job.state))))
         val queued = JobRows.queue(job)
         assertEquals((queued.key, queued.body, queued.columns), (job.id.toString, "", Columns.empty.copy(s1 = owner, s2 = "profile/1", n1 = JobRows.state(job.state), n2 = 3L,
-          t1 = job.until.fold(0L)(_ * 1000L), a1 = Vector(if (job.bulk) "bulk" else "fresh", "1700000000000"))))
+          t1 = job.until.fold(0L)(_ * 1000L), a1 = Vector(source.toString, if (job.bulk.contains(true)) "bulk" else "fresh", "1700000000000", job.total.fold("")(_.toString), "2", "5",
+            JobRows.pair(owner, "profile/1")))))
         assertEquals(job.info, chronicle.api.JobInfo(job.id, source, 3, job.state, 2, job.error, 1, job.total, job.failureStage.map(_ => chronicle.api.IndexingFailureStage.Embedding)))
       }
     }
@@ -186,7 +188,11 @@ final class ClickHouseKindsTest extends munit.FunSuite {
       Some("2026-01-01T00:00:01Z"), 321L, Json.obj("requestId" -> Json.fromString(job.toString), "digest" -> Json.fromString("\"quoted\"\n")))
     List(revision, revision.copy(rawState = None, messageTime = None, files = Nil)).foreach { value =>
       assertEquals(RevRow.value(RevRow.row(value)), value)
-      assertEquals((RevRow.row(value).key, RevRow.row(value).columns), (s"$source/0000000012", Columns.empty.copy(s1 = epoch.toString, n1 = 40L, n2 = 321L)))
+      val row = RevRow.row(value)
+      assertEquals((row.key, row.columns), (s"$source/0000000012", Columns.empty.copy(s1 = epoch.toString, s2 = "3", n1 = 40L, n2 = 321L)))
+      // The typed columns are what a page reads of a revision, in place of its row.
+      assertEquals(RevRow.extent(row.key, row.columns.s1, row.columns.s2, row.columns.n1), RevisionExtent(source, epoch, 3, 40))
+      assertEquals(value.extent, RevisionExtent(source, epoch, 3, 40))
     }
     val segment = StoredSegment(source, epoch, 11, 100, 20, List(RawRange(0, 1000L, 2000L), RawRange(1, 0L, 5L)), 30, 21, 44, Vector("m", "", "k", "f"))
     assertEquals(SegRow.value(SegRow.row(segment)), segment)
@@ -203,8 +209,16 @@ final class ClickHouseKindsTest extends munit.FunSuite {
       () => SrcRow.value(Row("ch.src", "not-an-id", SrcRow.row(StoredSource(source, "a", "k", 1, epoch, None, false)).body, Columns.empty)),
       () => RevRow.value(Row("ch.rev", s"$source/12", RevRow.row(revision).body, Columns.empty)),
       () => RevRow.value(Row("ch.rev", s"$source/0000000012", "{}", Columns.empty)),
+      // The typed columns of a revision's row as the layout before this one wrote them, without a count of segments.
+      () => RevRow.extent(s"$source/0000000012", epoch.toString, "", 40L),
+      () => RevRow.extent(s"$source/0000000012", epoch.toString, "03", 40L),
+      () => RevRow.extent(s"$source/0000000012", epoch.toString, "-1", 40L),
+      () => RevRow.extent(s"$source/0000000012", epoch.toString, "3", -1L),
+      () => RevRow.extent(s"$source/0000000012", epoch.toString, "3", Int.MaxValue + 1L),
+      () => RevRow.extent(s"$source/0000000012", "not-an-id", "3", 40L),
+      () => RevRow.extent("not-a-key", epoch.toString, "3", 40L),
       () => SegRow.value(SegRow.row(segment).copy(columns = Columns.empty.copy(a1 = Vector("one")))),
-      () => JobRows.value(Job, JobRows.body(StoredJob(job, source, "a", 1, "p", JobState.Queued, 0L, epoch, 0, None, None, None, 0, None, 0L, 0L, 0L, false, 0)).replace("Queued", "Waiting")),
+      () => JobRows.value(Job, JobRows.body(StoredJob(job, source, "a", 1, "p", JobState.Queued, 0L, epoch, 0, None, None, None, 0, None, 0L, 0L, Some(0L), Some(false), 0)).replace("Queued", "Waiting")),
       () => ReceiptRow.value(Row("ch.receipt", "k", """{"digest":"d","receipt":{}}""", Columns.empty)))
     unreadable.foreach(read => assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.Fault))
   }

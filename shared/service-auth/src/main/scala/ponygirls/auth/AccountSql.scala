@@ -10,7 +10,7 @@ import scala.util.Using
   * The operations here run under the standard rules ([[AccountRules.standard]]); `under` gives the same operations
   * under the rules a service states.
   */
-object AccountSql extends AccountSqlOperations(AccountRules.standard) {
+object AccountSql extends AccountSqlOperations(AccountRules.standard, AccountEffects.none) {
   private val schemaVersion = 2
   /** The columns added to the tables of account schema 2 without a new version: a token's scopes and whether
     * configuration manages it, a session's end. An older binary names its columns in every insert and reads by name:
@@ -71,14 +71,40 @@ object AccountSql extends AccountSqlOperations(AccountRules.standard) {
     else Sql.exec(c, "INSERT INTO ponygirls_account_schema(version) VALUES(?) ON CONFLICT DO NOTHING", schemaVersion)
   }
   /** The operations of this object under the rules a service states, on the same tables. */
-  def under(rules: AccountRules): AccountSqlOperations = new AccountSqlOperations(rules)
+  def under(rules: AccountRules): AccountSqlOperations = new AccountSqlOperations(rules, AccountEffects.none)
+  /** `under(rules)`, telling the service what the operations change beside the account rows ([[AccountEffects]]): the
+    * service builds `effects` over the unit of the connection it will pass, and so builds this value for that unit. */
+  def under(rules: AccountRules, effects: AccountEffects): AccountSqlOperations = new AccountSqlOperations(rules, effects)
 }
 
 /** The account operations on the caller's connection under one service's rules: [[AccountSql]] is them under the
   * standard rules, `AccountSql.under` under others. */
-sealed class AccountSqlOperations private[auth] (rules: AccountRules) {
-  private def accounts(c: Connection): Accounts = new Accounts(new PostgresAccounts(c), Clock.systemUTC(), rules)
+sealed class AccountSqlOperations private[auth] (rules: AccountRules, effects: AccountEffects) {
+  private def accounts(c: Connection): Accounts = new Accounts(new PostgresAccounts(c), Clock.systemUTC(), rules, effects)
   def reconcile(c: Connection, users: Vector[AccountUser]): Unit = accounts(c).reconcile(users)
+  /** Whether the stored fingerprints are those of `users` (`AccountReads.reconciled`): the read `reconcile` begins
+    * with, and no other statement. */
+  def reconciled(c: Connection, users: Vector[AccountUser]): Boolean = accounts(c).reconciled(users)
+  /** The whole installation on the caller's connection (`AccountStore.install`): the directory lock, the shared
+    * check of the declared ids and logins against the imperative accounts (`ImperativeAccountSql.installDeclared`),
+    * then the reconciliation of `users` with the managed tokens and, under `AccountInstallation.Sweeping`, the sweep
+    * under the merged directory. `imperativeAccountsOn`: whether imperative accounts are on: under
+    * `AccountInstallation.Sweeping` the merged directory holds the active imperative accounts exactly then. It is the
+    * switch, not the accounts' settings: no key file is read for an installation. Under the standard rules and without
+    * managed tokens it sends the statements of `ImperativeAccountSql.installDeclared(c, declared)(reconcile(c, users))`. */
+  def install(c: Connection, imperativeAccountsOn: Boolean, declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
+    installChecked(c, imperativeAccountsOn, declared, users, managed)(())
+  /** `install` with a rule of the service on what is being installed, run on the connection after the shared check
+    * and before the reconciliation: an error `check` raises refuses the installation. */
+  private[auth] def installChecked(c: Connection, imperativeAccountsOn: Boolean, declared: DeclaredDirectory, users: Vector[AccountUser],
+      managed: Option[Vector[ManagedToken]])(check: => Unit): Unit = {
+    new PostgresAccounts(c).lockDirectory()
+    val sweeping = rules.installation == AccountInstallation.Sweeping
+    // One read of the imperative accounts: the shared check and, for a sweep, the merged directory.
+    val merged = ImperativeAccountSql.directory(c, sweeping && imperativeAccountsOn, declared)
+    check
+    accounts(c).install(users, Option.when(sweeping)(users ++ merged.filter(_.origin == AccountOrigin.Imperative)), managed, true)
+  }
   /** The declared sign-in on the caller's connection. `derived` holds the password derivations made before the caller's
     * transaction began: nothing is derived on the connection, and a transaction that was not given the derivation its
     * rows ask for ends `DerivationRequired` before any lock and any write (`PasswordDerivations` runs it again). */
@@ -94,6 +120,16 @@ sealed class AccountSqlOperations private[auth] (rules: AccountRules) {
   def browser(c: Connection, users: Vector[AccountUser], secret: String): Option[AccountCredential] = accounts(c).browser(users, secret)
   def bearer(c: Connection, users: Vector[AccountUser], secret: String): Option[AccountCredential] = accounts(c).bearer(users, secret)
   def live(c: Connection, users: Vector[AccountUser], userId: String, tokenId: String, digest: String): Boolean = accounts(c).live(users, userId, tokenId, digest)
+  /** Whether the credential is live, judged by its kind (`AccountReads.live`). */
+  def live(c: Connection, users: Vector[AccountUser], credential: AccountCredential): Boolean = accounts(c).live(users, credential)
+  /** A bearer's credential with its token's scopes and whether configuration manages it (`AccountReads.grant`). */
+  def grant(c: Connection, users: Vector[AccountUser], secret: String): Option[AccountGrant] = accounts(c).grant(users, secret)
+  def grant(c: Connection, users: Vector[AccountUser], bearer: AccountCredential): Option[AccountGrant] = accounts(c).grant(users, bearer)
+  /** The credential's own exclusion, a lock on its row for the rest of the transaction (`FOR UPDATE` on a session,
+    * `FOR SHARE` on a token), and whether the credential is live (`AccountStore.pin`). */
+  def pin(c: Connection, users: Vector[AccountUser], credential: AccountCredential): Boolean = accounts(c).pin(users, credential)
+  /** A sign-out by the credential, under the session's row lock alone (`AccountStore.endSession`). */
+  def endSession(c: Connection, users: Vector[AccountUser], session: AccountCredential): Unit = accounts(c).endSession(users, session)
   def logout(c: Connection, users: Vector[AccountUser], secret: String): Unit = accounts(c).logout(users, secret)
   def tokens(c: Connection, owner: String): Vector[AccountToken] = accounts(c).tokens(owner)
   def issue(c: Connection, users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = accounts(c).issue(users, session, name)
@@ -131,17 +167,22 @@ private[auth] final class PostgresAccounts(c: Connection) extends AccountReposit
   def sessions: Vector[StoredSession] = Sql.rows(c, "SELECT * FROM ponygirls_account_sessions")(readSession)
   def ownerSessions(owner: String): Vector[StoredSession] = Sql.rows(c, "SELECT * FROM ponygirls_account_sessions WHERE owner=?", owner)(readSession)
   def session(digest: String): Option[StoredSession] = Sql.rows(c, "SELECT * FROM ponygirls_account_sessions WHERE digest=?", digest)(readSession).headOption
+  def pinSession(digest: String): Option[StoredSession] = Sql.rows(c, "SELECT * FROM ponygirls_account_sessions WHERE digest=? FOR UPDATE", digest)(readSession).headOption
   def insertSession(row: StoredSession): Unit = Sql.exec(c, "INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity,expires_at) VALUES(?,?,?,?,?::timestamptz)",
     row.id, row.owner, row.digest, row.passwordIdentity, Sql.Absent(row.expiresAt.map(_.toString)))
-  def deleteSession(digest: String): Unit = Sql.exec(c, "DELETE FROM ponygirls_account_sessions WHERE digest=?", digest)
+  /** The statement of before, and the number of rows it says it removed: no statement is added for the answer. */
+  def deleteSession(digest: String): Boolean = Sql.changed(c, "DELETE FROM ponygirls_account_sessions WHERE digest=?", digest) > 0
   def allTokens: Vector[StoredToken] = Sql.rows(c, "SELECT * FROM ponygirls_account_tokens")(readToken)
   def tokenByDigest(digest: String): Option[StoredToken] = Sql.rows(c, "SELECT * FROM ponygirls_account_tokens WHERE digest=?", digest)(readToken).headOption
+  def pinToken(digest: String): Option[StoredToken] = Sql.rows(c, "SELECT * FROM ponygirls_account_tokens WHERE digest=? FOR SHARE", digest)(readToken).headOption
   def token(id: String): Option[StoredToken] = Sql.rows(c, "SELECT * FROM ponygirls_account_tokens WHERE id=?", id)(readToken).headOption
   def tokens(owner: String): Vector[StoredToken] = Sql.rows(c, "SELECT * FROM ponygirls_account_tokens WHERE owner=? ORDER BY revoked,created_at,id", owner)(readToken)
   def insertToken(row: StoredToken): Unit = Sql.exec(c, "INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,revoked,scopes,managed) VALUES(?,?,?,?,?::timestamptz,?,?,?)",
     row.id, row.owner, row.digest, row.name, row.createdAt.toString, row.revoked, Sql.Texts(row.scopes), row.managed)
   def revokeToken(id: String): Unit = Sql.exec(c, "UPDATE ponygirls_account_tokens SET revoked=true WHERE id=?", id)
   def deleteToken(id: String): Unit = Sql.exec(c, "DELETE FROM ponygirls_account_tokens WHERE id=?", id)
+  def updateToken(id: String, digest: String, name: String, scopes: Vector[String]): Unit =
+    Sql.exec(c, "UPDATE ponygirls_account_tokens SET digest=?,name=?,scopes=?,revoked=false WHERE id=?", digest, name, Sql.Texts(scopes), id)
 }
 
 private object Sql {
@@ -162,6 +203,13 @@ private object Sql {
     bind(statement, args)
     statement.execute()
     ()
+  }
+  /** `exec`, answering the number of rows the statement says it changed: the count of the statement's completion,
+    * which the server sends with every statement, so that nothing more is asked of it. */
+  def changed(c: Connection, sql: String, args: Param*): Int = Using.resource(c.prepareStatement(sql)) { statement =>
+    bind(statement, args)
+    statement.execute()
+    statement.getUpdateCount
   }
   def rows[A](c: Connection, sql: String, args: Param*)(read: ResultSet => A): Vector[A] = Using.resource(c.prepareStatement(sql)) { statement =>
     bind(statement, args)

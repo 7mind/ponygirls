@@ -74,7 +74,7 @@ object ArchiveStateFixtures {
   * (EpochIngestTest, UploadBoundaryTest, StagedGenerationTest). */
 abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ArchiveStateFixtures.*
-  override val munitTimeout=2.minutes
+  override val munitTimeout=adapter.caseBound(2.minutes)
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private def code(body: => Any): String = intercept[DomainError](body).code
   /** Everything a pass has work on, each of one kind: a's session with a replaced head and a publication of each

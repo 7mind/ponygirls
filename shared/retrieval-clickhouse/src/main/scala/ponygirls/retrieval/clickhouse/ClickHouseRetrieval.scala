@@ -95,10 +95,13 @@ final case class PreferenceRows(kind: String, prefix: String, key: String => Str
   *    of their sources and then of their chunks.
   *
   * '''Limits of this store.''' Text that travels as a parameter of a statement travels in the request line, which
-  * the server bounds (`http_max_uri_size`, 1 MiB by default): a source id, a chunk of a page. One answer is bounded
-  * by the engine's answer bound: a page of hits, a page of a claim's chunks. Rows that nothing names any more
-  * (replaced chunks, vectors of refused or superseded work, earlier versions of rows) stay until the engine collects
-  * them, which it does not yet (the design's 5.8).
+  * the server bounds (`http_max_uri_size`, 1 MiB by default): a source id, a chunk of a page. The port bounds a
+  * source id (`RetrievalChecks.MaxSourceIdBytes`), so the key of a source is the namespace's key and at most 10 923
+  * letters, far within what the engine takes of a key (131 072 bytes as it travels): a longer id is `invalid` before
+  * anything is sent, and a call that reads the rows of many sources together asks for the keys of ids only. One
+  * answer is bounded by the engine's answer bound: a page of hits, a page of a claim's chunks. Rows that nothing
+  * names any more (replaced chunks, vectors of refused or superseded work, earlier versions of rows) stay until the
+  * engine collects them, which it does not yet (the design's 5.8).
   *
   * `candidatesPerLeg`: the candidate window of a leg of a semantic or hybrid query. `preferences`: the accounts'
   * indexing preferences; None for an index that is not account-controlled.
