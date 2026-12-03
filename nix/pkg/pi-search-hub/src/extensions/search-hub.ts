@@ -95,17 +95,11 @@ export default function (pi: ExtensionAPI) {
 		name: "web_search",
 		label: "Web Search",
 		description:
-			`Search the web. Configured engines: ${names.join(", ")}. ` +
-			"Automatic metasearch always queries the fallback and configured native-provider tiers, " +
-			"while the main tier follows its selection/combine rules. Results are fused with URL deduplication and source attribution. " +
-			"A named backend runs only that engine. Use combine=true for broader main-tier coverage.",
+			"Search the web. Automatic metasearch always queries the fallback and configured native-provider tiers beside the main tier; " +
+			"results are fused with URL deduplication and source attribution.",
 		promptSnippet: "Search the web (supports multiple search backends)",
 		promptGuidelines: [
 			"Use web_search when you need up-to-date information, facts, or documentation from the web",
-			"Auto mode always queries fallback and native-provider tiers beside the selected main engines",
-			"Set combine=true to query more main engines and merge/deduplicate all tier results",
-			"Set combineMode=targeted in search.json to cap combine fan-out while still using multiple backends",
-			"Configure additional backends in .pi/search.json for better quality results",
 		],
 		parameters: Type.Object({
 			query: Type.String({
@@ -119,17 +113,14 @@ export default function (pi: ExtensionAPI) {
 			),
 			backend: Type.Optional(
 				StringEnum([...names, ...(names.includes("native:openai-codex") ? ["openai-codex"] : []), "auto"], {
-					description:
-						"Backend to use. 'auto' picks the best configured backend (default)",
+					description: "A configured engine to run alone, or auto (default): the metasearch",
 				}),
 			),
 			combine: Type.Optional(
 				Type.Boolean({
 					description:
-						"When true, queries enabled backends in parallel and merges/deduplicates results. " +
-						"Config combineMode controls whether this uses all backends or targeted fan-out. " +
-						"Default is false (first successful main engine, alongside fallback and native tiers). " +
-						"Ignored when a specific backend is requested (backend != 'auto').",
+						"true: query more main engines in parallel and merge/deduplicate all results, for broader coverage. " +
+						"false (default): the first main engine that answers. Ignored with a named backend.",
 					default: false,
 				}),
 			),
@@ -138,9 +129,7 @@ export default function (pi: ExtensionAPI) {
 			})),
 			compact: Type.Optional(
 				Type.Boolean({
-					description:
-						"When true, returns compact single-line results (title + URL). " +
-						"Can also be set as default in search.json config. Default: false (verbose).",
+					description: "true: one line per result (title + URL). Default false (verbose), unless configured.",
 					default: false,
 				}),
 			),
@@ -164,15 +153,10 @@ export default function (pi: ExtensionAPI) {
 		name: "web_read",
 		label: "Read Web Page",
 		description:
-			"Fetch a URL as markdown. Use objective for a concrete question, keywords for long pages, " +
-			"rush for speed, smart for better narrowing. Use reader param to switch between " +
-			"Jina (default, free) and Sofya (250+ site parsers, needs API key).",
+			"Fetch a URL as markdown. The Jina reader (default) takes keywords, mode and objective; the other readers ignore them.",
 		promptSnippet: "Read content from a web page (supports markdown extraction)",
 		promptGuidelines: [
 			"Use web_read when you need to read the content of a specific URL",
-			"Set objective for a concrete question when only part of the page matters",
-			"Add keywords for long pages when you know the relevant terms",
-			"Choose rush for speed or smart for higher-quality narrowing",
 		],
 		parameters: Type.Object({
 			url: Type.String({
@@ -185,28 +169,25 @@ export default function (pi: ExtensionAPI) {
 			),
 			keywords: Type.Optional(
 				Type.Array(Type.String(), {
-					description: "Keyword to focus extraction on relevant sections",
+					description: "Terms to focus extraction on the relevant sections of a long page",
 				}),
 			),
 			mode: Type.Optional(
 				StringEnum(["rush", "smart"] as const, {
-					description: "rush = faster mode, smart = better section selection on long/noisy pages",
+					description: "rush: faster, plain text; smart: markdown, better section selection on long/noisy pages",
 				}),
 			),
 			objective: Type.Optional(
 				Type.String({
 					description:
-						"CSS selector for targeted extraction. Use when only part of the page matters. (Jina reader only.)",
+						"A CSS selector, not a question: only the matching part of the page is extracted. Use when only part of the page matters.",
 				}),
 			),
 			reader: Type.Optional(
 				StringEnum(["jina", "sofya", "firecrawl", "exa", "exa_mcp"] as const, {
 					description:
-						"Reader backend: 'jina' (default, free, supports keywords/mode/objective), " +
-						"'sofya' (250+ site-specific parsers, needs API key), " +
-						"'firecrawl' (keyless, 1000 credits/mo), " +
-						"'exa' (needs API key, 1000 req/mo), or " +
-						"'exa_mcp' (zero-config, rate-limited). Overrides the configured default.",
+						"Overrides the configured default (jina: free). sofya: 250+ site-specific parsers, needs an API key; " +
+						"firecrawl: keyless; exa: needs an API key; exa_mcp: zero-config, rate-limited.",
 				}),
 			),
 		}),

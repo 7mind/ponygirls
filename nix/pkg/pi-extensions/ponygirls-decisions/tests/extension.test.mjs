@@ -340,6 +340,8 @@ test("agent guidance requires explicit chat evidence and revision-checked record
   assert.equal(tool.annotations.destructiveHint, true, "answer/dismiss can replace an existing response");
   assert.match(tool.description, /answer.*dismiss/);
   assert.doesNotMatch(tool.description, /Only the user can answer/);
+  // Specified by the user: a question names its two parties, since an option in the first person reads as the user's own words.
+  assert.match(tool.description, /write question, context, options and recommendation in the third person: "the assistant" and "the user", never I, we or you\./);
   const guidance = tool.promptGuidelines.join("\n");
   assert.match(guidance, /chat/);
   assert.match(guidance, /answer.*dismiss/);
