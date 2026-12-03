@@ -24,6 +24,7 @@ final class StoreOutage(what: String) extends RuntimeException(what)
   * the records decide and what a hold guarantees at the archive's port, without a worker, is JobHoldsContract's; how
   * PostgreSQL makes such failures and what a publication keeps of them is TransientPublicationTest's. */
 abstract class TransientRecordContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   private final class Annotator extends ScriptedAnnotator {
     val calls=new AtomicInteger(0)
     def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =

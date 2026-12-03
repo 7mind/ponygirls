@@ -307,6 +307,11 @@ trait StoreAdapter {
   def parts: Set[StorePart] = StorePart.values.toSet
   /** Whether a case that needs `needed` is a case of this backend. */
   final def has(needed: StorePart*): Boolean = needed.forall(parts)
+  /** The bound of a case of a contract suite on this backend, given the suite's own: munit's default, or the value the
+    * suite declares. The bound is a value of the leg (owner decision Q323), so every contract class takes its
+    * `munitTimeout` from here. The suite's own, unless the backend says otherwise: the in-memory and the PostgreSQL
+    * backend give it as it is, and no backend gives a shorter one. */
+  def caseBound(own: scala.concurrent.duration.Duration): scala.concurrent.duration.Duration = own
   def store(config: Config)(run: ContractStore => Unit): Unit
   /** An Activity index over `seed`, observed at the seed's instant. */
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit

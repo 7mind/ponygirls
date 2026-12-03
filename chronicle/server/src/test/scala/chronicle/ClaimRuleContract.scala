@@ -12,7 +12,7 @@ import scala.concurrent.duration.*
   * the store's time; no case depends on what a clock reads meanwhile. A candidate that is not free has no place here
   * (ClaimRuleTest for the rule, the PostgreSQL concurrency suites for the archive). */
 abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
-  override val munitTimeout=5.minutes
+  override val munitTimeout=adapter.caseBound(5.minutes)
   private val lease=300
   private val lanes=Vector(ClaimLane.of(0,1),ClaimLane.of(1,1),ClaimLane.of(2,1),ClaimLane.of(3,1))
   private val owners=List("a","b","c")

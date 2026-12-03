@@ -21,6 +21,7 @@ import scala.collection.mutable.ListBuffer
   *
   * The cases named "tag catalog" came whole from TagSearchTest, which keeps the cases of PostgreSQL's statements. */
 abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   private def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private val none=SearchFilter(None,None,None,None,Nil)
   private val east=List(1.0,0.0,0.0)

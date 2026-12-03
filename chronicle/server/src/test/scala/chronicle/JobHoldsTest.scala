@@ -14,6 +14,7 @@ import scala.concurrent.duration.*
   * parking of a claim that its owner's indexing no longer admits is ProviderHoldContract's, on both stores (the owner's
   * choice turned off while a call runs: the worker's record parks the job), beside PostgreSQL's OwnerIndexingJobsTest. */
 abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   private val lease=300
   /** What a case leaves of a hold when it states that the job is not claimable yet: PostgreSQL's clock runs on while the
     * case's statements run. */

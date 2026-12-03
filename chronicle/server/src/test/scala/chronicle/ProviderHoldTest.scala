@@ -21,6 +21,7 @@ import ProviderBackoffFixtures.*
   * cases that rest on it say so. What only PostgreSQL has is in its leg, each case with its reason: a start of the
   * database, and the admin's override of an owner's indexing choice. */
 abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   private def modeName(order: ClaimOrderSetting,continuations: Boolean): String = s"claimOrder ${order.key}, continuations ${if(continuations) "on" else "off"}"
   /** One case on an empty store of the leg. */
   protected def scenario(order: ClaimOrderSetting=ClaimOrderSetting.SourceId,continuations: Boolean=false,backoff: Boolean=true,adjust: Config => Config=identity)(f: ProviderCase[ContractStore] => Unit): Unit =
