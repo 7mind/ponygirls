@@ -1,7 +1,7 @@
 # The review gate of ponygirls-subagents: what a reviewer's submission may carry, and what the gate keeps of it
 
-Status: 2026-12-03. Section 2 (unit G) in work; section 3 (unit R) decided by the owner, its contract is
-written here before that unit starts. Results in section 4.
+Status: 2026-12-03. Section 2 (unit G) implemented, results in 4.1; section 3 (unit R) decided by the
+owner, its contract is written here before that unit starts.
 
 ## 1. What happened and what was read
 
@@ -80,4 +80,43 @@ verdict. The contract is written into this section before the unit starts, after
 
 ## 4. Results
 
-(filled in per unit)
+### 4.1 Unit G (2026-12-03)
+
+Commits: `8dd0911c4` (the change: two lines in the approval branch of `validateGateDecision`, four
+tests, one sentence in the README), approved by its review gate in one round with no blocking finding
+and one recorded one; `dedecf818` (two more refused forms in the test table, the recorded finding,
+added by the coordinator after the review).
+
+- **Before the change.** The submission as sent on the day, given to the unchanged function: refused
+  with `approve must not carry blockers`; without the key: accepted. The writer's new tests of the
+  accepted empty list, run on the unchanged `src/gate.ts`: both fail for their reason (the function's
+  refusal; the task ends `gate_error` where `passed` is expected), the tests of the refusals pass
+  there.
+- **The suite.** The extension's flake check at `dedecf818`: 913 tests pass, none fails, none is
+  skipped (909 at the base; the four new ones are of `8dd0911c4`, the two rows of `dedecf818` are in
+  one of them).
+- **Single mutations**, list fixed before the code (one per sentence of the rule) and its patterns
+  filled in from the candidate's source before its tests were read: 4 of 4 killed and the named
+  control killed, on `8dd0911c4` and again on `dedecf818`. The first entry puts the code of the base
+  back; the two tests of the accepted empty list fail under it.
+- **The recorded finding.** A check of the list's entries placed before the refusal changes the
+  message for a list whose entry is not a finding. On `8dd0911c4` no test notices that change; on
+  `dedecf818` the new row does.
+- **Every submission of the day, replayed.** The 13 reviewer submissions of the session of section 1
+  (the arguments as the reviewers sent them, from their session files; each candidate's files and
+  checks from the gate's journal) through the function. At the base: 12 accepted, each recorded
+  verdict equal to the journal's record of the day, and the one of 18:36 UTC refused with the day's
+  message. At `dedecf818`: 13 accepted, the 12 as before, the one of 18:36 recorded as an approval
+  with its four advisories.
+- **Repeated runs.** The two test files 12 times at `dedecf818`: 12 times 18 tests pass, none fails,
+  none is skipped.
+- **Flake.** At `dedecf818` against `main` `15da60641`: 135 checks evaluate; the 21 whose derivation
+  differs build; `nix flake check --no-build` passes; all 75 members of `verify-all` are in the store.
+- **The other flake** that copies and patches this tree, with its input overridden to `dedecf818`
+  (nothing written to it): its check of the patched copy passes (20 and 10 tests).
+
+Not shown by any of this: a reviewer model's own submission through an installed gate with the
+change. The gate that runs reviews is the installed one; it changes when the flake is published,
+the consumer's lock is updated and the sessions are restarted. The path from the tool call to the
+function is the same for every form of the list (read: the supervisor hands the arguments to
+`submitDecision` unchanged; the refusal of the day shows that an empty list arrives as one).
