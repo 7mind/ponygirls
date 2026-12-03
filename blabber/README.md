@@ -918,7 +918,7 @@ so a page of messages is 256 rows; an index without a profile and account-contro
 
 | A start | Time | Units of work | A batch's unit, against the engine's 60 s |
 |---|---|---|---|
-| that projects every message (the first after a migration; another `maxChunkBytes` or embedding space) | 3 872 s, 38.7 ms a message (load 52 before, 50 after, up to 137 during) | 2 266, of which 1 240 commit a block; 100 000 staged `INSERT`s, one a message | 0.6 s at the median (most rooms are small), 6.8 s for nine in ten, 21.7 s at the most (256 messages) |
+| that projects every message (the first after a migration; another `maxChunkBytes` or embedding space) | 3 872 s, 38.7 ms a message (load 52 before, 50 after) | 2 266, of which 1 240 commit a block; 100 000 staged `INSERT`s, one a message | 0.6 s at the median (most rooms are small), 6.8 s for nine in ten, 21.7 s at the most (256 messages) |
 | that changes nothing | 149 s (load 50 before, 51 after) | 2 266; 9 277 statements, no block, no staged `INSERT` | 68 ms at the median, 96 for nine in ten, 198 at the most |
 
 - **A batch that changes nothing is five statements and no block**: the unit's opening read, the room with its
@@ -929,15 +929,18 @@ so a page of messages is 256 rows; an index without a profile and account-contro
   100 000 messages in one room would be 392 units, about 27 s. It is the service's loop and the same on PostgreSQL,
   where such a unit is a transaction of one statement; it is not changed here.
 - **A batch of the largest bodies nears the engine's bound of a unit.** One batch of 256 messages of 1 MiB each (the
-  most `limits.bodyBytes` admits; 128 chunks and two staged `INSERT`s a message) took 50.2 s at a load of 34 to 40
-  and 55.6 s at a load of 56 to 84, of the 60 s a unit may last: about 0.2 s a source, so 275 to 305 such sources
-  fit one unit and a batch is 256. A unit that crosses the bound fails `unit-too-long`: with the bound set to 10 s,
-  a batch of 64 such messages failed after 10.4 s and 88 staged `INSERT`s. Nothing of such a unit exists (no source
-  of it is found afterwards; the rows it staged stay in their table, named by nothing, until the engine collects),
-  the start does not make it again and ends with that failure, and so would every later start. A store whose
-  configuration admits bodies of 1 MiB and that holds 256 of them one after another in a room is at that bound on a
-  loaded host. With the default `limits.bodyBytes` a batch that projects every message is 7 to 22 s. (These two
-  batches were read in pages of ten such messages, 26 ranges, as a page was counted before it was counted by weight.)
+  most `limits.bodyBytes` admits; 128 chunks and two staged `INSERT`s a message) took 49.9 s at a load of 38 to 41,
+  of the 60 s a unit may last: the batch read in 32 ranges of 8 messages, each message's projection handed to the
+  index by itself and put by one call (five statements a source; 1 323 statements for the start). What fills the
+  unit is the staged `INSERT`s, about 0.2 s a source, so 275 to 305 such sources fit one unit and a batch is 256.
+  Two earlier samples of the same batch, taken while a page was ten such messages and a call of one source asked the
+  index before it wrote (1 573 statements), were 50.2 s at a load of 34 to 40 and 55.6 s at a load of 56 to 84. A
+  unit that crosses the bound fails `unit-too-long`: with the bound set to 10 s, a batch of 64 such messages failed
+  after 10.2 s and 94 staged `INSERT`s. Nothing of such a unit exists (no source of it is found afterwards; the rows
+  it staged stay in their table, named by nothing, until the engine collects), the start does not make it again and
+  ends with that failure, and so would every later start. A store whose configuration admits bodies of 1 MiB and
+  that holds 256 of them one after another in a room is at that bound on a loaded host. With the default
+  `limits.bodyBytes` a batch that projects every message is 7 to 22 s.
 
 *A query's id prefixes.* A search gives the index the beginning of the ids of its rooms' sources (63 bytes a room,
 whole groups of three, so that exactly the keys of that room's sources begin so), and the index reads the sources'
@@ -963,17 +966,22 @@ queries with the prefixes and the same thirty without them (a test store takes t
 
 *Retention's part.* A call of `expire` deletes at most a part of the room's due messages, each with its request row
 and its `blabber.due` row, purges their sources in one call of the index (`purgeAll`), and then deletes participants
-that left where the part has room. A part is nine statements whatever it holds: the unit's opening read, the room
-with its participants, a range of `blabber.due`, the index's four ranges (the sources, their jobs, their
-publications, the accepted vectors), the block and its read-back. Its size is `StoreShape.expiryPart`, 256 in
-production, chosen by this measurement of a part's unit in rooms of 64, 256 and 1 024 messages (load 43 to 47;
-medians of 8, 4 and 4 parts, with the least and the most):
+that left where the part has room. **What a part costs follows what its sources hold.** It is nine statements
+where they hold no more rows of a kind than one range of the index reads, a thousand: the unit's opening read, the
+room with its participants, a range of `blabber.due`, the index's four ranges (the sources, their jobs, their
+publications, the rows of accepted vectors), the block and its read-back. With a profile a source keeps a row of
+accepted vectors for each batch of `retrieval.batchSize` chunks the worker accepted; the part's unit reads those
+rows a thousand a range and deletes each: one statement more for each further thousand, and a row version each in
+the unit's block. A part's size is `StoreShape.expiryPart`, 256 messages in production, chosen by this measurement of
+a part's unit over messages of twenty words (one chunk and one row of accepted vectors each) in rooms of 64, 256 and
+1 024 messages (load 43 to 47; medians of 8, 4 and 4 parts, with the least and the most):
 
 | A part of | Where each message has a job, an accepted vector and a publication (an index with a profile; embedded by the worker through a scripted endpoint) | An index without a profile |
 |---|---|---|
 | 8 messages | 117 ms (105 to 134); its block 49 row versions | 89 ms (81 to 96); 25 |
 | 64 | 113 ms (107 to 116); 385 | 97 ms (82 to 97); 193 |
 | 256 | 147 ms (131 to 169); 1 537 row versions, 0.16 MB of text | 112 ms (92 to 115); 769 |
+| 256 messages of 1 MiB, the largest body admitted: 128 chunks each, embedded in the example's batches of 4, so 32 rows of accepted vectors a message, 8 192 in the part (one part, load 32) | 469 ms; 17 statements; 9 473 row versions, 1.7 MB of text | not measured |
 
 A backlog, a burst of one room that reaches its retention together, in the store of 100 000 messages (without a
 profile; loads 29 to 40):
@@ -986,10 +994,39 @@ profile; loads 29 to 40):
 | 1 000 messages, parts of 64 | 16 | 132 ms (115 to 149) | 2.1 s |
 | 1 000 messages, parts of 256 | 4 | 163 ms (147 to 172) | 0.6 s |
 
-- **A part of 256 holds the writers' queue for about as long as a post**, with a profile or without, and a request
-  waits behind one part at the most. 100 000 messages that are due at once are 391 parts, about a minute of the queue
-  in pieces of 0.15 s. A part of 1 024 was measured without a profile only, and is beyond the thousand rows that one
-  range of the index reads.
+- **A part of 256 messages of a chunk each holds the writers' queue for about as long as a post**, with a profile
+  or without, and a request waits behind one part at the most. 100 000 such messages that are due at once are 391
+  parts, about a minute of the queue in pieces of 0.15 s. It grows with what the sources hold: half a second for 256
+  messages of the largest body embedded in batches of four. A part of 1 024 was measured without a profile only.
+- **A part is a number of messages and not a weight, so a part of heavy sources can be more than a unit may hold.**
+  Counted from what the engine measures of a row it deletes (512 bytes and its kind and key: 707 for a row of
+  accepted vectors, whose key was 177 bytes in the measurement), not run: a unit may change 268 402 943 bytes and
+  1 048 448 row versions, so a part is refused `unit-too-large` from about 380 000 rows of accepted vectors on, which
+  is 1 482 a message for a part of 256 (47 454 for the earlier part of 8). The configuration admits 100 000 chunks a
+  source and a batch of one chunk, so configurations of small chunks or small batches reach it: bodies of 1 MiB at
+  `retrieval.maxChunkBytes` 512 and `batchSize` 1 are 2 048 rows a message. Before it is refused such a unit has read
+  every row it would delete, hundreds of ranges in the writers' queue, and it may be refused `unit-too-long` first.
+- **What the storage does then.** The refused unit fails with its class, as every unit does, and nothing of it
+  exists; the sweep leaves that room to its next pass and goes on with the other rooms, as it does for any unit
+  refused so. The storage remembers the refusal for the room, in the process: **a room's part is halved, down to one
+  message, each time a unit that named some of the room for retention is refused as too large or too long, and is
+  256 again after a part of the room that ended well and left nothing of it.** So the next pass names 128 of the
+  room's messages, the one after it 64, until a part fits; from then on the room is deleted in parts of that size
+  until nothing of it is due, and its next backlog begins at 256 again. While something of the room is left its part
+  does not grow: a size that was refused would be refused again for sources as heavy, and each refusal costs the
+  room the rest of a pass. One message's purge fits a unit at the most a configuration admits, by the same count:
+  100 000 rows of accepted vectors are 70.7 MB and 100 000 row versions. What it costs: a pass of the sweep
+  (`retention.sweepIntervalMs`) for each halving, at most eight from 256 to one, during which the room's due
+  messages stay readable and their jobs stay in the worker's queue; and each refused unit's reads in the writers'
+  queue. A start forgets it, as it forgets where the parts stopped.
+- **Not bounded: the weight of one answer of the index's reads.** The index reads the rows of accepted vectors a
+  thousand a range whatever they weigh (`shared/retrieval-clickhouse`; read there and counted, not run). A row
+  holds a digest for each chunk of its batch, about 73 bytes a chunk: at the largest batch a configuration admits,
+  1 024 chunks, a row is about 75 kB, and a part whose sources hold a thousand such rows (four a message, messages
+  of 4 096 chunks) is an answer of about 75 MB against the 64 MiB the engine's client accepts. That read fails as
+  an unavailable store, without a class: the sweep's pass ends there, for every later room, and the next pass meets
+  the same part, because nothing here can tell that failure from an outage and lower the part for it. A purge
+  bounded by what it deletes and a read by weight are the shared adapter's to give.
 - **Where a part's range begins.** The storage remembers, for each room and for the life of the process, the last key
   of `blabber.due` up to which its parts deleted every row they read (`ExpiryMemory`; the design's 13.6), and a part's
   range begins beyond it, so that it does not read again the rows that earlier parts deleted and the engine has not
@@ -1205,9 +1242,14 @@ message's row keeps, the page from the larger of the record and the limit, and t
 everything, of one that changes nothing and of one after a single message; the id prefixes as the index reads under
 them; the statements of a part of retention and where its range begins (after a part, after a failed unit, after a
 message stored with an earlier time, for a row of the cutoff's millisecond, after a start, in two rooms), with
-production's part of 256; and semantic and hybrid search with a scripted endpoint (the visibility table in both
-modes, the worker's units through the storage's index, an owner's preference that parks and frees a message's job, a
-message that expires while its job is queued). Two things differ from the other legs, each stated by the leg:
+production's part of 256, and a part that the engine refuses as too large (the sweep leaves the room and deletes the
+other room's messages, the next pass deletes it in parts of half the size, and the part is the store's again after
+the one that left nothing); a call of one source, and a start over what the index holds otherwise (stored under the
+answer off without an endpoint, then under another chunk size); and semantic and hybrid search with a scripted
+endpoint (the visibility table in both modes, the worker's units through the storage's index, an owner's preference
+that parks and frees a message's job, a message that expires while its job is queued). The rules of what the storage
+remembers of retention need no server and run with the other suites (`storage.clickhouse.RetentionPartSuite`). Two
+things differ from the other legs, each stated by the leg:
 
 - **The store's shape is small in the suites** (`ClickHouseAdapter.Shape`: a bucket of 16 sequences, pages of 5
   participants and 7 messages, a part of one row for retention), so that the cases cross what the adapter does in
@@ -1224,9 +1266,21 @@ message that expires while its job is queued). Two things differ from the other 
   them (`StorageLeg.keepsIdentities`; owner decision Q294), with the refused declaration and its remedy there.
 
 Not on that leg yet: the cases of the test store that writes later with its steps held (`BatchingPullSuite`,
-`BatchingRoutesSuite`: the adapter runs a pull as one unit, so it has no step to hold), and the counterparts of
-`PostgresSearchSuite`, `PostgresIndexingPreferenceSuite` (semantic and hybrid search, the worker, the preference) and
-`PostgresAccountRacesSuite`.
+`BatchingRoutesSuite`: the adapter runs a pull as one unit, so it has no step to hold), the counterpart of
+`PostgresAccountRacesSuite`, and of the two PostgreSQL suites of search by meaning these cases. Of
+`PostgresSearchSuite`: that no semantic or hybrid answer tells a non-party of a direct message between others; a
+message searchable from the commit that stores it and not before; a store without an endpoint queues and embeds
+nothing; a scope that changes while a page is read; the configuration's answer off in every mode with its retention,
+and the answer turned off between two starts; the order of equal scores by meaning (F5); a start that refuses a
+message the chunk size cannot project (F10); hidden sources beyond the ranking window (U13-01, U13-07); the two
+admissions of the endpoint (U13-02); one chunk beyond the library's bound (U13-06). Of
+`PostgresIndexingPreferenceSuite`: a pause after the embedding keeps every row and a resume sends nothing again;
+nobody finds a paused account's messages as a party or an administrator either; a request waiting at the change is
+not sent and an answer arriving after it is neither accepted nor published; no answer differs for a hidden message.
+What those two suites hold of PostgreSQL's own (the schema's role, the plan of a query, the row locks of a preference
+change) has no counterpart on this store. On this leg from them: the visibility table in both modes, the worker's
+units, a preference that parks and frees a job, a message that expires while its job is queued, and a start over
+what the index holds otherwise.
 
 The dashboard's own cases (`web/README.md`, "Tests"): its Node cases run in the build of its package
 (`nix/pkg/blabber/web.nix`), its Chromium cases in the check `blabber-browser` (`nix/tests/blabber-browser.nix`), both
