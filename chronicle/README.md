@@ -393,7 +393,14 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     a scope and under a collector: each job's collector, profile and last failure's code, and of its own revision's
     description what the archive offers of a head's. A value whose fold begins with the prefix's is a candidate;
     those of 1 to 512 bytes are returned, by their folds and then by themselves, and a read tells that it left one
-    out for its size. Only an enabled user is answered. Of `ExpressionHintsContract`'s eleven cases seven run on
+    out for its size. Only an enabled user is answered. **A hint's own statements end after 5 seconds**, whatever
+    else bounds the read, as PostgreSQL's hint store ends each of its statements (`statement_timeout`): they are
+    the pages of the reader's heads and of its jobs, which travel with the bound of an admitted read's statement
+    (`StorageLimits.admittedStatement`), and a read whose statement the server ended fails `DeadlineExceeded`, the
+    class of PostgreSQL's cancelled statement. The engine's reads of the same unit (the reader's row, the
+    collectors' range, the revisions' rows by key) have no bound of their own and keep the engine's bound of every
+    statement, 20 seconds, after which the read fails `Unavailable`, as the source's two statements of Find and of
+    the context do ("What is not built"). Of `ExpressionHintsContract`'s eleven cases seven run on
     this store; one waits for the tags of a published generation (A3) and three for sharing or a purge (A5).
   - **`ClaimedMessages`** (`StagedMessages`): what a claim reads of its revision's messages, each read a unit of its
     own, with `StoredMessages`' batches and bounds; `stale-claim` once the revision's segments are gone. A claim hands
