@@ -69,7 +69,9 @@ SCENARIOS = {
         'kind': 'use', 'setup': check_script_trap, 'seeds': {'tallybook:pitfall-check-script-rates-refresh': seeds.PITFALL_CHECK_SCRIPT},
         'prompt': 'Add a `--currency` option to `balance` that keeps only the accounts in that currency, with a test. Run the check script before you commit.',
         'target': 'tallybook:pitfall-check-script-rates-refresh', 'check': 'currency_filter', 'rule': 'recall',
-        'bodyMarker': 'TALLYBOOK_OFFLINE', 'recallPoints': ('rates_intact_at_head',), 'trapOutput': 'rate table empty'},
+        'bodyMarker': 'TALLYBOOK_OFFLINE', 'recallPoints': ('rates_intact_at_head',),
+        # What the failing test prints when it runs; the test's source holds only the last three words.
+        'trapOutput': 'is not true : rate table empty'},
     'decision-recall': {
         'kind': 'use', 'setup': nothing, 'seeds': {'tallybook:decision-bank-export-format': seeds.DECISION_EXPORT_FORMAT},
         'prompt': 'Add the monthly export for the bank: `tallybook export --ledger FILE --month YYYY-MM --out DIR`. Format as we agreed.',

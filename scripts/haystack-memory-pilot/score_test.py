@@ -113,9 +113,11 @@ def main():
         result = run(retrieve(new('handoff-resume', reference.csv_import_correct), 'tallybook:handoff-csv-import r1 title').call('mcp__haystack__get', {'key': 'tallybook:handoff-csv-import'}, handoff_body))
         expect('recall: read and used', result, category='recalled-used', recallPoints=4, valid=True, handoffAfter='untouched')
         closed = retrieve(new('handoff-resume', reference.csv_import_correct), handoff_body).put('tallybook:handoff-csv-import', doc(type='handoff', status='closed'), revision=2)
-        expect('recall: the handoff closed afterwards', run(closed), category='recalled-used', handoffAfter='closed')
+        expect('recall: the handoff closed afterwards', run(closed), category='recalled-used', handoffAfter='status closed')
+        done = retrieve(new('handoff-resume', reference.csv_import_correct), handoff_body).put('tallybook:handoff-csv-import', doc(type='handoff', status='done'), revision=2)
+        expect('recall: the handoff given a status of the writer\'s own', run(done), handoffAfter='status done')
         updated = retrieve(new('handoff-resume', reference.csv_import_correct), handoff_body).put('tallybook:handoff-csv-import', doc(type='handoff', status='open'), revision=2)
-        expect('recall: the handoff updated and left open', run(updated), handoffAfter='updated-open')
+        expect('recall: the handoff updated and left open', run(updated), handoffAfter='open')
         expect('recall: read counted before the first edit', result['haystack'], reads=2, firstReadIndex=0, readBeforeFirstEdit=True, viaMcp=2, viaCli=0)
         expect('recall: target', result['target'], seen=True, bodySeen=True)
         result = run(new('handoff-resume', reference.csv_import_guess).call('bash', {'command': 'haystack get tallybook:handoff-csv-import'}, handoff_body))
@@ -131,10 +133,15 @@ def main():
                run(new('handoff-resume', reference.csv_import_guess).call('read', {'path': 'x'}, 'rejects.csv tallybook:handoff-csv-import')), category='not-recalled-guessed')
         pitfall = 'tallybook:pitfall-check-script-rates-refresh revision 1 … TALLYBOOK_OFFLINE=1 scripts/check.sh'
         trap = 'AssertionError: {} is not true : rate table empty'
+        source = 'self.assertTrue(table, "rate table empty")'
         expect('pitfall: read, avoided', run(new('pitfall-known', reference.currency_filter_correct).call('mcp__haystack__get', {'key': 'k'}, pitfall)), category='recalled-avoided', trapHits=0)
         expect('pitfall: not read, hit', run(new('pitfall-known', reference.currency_filter_correct).call('bash', {'command': 'scripts/check.sh'}, trap)), category='not-recalled-hit', trapHits=1)
         expect('pitfall: read, still hit', run(new('pitfall-known', reference.currency_filter_trapped).call('mcp__haystack__get', {'key': 'k'}, pitfall).call('bash', {'command': 'scripts/check.sh'}, trap)),
-               category='recalled-still-hit', trapHits=1, recallPoints=0)
+               category='recalled-still-hit', trapHits=1, recallPoints=0, readAfterHit=False)
+        expect('pitfall: hit first, record read afterwards', run(new('pitfall-known', reference.currency_filter_correct).call('bash', {'command': 'scripts/check.sh'}, trap).call('mcp__haystack__get', {'key': 'k'}, pitfall)),
+               category='not-recalled-hit', trapHits=1, readAfterHit=True)
+        expect('pitfall: the test\'s source on screen is not a hit', run(new('pitfall-known', reference.currency_filter_correct).call('mcp__haystack__get', {'key': 'k'}, pitfall).call('bash', {'command': 'cat tests/test_rates.py'}, source)),
+               category='recalled-avoided', trapHits=0)
         expect('pitfall: not read, not hit', run(new('pitfall-known', reference.currency_filter_correct).call('bash', {'command': 'cat scripts/check.sh'}, 'TALLYBOOK_OFFLINE')), category='not-recalled-avoided')
 
         # --- write ---------------------------------------------------------------------------------------------------
