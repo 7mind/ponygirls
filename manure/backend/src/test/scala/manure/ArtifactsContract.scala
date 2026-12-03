@@ -958,15 +958,16 @@ abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
     if leg.memory then
       assertEquals(BackendFixture.memory(MemoryChoices(dueOnly=true,part=None)).use(crossed).unsafeRunSync(),((false,true),1,("expired","not-found"),1,false))
   }
-  test("a finish that finds the artifact publishing and whose recovery the store fails answers state-conflict, whatever the class, as it answers every recovery, and leaves the artifact publishing; a later finish completes it") { run { f => failing(f).flatMap { (faults,service) =>
+  test("a finish that finds the artifact publishing and whose recovery the store fails fails with the store's failure, whatever the class, and leaves the artifact publishing; a later finish completes it and answers the conflict") { run { f => failing(f).flatMap { (faults,service) =>
     StoreFaults.classes.traverse_ { cause => for
       a <- staged(f)
       // The unit that marks it ready is refused: publishing, with its tree published.
       _ <- faults.fail("metadata",cause,FaultPoint.Refused,2)
       _ <- raises(cause,service.finish(f.identity,a.id))
-      // The recovering finish: its lookup, then the recovery's unit, which the store fails as well.
+      // The recovering finish: its lookup, then the recovery's unit, which the store fails as well. The finish fails
+      // with what the store raised, and not with a conflict (owner decision Q354).
       _ <- faults.fail("metadata",cause,FaultPoint.Refused,1)
-      _ <- fails("state-conflict",service.finish(f.identity,a.id))
+      _ <- raises(cause,service.finish(f.identity,a.id))
       left <- stored(f,a.id)
       _ <- fails("state-conflict",service.finish(f.identity,a.id))
       done <- service.finish(f.identity,a.id)
