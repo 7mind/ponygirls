@@ -36,8 +36,8 @@ description: >-
    with `producerSessionIds: [<id>]` searches what is indexed of it.
    `conflict`: the ID names several sessions; read one of the session IDs the
    answer lists, by `sessionId`. Only where the server does not accept these
-   arguments (an older one) or the session cannot be read (`not-found`: not
-   uploaded yet, or not collected) search by words and `project` instead, or
+   arguments (an older one) or the session cannot be read (`not-found`: no
+   readable session matches that ID) search by words and `project` instead, or
    read the session file `$PI_SESSION_FILE` locally.
 7. Report what you found with the session ID and start time. Say "not found in
    Chronicle", never "did not happen": a session may be excluded from
