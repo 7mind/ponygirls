@@ -449,8 +449,11 @@ fixed list of 25 single mutations written from 5.4 before the candidate existed 
 snapshot of it: all 25 were killed. The run's positive control, run first and alone, hung: that is
 correction 1. Corrections, each with its source:
 
-1. **A test that fails and hangs in two of five runs** (the coordinator's runs of the four test
-   files together, without any mutation). The test "a real worker refuses to initialize with
+1. **A test that fails and hangs in two of five runs** (the coordinator's runs that included it:
+   one of three runs of the four test files together without any mutation, with `ENOTEMPTY` read
+   in its output; the one run under the mutation list's first positive control, which changes an
+   unrelated check; a run of the file alone passed. An earlier text of this line said that all
+   five were without a mutation). The test "a real worker refuses to initialize with
    compaction settings Pi's check refuses" removes its directory in an after-hook registered before
    the hooks that kill its four worker processes. After-hooks run in the order they were
    registered, and a hook that throws stops the later ones (measured with a two-line probe): a
@@ -600,8 +603,13 @@ Recorded and not changed, with the reason:
 - Repeated runs of the unit's test files that start real worker processes, 12 runs on a snapshot,
   each with a temporary directory of its own: before the corrections 11 of 12 left the test's
   directory behind, and in 2 of 5 earlier runs the test failed and the test process hung (5.5,
-  correction 1); after them 12 of 12 exit 0, leave nothing of their own and no worker process.
-  The flake check had passed three times in a row on the defective test.
+  correction 1, which says what the five were); after them 12 of 12 exit 0, leave nothing of
+  their own and no worker process (in the gate, and again on the merged head). The flake check
+  had passed three times in a row on the defective test.
+- Cleared by hand afterwards, all of this unit's own test runs: four orphaned worker processes,
+  13 directories of the defective test, 2 directories of tests that a mutation had made fail
+  before their clean-up, and 185 empty directories that a helper of the base's tests makes at
+  import and never removes (one per test process).
 - Merged with main `ae090e53c` (head `15d8aa7b1`): all 135 flake checks evaluate; the 22 whose
   derivation differs from main's build; `nix flake check --no-build` passes; every member of
   `verify-all` is in the store.
