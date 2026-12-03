@@ -28,6 +28,8 @@ private[clickhouse] final class ChatUnit(val view: ReadView, writer: Option[Writ
 
   /** The size of a bucket of this store's messages. */
   def bucket: Int = layout.bucket(view)
+  /** How many messages one statement reads of this store ([[StoreShape.page]]). */
+  def messagePage: Int = layout.messagePage(view)
   def messageKey(room: String, seq: Long): String = Keys.message(room, seq, bucket)
 
   /** The keys the unit does not know yet and the ranges, in one statement where one may hold them; the rows of each
