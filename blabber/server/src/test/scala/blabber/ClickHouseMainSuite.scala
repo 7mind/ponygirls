@@ -46,8 +46,9 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     "database" -> Json.fromString(db.name), "user" -> Json.fromString(db.server.user)) ++ db.server.passwordFile.map(file => "passwordFile" -> Json.fromString(file.toString)) ++ members)
   /** The example configuration as one that selects ClickHouse and has no section `database`: `section`, a listener on
     * `port` whose own origin is the allowed one, credential files of the case, and the accounts reloaded five times a
-    * second. */
-  private def configuration(dir: Path, section: Json, port: Int): String = {
+    * second. `beside`: the example's section `database` stays beside it (a PostgreSQL server that nothing in a case
+    * provides). */
+  private def configuration(dir: Path, section: Json, port: Int, beside: Boolean = false): String = {
     def file(name: String, content: String): Json = Json.fromString(Files.writeString(dir.resolve(name), content).toString)
     val example = io.circe.parser.parse(Files.readString(Path.of("..", "docs", "config.example.json"))).fold(throw _, identity)
     val origin = Json.arr(Json.fromString(s"http://127.0.0.1:$port"))
@@ -56,7 +57,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       .downN(1).downField("tokens").downArray.downField("hashFile").set(file("ci.sha256", ponygirls.auth.Secrets.digest(token) + "\n")).top.get
     val auth = credentialed.hcursor.downField("auth").withFocus(_.mapObject(_.add("cookieSecure", Json.False).add("allowedHosts", Json.arr(Json.fromString("127.0.0.1")))
       .add("allowedOrigins", origin).add("insecureHttpOrigins", origin))).top.get
-    Files.writeString(dir.resolve("blabber.json"), auth.mapObject(_.remove("database").add("storage", Json.fromString("clickhouse")).add("clickhouse", section)
+    Files.writeString(dir.resolve("blabber.json"), auth.mapObject(_.filterKeys(key => beside || key != "database").add("storage", Json.fromString("clickhouse")).add("clickhouse", section)
       .add("listenPort", Json.fromInt(port)).add("authReloadMs", Json.fromInt(200))).noSpaces).toString
   }
   /** The rows of a kind as the ClickHouse server holds them: key and body of every version, in key order. */
@@ -169,9 +170,10 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   }
 
   // Real time: the start wait of the configuration, given short.
-  store.test("a start whose ClickHouse server does not answer waits clickhouse.startWaitMs and ends with the wait's line, one failure line of the stage database-wait and exit 1") { case (dir, db) =>
-    // Nothing listens at the port.
-    val away = configuration(dir, section(db, "url" -> Json.fromString("http://127.0.0.1:1"), "startWaitMs" -> Json.fromInt(1000)), freePort())
+  store.test("a start whose ClickHouse server does not answer waits clickhouse.startWaitMs and ends with the wait's line, one failure line of the stage database-wait and exit 1; the database section beside it is not asked") { case (dir, db) =>
+    // Nothing listens at the port. The section `database` beside it names a PostgreSQL server that is not there either:
+    // the lines are the selected store's.
+    val away = configuration(dir, section(db, "url" -> Json.fromString("http://127.0.0.1:1"), "startWaitMs" -> Json.fromInt(1000)), freePort(), beside = true)
     Vector("serve", "migrate").foreach { command =>
       val started = System.nanoTime()
       assertEquals(MainChild.run(dir, ExitBound, command, away), (1, List("blabber database-wait code=clickhouse-unreachable",
