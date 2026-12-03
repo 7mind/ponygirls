@@ -422,7 +422,8 @@ worker's own settings decide as before.
 that project is (measured with the built package: a compaction block in such a file is in force in
 the worker). What a worker is given here goes before that file for the given fields; the file's
 other settings (retry, and `summaryTokens` or `thinkingLevel` when the parent sets none) still
-apply. Passing the parent's trust decision to the worker's settings manager is a separate change.
+apply. Passing the parent's trust decision to the worker's settings manager was a separate change,
+asked of the owner as Q362 and decided the same day: section 5.6.
 
 **Consequences, stated.**
 
@@ -497,6 +498,70 @@ Recorded and not changed, with the reason:
 - Outside this unit: the payload check's refusal of an unknown profile has no test at the base
   (the first positive control of the mutation run survived for that reason; it was replaced by
   one an existing test kills).
+
+### 5.6 A worker follows the parent's trust in the project (owner's decision of 2026-12-03, Q362)
+
+Decision, verbatim: "A. A worker follows the parent's trust: the project file of its working
+directory is read only when the governing session trusts the project."
+
+**The defect.** A worker creates its settings manager with
+`SettingsManager.create(<working directory>, <its own agent directory>)` and no trust option. Pi's
+default for a missing option is "trusted" (measured with the built package; an option given as
+`undefined` is trusted too). So `<working directory>/.pi/settings.json` is merged into the worker's
+settings whatever the governing session decided about the project. Measured with such a file: 99
+retries, compaction switched off, the transport, the thinking budgets, and the shell path that Pi
+gives its built-in bash tool were all in force in such a manager; with `projectTrusted: false` none
+was. Not reachable by such a file: cache warming (Pi reads it from the agent directory's file
+alone; the worker's "off" stayed). The worker loads nothing else from that directory's `.pi`: its
+resource loader is created without extensions, skills, prompt templates, themes and context files
+and is never reloaded, so no system-prompt file is discovered either (read in `src/worker.ts`).
+
+**The rule.** A worker's Pi reads the project settings file of its working directory only when the
+initialize payload says that the governing session trusts its project.
+
+- The payload gains `projectTrusted`, a boolean. The worker creates its settings manager with an
+  explicit `projectTrusted`: true exactly when the payload says `true`. A payload without the
+  field, or with `false`, gives a manager that does not read the project file. A value that is not
+  a boolean is refused by the payload check.
+- The supervisor reads the decision through a port (`SupervisorOptions.workerProjectTrusted`, a
+  function without arguments that returns a boolean) at each launch of a worker process (a new
+  agent, a reload of an unloaded one, a restore, a gate reviewer) and puts it into every
+  initialize payload. A supervisor built without the port says `false`: no governing decision is
+  not trust.
+- The governing extension's port returns the governing session's decision as the extension last
+  recorded it: `ctx.isProjectTrusted()`, taken when the session is bound and again at every
+  governing tool call. It is the value the reading of the parent's compaction settings (5.4)
+  already uses for the parent's own project file.
+
+A running worker keeps the decision it was launched with; its next launch reads it again. Pi itself
+fixes a session's trust when it loads resources (session start and reload).
+
+**Placement.** The property belongs to the one place that creates a worker's settings, the worker,
+and the decision to the side that holds it, the supervisor in the governing session. The supervisor
+cannot keep a worker from reading a file of its working directory by another means that holds for
+every kind of workspace (a mask exists in the sandbox only).
+
+**One decision for every worker of a session.** The decision is the governing session's about its
+own project, and every worker of that session gets it, wherever its working directory is. For a
+worker in the governing directory, in a worktree of the governing checkout or of a repository below
+the governing directory, that is the same project. A worker whose working directory is another tree
+(a prepared workspace elsewhere, a registered repository) reads that tree's project file when the
+governing session trusts its own project: as before for a trusted session, no longer for an
+untrusted one. Not narrowed here: narrowing needs a rule for what belongs to the governing project
+for each kind of workspace and for nested agents, and was not asked for. Pi's trust file is not
+consulted for the worker's directory either, so a stored refusal of a directory below a trusted one
+does not reach a worker there.
+
+**Consequences, stated.**
+
+- A supervisor built without the port (the extension's tests, other users of its classes) gets
+  workers that do not read project files; before, they always did.
+- With `defaultProjectTrust = "always"` (the owner's `settings.json`, from `nix/hm/pi.nix`) a
+  governing session trusts every project that Pi's trust file does not refuse, so there workers
+  keep reading project files. No `.pi/settings.json` exists in the checkouts under the owner's work
+  directory (searched four levels deep on 2026-12-03, worktrees left out).
+- The reading of the parent's compaction settings (5.4) is unchanged; what a worker is given of
+  them still goes before the worker's own settings, read or not.
 
 ## 6. Out of scope, named
 
