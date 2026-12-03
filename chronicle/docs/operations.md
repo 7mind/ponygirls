@@ -610,14 +610,12 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   No row that the server wrote is one of them. The remedy is the removal of the listed rows by id with the server
   stopped (`DELETE FROM ch_tokens WHERE id='<id>'`): those tokens stop working, and a receipt that names one keeps its
   id. The script counts `ch_tokens`: it is run before this upgrade, and refuses (`refused-missing-objects`) once the
-  tokens have moved. It reads the table as the previous release has it. On a database of a release before migration
-  030, which this release still upgrades, it refuses too, exit 3, with `CSC.missing|public.ch_tokens.operate_jobs`
-  (before migration 005 also `public.ch_tokens.static_config`) and `CSC.result|refused-missing-objects`, before the
-  upgrade and after a refused start alike, since the start that adds the columns left nothing. There, if the start
-  was refused with the line above: with the server stopped give the table the columns by the statements of those two
-  migrations (`ALTER TABLE ch_tokens ADD COLUMN IF NOT EXISTS static_config boolean NOT NULL DEFAULT false; ALTER TABLE
-  ch_tokens ADD COLUMN IF NOT EXISTS operate_jobs boolean NOT NULL DEFAULT false;`), run the script, remove the rows
-  it lists, and start again.
+  tokens have moved. It runs on the older layouts too: a database of a release before migration 030, or before 005,
+  which this release still upgrades, has a token table without `operate_jobs`, or without that and `static_config`,
+  and receipts without the column that names a token; the script reads a token's column that is not there as those
+  migrations give it to an existing row, false, counts no receipt as naming a token, and counts and lists as on the
+  current layout, before the upgrade and after a refused start alike (the start that adds the columns left
+  nothing). It writes nothing on any layout.
 - **An offline step.** Stop the serving release, a stand-by included, before the first start of this release: the
   migration takes `ch_tokens` exclusively and waits for every transaction that uses it, under the start's lock timeout
   (a start that cannot take it fails and leaves nothing). An earlier server that is still running afterwards answers
@@ -649,7 +647,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   forms the rows it is about to write and applies to them the predicate of the migration and of the check script; of
   the shared table's columns that is a name that is empty, or scopes that, without the job-operation right, are
   none, more than 16 or 15 beside the right, not all different, or hold an empty text, a control character or no
-  text; a token whose only scope is the right is one). A token is counted under every count whose condition it
+  text, so that a token whose only scope is the right is one; or a time of creation whose text as the script
+  writes it the migration does not take: one at or after year 10000 or not finite, which its year's count names
+  too, and 29 February of a leap year before year 1, whose text names no time). A token is counted under every count whose condition it
   meets. No row that this release wrote is one: the move writes an id as the text of a uuid, a mint the text of a
   random UUID, a configured token's id is the UUID of its configuration, a time of creation is the server's clock,
   and a mint and a configuration take a name that is not empty and Chronicle's own scopes, `Read` beside the right.
