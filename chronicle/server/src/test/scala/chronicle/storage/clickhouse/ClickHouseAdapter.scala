@@ -108,7 +108,15 @@ object ClickHouseFixture {
   private def statement(text: String): String = {
     val select = text.indexOf(") SELECT ")
     val selected = if (select < 0) text else text.substring(select + 2)
-    val what = if (selected.startsWith("SELECT count() AS collectors FROM c")) "collectors of an owner" else if (selected.contains("count() OVER () AS seen")) "a page of rows" else if (selected.contains("position(fold, {needle:String})")) "find" else if (selected.startsWith("SELECT ordinal, message_id FROM ch_messages WHERE")) "ids of a page"
+    // What a generation holds (`Generations`): by the staged table and by what is selected of its rows.
+    def held: Option[String] = Option.when(selected.contains(" AS r ALL INNER JOIN (SELECT p.s1 AS stage")) {
+      val table = selected.substring(selected.indexOf(" FROM ch_") + 6).takeWhile(char => char.isLetterOrDigit || char == '_')
+      if (table.startsWith("ch_vectors")) "vectors of pieces" else if (table == "ch_spans") "spans of a passage" else if (table == "ch_passages") (if (selected.contains("r.passage_id = ")) "a passage by its id" else "passages")
+      else if (table == "ch_pieces") (if (selected.contains("toUInt64(r.cost)")) "costs of chunks" else if (selected.contains("r.link AS link")) "pieces" else "chunks") else table
+    }
+    val what = if (held.nonEmpty) held.get else if (selected.contains(" FROM segs WHERE n2 = ")) "open segments" else if (selected.contains(" FROM revs WHERE position(")) "extents of revisions"
+      else if (selected.contains(" FROM vers WHERE ")) "runs of the lineage's versions" else if (selected.contains(" FROM parts WHERE s2 != ''")) "parts that name vectors"
+      else if (selected.startsWith("SELECT count() AS collectors FROM c")) "collectors of an owner" else if (selected.contains("count() OVER () AS seen")) "a page of rows" else if (selected.contains("position(fold, {needle:String})")) "find" else if (selected.startsWith("SELECT ordinal, message_id FROM ch_messages WHERE")) "ids of a page"
       else if (selected.contains(" AS valid, ")) "the anchor's message" else if (selected.contains(" AS remaining ")) "messages beside the anchor"
       else if (selected.contains(" AS excerpt FROM ")) (if (selected.contains(" AS cost FROM (")) "costs of excerpts" else "excerpts")
       else if (selected.startsWith("SELECT body FROM jobs WHERE n1 IN")) "unfinished jobs" else if (selected.contains(" FROM q WHERE n1 = 1")) "candidates"
@@ -176,6 +184,15 @@ final class StoreFaults extends UnitSeam {
   }
   /** The unit runs on a thread of the engine and its operation answers on its caller's: the lost fault is kept
     * between the two under the operation's name. */
+  /** A part of a publication is refused whole, inside its record's unit: nothing of it exists. */
+  override def part(part: StagedPart): Unit = {
+    def named(operation: StoreOperation): Boolean = (operation, part) match {
+      case (StoreOperation.StagePassages(ordinal), StagedPart.Passages(ordinals)) => ordinals(ordinal)
+      case (StoreOperation.StagePieces(ordinal), StagedPart.Pieces(ordinals)) => ordinals(ordinal)
+      case _ => false
+    }
+    synchronized(armed.filter(fault => left > 0 && named(fault.operation)).map { fault => left -= 1; fault }).foreach(fault => throw failure(fault))
+  }
   def left(unit: String): Unit = {
     val entries = lost.iterator
     var found = Option.empty[(String, StoreFault)]
@@ -193,8 +210,12 @@ object ClickHouseAdapter extends StoreAdapter {
   /** Beside the start, the users and the epochs, which every store has (slice A0): sources and their revisions, with
     * the reads of a session's description and messages and the status page (slice A1); jobs, with their claims in
     * both orders, the operations of a claim, the failure records and holds, the annotation ledger and the accepted
-    * work of a run (slice A2). */
-  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Find, StorePart.Context)
+    * work of a run (slice A2); publications, the generations a read selects, retirement and the maintenance over
+    * them (slice A3); Find within a session and the context of a message (slice A4a). Not yet: the account plane
+    * (A5), uploads (A6) and the search with what it keeps of a published generation (A4b). */
+  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context)
+  /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
+  override val lastPhase: Boolean = false
   def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseFixture { fixture =>
     // The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them.
     val faults = new StoreFaults
@@ -239,8 +260,9 @@ object ClickHouseAdapter extends StoreAdapter {
   /** The hints of an expression over a store that holds what `seed` plants of what this storage has: its heads with
     * every revision's description and time (a tombstoned one is not listed under its owner), its jobs with their
     * reasons, its collectors' reports, every user of the seed with the seed's target profile, the disabled ones disabled. Not
-    * planted: the tags of a head's published generation (publications, slice A3) and what is shared (groups, slice
-    * A5); the cases that assert either are registered with those parts. The index observes at the seed's instant. */
+    * planted: the tags of a head's published generation (the tag rows of a publication, which the search's slice
+    * A4b writes: `StorePart.Search`) and what is shared (groups, slice A5); the cases that assert either are
+    * registered with those parts. The index observes at the seed's instant. */
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = ClickHouseFixture { fixture =>
     val config = Fixtures.config()
     val catalog = IndexProfileCatalog.current(config)
@@ -425,9 +447,10 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
       .foreach(job => JobRows.put(view, job.copy(until = job.until.map(_ - duration.toMillis))))
   }
   /** The double raises the class (as the in-memory store's does), around the storage's own unit of the operation
-    * ([[StoreFaults]]). A part of a publication is none of this storage's yet (slice A3). */
+    * ([[StoreFaults]]), a part of a publication inside the unit of its record. This store has no last phase: a fault
+    * of a part of it is refused, as PostgreSQL's fixture refuses a fault that no statement of an operation ends with. */
   def failing(fault: StoreFault): FaultNames = {
-    if (StoreOperation.staged(fault.operation)) later("publications", "A3")
+    fault.operation match { case StoreOperation.SearchEntries(_) => throw DomainError("test", "a publication on this store has no last phase"); case _ => () }
     faults.arm(fault)
     FaultNames(classOf[ClickHouseStoreFault].getName, None)
   }
@@ -435,14 +458,51 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
     view.get(TargetRow.kind.name, TargetRow.kind.key(owner)).map(TargetRow.value(_)._2).getOrElse(throw new NoSuchElementException(s"no target of $owner"))
   def targetEpoch(owner: String, epoch: Long): Unit = storage.writing(view => view.put(TargetRow.row(owner -> target(view, owner).copy(epoch = epoch))))
   def retarget(owner: String, profile: String): Unit = storage.writing(view => view.put(TargetRow.row(owner -> OwnerTarget(profile, target(view, owner).epoch + 1))))
-  // Publications (A3).
-  def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit = later("publications", "A3")
-  def maintenance: StorageMaintenance = later("StorageMaintenance", "A3")
-  def retirements: Int = later("retirement", "A3")
-  def retire(generation: UUID): Unit = later("retirement", "A3")
-  def leftover(generation: UUID)(body: => Unit): Unit = later("generations", "A3")
-  def staged(job: UUID): Option[UUID] = later("publications", "A3")
-  def resumeHint(job: UUID): Option[String] = later("publications", "A3")
+  // Publications (slice A3): what a case arranges and reads of the generations, through the storage's own rows.
+  private def generationOf(view: ReadView, id: UUID): StoredGeneration =
+    Users.rest(view, GenRow.kind, view.range(GenRow.kind.page()(None, Users.PageRows))).map(GenRow.value).find(_.id == id).getOrElse(throw new NoSuchElementException(s"no generation $id"))
+  /** The chunks as a published generation without passages, version 0 of a lineage of its own that has no cut (so it
+    * is no parent), in the place of what the source had published, and the claim's job Complete: the pieces and their
+    * vectors staged, and one unit that names them. */
+  def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit = {
+    val generation = UUID.randomUUID()
+    val pieces = chunks.zipWithIndex.map((indexed, ordinal) => ProblemRows.Piece(0, ordinal, indexed.chunk, indexed.vector, ProblemPassages.SourceSpan("", 0, 0, 0)))
+    val stages = Option.when(pieces.nonEmpty)(storage.staging { staging =>
+      val staged = staging.open(ChronicleTables.Pieces, claim.owner, claim.sessionId.toString)
+      staged.insert(pieces.map(Generations.pieceRow))
+      val vectors = staging.open(ChronicleTables.vectors(config.embedding.dimensions), claim.owner, claim.sessionId.toString)
+      vectors.insert(pieces.map(Generations.vectorRow))
+      (staged, vectors)
+    })
+    storage.writing { view =>
+      val job = stored(view, claim.jobId)
+      Check(job.state == JobState.Running && job.run == claim.runId, "test", "stored publication fixture job missing")
+      val source = view.get(SrcRow.kind.name, SrcRow.kind.key(claim.sessionId)).map(SrcRow.value).getOrElse(throw DomainError("test", "stored publication fixture source missing"))
+      stages.foreach((staged, vectors) => view.put(BatchRow.row(StoredBatch(generation, GenerationRows.Kind.Piece, generation, 0, view.record(staged), view.record(vectors), (0, 0L),
+        (0, pieces.size.toLong), 0, staged.rows))))
+      Points.kinds.foreach(kind => view.put(LSegRow.row(Segment(generation, kind, 0, (0, 0L), Points.Open, generation, Segment.Open))))
+      view.put(LVerRow.row(StoredVersion(generation, 0, generation, claim.runId, claim.jobId)))
+      view.put(GenRow.row(StoredGeneration(source.id, generation, claim.revision, claim.profile, PassageFormat.ContextAwareProblems.toString, generation, Some(0), claim.runId, claim.jobId, None, 0,
+        pieces.size, None, retired = false, published = true)))
+      view.put(SrcRow.row(source.copy(published = Some(PublishedGeneration(generation, claim.revision, generation, 0)))))
+      JobRows.put(view, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))
+    }
+  }
+  def maintenance: StorageMaintenance = storage.maintenance
+  /** The entries that the switches left: of the lineages that a root's switch replaced. */
+  def retirements: Int = storage.reading(view => Users.rest(view, RetireRow.kind, view.range(RetireRow.kind.page()(None, Users.PageRows))).map(RetireRow.value).count(_.what == RetireRow.Lineage))
+  def retire(generation: UUID): Unit = storage.writing(view => view.put(GenRow.row(generationOf(view, generation).copy(retired = true))))
+  def leftover(generation: UUID)(body: => Unit): Unit = {
+    def label(format: PassageFormat): Unit = storage.writing(view => view.put(GenRow.row(generationOf(view, generation).copy(format = format.toString))))
+    label(PassageFormat.LegacyAnnotations)
+    try body finally label(PassageFormat.ContextAwareProblems)
+  }
+  /** The staged generation of the job's current run, while a run continues it. */
+  def staged(job: UUID): Option[UUID] = storage.reading { view =>
+    view.get(SGenRow.kind.name, SGenRow.key(job, stored(view, job).run)).map(SGenRow.value).filterNot(_.abandoned).map(_.generation)
+  }
+  /** A publication on this store has no last phase: a job's resume hint names nothing. */
+  def resumeHint(job: UUID): Option[String] = None
   // Search, Activity and collectors (A4a, A4b).
   def search: SearchIndex = later("SearchIndex", "A4b")
   def archiveIndex: ArchiveIndex = later("ArchiveIndex", "A4b")

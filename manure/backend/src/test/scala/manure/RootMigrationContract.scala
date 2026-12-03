@@ -17,7 +17,7 @@ private final case class RootPayloadFingerprint(path: String,sha256: String)
   * A binding that another node left, an offline import's record and another client are arranged by the fixture;
   * what the store holds is read through the port's observation.
   */
-abstract class RootMigrationContract(postgres: Boolean) extends munit.FunSuite:
+abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
   protected val originalVolume="computedisk-original"
   protected val originalPod="11111111-1111-4111-8111-111111111111"
   private val payload=Exact.utf8("portable\u0000資料 payload")
@@ -30,7 +30,7 @@ abstract class RootMigrationContract(postgres: Boolean) extends munit.FunSuite:
     )
   /** One deployment on the suite's store, with its configuration and its owner's token. */
   protected def run(body: (Deployment,Config,String) => IO[Unit]): Unit =
-    BackendFixture.deployment(postgres).use(deployment => body(deployment,deployment.config,deployment.ownerToken)).unsafeRunSync()
+    leg.deployment.use(deployment => body(deployment,deployment.config,deployment.ownerToken)).unsafeRunSync()
   private def files(config: Config): IO[Vector[RootPayloadFingerprint]] = IO.blocking {
     Using.resource(Files.walk(config.dataDir)) { walk =>
       walk.iterator().asScala.filter(path => Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS)).flatMap { path =>
@@ -402,7 +402,7 @@ abstract class RootMigrationContract(postgres: Boolean) extends munit.FunSuite:
   }
 
   test("a plan is bound to the store it was made for: on a copy of that store it is stale and changes nothing") {
-    (BackendFixture.deployment(postgres),BackendFixture.deployment(postgres)).tupled.use { (deployment,copy) =>
+    (leg.deployment,leg.deployment).tupled.use { (deployment,copy) =>
       val authority=provider(originalVolume,originalPod)
       val config=deployment.config
       for
@@ -470,10 +470,10 @@ abstract class RootMigrationContract(postgres: Boolean) extends munit.FunSuite:
     }
   }
 
-final class RootMigrationMemorySuite extends RootMigrationContract(false)
+final class RootMigrationMemorySuite extends RootMigrationContract(MemoryLeg)
 
 /** PostgreSQL only, beyond the contract: the receipt's trigger, which ordinary SQL meets and the port never does. */
-final class RootMigrationPostgresSuite extends RootMigrationContract(true):
+final class RootMigrationPostgresSuite extends RootMigrationContract(PostgresLeg):
   private def database[A](config: Config)(body: java.sql.Connection => A): IO[A] =
     JdbcDatabase.resource(config.database).use(_.transaction(body))
 
