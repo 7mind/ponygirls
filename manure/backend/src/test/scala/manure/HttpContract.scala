@@ -1429,7 +1429,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
 
   // ---- The gate's two sides (slice S2-PM, design 2.2 and 2.8). ----
 
-  test("a deletion beside readers of the same artifact: each open of the file gives the whole file or not-found, and each answer of the route is 404, or 200 with the whole file, or 200 whose body ends not-found because the artifact went between the route's two units of work; never another failure") { run { (f,h) =>
+  test("a deletion beside readers of the same artifact: each open of the file gives the whole file or not-found, and each answer of the route is 404 or 200 with the whole file; never another failure") { run { (f,h) =>
     val content = Exact.utf8("read beside a deletion")
     val upload: IO[String] = for
       a <- f.artifacts.init(f.identity,InitUpload("beside",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
@@ -1438,16 +1438,14 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     yield ready.id
     val whole = "the whole file"
     val absent = "not found"
-    val gone = "200, and the body ends not-found"
-    /** One request for the file through the route: how it ended. The route answers a file's head after one unit of
-      * work (`contentInfo`) and opens the file in a second one, when the body is read (`openContent`): an artifact
-      * deleted between the two leaves a 200 whose body ends with the second unit's refusal. That is the route as it
-      * stands, on every store; what must never happen is any other end. */
+    /** One request for the file through the route: how it ended. The route takes two units of work, the
+      * authorisation's (`contentInfo`) and the open's (`openContent`), and answers when the file is open (owner
+      * decision Q355): an artifact that is deleted between the two is the second unit's refusal, `404`, and a file
+      * that was opened is sent whole whatever becomes of its artifact. No answer has another end. */
     def request(id: String): IO[String] = h.app.run(this.request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content")).flatMap { response =>
       response.body.compile.to(Array).attempt.map {
         case Right(bytes) if response.status.code == 200 && java.util.Arrays.equals(bytes,content) => whole
         case Right(_) if response.status.code == 404 => absent
-        case Left(refused: DomainError) if response.status.code == 200 && refused.code == "not-found" => gone
         case other => s"a failure: status ${response.status.code}, body ${other.fold(_.getClass.getSimpleName,bytes => s"of ${bytes.length} bytes")}"
       }
     }
@@ -1474,7 +1472,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       answered <- requests.traverse(_.joinWithNever)
       opened <- opens.traverse(_.joinWithNever)
       _ <- IO {
-        assertEquals(answered.flatten.toSet -- Set(whole,absent,gone),Set.empty[String])
+        assertEquals(answered.flatten.toSet -- Set(whole,absent),Set.empty[String])
         assertEquals(opened.flatten.toSet -- Set(whole,absent),Set.empty[String])
         assertEquals((answered ++ opened).map(_.last),Vector.fill(6)(absent))
       }
