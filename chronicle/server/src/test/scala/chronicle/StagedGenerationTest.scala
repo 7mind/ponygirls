@@ -26,7 +26,9 @@ final class StagedGenerationTest extends munit.FunSuite {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val config=Fixtures.config(); val db=new Database(config,IndexProfileCatalog.current(config)); db.initialize()
     db.transaction { c =>
-      Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks CASCADE")
+      // The sharing groups too: a suite before this one in the group's database may leave one (the contract suites on
+      // PostgresAdapter empty their store when a case begins), and the cases here read as `a` what only `a` owns.
+      Sql.exec(c,"TRUNCATE ch_epochs,ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups CASCADE")
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     }
     try f(config,db,new PostgresArchive(db,config)) finally db.close()

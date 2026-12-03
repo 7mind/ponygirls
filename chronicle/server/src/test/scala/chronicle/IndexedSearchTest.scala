@@ -19,7 +19,7 @@ class IndexedSearchTest extends munit.FunSuite {
   private case class SeededCorpus(key: CorpusKey,database: SearchDatabase,members: List[(UUID,String)])
   // Serial suites own the shared database; only memberships may change between same-key cases.
   private var seededCorpus=Option.empty[SeededCorpus]
-  private def clear(db: Database): Unit = db.transaction(c => Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ch_sessions,ch_mutations CASCADE"))
+  private def clear(db: Database): Unit = db.transaction(c => Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
   private def clearCorpus(): Unit = {
     val previous=seededCorpus; seededCorpus=None
     previous.foreach(corpus => clear(corpus.database.db))
@@ -30,7 +30,7 @@ class IndexedSearchTest extends munit.FunSuite {
     val original=Fixtures.config(); val config=original.copy(embedding=original.embedding.copy(dimensions=dimensions))
     val db=new Database(config,IndexProfileCatalog.current(config)); db.initialize()
     db.transaction { c =>
-      Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ch_sessions,ch_mutations CASCADE")
+      Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE")
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     }
     val archive=new PostgresArchive(db,config)

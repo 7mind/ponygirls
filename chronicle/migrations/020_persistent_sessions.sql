@@ -1,19 +1,6 @@
-ALTER TABLE ch_sessions ALTER COLUMN expires DROP NOT NULL;
-
+-- This file let a browser session have no end (ch_sessions.expires nullable) and made the trigger of a changed
+-- session accordingly: a cookie's refresh does not change authority; an end that is set or moved earlier, a changed
+-- credential or owner, and a row changed after its end passed do. The sessions moved to the shared account table
+-- (migration 034), which has that trigger now, with its condition; a database of this release has no ch_sessions, and
+-- a table of a release before this file is moved as it is, each session with its end. The ledger row stays.
 INSERT INTO ch_schema_migrations VALUES(20) ON CONFLICT DO NOTHING;
-
--- Cookie refresh does not mutate authority. Explicitly imposing/reducing a
--- deadline, changing the credential/owner or reviving an expired row does.
-DROP TRIGGER IF EXISTS ch_security_session_update ON ch_sessions;
-CREATE TRIGGER ch_security_session_update AFTER UPDATE ON ch_sessions
-FOR EACH ROW WHEN (
-  OLD IS DISTINCT FROM NEW AND (
-    OLD.hash IS DISTINCT FROM NEW.hash OR
-    OLD.owner IS DISTINCT FROM NEW.owner OR
-    (OLD.expires IS NULL AND NEW.expires IS NOT NULL) OR
-    (OLD.expires IS NOT NULL AND (
-      OLD.expires<=clock_timestamp() OR
-      (NEW.expires IS NOT NULL AND NEW.expires<OLD.expires)
-    ))
-  )
-) EXECUTE FUNCTION ch_advance_security_epoch();

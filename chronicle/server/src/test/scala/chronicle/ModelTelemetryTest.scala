@@ -312,8 +312,14 @@ class ModelTelemetryTest extends munit.FunSuite {
     }
   }
   test("BG regression: accepted opaque owner IDs remain exact and never expand snapshot metadata") {
-    val longOwner="x"*50000
-    val owners=List("",longOwner,longOwner+"y","opaque-🙂é\t\n\u0001\u000b","same-é","same-e\u0301")
+    // The owners are ids that a configuration may declare (DeclaredDirectoryRule: 1 to 128 characters without U+0000).
+    // Until that rule this case also had the empty id and ids of 50,000 and 50,001 characters, which Config.validate
+    // accepted then; the largest admitted id is now of 128 characters, so the long pair is two ids at that bound that
+    // differ in their last character. No other owner reaches a model call: its owner is the owner of a claimed job
+    // (claims are of enabled owners) or the signed-in caller, and a user is enabled by a declaration or as an active
+    // imperative account.
+    val longOwner="x"*(DeclaredDirectoryRule.maximumLength-1)
+    val owners=List(longOwner+"x",longOwner+"y","opaque-🙂é\t\n\u0001\u000b","same-é","same-e\u0301")
     val base=Fixtures.config()
     val users=owners.zipWithIndex.map { case (owner,index) => UserConfig(owner,s"opaque-login-$index",base.users.head.passwordHashFile,true,false) }
     base.copy(users=users).validate()
