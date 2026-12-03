@@ -142,3 +142,30 @@ test("a reserve larger than the window is shown as a threshold of zero", () => {
   const resolution = resolveCompaction(NO_LAYERS, MANAGED, model(64000));
   assert.deepEqual([resolution.compactAt.thresholdTokens, resolution.compactAt.reserveTokens], [0, 64000]);
 });
+
+test("the managed layer's reserve is the shared rule's: the defaults file's threshold where the window holds it, the base reserve otherwise", async () => {
+  // The module ponygirls-subagents gives its workers the same threshold with.
+  const { PI_DEFAULT_RESERVE_TOKENS, reserveForThreshold } = await import("../../compaction-defaults.ts");
+  assert.equal(PI_DEFAULT_RESERVE_TOKENS, 16384);
+  const windows = [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 16384, 16385, 128000, 272000, 1000000];
+  const cases = [];
+  for (const contextWindow of windows) {
+    const thresholds = [1, 750000];
+    if (Number.isFinite(contextWindow)) thresholds.push(contextWindow - 16384, contextWindow - 16383, contextWindow - 16385, contextWindow);
+    for (const threshold of thresholds.filter((tokens) => tokens >= 1)) {
+      for (const base of [STOCK, MANAGED]) cases.push({ contextWindow, threshold, base });
+    }
+  }
+  assert.equal(cases.length, 70);
+  for (const { contextWindow, threshold, base } of cases) {
+    const fromExtension = given({ modelDefaults: { m: threshold } }, base, model(contextWindow));
+    const fromRule = reserveForThreshold(contextWindow, threshold);
+    assert.deepEqual(fromExtension === undefined ? base.reserveTokens : fromExtension.reserveTokens, fromRule === null ? base.reserveTokens : fromRule,
+      `window ${contextWindow}, threshold ${threshold}, base reserve ${base.reserveTokens}`);
+    assert.deepEqual(fromExtension, fromRule === null ? undefined : { reserveTokens: fromRule }, "nothing but the reserve is given, and only when the threshold applies");
+  }
+  assert.equal(reserveForThreshold(1000000, 750000), 250000);
+  assert.equal(reserveForThreshold(1000000, 983616), 16384, "equal to the window less Pi's built-in reserve: applies");
+  assert.equal(reserveForThreshold(1000000, 983617), null, "one above: the window cannot hold it");
+  assert.equal(reserveForThreshold(0, 750000), null, "unknown window");
+});

@@ -22,6 +22,7 @@ import { defaultSupervisorPolicy, validateAllowedTools, validateSchedulerLimits,
 import { DEFAULT_LIMITS, type SchedulerLimits } from "./src/scheduler.ts";
 import { BackendRegistry, registerBackendHost } from "./src/backends.ts";
 import { GoverningModels } from "./src/parent-models.ts";
+import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
 import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
@@ -125,6 +126,8 @@ interface SessionBinding {
   backends: BackendRegistry;
   /** The governing session's working directory (host-isolated children start here). */
   cwd: string;
+  /** Whether the governing session trusts its project, as its context said at the latest attachment or governing call. */
+  projectTrusted: boolean;
   /** Skills and context files pi loaded for the current run (what children can receive). */
   instructions: InstructionSet | null;
   notices: NoticeDelivery;
@@ -238,6 +241,7 @@ export default function (pi: ExtensionAPI): void {
     binding.backends = backends;
     binding.modelRegistry = ctx.modelRegistry;
     binding.cwd = ctx.cwd;
+    binding.projectTrusted = ctx.isProjectTrusted();
     binding.ui = ctx.ui;
     binding.currentCtx = ctx;
     binding.pane = new CustomViewToggle();
@@ -317,6 +321,7 @@ export default function (pi: ExtensionAPI): void {
     const store = new FileRunStore(rootDir, sessionId);
     const binding: SessionBinding = {
       sessionId, rootDir, supervisor: null as unknown as Supervisor, model: null, modelRegistry: ctx.modelRegistry, backends, cwd: ctx.cwd, instructions: null,
+      projectTrusted: ctx.isProjectTrusted(),
       ui: ctx.ui, statusTimer: null, currentCtx: ctx, pane: new CustomViewToggle(), governingBaseCtx: null, governingActive: true, providerActive: true,
       prepareDelegatedCall: (call) => prepareThroughEventBus(pi.events, call),
       onSupervisorChange: () => {}, handoffTimer: null, finishHandoff: null,
@@ -330,6 +335,8 @@ export default function (pi: ExtensionAPI): void {
     };
     const { policy, schedulerLimits } = loadPolicy();
     binding.policyFingerprint = JSON.stringify({ policy, schedulerLimits });
+    // Where Pi itself reads settings.json and the compaction extension its defaults file.
+    const agentDir = parentAgentDir();
     binding.supervisor = new Supervisor({
       rootId: sessionId,
       rootDir,
@@ -343,6 +350,8 @@ export default function (pi: ExtensionAPI): void {
         if (!binding.providerActive) throw new Error("STALE_GENERATION: governing model registry is no longer active");
         return binding.modelRegistry;
       }),
+      // Each worker launch reads the governing session's compaction settings for the worker's model.
+      workerCompaction: (model) => readParentCompaction({ cwd: binding.cwd, agentDir, projectTrusted: binding.projectTrusted }, model),
       governingRegistry: () => {
         if (!binding.governingActive || !binding.governingBaseCtx) return null;
         const base = binding.governingBaseCtx;
@@ -398,6 +407,7 @@ export default function (pi: ExtensionAPI): void {
   function governing(ctx: ExtensionContext): SessionBinding {
     const binding = bindingFor(ctx);
     binding.model = currentModel(ctx);
+    binding.projectTrusted = ctx.isProjectTrusted();
     if (binding.modelRegistry !== ctx.modelRegistry) binding.supervisor.refreshBackendAuthority();
     binding.backends = backends;
     binding.modelRegistry = ctx.modelRegistry;
