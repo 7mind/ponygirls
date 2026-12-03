@@ -25,7 +25,8 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   *  - '''The caller's standing''' is the account adapter's reads over the unit's view: judged in the unit's one
   *    state, read anew each time it is asked.
   *  - '''Bounds.''' A unit lasts at most the engine's bound from its opening read (60 s in production:
-  *    `unit-too-long`) and is at most one block (`unit-too-large`); `expire` deletes a part a call.
+  *    `unit-too-long`) and is at most one block (`unit-too-large`); `expire` deletes a part a call, and its range of
+  *    what is due begins beyond what this storage's earlier parts deleted of the room ([[ExpiryMemory]]).
   *  - '''Failures of the store''' are the engine's, passed on as they are: `conflict-with-writer`, `unit-too-long`,
   *    `unit-too-large` (nothing of the unit exists) and `outcome-unknown` are `ponygirls.storage.StorageFailure`s of
   *    their classes. The engine's `store-unavailable` and `store-fault` and the failures of its queue and of its
@@ -43,8 +44,16 @@ private[clickhouse] final class ClickHouseChatStore(engine: ClickHouseEngine, sh
     standing: Standing, clock: Clock) extends ChatStore {
   /** The rule over the account rows of the unit of `view`, read when a judgement is asked and each time anew. */
   private def judged(view: ReadView): CallerStanding = captured => ClickHouseAccounts.reading(view, clock)(reads => standing.in(reads).of(captured))
-  def transaction[A](work: ChatTransaction => A): IO[A] =
-    engine.write(view => work(new ClickHouseChatWrites(new ChatUnit(view, Some(view), shape, layout), view, shape, index, judged(view))))
+  /** What this storage remembers of retention: a process's, empty at a start ([[ExpiryMemory]]). */
+  private val expiry = new ExpiryMemory
+  def transaction[A](work: ChatTransaction => A): IO[A] = engine.write { view =>
+    val writes = new ClickHouseChatWrites(new ChatUnit(view, Some(view), shape, layout), view, shape, index, judged(view), expiry)
+    (work(writes), writes)
+  }.map { (result, writes) =>
+    // Only what a unit that ended well deleted is remembered as deleted.
+    writes.learned.foreach { case (room, (last, appends)) => expiry.deleted(room, last, appends) }
+    result
+  }
   def read[A](work: ChatReads => A): IO[A] =
     engine.read(view => work(new ClickHouseChatReads(new ChatUnit(view, None, shape, layout), shape, index, judged(view))))
   def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)

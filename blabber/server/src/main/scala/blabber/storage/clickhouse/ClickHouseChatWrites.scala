@@ -32,11 +32,14 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   *
   * '''The index.''' A message's source is put through the retrieval adapter over this unit's view ([[indexSource]]).
   * A batch of projections ([[indexSources]]) asks the index which of them it does not hold as projected and writes
-  * those alone: a batch that changes nothing reads two ranges of the index's keys and puts nothing.
+  * those alone: a batch that changes nothing reads two ranges of the index's keys and puts nothing. Retention purges
+  * the sources of a part's messages in one call of the index ([[expire]]).
   *
-  * `index`: the retrieval adapter, which writes a message's source through this unit's view. */
-private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: WriteView, shape: StoreShape, index: ClickHouseRetrieval, standing: CallerStanding)
-    extends ClickHouseChatReads(unit, shape, index, standing) with ChatTransaction {
+  * `index`: the retrieval adapter, which writes a message's source through this unit's view. `memory`: what the
+  * storage remembers of retention ([[ExpiryMemory]]); what this unit learns for it is [[learned]], for the storage
+  * to take once the unit has ended well. */
+private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: WriteView, shape: StoreShape, index: ClickHouseRetrieval, standing: CallerStanding,
+    memory: ExpiryMemory) extends ClickHouseChatReads(unit, shape, index, standing) with ChatTransaction {
   import BlabberKinds.{Counter, CounterKey, Due, Identity, Member, Request}
   /** A write that breaks an invariant of the store. */
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("store invariant: " + invariant)
@@ -162,7 +165,10 @@ private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: Write
     unit.put(BlabberRows.head(room.id, message.seq))
     unit.put(BlabberRows.message(stored, unit.bucket))
     for (id <- requestId; sender <- message.sender) unit.put(BlabberRows.request(sender.participantId, id, room.id, message.seq))
-    unit.put(BlabberRows.due(stored))
+    val due = BlabberRows.due(stored)
+    // Told now, whatever becomes of the unit: a key at or below what retention remembers of the room gives that up.
+    memory.appended(room.id, due.key)
+    unit.put(due)
     (message.actor +: message.to.map(_.owner)).distinct.foreach(account => name(account, named = present.exists(_.owner == account)))
   }
 
@@ -188,40 +194,55 @@ private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: Write
     gone.size
   }
 
-  /** The rows of `blabber.due` of the room whose messages were created before `cutoff`, at most `most`, in the order
-    * of their keys, which is that of the creation times: a range from the beginning of the room's rows, which ends at
-    * the first row of a later millisecond than the cutoff's. */
-  private def due(room: String, cutoff: Instant, most: Int): Vector[Row] = {
+  /** What this unit learned for the storage's memory of retention: for each room a part of it deleted messages of,
+    * the last `due` key up to which it deleted every row it read, with the number of appends [[ExpiryMemory.begin]]
+    * gave the part. The storage takes it once the unit has ended well, and only then. */
+  private var deletedUpTo = Map.empty[String, (String, Long)]
+  def learned: Map[String, (String, Long)] = deletedUpTo
+
+  /** The rows of `blabber.due` of the room in the order of their keys, which is that of the creation times, from the
+    * key `beyond` on (none: from the beginning of the room's rows), as far as it takes to find `most` whose messages
+    * were created before `cutoff` or to reach the first row of a later millisecond than the cutoff's: every row
+    * read, and those of them that are due, at most `most`. */
+  private def due(room: String, cutoff: Instant, most: Int, beyond: Option[String]): (Vector[Row], Vector[Row]) = {
     val last = Math.floorDiv(Math.addExact(Math.multiplyExact(cutoff.getEpochSecond, 1000000000L), cutoff.getNano.toLong), 1000000L)
     val whole = cutoff.getNano % 1000000 == 0
     // No row of the cutoff's own millisecond is due when the cutoff is a whole millisecond, and none of a later one.
     def passed(row: Row): Boolean = { val millis = Keys.due(row.key)._1; millis > last || (whole && millis == last) }
-    def from(beyond: Option[String], found: Vector[Row]): Vector[Row] = {
+    def from(beyond: Option[String], read: Vector[Row], found: Vector[Row]): (Vector[Row], Vector[Row]) = {
       val asked = most - found.size
       val page = unit.range(KeyRange(Due, Keys.dues(room), beyond, asked, reverse = false))
       val all = found ++ page.filter(BlabberRows.dueBefore(_, cutoff))
-      if (all.size >= most || page.size < asked || page.lastOption.exists(passed)) all else from(Some(page.last.key), all)
+      if (all.size >= most || page.size < asked || page.lastOption.exists(passed)) (read ++ page, all) else from(Some(page.last.key), read ++ page, all)
     }
-    from(None, Vector.empty)
+    from(beyond, Vector.empty, Vector.empty)
   }
   /** A part of what retention names: at most [[StoreShape.expiryPart]] messages, those created first, each with its
     * request row, its `due` row and its source in the index; then, where the part has room left, participants that
     * left before the cutoff, each with its rows. `more` exactly when the range of due rows returned one beyond the
     * part or such a participant is left: a call that answers it has deleted a whole part.
     *
-    * The range begins at the beginning of the room's `due` rows in every call, so it reads past the rows that earlier
-    * parts deleted for as long as the engine has not collected their versions: what the README states as the cost of
-    * a backlog. */
+    * '''The sources''' of the part's messages are purged in one call of the index (`purgeAll`): a room's sources are
+    * neighbours in the index's keys, so the call reads a few ranges whatever the part's size, where a purge a
+    * message is four statements each. A System message has no source, and its id is named in vain.
+    *
+    * '''Where the range begins.''' Beyond the last `due` key of the room up to which this storage's parts have
+    * deleted every row ([[ExpiryMemory]]), so that a part does not read again what earlier parts deleted and the
+    * engine has not collected; from the beginning of the room's rows where the storage remembers nothing of the
+    * room: after a start, and after a message was stored with a creation time at or before the remembered one. */
   def expire(room: String, cutoff: Instant): ExpiredPart = if (unit.room(room).isEmpty) ExpiredPart(0, 0, more = false) else {
-    val named = due(room, cutoff, shape.expiryPart + 1)
+    val (beyond, appends) = memory.begin(room)
+    val (read, named) = due(room, cutoff, shape.expiryPart + 1, beyond)
     val messages = named.take(shape.expiryPart)
     messages.foreach { row =>
-      val seq = Keys.due(row.key)._2
-      unit.delete(BlabberKinds.Message, unit.messageKey(room, seq.toLong))
+      unit.delete(BlabberKinds.Message, unit.messageKey(room, Keys.due(row.key)._2.toLong))
       BlabberRows.dueRequest(row).foreach(unit.delete(Request, _))
       unit.delete(Due, row.key)
-      writing.purge(SearchSource.id(room, seq))
     }
+    if (messages.nonEmpty) writing.purgeAll(messages.map(row => SearchSource.id(room, Keys.due(row.key)._2)))
+    // Every row the range read up to this key is deleted by this part: no row that was read and left lies before it.
+    val deleted = messages.iterator.map(_.key).toSet
+    read.takeWhile(row => deleted(row.key)).lastOption.foreach(row => deletedUpTo = deletedUpTo.updated(room, (row.key, appends)))
     val present = unit.participants(room)
     val left = present.filter(_.leftAt.exists(_.isBefore(cutoff)))
     val gone = left.take(shape.expiryPart - messages.size)
