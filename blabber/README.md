@@ -782,9 +782,11 @@ beside the other keys of the configuration, where a PostgreSQL deployment has `"
   at `check-config` too, which reaches no store.
 - `database.limits.*` is the PostgreSQL pool's and means nothing on ClickHouse. The engine's bounds are not
   configured: they are its production values (`EngineConfig.production`: 20 s a statement, 60 s a unit, one unit
-  that may write at a time with 64 waiting, 8 units that only read at once with 64 waiting, 30 s in either queue).
-  **They are not sized for Blabber yet**: a room's waiters beyond those bounds are answered `503` (`admission-full`
-  carries no class); the admissions derived from `maxConnections` come with the pull's own slice (S2-B2).
+  that may write at a time, 30 s in either queue) but for its two admissions, which the storage derives from
+  `maxConnections` (`StoreAdmissions.production`: 32 units that only read at once and as many waiting as there are
+  connections; as many units that may write waiting, and 16 more), with its own two beside them (the pulls it
+  holds; the background's reads): "The pull, in steps, and the admissions" below. A unit beyond an admission is
+  answered `503` (`admission-full` carries no class).
 - **`limits.bodyBytes` and the store's record of it.** The store records with its layout the largest
   `limits.bodyBytes` a `migrate` was given, and counts a page of messages from the larger of that record and the
   configured limit ("What the storage is"). Raising the limit takes effect at the next start: the start's own
@@ -822,7 +824,7 @@ are this store's. `Main`'s `StartFailure.Known` takes the engine's names from `C
 |---|---|---|
 | `config`, `web-root` | as for PostgreSQL | `code=config` |
 | `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `blabber database-wait code=<code>` once and `blabber database-wait ready seconds=<n>` after a wait | at the bound `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure message="database-wait-timeout"` (the code is what the last attempt met). At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-194` a password the server refuses, `clickhouse-81` no such database (both held by `ClickHouseMainSuite`), `clickhouse-516` a user the server does not know (the engine's README). At once too, `code=credential-file error=RuntimeFailure`: the password file cannot be read |
-| `database` | the process's one engine is made (`ClickHouseEngine.resource(EngineConfig.production(endpoint))`); it sends nothing before its first statement | |
+| `database` | the process's one engine is made (`ClickHouseEngine.resource` of `EngineConfig.production(endpoint)` with the storage's admissions, `StoreAdmissions.production(maxConnections)`); it sends nothing before its first statement | |
 | `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout of the chat kinds (its number, the size of a bucket, 1 024, and the store's record of the largest `limits.bodyBytes`, raised where this configuration's is larger), the layout of the account kinds, the index's. A second `migrate` writes nothing | `blabber failure stage=migrate code=config error=ConfigFault message="unknown database migration"` for chat rows of another layout, `… message="the account rows are of another layout"` and `… message="the index is of another layout"` for those two (all three held by `ClickHouseMainSuite`); `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
 | `accounts` | the installation of the declared directory with the record of declared ids, one unit | the engine's codes; a refused declaration as on PostgreSQL |
 | `projection` | `reproject`: every retained message through the index, before the server binds (the cost is below) | the engine's codes |
@@ -854,8 +856,9 @@ kills and starts the suites' server under a serving process, unless it says othe
   configuration reload applied`, once) and the same process serves again: a history holds what was stored before.
 - **The first write after the server's return is answered `503` once more and writes nothing** (the engine's writer
   was registered with the server that died, and registers again); the same request sent again is stored, under the
-  next sequence and not as a replay. The case shows it for a post. A pull is a unit that may write on this store, so
-  a pull's acknowledgement can be that first write (read from the code, not shown).
+  next sequence and not as a replay. The case shows it for a post. A pull's acknowledgement is written by a step,
+  a unit that may write, so a step can be that first write, and then every pull it took is answered `503` once
+  (read from the code, not shown).
 - **A connection does not survive an answer that came before the request's body was read.** While the reload is
   refused a request is answered before its body arrives, and the listener then closes the connection although the
   answer says `Connection: keep-alive`: a client that sends its next request on it at once meets a closed
@@ -1327,7 +1330,8 @@ the preference rows that the account adapter writes for Blabber beside the queue
    work begins it takes what waits, in the order in which it came, as far as the rows it decides from are the keys of
    one call of several reads of the engine (256: the server refuses a request of more fields): four rows a pull, two
    of its participant and two of its room, shared where pulls have them in common, so 127 pulls of the sessions of
-   one room, 64 of sessions of 64 rooms. It reads those rows in one statement before it decides anything, then
+   one room, 64 of sessions of 64 rooms; and never more than 127 pulls, whatever rows they share (pulls of one
+   session share all four; "The worst step" below). What waits beyond is the next step's. It reads those rows in one statement before it decides anything, then
    records each pull inside a scope of the unit. Where the mark is the answer's, the answer stands whatever the head
    of the room has become, and what is written is what the answer's state decided: the smaller of the cursor and
    that state's head, never the cursor. Otherwise the pull is decided again in the step, its caller judged again:
@@ -1419,6 +1423,16 @@ A step is about 33 ms and a quarter of a millisecond a pull (the design had coun
   its size) 2.8 s and 383 (loads 27 to 30). The queue of units that write is held that long, once, after an
   archive or an absence sweep of a room whose sessions wait. Reading the standings of a step's pulls in one
   statement is the shared account adapter's to offer; it is not built.
+- **The worst step**, from which the most pulls of a step is chosen (`PullSteps.StepPulls`, 127). A step is bounded
+  by the rows it reads and by the pulls it takes: the rows do not bound pulls of one session, which share all
+  four, and a pull that is decided again costs the unit its caller's standing and a range of messages by itself.
+  127 pulls of one session of an issued token, 200 messages above their cursor, every one decided again after an
+  attach of the session: one step, 381 statements of the account adapter and 127 ranges, and a post that arrived as
+  the step began was answered 4.7 s later (load 28; on the recording engine, whose own 8 readers at once refused
+  some of the pulls' routes afterwards). So a unit that may write waits at the most about five seconds behind one
+  step, a sixth of the queue's 30 s, and the step is a thirteenth of the 60 s a unit may last; the pulls beyond 127
+  are the next step's, after the units that arrived meanwhile. Without the bound by pulls, three hundred such pulls
+  were one step and a thousand would have been half a minute of the queue.
 - **The embedding worker's poll beside posts**, with Blabber's shape of index (account-controlled, the senders as
   owners, messages that expire), at 3 000 queued jobs of one room. All of them parked (their owner's indexing is
   off): a poll that finds nothing to claim is a look that only reads, three statements, 70 ms alone and 72 ms beside
