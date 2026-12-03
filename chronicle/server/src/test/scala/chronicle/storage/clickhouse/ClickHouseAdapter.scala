@@ -199,7 +199,9 @@ object ClickHouseAdapter extends StoreAdapter {
     // The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them.
     val faults = new StoreFaults
     def opened(): ClickHouseStorage = fixture.storage(fixture.engine(), config, fixture.limits, faults)
-    val store = new ClickHouseStore(config, opened(), () => opened(), faults)
+    // Another deployment on the store: a storage of another catalog over the same database, which no start of its own
+    // prepared (ContractStore.activityOf).
+    val store = new ClickHouseStore(config, opened(), () => opened(), faults, catalog => new ClickHouseStorage(fixture.engine(), config, catalog, global, fixture.limits, faults))
     store.lifecycle.start(store.declaration(config), _ => ())
     run(store)
   }
@@ -304,7 +306,8 @@ object ClickHouseAdapter extends StoreAdapter {
 
 /** One started store for one case. What a case arranges or observes beside the ports is read and written through the
   * storage's own units and building blocks, in this file and not in the suites. */
-final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, another: () => ClickHouseStorage, faults: StoreFaults = new StoreFaults) extends ContractStore {
+final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, another: () => ClickHouseStorage, faults: StoreFaults = new StoreFaults,
+  deployment: IndexProfileCatalog => ClickHouseStorage = _ => throw new IllegalStateException("this store's fixture opens no other deployment")) extends ContractStore {
   private def later(what: String, slice: String): Nothing = throw new NotBuilt(what, slice)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   val epochs: AccessEpochs = storage
@@ -446,7 +449,10 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def searchRows: SearchRows = later("SearchIndex", "A4b")
   val collectors: CollectorProgressStore = new ClickHouseCollectorProgress(storage)
   def activity(view: ActivityClaimOrderView, clock: Clock): ActivityIndex = new ClickHouseActivity(storage, catalog, view, clock)
-  def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView, Clock) => ActivityIndex) => Unit): Unit = run((view, clock) => new ClickHouseActivity(storage, executed, view, clock))
+  def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView, Clock) => ActivityIndex) => Unit): Unit = {
+    val other = deployment(executed)
+    run((view, clock) => new ClickHouseActivity(other, executed, view, clock))
+  }
   // The account plane and the owner's mutations (A5).
   def reindex: OwnerReindex = later("OwnerReindex", "A5")
   def share(owner: String, reader: String): Unit = later("groups and their members", "A5")
