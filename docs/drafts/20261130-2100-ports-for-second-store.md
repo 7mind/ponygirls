@@ -2752,3 +2752,183 @@ opens and waits; a unit of the same store at the same head purges the job's sour
 state holds no job of layout 1; the poll goes on and is refused `config` at its own state. With the rule removed
 (the mutation, taken back) the poll answers None and the case fails, alone of ten. No main source of the retrieval
 modules changed. Evidence under `followup-3/`.
+
+## 14. Manure's ports for a second store (slice S2-PM, 2026-12-03)
+
+Record of slice S2-PM of the plan, branch `agent/manure-ports-second-store`, from `c43f42236`. Its specification is
+section 2 of `docs/drafts/20261202-0009-manure-clickhouse-design.md` ("the design" in this section), with that
+document's sections 14 to 16; owner decisions Q300, Q301, Q303, Q304 and Q305. Manure's four ports (`Metadata`,
+`SearchStore`, `RootBindingStore`, `RootMigrationStore`) and its account port are restated so that a second store
+can keep them. There is no ClickHouse code, no selection of a store, and nothing under `shared/` changed. The rule
+is this document's: a sentence may become weaker than PostgreSQL gives and never stronger, and PostgreSQL's SQL,
+transactions, log lines and answers do not change (14.7). Evidence:
+`.local/storage-ports/evidence/manure-ports-second-store/`, with `verification.txt` as its index.
+
+### 14.1 The store's failures at Manure's callers
+
+The four ports say section 1's classes in their own Scaladoc: a unit fails with what its body threw, and then
+nothing of it exists; after `unit-too-long`, `unit-too-large` and `conflict-with-writer` nothing of the unit exists;
+any other failure of the store leaves the outcome unknown (`SearchStore`'s "durable together when its effect
+succeeds, or not at all" was stronger than PostgreSQL gives). No caller gained a path. Each path is pinned by cases
+that fail a unit with each class, before the unit (nothing exists) and, for an unknown outcome, after it kept its
+work, on both stores (`StoreFaults` in `StoreProbes.scala`):
+
+| Caller | What it does, for each of the four classes | Case |
+|---|---|---|
+| The routes (`Http.failure`) | `503 unavailable` with `Retry-After: 5`: the credential's unit and the operation's, of a command, a query (either unit) and a file; nothing of a refused unit is stored | `HttpContract` |
+| The account plane | `503 unavailable`; on the sign-in route with the protocol's `Retry-After` and no cookie, also when the session was made behind a lost answer; a refused sign-out leaves the session live | `AccountHttpContract` |
+| A publication, a deletion | the failure is raised as the store gave it and the state is the crash window's: `uploading` or `publishing` (the next `finish` answers `state-conflict` once and completes), an artifact as it was, or one deleted with its trees left to the cleaner | `ArtifactsContract` |
+| The sweeper | the pass ends at the deletion that failed, before the grants' sweep and the cleaner; the next pass makes it | `ArtifactsContract` |
+| A start | one line, `manure failure stage=… code=<the class's code> error=StorageFailure …`, at `database` (the observation), `schema`, `start` (the unit of the binding, which no stage names), `auth`, `reconcile` and `projection`; the next start succeeds | `RuntimeContract` |
+| The indexing worker | `conflict-with-writer` at a unit of a claimed job: made again at once, the job is published; any other class ends the attempt; a refused claim costs the job nothing | `SearchContract` |
+| The root-identity commands | replayed with the same plan after a failure of any unit, refused or behind a lost answer | `RootMigrationContract` |
+
+`StorageWiring.failure` is said as the wiring's answer for the store it selected and stays PostgreSQL's
+(`JdbcFailure`): a classified failure at the unit of the binding is therefore `stage=start` with the class's code.
+`Main.failureLine` gives a failed start's line as a value; what the process prints is unchanged.
+
+### 14.2 Units of work that only read
+
+`Metadata.read[A](MetadataReads => A)` and `SearchStore.read[A](SearchReads => A)`, with the promise of section 2
+in the words of 9.2. Both are abstract (the integrator's ruling on this slice's half-way note): a body in the trait
+would have let a store without its own `read` run every reader as a unit that may write, and nothing would fail.
+`MetadataTxn` extends `MetadataReads`, `SearchTxn` extends `SearchReads`, `AuthTxn` extends `AuthReads`
+(`reconciled`, `directory`, `browser`, `bearer`, `live`, `tokens`), which has one implementation, `StoreAuthReads`,
+over the account library's `AccountReads` of the unit, as `StoreAuthTxn` is over its `AccountStore`.
+
+**The directory in a read.** `AuthReads.reconciled(users)` is the library's (section 12): one read of the
+fingerprints, compared in the process. `Auth.current` has two forms. Given an `AuthTxn` it reconciles, as G3+ left
+it: a unit of a sign-in that decides still reconciles (Q304), and G3+'s case at the port holds that. Given an
+`AuthReads` it asks `reconciled` and raises `DirectoryChanged` when the answer is no, before anything is judged; the
+view of a unit that may write answers by reconciling. The callers' one helper, `Reconciled`, runs the work as a
+unit that only reads and, on that refusal, once more as a unit that may write.
+
+| Store | `read` | `ids`, `due` |
+|---|---|---|
+| PostgreSQL | the transaction it was (the root lease, the metadata lock, the same statements, row locks included) over `PostgresReads`, which has no call that writes; `SearchStore.read` likewise, without the lock, over the index's `reads` | the statement of `artifacts` with its text and parameters, of which the ids are kept: every id |
+| Memory | under the store's lock, over the data as they are; nothing is kept of it | the ids of its map; told by a case (`MemoryChoices`), only the ids that may be due |
+
+Moved to `read`: `Accounts.bearer`, `browser`, `session`, `read`; `Artifacts.info`, `downloadable`, `status`,
+`externalPassword`, `externalInfo`, `contentInfo`, `openContent`, `snapshot`, `catalogue`, the first lookup of
+`finish`, the pages of `reconcile` (`artifacts`) and of `sweep` (`due`); both units of `Search.query`. Not moved:
+every unit that writes, the imperative and the indexing dispatcher, and the cleaner, which writes nothing to the
+store and stays a unit that may write, asking for `ids`: it removes every tree no artifact names, so it must be
+ordered after every unit that could name one. A page of `due` or of `ids` is shorter than asked only when nothing
+that has to be answered follows; the sweeper's unit for an id reads the artifact again and judges it by its own
+clock, as before.
+
+### 14.3 The sentences
+
+| Row | Where | Before | Now |
+|---|---|---|---|
+| P13, P2 | `Metadata` | "Lock order: root lease -> process exclusion -> quota advisory -> artifact rows -> receipts/grants. Every mutator takes the same quota lock first …" | units that may write take effect one after another, each reading what the ones before it left, or one fails `conflict-with-writer`; the body runs once under the validated root lease, which the wiring holds as an exclusion or shares. The order of locks is `PostgresMetadata`'s, and is now given as the code takes it: the gate, the pool's admission and a connection, the lease's monitor, the advisory lock, rows |
+| P2 | `RootBindingUnit.adopt` | "… and each then sees the stored one through `stored`" | the other sees the stored one, or fails `conflict-with-writer` and, started again, sees it |
+| P2 (M-2) | `RootMigrationStore.exclusive` | "no other unit of work of the store reads or writes the binding meanwhile … Another unit waits for it" | a unit that changes the binding and the receipt alone: no change of another unit to either takes effect between its first read and its end; of two, one after the other or one fails `conflict-with-writer`; a store that excludes by waiting bounds the wait |
+| P4 | `Metadata.background`, `SearchStore.indexing` | the background admission | kept, and: where the store has one capacity for writing units, a request waits behind no more of the background work than its units in progress |
+| P5, P18 (M-3) | `RootBindingStore.migrate` | "takes effect completely or not at all, one such run at a time … left as it was" | section 3's two sentences for `HaystackStorage.migrate` |
+| P6 (M-1, Q301) | `RootMigrationStore` | "First the store must show no other client connected to it" | the store's guard against another client: a sample where the store shows who is connected (PostgreSQL, memory, unchanged), a fence of its writers where it cannot (`root-binding-changed`; not built) |
+| Q303 | `RootMigrationStore` | a guard of the receipt "where the store keeps" one | and: a store without one keeps the receipt by its adapter's rules alone |
+| P19 | the four ports | nothing | a store may bound how long a unit lasts, the file work inside it included |
+| P20 | `MetadataTxn.delete`, `revokeArtifact`, `revokeCredential`, `sweepGrants`; `clearReceipts` | nothing; each removes everything | 14.4; what `clearReceipts` removes is bounded by the limits |
+
+### 14.4 The four operations in parts, and the limits check
+
+The four answer whether more is left; PostgreSQL removes everything by the statements it had and answers `false`,
+so no later unit runs there (14.7). The callers, read against the design's 2.5: a unit that ends a credential (a
+sign-out, a token's revocation, a sign-in that replaces a session) commits with the first part, and what is left is
+asked for again in units of its own; a patch that changes the visibility ends its unit at the part it removed and
+runs again inside the gate, changing the visibility in the unit in which nothing is left; a rotation stands and
+asks again; a deletion, the sweeper's included, is asked again inside the gate and removes the files after the unit
+that removed the artifact; the grants' sweep and a bearer token's own logout are asked again until nothing is left.
+One thing the design leaves open was decided here: where the operation stands whatever is left (a credential that
+was ended, a rotation), a failure of a later part ends the asking and the request answers as its first unit
+answered; what is left is honoured by nothing and leaves with the grants' sweep. A patch, a deletion, the grants'
+sweep and a bearer's logout raise such a failure, since they are not done.
+
+`Limits.within(UnitBound)` is the check of a start on a store that names a bound: `config` unless one artifact's
+receipts (`max_artifact_bytes / chunk_bytes + max_files_per_artifact`), `max_grants_per_artifact` and
+`max_request_body_bytes` fit it; `UnitBound.Engine` holds the design's 400 000, 100 000 and 16 MiB. Nothing calls
+it: PostgreSQL names no bound, and no configuration can select another store yet.
+
+### 14.5 A start passes by an upload whose unit is too long
+
+`Artifacts.reconcile` adds `unit-too-long` to what it passes by: the artifact is left as it is, the start goes on,
+and one line says how many were left: `manure warning stage=reconcile left=N code=unit-too-long`. Without the
+branch the case's start ends `stage=reconcile code=unit-too-long` (the code as it stood). Every other class at
+that unit still ends the start, as does a failure of a page's read or of the cleaner. `Main.startup` has a second
+form that is given the sink of that line; the form the process calls writes to standard error.
+
+### 14.6 The gate's two sides and the lease's kind
+
+`Gate` (`Gate.scala`) has a reading and a mutating side and two kinds: *single*, where both sides take the one
+permit (the gate as it was), and *shared*, readers together, a mutator alone and a waiting mutator before later
+readers (a semaphore of as many permits as readers, taken whole by a mutator; cancellable while it waits).
+`Artifacts` takes a `Gate`; its form over a semaphore of one permit is the single kind, so every construction that
+existed means what it meant. `RootDirectories.resource(config, recover, kind)` makes the payload lease of the kind
+the wiring names (`StorageWiring.lease`); PostgreSQL's wiring names the exclusive lease and binds the single gate
+over the process's one permit. The control directory's lease and the root commands' stay exclusive.
+
+**The native image's monitor wait (the design's section 15, item 5).** Read in `lib/svm/builder/svm.src.zip` of the
+pinned GraalVM (`graalvm-ce-25.5.5.0.3`): `Object.wait` is
+`JavaMonitorQueuedSynchronizer.JavaMonitorConditionObject.await`, which, for a thread that was signalled and is
+then interrupted, takes the monitor again (`reacquire`) and then calls `Thread.currentThread().interrupt()`. So a
+closer of a shared lease whose thread class overrides `interrupt` has that override called with the monitor of the
+lease's counts held. The slice takes the item's first option: the rule for callers gains "the thread that asks for
+a shared close is not of a class whose `interrupt` or `isInterrupted` waits or throws", the Scaladoc of
+`SharedRootLease` and the server's README are narrowed to what the lease itself calls, and the wiring keeps the
+rule by construction: `RootDirectories.close` closes a shared lease from a thread of class `java.lang.Thread` that
+it starts for the close and that nothing else holds. The lines read are in the evidence (`native-monitor-wait/`).
+
+**File work inside the gate.** Every fixture's own service runs over `GatedPayloads`, which fails a call of the
+payloads made while the gate's side for it is not held (the mutating side for everything but `open`; a start's
+`initialize` excepted), on every leg. **The shared legs.** Each of the eleven contracts runs a third time, in
+memory with the shared lease and the shared gate (`SharedKindsLegs.scala`); every case passes as it is. The kinds
+are the suite's for its run and reach the fixtures through one value of `BackendFixture`, since the contracts take
+`postgres: Boolean`; S2-MT's fixture for three stores gives a leg its kinds directly.
+
+### 14.7 PostgreSQL: the statement trace
+
+The method of 12.2 (an owned cluster with `log_statement=all`), over the PostgreSQL legs of the eleven contracts
+and `PostgresAdmissionSuite`. A case of these suites may make no database or several, so the cases are told apart
+by marks in the server's log: a JUnit run listener, added to the test sources for the trace's own sbt run and not
+part of the tree, sends one statement before and after each case. A unit is a transaction with the two statements
+the pool sends at its checkout. The base was traced twice before any line changed: 228 cases, 10 162 units, 226
+cases identical and 2 with the same statements in another order inside the transactions of start-up's `reproject`
+(artifact ids are random). Base against the slice, before and after the merge of the integration branch alike:
+222 cases identical in units, sessions and order; the same 2; **4 cases with 7 units added, each
+`BEGIN; SELECT pg_advisory_xact_lock; SELECT * FROM ponygirls_account_users; ROLLBACK` directly before the
+transaction that was there, which follows unchanged**; nothing else; 22 cases only in the slice. The 7: in
+`AccountsContract`, "password replacement invalidates sessions, not API tokens …" (2), "a session or an issued
+token is judged against the directory presented with it …" (1) and G3+'s "an issued token's credential is judged
+by its owner, its id and its digest …" (1); in `AccountHttpContract`, "password-hash files are read again in every
+account transaction, without a restart" (3). Against the design's 2.8: its "disabled/removed owners …" shows no
+such unit (no moved read is the first to meet the change there), and the last two cases are not in its list.
+`PostgresAdmissionSuite`'s two cases of the sweep's re-read are identical, and no unit is added by the operations
+in parts.
+
+### 14.8 Cases, existing test files, mutations
+
+Manure's backend lane: 34 suites and 533 cases before, 46 and 824 after (the eleven shared legs, `GateSuite`, and
+the cases of 14.1 to 14.6 on each leg). In the suite files that existed, five lines of the base are gone: one
+import of `AccountHttpContract`, and the four signatures of `PostgresAdmissionSuite`'s `SweepTrace` that answer
+`Boolean` now. Everything else there is added: the cases, and one member, `read`, in each double that implements
+`Metadata` with a transaction of its own (three inside cases of `AccountsContract`, three helpers of
+`AccountHttpContract`, one of `HttpContract`, `SweepTrace`), delegating to that double's `transaction`, so that
+what a case counts or observes is what it counted. `SweepTrace` also answers `ids` and `due`; its `due` observes
+the page through `artifacts`, the statement PostgreSQL's `due` sends, since its cases assert the page's artifacts.
+No case's arrangement or assertion changed. 27 mutations of main sources, each failing a case and taken back: 5
+of 14.1, 7 of 14.2, 6 of 14.4, 3 of 14.5, 6 of 14.6 (`mutations/summary.txt`).
+
+### 14.9 Found, and not changed
+
+- The account plane's routes other than the sign-in answer a failure of the store `503` without `Retry-After`, as
+  before; the design's 2.1 reads as if all did.
+- The root-identity commands open the root with the exclusive lease whatever the store (`RootIdentityMigration`);
+  whether a store that shares the lease wants otherwise is S2-M1's.
+- A failure of a later part after a credential was ended, or after a rotation, is reported nowhere: there is no
+  line for it. What is left is honoured by nothing and leaves with the sweep.
+- `MemoryMetadata.indexing.read` runs as a unit of the in-memory store that may write, as before.
+- `HttpContract` is still not under `DerivationsOutsideUnits` (the design's section 16 leaves that to S2-MT); the
+  cases this slice added to it are not either.
+- On the shared legs, a case that builds its own `Artifacts` over a semaphore runs the single gate over the shared
+  lease: the case's text says so.
