@@ -28,7 +28,7 @@ object PostgresAdapter extends StoreAdapter {
     * refused every database but the runner's by then. */
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     PostgresFaults.drop(c)
-    Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ch_sessions,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
+    Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ponygirls_account_sessions,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
     unchosen(c)
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile); ()
   }

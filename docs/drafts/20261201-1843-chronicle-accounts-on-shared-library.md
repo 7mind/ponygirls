@@ -1362,3 +1362,90 @@ these for the slices named; where the body above says otherwise, this section ho
   `result`. Its predicate for "not carriable" is stricter than amendment A3 in three places (a real time, at most
   15 scopes beside the job right, no control character in a scope), so that no row passes the check and fails the
   copy: C2b's refusal uses the script's predicate.
+
+## 13. What slice C2a built, found and left for the later slices (added by the integrator, 2026-12-03; binding)
+
+C2a (Chronicle's browser sessions on the library: migration `034`, `down-034`, the declaration's rule, the sweeping
+installation, sign-in, sign-out, renewal and the re-checks) is merged on the integration branch at `7b15de69`
+(candidate `a213ca61`; three candidates, both review families approving the third). Its index is
+`verification.txt` of its evidence. Where the body above says otherwise, this section holds.
+
+**Where the design and the code differed (C2a's ten items), as built:**
+
+- **4.1 step 5, where the installation's settings come from.** The design did not say. The library's installation
+  takes whether imperative accounts are on (slice L2-3: `install(c, imperativeAccountsOn, declared, users,
+  managed)`), and a start passes `ArchiveDeclaration.accountsEnabled`; `migrate` reads no key file. The alternative,
+  reading the accounts key in `migrate` and in the first phase, was refused: it would have moved the report of a
+  missing key to another stage.
+- **7.1, the declaration's rule reaches nine cases, not three.** Beyond 7.1's three: four on PostgreSQL and in
+  memory and one in the ClickHouse package (owner decisions Q332 and Q333: ids at the bound of 128 replace the ids
+  the rule refuses, every assertion stays), and the ClickHouse start's own copy of the login case. 4.5's sentence
+  holds of every store's start: `ClickHouseStorage.firstPhase` applies `DeclaredDirectoryRule` before it writes.
+- **7.1, the pause between the sign-in's two units.** The six cases of `AccountAuthorityTest` now observe that the
+  sign-in is refused; it no longer returns a session that the start then deletes.
+- **7.1 and 7.2, the statement texts keyed on.** Two more than the four listed: `LoginAttemptsHttpTest`'s faults
+  at the configured lookup key on the directory's read.
+- **7.4 gains a row.** A start that changes its declaration reads the library's token table once for each owner of
+  the scope (the pruning), whatever the rule of tokens.
+- **Section 12's lock item, measured: the move removes a cost.** Beside 13 starts no call of a serving stand-by
+  failed (longest wait 34 ms); on the base 40 session reads beside such starts ended in a deadlock (`40P01`).
+- **2.8, `live`.** Built with the library's `live` by the credential's kind (one read of the session's row), not
+  the sessions object's four-argument form, which also reads the token table for a session that is not found.
+- **P9, measured (medians, with the host's load in the evidence).** Resolving a session 0.48 ms before and 0.81 ms
+  after (1 statement to 4); an unknown login 272 ms before and 142 ms after (row 19); a configured user's sign-in
+  1 transaction with 2 statements (the legacy route) or 3 (the account route) to 2 transactions with 7 on both; a
+  sign-out 5 statements to 9. **The directory's read grows with the imperative accounts stored** (3.8 ms a resolution
+  at the ceiling of 1 000), which the count of four statements does not show, **and it returns every imperative
+  account's whole row, the sealed second-factor secret among them, for each check of a session**: the library's,
+  for a library slice of its own, not for C2b.
+- **How an earlier release's state gets into a suite.** No earlier release can be run in a suite, so
+  `SharedAccountTablesTest` and the scripts' suites plant the state "as the earlier release leaves it"; the
+  earlier release itself runs in the on-demand rehearsal on the JVM.
+- **4.4, how the way back knows the moved state (two review rounds).** `down-034` accepts under the name
+  `ch_sessions` only the view of `034`, **known from the catalog alone**: the one text column `moved`, and
+  `pg_get_viewdef` of the view under the name equal to that of a temporary view the script makes in its own
+  session with the definition `034` writes. It selects from no view under the name, known or not (a view whose
+  query advances a sequence had advanced it in a preflight, before this). Checked before a plan is offered and
+  again after the lock, in the apply and in the dry run. It copies back by 4.4's two conditions, a session past
+  its end included, with its exact end. **It keeps the form of the eight existing down scripts**
+  (`SET statement_timeout = 0; SET lock_timeout = '5s'`, one transaction) **and addresses the schema `public`**,
+  as every down and check script does: neither new timeouts nor a schema variable were built, by ruling.
+  **`down-035` takes the same form in each of these points.**
+
+**Also built, by review:** the renewal reads its user's projection row before it pins its session, as every other
+pinning unit does and as 2.9 orders them.
+
+**Binding on C2b:**
+
+- **A first phase that fails after the move.** No case of `034`'s suite fails the phase after `034` has run within
+  it (the lock-timeout case fails before). `035`'s suite has one: a later step of the phase fails, and the moved
+  tables with their rows, the library's rows and triggers and the ledger are all as before the start; it covers
+  `034` in the same phase on a database of the release before C2a. Such a case would catch a transaction boundary
+  put between a move and the end of the phase.
+- **The copy's rows that conflict.** `035`'s suite has a case for a digest or an id that the library's table
+  already holds (the copy's `ON CONFLICT DO NOTHING`), which `034`'s suite left out, and asserts the ledger rows
+  of the earlier migration files it edits.
+- **Token rows and deadline-bound transactions.** `GuardedConnection` refuses the array calls a token row needs
+  (`getArray`, `createArrayOf`). Chronicle's only deadline-bound transactions are `holdProvider` and
+  `holdTransient`, which name no token: no unit of C2b reads or writes a token row in one.
+- **A new suite moves others.** The suites of a group's database are dealt by the sorted suite names, so a new
+  suite moves every later one to another group and can expose an order dependence anywhere
+  (`StagedGenerationTest` was one, corrected by C2a). A failure that appears so is diagnosed, not run again.
+
+**Found by C2a and not changed:**
+
+- Migration `034` takes any view under the name `ch_sessions` for the moved state; only the way back identifies
+  the view. A view put there by hand keeps a start from moving anything. `035` is to behave the same, and
+  `operations.md` says so.
+- The migrations name their relations without a schema and move in `current_schema()`; the down and check
+  scripts name `public`. A matter of the whole family of scripts, recorded for the owner.
+- `operations.md`'s paragraph "A process and its declaration" states row 21 for sessions with two instances the
+  row spells out for tokens only (a user a newer start added or enabled again; the imperative accounts while the
+  stand-by has the master switch off). They follow from the directory being the process's own and amendment A2
+  names both; no case holds them (a case needs two server processes with two declarations on one database).
+- The deadlocks a start beside a serving process can still end in are the classes that stood before the move, and
+  one that row 29's owner exclusion adds (an operation of the imperative core on an account whose sessions that
+  start ends). Stated in `operations.md`; no case provokes one.
+
+**The open point** (which of the library's answers follow a removal) is with the owner as Q337, with C2a's facts:
+no reply of Chronicle depends on it, and nothing waits for the answer.
