@@ -38,6 +38,7 @@ import type { ChannelBinding } from "./protocol.ts";
 import type { DeterministicEntryObserver, InvocationScope } from "./deterministic.ts";
 import { adaptStream, isFacadeLocalCompletion } from "./stream-facade.ts";
 import { parentModelProvider, parseParentModel, parseProviderRequestAuth, type ParentModelProvider } from "./parent-models.ts";
+import { assertPiTakes, compactionOverride } from "./worker-compaction.ts";
 
 import type { BackendWorkerAdapter } from "./backend-contract.ts";
 
@@ -1631,14 +1632,27 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
     });
     const extensions = baseLoader.getExtensions() as LoadExtensionsResult;
     const hostAgentDir = process.env["PI_SUBAGENTS_HOST_AGENT_DIR"];
-    if (hostAgentDir) {
-      // Load only the packaged headless collector, never reload/discover ambient resources.
+    const givenCompaction = init.compaction;
+    if (hostAgentDir || givenCompaction !== undefined) {
+      // Load only the packaged in-process extensions, never reload/discover ambient resources.
       const { loadExtensionFromFactory } = await import(`file://${sdkRoot()}/dist/core/extensions/index.js`) as {
         loadExtensionFromFactory: (factory: ExtensionFactory, cwd: string, eventBus: EventBus, runtime: ExtensionRuntime, path: string) => Promise<Extension>;
       };
-      extensions.extensions.push(await loadExtensionFromFactory(
-        (pi) => registerStatsCollector(pi, hostAgentDir), init.workdir, sdk.createEventBus(), extensions.runtime, "ponygirls-worker-perf",
-      ));
+      if (hostAgentDir) {
+        extensions.extensions.push(await loadExtensionFromFactory(
+          (pi) => registerStatsCollector(pi, hostAgentDir), init.workdir, sdk.createEventBus(), extensions.runtime, "ponygirls-worker-perf",
+        ));
+      }
+      if (givenCompaction !== undefined) {
+        // The parent's compaction settings for this worker's model. Refused here, before a
+        // session exists, when this Pi cannot take them: a handler's fault would only be an
+        // extension error that nobody sees, with the worker's own settings in force.
+        assertPiTakes(givenCompaction, await import(`file://${sdkRoot()}/dist/core/compaction/compaction.js`) as Record<string, unknown>);
+        extensions.extensions.push(await loadExtensionFromFactory(
+          (pi) => { pi.on("compaction_settings", (event) => compactionOverride(givenCompaction, event.model.contextWindow)); },
+          init.workdir, sdk.createEventBus(), extensions.runtime, "ponygirls-worker-compaction",
+        ));
+      }
     }
     const resourceLoader = snapshotResourceLoader(baseLoader, init.instructions, extensions);
     const Type = await loadTypeBox();

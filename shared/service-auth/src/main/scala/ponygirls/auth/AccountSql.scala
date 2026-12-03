@@ -146,7 +146,7 @@ sealed class AccountSqlOperations private[auth] (rules: AccountRules, effects: A
 private[auth] object PostgresAccounts {
   def session(r: ResultSet): StoredSession = StoredSession(r.getString("id"), r.getString("owner"), r.getString("digest"), r.getString("password_identity"),
     Option(r.getObject("expires_at", classOf[OffsetDateTime])).map(_.toInstant))
-  def token(r: ResultSet): StoredToken = StoredToken(r.getString("id"), r.getString("owner"), r.getString("digest"), r.getString("name"), r.getTimestamp("created_at").toInstant,
+  def token(r: ResultSet): StoredToken = StoredToken(r.getString("id"), r.getString("owner"), r.getString("digest"), r.getString("name"), r.getObject("created_at", classOf[OffsetDateTime]).toInstant,
     r.getBoolean("revoked"), scopes(r), r.getBoolean("managed"))
   private def scopes(r: ResultSet): Vector[String] = Option(r.getArray("scopes")).map(_.getArray) match {
     case Some(texts: Array[String]) if !texts.contains(null) => texts.toVector

@@ -61,6 +61,16 @@ let
   };
   piCatalogLib = import ../lib/pi-catalog.nix;
   latestCodexSolModel = piCatalogLib.latestCodexSolModel;
+
+  # Models whose automatic compaction starts below settings.json's reserve
+  # (programs.pi.compaction.compactAtTokens): every model of the pinned
+  # catalogue with a context window of at least 1M tokens. Read from the same
+  # snapshot the built pi loads; ids are not copied by hand, so the list
+  # follows a catalogue refresh.
+  wideWindowTokens = 1000000;
+  wideWindowCompactAtTokens = 750000;
+  wideWindowModelIds = lib.unique (map (model: model.id) (lib.filter (model: (model.contextWindow or 0) >= wideWindowTokens)
+    (lib.concatMap builtins.attrValues (builtins.attrValues (builtins.fromJSON (builtins.readFile ../pkg/pi-coding-agent/model-data/anthropic.json))))));
   piClaudeCode = pkgs.callPackage ../pkg/pi-claude-code/package.nix { pi-coding-agent = piBase; };
   piClaudeCodeSubagents = pkgs.callPackage ../pkg/pi-claude-code-subagents/package.nix {
     pi-coding-agent = piBase;
@@ -540,6 +550,35 @@ in
       '';
     };
 
+    programs.pi.compaction.compactAtTokens = lib.mkOption {
+      type = lib.types.attrsOf lib.types.ints.positive;
+      default = lib.genAttrs wideWindowModelIds (_: wideWindowCompactAtTokens);
+      defaultText = lib.literalMD "750000 for every model of the pinned catalogue `nix/pkg/pi-coding-agent/model-data/anthropic.json` with a context window of at least 1000000 tokens";
+      example = { "some-model-id" = 750000; };
+      description = ''
+        Context size in tokens at which automatic compaction starts, by model
+        id (the id alone: the provider a model is used under does not matter).
+        Written, when not empty, to compaction-defaults.json in the agent
+        directory and read by the ponygirls-compaction extension as part of
+        its managed layer: it goes before the reserve of settings.json and
+        below the extension's global, project and session values. A value
+        applies to a model only when its window holds it with Pi's built-in
+        reserve left (value <= window - 16384); otherwise settings.json
+        decides for that model. The file has two readers: a Pi process that
+        loads the extension, and the ponygirls-subagents supervisor. Subagent
+        workers load no extensions and run on agent directories of their own;
+        at each launch of a worker the supervisor reads the file and this
+        module's settings.json and gives the worker the value for its model
+        id together with the compaction block of settings.json as Pi resolves
+        it for that model. The worker applies the value under the same rule
+        with its own model's window. The extension's own values (/compaction)
+        are not given to workers. A model that is not in the pinned
+        catalogue keeps the reserve of settings.json, until the catalogue is
+        refreshed with a Pi upgrade or the model is named here. The empty set
+        leaves the file unmanaged.
+      '';
+    };
+
     programs.pi.keybindings = lib.mkOption {
       type = lib.types.attrsOf (lib.types.either lib.types.str (lib.types.listOf lib.types.str));
       default = {
@@ -902,6 +941,17 @@ in
             enabled = true;
             reserveTokens = 100000;
             keepRecentTokens = 20000;
+            # Size limit of a compaction summary in estimated tokens of 4
+            # characters (120k characters), stated in the summary prompt. Holds
+            # in every Pi process that reads this settings.json, with or without
+            # the compaction extension. Subagent workers run on agent
+            # directories of their own and do not read this file; the
+            # ponygirls-subagents supervisor reads it at each launch of a
+            # worker and gives the worker this block as Pi resolves it for the
+            # worker's model (reserve, keep-recent and this limit; not
+            # `enabled`).
+            # No thinkingLevel: summaries think at the session's level.
+            summaryTokens = 30000;
           };
           # User-requested: terminal progress (OSC 9;4; off by default in 0.78+),
           # steering/follow-up modes, hide reasoning, disable install telemetry.
@@ -991,6 +1041,10 @@ in
             "${piExtensions}/ponygirls-blabber"
             # Automatic reversible context archival; /context-archive on opts in (default off).
             "${piExtensions}/ponygirls-context-archive"
+            # Compaction statistics and compaction settings by session, project and
+            # global scope on top of the compaction block above: /compaction. Reads
+            # compaction-defaults.json (programs.pi.compaction.compactAtTokens).
+            "${piExtensions}/ponygirls-compaction"
             "${piExtensions}/ponygirls-cuckoo"
             # Supervisor/worker subagents: durable delegation, sandbox-brokered
             # tools, worktrees, gates, /agents inspector.
@@ -1043,6 +1097,15 @@ in
       home.file."${piCfg.configDir}/historian-defaults.json".text = builtins.toJSON {
         version = 1;
         inherit (piCfg.historian) journalRoot model;
+      };
+    })
+    # Thresholds by model id for the compaction extension. RO store symlink:
+    # change them in programs.pi.compaction.compactAtTokens; per-session,
+    # project and global values are set with /compaction.
+    (lib.mkIf (piCfg.compaction.compactAtTokens != { }) {
+      home.file."${piCfg.configDir}/compaction-defaults.json".text = builtins.toJSON {
+        version = 1;
+        inherit (piCfg.compaction) compactAtTokens;
       };
     })
     (lib.mkIf (piCfg.historian.chronicle != null) {

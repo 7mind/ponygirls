@@ -21,10 +21,13 @@ private[manure] object ManagementSearchPrincipal:
   * and [[MetadataTxn.delete]] project an artifact in the unit of work that changes it, so nothing here changes an
   * artifact and no caller keeps the two in step.
   *
-  * A unit of work of this port is atomic: what it writes becomes visible to other units of work and durable together
-  * when its effect succeeds, or not at all. It takes no part in the mutual exclusion of metadata transactions and
-  * must not rely on it: every call of a view reads committed data and the unit's own changes, and another unit of
-  * work may end between two calls of one unit (a store may exclude that, none promises it).
+  * A unit of work of this port is atomic: what it writes becomes visible to other units of work together, or not at
+  * all. It fails with what `body` threw, and then nothing of it exists. The store's own failures are those of
+  * [[Metadata]]: after `unit-too-long`, `unit-too-large` and `conflict-with-writer` nothing of the unit exists; any
+  * other failure of the store leaves the outcome unknown, the whole unit or nothing (`outcome-unknown` where the
+  * store knows it could not tell). It takes no part in the mutual exclusion of metadata transactions and must not
+  * rely on it: every call of a view reads committed data and the unit's own changes, and another unit of work may end
+  * between two calls of one unit (a store may exclude that, none promises it).
   */
 trait SearchStore:
   /** Runs `body` once as the unit of work of one query, over the accounts, the index and the snapshots of the store.
@@ -33,9 +36,17 @@ trait SearchStore:
     * version in the same unit: a change in between then withholds the hit or refuses the query, and no hit is
     * delivered with another version's content. */
   def transaction[A](body: SearchTxn => A): IO[A]
+  /** Runs `body` once as a unit of work that only reads, over a view that has no call that writes. It sees what units
+    * of work that ended wrote and nothing of any other; each call answers from one state; a store may answer every
+    * call of the unit from one state and need not, so a query confirms each hit as `transaction` says; where the
+    * store can, the unit waits for no unit that writes. It leaves nothing behind, so after any failure it may be run
+    * again. Every store says what its unit that only reads is: the port gives no body of its own. */
+  def read[A](body: SearchReads => A): IO[A]
   /** The index as the indexing worker uses it: every `unit` is a unit of work of its own, atomic and isolated as
     * [[ponygirls.retrieval.RetrievalUnit]] states, and counts as background work where the store admits requests and
-    * background work apart. No artifact, account or snapshot changes in such a unit. */
+    * background work apart. Where the store has one capacity for its units that write, a request waits behind no
+    * more of the worker than its units in progress: one step of its job and one renewal of its lease. No artifact,
+    * account or snapshot changes in such a unit. */
   def indexing: RetrievalStore
   /** Start-up, before the service serves: recomputes from every stored artifact what the store derives from it for
     * finding it, in the order of the ids and in bounded steps, each a unit of work of its own: what the catalogue
@@ -44,21 +55,30 @@ trait SearchStore:
     * a step that fails leaves the steps before it done and fails the effect. */
   def reproject(): IO[Unit]
 
-/** The search side of the store inside one unit of work: the accounts, the retrieval index of the artifacts (one
-  * source per artifact id) and the snapshot kept for each projected version of an artifact, which is what a hit of
-  * that version is delivered with. Whatever a unit of work does through this view is part of that unit and takes
-  * effect with the rest of it or not at all. The view is synchronous and is not used after its unit.
+/** What a unit of work reads of the search side of the store: the view of a unit that only reads, and the reading
+  * half of [[SearchTxn]]. No call here writes. The view is synchronous and is not used after its unit.
   */
-trait SearchTxn:
-  def accounts: AuthTxn
-  /** The index of the artifacts in this unit of work. It is account-controlled by the indexing preferences these
-    * accounts hold ([[AuthTxn.indexingPreferences]]), as this unit of work sees them. */
-  def index: RetrievalUnit
+trait SearchReads:
+  def accounts: AuthReads
+  /** The index of the artifacts as this unit of work reads it. It is account-controlled by the indexing preferences
+    * these accounts hold, as this unit of work sees them. */
+  def index: RetrievalReads
   /** The snapshot of `version` of the artifact: the text `keepSnapshot` kept, or the last `replaceSnapshot` put in its
     * place. */
   def snapshot(id: String,version: String): Option[String]
   /** Every version of the artifact that has a snapshot, with it, in no particular order. */
   def snapshots(id: String): Vector[(String,String)]
+
+/** The search side of the store inside one unit of work that may write: the accounts, the retrieval index of the
+  * artifacts (one source per artifact id) and the snapshot kept for each projected version of an artifact, which is
+  * what a hit of that version is delivered with. Whatever a unit of work does through this view is part of that unit
+  * and takes effect with the rest of it or not at all. The view is synchronous and is not used after its unit.
+  */
+trait SearchTxn extends SearchReads:
+  def accounts: AuthTxn
+  /** The index of the artifacts in this unit of work. It is account-controlled by the indexing preferences these
+    * accounts hold ([[AuthTxn.indexingPreferences]]), as this unit of work sees them. */
+  def index: RetrievalUnit
   /** Keeps `metadata` as the snapshot of `version` of a stored artifact unless that version has one: the first one
     * stays. Refused for an id that names no stored artifact. A snapshot lives as long as its artifact
     * ([[MetadataTxn.delete]] removes it). */
@@ -126,7 +146,7 @@ final class SearchProjection(config: Config):
       if current != value then tx.replaceSnapshot(id,version,current.noSpaces)
     }
   /** The artifact as a hit of `version` shows it; `search-not-ready` when that version has no snapshot. */
-  def pinned(tx: SearchTxn,id: String,version: String): wire.Artifact =
+  def pinned(tx: SearchReads,id: String,version: String): wire.Artifact =
     tx.snapshot(id,version).map(metadata => storedSnapshot(CurrentWire.parse(metadata))).getOrElse(throw DomainError("search-not-ready"))
 
 final class Search(store: SearchStore, root: manure.storage.RootLease, config: Config,
@@ -134,7 +154,9 @@ final class Search(store: SearchStore, root: manure.storage.RootLease, config: C
   embedding: Option[EmbeddingClient]):
   def modes: List[wire.SearchMode] = if embedding.nonEmpty then List(wire.SearchMode.Lexical,wire.SearchMode.Semantic,wire.SearchMode.Hybrid) else List(wire.SearchMode.Lexical)
   private def filter(key: String,value: String): AttributeFilter = AttributeFilter.Equal(AttributeKey.parse(key),AttributeValue(value))
-  def query(identity: Identity,q: wire.SearchQuery,origin: ApiOrigin): IO[wire.SearchPage] = store.transaction { tx =>
+  /** Both units of a query only read: each is run as a unit that only reads, and again as one that may write when
+    * it finds the declared directory changed ([[Reconciled]]). */
+  def query(identity: Identity,q: wire.SearchQuery,origin: ApiOrigin): IO[wire.SearchPage] = Reconciled.query(store) { tx =>
     Require(auth.live(tx.accounts,identity), "unauthorized")
   } *> IO {
     Require(q.query.nonEmpty && q.query.length <= 4096 && q.limit > 0 && q.limit <= config.limits.maxListLimit && q.cursor.isEmpty, "bad-envelope")
@@ -149,7 +171,7 @@ final class Search(store: SearchStore, root: manure.storage.RootLease, config: C
       q.filter.tags.map(tag => filter(projection.tagKey(tag),tag)) ++ q.filter.hostname.map(filter("hostname",_)) ++ q.filter.projectPath.map(filter("projectPath",_))
     (mode,filters)
   }.flatMap { (mode,filters) =>
-    QueryVector(embedding,mode,q.query).flatMap { values => store.transaction { tx => root.run {
+    QueryVector(embedding,mode,q.query).flatMap { values => Reconciled.query(store) { tx => root.run {
       Require(auth.live(tx.accounts,identity), "unauthorized")
       val query = RetrievalQuery(Principals.one(ManagementSearchPrincipal.all.value),q.query,mode,filters,false,0,q.limit,EpochSeconds.fromDouble(clock.now))
       val page = tx.index.search(query,values)
