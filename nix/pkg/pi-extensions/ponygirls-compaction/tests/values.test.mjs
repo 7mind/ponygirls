@@ -89,18 +89,20 @@ test("the command: scope, setting, value; what is wrong is refused before anythi
   assert.deepEqual(parseCompactionCommand("limit 0"), { kind: "change", scope: "session", change: { key: "summaryTokens", op: "set", value: 0 } });
   assert.deepEqual(parseCompactionCommand("thinking session"), { kind: "change", scope: "session", change: { key: "thinkingLevel", op: "set", value: "session" } });
   assert.deepEqual(parseCompactionCommand("default thinking low"), { kind: "change", scope: "global", change: { key: "thinkingLevel", op: "set", value: "low" } });
-  for (const setting of ["at", "limit", "thinking"]) assert.equal(parseCompactionCommand(`project ${setting} inherit`).change.op, "inherit");
-  for (const refused of ["at", "at 75% now", "limit none", "thinking ultra", "keep 20k", "global at 75%", "project", "status", "at 0%"]) {
+  assert.deepEqual(parseCompactionCommand("keep 20k"), { kind: "change", scope: "session", change: { key: "keepRecentTokens", op: "set", value: 20000 } });
+  for (const setting of ["at", "limit", "thinking", "keep"]) assert.equal(parseCompactionCommand(`project ${setting} inherit`).change.op, "inherit");
+  for (const refused of ["at", "at 75% now", "limit none", "thinking ultra", "keep 20%", "recent 20k", "global at 75%", "project", "status", "at 0%"]) {
     assert.throws(() => parseCompactionCommand(refused), Error, `"${refused}" is refused`);
   }
 });
 
 test("argument completion offers the fixed words and leaves amounts to the user", () => {
   const tokens = (prefix) => (completeCompactionArguments(prefix) ?? []).map((item) => item.value);
-  assert.deepEqual(tokens(""), ["settings", "at ", "limit ", "thinking ", "project ", "default "]);
+  assert.deepEqual(tokens(""), ["settings", "at ", "limit ", "thinking ", "keep ", "project ", "default "]);
   assert.deepEqual(tokens("th"), ["thinking "]);
-  assert.deepEqual(tokens("project "), ["project at ", "project limit ", "project thinking "]);
+  assert.deepEqual(tokens("project "), ["project at ", "project limit ", "project thinking ", "project keep "]);
   assert.deepEqual(tokens("at "), ["at inherit"]);
+  assert.deepEqual(tokens("keep "), ["keep inherit"]);
   assert.equal(completeCompactionArguments("at 75"), null, "a share or an amount is typed, not chosen");
   assert.deepEqual(tokens("limit "), ["limit 0", "limit inherit"]);
   assert.deepEqual(tokens("default thinking "), ["session", ...THINKING_LEVELS, "inherit"].map((word) => `default thinking ${word}`));

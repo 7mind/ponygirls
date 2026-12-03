@@ -205,6 +205,27 @@ test("the share of the output limit is exact for one request and a bound for sev
   assert.equal(fact(states.errorFailure, "Failed"), "threshold · 8s · usage not recorded");
 });
 
+test("the Summary row is about the stored summary: a later failed or aborted attempt does not change its share", () => {
+  const stored = recordedCompaction(DEC_3_NOON, 624000, 83000, 11100, { usage: usage({ tokensIn: 781000, output: 66404, reasoning: 25377, cost: 8.9 }) });
+  const expected = "model text 83k of 120k characters · file lists 11.1k · 52% of the model's output limit";
+  const resolution = resolveCompaction(SCOPED, MANAGED, MODEL);
+  // A provider error response carries usage: one request, no output.
+  const failedManual = attemptEntry({ startedAt: DEC_3_NOON + 1000, endedAt: DEC_3_NOON + 2000, trigger: "manual", outcome: "failed", stopReason: "error",
+    usage: { input: 900, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: null, cost: 0 }, error: "Compaction failed: 400" });
+  const cutOff = attemptEntry({ startedAt: DEC_3_NOON + 1000, endedAt: DEC_3_NOON + 2000, outcome: "failed", stopReason: "length",
+    usage: { input: 1800, output: 189000, cacheRead: 0, cacheWrite: 0, reasoning: null, cost: 20 } });
+  const aborted = attemptEntry({ startedAt: DEC_3_NOON + 1000, endedAt: DEC_3_NOON + 2000, trigger: "manual", outcome: "aborted" });
+  const refused = attemptEntry({ endedAt: DEC_3_NOON + 2000, trigger: "manual", outcome: "failed", model: null, settings: null, splitTurn: null, thinkingLevel: null });
+  for (const later of [[], [failedManual], [cutOff], [aborted], [refused], [cutOff, aborted, failedManual]]) {
+    const status = statusOf(branchStatistics([...stored, ...later]), resolution);
+    assert.equal(fact(status, "Summary"), expected, JSON.stringify(later.map((entry) => entry.data.outcome)));
+    const row = pane(status, COLORS).render(170).find((line) => line.includes("model text"));
+    assert.equal(row.includes(`\x1b[38;5;${CODES.warning}m`), false, "nothing on the row is in the attention colour");
+  }
+  assert.equal(fact(statusOf(branchStatistics([...stored, failedManual]), resolution), "Failed"), "manual · 1s · 900 in → 0 out");
+  assert.equal(fact(statusOf(branchStatistics([...stored, cutOff]), resolution), "Failed"), "threshold · 1s · 1.8k in → 189k out · $20.00");
+});
+
 test("durations, money and instants in the kit's forms", () => {
   assert.deepEqual([0, 3000, 59499, 134000, 624000, 3600000, 3900000, 13320000].map(formatDuration), ["0s", "3s", "59s", "2m14s", "10m24s", "1h00m", "1h05m", "3h42m"]);
   assert.deepEqual([0.004, 8.9, 20.05, 99.994, 102.4, 12840.2].map(formatMoney), ["$0.00", "$8.90", "$20.05", "$99.99", "$102", "$12,840"]);

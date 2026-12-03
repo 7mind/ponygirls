@@ -6,13 +6,14 @@
  *   /compaction [project|default] at <75%|750k|inherit>
  *   /compaction [project|default] limit <30k|0|inherit>
  *   /compaction [project|default] thinking <level|session|inherit>
+ *   /compaction [project|default] keep <20k|inherit>
  */
 import type { ScopedSettingsScope } from "@ponygirls/pi-settings";
 import { completeArgument, type ArgumentChoice, type CompletionItem } from "@ponygirls/pi-ui";
 import type { CompactionChange } from "./stores.ts";
-import { THINKING_LEVELS, parseCompactAt, parseSummaryThinking, parseSummaryTokens } from "./values.ts";
+import { THINKING_LEVELS, parseCompactAt, parseKeepRecentTokens, parseSummaryThinking, parseSummaryTokens } from "./values.ts";
 
-export const USAGE = "Usage: /compaction [settings | [project|default] at <75%|750k|inherit> | limit <30k|0|inherit> | thinking <level|session|inherit>]";
+export const USAGE = "Usage: /compaction [settings | [project|default] at <75%|750k|inherit> | limit <30k|0|inherit> | thinking <level|session|inherit> | keep <20k|inherit>]";
 
 export type CompactionCommand =
   | { readonly kind: "status" }
@@ -36,6 +37,7 @@ export function parseCompactionCommand(args: string): CompactionCommand {
   if (setting === "at") return { kind: "change", scope, change: inherit ? { key: "compactAt", op: "inherit" } : { key: "compactAt", op: "set", value: parseCompactAt(value) } };
   if (setting === "limit") return { kind: "change", scope, change: inherit ? { key: "summaryTokens", op: "inherit" } : { key: "summaryTokens", op: "set", value: parseSummaryTokens(value) } };
   if (setting === "thinking") return { kind: "change", scope, change: inherit ? { key: "thinkingLevel", op: "inherit" } : { key: "thinkingLevel", op: "set", value: parseSummaryThinking(value) } };
+  if (setting === "keep") return { kind: "change", scope, change: inherit ? { key: "keepRecentTokens", op: "inherit" } : { key: "keepRecentTokens", op: "set", value: parseKeepRecentTokens(value) } };
   throw new Error(`Unknown setting "${rest[0]}"`);
 }
 
@@ -44,6 +46,7 @@ const SETTINGS = [
   choice("at", "Context size that starts compaction: 75%, 750k or inherit", true),
   choice("limit", "Summary size limit in tokens: 30k, 0 for none, or inherit", true),
   choice("thinking", "Thinking level of summary requests, session or inherit", true),
+  choice("keep", "Recent tokens kept unsummarised: 20k or inherit", true),
 ];
 const inherit = (what: string): ArgumentChoice => choice(INHERIT, `Remove this scope's ${what}`, false);
 
@@ -57,6 +60,7 @@ export function completeCompactionArguments(prefix: string): CompletionItem[] | 
     if (rest.length === 0) return SETTINGS;
     if (rest.length !== 1) return null;
     if (rest[0] === "at") return [inherit("threshold")];
+    if (rest[0] === "keep") return [inherit("value")];
     if (rest[0] === "limit") return [choice("0", "No limit", false), inherit("limit")];
     if (rest[0] === "thinking") return [choice("session", "The session's level", false), ...THINKING_LEVELS.map((level) => choice(level, "Thinking level", false)), inherit("level")];
     return null;

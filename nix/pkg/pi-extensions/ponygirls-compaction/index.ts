@@ -68,16 +68,19 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
   }
   /** Reads the layers and resolves them; a value that cannot be read sets the fault and gives null. */
   function resolve(ctx: ExtensionContext, base: BaseSettings, model: ModelFacts): Resolution | null {
+    const before = fault;
+    let resolution: Resolution | null = null;
     try {
-      const resolution = resolveCompaction(configuration.read(ctx), base, model);
+      resolution = resolveCompaction(configuration.read(ctx), base, model);
       fault = null;
       lastWarning = null;
-      return resolution;
     } catch (error) {
       fault = error instanceof Error ? error.message : String(error);
       warn(ctx, `${fault}. Nothing is given to Pi until it is repaired: settings.json alone decides.`);
-      return null;
     }
+    // Every reading of the layers (a threshold check, the status pane, the settings pane, a command) keeps the badge true.
+    if ((fault === null) !== (before === null)) publish(ctx, false);
+    return resolution;
   }
 
   /** The badge is shown only for what needs the user: a fault, or an automatic attempt that failed with no compaction since. */
@@ -174,7 +177,11 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
         warn(ctx, error instanceof Error ? error.message : String(error));
         return;
       }
-      if (refresh(ctx, false) === null) return;
+      if (refresh(ctx, false) === null) {
+        // The fault was announced when it was first seen; say that this change did not end it.
+        ctx.ui.notify(`Compaction: the change is stored, the settings fault remains: ${fault ?? "settings not read"}`, "warning");
+        return;
+      }
       // The value now in force for the changed field, with where it comes from: a change in one scope may be overridden by another.
       const label = FIELD_LABELS[command.change.key];
       const fact = compactionFacts(status(ctx)).groups.flat().find((item) => item.label === label);
@@ -193,9 +200,7 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
   pi.on("model_select", () => { resumeAtTokens = null; });
 
   pi.on("compaction_settings", (event, ctx): SettingsOverride | undefined => {
-    const before = fault;
     const resolution = resolve(ctx, event.base, { id: event.model.id, contextWindow: event.model.contextWindow });
-    if (fault !== before) publish(ctx, false);
     return resolution === null ? undefined : settingsOverride(resolution, event.base, pi.getThinkingLevel());
   });
 

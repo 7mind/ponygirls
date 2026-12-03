@@ -129,14 +129,16 @@ function settingsGroup(status: CompactionStatus, resolution: Resolution): Fact[]
 
 const PERCENT = 100;
 
-/** The share of the model's output limit an attempt used; exact only when the attempt was one request. */
-function outputShare(attempt: Attempt): FactSegment | null {
-  if (attempt.usage === null || attempt.model === null || attempt.model.maxTokens <= 0) return null;
-  const share = Math.round(attempt.usage.output / attempt.model.maxTokens * PERCENT);
-  const state = attempt.outcome === "failed" && attempt.stopReason === "length" ? { state: "attention" as const } : {};
-  if (requestCount(attempt) === 1) return { text: `${share}% of the model's output limit`, ...state };
-  // Pi reports the sum of the attempt's requests; no single request used more.
-  return { text: `at most ${Math.min(PERCENT, share)}% of the model's output limit in one request`, ...state };
+/**
+ * The share of the model's output limit that writing a stored summary used; exact only when the
+ * compaction was one request. Null when the compaction has no record: its model is not known.
+ */
+function outputShare(compaction: Attempt): FactSegment | null {
+  if (compaction.usage === null || compaction.model === null || compaction.model.maxTokens <= 0) return null;
+  const share = Math.round(compaction.usage.output / compaction.model.maxTokens * PERCENT);
+  if (requestCount(compaction) === 1) return { text: `${share}% of the model's output limit` };
+  // Pi reports the sum of the compaction's requests; no single request used more.
+  return { text: `at most ${Math.min(PERCENT, share)}% of the model's output limit in one request` };
 }
 
 function lastAttemptFact(attempt: Attempt): Fact {
@@ -153,8 +155,9 @@ function lastAttemptFact(attempt: Attempt): Fact {
   return { label: attempt.outcome === "ok" ? "Last" : attempt.outcome === "failed" ? "Failed" : "Aborted", value };
 }
 
+/** The summary now stored on the branch: every part of the row is about the compaction that wrote it, whatever was attempted since. */
 function summaryFact(status: CompactionStatus): Fact | null {
-  const { lastOk, last } = status.statistics;
+  const { lastOk } = status.statistics;
   if (lastOk === null || lastOk.summary === null) return null;
   const { modelChars, listChars } = lastOk.summary;
   const limit = status.resolution === null ? null : status.resolution.summaryTokens.value;
@@ -164,7 +167,7 @@ function summaryFact(status: CompactionStatus): Fact | null {
     : `model text ${formatCompact(modelChars)} of ${formatCompact(limit * CHARS_PER_TOKEN)} characters`;
   const value: FactSegment[] = [{ text: size, ...(limit !== null && limit > 0 && modelChars > limit * CHARS_PER_TOKEN ? { state: "attention" as const } : {}) }];
   if (listChars > 0) value.push({ text: `file lists ${formatCompact(listChars)}` });
-  const share = last === null ? null : outputShare(last);
+  const share = outputShare(lastOk);
   if (share !== null) value.push(share);
   return { label: "Summary", value };
 }
