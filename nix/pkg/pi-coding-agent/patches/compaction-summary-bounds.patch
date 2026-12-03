@@ -1,12 +1,12 @@
 diff --git a/packages/coding-agent/docs/compaction.md b/packages/coding-agent/docs/compaction.md
-index 69c82e8..a1d40d3 100644
+index 69c82e8..b9bf402 100644
 --- a/packages/coding-agent/docs/compaction.md
 +++ b/packages/coding-agent/docs/compaction.md
 @@ -40,6 +40,8 @@ A provider context-overflow error or an early final `stopReason: "length"` can s
  
  You can also trigger manually with `/compact [instructions]`, where optional instructions focus the summary.
  
-+After an automatic threshold compaction fails (not when it is aborted), Pi does not start another one until the context has grown by `max(4096, reserveTokens / 4)` tokens beyond its size at the failure, the model changes, or any compaction succeeds. The pause also ends when the session is replaced (new session, resume, fork) or `/tree` moves to another branch. The failure line says so, and the failure events carry the context size at which automatic compaction resumes as `resumeAtTokens`. `/compact` and overflow recovery are not held back.
++After an automatic threshold compaction fails (not when it is aborted), Pi does not start another one until the context has grown by `max(4096, reserveTokens / 4)` tokens beyond its size at the failure, the model changes, or any compaction succeeds. The pause also ends when the session is replaced (new session, resume, fork) or `/tree` moves to another branch. The failure line says so, and the failure events carry the context size at which automatic compaction resumes as `resumeAtTokens`. No pause starts when the model was changed while the failed attempt ran. `/compact` and overflow recovery are not held back.
 +
  ### How It Works
  
@@ -19,14 +19,22 @@ index 69c82e8..a1d40d3 100644
 +
 +A summary is one request, limited by the model's output limit, which thinking shares. Three mechanisms keep it inside that limit:
 +
-+- `compaction.summaryTokens` states a size limit in the summary request: `summaryTokens * 4` characters, the estimate Pi uses when it counts a summary in the context. The first-compaction request gains a size paragraph. In the repeated-compaction request the rules "PRESERVE all existing information from the previous summary" and "If something is no longer relevant, you may remove it" are replaced by rules to keep in full what is still needed and to condense finished work, and a size paragraph names the limit and the previous summary's size. That size is the text the model wrote: the `<read-files>` and `<modified-files>` lists Pi appended at the end of the stored summary are not counted, and the request says so, since the model cannot shorten them. The turn-prefix request of a split turn is unchanged. The limit is an instruction, not a check: a longer summary that was not cut off is accepted. With `0` (the default) the requests are the stock ones.
++- `compaction.summaryTokens` states a size limit in the summary request: `summaryTokens * 4` characters, the estimate Pi uses when it counts a summary in the context. The first-compaction request gains a size paragraph. In the repeated-compaction request the rules "PRESERVE all existing information from the previous summary" and "If something is no longer relevant, you may remove it" are replaced by rules to keep in full what is still needed and to condense finished work, and a size paragraph names the limit and the previous summary's size. That size is the text the model wrote: the `<read-files>` and `<modified-files>` lists Pi appended at the end of the stored summary (`preparation.previousSummaryListChars` characters, found by comparing the summary's end with `formatFileOperations()` of the previous compaction's details) are not counted, and the request says so, since the model cannot shorten them. Lists of the same shape that the model wrote itself are counted. When the previous summary contains such lists, the request also tells the model not to copy them, because Pi appends current ones itself. The turn-prefix request of a split turn is unchanged. The limit is an instruction, not a check: a longer summary that was not cut off is accepted. With `0` (the default) the requests are the stock ones.
 +- `compaction.thinkingLevel` sets the thinking level of the summary requests instead of the session's level, clamped to what the model supports.
 +- A summary request that stops with `length` (history summary or turn-prefix summary) is not persisted. Pi issues one more request at the lowest thinking level the model supports, with a note at the end of the prompt that states a limit in characters: half the configured limit, or without one as many characters as the model has output tokens, and never more than that. If the retry is cut off too, the compaction fails with `generation hit the token cap and the summary is incomplete`. The usage of both requests is recorded on the compaction entry or reported on the failure events.
 +
  On repeated compactions, the summarized span starts at the previous compaction's kept boundary (`firstKeptEntryId`), not at the compaction entry itself, falling back to the entry after the previous compaction if that kept entry cannot be found in the path. A retain-none compaction records its own ID as `firstKeptEntryId`; repeated compaction starts after that entry. This preserves messages that survived the earlier compaction by including them in the next summarization pass as well. Pi also recalculates `tokensBefore` from the rebuilt, context-edited session projection before writing the new `CompactionEntry`, so the token count reflects the actual pre-compaction context being replaced. Omitted raw entries remain stored but do not affect cut selection, summaries, checkpoints, or token estimates.
  
  ### Overflow and Length Recovery Ordering
-@@ -373,15 +383,24 @@ Fired when manual or automatic compaction fails or is aborted. This is useful fo
+@@ -305,6 +315,7 @@ pi.on("session_before_compact", async (event, ctx) => {
+   // preparation.messagesToSummarize - messages to summarize
+   // preparation.turnPrefixMessages - user-message-span prefix (if isSplitTurn)
+   // preparation.previousSummary - previous compaction summary
++  // preparation.previousSummaryListChars - length of the file lists Pi appended at its end, when there are any
+   // preparation.fileOps - extracted file operations
+   // preparation.tokensBefore - context tokens before compaction
+   // preparation.firstKeptEntryId - where kept messages start
+@@ -373,15 +384,24 @@ Fired when manual or automatic compaction fails or is aborted. This is useful fo
  
  ```typescript
  pi.on("session_compact_failed", async (event, ctx) => {
@@ -52,7 +60,7 @@ index 69c82e8..a1d40d3 100644
  ### session_before_tree
  
  Fired before `/tree` navigation. Always fires regardless of whether user chose to summarize. Can cancel navigation or provide custom summary.
-@@ -423,7 +442,9 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
+@@ -423,7 +443,9 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
    "compaction": {
      "enabled": true,
      "reserveTokens": 16384,
@@ -63,7 +71,7 @@ index 69c82e8..a1d40d3 100644
    }
  }
  ```
-@@ -433,6 +454,10 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
+@@ -433,6 +455,10 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
  | `enabled` | `true` | Enable auto-compaction |
  | `reserveTokens` | `16384` | Free context tokens below which auto-compaction starts |
  | `keepRecentTokens` | `20000` | Recent tokens to keep (not summarized) |
@@ -212,7 +220,7 @@ index 3e76a4c..24e18ef 100644
            "type": "object",
            "patternProperties": {
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 73b7c19..d04e5a2 100644
+index 73b7c19..e72167c 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -69,6 +69,7 @@ import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
@@ -510,13 +518,14 @@ index 73b7c19..d04e5a2 100644
  				details,
  			};
  			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
-@@ -3545,6 +3629,17 @@ export class AgentSession {
+@@ -3545,6 +3629,18 @@ export class AgentSession {
  					: reason === "overflow"
  						? `Context overflow recovery failed: ${message}`
  						: `Auto-compaction failed: ${message}`;
 +				const failure = this._getCompactionFailureDetails(error);
 +				let backoff: { backoffMessage: string; resumeAtTokens: number } | undefined;
-+				if (!aborted && reason === "threshold" && model) {
++				// A model changed while the attempt ran would end the back-off at once: none is started.
++				if (!aborted && reason === "threshold" && model && modelsAreEqual(this.model, model)) {
 +					const step = Math.max(4096, Math.ceil(settings.reserveTokens / 4));
 +					const resumeAtTokens = this._getBackoffContextTokens() + step;
 +					this._autoCompactionBackoff = { model, resumeAtTokens };
@@ -528,7 +537,7 @@ index 73b7c19..d04e5a2 100644
  				this._emit({
  					type: "compaction_end",
  					reason,
-@@ -3552,6 +3647,8 @@ export class AgentSession {
+@@ -3552,6 +3648,8 @@ export class AgentSession {
  					aborted,
  					willRetry: false,
  					errorMessage,
@@ -537,7 +546,7 @@ index 73b7c19..d04e5a2 100644
  				});
  				await this._emitSessionCompactFailed({
  					reason,
-@@ -3559,6 +3656,8 @@ export class AgentSession {
+@@ -3559,6 +3657,8 @@ export class AgentSession {
  					aborted,
  					willRetry: false,
  					fromExtension,
@@ -546,7 +555,7 @@ index 73b7c19..d04e5a2 100644
  				});
  			}
  			return false;
-@@ -3784,6 +3883,7 @@ export class AgentSession {
+@@ -3784,6 +3884,7 @@ export class AgentSession {
  					this._extensionShutdownHandler?.();
  				},
  				getContextUsage: () => this.getContextUsage(),
@@ -554,7 +563,7 @@ index 73b7c19..d04e5a2 100644
  				compact: (options) => {
  					void (async () => {
  						try {
-@@ -4479,6 +4579,9 @@ export class AgentSession {
+@@ -4479,6 +4580,9 @@ export class AgentSession {
  				this.sessionManager.appendLabelChange(targetId, label);
  			}
  
@@ -565,7 +574,7 @@ index 73b7c19..d04e5a2 100644
  			this._refreshFinalizedContext();
  			this._restoreToolsFromTranscript();
 diff --git a/packages/coding-agent/src/core/compaction/compaction.ts b/packages/coding-agent/src/core/compaction/compaction.ts
-index fe367a7..7ec2a74 100644
+index fe367a7..69d5591 100644
 --- a/packages/coding-agent/src/core/compaction/compaction.ts
 +++ b/packages/coding-agent/src/core/compaction/compaction.ts
 @@ -23,7 +23,7 @@ import type {
@@ -577,7 +586,29 @@ index fe367a7..7ec2a74 100644
  import { convertToLlm } from "../messages.ts";
  import {
  	buildSessionProjection,
-@@ -109,6 +109,8 @@ export interface CompactionResult<T = unknown> {
+@@ -87,6 +87,21 @@ function extractFileOperations(
+ 	return fileOps;
+ }
+ 
++/**
++ * Length of the file lists Pi appended to the summary of `compaction`: the text formatFileOperations
++ * gives for the entry's details, when the summary ends with exactly that. 0 when an extension wrote
++ * the summary, when there are no lists, or when the summary ends otherwise.
++ */
++function getAppendedFileListChars(compaction: CompactionEntry): number {
++	if (compaction.fromHook || !compaction.details) return 0;
++	const details = compaction.details as CompactionDetails;
++	const lists = formatFileOperations(
++		Array.isArray(details.readFiles) ? details.readFiles : [],
++		Array.isArray(details.modifiedFiles) ? details.modifiedFiles : [],
++	);
++	return lists.length > 0 && compaction.summary.endsWith(lists) ? lists.length : 0;
++}
++
+ // ============================================================================
+ // Message Extraction
+ // ============================================================================
+@@ -109,6 +124,8 @@ export interface CompactionResult<T = unknown> {
  	estimatedTokensAfter?: number;
  	/** Usage from the LLM call(s) that generated this summary, if available */
  	usage?: Usage;
@@ -586,7 +617,7 @@ index fe367a7..7ec2a74 100644
  	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
  	details?: T;
  }
-@@ -121,6 +123,56 @@ export interface CompactionSettings {
+@@ -121,6 +138,56 @@ export interface CompactionSettings {
  	enabled: boolean;
  	reserveTokens: number;
  	keepRecentTokens: number;
@@ -643,7 +674,7 @@ index fe367a7..7ec2a74 100644
  }
  
  export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
-@@ -580,6 +632,86 @@ const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW conversation mes
+@@ -580,6 +647,83 @@ const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW conversation mes
  
  ${UPDATE_SUMMARIZATION_INSTRUCTIONS}`;
  
@@ -655,28 +686,17 @@ index fe367a7..7ec2a74 100644
 +}
 +
 +/**
-+ * `summary` without the file lists Pi appended at its very end (see formatFileOperations). The model
-+ * wrote the rest; a block of the same shape elsewhere in the text is the model's and stays.
-+ */
-+function stripAppendedFileLists(summary: string): string {
-+	let text = summary;
-+	for (const tag of ["modified-files", "read-files"]) {
-+		const open = `\n\n<${tag}>\n`;
-+		const close = `\n</${tag}>`;
-+		if (!text.endsWith(close)) continue;
-+		const start = text.lastIndexOf(open, text.length - close.length - open.length);
-+		if (start !== -1) text = text.slice(0, start);
-+	}
-+	return text;
-+}
-+
-+/**
 + * Instructions of a history summary request. Without a limit these are the stock prompts. With one,
 + * the request states it; an update also states the previous summary's size and may drop what is
 + * no longer needed instead of preserving everything. The size is that of the text the model wrote:
-+ * the file lists Pi appended are not counted, since the model cannot shorten them.
++ * the `previousSummaryListChars` characters of file lists Pi appended at the end are not counted,
++ * since the model cannot shorten them, and the request tells the model not to copy such lists.
 + */
-+function getSummarizationPrompt(limit: number | undefined, previousSummary: string | undefined): string {
++function getSummarizationPrompt(
++	limit: number | undefined,
++	previousSummary: string | undefined,
++	previousSummaryListChars?: number,
++): string {
 +	if (limit === undefined) return previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
 +	if (!previousSummary) {
 +		return SUMMARIZATION_PROMPT.replace(
@@ -684,12 +704,20 @@ index fe367a7..7ec2a74 100644
 +			`SIZE: the summary may use up to ${limit} characters and must not exceed that.\n\n${SUMMARY_FORMAT_HEADING}`,
 +		);
 +	}
-+	const previous = stripAppendedFileLists(previousSummary).length;
++	const listChars =
++		previousSummaryListChars && previousSummaryListChars > 0
++			? Math.min(previousSummaryListChars, previousSummary.length)
++			: 0;
++	const previous = previousSummary.length - listChars;
 +	const overLimit = previous > limit;
 +	const previousSize =
-+		previous === previousSummary.length
++		listChars === 0
 +			? `The previous summary has ${previous} characters${overLimit ? ", which is over the limit: shorten it while updating." : "."}`
 +			: `The previous summary has ${previous} characters, not counting the file lists at its end (Pi keeps those separately).${overLimit ? " That is over the limit: shorten it while updating." : ""}`;
++	const doNotCopyLists =
++		previousSummary.includes("<read-files>") || previousSummary.includes("<modified-files>")
++			? " Do not copy the <read-files> and <modified-files> lists of the previous summary: Pi appends current ones itself."
++			: "";
 +	return UPDATE_SUMMARIZATION_PROMPT.replace(
 +		"- PRESERVE all existing information from the previous summary",
 +		"- KEEP in full what is still needed to continue the work: goals, constraints and preferences still in force, work in progress, blockers, next steps and the data they need",
@@ -700,7 +728,7 @@ index fe367a7..7ec2a74 100644
 +		)
 +		.replace(
 +			SUMMARY_FORMAT_HEADING,
-+			`SIZE: the updated summary may use up to ${limit} characters and must not exceed that. ${previousSize} Spend the room in this order: (1) goals, constraints and preferences still in force, work in progress, blockers and next steps, kept in full; (2) the data those need; (3) finished work and past decisions, condensed, oldest first. Do not shorten or drop items of (1) to save room while items of (3) can still be condensed. When (1) and (2) fit, fill the remaining room with (3) instead of dropping it.\n\n${SUMMARY_FORMAT_HEADING}`,
++			`SIZE: the updated summary may use up to ${limit} characters and must not exceed that. ${previousSize} Spend the room in this order: (1) goals, constraints and preferences still in force, work in progress, blockers and next steps, kept in full; (2) the data those need; (3) finished work and past decisions, condensed, oldest first. Do not shorten or drop items of (1) to save room while items of (3) can still be condensed. When (1) and (2) fit, fill the remaining room with (3) instead of dropping it.${doNotCopyLists}\n\n${SUMMARY_FORMAT_HEADING}`,
 +		);
 +}
 +
@@ -730,7 +758,7 @@ index fe367a7..7ec2a74 100644
  /**
   * Returns an error message when a summarization response cannot safely be persisted.
   * A length stop contains partial text and must not become a session checkpoint.
-@@ -659,6 +791,52 @@ export async function completeSummarization(
+@@ -659,6 +803,52 @@ export async function completeSummarization(
  	return retryAssistantCall(produce, retry, requestOptions.signal, callbacks);
  }
  
@@ -783,21 +811,27 @@ index fe367a7..7ec2a74 100644
  /**
   * Generate a summary of the conversation using the LLM.
   * If previousSummary is provided, uses the update prompt to merge.
-@@ -731,9 +909,11 @@ export async function generateSummaryWithUsage(
+@@ -731,9 +921,17 @@ export async function generateSummaryWithUsage(
  	retry?: RetryPolicy,
  	callbacks?: RetryCallbacks,
  	sessionId?: string,
 -): Promise<{ text: string; usage: Usage }> {
 +	// Size limit of the summary in estimated tokens (4 characters each). Unset or 0: no limit.
 +	summaryTokens?: number,
++	// Length of the file lists Pi appended at the end of previousSummary; not counted as its size.
++	previousSummaryListChars?: number,
 +): Promise<{ text: string; usage: Usage; lengthRetries: number }> {
  	// Use update prompt if we have a previous summary, otherwise initial prompt
 -	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-+	let basePrompt = getSummarizationPrompt(getSummaryCharLimit(summaryTokens), previousSummary);
++	let basePrompt = getSummarizationPrompt(
++		getSummaryCharLimit(summaryTokens),
++		previousSummary,
++		previousSummaryListChars,
++	);
  	if (customInstructions) {
  		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
  	}
-@@ -752,7 +932,7 @@ export async function generateSummaryWithUsage(
+@@ -752,7 +950,7 @@ export async function generateSummaryWithUsage(
  
  	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
  
@@ -806,7 +840,7 @@ index fe367a7..7ec2a74 100644
  		model,
  		buildSummarizationContext(promptText),
  		completionOptions,
-@@ -760,18 +940,28 @@ export async function generateSummaryWithUsage(
+@@ -760,18 +958,28 @@ export async function generateSummaryWithUsage(
  		retry,
  		callbacks,
  	);
@@ -838,7 +872,41 @@ index fe367a7..7ec2a74 100644
  }
  
  // ============================================================================
-@@ -994,10 +1184,16 @@ export async function compact(
+@@ -790,6 +998,11 @@ export interface CompactionPreparation {
+ 	tokensBefore: number;
+ 	/** Summary from previous compaction, for iterative update */
+ 	previousSummary?: string;
++	/**
++	 * Length of the file lists Pi appended at the end of `previousSummary`, when Pi wrote it and it
++	 * ends with exactly the lists of the previous compaction's details. Absent otherwise.
++	 */
++	previousSummaryListChars?: number;
+ 	/** File operations extracted from messagesToSummarize */
+ 	fileOps: FileOperations;
+ 	/** Compaction settions from settings.jsonl	*/
+@@ -896,9 +1109,13 @@ export function prepareCompaction(
+ 	);
+ 
+ 	let previousSummary: string | undefined;
++	let previousSummaryListChars = 0;
+ 	let boundaryStart = 0;
+ 	if (prevCompactionIndex >= 0) {
+ 		previousSummary = (projectedEntries[prevCompactionIndex].sourceEntry as CompactionEntry).summary;
++		previousSummaryListChars = getAppendedFileListChars(
++			projectedEntries[prevCompactionIndex].sourceEntry as CompactionEntry,
++		);
+ 		// The canonical projection has already selected the previous compaction's retained tail.
+ 		boundaryStart = prevCompactionIndex + 1;
+ 	}
+@@ -939,6 +1156,7 @@ export function prepareCompaction(
+ 		isSplitTurn: cutPoint.isSplitTurn,
+ 		tokensBefore,
+ 		previousSummary,
++		...(previousSummaryListChars > 0 ? { previousSummaryListChars } : {}),
+ 		fileOps,
+ 		settings,
+ 	};
+@@ -994,10 +1212,16 @@ export async function compact(
  		previousSummary,
  		fileOps,
  	} = preparation;
@@ -855,11 +923,12 @@ index fe367a7..7ec2a74 100644
  
  	if (isSplitTurn && turnPrefixMessages.length > 0) {
  		let historyText = previousSummary ?? "No prior history.";
-@@ -1018,9 +1214,11 @@ export async function compact(
+@@ -1018,9 +1242,12 @@ export async function compact(
  				retry,
  				callbacks,
  				sessionId,
 +				summaryTokens,
++				preparation.previousSummaryListChars,
  			);
  			historyText = historyResult.text;
  			historyUsage = historyResult.usage;
@@ -867,7 +936,7 @@ index fe367a7..7ec2a74 100644
  		}
  		const turnPrefixResult = await generateTurnPrefixSummary(
  			turnPrefixMessages,
-@@ -1035,10 +1233,15 @@ export async function compact(
+@@ -1035,10 +1262,15 @@ export async function compact(
  			callbacks,
  			sessionId,
  			customInstructions,
@@ -884,11 +953,12 @@ index fe367a7..7ec2a74 100644
  	} else {
  		// Just generate history summary
  		const result = await generateSummaryWithUsage(
-@@ -1056,9 +1259,11 @@ export async function compact(
+@@ -1056,9 +1288,12 @@ export async function compact(
  			retry,
  			callbacks,
  			sessionId,
 +			summaryTokens,
++			preparation.previousSummaryListChars,
  		);
  		summary = result.text;
  		summaryUsage = result.usage;
@@ -896,7 +966,7 @@ index fe367a7..7ec2a74 100644
  	}
  
  	// Compute file lists and append to summary
-@@ -1074,6 +1279,7 @@ export async function compact(
+@@ -1074,6 +1309,7 @@ export async function compact(
  		firstKeptEntryId,
  		tokensBefore,
  		usage: summaryUsage,
@@ -904,7 +974,7 @@ index fe367a7..7ec2a74 100644
  		details: { readFiles, modifiedFiles } as CompactionDetails,
  	};
  }
-@@ -1094,7 +1300,8 @@ async function generateTurnPrefixSummary(
+@@ -1094,7 +1330,8 @@ async function generateTurnPrefixSummary(
  	callbacks?: RetryCallbacks,
  	sessionId?: string,
  	customInstructions?: string,
@@ -914,7 +984,7 @@ index fe367a7..7ec2a74 100644
  	const llmMessages = convertToLlm(messages);
  	const conversationText = serializeConversation(llmMessages);
  	let promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
-@@ -1102,10 +1309,22 @@ async function generateTurnPrefixSummary(
+@@ -1102,10 +1339,22 @@ async function generateTurnPrefixSummary(
  		promptText = `${promptText}\n\nAdditional focus: ${customInstructions}`;
  	}
  
@@ -939,7 +1009,7 @@ index fe367a7..7ec2a74 100644
  		streamFn,
  		retry,
  		callbacks,
-@@ -1113,14 +1332,15 @@ async function generateTurnPrefixSummary(
+@@ -1113,14 +1362,15 @@ async function generateTurnPrefixSummary(
  
  	const failure = getSummarizationFailure(response, "Turn prefix summarization");
  	if (failure) {
@@ -1281,10 +1351,18 @@ index 20d2a5d..ec5b69e 100644
  		Type.Record(Type.String(), CompactionModelOverrideSchema, {
  			description: 'Per-model overrides keyed by exact "provider/modelId" strings.',
 diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
-index d623cad..580fa17 100644
+index d623cad..e0f3069 100644
 --- a/packages/coding-agent/src/index.ts
 +++ b/packages/coding-agent/src/index.ts
-@@ -48,6 +48,7 @@ export {
+@@ -40,6 +40,7 @@ export {
+ 	type FileOperations,
+ 	findCutPoint,
+ 	findTurnStartIndex,
++	formatFileOperations,
+ 	type GenerateBranchSummaryOptions,
+ 	generateBranchSummary,
+ 	generateSummary,
+@@ -48,6 +49,7 @@ export {
  	prepareBranchEntries,
  	serializeConversation,
  	shouldCompact,
@@ -1292,7 +1370,7 @@ index d623cad..580fa17 100644
  } from "./core/compaction/index.ts";
  export { createEventBus, type EventBus, type EventBusController } from "./core/event-bus.ts";
  // Extension system
-@@ -78,6 +79,8 @@ export type {
+@@ -78,6 +80,8 @@ export type {
  	CacheWarmingDecisionEvent,
  	CacheWarmingDecisionEventResult,
  	CompactionEntryDraft,
@@ -1326,10 +1404,10 @@ index bb10de6..e8f053f 100644
  				}
 diff --git a/packages/coding-agent/test/compaction-bounds-backoff.test.ts b/packages/coding-agent/test/compaction-bounds-backoff.test.ts
 new file mode 100644
-index 0000000..6f52c87
+index 0000000..9987fc4
 --- /dev/null
 +++ b/packages/coding-agent/test/compaction-bounds-backoff.test.ts
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,414 @@
 +import {
 +	type AssistantMessage,
 +	createAssistantMessageEventStream,
@@ -1366,8 +1444,15 @@ index 0000000..6f52c87
 + * Replace the summariser of `harness` with a scripted one. Requests of the agent itself still go
 + * to the faux provider.
 + */
-+function useSummariser(harness: Harness): { calls: number; outcome: "error" | "stop" | "hang" } {
-+	const state: { calls: number; outcome: "error" | "stop" | "hang" } = { calls: 0, outcome: "error" };
++interface ScriptedSummariser {
++	calls: number;
++	outcome: "error" | "stop" | "hang";
++	/** Runs while a request is in flight, before its answer arrives. */
++	beforeAnswer?: () => Promise<void>;
++}
++
++function useSummariser(harness: Harness): ScriptedSummariser {
++	const state: ScriptedSummariser = { calls: 0, outcome: "error" };
 +	const agentStream = harness.session.agent.streamFunction;
 +	harness.session.agent.streamFunction = (model, context, options) => {
 +		if (getCurrentSystemPrompt(context.messages) !== SUMMARIZATION_SYSTEM_PROMPT) {
@@ -1390,10 +1475,12 @@ index 0000000..6f52c87
 +				{ once: true },
 +			);
 +		} else {
-+			queueMicrotask(() => {
++			const answer = () => {
 +				if (outcome === "stop") stream.push({ type: "done", reason: "stop", message: message("stop") });
 +				else stream.push({ type: "error", reason: "error", error: message("error", "summary generator blew up") });
-+			});
++			};
++			if (state.beforeAnswer) void state.beforeAnswer().then(answer);
++			else queueMicrotask(answer);
 +		}
 +		return stream;
 +	};
@@ -1534,6 +1621,37 @@ index 0000000..6f52c87
 +		await harness.session.setModel(first);
 +		await internals._runAutoCompaction("threshold", false);
 +		expect(summariser.calls).toBe(2);
++	});
++
++	it("starts no back-off when the model was changed while the failed attempt ran", async () => {
++		const { harness, internals, summariser } = await createBackoffHarness();
++		const first = harness.getModel();
++		const other = harness.getModel("faux-2");
++		if (!other) throw new Error("faux-2 is not registered");
++		summariser.beforeAnswer = async () => {
++			summariser.beforeAnswer = undefined;
++			await harness.session.setModel(other);
++		};
++
++		await expect(internals._runAutoCompaction("threshold", false)).resolves.toBe(false);
++
++		expect(summariser.calls).toBe(1);
++		expect(harness.session.model).toBe(other);
++		const end = harness.eventsOfType("compaction_end").at(-1);
++		expect(end).toMatchObject({
++			reason: "threshold",
++			aborted: false,
++			errorMessage: expect.stringContaining("Auto-compaction failed: "),
++		});
++		expect(end).not.toHaveProperty("backoffMessage");
++		expect(end).not.toHaveProperty("resumeAtTokens");
++
++		// The first model again, set without a model change: a back-off stored for it would still hold.
++		harness.session.agent.state.model = first;
++		await internals._runAutoCompaction("threshold", false);
++		expect(summariser.calls).toBe(2);
++		// That failure, with the model unchanged during the attempt, starts one.
++		expect(harness.eventsOfType("compaction_end").at(-1)?.resumeAtTokens).toBe(CONTEXT_TOKENS + STEP);
 +	});
 +
 +	it("tries again after tree navigation replaced the branch", async () => {
@@ -2396,10 +2514,10 @@ index 0000000..04e78b4
 +});
 diff --git a/packages/coding-agent/test/compaction-bounds-prompts.test.ts b/packages/coding-agent/test/compaction-bounds-prompts.test.ts
 new file mode 100644
-index 0000000..c3ad00c
+index 0000000..cc5683c
 --- /dev/null
 +++ b/packages/coding-agent/test/compaction-bounds-prompts.test.ts
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,535 @@
 +import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 +import type { AssistantMessage, Model, TranscriptContext } from "@earendil-works/pi-ai";
 +import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -2407,8 +2525,11 @@ index 0000000..c3ad00c
 +	type CompactionPreparation,
 +	type CompactionSettings,
 +	compact,
++	formatFileOperations,
 +	generateSummaryWithUsage,
++	prepareCompaction,
 +} from "../src/core/compaction/index.ts";
++import { SessionManager } from "../src/core/session-manager.ts";
 +
 +const { completeSimpleMock } = vi.hoisted(() => ({
 +	completeSimpleMock: vi.fn(),
@@ -2476,6 +2597,7 @@ index 0000000..c3ad00c
 +	summaryTokens: number | undefined,
 +	previousSummary?: string,
 +	customInstructions?: string,
++	previousSummaryListChars?: number,
 +): Promise<string> {
 +	completeSimpleMock.mockClear();
 +	await generateSummaryWithUsage(
@@ -2494,6 +2616,7 @@ index 0000000..c3ad00c
 +		undefined,
 +		undefined,
 +		summaryTokens,
++		previousSummaryListChars,
 +	);
 +	expect(completeSimpleMock).toHaveBeenCalledTimes(1);
 +	return promptOf(0);
@@ -2573,90 +2696,229 @@ index 0000000..c3ad00c
 +
 +	describe("previous size without the file lists Pi appended", () => {
 +		const NOT_COUNTED = "not counting the file lists at its end (Pi keeps those separately).";
-+		const readFiles = `\n\n<read-files>\n${Array.from({ length: 400 }, (_, i) => `/repo/src/read-${i}.ts`).join("\n")}\n</read-files>`;
-+		const modifiedFiles = `\n\n<modified-files>\n${Array.from({ length: 400 }, (_, i) => `/repo/src/modified-${i}.ts`).join("\n")}\n</modified-files>`;
++		const DO_NOT_COPY =
++			"Do not copy the <read-files> and <modified-files> lists of the previous summary: Pi appends current ones itself.";
++		const readFiles = Array.from({ length: 400 }, (_, i) => `/repo/src/read-${i}.ts`);
++		const modifiedFiles = Array.from({ length: 400 }, (_, i) => `/repo/src/modified-${i}.ts`);
 +		const modelText = `## Goal\n${"g".repeat(292)}`;
++		const longText = `## Goal\n${"g".repeat(4993)}`;
 +		// 1000 tokens: a limit of 4000 characters.
-+		const sizeParagraph = async (previousSummary: string) => {
-+			const prompt = await historyPrompt(1000, previousSummary);
++		const LIMIT_TOKENS = 1000;
++
++		/** The size paragraph of a repeated-compaction request. */
++		function sizeParagraphOf(prompt: string, previousSummary: string): string {
 +			// The previous summary is passed to the model unchanged, lists included.
 +			expect(prompt).toContain(`<previous-summary>\n${previousSummary}\n</previous-summary>`);
 +			const instructions = prompt.slice(prompt.indexOf("</previous-summary>"));
 +			return instructions.split("\n").find((line) => line.includes("4000 characters")) ?? "";
-+		};
++		}
 +
-+		it("does not call a short summary with long lists over the limit", async () => {
++		const sizeParagraph = async (previousSummary: string, previousSummaryListChars?: number) =>
++			sizeParagraphOf(
++				await historyPrompt(LIMIT_TOKENS, previousSummary, undefined, previousSummaryListChars),
++				previousSummary,
++			);
++
++		/**
++		 * A session whose previous compaction has the given summary and details, with messages after
++		 * it. Returns what Pi prepares for the next compaction.
++		 */
++		function prepareAfterCompaction(summary: string, details: unknown, fromExtension = false) {
++			const sessionManager = SessionManager.inMemory();
++			const firstId = sessionManager.appendMessage({ role: "user", content: "old question", timestamp: 1 });
++			sessionManager.appendCompaction(summary, firstId, 1000, details, fromExtension);
++			sessionManager.appendMessage({ role: "user", content: "new question", timestamp: 2 });
++			sessionManager.appendMessage({ role: "user", content: "newer question", timestamp: 3 });
++			const prepared = prepareCompaction(sessionManager.getBranch(), {
++				enabled: true,
++				reserveTokens: 16384,
++				keepRecentTokens: 1,
++				summaryTokens: LIMIT_TOKENS,
++			});
++			if (!prepared) throw new Error("nothing to compact");
++			expect(prepared.previousSummary).toBe(summary);
++			return prepared;
++		}
++
++		/** The size paragraph of the request Pi makes for `prepared`. */
++		async function preparedSizeParagraph(prepared: CompactionPreparation): Promise<string> {
++			completeSimpleMock.mockClear();
++			await compact(prepared, createModel(), "test-key");
++			expect(completeSimpleMock).toHaveBeenCalledTimes(1);
++			return sizeParagraphOf(promptOf(0), prepared.previousSummary ?? "");
++		}
++
++		it("leaves out both lists of the previous compaction's details", async () => {
++			const lists = formatFileOperations(readFiles, modifiedFiles);
 +			expect(modelText).toHaveLength(300);
-+			expect(readFiles.length).toBeGreaterThan(4000);
-+			expect(modifiedFiles.length).toBeGreaterThan(4000);
++			expect(lists.length).toBeGreaterThan(8000);
 +
-+			const paragraph = await sizeParagraph(`${modelText}${readFiles}${modifiedFiles}`);
++			const prepared = prepareAfterCompaction(`${modelText}${lists}`, { readFiles, modifiedFiles });
 +
++			expect(prepared.previousSummaryListChars).toBe(lists.length);
++			// The lists alone exceed the limit; the model's text does not.
++			const paragraph = await preparedSizeParagraph(prepared);
 +			expect(paragraph).toContain(`The previous summary has 300 characters, ${NOT_COUNTED} Spend the room`);
 +			expect(paragraph).not.toContain("over the limit");
 +		});
 +
-+		it.each([
-+			["a read-files block", readFiles],
-+			["a modified-files block", modifiedFiles],
-+		])("leaves out %s alone", async (_label, block) => {
-+			const paragraph = await sizeParagraph(`${modelText}${block}`);
++		// The details as stored, and the lists Pi appended for them (a missing or non-array list is empty).
++		it.each<[string, unknown, string]>([
++			["read files", { readFiles, modifiedFiles: [] }, formatFileOperations(readFiles, [])],
++			["modified files", { readFiles: [], modifiedFiles }, formatFileOperations([], modifiedFiles)],
++			["read files, the other list missing from the details", { readFiles }, formatFileOperations(readFiles, [])],
++			[
++				"modified files, the other list not an array",
++				{ readFiles: "none", modifiedFiles },
++				formatFileOperations([], modifiedFiles),
++			],
++		])("leaves out a single list (%s)", async (_label, details, lists) => {
++			const prepared = prepareAfterCompaction(`${modelText}${lists}`, details);
 +
-+			expect(paragraph).toContain(`The previous summary has 300 characters, ${NOT_COUNTED}`);
-+			expect(paragraph).not.toContain("over the limit");
-+		});
-+
-+		it("says that the model's text is over the limit in a sentence of its own", async () => {
-+			const longText = `## Goal\n${"g".repeat(4993)}`;
-+			const paragraph = await sizeParagraph(`${longText}${readFiles}${modifiedFiles}`);
-+
-+			expect(paragraph).toContain(
-+				`The previous summary has 5001 characters, ${NOT_COUNTED} That is over the limit: shorten it while updating. Spend the room`,
++			expect(prepared.previousSummaryListChars).toBe(lists.length);
++			expect(await preparedSizeParagraph(prepared)).toContain(
++				`The previous summary has 300 characters, ${NOT_COUNTED}`,
 +			);
 +		});
 +
-+		it("keeps the sentence as before for a summary without lists", async () => {
-+			const paragraph = await sizeParagraph(modelText);
++		it.each([
++			["empty lists", { readFiles: [], modifiedFiles: [] }],
++			["no details", undefined],
++		])("counts the whole summary of a compaction without lists (%s)", async (_label, details) => {
++			const prepared = prepareAfterCompaction(modelText, details);
 +
++			expect(prepared).not.toHaveProperty("previousSummaryListChars");
++			const paragraph = await preparedSizeParagraph(prepared);
 +			expect(paragraph).toContain("The previous summary has 300 characters. Spend the room");
 +			expect(paragraph).not.toContain("not counting");
-+			expect(await sizeParagraph(`## Goal\n${"g".repeat(4993)}`)).toContain(
++		});
++
++		it("counts the whole summary an extension wrote, whatever its end looks like", async () => {
++			const lists = formatFileOperations(readFiles, modifiedFiles);
++			const summary = `${modelText}${lists}`;
++
++			const prepared = prepareAfterCompaction(summary, { readFiles, modifiedFiles }, true);
++
++			expect(prepared).not.toHaveProperty("previousSummaryListChars");
++			const paragraph = await preparedSizeParagraph(prepared);
++			expect(paragraph).toContain(`The previous summary has ${summary.length} characters, which is over the limit`);
++			expect(paragraph).not.toContain("not counting");
++		});
++
++		it("counts lists the model copied into its own text before the lists Pi appended", async () => {
++			const lists = formatFileOperations(readFiles, modifiedFiles);
++			const copied = `${modelText}${lists}\n\n## Next Steps\n1. continue`;
++
++			const prepared = prepareAfterCompaction(`${copied}${lists}`, { readFiles, modifiedFiles });
++
++			expect(prepared.previousSummaryListChars).toBe(lists.length);
++			expect(await preparedSizeParagraph(prepared)).toContain(
++				`The previous summary has ${copied.length} characters, ${NOT_COUNTED} That is over the limit: shorten it while updating. Spend the room`,
++			);
++		});
++
++		it.each([
++			["other files than the summary's end", { readFiles: ["/repo/other.ts"], modifiedFiles }],
++			["a list the summary's end lacks", { readFiles, modifiedFiles: [...modifiedFiles, "/repo/more.ts"] }],
++		])("counts the whole summary when the details do not match its end (%s)", async (_label, details) => {
++			const summary = `${modelText}${formatFileOperations(readFiles, modifiedFiles)}`;
++
++			const prepared = prepareAfterCompaction(summary, details);
++
++			expect(prepared).not.toHaveProperty("previousSummaryListChars");
++			const paragraph = await preparedSizeParagraph(prepared);
++			expect(paragraph).toContain(`The previous summary has ${summary.length} characters, which is over the limit`);
++			expect(paragraph).not.toContain("not counting");
++		});
++
++		it("counts the whole summary when text follows the lists", async () => {
++			const lists = formatFileOperations(readFiles, modifiedFiles);
++
++			const prepared = prepareAfterCompaction(`${modelText}${lists}\n`, { readFiles, modifiedFiles });
++
++			expect(prepared).not.toHaveProperty("previousSummaryListChars");
++		});
++
++		it("takes the number from the caller of generateSummaryWithUsage and counts everything without one", async () => {
++			const lists = formatFileOperations(readFiles, modifiedFiles);
++			const summary = `${modelText}${lists}`;
++
++			// Without the number the lists are not recognised by their shape.
++			expect(await sizeParagraph(summary)).toContain(
++				`The previous summary has ${summary.length} characters, which is over the limit: shorten it while updating. Spend the room`,
++			);
++			expect(await sizeParagraph(summary, 0)).toContain(`The previous summary has ${summary.length} characters,`);
++			expect(await sizeParagraph(summary, lists.length)).toContain(
++				`The previous summary has 300 characters, ${NOT_COUNTED} Spend the room`,
++			);
++		});
++
++		it("says that the model's text is over the limit in a sentence of its own", async () => {
++			const lists = formatFileOperations(readFiles, modifiedFiles);
++
++			expect(await sizeParagraph(`${longText}${lists}`, lists.length)).toContain(
++				`The previous summary has 5001 characters, ${NOT_COUNTED} That is over the limit: shorten it while updating. Spend the room`,
++			);
++			expect(await sizeParagraph(longText)).toContain(
 +				"The previous summary has 5001 characters, which is over the limit: shorten it while updating. Spend the room",
 +			);
 +		});
 +
-+		it("counts a read-files block in the middle of the text", async () => {
-+			const previousSummary = `${modelText}${readFiles}\n\n## Next Steps\n1. continue`;
-+			const paragraph = await sizeParagraph(previousSummary);
++		it("tells the model not to copy the lists when the previous summary contains any", async () => {
++			const lists = formatFileOperations(readFiles, modifiedFiles);
 +
-+			expect(paragraph).toContain(
-+				`The previous summary has ${previousSummary.length} characters, which is over the limit`,
-+			);
-+			expect(paragraph).not.toContain("not counting");
-+		});
-+
-+		it("counts the model's own block before the lists Pi appended", async () => {
-+			const withOwnBlock = `${modelText}${readFiles}\n\n## Next Steps\n1. continue`;
-+			const paragraph = await sizeParagraph(`${withOwnBlock}${readFiles}${modifiedFiles}`);
-+
-+			expect(paragraph).toContain(
-+				`The previous summary has ${withOwnBlock.length} characters, ${NOT_COUNTED} That is over`,
-+			);
-+		});
-+
-+		it("strips only the exact trailing form", async () => {
-+			// Text after the closing tag, the lists in the other order, and a block that is not closed.
-+			for (const previousSummary of [
-+				`${modelText}${readFiles}\n`,
-+				`${modelText}${modifiedFiles}${readFiles}`,
-+				`${modelText}\n\n<read-files>\n/repo/a.ts`,
-+			]) {
-+				const paragraph = await sizeParagraph(previousSummary);
-+				const counted = previousSummary.endsWith("</read-files>")
-+					? previousSummary.length - readFiles.length
-+					: previousSummary.length;
-+				expect(paragraph).toContain(`The previous summary has ${counted} characters`);
++			for (const [previousSummary, listChars] of [
++				[`${modelText}${lists}`, lists.length],
++				[`${modelText}${formatFileOperations(readFiles, [])}`, undefined],
++				[`${modelText}${formatFileOperations([], modifiedFiles)}`, undefined],
++				// A copy in the middle of the model's own text.
++				[`${modelText}\n\n<read-files>\n/repo/a.ts\n</read-files>\n\n## Next Steps\n1. continue`, undefined],
++			] as const) {
++				const paragraph = await sizeParagraph(previousSummary, listChars);
++				expect(paragraph.endsWith(`instead of dropping it. ${DO_NOT_COPY}`)).toBe(true);
 +			}
++		});
++
++		it("does not mention the lists when the previous summary has neither tag", async () => {
++			const paragraph = await sizeParagraph(modelText);
++
++			expect(paragraph.endsWith("instead of dropping it.")).toBe(true);
++			expect(paragraph).not.toContain("Do not copy");
++		});
++
++		it("does not mention the lists without a limit", async () => {
++			const previousSummary = `${modelText}${formatFileOperations(readFiles, modifiedFiles)}`;
++
++			for (const summaryTokens of [undefined, 0]) {
++				const prompt = await historyPrompt(summaryTokens, previousSummary, undefined, 100);
++				expect(prompt).not.toContain("Do not copy");
++				expect(prompt).not.toContain("not counting");
++				expect(prompt).toBe(await historyPrompt(undefined, previousSummary));
++			}
++		});
++
++		it("passes the number on for the history summary of a split turn", async () => {
++			const lists = formatFileOperations(readFiles, modifiedFiles);
++			const previousSummary = `${modelText}${lists}`;
++
++			await compact(
++				preparation(
++					{ ...baseSettings, summaryTokens: LIMIT_TOKENS },
++					{
++						isSplitTurn: true,
++						turnPrefixMessages: messages,
++						previousSummary,
++						previousSummaryListChars: lists.length,
++					},
++				),
++				createModel(),
++				"test-key",
++			);
++
++			expect(completeSimpleMock).toHaveBeenCalledTimes(2);
++			expect(sizeParagraphOf(promptOf(0), previousSummary)).toContain(
++				`The previous summary has 300 characters, ${NOT_COUNTED}`,
++			);
 +		});
 +	});
 +
@@ -3094,10 +3356,10 @@ index 0000000..a8ef269
 +});
 diff --git a/packages/coding-agent/test/compaction-bounds-settings.test.ts b/packages/coding-agent/test/compaction-bounds-settings.test.ts
 new file mode 100644
-index 0000000..946b2cc
+index 0000000..bc742ee
 --- /dev/null
 +++ b/packages/coding-agent/test/compaction-bounds-settings.test.ts
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,153 @@
 +import { describe, expect, it } from "vitest";
 +import { applyCompactionSettingsOverride, getCompactionSettingsOverrideError } from "../src/core/compaction/index.ts";
 +import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
@@ -3185,6 +3447,19 @@ index 0000000..946b2cc
 +			);
 +		},
 +	);
++});
++
++describe("package exports for compaction extensions", () => {
++	it("exports formatFileOperations and SummarizationError", async () => {
++		const compaction = await import("../src/core/compaction/index.ts");
++		const api = await import("../src/index.ts");
++
++		expect(api.formatFileOperations).toBe(compaction.formatFileOperations);
++		expect(api.formatFileOperations(["/a"], ["/b"])).toBe(
++			"\n\n<read-files>\n/a\n</read-files>\n\n<modified-files>\n/b\n</modified-files>",
++		);
++		expect(api.SummarizationError).toBe(compaction.SummarizationError);
++	});
 +});
 +
 +describe("compaction settings overrides", () => {
