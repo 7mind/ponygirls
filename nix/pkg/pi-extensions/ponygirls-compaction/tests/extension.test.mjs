@@ -182,6 +182,41 @@ test("a success leaves one record that names Pi's entry and holds sizes, not tex
   assert.equal(JSON.stringify(f.records()).includes("mmmm"), false, "no summary text");
 });
 
+test("a success is recorded for the newest compaction entry of the branch, not for the event's entry when an older one has the same summary", (t) => {
+  const f = fixture(t); f.emit("session_start");
+  const { summary, details } = summaryWith(400, 0);
+  const first = f.manager.appendCompaction(summary, "kept", 22040, details, false, usage({ tokensIn: 122000, output: 500, cost: 1 }));
+  const second = f.manager.appendCompaction(summary, "kept", 13040, details, false, usage({ tokensIn: 113000, output: 400, cost: 0.5 }));
+  f.before("manual", { tokensBefore: 13040 }); f.advance(7000);
+  // As Pi does: the event carries the first entry whose summary equals the new one.
+  f.emit("session_compact", { compactionEntry: f.manager.getEntry(first), fromExtension: false, reason: "manual", willRetry: false, lengthRetries: 0 });
+  const [record] = f.records();
+  assert.deepEqual([record.compactionEntryId, record.tokensBefore, record.usage.output, record.usage.cost, record.endedAt - record.startedAt], [second, 13040, 400, 0.5, 7000]);
+  assert.equal(f.notifications.some((item) => item.level === "error"), false);
+});
+
+test("a success event whose entry is not what the branch holds newest is not guessed at: a warning and no record", async (t) => {
+  const f = fixture(t); f.emit("session_start");
+  const stranger = { type: "compaction", id: "stranger", parentId: null, timestamp: new Date(f.now()).toISOString(), summary: "another summary", firstKeptEntryId: "kept", tokensBefore: 5 };
+  // No compaction entry on the branch at all.
+  f.before("threshold"); f.emit("session_compact", { compactionEntry: stranger, fromExtension: false, reason: "threshold", willRetry: false, lengthRetries: 0 });
+  assert.deepEqual(f.records(), []);
+  assert.deepEqual(f.notifications.at(-1), { level: "error",
+    message: "Compaction: attempt not recorded: the compaction entry of the success event (stranger) is not the newest on the branch (none) and their summaries differ" });
+  // A newest entry with another summary text.
+  const { summary, details } = summaryWith(400, 0);
+  const newest = f.manager.appendCompaction(summary, "kept", 13040, details, false, usage({ tokensIn: 113000, output: 400, cost: 0.5 }));
+  f.before("threshold", { tokensBefore: 13040 }); f.emit("session_compact", { compactionEntry: stranger, fromExtension: false, reason: "threshold", willRetry: false, lengthRetries: 0 });
+  assert.deepEqual(f.records(), []);
+  assert.equal(f.notifications.at(-1).message, `Compaction: attempt not recorded: the compaction entry of the success event (stranger) is not the newest on the branch (${newest}) and their summaries differ`);
+  // The beginning is used up: a later failure with no beginning of its own stays no attempt.
+  f.fail("threshold", { errorMessage: "Auto-compaction failed: x", stopReason: "error" });
+  assert.deepEqual(f.records(), []);
+  assert.equal(f.badge(), null);
+  await f.command("");
+  assert.match(f.notifications.at(-1).message, /^Last: 113k in → 400 out · \$0\.50 · trigger and duration not recorded$/m, "the compaction is still shown, from Pi's entry");
+});
+
 test("the summary's thinking level in force is the one of the settings, else the session's", (t) => {
   const f = fixture(t); f.emit("session_start");
   f.before("threshold", { settings: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000, thinkingLevel: "low" } }); f.succeed("threshold", 10, 0);

@@ -153,6 +153,15 @@ export function summarySizes(entry: { summary: string; details?: unknown; fromHo
   return { modelChars: entry.summary.length, listChars: 0 };
 }
 
+/** The compaction entry closest to the end of a branch: the one Pi just saved when a success is announced. */
+export function newestCompactionEntry(branch: readonly SessionEntry[]): Extract<SessionEntry, { type: "compaction" }> | null {
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index];
+    if (entry.type === "compaction") return entry;
+  }
+  return null;
+}
+
 export function cutErrorText(message: string): string {
   return message.length <= ERROR_TEXT_LIMIT ? message : `${message.slice(0, ERROR_TEXT_LIMIT - 1)}…`;
 }
