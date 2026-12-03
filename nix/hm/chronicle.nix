@@ -56,7 +56,7 @@ in
     tokenFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "Runtime MCP/CLI agent bearer token file (Read scope), never token contents. CLI fallback yields to explicit --token-file or runtime CHRONICLE_TOKEN/CHRONICLE_TOKEN_FILE. chronicle-run and yolo refuse a token file that resolves into the Nix store. Also the compatibility default for collector.tokenFile.";
+      description = "Runtime MCP/CLI agent bearer token file (Read scope), never token contents. CLI fallback yields to explicit --token-file or runtime CHRONICLE_TOKEN/CHRONICLE_TOKEN_FILE. Pi's MCP Authorization header reads it at connect time when neither runtime CHRONICLE_TOKEN nor CHRONICLE_TOKEN_FILE is nonempty; Claude Code and Codex take CHRONICLE_TOKEN from their environment (chronicle-run, yolo). chronicle-run, the Pi MCP Authorization header and yolo refuse a token file that resolves into the Nix store. Also the compatibility default for collector.tokenFile.";
     };
     collector = {
       enable = lib.mkEnableOption "the Chronicle user collector; opt in only after reviewing roots, exclusions and model destinations";
@@ -165,8 +165,18 @@ in
         bearer_token_env_var = "CHRONICLE_TOKEN";
       };
       smind.hm.dev.llm.yolo.validatedSessionVariables.CHRONICLE_TOKEN = if cfg.tokenFile == null then "" else toString cfg.tokenFile;
-      # The line Pi lists the server by, in the place of the first line of the server's `instructions`.
-      smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.description = lib.removeSuffix "\n" (builtins.readFile ./chronicle/listing.txt);
+      smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkMerge [
+        # The line Pi lists the server by, in the place of the first line of the server's `instructions`.
+        { chronicle.description = lib.removeSuffix "\n" (builtins.readFile ./chronicle/listing.txt); }
+        # Pi expands `Bearer ${CHRONICLE_TOKEN}` from its process environment, which a bare launch (outside yolo
+        # and chronicle-run) does not carry. A Pi `!command` header is resolved at connect time through the
+        # runtime-token transport, as Haystack's is: a runtime CHRONICLE_TOKEN still wins, the configured file
+        # is the fallback, and only its path enters the store.
+        (lib.mkIf (cfg.tokenFile != null) {
+          chronicle.headers.Authorization =
+            "!printf 'Bearer %s' \"$(${runtimeToken} CHRONICLE_TOKEN ${lib.escapeShellArg (toString cfg.tokenFile)})\"";
+        })
+      ];
       smind.hm.dev.llm.assetBundles = [
         {
           skills.recall-sessions = builtins.readFile ./chronicle/skills/recall-sessions.md;
