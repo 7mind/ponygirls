@@ -20,6 +20,8 @@ test('BA specified: curated synthetic requests match the current eight tool sche
       if (name === 'sessionId' || name === 'generationId') assert.match(String(value), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/);
     }
     assert.ok(!('generationId' in args) || 'revision' in args);
+    // A tool that reads one session takes its Chronicle id or its producer's id: an example names it by exactly one.
+    if ('producerSessionId' in tool.inputSchema.properties) assert.ok(('sessionId' in args) !== ('producerSessionId' in args), `${tool.name} names its session once`);
     assert.deepEqual(JSON.parse(JSON.stringify(request)), request);
   }
 });

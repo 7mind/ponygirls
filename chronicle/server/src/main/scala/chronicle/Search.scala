@@ -26,6 +26,15 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *    a whole come before it where they apply, on every backend: [[facets]]' `unavailable` while a publication of the
   *    corpus is not in the current passage format, and a semantic or hybrid [[search]]'s `unauthorized` and
   *    `unavailable`. [[tags]] refuses a malformed filter first.
+  *  - '''Scope.''' A [[SessionScope]] confines a read to the sessions it names, as a filter does and together with
+  *    every filter: before ranking, counting and limits, the candidate bound of a leg included. An id of `sessionIds`
+  *    names the session of that id; an id of `producerSessionIds` names the sessions whose source carries it as its
+  *    `producerSessionId`, the reader's own or, when the reader owns none, the ones shared with the reader
+  *    ([[SessionScopePolicy.named]]); the names are taken among the sessions the reader may read, published or not, in
+  *    the read's one state. An id that names nothing and an id of a session the reader may not read are the same: they
+  *    add no session, and a scope that names no session of the corpus leaves an empty corpus, which every read answers
+  *    as it answers any empty corpus. [[SessionScopePolicy.validate]] refuses a malformed scope as `invalid` where the
+  *    filter is validated. A scope without an id is no scope.
   *  - '''Times.''' A start and a bound are compared as the microseconds [[SearchPolicy.microsecond]] gives each text:
   *    what PostgreSQL's `timestamptz` makes of it, which is the nearest microsecond except at half a microsecond, where
   *    it is not the decimal rounding. The texts that rule places are its ''domain'', [[SearchPolicy.places]]: an
@@ -63,6 +72,9 @@ trait SearchIndex {
     *    fails `unavailable` and returns no partial window. These modes also fail `unauthorized` for a reader that is not
     *    an enabled user and `unavailable` while a session of the corpus is published under, or its owner targets, a
     *    profile of another or an unknown embedding space.
+    *  - '''Under a scope''' a semantic leg is complete, whatever the corpus outside the scope holds: its window is the
+    *    nearest pieces of the scope's sessions, each compared exactly, and no read is refused for a leg that could
+    *    not reach them. The refusals of the reader and of the corpus as a whole stay as they are.
     *  - '''A hit''' is the session as its published view shows it (`session.view` is that view: pass it to the session
     *    reads) with the one piece that represents it, the best scored of its pieces in the window, and that score.
     *  - '''Order.''' Hits are ordered by score descending, hits of equal score by session id ascending (as unsigned
@@ -78,18 +90,20 @@ trait SearchIndex {
     * "revision","indexed","metadata","source","completion","redacted"}` of its description and, when the page has a
     * hit, the rows `{"id","value"}` of the pieces, each the stored chunk. Before these a semantic or hybrid search may
     * charge what its backend selects to admit the leg (PostgreSQL: the row of the reader's target profile). */
-  def search(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult
-  final def search(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult = search(reader,q,vector,ReadBudget.unrestricted)
-  /** The values of the corpus `f` leaves, in three fields: the projects and the branches of the sessions' metadata (a
+  def search(reader: String,q: SearchQuery,scope: SessionScope,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult
+  final def search(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = search(reader,q,SessionScope.none,vector,readBudget)
+  final def search(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult = search(reader,q,SessionScope.none,vector,ReadBudget.unrestricted)
+  /** The values of the corpus `f` and `scope` leave, in three fields: the projects and the branches of the sessions' metadata (a
     * session without one counts nowhere) and the sessions' tags. A value's count is the number of distinct sessions
     * that have it, however many of a session's pieces carry a tag. Each field lists its [[SearchPolicy.facetValuesPerField]]
     * values of the highest counts, ordered by count descending and, of equal count, by value by code point
     * ([[SearchPolicy.facetOrder]]). Fails `unavailable` while a publication of the reader's corpus is not in the current
     * passage format. Charges, in one charge: the rows `{"kind","ordinal","value","n"}` of the values returned (`kind` 0
     * for a project, 1 for a branch, 2 for a tag; `ordinal` the value's place in its field from 1; `n` the count). */
-  def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult
-  final def facets(reader: String,f: SearchFilter): FacetsResult = facets(reader,f,ReadBudget.unrestricted)
-  /** A page of the tag catalog: the tags of the corpus `q.filter` leaves that match `q.query`
+  def facets(reader: String,f: SearchFilter,scope: SessionScope,readBudget: ReadBudget): FacetsResult
+  final def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult = facets(reader,f,SessionScope.none,readBudget)
+  final def facets(reader: String,f: SearchFilter): FacetsResult = facets(reader,f,SessionScope.none,ReadBudget.unrestricted)
+  /** A page of the tag catalog: the tags of the corpus `q.filter` and `q.scope` leave that match `q.query`
     * ([[TagSearchPolicy.matches]]: the fold of the query occurs in the fold of the tag; the empty query matches every
     * tag), each as it is stored (tags that differ only in case are two entries) with the count of distinct sessions
     * that have it. Tags are ordered by code point ([[TagSearchPolicy.order]]); the page is the first `q.limit` of them
@@ -201,6 +215,21 @@ object SearchPolicy {
     CandidateSql.configureStatements.foreach(Sql.exec(c,_))
   }
 }
+/** The sessions that carry a producer's session id, on PostgreSQL: one statement for [[SessionScope]]'s resolution
+  * ([[PostgresSearch]]) and for the lookup of a read by that id ([[PostgresArchiveIndex.producerSessions]]). */
+private[chronicle] object ProducerSessionRows {
+  /** By each of `ids` that a source carries, the sessions `reader` may read whose source carries it (`visible`: the
+    * archive's predicate of visibility over `ch_sources s`, with its three arguments), each as its head revision
+    * describes it. The identity of a source is the same in every revision; the head's row is read. No index holds the
+    * id: the statement reads the sources and, of each session the reader may read, the head's row of
+    * `ch_revision_info`, so its cost is that of the reader's sessions and the same whether or not a session the reader
+    * may not read carries an id (docs/drafts/20261202-1955-chronicle-session-scoped-search.md, 5.3, has the measure
+    * and the index that would replace the scan). */
+  def carrying(c: Connection,visible: String,reader: String,ids: List[String]): Map[String,List[ProducerSession]] = if(ids.isEmpty) Map.empty else
+    Sql.rows(c,s"SELECT i.source->>'producerSessionId' AS producer,s.id,s.owner,i.source->>'subagentId' AS subagent FROM ch_revision_info i JOIN ch_sources s ON s.id=i.session_id AND s.revision=i.revision WHERE i.source->>'producerSessionId'=ANY(ARRAY(SELECT jsonb_array_elements_text(?::jsonb))) AND $visible",
+      io.circe.Json.arr(ids.map(io.circe.Json.fromString)*).noSpaces,reader,reader,reader)(r => r.getString("producer") -> ProducerSession(r.getObject("id",classOf[UUID]),r.getString("owner"),Option(r.getString("subagent"))))
+      .groupMap(_._1)(_._2)
+}
 /** `ann`: the statement holds a semantic leg (CTE `ann`) whose rows the page reports. */
 private[chronicle] final case class SearchStatement(sql: String,args: List[Sql.Param],ann: Boolean=false)
 /** [[SearchIndex]] on PostgreSQL.
@@ -241,13 +270,30 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     f.tags.foreach { s => b += s"((r.metadata->'tags') @> ?::jsonb OR EXISTS(SELECT 1 FROM $generated tagged.tag=?))"; val tag=io.circe.Json.arr(io.circe.Json.fromString(s)).noSpaces; p += tag; p += s }
     (b.result().map(" AND "+_).mkString,p.result())
   }
-  private def facetCorpus(reader: String,f: SearchFilter): SearchStatement = {
-    val (fs,p)=filter(f,Some("g"))
-    SearchStatement(s"WITH corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${archive.indexVisible}$fs)",List(reader,reader,reader)++p)
+  /** The sessions a scope names, as the statements of one read take them: the ids of the sessions the reader may read
+    * that the scope names, resolved in the read's state before any of its statements ranks, counts or limits, as one
+    * `uuid[]` literal in the order of the ids' texts. None: no scope, and no statement of the read differs from a read
+    * without one. An id that names nothing and an id of a session the reader may not read leave the same literal, so the
+    * same statements run for both. `sessionIds` cost one lookup of `ch_sources` by its key each; `producerSessionIds`
+    * one statement over the reader's sessions ([[ProducerSessionRows]]). */
+  private def scoped(c: Connection,reader: String,scope: SessionScope): Option[String] = Option.when(!scope.isEmpty) {
+    val byId=if(scope.sessionIds.isEmpty) Nil else
+      Sql.rows(c,s"SELECT s.id FROM ch_sources s WHERE s.id=ANY(?::uuid[]) AND ${archive.visible}",scope.sessionIds.distinct.mkString("{",",","}"),reader,reader,reader)(_.getObject(1,classOf[UUID]))
+    val byProducer=ProducerSessionRows.carrying(c,archive.visible,reader,scope.producerSessionIds.distinct).values.flatMap(SessionScopePolicy.named(reader,_)).map(_.id)
+    (byId++byProducer).map(_.toString).distinct.sorted.mkString("{",",","}")
+  }
+  /** The predicate of a scope on `column`, a session's id, and its argument (none without a scope). */
+  private def within(column: String,scope: Option[String]): (String,List[Sql.Param]) = scope.fold(("",List.empty[Sql.Param]))(ids => (s" AND $column=ANY(?::uuid[])",List(ids)))
+  private def facetCorpus(reader: String,f: SearchFilter,scope: Option[String]): SearchStatement = {
+    val (fs,p)=filter(f,Some("g")); val (in,ids)=within("s.id",scope)
+    SearchStatement(s"WITH corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${archive.indexVisible}$fs$in)",List(reader,reader,reader)++p++ids)
   }
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchStatement = statement(reader,q,vector,LegPass.Index)
-  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass): SearchStatement = {
-    val (fs,fp)=filter(q.filter,None)
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass): SearchStatement = statement(reader,q,vector,pass,None)
+  /** `scope`: the sessions the read is confined to ([[scoped]]). The predicate stands on the piece's own `session_id`,
+    * beside the authorization of the piece's session, so that a plan reaches a scope's pieces through their index. */
+  private def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String]): SearchStatement = {
+    val (fs,fp)=filter(q.filter,None); val (in,ids)=within("ch.session_id",scope)
     // OFFSET 0 keeps the live authorization check inside the ordered index scan, before its limit: the row is a piece of
     // the published generation, whose revision's metadata the filters read.
     val authorized=s"(SELECT true FROM ch_sources s CROSS JOIN LATERAL(${GenerationRows.publishedInfo("s.id","s.published","ch")}) r WHERE s.id=ch.session_id AND ${archive.indexVisible}$fs OFFSET 0)"
@@ -256,20 +302,20 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     val lexicalArgs: List[Sql.Param]=(if(q.query.nonEmpty) List(q.query) else Nil)++acl
     val fields="ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,ch.document,ch.embedding"
     if(q.mode==SearchMode.Lexical) {
-      SearchStatement(s"WITH candidates AS(SELECT $fields,ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) AS lex FROM ch_search_chunks ch WHERE $lexicalPredicate$authorized),scored AS(SELECT *,lex AS score FROM candidates),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,${SearchPolicy.tieBreakSql("")})",List(q.query)++lexicalArgs)
+      SearchStatement(s"WITH candidates AS(SELECT $fields,ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) AS lex FROM ch_search_chunks ch WHERE $lexicalPredicate$authorized$in),scored AS(SELECT *,lex AS score FROM candidates),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,${SearchPolicy.tieBreakSql("")})",List(q.query)++lexicalArgs++ids)
     } else {
       val dimensions=SearchPolicy.dimensions(config)
       val queryVector=SearchPolicy.vector(vector.getOrElse(throw DomainError("unavailable","query embedding unavailable")),config)
       val (ann,annArgs)=pass match {
         case LegPass.Index =>
-          (s"ann AS MATERIALIZED(SELECT $fields FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg})",
-            List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++acl++List(queryVector))
+          (s"ann AS MATERIALIZED(SELECT $fields FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg})",
+            List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++acl++ids++List(queryVector))
         case LegPass.Exact =>
-          (s"ann AS MATERIALIZED(SELECT $fields FROM ${visibleChunks(fs)} AND vector_dims(ch.embedding)=$dimensions ORDER BY ch.embedding <=> ?::vector,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})",
-            acl++List(EmbeddingSpaceDescriptor.from(config.embedding).id,queryVector))
+          (s"ann AS MATERIALIZED(SELECT $fields FROM ${visibleChunks(fs)} AND vector_dims(ch.embedding)=$dimensions$in ORDER BY ch.embedding <=> ?::vector,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})",
+            acl++List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++ids++List(queryVector))
       }
       val (legs,legArgs)=if(q.mode==SearchMode.Hybrid && q.query.nonEmpty) {
-        (s",lexical AS MATERIALIZED(SELECT $fields FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $lexicalPredicate$authorized ORDER BY ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List(EmbeddingSpaceDescriptor.from(config.embedding).id)++lexicalArgs++List(q.query))
+        (s",lexical AS MATERIALIZED(SELECT $fields FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $lexicalPredicate$authorized$in ORDER BY ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++lexicalArgs++ids++List(q.query))
       } else (",candidates AS(SELECT * FROM ann)",Nil)
       // Shared executable reranking retains the exact original-vector/RRF/entity algorithm.
       val mode=if(q.mode==SearchMode.Semantic) RetrievalMode.Semantic else RetrievalMode.Hybrid
@@ -306,11 +352,11 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     // page's hits read it, not every ranked session.
     SearchStatement(plan.sql+s",result_sessions AS MATERIALIZED(SELECT id,session_id,score FROM sessions) SELECT counted.total,${annRows}page.id,page.generation,page.session_id,page.revision,page.score FROM (SELECT count(*) AS total FROM result_sessions) counted LEFT JOIN LATERAL(SELECT hit.id,hs.published AS generation,hit.session_id,hp.revision,hit.score FROM (SELECT * FROM result_sessions ORDER BY score DESC,session_id LIMIT ? OFFSET ?) hit JOIN ch_sources hs ON hs.id=hit.session_id JOIN ch_generations hp ON hp.id=hs.published) page ON true ORDER BY page.score DESC,page.session_id",plan.args++List(q.limit,q.offset),plan.ann)
   }
-  def search(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = run(reader,q,vector,false,ReadMaterialization(readBudget))
+  def search(reader: String,q: SearchQuery,scope: SessionScope,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = run(reader,q,scope,vector,false,ReadMaterialization(readBudget))
   /** The exact search of this adapter, kept for its own suites as the oracle of the candidate window: every piece of the
     * corpus ranked, no window. No port and no caller in the server has it. */
   def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult = searchLegacy(reader,q,vector,ReadBudget.unrestricted)
-  def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = run(reader,q,vector,true,ReadMaterialization(readBudget))
+  def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = run(reader,q,SessionScope.none,vector,true,ReadMaterialization(readBudget))
   private final case class Reference(id: UUID,sessionId: UUID,view: ContentView,score: Double)
   private def referenceBytes(total: Int,reference: Option[Reference]): Long = JsonUtf8Size(io.circe.Json.obj(
     "total"->io.circe.Json.fromInt(total),"id"->reference.map(r => io.circe.Json.fromString(r.id.toString)).getOrElse(io.circe.Json.Null),
@@ -318,16 +364,19 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     "session_id"->reference.map(r => io.circe.Json.fromString(r.sessionId.toString)).getOrElse(io.circe.Json.Null),
     "revision"->reference.map(r => io.circe.Json.fromInt(r.view.revision)).getOrElse(io.circe.Json.Null),
     "score"->reference.map(r => io.circe.Json.fromDoubleOrNull(r.score)).getOrElse(io.circe.Json.Null)))
-  private def run(reader: String,q: SearchQuery,vector: Option[List[Double]],legacy: Boolean,materialization: ReadMaterialization): SearchResult = IndexedRead.transaction(db) { c =>
+  private def run(reader: String,q: SearchQuery,scope: SessionScope,vector: Option[List[Double]],legacy: Boolean,materialization: ReadMaterialization): SearchResult = IndexedRead.transaction(db) { c =>
     materialization.begin(c)
     SearchPolicy.validateQuery(q,legacy)
     if(q.mode!=SearchMode.Lexical) {
       IndexProfiles.semantic(c,reader,archive,EmbeddingSpaceDescriptor.from(config.embedding),materialization)
       SemanticLeg.configure(c,budget)
     }
+    // A malformed scope or filter is refused before the store is asked for the scope's sessions.
+    if(!scope.isEmpty) { SessionScopePolicy.validate(scope); SearchPolicy.validate(q.filter) }
+    val within=scoped(c,reader,scope)
     val semanticLeg= !legacy && q.mode!=SearchMode.Lexical
     def execute(pass: LegPass): List[(Int,Option[Reference],Long)] = {
-      val page=pageStatement(if(legacy) legacyStatement(reader,q,vector) else statement(reader,q,vector,pass),q)
+      val page=pageStatement(if(legacy) legacyStatement(reader,q,vector) else statement(reader,q,vector,pass,within),q)
       Sql.rows(c,page.sql,page.args*) { r =>
         // A null session ID is the LEFT JOIN padding row for an empty page, not a nullable hit.
         val reference=Option(r.getObject("session_id",classOf[UUID])).map { id =>
@@ -336,7 +385,9 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
         (r.getInt("total"),reference,if(semanticLeg) r.getLong("ann_rows") else 0L)
       }
     }
-    val rows=if(!semanticLeg) execute(LegPass.Index).map((total,reference,_) => (total,reference)) else
+    // Under a scope the leg ranks the scope's pieces exactly: complete, whatever the vector index could reach.
+    val rows=if(!semanticLeg) execute(LegPass.Index).map((total,reference,_) => (total,reference))
+      else if(within.isDefined) SemanticLeg.scoped(execute(LegPass.Exact)).map((total,reference,_) => (total,reference)) else
       SemanticLeg.complete(c,budget,List(()))(passes => execute(passes.getOrElse((),LegPass.Index)))(rows => Map(() -> rows.head._3))(_ => visibleCount(c,reader,q))
         .map((total,reference,_) => (total,reference))
     materialization.admit(ReadSources.sum(rows.map((total,reference) => referenceBytes(total,reference))))
@@ -353,11 +404,12 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     val exact=legacy || q.mode==SearchMode.Lexical
     SearchResult(hits,rows.head._1,if(exact) SearchCountScope.ExactMatches else SearchCountScope.CandidateWindow,if(exact) None else Some(SearchPolicy.rankingLimit(q.mode)))
   }
-  def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult = IndexedRead.transaction(db) { c =>
+  def facets(reader: String,f: SearchFilter,scope: SessionScope,readBudget: ReadBudget): FacetsResult = IndexedRead.transaction(db) { c =>
     val materialization=ReadMaterialization(readBudget)
     materialization.begin(c)
     PassageStorage.requireCurrentPublications(c,archive.indexVisible,reader)
-    val source=facetCorpus(reader,f)
+    if(!scope.isEmpty) { SessionScopePolicy.validate(scope); SearchPolicy.validate(f) }
+    val source=facetCorpus(reader,f,scoped(c,reader,scope))
     val corpus=source.sql
     val args=source.args
     def field(key: String): String = s"SELECT metadata->>'$key' AS value,count(DISTINCT id) AS n FROM corpus WHERE metadata->>'$key' IS NOT NULL GROUP BY value ORDER BY n DESC,value LIMIT ${SearchPolicy.facetValuesPerField}"
@@ -377,18 +429,18 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     FacetsResult(values(0),values(1),values(2))
   }
   def tags(reader: String,q: TagSearchQuery,readBudget: ReadBudget): List[Facet] = {
-    TagSearchPolicy.validate(q)
-    val corpus=facetCorpus(reader,q.filter)
+    TagSearchPolicy.validate(q); SearchPolicy.validate(q.filter); SessionScopePolicy.validate(q.scope)
     val position=if(q.afterTag.nonEmpty) " AND tag COLLATE \"C\">? COLLATE \"C\"" else ""
-    val selection=corpus.sql+",tag_sessions AS (SELECT id,jsonb_array_elements_text(metadata->'tags') COLLATE \"C\" AS tag FROM corpus UNION "+
-      s"SELECT corpus.id,ch.tag COLLATE \"C\" FROM corpus CROSS JOIN LATERAL ${GenerationRows.tags("corpus.published","corpus.lineage","corpus.lineage_version")} ch) "+
-      "SELECT tag AS value,count(DISTINCT id) AS n FROM tag_sessions WHERE strpos(lower(tag COLLATE pg_unicode_fast),lower(? COLLATE pg_unicode_fast))>0"+position+
-      " GROUP BY tag ORDER BY tag COLLATE \"C\" LIMIT ?"
-    val args=corpus.args++List[Sql.Param](q.query)++q.afterTag.toList++List(q.limit)
     IndexedRead.transaction(db) { c =>
       val materialization=ReadMaterialization(readBudget)
       materialization.begin(c)
       PassageStorage.requireCurrentPublications(c,archive.indexVisible,reader)
+      val corpus=facetCorpus(reader,q.filter,scoped(c,reader,q.scope))
+      val selection=corpus.sql+",tag_sessions AS (SELECT id,jsonb_array_elements_text(metadata->'tags') COLLATE \"C\" AS tag FROM corpus UNION "+
+        s"SELECT corpus.id,ch.tag COLLATE \"C\" FROM corpus CROSS JOIN LATERAL ${GenerationRows.tags("corpus.published","corpus.lineage","corpus.lineage_version")} ch) "+
+        "SELECT tag AS value,count(DISTINCT id) AS n FROM tag_sessions WHERE strpos(lower(tag COLLATE pg_unicode_fast),lower(? COLLATE pg_unicode_fast))>0"+position+
+        " GROUP BY tag ORDER BY tag COLLATE \"C\" LIMIT ?"
+      val args=corpus.args++List[Sql.Param](q.query)++q.afterTag.toList++List(q.limit)
       materialization.selected(c,ReadSources.Selection(ReadSources.Query(selection,args),"value COLLATE \"C\"",q.limit)) { value =>
         val cursor=value.hcursor
         val text=cursor.get[String]("value").fold(_ => throw DomainError("projection","invalid tag value"),identity)

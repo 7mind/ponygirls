@@ -9,9 +9,10 @@ import {ExpressionHintQuery, ExpressionHintQuery_JsonCodec} from './ExpressionHi
 import {Scope, Scope_JsonCodec} from './Scope.js'
 import {SearchFilter, SearchFilter_JsonCodec} from './SearchFilter.js'
 import {SearchQuery, SearchQuery_JsonCodec} from './SearchQuery.js'
+import {SearchScope, SearchScope_JsonCodec} from './SearchScope.js'
 import {Span, Span_JsonCodec} from './Span.js'
 
-export type Operation = Operation_Hello | Operation_Ping | Operation_Pong | Operation_Whoami | Operation_Search | Operation_GetSession | Operation_GetChunks | Operation_GetMessages | Operation_SearchSessionMessages | Operation_ReadMessageContext | Operation_GetRaw | Operation_Related | Operation_Facets | Operation_CollectionStatus | Operation_IngestStatus | Operation_RetryJob | Operation_ListTokens | Operation_MintToken | Operation_RevokeToken | Operation_ListGroups | Operation_CreateGroup | Operation_Invite | Operation_AcceptInvite | Operation_RemoveMember | Operation_LeaveGroup | Operation_DeleteGroup | Operation_Receipt | Operation_Purge | Operation_Logout | Operation_Archive | Operation_ArchiveSearch | Operation_Activity | Operation_ActivityJobs | Operation_LocateMessage | Operation_PreviewRetryFailed | Operation_ApplyRetryFailed | Operation_ExpressionHints | Operation_ModelUsage | Operation_GetPassages | Operation_GetPassageSpans | Operation_PreviewOwnerReindex | Operation_ApplyOwnerReindex | Operation_GetReindexStatus | Operation_McpTestTools | Operation_StartMcpTest | Operation_ReadMcpTest | Operation_CancelMcpTest | Operation_ActivityClaimOrderSummary | Operation_ActivityClaimOrderJobs
+export type Operation = Operation_Hello | Operation_Ping | Operation_Pong | Operation_Whoami | Operation_Search | Operation_GetSession | Operation_GetChunks | Operation_GetMessages | Operation_SearchSessionMessages | Operation_ReadMessageContext | Operation_GetRaw | Operation_Related | Operation_Facets | Operation_CollectionStatus | Operation_IngestStatus | Operation_RetryJob | Operation_ListTokens | Operation_MintToken | Operation_RevokeToken | Operation_ListGroups | Operation_CreateGroup | Operation_Invite | Operation_AcceptInvite | Operation_RemoveMember | Operation_LeaveGroup | Operation_DeleteGroup | Operation_Receipt | Operation_Purge | Operation_Logout | Operation_Archive | Operation_ArchiveSearch | Operation_Activity | Operation_ActivityJobs | Operation_LocateMessage | Operation_PreviewRetryFailed | Operation_ApplyRetryFailed | Operation_ExpressionHints | Operation_ModelUsage | Operation_GetPassages | Operation_GetPassageSpans | Operation_PreviewOwnerReindex | Operation_ApplyOwnerReindex | Operation_GetReindexStatus | Operation_McpTestTools | Operation_StartMcpTest | Operation_ReadMcpTest | Operation_CancelMcpTest | Operation_ActivityClaimOrderSummary | Operation_ActivityClaimOrderJobs | Operation_ScopedSearch | Operation_ScopedFacets
 
 export const Operation = {
     BaboonDomainVersion: '1.9.0',
@@ -5698,6 +5699,242 @@ export class Operation_ActivityClaimOrderJobs_JsonCodec {
     }
 }
 
+export class Operation_ScopedSearch implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'chronicle.api/[chronicle.api/:#Operation]#ScopedSearch' as const;
+    private readonly _query: SearchQuery;
+    private readonly _scope: SearchScope;
+
+    constructor(query: SearchQuery, scope: SearchScope) {
+        this._query = query
+        this._scope = scope
+    }
+
+    public get query(): SearchQuery {
+        return this._query;
+    }
+    public get scope(): SearchScope {
+        return this._scope;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            query: this._query,
+            scope: this._scope
+        };
+    }
+
+    public with(overrides: {query?: SearchQuery; scope?: SearchScope}): Operation_ScopedSearch {
+        return new Operation_ScopedSearch(
+            'query' in overrides ? overrides.query! : this._query,
+            'scope' in overrides ? overrides.scope! : this._scope
+        );
+    }
+
+    public static fromPlain(obj: {query: SearchQuery; scope: SearchScope}): Operation_ScopedSearch {
+        return new Operation_ScopedSearch(
+            obj.query,
+            obj.scope
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Operation_ScopedSearch.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Operation_ScopedSearch.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Operation]#ScopedSearch'
+    public baboonTypeIdentifier() {
+        return Operation_ScopedSearch.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.9.0"]
+    public baboonSameInVersions() {
+        return Operation_ScopedSearch.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.9.0": "identical" }
+    public baboonForwardReadable() {
+        return Operation_ScopedSearch.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.9.0", "prefix-compact": "1.9.0", "prefix-any-mode": "1.9.0", "identical": "1.9.0" }
+    public baboonMinReaderVersions() {
+        return Operation_ScopedSearch.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Operation'
+    public baboonAdtTypeIdentifier() {
+        return Operation_ScopedSearch.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Operation_ScopedSearch_JsonCodec {
+        return Operation_ScopedSearch_JsonCodec.instance
+    }
+}
+
+export class Operation_ScopedSearch_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Operation_ScopedSearch): unknown {
+        if (this !== Operation_ScopedSearch_JsonCodec.lazyInstance.value) {
+          return Operation_ScopedSearch_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "query": SearchQuery_JsonCodec.instance.encode(BaboonCodecContext.Default, value.query),
+            "scope": SearchScope_JsonCodec.instance.encode(BaboonCodecContext.Default, value.scope),
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Operation_ScopedSearch {
+        if (this !== Operation_ScopedSearch_JsonCodec .lazyInstance.value) {
+            return Operation_ScopedSearch_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Operation_ScopedSearch (
+            SearchQuery_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["query"]),
+            SearchScope_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["scope"]),
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Operation_ScopedSearch_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Operation_ScopedSearch_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Operation]#ScopedSearch'
+    public baboonTypeIdentifier() {
+        return Operation_ScopedSearch_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Operation'
+    public baboonAdtTypeIdentifier() {
+        return Operation_ScopedSearch_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Operation_ScopedSearch_JsonCodec())
+    public static get instance(): Operation_ScopedSearch_JsonCodec {
+        return Operation_ScopedSearch_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Operation_ScopedFacets implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'chronicle.api/[chronicle.api/:#Operation]#ScopedFacets' as const;
+    private readonly _filter: SearchFilter;
+    private readonly _scope: SearchScope;
+
+    constructor(filter: SearchFilter, scope: SearchScope) {
+        this._filter = filter
+        this._scope = scope
+    }
+
+    public get filter(): SearchFilter {
+        return this._filter;
+    }
+    public get scope(): SearchScope {
+        return this._scope;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            filter: this._filter,
+            scope: this._scope
+        };
+    }
+
+    public with(overrides: {filter?: SearchFilter; scope?: SearchScope}): Operation_ScopedFacets {
+        return new Operation_ScopedFacets(
+            'filter' in overrides ? overrides.filter! : this._filter,
+            'scope' in overrides ? overrides.scope! : this._scope
+        );
+    }
+
+    public static fromPlain(obj: {filter: SearchFilter; scope: SearchScope}): Operation_ScopedFacets {
+        return new Operation_ScopedFacets(
+            obj.filter,
+            obj.scope
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Operation_ScopedFacets.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Operation_ScopedFacets.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Operation]#ScopedFacets'
+    public baboonTypeIdentifier() {
+        return Operation_ScopedFacets.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.9.0"]
+    public baboonSameInVersions() {
+        return Operation_ScopedFacets.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.9.0": "identical" }
+    public baboonForwardReadable() {
+        return Operation_ScopedFacets.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.9.0", "prefix-compact": "1.9.0", "prefix-any-mode": "1.9.0", "identical": "1.9.0" }
+    public baboonMinReaderVersions() {
+        return Operation_ScopedFacets.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Operation'
+    public baboonAdtTypeIdentifier() {
+        return Operation_ScopedFacets.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Operation_ScopedFacets_JsonCodec {
+        return Operation_ScopedFacets_JsonCodec.instance
+    }
+}
+
+export class Operation_ScopedFacets_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Operation_ScopedFacets): unknown {
+        if (this !== Operation_ScopedFacets_JsonCodec.lazyInstance.value) {
+          return Operation_ScopedFacets_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "filter": SearchFilter_JsonCodec.instance.encode(BaboonCodecContext.Default, value.filter),
+            "scope": SearchScope_JsonCodec.instance.encode(BaboonCodecContext.Default, value.scope),
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Operation_ScopedFacets {
+        if (this !== Operation_ScopedFacets_JsonCodec .lazyInstance.value) {
+            return Operation_ScopedFacets_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Operation_ScopedFacets (
+            SearchFilter_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["filter"]),
+            SearchScope_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["scope"]),
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.9.0'
+    public baboonDomainVersion() {
+        return Operation_ScopedFacets_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'chronicle.api'
+    public baboonDomainIdentifier() {
+        return Operation_ScopedFacets_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'chronicle.api/[chronicle.api/:#Operation]#ScopedFacets'
+    public baboonTypeIdentifier() {
+        return Operation_ScopedFacets_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'chronicle.api/:#Operation'
+    public baboonAdtTypeIdentifier() {
+        return Operation_ScopedFacets_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Operation_ScopedFacets_JsonCodec())
+    public static get instance(): Operation_ScopedFacets_JsonCodec {
+        return Operation_ScopedFacets_JsonCodec.lazyInstance.value
+    }
+}
+
 
 export class Operation_JsonCodec {
     public encode(ctx: BaboonCodecContext, value: Operation): unknown {
@@ -5852,6 +6089,12 @@ export class Operation_JsonCodec {
             if (value instanceof Operation_ActivityClaimOrderJobs) {
                 return { "ActivityClaimOrderJobs": Operation_ActivityClaimOrderJobs_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
+            if (value instanceof Operation_ScopedSearch) {
+                return { "ScopedSearch": Operation_ScopedSearch_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
+            if (value instanceof Operation_ScopedFacets) {
+                return { "ScopedFacets": Operation_ScopedFacets_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
         throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
     }
     public decode(ctx: BaboonCodecContext, json: unknown): Operation {
@@ -5911,6 +6154,8 @@ export class Operation_JsonCodec {
                 case "CancelMcpTest": return Operation_CancelMcpTest_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "ActivityClaimOrderSummary": return Operation_ActivityClaimOrderSummary_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "ActivityClaimOrderJobs": return Operation_ActivityClaimOrderJobs_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "ScopedSearch": return Operation_ScopedSearch_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "ScopedFacets": return Operation_ScopedFacets_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
             default: throw new Error("Unknown ADT branch: " + key);
         }
     }
