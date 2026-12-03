@@ -17,14 +17,14 @@ import ponygirls.storage.StorageFailure
   * The wiring makes it for the store it selected (`StorageWiring.laterParts`). A store that removes everything in one
   * unit, as PostgreSQL does, has no later part: no line can appear there.
   *
-  * This is also how the service knows a failure of the store from every other failure where the two are answered
-  * differently ([[ofStore]]): it has the wiring's word on that, and no caller has a second one.
+  * This is also how the service knows a failure of the store from every other failure where it has to
+  * ([[ofStore]]): it has the wiring's word on that, and no caller has a second one.
   */
 final class LaterParts(own: Throwable => Option[String],write: String => Unit):
   /** Whether `error` is a failure of the store itself: one of its classified failures
     * (`ponygirls.storage.StorageFailure`), or of the failure type the wiring names for the store it selected. A
-    * refusal with a domain code, a file error and a defect are not. Asked by a finish that finds its artifact
-    * `publishing` ([[Artifacts.finish]]) and by the account plane's answer to a failure ([[Accounts.ofStore]]). */
+    * refusal with a domain code, a file error and a defect are not, and neither is a refusal of the store's
+    * admission. Asked by a finish that finds its artifact `publishing` ([[Artifacts.finish]]). */
   def ofStore(error: Throwable): Boolean = own(error).nonEmpty
   /** After a later part of `operation` failed with `error`. */
   def failed(operation: String,error: Throwable): IO[Unit] = own(error) match

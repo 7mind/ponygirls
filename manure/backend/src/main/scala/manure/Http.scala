@@ -161,22 +161,17 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
   /** The password sign-in route, decided on the raw path like the route itself. */
   private def signInRoute(req: Request[IO]): Boolean = req.method == Method.POST && req.uri.path.renderString == "/api/account/v1/login"
   private def retryAfter(seconds: Long): Header.Raw = raw("Retry-After",seconds.toString)
-  /** Whether the account plane's `503` for `error`, raised to the route of `req`, says when to come back. The one
-    * place that decides it, and its members are two. The sign-in route: every `503` of it, also one raised outside
-    * the attempt and whatever its cause. And, on every other route of the plane, a failure of the store itself
-    * ([[Accounts.ofStore]]: a unit of work that the store refused, ended, or lost the answer of; owner decision
-    * Q354): the store refused, and the same request is to be made again. A `503` of any other cause there (the
-    * request's time, a credential file that cannot be read, a refusal of the account rules) says nothing of it, as
-    * before. */
-  private def saysWhen(req: Request[IO],error: Throwable): Boolean = signInRoute(req) || accounts.ofStore(error)
-  /** The account plane's answer to a failure that was raised to a route of it. A `503` that says when to come back
-    * ([[saysWhen]]) carries the account protocol's `Retry-After` (`ImperativeAccountApi.UnavailableRetryAfterSeconds`,
-    * through the library's own function): the value the sign-in route and the protocol's dispatcher send, so the
-    * plane has one. The other routes of the service send a value of their own ([[failure]]); the two are equal, 5,
-    * and nothing makes them one. */
-  private def accountRefusal(req: Request[IO],error: Throwable): Response[IO] =
-    val response = accountFailure(error)
-    if saysWhen(req,error) then AccountReplies.unavailableRetryAfter(response) else response
+  /** The account plane's one rule for a `503`: every `503` that the plane answers says when to come back, whatever
+    * raised it (owner decisions Q354 and Q373), as every `503` of the service's other routes does. This is the one
+    * place that says so, and every answer of the plane passes it on its way out ([[app]]): a failure raised to a
+    * route (a unit of work that the store or its admission refused, the request's time, a credential file that
+    * cannot be read, a refusal of the account rules, a defect), and the answers a route builds itself, which carry
+    * the header already and are left as they are (the dispatcher's replies, a sign-in the credential gate refused).
+    *
+    * The value is the account protocol's (`ImperativeAccountApi.UnavailableRetryAfterSeconds`, through the library's
+    * own function): the one its sign-in route and its dispatcher send, so the plane has one. The other routes of
+    * the service send a value of their own ([[failure]]); the two are equal, 5, and nothing makes them one. */
+  private def planeAnswer(response: Response[IO]): Response[IO] = AccountReplies.unavailableRetryAfter(response)
   private def accountFailure(error: Throwable): Response[IO] =
     val code = error match
       case e: DomainError => e.code
@@ -953,12 +948,16 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       }
   val app: HttpApp[IO] = org.http4s.HttpApp[IO] { req =>
     IO(context(req)).attempt.flatMap {
-      case Left(error) => IO.pure(secure(if accountPath(req) then accountRefusal(req,error) else failure(new UUID(0L,0L),error),false))
+      case Left(error) => IO.pure(secure(if accountPath(req) then planeAnswer(accountFailure(error)) else failure(new UUID(0L,0L),error),false))
       case Right(ctx) =>
+        // The account plane: an account path under an origin of the service. Under a content host it is no route of
+        // the plane, and is answered by the routes' envelope.
+        val plane = accountPath(req) && !ctx.content
         val action = IO.defer(ctx.contentId match
           case Some(id) => contentNavigation(req,ctx,id)
           case None => if accountPath(req) then account(req,ctx) else api(req,ctx))
         action.timeoutTo(config.requestTimeout,IO.raiseError(DomainError("unavailable")))
-          .handleError(e => if accountPath(req) && !ctx.content then accountRefusal(req,e) else failure(new UUID(0L,0L),e)).map(secure(_,ctx.content))
+          .handleError(e => if plane then accountFailure(e) else failure(new UUID(0L,0L),e))
+          .map(response => secure(if plane then planeAnswer(response) else response,ctx.content))
     }
   }
