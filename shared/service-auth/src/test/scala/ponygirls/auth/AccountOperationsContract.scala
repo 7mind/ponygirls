@@ -350,4 +350,64 @@ trait AccountOperationsContract extends munit.FunSuite {
       }, Vector.empty)
     }
   }
+
+  /** The rows as a store whose units run side by side can show them to a unit: a session the unit has read is gone
+    * when the unit comes to remove it, because another unit ended it by its credential in between (PostgreSQL's race
+    * suite makes that happen between two connections). Here the fixture removes the session first, behind the
+    * logic's back, so that the logic's own removal finds no row. */
+  private final class Overtaken(underlying: AccountRepository, gone: String => Boolean) extends AccountRepository {
+    export underlying.{deleteSession as _, *}
+    def deleteSession(digest: String): Boolean = {
+      if (gone(digest)) underlying.deleteSession(digest)
+      underlying.deleteSession(digest)
+    }
+  }
+
+  test("12, sessionEnded is told only for a session the unit removed: the removal answers whether it removed a row, and when a session the unit has read is gone at its removal a sign-out by the secret, a sign-in that replaces it, a revocation, an installation and the sweep answer as they do and tell nothing of it") {
+    withRepository { repository =>
+      // The rows' own answer: a row removed, the second time none, and none for a digest that never was stored.
+      val plain = signIn(repository, "alice").credential
+      assertEquals((repository.deleteSession(plain.digest), repository.session(plain.digest), repository.deleteSession(plain.digest)), (true, None, false))
+      assertEquals(repository.deleteSession(Secrets.digest("synthetic-session-never-stored")), false)
+
+      val gone = mutable.Set.empty[String]
+      val told = mutable.ArrayBuffer.empty[String]
+      def logic(rules: AccountRules): Accounts = new Accounts(new Overtaken(repository, gone), Clock.systemUTC(), rules, new AccountEffects {
+        def installing(): Unit = ()
+        def sessionEnded(owner: String, sessionId: String): Unit = told += s"$owner:$sessionId"
+      })
+      val accounts = logic(AccountRules.standard)
+      def during(work: => Any): Vector[String] = { told.clear(); work; told.toVector }
+      def of(sessions: AccountCredential*): Vector[String] = sessions.toVector.map(session => s"${session.userId}:${session.tokenId}")
+      // A sign-out by the secret answers success: the session it was given is ended. It tells nothing.
+      val bySecret = signIn(repository, "alice")
+      gone += bySecret.credential.digest
+      assertEquals((during(accounts.logout(users, bySecret.secret)), repository.session(bySecret.credential.digest)), (Vector.empty, None))
+      // A sign-in answers the presented session as replaced: it was live when the unit judged it. It tells nothing.
+      val presented = signIn(repository, "alice")
+      gone += presented.credential.digest
+      var signedIn = Option.empty[AccountLogin]
+      assertEquals(during { signedIn = Some(accounts.loginReplacing(users, "bob", Secret, verified, Some(presented.secret))) }, Vector.empty)
+      assertEquals((signedIn.flatMap(_.replaced), repository.session(presented.credential.digest)), (Some(presented.credential), None))
+      // A revocation tells the sessions it removed, and not the one that was gone.
+      val three = Vector.fill(3)(signIn(repository, "alice").credential)
+      gone += three(1).digest
+      assertEquals(during(accounts.revokeSessions("alice", None)).sorted, of(three(0), three(2)).sorted)
+      assertEquals(repository.ownerSessions("alice"), Vector.empty)
+      // An installation that removes an owner: of bob's two sessions one was gone.
+      val ofBob = Vector(signedIn.get.session.credential, signIn(repository, "bob").credential)
+      gone += ofBob(0).digest
+      val remaining = users.filterNot(_.id == "bob")
+      assertEquals(during(accounts.reconcile(remaining)), of(ofBob(1)))
+      assertEquals(repository.ownerSessions("bob"), Vector.empty)
+      // The sweep: of two sessions of an owner outside the directory one was gone.
+      val outside = Vector("first", "second").map(name => stored(repository, s"overtaken-$name", "olaf", Secrets.digest(hash), None))
+      gone += outside(0).digest
+      assertEquals(during(logic(sweeping).install(remaining, Some(remaining), None, false)), of(outside(1)))
+      assertEquals(repository.ownerSessions("olaf"), Vector.empty)
+      // Without a session that was gone, each tells what it removed, once.
+      val last = signIn(repository, "alice")
+      assertEquals(during(accounts.logout(remaining, last.secret)), of(last.credential))
+    }
+  }
 }

@@ -15,6 +15,7 @@ import scala.concurrent.duration.*
   * through the archive's port, so the model is held against the PostgreSQL archive's statements and against the
   * in-memory archive's use of the rule (ClaimRule) alike. No case of this suite needs a lock, a statement or a column. */
 abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   import ClaimOrderFixtures.*

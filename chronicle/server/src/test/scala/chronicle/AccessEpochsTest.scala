@@ -12,6 +12,7 @@ import java.util.UUID
   * effect is ArchiveLifecycleContract's. By how much a change advances an epoch is each store's own and no case's.
   * A third store, on ClickHouse, runs the cases whose parts it has (StorePart). */
 abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import ArchiveStateFixtures.*
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private def epochs(s: ContractStore): (Long,Long) = (s.epochs.security(),s.epochs.indexing())

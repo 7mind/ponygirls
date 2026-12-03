@@ -79,7 +79,7 @@ final class Application(archive: SessionReads,rawArchive: PostgresArchive,search
     * (ArchiveIndex.producerSessions, SessionScopePolicy.single): a read of its own, before the session's read, which
     * decides again whether the caller may read the session. */
   def sessionNamed(access: ReadAccess,producerSessionId: String): IO[UUID] =
-    access.blocking(i => SessionScopePolicy.single(archiveIndex.producerSessions(i.user.id,producerSessionId)))
+    access.blocking(i => SessionScopePolicy.single(archiveIndex.producerSessions(i.user.id,producerSessionId,access.budget)))
   def read(access: ReadAccess,operation: Operation): IO[Result] = IO.defer {
     val budget=access.budget
     operation match {

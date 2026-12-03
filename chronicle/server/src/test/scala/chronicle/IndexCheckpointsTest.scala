@@ -7,6 +7,7 @@ import scala.concurrent.duration.*
 
 // Specified behavioral contract: small durable accepted-work store, not a simulated transaction engine.
 abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)

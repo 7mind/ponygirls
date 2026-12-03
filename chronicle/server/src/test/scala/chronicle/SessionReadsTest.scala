@@ -61,6 +61,7 @@ private[chronicle] trait SessionReadsFixtures { self: munit.FunSuite =>
   * and what its reads show of a session and of its jobs after the archive's writes. The cases that came from the
   * PostgreSQL-only suites keep their titles. */
 abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends munit.FunSuite with SessionReadsFixtures {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   /** A session of owner a with three messages, published, and its view. */
   private def published(s: ContractStore): (UUID,ContentView,IngestRequest) = {
     val original=request(List("first source text","second source text","third source text")); val id=s.archive.ingest("a",original).sessionId
@@ -779,7 +780,7 @@ final class SessionReadsPostgresTest extends SessionReadsContract(PostgresAdapte
 /** The reads of [[SessionReads]] at the far end of a large revision, on every store; a suite of its own for the time
   * the 100101 messages of its first case take to store. */
 abstract class SessionReadsBoundaryContract(protected val adapter: StoreAdapter) extends munit.FunSuite with SessionReadsFixtures {
-  override val munitTimeout=2.minutes
+  override val munitTimeout=adapter.caseBound(2.minutes)
   // From ArchiveContentBoundaryTest: the reads of its case of the 100101 messages, and its case of the chunk pages whole.
   on(StorePart.Content)("BG GoodCommunication regression: locator and normalized messages reach every supported100101-message position") {
     val size=100101; val original=Fixtures.snapshot()

@@ -138,7 +138,10 @@ private[postgres] object PostgresExport {
           def retiredEarlier(): Nothing = throw TransferRefused(TransferRefusal.SourceRetiredEarlier)
           val applied = Sql.rows(c, "SELECT version FROM schema_migrations")(_.getString(1)).toSet
           val retirement = Migrations.laidOut(applied).getOrElse(if (Migrations.retiredEarlier(applied)) retiredEarlier() else notCurrent())
-          if (!AccountExportSql.current(c)) { if (retirement.nonEmpty) retiredEarlier() else notCurrent() }
+          // Account tables that are not this binary's: below its version an earlier build's, above it a later build's.
+          if (!AccountExportSql.current(c)) {
+            if (retirement.isEmpty) notCurrent() else if (Migrations.accountsLater(c)) throw TransferRefused(TransferRefusal.RetiredByLater) else retiredEarlier()
+          }
           val activity = Sql.rows(c, "SELECT activity_project_id FROM store_metadata WHERE id=1")(_.getString(1)).headOption.getOrElse(notCurrent())
           // The store itself: the cluster, the database in it, and the instant its first migration was applied.
           new PostgresExport(c, bounds, origin(c).getOrElse(notCurrent()), activity, retirement, outcome)

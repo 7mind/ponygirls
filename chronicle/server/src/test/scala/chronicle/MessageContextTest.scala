@@ -48,6 +48,7 @@ private[chronicle] object DummyMessageContext {
 }
 // Specified behavioral blackbox contract, shared by the manual dummy and PostgreSQL adapter.
 abstract class MessageContextContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   def withFixture(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private def request(texts: List[String]): IngestRequest = Fixtures.snapshot().copy(messages=texts.zipWithIndex.map { (text,i) => Message(s"m$i",None,if(i%2==0) "user" else "assistant",text,None,2) })
   private def read(f: ContractStore,id: UUID,anchor: Span,before: Int,after: Int): MessageContextResult = f.reader.readMessageContext("a",id,ContentView(1,None),anchor,before,after)

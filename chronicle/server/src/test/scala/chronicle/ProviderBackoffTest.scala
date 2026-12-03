@@ -7,6 +7,7 @@ import ProviderBackoffFixtures.*
   * production annotator, embedder and ModelHttp against a provider stub on loopback. Each case once per claim order
   * (ProviderBackoffFixtures.orders). */
 abstract class ProviderBackoffContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   // The reproduction (note §1, §3.7: job 7fc785e8 spent five attempts in 62 s on one window). Flag off it documents today's
   // behaviour: a job answered HTTP 429 is Queued again without a next attempt time, claimed again at once, and Failed when
   // its fifth attempt is answered 429, every attempt spending one reservation of the same window.

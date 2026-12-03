@@ -18,6 +18,7 @@ import scala.collection.mutable
   * A third store, on ClickHouse, runs the cases whose parts it has (StorePart); what only that store has of a start is
   * chronicle.storage.clickhouse.ClickHouseStartTest. */
 abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import ArchiveStateFixtures.*
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private def code(body: => Any): String = intercept[DomainError](body).code

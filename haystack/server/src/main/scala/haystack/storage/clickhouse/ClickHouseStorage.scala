@@ -104,7 +104,14 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
   def importState: IO[ImportState] = engine.createTables(retrieval.tables) *> engine.read { view =>
     ImportMarker.read(view) match {
       case Some(marker) if ClickHouseStorage.retired(view) => ImportState.Retired(marker.source)
-      case Some(marker) => if (marker.complete) ImportState.Complete(marker.source) else ImportState.Unfinished(marker.source, marker.progress)
+      // The layout's row says which build's the import is: a later build's layout is not this binary's to change,
+      // and an earlier build's import that has not ended is not this binary's to go on with.
+      case Some(marker) => ClickHouseStorage.layoutNumber(view) match {
+        case Some(number) if number == HaystackKinds.LayoutVersion || (number < HaystackKinds.LayoutVersion && marker.complete) =>
+          if (marker.complete) ImportState.Complete(marker.source) else ImportState.Unfinished(marker.source, marker.progress)
+        case Some(number) if number < HaystackKinds.LayoutVersion => ImportState.OtherBuild(marker.source, later = false)
+        case _ => ImportState.OtherBuild(marker.source, later = true)
+      }
       case None => if (ClickHouseStorage.holdsNothing(view)) ImportState.Empty else ImportState.Occupied
     }
   }
@@ -152,6 +159,8 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     * it names the store this one was left for. */
   def retireImport(source: ImportSource): IO[Unit] = engine.createTables(retrieval.tables) *> engine.write { view =>
     if (!ImportMarker.read(view).exists(_.source == source)) throw TransferRefused(TransferRefusal.NotOfSource)
+    // A store that a later build laid out is not marked by this one.
+    if (!ClickHouseStorage.retired(view) && !ClickHouseStorage.layoutNumber(view).exists(_ <= HaystackKinds.LayoutVersion)) throw TransferRefused(TransferRefusal.LaterLayout)
     if (!ClickHouseStorage.retired(view)) view.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, HaystackKinds.RetiredLayout, Columns.empty))
   }
 }
@@ -176,6 +185,8 @@ object ClickHouseStorage {
   }
   /** Whether the unit's state is of a store that was left for the store it was filled from. */
   private[clickhouse] def retired(view: ReadView): Boolean = view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).exists(row => HaystackKinds.retiredLayout(row.body))
+  /** The number of the layout the unit's state is of, by its layout's row. */
+  private def layoutNumber(view: ReadView): Option[Int] = view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).flatMap(row => HaystackKinds.layoutNumber(row.body))
   /** An origin as a store names itself: letters, digits and the marks of a name. Any other text of an import's row
     * is no origin a line may print. */
   private val Origin = "[A-Za-z0-9._:/-]{1,200}"

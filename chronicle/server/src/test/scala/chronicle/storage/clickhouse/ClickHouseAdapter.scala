@@ -202,6 +202,19 @@ object ClickHouseAdapter extends StoreAdapter {
   }
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = throw new NotBuilt("ActivityIndex", "A4a")
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = throw new NotBuilt("ExpressionHintStore", "A4a")
+  /** The bound of a case of a contract suite on this leg: 5 minutes (owner decision Q323: the bound of Chronicle's
+    * contract suites is a value of the leg, munit's 30 s on the in-memory and the PostgreSQL leg as before, and on this
+    * leg Q265's and Q297's value). munit fails a case that outlasts its bound and reports it when the case's body ends.
+    *
+    * The measurement (slice A1's runs of this leg's lane, chronicle/scripts/test-clickhouse.sh, each on a server it
+    * owned): `SessionReadsContract`, "while revisions and sessions arrive every answer is of one state" (60 ingests
+    * beside 200 reads), under munit's default of 30 s took 25.8 s here (the first lane run, load about 60), 8.0 s,
+    * 22.5 s (load 64 to 88), 8.2 s, 7.4 s, 9.9 s and 8.4 s, where PostgreSQL takes 0.6 to 1.0 s and the in-memory store
+    * 0.01 to 0.05 s. It passed in every run, and it can exceed that bound on a loaded host. Its parts as a temporary
+    * case (load 90 to 124): the 60 ingests alone 14.8 s, the 200 reads alone 12.8 s, both at once 20.1 s. */
+  val LegBound: FiniteDuration = FiniteDuration(5, java.util.concurrent.TimeUnit.MINUTES)
+  /** The larger of the suite's own bound and [[LegBound]]: a suite that declares a longer one keeps it. */
+  override def caseBound(own: scala.concurrent.duration.Duration): scala.concurrent.duration.Duration = own.max(LegBound)
 }
 
 /** One started store for one case. What a case arranges or observes beside the ports is read and written through the

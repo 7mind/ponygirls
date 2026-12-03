@@ -7,7 +7,7 @@ import java.nio.file.Files
 import java.time.{Clock, Duration, Instant, ZoneOffset}
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.*
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, TestDatabase, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, Row, TestDatabase, WriteView}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** ClickHouse only: what this store does where PostgreSQL makes one transaction wait for a lock another holds
@@ -458,6 +458,41 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
         assertEquals(head(db), before, "a unit that pins and writes nothing takes no slot of the log")
         val minted = Vector.fill(4)(mint(storage, session)(unheld)).parSequence.unsafeRunSync()
         assertEquals((minted.map(_._1), kinds(db, AccountKinds.Token).size), (Vector.fill(4)(true), 4))
+      }
+    }
+
+    // sessionEnded is told only for a session the unit removed. Here a unit's own reading is the truth: a unit that
+    // removes a session which another unit removed first has removed a row of the state it read and tells its service
+    // so, inside the unit, and that unit does not commit; a unit that begins afterwards reads no row.
+    Vector[(String, (AccountStore, AccountSession) => Unit, Either[String, Unit])](
+      ("a revocation of the owner's sessions", (store, _) => store.sessions(() => Synthetic.users).revokeSessions("alice", None), Right(())),
+      ("a sign-out by the secret", (store, session) => store.logout(Synthetic.users, session.secret), Left("unauthorized"))).foreach { (what, remove, again) =>
+      test(s"sessionEnded: $what reads the session, then another process ends that session by its credential and commits first: the unit behind is refused conflict-with-writer and nothing of it exists, what its service's effect wrote through the unit's view included; made again it reads no session and tells nothing") {
+        processes { (db, first, second) =>
+          val Told = "service.session-ended"
+          /** A storage whose service keeps, with the account rows, a row of its own for each session it is told of. */
+          def telling(engine: ClickHouseEngine, by: String): ClickHouseAccountStorage = {
+            val storage = new ClickHouseAccountStorage(engine, clock, (_, fingerprints) => fingerprints, AccountRules.standard, view => new AccountEffects {
+              def installing(): Unit = ()
+              def sessionEnded(owner: String, sessionId: String): Unit = view.put(Row(Told, sessionId, s"$owner, told by $by", Columns.empty))
+            })
+            storage.initialize.unsafeRunSync()
+            storage
+          }
+          def told: Vector[(String, String)] = first.read(_.range(KeyRange(Told, "", None, 1000, reverse = false)).map(row => row.key -> row.body)).unsafeRunSync()
+          val (removing, ending) = (telling(first, "the unit behind"), telling(second, "the sign-out by the credential"))
+          val session = prepared(removing)
+          def removal(gate: Held): IO[Unit] = removing.transaction { store =>
+            gate.pass()
+            remove(store, session)
+          }
+          val (lost, _) = overtaken(removal, end(ending, session)(unheld))
+          conflict(lost)
+          val once = Vector(session.credential.tokenId -> "alice, told by the sign-out by the credential")
+          assertEquals((kinds(db, AccountKinds.Session), told), (Vector.empty, once))
+          assertEquals(removal(unheld).attempt.unsafeRunSync().left.map { case AccountFailure(code) => code; case other => other.toString }, again)
+          assertEquals(told, once)
+        }
       }
     }
   }
