@@ -385,6 +385,74 @@ abstract class AccountStorageContract extends munit.FunSuite {
     withStorage(storage => assertEquals(scenario(storage, settings, (clock, work) => Ports.imperative(storage, settings, administered, clock)(work))._1, fronted))
   }
 
+  test("the views of every store state what a service's own account port needs that reconciles in each unit of work and keeps the rows under owner keys of its own: reconcile and reconciled, live by owner, id and digest, the library's sessions under the service's mapping; a view that states nothing of one refuses it") {
+    val told = new Told
+    withEffects(AccountRules.standard, told) { (storage, _) =>
+      // The service's id is none a row can hold (longer than 128 characters); its owner key is.
+      def key(id: String): String = Secrets.digest("synthetic-owner-key:" + id)
+      val wide = "alice-" + "w" * 200
+      val public = users.map(_.copy(id = wide))
+      val keyed = public.map(user => user.copy(id = key(user.id)))
+      refused("config")(storage.transaction(_.reconcile(public)))
+      refused("config")(storage.read(_.reconciled(public)))
+      // The reconciliation by itself, and the read that says whether it has anything to do.
+      assertEquals(storage.read(_.reconciled(keyed)).unsafeRunSync(), false)
+      storage.transaction(_.reconcile(keyed)).unsafeRunSync()
+      assertEquals(storage.read(_.reconciled(keyed)).unsafeRunSync(), true)
+      storage.transaction(_.reconcile(keyed)).unsafeRunSync()
+      assertEquals(told.all, Vector("installing", "installing"))
+      // A declared sign-in under the keys; its session and a token judged by owner, id and digest, whatever their kind.
+      val first = storage.transaction(_.loginReplacing(keyed, "alice", SyntheticPassword, verified, None)).unsafeRunSync().session
+      val issued = storage.transaction(_.issue(keyed, first.credential, "Under the service's key")).unsafeRunSync()
+      assertEquals(first.credential.userId, key(wide))
+      assertEquals(storage.read(reads => (reads.live(keyed, key(wide), first.credential.tokenId, first.credential.digest), reads.live(keyed, key(wide), issued.token.id, Secrets.digest(issued.secret)),
+        reads.live(keyed, wide, first.credential.tokenId, first.credential.digest), reads.live(keyed, key(wide), issued.token.id, first.credential.digest))).unsafeRunSync(), (true, true, false, false))
+      // The library's sessions under the service's mapping: they are given and answer the service's ids, and keep the
+      // rows under the keys. A name is retained under its key or, without ASCII case, as a row's id itself.
+      val (session, answers) = storage.transaction { store =>
+        val sessions = store.sessions(() => public, key)
+        sessions.lockOwners(Vector(wide), Vector.empty)
+        val session = sessions.establish(public.head, Some(first.secret))
+        (session, (sessions.sessionOwner(session.secret), sessions.sessionOwner(first.secret), sessions.live(session.credential), sessions.live(session.credential.copy(userId = key(wide))),
+          sessions.retained(wide), sessions.retained(key(wide)), sessions.retained("nobody"), store.browser(keyed, session.secret).map(_.userId)))
+      }.unsafeRunSync()
+      assertEquals(session.credential.userId, wide)
+      assertEquals(answers, (Some(wide), None, true, false, true, true, false, Some(key(wide))))
+      storage.transaction(_.sessions(() => public, key).revokeSessions(wide, None)).unsafeRunSync()
+      assertEquals(storage.read(_.browser(keyed, session.secret)).unsafeRunSync(), None)
+      // The service is told of each session these sessions removed, with the owner as the rows have it.
+      assertEquals(told.ended, Vector(s"sessionEnded:${key(wide)}:${first.credential.tokenId}", s"sessionEnded:${key(wide)}:${session.credential.tokenId}"))
+      // The imperative core over those sessions keeps an account's session under the key of its name.
+      val settings = AccountTransferSupport.unwritten(AccountTransferSupport.vault(keys)).settings
+      val clock = new AccountTransferSupport.MovableClock(AccountTransferSupport.Start)
+      val directory = DeclaredDirectory(public, Set.empty)
+      val member = new PasswordDerivations(UnitsOpen.hasher(FastPasswordHasher)).blocking { derived =>
+        storage.transaction { store =>
+          val sessions = store.sessions(() => store.directory(Some(settings), directory), key)
+          store.imperativeOver(Some(settings), directory, sessions, sessions, derived, clock)
+            .signup("ivan", "ivan@example.test", NewCredentials(SyntheticPassword, SecondFactor, AccountTransferSupport.Ports.code(SecondFactor, clock.now), requireTotp = false), None)
+        }.unsafeRunSync()
+      } match {
+        case AccountOutcome.Completed(SignupResult.Active(signedIn)) => signedIn.session
+        case other => fail(s"the account was not activated: $other")
+      }
+      assertEquals(member.credential.userId, "ivan")
+      assertEquals(storage.read { reads =>
+        reads.browser(reads.directory(Some(settings), directory).map(user => user.copy(id = key(user.id))), member.secret).map(_.userId)
+      }.unsafeRunSync(), Some(key("ivan")))
+      // A view that wraps a store and states nothing of an operation refuses it: it must pass the call on.
+      val wrapped = storage.transaction { store =>
+        val view = new AccountStore {
+          export store.{directory, activeImperativeUsers, browser, bearer, tokens, administrator, installDeclared, loginReplacing, logout, revoke, imperative, indexing}
+          def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = store.issue(users, session, name)
+        }
+        Vector[() => Any](() => view.reconcile(keyed), () => view.reconciled(keyed), () => view.live(keyed, key(wide), first.credential.tokenId, first.credential.digest),
+          () => view.sessions(() => public, key)).map(call => scala.util.Try(call()).failed.toOption.map(_.getClass.getSimpleName))
+      }.unsafeRunSync()
+      assertEquals(wrapped.distinct, Vector(Some("UnsupportedOperationException")))
+    }
+  }
+
   test("sessionEnded is told by the unit that removed the session and by no unit after it: after a sign-out by the credential, a sign-out by the secret finds no session, and a sign-in that presents it, a revocation, an installation and its sweep remove nothing of it and tell nothing; each session is told once, by the unit that removed it") {
     val told = new Told
     withEffects(AccountRules.standard.copy(installation = AccountInstallation.Sweeping), told) { (storage, _) =>
@@ -589,6 +657,27 @@ final class PostgresAccountStorageSuite extends AccountStorageContract {
           assertEquals(shared.read(_.browser(users, session.secret)).unsafeRunSync(), Some(session.credential))
         }
       case other => fail(s"the PostgreSQL suite's storage is SharedAccountStorage, not ${other.getClass.getName}")
+    }
+  }
+
+  test("the store on a connection is the view of a unit of work in the transaction of the connection's owner: what it writes is read on that connection before the commit and by no other, is gone when the owner rolls back and kept when the owner commits") {
+    withStorage { shared =>
+      def store(c: Connection): AccountStore = SharedAccountStorage.store(c, fingerprints => fingerprints, AccountRules.standard, AccountEffects.none)
+      Using.resource(connect()) { owner =>
+        // The owner's transaction installs and signs in through the store, and does not commit.
+        store(owner).installDeclared(declared, users)
+        val undone = store(owner).loginReplacing(users, "alice", SyntheticPassword, verified, None).session
+        assertEquals((store(owner).reconciled(users), store(owner).browser(users, undone.secret)), (true, Some(undone.credential)))
+        assertEquals(shared.read(reads => (reads.reconciled(users), reads.browser(users, undone.secret))).unsafeRunSync(), (false, None))
+        // Nothing was committed, rolled back or closed by the store: the owner decides, and here undoes it.
+        assert(!owner.isClosed && !owner.getAutoCommit)
+        owner.rollback()
+        assertEquals((store(owner).reconciled(users), store(owner).browser(users, undone.secret)), (false, None))
+        store(owner).reconcile(users)
+        val kept = store(owner).loginReplacing(users, "alice", SyntheticPassword, verified, None).session
+        owner.commit()
+        assertEquals(shared.read(reads => (reads.reconciled(users), reads.browser(users, kept.secret), reads.browser(users, undone.secret))).unsafeRunSync(), (true, Some(kept.credential), None))
+      }
     }
   }
 }
