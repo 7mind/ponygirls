@@ -580,8 +580,13 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   kept to the microsecond: one that was stored with more decimals is cut.
 - **What a client can notice afterwards** (decided with the move). A token's name in a mint may hold no control
   character (`400 invalid`; on the WebSocket the text is "invalid token name"); existing names stay as they are. Of a
-  user's revoked issued tokens the 100 newest are kept: a revocation beyond that removes the oldest revoked ones from
-  the list (a receipt still names such a token by its id). A value presented as a bearer credential that has neither
+  user's revoked issued tokens the 100 newest are kept, and the older ones are removed from the table at two events:
+  when that user revokes a token, and, for every declared user, at a start whose declaration of the users differs from
+  the one last installed (a user added, removed, disabled, enabled, or with another login or password hash). The move
+  itself removes none: on a database of the previous release every revoked token is carried and the older ones go at
+  one of those two events; on a database of the release before migration 034, whose first start of this release
+  installs every user, they go in that start. A receipt still names such a token by its id, and
+  `tokens.most_revoked_of_one_owner` of the check script says before the upgrade whether a user has more than 100. A value presented as a bearer credential that has neither
   the form of the secrets the server makes nor the characters and lengths of a token file's secret is refused without
   a lookup, with the answer of an unknown secret. A start that is refused for its configured tokens (an id that
   another user's token or an issued token holds, a secret that another token holds, more than 100 tokens of one user)
@@ -605,7 +610,14 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   No row that the server wrote is one of them. The remedy is the removal of the listed rows by id with the server
   stopped (`DELETE FROM ch_tokens WHERE id='<id>'`): those tokens stop working, and a receipt that names one keeps its
   id. The script counts `ch_tokens`: it is run before this upgrade, and refuses (`refused-missing-objects`) once the
-  tokens have moved.
+  tokens have moved. It reads the table as the previous release has it. On a database of a release before migration
+  030, which this release still upgrades, it refuses too, exit 3, with `CSC.missing|public.ch_tokens.operate_jobs`
+  (before migration 005 also `public.ch_tokens.static_config`) and `CSC.result|refused-missing-objects`, before the
+  upgrade and after a refused start alike, since the start that adds the columns left nothing. There, if the start
+  was refused with the line above: with the server stopped give the table the columns by the statements of those two
+  migrations (`ALTER TABLE ch_tokens ADD COLUMN IF NOT EXISTS static_config boolean NOT NULL DEFAULT false; ALTER TABLE
+  ch_tokens ADD COLUMN IF NOT EXISTS operate_jobs boolean NOT NULL DEFAULT false;`), run the script, remove the rows
+  it lists, and start again.
 - **An offline step.** Stop the serving release, a stand-by included, before the first start of this release: the
   migration takes `ch_tokens` exclusively and waits for every transaction that uses it, under the start's lock timeout
   (a start that cannot take it fails and leaves nothing). An earlier server that is still running afterwards answers
@@ -624,12 +636,27 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   columns, and the time of creation in the text the server prints, so that a token is listed with the same time
   before and after. It empties `ponygirls_account_tokens` and removes the ledger row; the shared tables themselves stay,
   which the previous release ignores. A later start of this release moves again; tokens issued and revoked in between
-  survive both ways. Its lines are `DOWN035.<key>|<count>` (no id, owner, name or digest); `DOWN035.result|absent`
-  means that no view is under the name: the tokens have not moved there. It refuses, before any change
-  (`DOWN035.result|refused-tokens`, exit 3, with the two counts), a token whose id is no UUID in its canonical text and
-  a token whose owner has no row in `ch_users`: the previous release's table holds neither, and no row that this
-  release wrote is one; the script's header gives the query that finds them. It takes back the view of migration 035
-  and no other: a view under the name `ch_tokens` that is not that one is refused,
+  survive both ways. It returns the tokens that the shared table holds: a revoked token that was removed there (beyond
+  the 100 newest of its user, above) does not come back. Its lines are `DOWN035.<key>|<count>` (no id, owner, name or
+  digest); `DOWN035.result|absent` means that nothing or a table is under the name: the tokens have not moved there.
+  It refuses, before any change and in every mode (`DOWN035.result|refused-tokens`, exit 3, with four counts), a
+  token that the previous release's table or a later move of this release cannot take: an id that is no UUID in its
+  canonical text (`tokens.refused.id_no_uuid`: that table's uuid column would give it another text), an owner without
+  a row in `ch_users` (`tokens.refused.owner_without_user`), and a time of creation outside the years 0001 to 9999 of
+  UTC (`tokens.refused.created_before_year_1`, `tokens.refused.created_after_year_9999`, a time that is not finite
+  among them: migration 035 takes a year of four digits only, so a later start could not move such a row again). No
+  row that this release wrote is one: the move writes an id as the text of a uuid, a mint the text of a random UUID,
+  a configured token's id is the UUID of its configuration, and a time of creation is the server's clock. Such a row
+  was written by hand (one case comes through the move: a token of the previous release's table whose time was
+  written as hour 24 or second 60 of 9999-12-31, which PostgreSQL reads as the first instant of year 10000). The
+  script's header gives the query that finds them. With the server stopped, correct the row in
+  `ponygirls_account_tokens` (its id to the canonical text where no other row has that id, its `created_at` to a time
+  within those years) or remove the token, which then no longer works, and run the script again. A relation under
+  the name that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
+  composite type, an index) is refused before a plan in every mode, `DOWN035.relation|<kind>` and
+  `DOWN035.result|refused-another-relation`, exit 3, and nothing is read from it;
+  `down-034-shared-sessions.sql` refuses the same under `ch_sessions` (`DOWN034.…`). It takes back the view of
+  migration 035 and no other: a view under the name `ch_tokens` that is not that one is refused,
   `DOWN035.result|refused-another-view`, exit 3, in the preflight and again inside the transaction that would change,
   and nothing is changed. It knows the view from the catalog (its one text column `moved`, and its definition, the
   constant text that the migration writes) and runs the query of no view under the name; for that comparison it makes
@@ -649,19 +676,25 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   stand-by has `accounts.enabled` off, the stand-by answers `401` to that user's tokens until it is restarted with the
   new configuration, where before this release it accepted them once that start had committed. A collector stops an
   entry at a `401` until it is retried by hand: restart a stand-by with the configuration of the start.
-- **A start beside a serving stand-by, after the first application.** A later start takes no lock on the tokens: the
-  statements of migrations 005 and 030 for `ch_tokens` run only on a table, and the reconciliation's table lock is
-  gone. A bearer request therefore waits, as a browser request does, from migration 009, where the start takes
-  `ch_users`, until the start's first transaction ends, and no longer from 005; the wait ends none. The start reads the
-  shared token table once, and writes it only when its declaration changes a configured token, then under the
-  library's exclusion of that token's owner, which a mint and a revocation of the same owner take too: they take
-  effect one after the other. What can meet a start so that PostgreSQL ends one of the two (`deadlock detected`: the
+- **A start beside a serving stand-by, after the first application.** A later start takes no lock on `ch_tokens`: the
+  statements of migrations 005 and 030 for it run only on a table, and the reconciliation's table lock is gone. It
+  takes the shared token table in `SHARE` mode at every start (the index statement of the library's initialiser),
+  after `ch_users` and until its first transaction ends: a read passes that lock, and a write of a token row (a mint,
+  a revocation) waits for the end of that transaction, as the start's statement waits for a write in flight. A bearer
+  request therefore waits, as a browser request does, from migration 009, where the start takes `ch_users`, until the
+  start's first transaction ends, and no longer from 005; the wait ends none. The start reads the shared token table
+  once, and writes it only when its declaration changes a configured token, then under the library's exclusion of
+  that token's owner, which a mint and a revocation of the same owner take too: they take effect one after the
+  other. What can meet a start so that PostgreSQL ends one of the two (`deadlock detected`: the
   request is answered `503` or `500` `unavailable` and can be sent again, or the start fails, leaves nothing and is
   started again): the classes of the section above, without the token's mint, revocation and list that used
   `ch_tokens`; and one that this release adds for a mint and a revocation, which take the library's exclusion of their
-  user before they read `ch_users`, as an operation of the imperative accounts does: a mint or a revocation that has
-  taken that exclusion when the start takes `ch_users`, while the start asks for the same user's exclusion (a start
-  that changes that user, ends a session of it or writes a configured token of it).
+  user before they read `ch_users` in their unit, as an operation of the imperative accounts does: a mint or a
+  revocation that has taken that exclusion when the start takes `ch_users`, while the start asks for the same user's
+  exclusion. A start asks for a user's exclusion when it ends a session of that user or writes a configured token of
+  it, and for the exclusion of every declared user when its declaration changes any declared user. (A request first
+  resolves its session in a transaction of its own, which reads `ch_users`: one that arrives after the start took
+  `ch_users` waits there and holds nothing. Read from the code; no run of this release provokes it.)
 - **Cost.** Resolving a token is three statements where it was one (the directory of imperative accounts, the token's
   row, the user's row in `ch_users`); a secret that no token has costs two, a value of no admitted form one. A job
   operation's mutation checks its token again with four (the user's row shared, the directory, the token's row held,
