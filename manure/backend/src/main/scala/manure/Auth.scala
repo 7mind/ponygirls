@@ -261,10 +261,6 @@ private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit
 final class Accounts(metadata: Metadata,auth: Auth,later: LaterParts):
   /** The accounts where no wiring names its store's own failure type ([[LaterParts.classified]]). */
   def this(metadata: Metadata,auth: Auth) = this(metadata,auth,LaterParts.classified)
-  /** Whether `error` is a failure of the store these accounts are kept in, by the word they were given
-    * ([[LaterParts.ofStore]]): what the account plane's routes ask of a failure before they answer it (`Http`). A
-    * `503` for such a failure says when to come back (owner decision Q354). */
-  def ofStore(error: Throwable): Boolean = later.ofStore(error)
   /** A declared sign-in is always checked by PBKDF2 (`Derivation.SignIn`), whatever hasher the imperative core has. */
   private val derivations = new PasswordDerivations(PasswordHasher.Pbkdf2)
   def initialize(): IO[Unit] = metadata.transaction { tx => tx.accounts.initialize(); auth.install(tx.accounts) }
