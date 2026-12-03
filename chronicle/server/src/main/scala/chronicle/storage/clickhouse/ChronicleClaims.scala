@@ -35,9 +35,9 @@ private[clickhouse] object ClickHouseAttempt {
   * '''What a claim reads''' ([[read]]), at one head: the owners it asks, from the users' rows and their targets
   * (one statement); then one statement of its own over the queue's index (`ch.jobq`), which holds a row for each job
   * that is Queued or Running and nothing else, and which the server filters and orders: the Running jobs of the
-  * asked owners' target profiles that the rule can end, replace or hold a head back for (one whose lease has ended,
-  * one of another indexing epoch than its owner's, one whose source has another unfinished job of its profile; a
-  * job that is being worked on under a valid lease is not read), and of the Queued ones the first
+  * asked owners' target profiles that the rule can end, replace or hold a Running head back for (one whose lease has
+  * ended, one of another indexing epoch than its owner's, one beside which another job of its source and profile is
+  * Running; a job that is being worked on under a valid lease is not read), and of the Queued ones the first
   * [[ClaimRule.maxProbes]] that are due, have attempts left and wait
   * for no Running job of an older revision, in the order of the claim: today's order by owner and source, the
   * waiting order for each step of the lane by the time since which a job waits and its source. Then the rows of those
@@ -100,14 +100,17 @@ private[clickhouse] object Claims {
     * up to 84 of another. */
   val PairsAsked = 1200
   private val asked = "has(splitByChar(',', {pairs:String}), a1[7])"
-  /** The Running jobs of the asked owners' target profiles that the rule can end, replace or hold a head back for: one
-    * whose lease has ended, one of another indexing epoch than its owner's, and one whose source has another
-    * unfinished job of its profile (the head that waits for it, or the older job it waits for). A Running job under a
-    * valid lease, in its owner's indexing epoch, whose source has no other unfinished job of its profile is none of
-    * the rule's business: it is no candidate, the claim ends it in no way, and it holds no head back. A claim does not
-    * read it, so what a claim reads does not grow with the jobs that are being worked on. */
+  /** The Running jobs of the asked owners' target profiles that the rule can end, replace or hold a Running head back
+    * for: one whose lease has ended, one of another indexing epoch than its owner's, and one beside which another job
+    * of its source and profile is Running (a Running head waits for a Running job of an older revision whatever that
+    * job's lease; the store's own units leave no such two, a queue that was planted may hold them). A Running job
+    * under a valid lease, in its owner's indexing epoch, beside which no other job of its source and profile is
+    * Running is none of the rule's business: it is no candidate, a claim ends it in no way, and the one job that
+    * waits for it, its source's Queued head, is left out by the Queued jobs' own condition ([[queued]]). A claim does
+    * not read it, so what a claim reads does not grow with the jobs that are being worked on, whether or not their
+    * sources have a newer revision waiting. */
   private val running = s"SELECT key, a1[1] AS source, toUInt8(1) AS state FROM (SELECT key, a1 FROM q WHERE n1 = 1 AND $asked AND (t1 <= {now:Int64} " +
-    "OR NOT has(splitByChar(',', {epochs:String}), concat(a1[7], ':', a1[6])) OR (a1[1], s2) IN (SELECT a1[1], s2 FROM q GROUP BY a1[1], s2 HAVING count() > 1)) " +
+    "OR NOT has(splitByChar(',', {epochs:String}), concat(a1[7], ':', a1[6])) OR (a1[1], s2) IN (SELECT a1[1], s2 FROM q WHERE n1 = 1 GROUP BY a1[1], s2 HAVING count() > 1)) " +
     "ORDER BY key ASC LIMIT {bound:UInt64})"
   /** The Queued jobs that a claim may take as far as the queue's row tells: due, with attempts left, of an asked
     * owner's target profile, and with no Running job of their source and profile (which is of an older revision);

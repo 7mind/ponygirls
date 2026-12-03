@@ -334,15 +334,16 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     asks it over what the queue's index shows. A claim reads, at one head: the owners it asks (the users and their
     targets, one statement); then one statement of its own over `ch.jobq`, which holds a row for each job that is
     Queued or Running and no other, and which the server filters and orders: of the Running jobs of the asked
-    owners' target profiles those that the rule can end, replace or hold a head back for (one whose lease has ended,
-    one of another indexing epoch than its owner's, one whose source has another unfinished job of its profile) and,
-    of the Queued ones, the first `ClaimRule.maxProbes` (8) that are due, have attempts left and wait for no Running
-    job of an older revision, in the claim's order (today's: owner and source; the waiting order: for each of the
-    lane's two steps, the time since which a job waits and its source); then the rows of those jobs and of their
-    sources, one statement. A job that is being worked on under a valid lease, in its owner's indexing epoch, as its
-    source's only unfinished job is no candidate, is ended by no claim and holds no head back: a claim does not read
-    it, so what a claim reads does not grow with the jobs in work. The rule is asked over exactly these, with the
-    unit's stamp as the store's clock, and
+    owners' target profiles those that the rule can end, replace or hold a Running head back for (one whose lease
+    has ended, one of another indexing epoch than its owner's, one beside which another job of its source and
+    profile is Running, which the store's own units never leave) and, of the Queued ones, the first
+    `ClaimRule.maxProbes` (8) that are due, have attempts left and wait for no Running job of an older revision, in
+    the claim's order (today's: owner and source; the waiting order: for each of the lane's two steps, the time
+    since which a job waits and its source); then the rows of those jobs and of their sources, one statement. A job
+    that is being worked on under a valid lease, in its owner's indexing epoch, is no candidate and is ended by no
+    claim, and the head that waits for it is left out by the statement itself: a claim does not read it, so what a
+    claim reads does not grow with the jobs in work, whether or not their sources have a newer revision waiting.
+    The rule is asked over exactly these, with the unit's stamp as the store's clock, and
     takes a job only when the job's own row and its source's row at that head make it a candidate: the statement
     decides which jobs the rule looks at, never what a claim may take. **A claim is a read and then units.** The read
     is a unit that only reads: a claim that finds nothing to end and nothing to take ends there and has sent no
