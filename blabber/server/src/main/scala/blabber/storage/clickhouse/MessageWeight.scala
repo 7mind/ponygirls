@@ -7,7 +7,7 @@ import ponygirls.clickhouse.Row
 /** What a message weighs in an answer of the engine: the bytes of its row's line in the answer of a range, which is
   * what the engine's answer bound (`EngineConfig.maxAnswerBytes`) is held against. A range's answer beyond that bound
   * is a read that failed, the unit's last (`store-unavailable`), and it fails the same way each time it is made; so
-  * the page of a range of messages is counted from here ([[StoreShape.messagePage]]), on the heaviest row the service
+  * the page of a range of messages is counted from here ([[StoreShape.page]]), on the heaviest row the service
   * admits, and not from the bodies alone.
   *
   * '''How an answer spells a row''' (`FORMAT JSONEachRow`: [[line]], [[text]]). The row's body is the message's JSON

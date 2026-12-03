@@ -10,7 +10,7 @@ import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.CountDownLatch
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Engines, Fault, FaultProxy, Held, KeyRange, TestDatabase, UnitLimits, Wire, WireAnswer, WireRequest}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, Engines, Fault, FaultProxy, Held, KeyRange, TestDatabase, UnitLimits, Wire, WireAnswer, WireRequest}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -313,7 +313,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
     run(one(shape).use { (database, storage) =>
       val large = "x" * 3000
       for {
-        _ <- IO(assertEquals(shape, StoreShape(1024, 256, 256, 8)))
+        _ <- IO(assertEquals(shape, StoreShape(1024, 256, 256, 8, 64L * 1024 * 1024, Fixtures.limits.bodyBytes)))
         alice <- storage.chat.transaction(session(_, "alice", "pi:a1"))
         bob <- storage.chat.transaction(session(_, "bob", "pi:b1"))
         _ <- storage.chat.transaction { unit =>
@@ -444,8 +444,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
   }
 
   /** The shape of a serving process for a service of `limits`, over an engine that takes answers of `answerBytes`. */
-  private def serving(answerBytes: Long, limits: Limits): StoreShape =
-    StoreShape.production(answerBytes, limits.bodyBytes, limits.participantsPerRoom, limits.recipients)
+  private def serving(answerBytes: Long, limits: Limits): StoreShape = StoreShape.production(answerBytes, limits.bodyBytes)
   /** One process whose engine takes answers of `answerBytes` at the most, its storage of the shape of a serving
     * process for `limits` and laid out. */
   private def answering(answerBytes: Long, limits: Limits): Resource[IO, (ClickHouseEngine, ClickHouseBlabberStorage)] =
@@ -534,7 +533,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
     engine <- Engines.over(database, Engines.Units, longest)
     other <- Engines.over(database, Engines.Units, default)
   } yield (database, engine, longest, other, default)).use { (database, engine, longest, other, default) =>
-    val shape = StoreShape.production(ponygirls.clickhouse.ServerSuite.AnswerBytes, bodyBytes, participantsPerRoom, recipients).copy(bucket = 1)
+    val shape = StoreShape.production(ponygirls.clickhouse.ServerSuite.AnswerBytes, bodyBytes).copy(bucket = 1)
     val built = storage(engine, shape)
     def counted(stored: StoredMessage): Long = MessageWeight.line(BlabberRows.message(stored, shape.bucket))
     /** The first message and the last, each alone in the answer of a range, and each of the three by its key. */
@@ -580,10 +579,12 @@ final class ClickHouseStorageSuite extends ChatSuite {
   }
 
   test("a page of the heaviest rows on an engine whose answer holds that page and not a row more: nine are answered and ten are not, and a history in each direction, a pull's messages, the room list's unread count and the projection's read of the room pass over 19 of them") {
-    val limits = Fixtures.limits.copy(bodyBytes = 1024, recipients = 2, participantsPerRoom = 4)
+    // The heaviest rows by the count of a page, which takes the recipients and the outlooks at the most a
+    // configuration admits whatever the limits say.
+    val limits = Fixtures.limits.copy(bodyBytes = 1024, recipients = Limits.MaxRecipients, participantsPerRoom = Limits.MaxParticipantsPerRoom)
     val row = MessageWeight.row(limits.bodyBytes, limits.participantsPerRoom, limits.recipients)
     val seqs = (1 to 19).toVector
-    assertEquals(row, 10020L)
+    assertEquals(row, 182950L)
     run(answering(9 * row, limits).use { (engine, storage) =>
       for {
         room <- heaviest(engine, storage, limits.recipients)
@@ -599,7 +600,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
             view.rooms(reader, Start, 1000).map(_.reading), view.chatMessages(room.room, None, 0, SearchService.ProjectionBatch).map(_.seq))
         }
         _ = assertEquals(read, (Some(seqs), Some(seqs), Some(seqs -> 0), Vector(Some(Reading(0, 19, 0))), seqs))
-        _ = assertEquals(serving(9 * row, limits).messagePage, 9, "each of them in pages of nine")
+        _ = assertEquals(serving(9 * row, limits).page(limits.bodyBytes), 9, "each of them in pages of nine")
       } yield ()
     })
   }
@@ -628,6 +629,86 @@ final class ClickHouseStorageSuite extends ChatSuite {
         start <- told(world.search.reproject)
         _ = assertEquals((earlier, history, pull, unread, room, start),
           (Right(posted), Right(posted.map(_ -> true)), Right((posted, 0, 8)), Right(Some(Reading(0, 8, 0))), Right(posted), Right(())))
+      } yield ()
+    })
+  }
+
+  /** The shape of a serving process on production's answers for a service whose bodies are of `bodyBytes` at the most. */
+  private def ofBodies(bodyBytes: Int): StoreShape = StoreShape.production(EngineConfig.ProductionAnswerBytes, bodyBytes)
+  /** The store's layout row as it is in the store, and the slot of the newest unit. */
+  private def laid(database: TestDatabase): (String, Long) =
+    (database.rows("SELECT body FROM control WHERE kind = 'blabber.layout' ORDER BY seq DESC LIMIT 1").head.text("body"), head(database))
+
+  test("the store records the largest limits.bodyBytes it was migrated with, in its layout row beside the bucket: an empty store is laid out with the storage's, a migrate for a larger limit raises the record in its unit, and one for the same or a smaller limit writes nothing") {
+    run(ClickHouseAdapter.database.flatMap(database => ClickHouseAdapter.engine(database).map(database -> _)).use { (database, engine) =>
+      def migratedFor(bodyBytes: Int): IO[(String, Long)] = storage(engine, ofBodies(bodyBytes)).migrate *> IO(laid(database))
+      for {
+        first <- migratedFor(65536)
+        same <- migratedFor(65536)
+        lower <- migratedFor(8192)
+        higher <- migratedFor(Limits.MaxBodyBytes)
+        back <- migratedFor(65536)
+        (before, after) = ("""{"layout":3,"bucket":1024,"bodyBytes":65536}""", """{"layout":3,"bucket":1024,"bodyBytes":1048576}""")
+        _ = assertEquals(Vector(first, same, lower, higher, back), Vector(before -> first._2, before -> first._2, before -> first._2, after -> (first._2 + 1), after -> (first._2 + 1)))
+        // The bucket is the store's own whatever a later storage was built with, and so is the record.
+        _ <- storage(engine).migrate
+        _ = assertEquals(laid(database), after -> (first._2 + 1))
+      } yield ()
+    })
+  }
+
+  test("a process whose limits.bodyBytes is above the store's record and that has not migrated is refused where it first needs the layout, by a read of a message, a history and a post, and nothing of it is written; once it has migrated the record is its limit and it serves, a body of that limit too") {
+    run(ClickHouseAdapter.database.flatMap(database => ClickHouseAdapter.engine(database).map(database -> _)).use { (database, engine) =>
+      val fault = ConfigFault("the store's record of limits.bodyBytes is 8192, below this configuration's: migrate it first")
+      for {
+        small <- migrated(engine, ofBodies(8192))
+        alice <- small.chat.transaction(session(_, "alice", "pi:a1"))
+        _ <- small.chat.transaction(append(_, alice, "stored under the lower limit", "r1"))
+        large = storage(engine, ofBodies(65536))
+        before <- IO(laid(database))
+        refused <- Vector(large.chat.read(_.message(MainRoom, 1)).void, large.chat.read(_.history(MainRoom, Everything, HistoryPage.Newest, 10)).void,
+          large.chat.transaction(append(_, alice, "a" * 65536, "r2")).void).traverse(_.attempt.map(_.left.toOption))
+        _ = assertEquals((refused, laid(database)), (Vector.fill(3)(Option[Throwable](fault)), before))
+        // A process of the store's own limit, and one of a lower limit, need no migrate for it.
+        lower <- storage(engine, ofBodies(1024)).chat.read(_.message(MainRoom, 1).map(_.body))
+        _ = assertEquals(lower, Some("stored under the lower limit"))
+        _ <- large.migrate
+        stored <- large.chat.transaction(append(_, alice, "a" * 65536, "r2")) *> bodies(large.chat).map(_.map(_.length))
+        _ = assertEquals((stored, laid(database)._1), (Vector(28, 65536), """{"layout":3,"bucket":1024,"bodyBytes":65536}"""))
+      } yield ()
+    })
+  }
+
+  test("a store whose record is of bodies that one answer of the engine no longer holds: a migrate and a serving process's first unit are refused with the weight of such a message, the engine's bound and the store's record by its name, and nothing is written") {
+    run(ClickHouseAdapter.database.flatMap(database => ClickHouseAdapter.engine(database).map(database -> _)).use { (database, engine) =>
+      val fault = ConfigFault("the store's record of limits.bodyBytes, 1048576: a message it has admitted weighs up to 7515858 bytes in an answer of the store, and the store's engine takes answers of 4194304 bytes")
+      for {
+        _ <- storage(engine, ofBodies(Limits.MaxBodyBytes)).migrate
+        before <- IO(laid(database))
+        lowered = storage(engine, StoreShape.production(4L * 1024 * 1024, 8192))
+        refused <- Vector(lowered.migrate, lowered.chat.read(_.message(MainRoom, 1)).void).traverse(_.attempt.map(_.left.toOption))
+        _ = assertEquals((refused, laid(database)), (Vector.fill(2)(Option[Throwable](fault)), before))
+        // The same limit of a body on an engine whose answer holds such a message: migrated without a write, and served.
+        held = storage(engine, StoreShape.production(8L * 1024 * 1024, 8192))
+        served <- held.migrate *> held.chat.read(_.message(MainRoom, 1))
+        _ = assertEquals((served, laid(database)), (None, before))
+      } yield ()
+    })
+  }
+
+  test("a store of the first layout, whose row holds the bucket alone, and a row of this layout's number without the record or with none of a byte, are refused by migrate and by a unit that needs the layout, and nothing is written") {
+    run(ClickHouseAdapter.database.flatMap(database => ClickHouseAdapter.engine(database).map(database -> _)).use { (database, engine) =>
+      val unknown = Option[Throwable](ConfigFault("unknown database migration"))
+      for {
+        _ <- engine.createTables(Nil)
+        refused <- Vector("""{"layout":1,"bucket":16}""", """{"layout":3,"bucket":16}""", """{"layout":3,"bucket":16,"bodyBytes":0}""").traverse { body =>
+          for {
+            _ <- engine.write(_.put(ponygirls.clickhouse.Row(BlabberKinds.Layout, BlabberKinds.LayoutKey, body, ponygirls.clickhouse.Columns.empty)))
+            before <- IO(laid(database))
+            answers <- Vector(storage(engine).migrate, storage(engine).chat.read(_.message(MainRoom, 1)).void).traverse(_.attempt.map(_.left.toOption))
+          } yield (answers, laid(database) == before, before._1 == body)
+        }
+        _ = assertEquals(refused, Vector.fill(3)((Vector(unknown, unknown), true, true)))
       } yield ()
     })
   }

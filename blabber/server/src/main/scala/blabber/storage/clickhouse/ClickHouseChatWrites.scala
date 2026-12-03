@@ -32,7 +32,7 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   *
   * `index`: the retrieval adapter, which writes a message's source through this unit's view. */
 private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: WriteView, shape: StoreShape, index: ClickHouseRetrieval, standing: CallerStanding)
-    extends ClickHouseChatReads(unit, shape, index, standing) with ChatTransaction {
+    extends ClickHouseChatReads(unit, index, standing) with ChatTransaction {
   import BlabberKinds.{Counter, CounterKey, Due, Identity, Member, Request}
   /** A write that breaks an invariant of the store. */
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("store invariant: " + invariant)
