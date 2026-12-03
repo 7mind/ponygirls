@@ -500,7 +500,7 @@ below).
   error=JdbcFailure message="database-unavailable"` (42809: the object is of the wrong kind). This
   is deliberate: started there, that release would make an empty `ch_sessions` and serve, none of its revocations
   would reach the sessions in the shared table, and those would be valid again at the next start of this release.
-- **Rollback.** Stop the server and run `chronicle/scripts/down-034-shared-sessions.sql` (read-only preflight, then
+- **Rollback.** Stop the server and run `chronicle/scripts/down-034-shared-sessions.sql` (a preflight first, then
   `mode=apply` with the confirmation it names) **before** starting the previous release. It puts `ch_sessions` back as
   that release has it and copies back every session of an enabled user that was made under the password hash the user
   has now, each with its end as it is: a session past its end comes back with that end, the previous release refuses it
@@ -510,38 +510,42 @@ below).
   ignores. A later start of this release moves again; sessions made in between survive both ways. Its lines are
   `DOWN034.<key>|<count>` (no row, owner or digest); `DOWN034.result|absent` means that no view is under the name: the
   sessions have not moved there. It takes back the view of migration 034 and no other: a view under the name
-  `ch_sessions` that is not that one (its one column `moved`, its row beginning with the migration's text) is refused,
-  `DOWN034.result|refused-another-view`, exit 3, in the preflight and again inside the transaction that would change,
-  and nothing is changed. Like the other down scripts it addresses the schema `public`. If the view was removed by hand
+  `ch_sessions` that is not that one is refused, `DOWN034.result|refused-another-view`, exit 3, in the preflight and
+  again inside the transaction that would change, and nothing is changed. It knows the view from the catalog (its one
+  text column `moved`, and its definition, the constant text that the migration writes) and runs the query of no view
+  under the name, so that a refusal has not run what another view would do; for that comparison it makes one temporary
+  view of its own session. Like the other down scripts it addresses the schema `public`. If the view was removed by hand
   and the previous release served without the script, the next start of this release ends every session the shared table
   held (it cannot know which of them that release revoked) and carries those made in between.
 - **A process and its declaration.** A server process serves a configured user's session only while its own
-  configuration of that user (id, login, password hash, enabled) is the one the last start installed. A stand-by
-  that keeps running while a start installs another declaration of a user answers `401` to that user's sessions and
-  sign-ins, also for a user that start added or enabled again, and for the accounts of the imperative plane while the
-  stand-by has `accounts.enabled` off, until it is restarted with the new configuration. Before this release it
-  followed `ch_users` as the start wrote it.
-- **A start beside a serving stand-by, after the first application.** A later start no longer takes the session table
-  exclusively, and it ends no check of a session that is in flight. Its first transaction still takes tables in the
-  order of its migrations and holds each to its end: exclusively `ch_jobs` (003), `ch_tokens` (005) and then `ch_users`
-  (009), which every check of a credential reads; after that the shared session and token tables in `SHARE` mode (the
-  library initialiser's index statements) and, in a start that changes a user or ends sessions, the library's exclusion
-  of those owners. So every authenticated request waits from migration 009 until that transaction ends (a bearer request
-  from 005, as before), a few tens of milliseconds in a start that changes nothing: measured on the test host, such a
-  start took 29 to 80 ms and the longest check or renewal beside it under 40 ms, and none was ended. A check of a
-  session, a renewal, a sign-in and a sign-out reach `ch_users` before they hold anything that a start needs (the
-  renewal reads its user's row before it takes its session's row), so they only wait. PostgreSQL ends a request, or the
-  start, only where each holds what the other waits for (`deadlock detected`, after its deadlock timeout): the request
-  is answered `503` or `500` `unavailable` and can be sent again, or the start fails, leaves nothing and is started
-  again. What can still meet a start that way: a unit that has checked its session or token, and so holds `ch_users`,
-  and then uses a table which the start took before 009, while the start waits at 009: a token's mint or revocation and
-  the account read's list of tokens (`ch_tokens`), a mutation, a job operation or a read that uses `ch_jobs`,
-  `ch_chunks` or `ch_generations`, as before this release; and an operation of the imperative accounts (a sign-up, a
-  sign-in, a change of an account), which takes the library's exclusion of the directory or of its account before it
-  reads `ch_users`, while the start asks for the same exclusion in its installation: the directory's at every start, as
-  before this release, and an account's when the start ends that account's sessions (the master switch turned off).
-  Before this release every start beside a stand-by also ended the session reads in flight: measured on the test host,
-  each such start took about a second and ended one authenticated request of each concurrent caller.
+  configuration of that user (id, login, password hash, enabled) is the one the last start installed. A stand-by that
+  keeps running while a start installs another declaration of a user answers `401` to that user's sessions and sign-ins,
+  also for a user that start added or enabled again, and for the accounts of the imperative plane while the stand-by has
+  `accounts.enabled` off, until it is restarted with the new configuration. Before this release it followed `ch_users`
+  as the start wrote it. - **A start beside a serving stand-by, after the first application.** A later start no longer
+  takes the session table exclusively, and it ends no check of a session that is in flight. Its first transaction still
+  takes tables in the order of its migrations and holds each to its end: exclusively `ch_jobs` (003), `ch_tokens` (005)
+  and then `ch_users` (009), which every check of a credential reads; after that the shared session and token tables in
+  `SHARE` mode (the library initialiser's index statements) and, in a start that changes a user or ends sessions, the
+  library's exclusion of those owners. So every authenticated request waits from migration 009 until that transaction
+  ends (a bearer request from 005, as before), a few tens of milliseconds in a start that changes nothing: measured on
+  the test host, such a start took 29 to 80 ms and the longest check or renewal beside it under 40 ms, and none was
+  ended. A check of a session, a renewal, a sign-in and the two HTTP sign-outs reach `ch_users` before they hold
+  anything that a start needs (the renewal reads its user's row before it takes its session's row), so they only wait.
+  PostgreSQL ends a request, or the start, only where each holds what the other waits for (`deadlock detected`, after
+  its deadlock timeout): the request is answered `503` or `500` `unavailable` and can be sent again, or the start fails,
+  leaves nothing and is started again. What can still meet a start that way: a unit that has checked its session or
+  token, and so holds `ch_users`, and then uses a table which the start took before 009, while the start waits at 009: a
+  token's mint or revocation and the account read's list of tokens (`ch_tokens`), a mutation, a job operation or a read
+  that uses `ch_jobs`, `ch_chunks` or `ch_generations`, as before this release; a unit that holds a table which the
+  start takes after 009 and then needs `ch_users`, while the start waits for that table: every mutation over the
+  WebSocket, its Logout among them, reads its receipt in `ch_mutations` (which the start takes in 030) before it takes
+  its user's row, as before this release; and an operation of the imperative accounts (a sign-up, a sign-in, a change of
+  an account), which takes the library's exclusion of the directory or of its account before it reads `ch_users`, while
+  the start asks for the same exclusion in its installation: the directory's at every start, as before this release, and
+  an account's when the start ends that account's sessions (the master switch turned off). Before this release every
+  start beside a stand-by also ended the session reads in flight: measured on the test host, each such start took about
+  a second and ended one authenticated request of each concurrent caller.
 - **Cost.** Resolving a session is four statements where it was one (the directory of imperative accounts, the
   session's row, its user's fingerprint, the user's row in `ch_users`; three for an account of the imperative plane),
   and so is every check of a session inside a request: a raw download repeats it for each window. The directory's
