@@ -1527,7 +1527,9 @@ refused start would be a behaviour PostgreSQL does not have; bodies always count
 eight rows for every installation). **The store records the largest `limits.bodyBytes` it was migrated with**, in its
 layout row beside the bucket (`{"layout":3,"bucket":1024,"bodyBytes":8192}`), and a page is counted from the larger
 of the record and the configured limit, where a process learns its layout: once, with its first unit that needs a
-message's key or a page, or from its own `migrate`. `migrate` raises the record where the configuration's limit is
+message's key or a page, or from its own `migrate`. (A `migrate` beside a serving process may raise the record; the
+serving process keeps the page it counted, which stays sufficient because it stores no body above its own limit and
+one process serves a database, Q293.) `migrate` raises the record where the configuration's limit is
 larger, in its unit, and puts nothing where it is not; nothing lowers it; no start is refused for a lowered limit. A
 process whose limit is above the record and which has not migrated is refused where it first needs the layout ("the
 store's record of limits.bodyBytes is N, below this configuration's: migrate it first"), as one on a store without a
@@ -1694,6 +1696,47 @@ and the listener then closes the connection although the answer says `Connection
 socket that sends its headers first; with the JDK's client the next request on that connection ended `HTTP/1.1
 header parser received no bytes` twice). It is the listener's handling of an unread body and not the store's; a
 client has to connect again. Whether an answer given before the body should say `Connection: close` is open.
+
+### 9.16 The selection on the storage's record of the largest body, and the review of S2-B5-2 (slice S2-B5-3, 2026-12-03)
+
+S2-B5 and S2-B5-2 were approved and not merged: S2-B1-3 changed the layout row under them (9.13: layout 3, the
+record of the largest `limits.bodyBytes`). This slice merged `agent/blabber-message-page` at `88a4a3066` and is built
+on it. No sentence of a port, no route's answer, no member of `Config` and nothing of how a page is counted changed;
+`Main`'s call of `StoreShape.production` keeps its two arguments. Evidence:
+`.local/storage-ports/evidence/blabber-store-selection/followup-2/`.
+
+- **The expectations that followed the storage** (the only existing ones that changed): `ClickHouseMainSuite`'s
+  `LayoutRow`, `{"layout":1,"bucket":1024}`, is `{"layout":3,"bucket":1024,"bodyBytes":8192}` (two cases: "serve on a
+  database that holds nothing", "check-config reaches no store; migrate lays out"). Its row of a layout to refuse,
+  `{"layout":2,"bucket":1024}`, stays, and is refused for its number (`StoreLayout.laid` compares the number before
+  it reads a member); the layout case arranges beside it a row with every member this binary writes under a later
+  number, `{"layout":4,"bucket":1024,"bodyBytes":8192}`, refused with the same line. The README's row `migrate` of
+  "A start" names the record.
+- **The two starts, through `Main`** (a case of `ClickHouseMainSuite`, 31 s at a load of 68 to 46). One database,
+  three serving processes. Under `limits.bodyBytes` 8 192 the store is laid out with that record. A start under
+  1 MiB raises the record in its own `migrate` stage (`Main.run` runs `stage("migrate", …)` for `serve` before it
+  serves) and stores, through `POST /api/v1/post`, ten bodies of 1 MiB of control characters: the heaviest a body
+  can be, a page of such rows is 8, and ten are beyond one answer of the store (70 MiB against 64). A start under
+  8 192 again leaves the record (the layout row holds its two versions, 8 192 and 1 048 576, after each start), and
+  a history, a pull of another session and the room list answer: every byte of the ten bodies is counted in the
+  history's and in the pull's answer. Full megabytes fit the leg's bound; nothing was made smaller.
+- **The README** says what an operator must know of the record ("Selecting it": raising takes effect at the next
+  start's `migrate` stage; lowering never makes the pages larger again; 256 rows a page at 8 KiB, 8 at 1 MiB).
+  S2-B1-3's advisory (documentation only): `StoreLayout`'s Scaladoc, the README and 9.13 say that a `migrate` beside
+  a serving process may raise the record and why the serving process's page stays sufficient.
+- **The review of S2-B5-2.** A1: "every request" is a request that needs a credential; `health` and `versions` reach
+  neither the accounts nor the store (read from `Http.dispatch`), so `health` does not tell that the store is away;
+  the older sentence on a refused reload has the same exception. A2: `PostgresMainSuite` (the PostgreSQL lane, one
+  case): `Main` in a child JVM on the lane's own database with a `clickhouse` section beside `database` at an address
+  where the case listens: `migrate` exit 0, `serve` to its ready line and exit 0, no line of ClickHouse, nobody
+  connects. Mutation, reverted: `Main` waiting for that section after PostgreSQL's pool is opened fails it
+  (`clickhouse-unreachable`). A3: `database-wait` is 0.24 to 0.32 s, as the kept report has it.
+- **The listener of 9.15's "found"** is the service's own: Ember's server as `Main` builds it (`Main.scala`,
+  `EmberServerBuilder` in the stage `bind`) over `http.Connections`' sockets, which only read. `Http.callWithin`
+  admits a caller before it reads the body; a request refused there is answered with its body unread. A client then
+  sees its `503` say `Connection: keep-alive` and the server close the connection: its next request on that
+  connection gets no answer (the JDK's client: `HTTP/1.1 header parser received no bytes`) and has to be sent on a
+  new one. Why Ember closes was not read in its code here; seen with a raw socket (9.15).
 
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
