@@ -638,4 +638,62 @@ class AccountHttpTest extends munit.FunSuite {
       } yield ()
     }.unsafeRunSync()
   }
+
+  // Since the tokens are rows of the shared account library (slice C2b; row 23 of section 3 of its design), the name of
+  // a token that a request issues holds no control character: U+0000 to U+001F and U+007F to U+009F. Chronicle judges
+  // the name itself before it asks the library (Auth.issueHeld), its length first, as before the move, and then its
+  // characters, each with a refusal of its own, so that the one `invalid` the library answers after them stays the
+  // limit's (TokenVisibilityTest). The account plane answers a refusal's code alone; the mutation plane its text too.
+  /** Names of 1 to 128 characters with a control character: a tab, a line feed, U+0000, U+007F, U+0085 and U+009F. */
+  private val controlled=List("tab\there","line\nfeed","nul\u0000l","del\u007f","next\u0085line","last\u009f")
+  /** The tokens that `a` holds: issued ones, by name. */
+  private def issuedNames(f: Fixture): List[String] = f.services.database.transaction(c => Sql.rows(c,"SELECT name FROM ponygirls_account_tokens WHERE owner='a' AND NOT managed ORDER BY name")(_.getString(1)))
+  test("a mint on the account plane whose name holds a control character is refused, 400 invalid, without a cookie, and issues nothing; a name without one, of the longest length, is issued") {
+    fixture.use { f => for {
+      logged <- f.login("a")
+      refused <- controlled.traverse(name => f.post("a","/tokens",logged.cookie,Json.obj("name"->Json.fromString(name),"scopes"->Json.arr(Json.fromString("Read"))).noSpaces))
+      after <- IO.blocking(issuedNames(f))
+      issued <- f.post("a","/tokens",logged.cookie,Json.obj("name"->Json.fromString("n"*127+"\u00a0"),"scopes"->Json.arr(Json.fromString("Read"))).noSpaces)
+      _ <- IO {
+        refused.zip(controlled).foreach { (reply,name) =>
+          assertEquals((reply.status,reply.code,reply.headers.get(CIString("Set-Cookie"))),(Status.BadRequest,"invalid",None),name.map(_.toInt).mkString(" "))
+        }
+        assertEquals(after,Nil)
+        assertEquals((issued.status,issued.json.hcursor.downField("token").get[String]("name").toOption),(Status.Ok,Some("n"*127+"\u00a0")),"U+00A0 is no control character")
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("a mint on the mutation plane whose name holds a control character is refused, invalid \"invalid token name\", stores no receipt and issues nothing; a name without one is minted") {
+    fixture.use { f => for {
+      logged <- f.login("a")
+      _ <- IO.blocking {
+        val auth=new Auth(f.services.database,f.config)
+        val identity=auth.browser(logged.cookie.stripPrefix("chronicle_session="))
+        def mint(name: String): Result = auth.mutate(identity,ClientEnvelope(java.util.UUID.randomUUID(),Operation.MintToken(name,List(Scope.Read))))
+        def receipts: Int = f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_mutations WHERE owner='a'")(_.getInt(1)).get)
+        controlled.foreach(name => assertEquals(intercept[DomainError](mint(name)),DomainError("invalid","invalid token name"),name.map(_.toInt).mkString(" ")))
+        assertEquals((issuedNames(f),receipts),(Nil,0))
+        assertEquals(mint("n"*127+"\u00a0").asInstanceOf[Result.Token].result.token.name,"n"*127+"\u00a0")
+        assertEquals((issuedNames(f).size,receipts),(1,1))
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("a mint whose name is too long and holds a control character is refused for its length, as a name that is only too long and as before the tokens moved: invalid \"invalid text length\" on the mutation plane, 400 invalid on the account plane; an empty name likewise") {
+    fixture.use { f =>
+      val names=List("n"*129,"n"*128+"\t","\t"+"n"*128,"")
+      for {
+        logged <- f.login("a")
+        account <- names.traverse(name => f.post("a","/tokens",logged.cookie,Json.obj("name"->Json.fromString(name),"scopes"->Json.arr(Json.fromString("Read"))).noSpaces))
+        _ <- IO.blocking {
+          val auth=new Auth(f.services.database,f.config)
+          val identity=auth.browser(logged.cookie.stripPrefix("chronicle_session="))
+          names.foreach(name => assertEquals(intercept[DomainError](auth.mutate(identity,ClientEnvelope(java.util.UUID.randomUUID(),Operation.MintToken(name,List(Scope.Read))))),DomainError("invalid","invalid text length"),s"a name of ${name.length} characters"))
+          account.foreach(reply => assertEquals((reply.status,reply.code),(Status.BadRequest,"invalid")))
+          assertEquals(issuedNames(f),Nil)
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
 }
