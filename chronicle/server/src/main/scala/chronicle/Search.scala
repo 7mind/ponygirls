@@ -38,7 +38,9 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *    (ids only, never delivered to the caller) and is bounded: a scope that names more than
   *    [[SessionScopePolicy.maximumSessions]] sessions, both lists together and counted of the sessions the reader may
   *    read after the rule of names, is refused `invalid` ([[SessionScopePolicy.bounded]]), never cut to the bound, in
-  *    every read and before anything of it is charged beyond what precedes the filter's validation.
+  *    every read and before anything of it is charged beyond what precedes the filter's validation. A scope is
+  *    resolved, and so bounded, only after it and the filter are validated: a read with a malformed filter and a
+  *    scope over the bound is refused for its filter ([[SearchPolicy.validate]]), on every backend.
   *  - '''Times.''' A start and a bound are compared as the microseconds [[SearchPolicy.microsecond]] gives each text:
   *    what PostgreSQL's `timestamptz` makes of it, which is the nearest microsecond except at half a microsecond, where
   *    it is not the decimal rounding. The texts that rule places are its ''domain'', [[SearchPolicy.places]]: an
