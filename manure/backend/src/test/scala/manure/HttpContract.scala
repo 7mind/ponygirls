@@ -1323,6 +1323,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         }
       }
       download <- h.app.run(request(Method.GET,s"/view/${a.artifact.id}/__manure/files/run.sh/content"))
+      _ <- download.body.compile.drain
       _ <- IO(assertEquals(contentType(download),Some("application/octet-stream"),"attachment downloads stay opaque"))
     yield ()
   }}
