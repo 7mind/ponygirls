@@ -1334,7 +1334,11 @@ cells, 24 sessions per arm each. 360 sessions.
   in the first or second person and at most 2 invalid answers. Otherwise the shipped texts stay and the user
   decides with the counts. Nothing is run after it for this question.
 
-`gpt-6-luna` of batch 5 is still running while this is written; it decides nothing.
+`gpt-6-luna` of batch 5 was still running while this was written; it decides nothing. Its numbers, added when it had
+finished (119 sessions; one tool session of arm A hung past its deadline and was stopped, so that arm has 47): record
+right in 14 of 47 tool sessions of arm A and 17 of 48 of arm AF; an entry of its own for every stated objective by
+its turn in 36 and 44; sessions with a string in the first or second person 15 of 59 and 0 of 60; invalid checkpoint
+answers 1 and 2.
 
 ### Results of batch 5's confirmation (amendment 8; 360 sessions, none failed)
 
