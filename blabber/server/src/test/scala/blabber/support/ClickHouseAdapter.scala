@@ -23,6 +23,8 @@ import scala.concurrent.duration.*
   * what the adapter does in pages and in buckets: a bucket of 16 sequences (1 024 in production: no case of the
   * contract stores 1 024 messages in a room, so with production's bucket nearly no line that names a bucket would
   * run), a page of 5 participants and of 7 messages (256 in production), and a part of one row for retention (8).
+  * Its two other values are those of the suites' engines and services: production's answers of an engine
+  * ([[config]]) and the fixture's limit of a body, which a store of a case is laid out with.
   * The production values are held by the storage's own suite (`ClickHouseStorageSuite`).
   *
   * '''The bound of a case''' on this leg is five minutes (owner decision Q297; [[bound]]), where the three other
@@ -33,7 +35,8 @@ import scala.concurrent.duration.*
 object ClickHouseAdapter extends StoreAdapter {
   val label = "clickhouse"
   override val bound: FiniteDuration = 5.minutes
-  val Shape: StoreShape = StoreShape(bucket = 16, participantPage = 5, messagePage = 7, expiryPart = 1)
+  val Shape: StoreShape = StoreShape(bucket = 16, participantPage = 5, messagePage = 7, expiryPart = 1,
+    maxAnswerBytes = EngineConfig.ProductionAnswerBytes, bodyBytes = Fixtures.limits.bodyBytes)
 
   def database: Resource[IO, TestDatabase] = Resource.make(IO.blocking(new TestDatabase(OwnedServer.required)))(database => IO.blocking(database.close()))
   /** Production's bounds of an engine, with the suites' short pause between the attempts of a commit in doubt. */
