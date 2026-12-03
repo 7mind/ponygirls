@@ -51,6 +51,12 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   protected val controls: Boolean = index.controlsIndexing
 
   protected def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value), "invalid", "invalid Unicode retrieval value")
+  /** A source id that a caller names: within its bound ([[RetrievalChecks.sourceId]]) and encodable, else `invalid`,
+    * before anything is read or written under its key. */
+  protected def sourceId(value: String): Unit = { RetrievalChecks.sourceId(value); encodable(value) }
+  /** Whether `id` can name a source: what [[sourceId]] passes. No statement carries the key of any other text: a call
+    * that reads the rows of many sources together leaves such an id out of what it asks the store. */
+  protected def names(id: String): Boolean = RetrievalChecks.idWithinBound(id) && UTF_8.newEncoder().canEncode(id)
   /** The key of the rows of the source `id`, and the form of the id in it. */
   protected def keyOf(id: String): String = statements.key(Names.base64(id))
   protected def source(key: String): Option[SourceRow] = view.get(Names.Source, key).map(SourceRow.of)
@@ -156,7 +162,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     * version, chunks, profile, eligibility, the owners' preferences), the job is the claim's (id, fence, run) and its
     * lease has not ended on the server's clock, nor has the source expired there. */
   protected def current(claim: WorkClaim): Option[(String, SourceRow, JobRow)] = {
-    encodable(claim.sourceId); encodable(claim.version)
+    sourceId(claim.sourceId); encodable(claim.version)
     val key = keyOf(claim.sourceId)
     current(claim, source(key), job(key)).map((held, taken) => (key, held, taken))
   }
@@ -181,6 +187,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   /** The checks of `put`, in `put`'s order, against the row `held` gives for the key of the source: `put`'s refusals
     * (`invalid`, `conflict`) are raised here, and nothing is written. */
   protected def projecting(source: SourceProjection, held: String => Option[SourceRow]): Projecting = {
+    RetrievalChecks.sourceId(source.id)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size <= RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size == source.chunks.size, "invalid", "invalid source projection")
     RetrievalChecks(source.attributes.map(_.key).distinct.size == source.attributes.size, "invalid", "duplicate projection attribute")
     val expires = source.expiresAt.fold("")(Moment.code)
@@ -209,15 +216,17 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     * head that is kept is parked, in one statement for all of them. */
   def outstanding(sources: Seq[SourceProjection]): Outstanding = {
     RetrievalChecks(sources.map(_.id).distinct.size == sources.size, "invalid", "a source is asked for once")
-    val keys = sources.map(source => keyOf(source.id))
-    val rows = held(Names.Source, keys)
+    // A text that can name no source (beyond the bound of an id, or not encodable) has no key: `put` would refuse it,
+    // so it is outstanding, and nothing is read for it.
+    val keys = sources.map(source => Option.when(names(source.id))(keyOf(source.id)))
+    val rows = held(Names.Source, keys.flatten)
     val asked = sources.map(source => try Some(projecting(source, key => rows.get(key).map(SourceRow.of))) catch { case _: RetrievalError => None })
     // The next projection of a parked head's version indexes it once every owner allows.
     val allows = allowing(asked.flatten.filter(one => one.kept && one.projected.parked).map(_.owners))
     val projection = sources.zip(asked).collect { case (source, found) if !found.exists(one => one.kept && !(one.projected.parked && allows(one.owners))) => source.id }
     val attribution = if (!controls) Nil else {
-      val published = held(Names.Publication, keys.filter(rows.contains))
-      sources.zip(keys).collect { case (source, key) if published.get(key).exists(PublicationRow.of(_).owners.isEmpty) => source.id }
+      val published = held(Names.Publication, keys.flatten.filter(rows.contains))
+      sources.zip(keys).collect { case (source, Some(key)) if published.get(key).exists(PublicationRow.of(_).owners.isEmpty) => source.id }
     }
     Outstanding(projection.toSet, attribution.toSet)
   }
@@ -300,7 +309,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   private def visibleSource(query: RetrievalQuery, id: String, hit: Option[RetrievalHit]): Boolean = {
     val scope = scopeOf(query)
     def scoped(found: (String, SourceRow) => Boolean): Boolean = {
-      encodable(id)
+      sourceId(id)
       val key = keyOf(id)
       source(key).filter(inScope(scope, _)).exists(found(key, _))
     }
@@ -429,7 +438,8 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   def putAll(sources: Seq[SourceProjection]): Unit =
     if (sources.size < 2 || sources.map(_.id).distinct.size != sources.size) sources.foreach(put)
     else {
-      val rows = held(Names.Source, sources.map(source => keyOf(source.id)))
+      // The rows of the sources whose ids can name one: `put`'s checks refuse the others below, in the order of `sources`.
+      val rows = held(Names.Source, sources.collect { case source if names(source.id) => keyOf(source.id) })
       val asked = sources.map(projecting(_, key => rows.get(key).map(SourceRow.of)))
       val allows = allowing(asked.filter(one => one.changed || one.projected.parked).map(_.owners))
       // Without a profile a new head supersedes the unfinished job of any earlier head; with one it replaces the job of the head before it.
@@ -466,7 +476,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   }
 
   def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = if (controls) {
-    encodable(id)
+    sourceId(id)
     val key = keyOf(id)
     for {
       held <- source(key)
@@ -490,7 +500,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   }
 
   def remove(id: String): Unit = {
-    encodable(id)
+    sourceId(id)
     val key = keyOf(id)
     source(key).foreach { held =>
       val removed = held.copy(eligible = false, epoch = held.epoch + 1, generation = "", parked = false, terms = held.terms.filter(SourceRow.isAttribute), input = None, indexed = None)
@@ -507,7 +517,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   }
 
   def purge(id: String): Unit = {
-    encodable(id)
+    sourceId(id)
     val key = keyOf(id)
     List(Names.Source, Names.Job, Names.Publication).foreach(kind => view.get(kind, key).foreach(row => purged(kind, key, row)))
     deleteAccepted(key)
@@ -520,7 +530,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     * other rows separate from the one before it costs one range more of a kind at the most. What a range returns of a
     * source that is not named is not deleted. An id given twice is one source. */
   def purgeAll(ids: Seq[String]): Unit = {
-    ids.foreach(encodable)
+    ids.foreach(sourceId)
     val keys = ids.map(keyOf).distinct
     if (keys.nonEmpty) {
       val rows = List(Names.Source, Names.Job, Names.Publication).map(kind => kind -> held(kind, keys))
@@ -635,7 +645,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   }
 
   def publish(claim: WorkClaim): String = {
-    encodable(claim.sourceId); encodable(claim.version)
+    sourceId(claim.sourceId); encodable(claim.version)
     val key = keyOf(claim.sourceId)
     val (read, queued) = (source(key), job(key))
     // The same claim again, while nothing has changed since its publication: the same id.
