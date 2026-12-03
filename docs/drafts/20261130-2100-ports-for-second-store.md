@@ -1786,7 +1786,13 @@ number stays 3 (what a storage remembers of retention is in the process and nowh
   may name: *a room's part is halved, down to one message, each time a unit that named some of the room for retention
   is refused as too large or too long, and is the store's part again after a part of the room that ended well and
   left nothing of it.* The refusal reaches the caller with its class as before (the sweep leaves the room to its next
-  pass and goes on); the storage reads the class after the unit has ended.
+  pass and goes on); the storage reads the class after the unit has ended. **What a part of 256 is bounded by, with
+  a profile** (counted; an accepted batch is one `accept` of a source's job): what a unit may change, from about
+  1 482 accepted batches a message on, where the unit is refused with its class and the part is halved; the part's
+  publications in one answer, from about 6 700 a message on; and a thousand rows of accepted vectors in one answer,
+  at batches of about 915 chunks or more whatever the part. So the halving is what happens from about 1 482 to
+  about 6 700 accepted batches a message. In the other two cases the unit fails without a class, the part is not
+  halved, and the sweep's pass ends at that room at every pass ("Needed of `shared/`" below).
 - *`ClickHouseSearchSuite`* (18 cases): the statements of a start that projects everything, of one that changes
   nothing and of one after a single message; a call of one source; a start over what the index holds otherwise (the
   answer off without an endpoint, then on with one; then another chunk size; then nothing); the id prefixes as the
@@ -1870,7 +1876,14 @@ the room's unit is refused; the part's `purgeAll` frees it and nothing else does
 slice added to `SearchContract`), `PostgresSearchSuite` and `PostgresIndexingPreferenceSuite`, one traced sbt run each
 on the base (twice) and on the slice's tree. All three are identical in their unit shapes and in their counts:
 14 672 units in 113 shapes, 8 735 in 127, 1 834 in 69. The query's statement and the statements of a start are the
-ones PostgreSQL received before.
+ones PostgreSQL received before. That is the first round's comparison. The second round's, of the merged tree
+(the integration head `0bcdd29d7`, traced twice, against `33eff6532`), has `PostgresChatSuite` and
+`PostgresSearchSuite` identical and `PostgresIndexingPreferenceSuite`'s 1 834 units in the same 69 shapes with two
+counts that differ, 8 against 9 and 8 against 7: the worker's publication transaction, the same 22 statements, under
+`SAVEPOINT JDBC_SAVEPOINT_0` in the one shape and `SAVEPOINT JDBC_SAVEPOINT_1` in the other. The driver numbers the
+savepoints of a connection, so the name says which pooled connection a unit took; the two runs of the integration
+head agree with each other. The two shapes are in
+`trace/compare-integration-0bcdd29d7-2-final-33eff6532.details.txt`.
 
 **Mutations** (`mutations/summary.txt`, with the failing assertion of each in its file; fourteen, each applied alone
 and reverted, each failing a case; the ten of the first round are run again on this code): `indexSources`
@@ -1896,13 +1909,20 @@ state before this slice: on it the case of a start's statements fails as it does
   message, 65 minutes for 100 000; a batch of 256 of the largest bodies is 50 to 56 s of the unit's 60.
 - *A query at a large scope in an account-controlled index*: 5.2 s of the index's statement for 50 000 sources in
   scope, where the shared measurement without account control has 2.0 s. The hint does not touch it.
-- *A purge bounded by what it deletes, and a read by weight.* `purgeAll` deletes every row of a part's sources in
-  the caller's one unit and reads the rows of accepted vectors a thousand a range whatever they weigh. Blabber now
-  lowers a room's part after a refusal of the two classes; it cannot do so for a read beyond the client's answer
-  bound, which fails without a class as an unavailable store and ends the sweep's pass for every later room, at
-  every pass. Counted, not run: rows of batches of 1 024 chunks are about 75 kB each, and a part whose sources hold a
-  thousand of them (four a message at 256) is an answer of about 75 MB against 64 MiB. Whether such a configuration
-  is refused is S2-B5's.
+- *A purge bounded by what it deletes, and reads by weight* (the second review; ruled by the integrator: the remedy
+  is the adapter's, in the shared slice that bounds a search page by weight, R5, binding before this store can be
+  called fit for production; the storage does not lower a part after a failure without a class, because a store
+  that is away is no reason to shrink a part). `purgeAll` deletes every row of a part's sources in the caller's one
+  unit and reads them without regard to their weight, in two places. `held` reads the part's publications in one
+  range of as many rows as the part names, before the rows of accepted vectors, and a publication's row names a
+  stage for each `accept` of its job, 39 bytes in the answer: a part of 256 published sources is an answer beyond
+  the client's 64 MiB from about 1.72 million accepted batches on, about 6 700 a message (the review counted 39
+  bytes a stage; measured so, beside about 550 bytes for the rest of a row). `acceptedOf` reads a thousand rows of
+  accepted vectors from the part's first source on whatever the part names: beyond 64 MiB where batches hold about
+  915 chunks or more, for a part of one message too, and for the rows of later messages. Either read then fails as
+  an unavailable store, without a class: the part is not halved, the sweep of that room raises, and the pass ends
+  there for every later room, at every pass. Counted, not run at those sizes; run on a client of small answers and
+  kept as the reproduction that slice starts from (`followup-1/`: the program and its two outputs).
 - *The worker's poll outside the writers' queue* was R4, merged while this slice was in review: an expired or
   parked job between two sweeps costs the poll's look (191 ms against 34 by the shared adapter's figures) and no
   longer the writers' queue.
