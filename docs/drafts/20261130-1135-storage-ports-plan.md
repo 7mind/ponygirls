@@ -15,10 +15,80 @@ storage layer (owner decision Q252, 2026-11-30). The owner's plan:
 Step 1 writes no ClickHouse code and changes no production behaviour. PostgreSQL stays the only production backend
 until step 3.
 
-## State and how to resume (2026-12-02 22:56 UTC, host clock)
+## State and how to resume (2026-12-02 23:58 UTC, host clock)
 
-- **Update 2026-12-02 22:56 UTC (read this first; the bullets below are older and their lists of running
-  slices are superseded by this one).** **`main` is `342ef1e9`** (nine commits of other sessions on top of this
+- **Update 2026-12-02 23:58 UTC (read this first; the bullets below are older and their lists of running
+  slices are superseded by this one).** **`main` is `342ef1e9`.** **Two branches now:** the integration branch `agent/storage-ports-2` (worktree
+  `.worktrees/wt-ponygirls-storage-ports-2`; every approved slice is merged here) and **the landing branch
+  `agent/storage-ports-2-landing`** (worktree `.worktrees/wt-ponygirls-landing`, head `78efeda4` = `b0d6803d`
+  with H9): what the sixth landing verifies and fast-forwards `main` to. The landing branch takes only H9 (in),
+  H10, H11 and H12 when approved (test sources and the collector: they do not move the inputs of the pre-built
+  VM checks); each is merged into the landing branch first and the landing branch into the integration branch.
+  Everything else goes to the integration branch only and lands next time. **Merged and not landed (on both
+  branches):** R2 with R2-2; G4-2 with G4-2b; H8; X5; S2-PB3 with four follow-ups; A1 with A1-2; M-C1; S2-M3
+  with S2-M3-2; S2-PC1-2 with S2-PC1-3; L2; CH-M1; H9.
+  **The landing's pre-build:** of the ten VM and browser checks, `haystack-clickhouse-vm` and `haystack-browser`
+  are being built at a load below 32 on the clean detached worktree `.worktrees/wt-ponygirls-landing-prebuild`
+  (`b0d6803d`; background task `bgt-474a0d06a50f3988`, which first waits for the S2-ML VM task
+  `bgt-6fe71bb67d3c1a11` on `.worktrees/wt-ponygirls-ml-merge`); neither worktree is removed while its task
+  runs. Their derivations are the same at the landing head (evaluated after H9). **To land:** when H10, H11
+  and H12 are in (or it is decided to land without one of them), dry-run the ten checks on the landing head,
+  merge `main` into the landing branch if it moved, make a clean detached worktree of the landing head and run
+  `LOAD_WAIT_SECONDS=14400 .local/storage-ports/land-storage-ports-2.sh WORKTREE HEAD OUTDIR` (it takes any
+  head of which `main` is an ancestor); then merge the landing branch into the integration branch.
+  **Running (agent id / task run; `wait_agent` targets):**
+  - X9, `engine-combined` (both families): `ebd6dc08-b7b5-495d-aabd-41ebc331f787` /
+    `e5b1ea68-bd05-457a-a272-c9f5934fef81`; brief `x9-engine-combined.md`. **Only its delivery brings the
+    engine change to the integration branch.**
+  - the second family's third attempt to review the stage floor (X1a-E-3's candidate `46bb162e`, five files
+    named): `81349aa4-00b5-4f8b-8a31-ed93272e7c17` / `ac34253b-4c93-4d4a-b3ac-40bf9c31673f`; findings go to X9's
+    author as a message; the worktree `wt-ponygirls-engine-collection` stays until it ends.
+  - S2-M3-3 (delivered, in review): `74d5f343-40aa-4e93-aa8e-ff9dc58022a8` /
+    `dfc3e01f-6186-484a-9919-2cb442b452dd`.
+  - L2-2 (delivered, in review): `6c473f37-17c5-4e39-95ad-8b7cb11f8e50` / `c712509b-2d50-490c-ac8f-7d541f0a6973`.
+  - CH-M1-2 (delivered, in review): `c67944ff-a379-468d-bda5-d833dac822e2` /
+    `3fb0e42b-61a8-44bd-b5e2-bb94207a0c20`.
+  - H10 (delivered, in review): `11702603-97bd-4385-96a6-c13556e16eda` / `ae2c7d72-8e66-4212-8512-d5695d226079`.
+  - S2-B1, with Q327: `86d6c8cb-3f94-492a-b589-05813c8dc470` / `c35bae05-0251-4e21-b577-43c2868d30a5`. **Its
+    gate was frozen before Q327 and its scope check refuses `build.sbt`: after its delivery, `manage_gate
+    retry_review` with a rubric that quotes Q327 and a check that admits `build.sbt`.** At its merge the
+    integrator corrects `build.sbt` lines 189 and 192 (H9's wording).
+  - A2, with Q328: `a189552e-f7ee-4665-ae2b-e14f4a02f927` / `df2fc9b7-80ca-49bf-b3e8-d5aeaad071f8`. Its rubric
+    predates Q328: a retried review that quotes it if the reviewer declines the bound.
+  - S2-M2-5: `1335fb5b-590f-463c-baad-5dcd4a7a75d8` / `f0829e31-7dc6-426e-af2c-53c8c78736bf`.
+  - H12, waiting for Q329 with one commit: `10499d0a-8811-41e2-ad19-8dd506b51532` /
+    `3632d55f-16f5-4086-9feb-b0cac9d845e5`.
+  - H11: `5b3409ed-dc4f-483a-8a5e-59aa05e67c80` / `7dec10b5-9f76-4ebe-be10-800fc6f9106a`.
+  **Open and idle, kept for a follow-up:** X5's author `93baa38d-4b84-4597-866d-70c3e783a34a` (X5-2 after X9);
+  R3's author `a7a0242f-63df-4b20-86c4-400a591e1ba0` (R3 `f8920627` has no finding against it; its follow-up
+  merges the integration branch, now with H9's change of the same test file, and is gated by
+  `.local/storage-ports/gate-retrieval-postgres.sh`); S2-ML's author `e779d201-92ff-41f0-9286-dbecb8a4b557`.
+  **Waiting to be merged:** S2-ML (`bf3fdd6b`, approved by both families): the trial merge `446813f1` is on
+  `.worktrees/wt-ponygirls-ml-merge`; when `.#onDemand.manure-portable-root` has passed there, merge it into
+  the integration head again and compare the on-demand derivation with `rhks9nkzq30l…` (if it differs, build
+  again), then commit the Manure design's section 15 from `.local/storage-ports/manure-design-section-15.md`.
+  **To start as slots free** (eight run at once, twelve resident, reviewers included): G4-2c; R3's follow-up;
+  X7 after X9 (brief amended, items A to C), then X3; X5-2 after X9; P1 after S2-M2-5; G3+ and C2a (migration
+  035) after L2-2; R4 (the poll as a call of the store); A3 after A2 (the maintenance-pass case of
+  `StoreFailureContract` needs `StorePart.Accounts`); S2-B2 to S2-B6 after S2-B1; S2-PM and S2-MT after G3+.
+  **Owner decisions:** Q329 is pending (one existing collector case under Q326). **To be told in the next
+  report, not asked:** the stage floor (safety of staged rows moved from clocks into the chain) and its one
+  residue (a pass stamped far ahead of true time refuses every recording until the clock passes it); a read
+  answered wholly by a unit's own writes sends no floor check; a resolved scope of Chronicle's search is
+  bounded at 1,000 readable sessions; R3 changes what the ClickHouse retrieval adapter answers for a text that
+  cannot be encoded; the gap of `migrate-store` beside a server that was not stopped is documented, not built;
+  Q328's figure was inflated by a defect of A2's storage (corrected; the 20 minutes kept); **the second model
+  family has twice been unable to review the engine's stage floor** (its provider's filter); the live-provider
+  leg for CH-M1's text needs the owner's bindings (asked after CH-M1-2).
+  **Rules added today:** AR14 (read a task's brief before answering its author); AR15 (nothing that depends on
+  another call's effect in the same block; a worktree is removed only after its background task ended); AR16
+  (the owner's standing rule for bounds of unchanged contract cases on ClickHouse legs); AR17 (a bound only for
+  a case seen to pass when run to its end); an owner's decision that comes after a gate's rubric was frozen
+  reaches the reviewer only through a retried review.
+  **Tools added:** `.local/storage-ports/fold-notes.py PLAN NOTES UPDATE_FILE` (this update);
+  `build-attrs.sh` (any flake attribute, load gate); `chronicle-lanes.sh`; `gate-service-auth-postgres.sh`;
+  `gate-retrieval-postgres.sh`.
+- **Update 2026-12-02 22:56 UTC (superseded by the update above as to what runs).** **`main` is `342ef1e9`** (nine commits of other sessions on top of this
   work's fifth landing `e907de14`). The integration branch `agent/storage-ports-2` (head `f648e32f` before this
   commit, `main` merged in) holds beyond `main`, **merged and not yet landed**: R2 with R2-2; G4-2 with G4-2b;
   H8; X5; S2-PB3 with its four follow-ups; A1 with A1-2 (Chronicle's ingest and session reads on the engine,
@@ -3974,6 +4044,169 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   pending): corrected by a handover that holds the body until the closer consumed it; on `f67762a9` and under
   the mutation both fail within their bounds for the intended reasons, on the JVM and natively (52 scenarios
   each). The first family's verdict of the second candidate is not in yet.
+- 2026-12-02 23:00 UTC: **S2-ML-2 approved by both families; the merge waits for one VM check** (second candidate
+  `bf3fdd6b`; recorded at 23:05 UTC). The interrupted close restores the interrupt in a `finally`, after the
+  directory's count is back and with no monitor held; two regressions (an `interrupt` override that needs the
+  directory's monitor; one that throws) fail on `f67762a9` and under the mutation for the intended reasons, on
+  the JVM and natively, bounded; they hold the last body inside until the closer has consumed the interrupt (the
+  second family's required change to the first candidate: they could fail on correct code). 52 scenarios (32,
+  the lease's 15, the cleaner's 5). Its runs on the tip: `manureStorage/testFull` 52, `test-backend.sh` 34 /
+  527, `scripts/verify manure` exit 0 (2 built, 9 reused). **The integrator's trial merge** onto `b0d6803d`:
+  `446813f1`, no conflict, no file both sides changed, `Test/compile` and the module's suite (52 cases) pass;
+  the native probe's derivation at the trial merge is built (`88h7ypsf…`: "PASS: 52 filesystem contracts").
+  **`.#onDemand.manure-portable-root` is not built there** (its derivation at the trial merge, `rhks9nkz…`,
+  differs from the delivered head's because the integration branch moved in what the `manure` package takes):
+  `build-attrs.sh` waits for a 1-minute load below 32 (up to six hours) on the clean detached worktree
+  `.worktrees/wt-ponygirls-ml-merge` (`bgt-6fe71bb67d3c1a11`; log directory
+  `.local/storage-ports/evidence/manure-lease-kinds/integrator-vm-446813f17/`); **that worktree is not removed
+  while the task runs.** When it passes: the integration branch takes the slice (a fresh merge if the branch
+  moved; the check is evidence for the slice's change on the merged tree of that time), with the Manure
+  design's new section 15 (prepared: `.local/storage-ports/manure-design-section-15.md`: the two behaviours of
+  the shared kind that the design does not state, the caller's lock-order rule, **a point to read in the pinned
+  GraalVM's monitor implementation before S2-PM's wiring asks for the shared kind**, and M-C1's figures). The
+  author's agent stays open until then (context 60 %).
+- 2026-12-02 23:15 UTC: **The sixth landing is prepared on a branch of its own, so that later merges do not move
+  what is pre-built.** `agent/storage-ports-2-landing` is made at `b0d6803d` (the integration head: `main`
+  `342ef1e9` merged in; everything merged since the fifth landing). Of the ten VM and browser checks, eight are
+  built at that head; **two are not: `haystack-clickhouse-vm` (34 derivations: the native executable changed
+  with L2) and `haystack-browser` (4)**. A background task builds them at a load below 32 on the clean detached
+  worktree `.worktrees/wt-ponygirls-landing-prebuild`, **after** the S2-ML VM task has ended, so that two VM
+  builds never share a low-load window (`bgt-474a0d06a50f3988`; log directory
+  `.local/storage-ports/landing-prebuild-b0d6803d9/`; neither worktree is removed while its task runs).
+  **What the landing branch takes before it is landed, and nothing else:** H9 (Q319, Q320, Q324), H10 (Q323),
+  H11 (Q325) and H12 (Q326) as they are approved: the first three change test sources only and H12 the
+  collector, so none moves the inputs of the two Haystack checks; each removes a failure that has stopped
+  verification runs under this host's load (a landing run without them would probably fail at
+  `CheckConfigSuite` or the page-limit case and be lost). Each is merged into the landing branch and the
+  landing branch into the integration branch, so that `main` after the landing is an ancestor of the
+  integration branch. Slices that change main sources of the services or the shared modules (L2-2, S2-M3-3,
+  CH-M1-2, S2-ML, S2-M2-5, the engine slices, S2-B1, A2, R3's follow-up) go to the integration branch only and
+  land next time. **Deferred for the same reason:** the correction of `build.sbt` lines 189 and 192 (two
+  comment phrases that still describe `CheckConfigSuite`'s 2 s wait): `build.sbt` is an input of every
+  sbt-built check, so the two phrases are corrected with S2-B1's merge, which changes that file anyway.
+  **Why H9's review is late:** the retried review (21:39 UTC) has not started: the session holds twelve resident
+  workers and eight runnable ones, and nine authors with their reviewers are ahead of it; H11, H12 and CH-M1-2's
+  author wait in the same queue. Nothing is started until slots free.
+- 2026-12-02 23:22 UTC: **X1a-E-3, second candidate `46bb162e`: the first family approves (five advisories); the
+  second family's review failed to run and is retried** (recorded at 23:25 UTC; the first family's verdict is
+  saved as `.local/storage-ports/evidence/engine-collection/round9/review-candidate2-0d2297ca-claude-fable-5-2.json`).
+  **Built as ruled:** the close reads a slot found empty once more together with the floor in one statement
+  (empty beside a floor above it is `outcome-unknown`; a floor row of another layout tells the caller
+  `outcome-unknown` and the writer refuses every later unit `store-layout`; nothing is read once the caller was
+  told); **the stage floor**: the pass's floor unit records T, a pass over staged tables takes a slot at every
+  pass (also where the slot floor does not move: the case of an empty log with a planted stamp fails with that
+  unit taken out), `record` reads T by one point read at the unit's snapshot the first time the unit records;
+  both of the second family's schedules failed first; both mutations fail. Runtime 16 suites / 362 cases,
+  accounts 13 / 229, retrieval 16 / 113, Haystack 26 / 358, Chronicle 4 / 21 (on the merge of `8eaae671` only:
+  **not merged with the integration head**, where A1's ingest list lacks the clock read of each stage and the
+  read in `record`). **The first family's advisories, all for the combining slice:** A1, every ending still
+  makes two statements (the plain slot read, then the reading with the floor), so a pause between them longer
+  than the horizon still ends `outcome-unknown` for a unit that cannot have landed, and the README says the
+  opposite (make the reading with the floor the first read wherever an empty answer leads to a report); A2,
+  **the stage floor keeps one stepped reading of the clock**: a pass whose opening read is stamped ahead of
+  true time by more than two hours in production leaves T ahead, and until the server's clock passes T every
+  `record` of every writer is refused and every pass removes every unnamed stage (no row is lost; nothing an
+  operator can do today; `StageTooOld`'s text is then false; `Collected` does not carry T); A3, sentences
+  that the stage floor and the refusing writer left behind (`Kind.Layout`'s tellers; "first pass that moves a
+  floor"; the first pass after a server restart fails `store-unavailable` once, because it writes); A4, three
+  reader sentences without their condition (the floor-check slice rewrites them); A5, the merge and Chronicle's
+  ingest form. **The second family's reviewer** was stopped by its provider's content filter three minutes
+  into reading the engine's sources ("flagged for possible cybersecurity risk"), with no verdict:
+  `manage_gate retry_review` of the same candidate for that family alone, under a rubric restricted to the
+  module's sources and README and restating its five findings and the rulings; one round only, so that a
+  "revise" comes to the integrator and not to the author, whose context is at 71 % (task run
+  `97c57ff1-3b4b-47d4-a945-41ac2ea29e87`). **Integrator's ruling on A2:** stated now (how long the refusal
+  lasts), `StageTooOld` worded for the stage floor's refusal, T carried in `Collected`; the remedy is an
+  operator's command that lowers the stage floor with every writer stopped (safe then: no open unit can name a
+  removed stage), built with the pass's operator command in X1b (Q278); whether a pass should refuse to raise
+  T when it sees the server's clock ahead of its own account of elapsed time is asked of the combining author
+  as facts first.
+- 2026-12-02 23:39 UTC: **X8's gate ended at its third round with a "revise" (review limit reached); nothing is
+  merged; the branch is the base of the combining slice** (recorded at 23:51 UTC; verdicts in
+  `.local/storage-ports/evidence/engine-floor-check/round3/`; its agent is closed, its worktree removed, the
+  branch `agent/engine-floor-check` stays at `c95373b4`). **Built over three candidates:** every read that
+  the store answers checks the recorded floor (in the statement for reads of `control`'s rows; by a second
+  statement after the rows for adapters' statements and staged reads: an adapter-shaped statement that read the
+  floor first was shown to answer without removed staged rows); `unit-too-long` by the server's code 395;
+  the fault on a server clock seen more than 100 ms behind the latest stamp the engine had been answered
+  (`ServerClock`); a refusal's body told whatever the wire's bound; the floor asked after an answer too large
+  for the cap; the engine's own protocol reads under bounds of their own (the opening read 110 bytes, the slot
+  read-back 96, a chain page 65,536); the reviewer's steady-clock schedule as a failing-first case. By the
+  integrator's ruling a read answered wholly by the unit's own writes sends nothing (pinned: such a unit's
+  commit is refused when a floor passed its head). Costs measured: +4 to 6 ms median in the statement, +6 to
+  10 ms for the second statement; Haystack's `put` 10 → 11 statements, `retrieve` 23 → 34 (counted). Engine
+  lane 16 suites / 376 cases, accounts 13 / 229, retrieval 16 / 113, Haystack 26 / 358, Chronicle 4 / 21.
+  **Round 3: the first family approves; the second requires three changes:** the pass's read of the existing
+  floor row still goes through the data cap (a small-cap engine records its first floor and fails every later
+  pass); a definitive SQL error of a first statement over a collected view (a division by zero once the pass
+  removed the row) is reported `store-unavailable` without asking the floor; a 395 whose query id belongs to
+  another request is taken as a snapshot refusal. Advisories: the collection guarantees stated in place; the
+  two fixture timestamp changes recorded as the narrow exception they are; the late-publication case's
+  real-time budget (737 ms of 1,000); `apply_mutations_on_fly = 0` on every read shape; the cost figures
+  repeated on a host that is not saturated.
+- 2026-12-02 23:51 UTC: **X9 started: the engine change as one tree** (agent
+  `ebd6dc08-b7b5-495d-aabd-41ebc331f787`, task run `e5b1ea68-bd05-457a-a272-c9f5934fef81`, branch
+  `agent/engine-combined` from `c95373b4`, worktree `.worktrees/wt-ponygirls-engine-combined`, brief
+  `x9-engine-combined.md`, evidence `engine-combined/`; a gate of both families, three rounds). It merges
+  `agent/engine-collection` (`46bb162e`: the close's one reading, the stage floor) and the integration head
+  (Chronicle's ingest, the retrieval queue, the account operations, the power-loss acceptance) into X8's
+  branch, each meeting point decided and stated; builds the three changes X8's last review requires, the first
+  family's advisories on the stage-floor branch as ruled (the reading with the floor as the first read where an
+  empty answer leads to a report; the stepped stage floor stated, `StageTooOld` worded for it, `Collected`
+  carrying T; left-behind sentences) and X8's advisories; **settles Chronicle's ingest on the combined engine
+  by measurement** (a stage opened outside a unit now costs a clock read and the recording unit a point read:
+  as merged, or the stages opened inside the reading unit, or one clock read a staging call); verifies every
+  lane on the engine and the five ClickHouse Nix checks. **Only its delivery reaches the integration branch.**
+  Left to X7 (its brief is amended): the server's check of the head, the latch fencing a unit already open,
+  the stage floor's premise made unconditional. Left to a Chronicle slice after A2: the four content tables
+  declaring what names their stages; `StageTooOld` at `view.record`.
+- 2026-12-02 23:51 UTC: **The second family has not reviewed the stage floor yet.** Its reviewer of X1a-E-3's
+  second candidate was stopped by its provider's content filter a second time (23:46 UTC, three minutes in,
+  after reading `Tables.scala` and `Units.scala`; the first attempt likewise after the design's sections and
+  `Tables.scala`). A third attempt runs under a rubric that names five files to read and nothing else
+  (`Collection.scala`, `Staging.scala`, `Units.scala`, `CollectionSuite.scala`, `UnitMachineSuite.scala`)
+  and restates the specification (task run `ac34253b-4c93-4d4a-b3ac-40bf9c31673f` on agent
+  `81349aa4-00b5-4f8b-8a31-ed93272e7c17`; one round; its worktree `wt-ponygirls-engine-collection` stays
+  until it ends). Findings go to X9's author as a message. X9's own second reviewer is told that it has not
+  reviewed the stage floor and is given the same list of files, without `Tables.scala`,
+  `ClickHouseEngine.scala` and the README's profile and settings sections. **If the family cannot review the
+  engine at all, the owner is told: the rule "both families on engine-core slices" then cannot be met by this
+  session's means, and the alternatives are the first family alone or another reviewer model.**
+- 2026-12-02 22:56 UTC: **Chronicle's three lanes passed on the integration head `f648e32f`** (with CH-M1, L2,
+  A1-2 and S2-PC1-2; a clean detached worktree; recorded at 23:51 UTC): `test-fast` exit 0 (80 suites),
+  `test-postgres` exit 0 in 296 s (231 suites; the load rose from 47 to 100 while it ran), `test-clickhouse`
+  exit 0 in 134 s (11 suites / 75 cases; the load rose from 59 to 181). The merged-tree check of CH-M1; logs
+  `.local/storage-ports/evidence/chronicle-session-scope/merged-f648e32f/`.
+- 2026-12-02 23:52 UTC: **H9 approved under the corrected rubric and merged into the landing branch** (tip
+  `75a7e8c7`; the retried review quotes Q319, Q320 and Q324 verbatim; one advisory about an evidence list,
+  added by the integrator; merge `78efeda4` on `agent/storage-ports-2-landing`, `Test/compile` passed and
+  `manure.CheckConfigSuite` 4 cases in 17.4 s on the merged tree; the integration branch fast-forwarded to the
+  same commit; recorded at 23:58 UTC). The two Haystack checks being pre-built keep their derivations at the
+  landing head with H9 (`haystack-clickhouse-vm` `8fx6n02wc5…`, `haystack-browser` `88jjvnsq5s…`: evaluated).
+  Its worktree is removed and its agent closed. **From this head on a failure at
+  `CheckConfigSuite.scala:54` or at the page-limit case of `PostgresRetrievalContractTest` is no longer a known
+  cause.** `build.sbt` lines 189 and 192 still describe the 2 s wait (corrected with S2-B1's merge).
+- 2026-12-02 23:53 UTC: **A2: the bound of Q328 exposed a defect of A2's own storage; corrected; the figure the
+  owner decided on was wrong.** With the 20 minutes the claim-order case ran to its end (465 s) and **failed**:
+  a claim's statement returned every Running job of the asked owners and read each one's row and its source's,
+  so a claim got slower with every job taken, the 700 claims outlasted the case's 300 s leases and jobs were
+  taken again. Corrected in the storage (`a6210cec`: a claim reads of the Running jobs only those its rule can
+  act on); the unchanged case then passes on the leg in **227.6 s at a load of 40**, inside the suite's own
+  5 minutes at that load, with little room at the loads of a landing. **Kept: the owner's 20 minutes as
+  decided, with both measurements beside it** (by the standing rule the corrected time would give 15
+  minutes); told to the owner in the next report. **Asked of the author:** a case of its own for the defect
+  (what a claim reads does not grow with the jobs under valid leases; a mutation). **Rule adopted (AR17):** a
+  bound is asked for, or declared under AR16, only for a case that has been seen to pass on the leg when run
+  to its end; a case that was only ever cut is first run to its end. No other case has needed AR16 so far.
+- 2026-12-02 23:58 UTC: **H12: two existing collector cases meet Q326; one ruling, one question (Q329).** With a
+  10 s wait `admission.test.ts:281` ("… spanning read snapshot prevents a competing ACK commit …") fails: its
+  worker must give up within the case's own 5,000 ms. And `admission.test.ts:308` ("… and DB locks remain DB
+  errors") requires the storage to raise SQLite's own error. **Ruling (revising the brief, which was the
+  integrator's and not the owner's):** the storage keeps raising SQLite's error; `spool-busy` is given where a
+  command reports (`cli.ts`'s last handler), which is the decision's wording; the second case then stays byte
+  for byte (about 10 s instead of 1 s). **Q329 to the owner** for the first case: its worker opens the spool
+  with an explicit 1,000 ms through a constructor parameter (recommended; the timing rule's form), or its own
+  bound becomes 15 s. The author builds the rest and waits for the answer with that one commit.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
