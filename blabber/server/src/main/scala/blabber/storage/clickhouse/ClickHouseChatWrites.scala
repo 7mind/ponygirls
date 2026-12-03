@@ -178,9 +178,12 @@ private[clickhouse] final class ClickHouseChatWrites(unit: ChatUnit, view: Write
     * in their order and in one call (`putAll`, which makes every check of `put`, so what the index refuses it
     * refuses there). For every other source `put` would change nothing, so the index holds afterwards what the
     * calls one after another would leave. A batch that names a source twice is the calls one after another: the
-    * index answers for each source as if it were the only one. */
+    * index answers for each source as if it were the only one. So is a call of one source, which the start makes
+    * for each message of a batch of the largest bodies: `put` reads that source's row once and writes what it
+    * changes, where asking first would read it twice. */
   def indexSources(sources: Vector[SourceProjection]): Unit =
-    if (sources.map(_.id).distinct.size != sources.size) sources.foreach(indexSource)
+    // One source is `put` by itself, one read of its row: asked first, it would be read twice.
+    if (sources.size == 1 || sources.map(_.id).distinct.size != sources.size) sources.foreach(indexSource)
     else if (sources.nonEmpty) {
       val changed = writing.outstanding(sources).projection
       val written = sources.filter(source => changed(source.id))
