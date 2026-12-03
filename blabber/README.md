@@ -737,6 +737,124 @@ replica), like the pull signals.
 - **The request log**: one JSON line per request (route, status, duration, and the account id and credential id of a
   request that succeeded); never a credential, a message body or exception text.
 
+## The storage on ClickHouse
+
+`blabber.storage.clickhouse` is Blabber's storage on the ClickHouse storage engine (`shared/clickhouse-runtime`), behind
+the same ports as the PostgreSQL one (`blabber.storage.BlabberStorage`). **No configuration selects it yet**: a server
+runs on PostgreSQL, and nothing of `Main` or `Config` names this package. It is built and verified through the ports'
+contract suites (the check `blabber-clickhouse-jvm`, "Tests" below). This is its first slice, correct and not yet
+fast; the design is `docs/drafts/20261202-0055-blabber-clickhouse-design.md`.
+
+**One engine, three adapters.** The chat rows (kinds `blabber.*`), the shared account adapter (`account.*`) and the
+shared retrieval adapter (`retrieval.*`, with its staged tables) share one database's `control` table. A unit of work
+of the chat store is a unit of the engine: what it writes is one block of the log or nothing, and every read of a
+unit is of one state. A chat unit judges its caller from the account rows through its own view and puts its
+message's source through the index in the same unit; an account unit reads the identities chat data has named
+through its own view; an installation of the declared directory reads and writes the record of declared ids in the
+installing unit.
+
+| Kind | Key | Holds |
+|---|---|---|
+| `blabber.layout` | `version` | the layout's number (1) and the size of a bucket of messages |
+| `blabber.room`, `blabber.head` | the room | the room; its head alone, because every post rewrites it |
+| `blabber.counter` | `participant` | the next participant id |
+| `blabber.participant`, `blabber.seen` | room, owner, and the session key or `human` | a participant's description, with a count of its writes that are no acknowledgement; what acknowledgements write of it, alone and without a body, because every pull rewrites it |
+| `blabber.participant-id`, `blabber.member` | the id; owner and room | the participant's key; how many participants of the owner the room has (who may read a room is one point read) |
+| `blabber.message` | room, bucket, sequence | the message with its recipients, request id and outlooks; typed columns for the actor, the kind, the sender, the body's bytes, the creation time and the recipients |
+| `blabber.request`, `blabber.due` | sender id and request id; room, creation time, sequence | where a post is; what retention deletes first |
+| `blabber.identity` | the SHA-256 of an account id | chat data has named the account |
+| `blabber.declared-id` | the id | the record of declared ids |
+
+The store's own values (`StoreShape`): a bucket of 1 024 sequences (written with the layout by `migrate` and read from
+it by every process: a store keeps the bucket it was laid out with), pages of at most 256 participants and 256
+messages a statement (fewer messages where bodies may be large: a page of the largest bodies must fit one answer of
+the engine, ten rows at `limits.bodyBytes` of 1 MiB), and a part of 8 messages a call for retention.
+
+**What a client or an operator can observe here and not on PostgreSQL.**
+
+- **A name that chat data once held stays taken** (owner decision Q294). The row `blabber.identity` is written by
+  the unit that first names an account as a room's creator, as who archived a room, as a participant's owner, or as a
+  message's account or a recipient's, and no unit deletes it. PostgreSQL retains such an id exactly while a row names
+  it, so retention can release it there; here it cannot. Two refusals follow, with one remedy: a sign-up under such
+  a name is answered `username-unavailable`, and a start or a reload that declares it as an id new to the record is
+  refused, until `auth.reinstatedIds` lists it (the operator's statement that the same principal returns).
+- **One `serve` for a database** (owner decision Q293). Units that may write run one at a time in a process. A second
+  process that writes the same database waits for nothing: of two units that read the same state one commits and the
+  other is refused `conflict-with-writer`, which a route answers `503` with `Retry-After: 1`. A `migrate` beside a
+  running server is allowed and refuses at most one unit of it.
+- **Two bounds of a unit**, which PostgreSQL does not have: a unit lasts at most 60 s from its first read
+  (`unit-too-long`) and is at most one block of 1 048 448 row versions and 256 MiB (`unit-too-large`). No request
+  comes near either ("Costs" below). Retention deletes a part a unit and goes on in the next.
+- **A unit that only reads sees one state**, from its first call to its last, and waits for no writer.
+- **Search by words** is the retrieval adapter's rule on this store (`words-v1`: every word of the query, folded, no
+  stemming and no query syntax), where PostgreSQL has English stemming and the `websearch` syntax.
+- **A pull is a unit that may write**, in this slice: every pull waits in the one queue of writing units with the
+  posts. The pull that reads its answer at a snapshot and writes its acknowledgement with others' is the next slice.
+- **Nothing that is replaced or deleted is collected yet** (the engine does not collect): every pull leaves a version
+  of its participant's `blabber.seen` row, and a read of a room's participants reads every version of them.
+
+**Costs**, measured through the service over this storage with production's shape of the store and production's bounds
+of the engine, on an owned server of the pinned ClickHouse on the shared host (128 cores; the 1-minute load was 43 to
+70 while the figures were taken, below 64 when each group began; medians of 30, with the least; the program is
+`blabber.storage.clickhouse.ClickHouseMeasurements` in the test sources). A caller whose credential is a row of the
+accounts (an issued token, a browser session) adds three statements of the account adapter to each unit that judges
+it; these figures are of callers that need none. Every figure holds only until collection exists: the versions that
+pulls leave are read by every read of a room's participants.
+
+| Operation | 2 participants | 64 active | 64 active and 1 000 that left |
+|---|---|---|---|
+| Attach of a session that is attached | 52 ms (43), 4 statements | 44 ms (39), 4 | 163 ms (134), 8 |
+| Post to the room | 146 ms (106), 9 | 106 ms (91), 9 | 261 ms (185), 13 |
+| Pull that delivers one message | 82 ms (47), 5 | 61 ms (40), 5 | 95 ms (51), 5 |
+| Pull whose cursor is the head | 42 ms (36), 4 | 38 ms (32), 4 | 63 ms (37), 4 |
+| Roster (a unit that only reads) | 22 ms (19) | 21 ms (20) | 113 ms (95) |
+
+- **An attach** is the unit's opening read, one statement for the room, its head, the counter of participant ids,
+  the caller's identity row and the room's participants, the block and its read-back. **A post** is the opening
+  read, the same statement for the room and its participants, a point read of the request row, the index's four
+  statements for the message's source (one of them a staged `INSERT`), the block and its read-back: nine, where the
+  design counted eight to ten. **A pull** reads its participant's two rows and its room's two in one statement and,
+  where messages lie above its cursor, one range of them; it puts one row.
+- **The participants of a room cost what there are of them, active and left**: they are read to the end, 256 a
+  statement, by every unit that takes the room (an attach, a post, a detach, an archive, a retention part, a
+  roster), so each further 256 participants add a statement to such a unit, and each statement reads every version
+  of the participants beyond its page. A room of 64 active sessions and 1 000 that left and wait for their
+  retention is five statements a unit and 0.1 to 0.2 s more than a small room. A pull does not read the room's
+  participants and is not affected. Only the active ones are bounded by `limits.participantsPerRoom`.
+- **No unit of a request is near a bound of the engine.** The largest in rows is the archive of a room of 1 024
+  active participants (the most `limits.participantsPerRoom` admits): 1 030 row versions of 1 048 448 and 0.3 MB of
+  256 MiB in 0.2 s of 60. The heaviest in bytes is a post of a body of 1 MiB: 6 row versions, 1.1 MB, 0.4 s. A
+  history that returns that body is 49 ms. (Loads 62 at these three.)
+- **The contract's heaviest cases on this leg**, against its declared bound of five minutes (60 s on the other three
+  legs). The accounts' table of every route against every kind of caller (`AccountsContract`: 476 requests over a
+  real listener, each with a reading of the whole chat and of the account rows before and after) is about 50
+  statements a request here, where the same suite on PostgreSQL is under a minute in all; the design had not counted
+  it. It came within the five minutes at a moderate load of the host and went beyond them at a heavy one (the table
+  below), so the owner gave it a bound of its own (decision Q327, 2026-12-02): "This one case gets a declared bound
+  of 15 minutes on the ClickHouse leg, stated beside it with this table; every other case of the leg keeps Q297's 5
+  minutes." The value is `ClickHouseAccountsWorld.RouteTableBound`; the case keeps 60 s on the other legs. **It is to
+  be measured again after the slice that reads in few statements (S2-B4), and the bound brought back to the leg's
+  five minutes if the case then fits.** 1 001 posts one after another with two room lists and a read mark ("unread
+  counts stop at 1000") take 116 to 141 s at loads of 53 to 140, where the design had counted 75 to 95 s. No other
+  case is above 91 s. The lane as a whole is 13 to 17 minutes for 13 suites.
+
+  | The accounts' route table, where run | The fixture's read of the account rows | Load of the host | Seconds |
+  |---|---|---|---|
+  | the lane on the host | a statement a kind (before this slice changed it) | 53 to 58 | 238 (the suite's 266 less its other cases' 28) |
+  | the lane on the host | a statement a kind (before) | 58 at its start, 70 to 140 during | 289 |
+  | the check `blabber-clickhouse-jvm` in the sandbox, its first build | a statement a kind (before) | 46 at its start, 100 to 230 during | 301: beyond the five minutes, the check failed |
+  | the suite alone on the host | one statement (after) | 42 to 56 | 200 |
+  | the check in the sandbox, its second build | one statement (after) | 62 at its start, up to 284 during | 204 |
+
+**Retention and a backlog.** A call of `expire` reads the room's `blabber.due` rows from their beginning, so it reads
+past the rows that earlier parts deleted for as long as the engine has not collected them: a backlog of N due
+messages of one room costs about N²/8 row versions read in all (two versions a deleted row, a part of 8), spread over
+N/8 units of the writers' queue, each also four statements of the index for each message it purges. At a steady
+state (a pass an interval, a few messages due each) this is nothing; a room whose 100 000 messages reach their
+retention together would read of the order of 10⁹ row versions before the pass ends. The part's size is the lever
+that the index's `purgeAll` gives (256 messages a unit); it and the memory of the last deleted key are the search
+slice's (S2-B3), with a measurement of a backlog.
+
 ## Known limits
 
 - A pull that was waiting when its participant was detached, or its room archived, is refused at its next wake
@@ -876,9 +994,56 @@ result that counts is the verify target:
 ```bash
 scripts/verify blabber        # nix build .#verify-blabber: blabber (the package, with the dashboard's type check and Node cases),
                               # blabber-jvm, blabber-native, blabber-contract-native, blabber-browser, blabber-contract-suite, blabber-hm-eval,
-                              # blabber-hm-server, blabber-proxy, ponygirls-blabber, shared-jvm, account-web-browser
+                              # blabber-hm-server, blabber-proxy, ponygirls-blabber, shared-jvm, account-web-browser, and for the
+                              # storage on ClickHouse blabber-clickhouse-jvm, clickhouse-runtime-jvm, service-auth-clickhouse-jvm,
+                              # retrieval-clickhouse-jvm
 nix build .#checks.x86_64-linux.blabber-jvm
+nix build .#checks.x86_64-linux.blabber-clickhouse-jvm
 ```
+
+**The storage on ClickHouse** has a lane of its own: `blabber/scripts/test-clickhouse.sh` runs the configuration
+`ClickHouseSuites` of the server's build (`blabberServer/ClickHouseSuites/testFull`: the classes of the test sources
+whose names hold `ClickHouse`, which run in no other configuration) under `nix/tests/with-owned-clickhouse.py`, which
+starts a ClickHouse server of the pinned build on loopback ports with its data in a private directory and stops it
+afterwards; the check `blabber-clickhouse-jvm` is that lane in the sandbox. Inner loop on the host:
+
+```bash
+nix develop .#backend --command bash blabber/scripts/test-clickhouse.sh
+```
+
+Its suites are the ClickHouse legs of the contracts, each case on a database and an engine of its own
+(`support.ClickHouseAdapter`, `support.ClickHouseLeg`): `ClickHouseChatSuite` (the behavioural contract),
+`ClickHouseChatStoreSuite` and `ClickHouseChatPullSuite` (the port's sentences), `ClickHouseStoreFailureSuite` and
+`ClickHouseStoreFailureHttpSuite` (the callers' handling of the store's failures), `ClickHouseLiveSuite`,
+`ClickHouseAccountsSuite`, `ClickHouseHttpSuite`, `ClickHouseStandingSuite`, `ClickHouseDeclaredIdsSuite`,
+`ClickHouseChatIdentitiesSuite` and `ClickHouseBlabberStorageSuite`; and `storage.clickhouse.ClickHouseStorageSuite`,
+what only that store has and what stands there for PostgreSQL's waits: two engines over one database (of two units on
+one state one commits and the other is refused for another writer: two creators of a room, two posts, a pull and a
+detach), a unit held after its opening read (it reads its one state; in one process it holds the next writing unit
+and no reading one), a commit whose outcome was lost with the server down beyond the unit's deadline, the server
+killed before a block is whole, the engine's two bounds of a unit, what PostgreSQL's unique keys refuse, the layout
+(a second `migrate`, a store's own bucket, another layout refused), production's bucket of 1 024 across its boundary,
+a room of more participants than a page, retention in the adapter's own parts, and the statements of an attach, a
+post, a pull and a history. Two things differ from the other legs, each stated by the leg:
+
+- **The store's shape is small in the suites** (`ClickHouseAdapter.Shape`: a bucket of 16 sequences, pages of 5
+  participants and 7 messages, a part of one row for retention), so that the cases cross what the adapter does in
+  pages and buckets; production's values are `ClickHouseStorageSuite`'s.
+- **The bound of a case is the leg's** (owner decision Q297; `ChatSuite.bound`): 60 s on the in-memory store, behind
+  the store that writes later and on PostgreSQL, as before, and five minutes on ClickHouse, where every unit of work
+  is a commit of the engine and the heaviest cases are the accounts' route table and 1 001 posts one after another
+  ("Costs" above). One case has a bound of its own on one leg (owner decision Q327): the accounts' route table has
+  15 minutes on ClickHouse, until it is measured again after S2-B4. A leg declares such a bound under the contract's
+  name of the case (`AccountsWorld.bounds`), and `ChatSuite` applies to each case the bound of the case that is
+  running (`boundOf`): every other case of that leg keeps five minutes, and that case keeps 60 s on the other legs. No case, no
+  arrangement and no assertion differs between the legs but one: `ChatIdentitiesContract`'s case of what retention
+  removed expects the names free on the stores that release them and `username-unavailable` on the one that keeps
+  them (`StorageLeg.keepsIdentities`; owner decision Q294), with the refused declaration and its remedy there.
+
+Not on that leg yet: the cases of the test store that writes later with its steps held (`BatchingPullSuite`,
+`BatchingRoutesSuite`: the adapter runs a pull as one unit, so it has no step to hold), and the counterparts of
+`PostgresSearchSuite`, `PostgresIndexingPreferenceSuite` (semantic and hybrid search, the worker, the preference) and
+`PostgresAccountRacesSuite`.
 
 The dashboard's own cases (`web/README.md`, "Tests"): its Node cases run in the build of its package
 (`nix/pkg/blabber/web.nix`), its Chromium cases in the check `blabber-browser` (`nix/tests/blabber-browser.nix`), both
