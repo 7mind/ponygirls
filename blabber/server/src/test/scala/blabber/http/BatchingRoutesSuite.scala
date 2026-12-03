@@ -1,6 +1,6 @@
 package blabber.http
 
-import blabber.support.{BatchingPullStore, ChatSuite, FailingChatStore, FailurePoint, Fixtures, SearchSetup, StoreEntry}
+import blabber.support.{BatchingHeldRoutes, BatchingPullStore, ChatSuite, FailingChatStore, FailurePoint, HeldRoutes, HeldStore, StoreEntry}
 import cats.effect.IO
 import cats.syntax.all.*
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
@@ -8,14 +8,11 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
 /** The routes over a store that writes the acknowledgements of pulls later, in steps, with the steps held back
   * ([[BatchingPullStore]] over a store that fails where the case says): what several requests are answered whose
   * acknowledgements one failed step took. */
-final class BatchingRoutesSuite extends ChatSuite {
-  private def check(name: String)(body: (Routes, BatchingPullStore[FailingChatStore]) => IO[Unit]): Unit = test(name) {
-    run(Routes.over(Fixtures.limits, chat => BatchingPullStore.over(new FailingChatStore(chat)), Fixtures.live, Backend.memory, told = true,
-      SearchSetup.lexical, None).use(body.tupled))
-  }
+abstract class BatchingRoutesCases(leg: HeldRoutes) extends ChatSuite {
+  private def check(name: String)(body: (Routes, HeldStore[FailingChatStore]) => IO[Unit]): Unit = test(name) { run(leg.routes.use(body.tupled)) }
   private def answer(reply: Reply): (Int, Option[String], Option[String]) = (reply.status, reply.code, reply.header("Retry-After"))
   /** The pulls of two sessions, their acknowledgements taken by one step, which the store fails as armed (or not). */
-  private def step(routes: Routes, store: BatchingPullStore[FailingChatStore], failure: Option[StorageFailure]): IO[List[Reply]] = for {
+  private def step(routes: Routes, store: HeldStore[FailingChatStore], failure: Option[StorageFailure]): IO[List[Reply]] = for {
     _ <- store.hold
     pulls <- List(routes.pull(Accounts.Alice, "pi:a1", after = 0), routes.pull(Accounts.Bob, "pi:b1", after = 0)).traverse(_.start)
     _ <- eventually("two pulls have read their answers and wait for a step")(store.waiting.map(_ == 2))
@@ -40,3 +37,6 @@ final class BatchingRoutesSuite extends ChatSuite {
     _ = assertEquals((made.map(_.status), steps), (List(200, 200), before._2 :+ 2))
   } yield () }
 }
+
+/** The test store over the in-memory composition ([[BatchingPullStore]]). */
+final class BatchingRoutesSuite extends BatchingRoutesCases(BatchingHeldRoutes)
