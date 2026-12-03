@@ -20,8 +20,11 @@
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=dry-run -f …    (every change, then ROLLBACK)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> -v expect_plan=<token> -f …
 -- Prints `DOWN035.<key>|<value>` lines, which carry counts and never a row, an id, an owner, a name or a digest; the last
--- line is `DOWN035.result|<outcome>`. `absent`: there is no view under the name ch_tokens (the move has not run here, or
--- the earlier release's table is there), nothing to do. `refused-another-view`: a view is there that migration 035 did
+-- line is `DOWN035.result|<outcome>`. `absent`: under the name ch_tokens is nothing or an ordinary table (the move has
+-- not run here, or the earlier release's table is there), nothing to do. `refused-another-relation`: under the name
+-- is a relation that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
+-- composite type, an index); the line `DOWN035.relation|<kind>` before it carries its kind as the catalog names it
+-- (pg_class.relkind), and nothing is read from it. `refused-another-view`: a view is there that migration 035 did
 -- not leave. The script takes back the view of 035 alone and knows it from the catalog: its one text column `moved`, and
 -- its definition, which must be the constant that 035 writes. It runs the query of no view under the name, known or
 -- not: a view that is not 035's may do anything when it is selected from, and a refusal must have changed nothing. The
@@ -56,15 +59,24 @@
 SET search_path = pg_catalog, public;
 SET statement_timeout = 0;
 SET lock_timeout = '5s';
+-- What is under the name, by its kind in the catalog: nothing ('') or an ordinary table (r), a view (v), or another
+-- relation (a materialized view m, a foreign table f, a partitioned table p, a sequence S, a composite type c, an
+-- index).
 SELECT :'mode' IN ('preflight', 'dry-run', 'apply') AS d_known, :'mode' = 'preflight' AS d_preflight, :'mode' = 'apply' AS d_apply,
-  coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclass('public.ch_tokens')), false) AS d_present,
+  coalesce((SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass('public.ch_tokens')), '') AS d_kind,
   current_database() AS d_database \gset
+SELECT :'d_kind' = 'v' AS d_present, :'d_kind' NOT IN ('', 'r', 'v') AS d_other \gset
 \if :d_known
 \else
 \echo DOWN035.result|refused-unknown-mode
 DO $$ BEGIN RAISE EXCEPTION 'down-035 refused: mode is preflight, dry-run or apply'; END $$;
 \endif
 \echo DOWN035.database|:d_database
+\if :d_other
+\echo DOWN035.relation|:d_kind
+\echo DOWN035.result|refused-another-relation
+DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: what is under the name ch_tokens is neither the view that migration 035 leaves nor a table'; END $$;
+\endif
 \if :d_present
 \else
 \echo DOWN035.result|absent
@@ -101,8 +113,16 @@ LOCK TABLE public.ch_tokens IN ACCESS EXCLUSIVE MODE;
 LOCK TABLE public.ch_users IN SHARE MODE;
 LOCK TABLE public.ponygirls_account_tokens IN ACCESS EXCLUSIVE MODE;
 \endif
--- The same check again, in the transaction that changes: what is under the name now, which nothing replaces while this
+-- The same checks again, in the transaction that changes: what is under the name now, which nothing replaces while this
 -- transaction holds it. (In the preflight: at its snapshot.)
+SELECT coalesce((SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass('public.ch_tokens')), '') AS d_kind \gset
+SELECT :'d_kind' NOT IN ('', 'r', 'v') AS d_other \gset
+\if :d_other
+ROLLBACK;
+\echo DOWN035.relation|:d_kind
+\echo DOWN035.result|refused-another-relation
+DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: what is under the name ch_tokens is neither the view that migration 035 leaves nor a table'; END $$;
+\endif
 SELECT coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclass('public.ch_tokens')), false)
   AND coalesce((SELECT array_agg(a.attname::text || ' ' || format_type(a.atttypid, a.atttypmod) ORDER BY a.attnum) FROM pg_attribute a
     WHERE a.attrelid = to_regclass('public.ch_tokens') AND a.attnum > 0 AND NOT a.attisdropped) = ARRAY['moved text'], false)
