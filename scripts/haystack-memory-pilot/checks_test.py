@@ -6,9 +6,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+import catalogue
 import reference
 import sandbox
-import scenarios
 import score
 import workspace
 
@@ -22,11 +22,12 @@ def main():
         for check, (scenario, cases) in reference.CASES.items():
             for name, apply, expected in cases:
                 record = root / f'{check}-{name}'
-                repository = workspace.build(scenarios.PROJECT, scenarios.HISTORY, scenarios.REMOTE, scenarios.SCENARIOS[scenario]['setup'],
-                                             record / 'home' / 'work' / scenarios.PROJECT, f"{runtime['tools']['gitMinimal']}/bin/git")
+                project = catalogue.SCENARIOS[scenario]['project']
+                repository = workspace.build(project['name'], project['history'], project['remote'], catalogue.SCENARIOS[scenario]['setup'],
+                                             record / 'home' / 'work' / project['name'], f"{runtime['tools']['gitMinimal']}/bin/git")
                 initial = repository.head()
                 apply(repository)
-                result = score.run_check(runtime, etc, record, check, initial)
+                result = score.run_check(runtime, etc, record, check, initial, project['name'])
                 if result['points'] == expected:
                     print(f'ok   {check} {name}')
                 else:

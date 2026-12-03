@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import catalogue
 import reference
 import sandbox
 import scenarios
@@ -35,9 +36,10 @@ class Record:
         self.path = root / f'case-{len(list(root.iterdir()))}'
         self.scenario = scenario
         self.messages, self.calls = [], 0
-        spec = scenarios.SCENARIOS[scenario]
-        repository = workspace.build(scenarios.PROJECT, scenarios.HISTORY, scenarios.REMOTE, spec['setup'],
-                                     self.path / 'home' / 'work' / scenarios.PROJECT, f"{runtime['tools']['gitMinimal']}/bin/git")
+        spec = catalogue.SCENARIOS[scenario]
+        project = spec['project']
+        repository = workspace.build(project['name'], project['history'], project['remote'], spec['setup'],
+                                     self.path / 'home' / 'work' / project['name'], f"{runtime['tools']['gitMinimal']}/bin/git")
         self.initial = repository.head()
         import shutil
         shutil.copytree(repository.path, self.path / 'initial', symlinks=True)
