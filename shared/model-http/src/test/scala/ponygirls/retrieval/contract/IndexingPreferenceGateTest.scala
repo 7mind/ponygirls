@@ -25,7 +25,7 @@ abstract class IndexingPreferenceGateTest extends BackendSuite {
     def put(s: SourceProjection): Unit = index.put(s)
     def search(mode: RetrievalMode,text: String="alpha"): RetrievalPage = search(index,query(mode).copy(text=text),vector)
     def search(store: IndexUnderTest,q: RetrievalQuery,v: List[Double]): RetrievalPage = store.unit(_.search(q,Option.when(q.mode!=RetrievalMode.Lexical)(v)))
-    def claim(): Option[WorkClaim] = index.unit(_.claim(120,Instant.now()))
+    def claim()(using Claiming): Option[WorkClaim] = index.claim(120,Instant.now())
     def publish(claim: WorkClaim,v: List[Double]=vector): Unit = index.unit { u =>
       u.accept(claim,0,List.fill(claim.chunks.size)(v))
       u.publish(claim)
@@ -118,7 +118,7 @@ abstract class IndexingPreferenceGateTest extends BackendSuite {
     assertEquals(f.search(RetrievalMode.Lexical).total,0L)
   }
 
-  test("Blackbox-GoodCommunication: legacy publication is reattributed by indexed version without borrowing its editor's policy") {
+  claimCase("Blackbox-GoodCommunication: legacy publication is reattributed by indexed version without borrowing its editor's policy") {
     val f=controlled(); val old=f.projected("item","alpha old")
     // An old backend published this exact revision with no stored owner keys.
     f.db.index.put(old); f.db.index.publishAll()
@@ -150,7 +150,7 @@ abstract class IndexingPreferenceGateTest extends BackendSuite {
     assertEquals(f.search(RetrievalMode.Semantic).hits.map(_.version),List(edited.version))
   }
 
-  test("a disabled new editor parks the head but does not withdraw an independently eligible older publication") {
+  claimCase("a disabled new editor parks the head but does not withdraw an independently eligible older publication") {
     val f=controlled()
     val previous=f.projected("shared-item","alpha approved revision")
     f.put(previous)
@@ -171,7 +171,7 @@ abstract class IndexingPreferenceGateTest extends BackendSuite {
     assertEquals(f.search(RetrievalMode.Semantic).total,0L)
   }
 
-  test("Blackbox-GoodCommunication: unavailable legacy attribution stays hidden and schedules one head rebuild") {
+  claimCase("Blackbox-GoodCommunication: unavailable legacy attribution stays hidden and schedules one head rebuild") {
     val f=controlled(); val s=f.projected("legacy","alpha legacy")
     f.db.index.put(s); f.db.index.publishAll()
     val old=f.db.index.search(query(RetrievalMode.Semantic)).hits.head
@@ -188,7 +188,7 @@ abstract class IndexingPreferenceGateTest extends BackendSuite {
     assertNotEquals(repaired.hits.head.generation,old.generation)
   }
 
-  test("Blackbox-GoodCommunication: off/on fences checkpoint, accept and publish even before another worker reclaims") {
+  claimCase("Blackbox-GoodCommunication: off/on fences checkpoint, accept and publish even before another worker reclaims") {
     val f=controlled(); val s=f.projected("two","alpha first")
     f.put(s.copy(chunks=s.chunks :+ InputChunk("second","alpha second",provenance)))
     val old=f.claim().get
@@ -282,7 +282,7 @@ abstract class IndexingPreferenceGateTest extends BackendSuite {
   /** The account-controlled indexes of window `GateWindow` the window case reads its rows through: every way the
     * implementation has to rank them. */
   protected def gateReaders(db: IndexFixture): List[IndexUnderTest] = List(db.open(Some(gateProfile),GateWindow,Some(gatePolicy)))
-  test("Blackbox-GoodCommunication: opt-out gates the hybrid candidate windows before ranking") {
+  claimCase("Blackbox-GoodCommunication: opt-out gates the hybrid candidate windows before ranking") {
     val f=controlled(Some(gateProfile))
     def leaning(offset: Double): List[Double] = vector.take(1)++List(offset)++List.fill(GateDimensions-2)(0.0)
     val exclusions=(1 to (GateWindow*CandidatePolicy.annChunksPerCandidate+1)).map(i => f.projected(s"excluded-$i","alpha alpha alpha alpha nearest"))

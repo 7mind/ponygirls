@@ -79,6 +79,10 @@ in pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     machine.succeed("mount --make-rprivate /")
     machine.succeed("mkdir -p /srv/portable-volume; truncate -s 512M /var/lib/owned-portable.ext4; mkfs.ext4 -F /var/lib/owned-portable.ext4; mount -o loop /var/lib/owned-portable.ext4 /srv/portable-volume; mount --make-private /srv/portable-volume; chown fixture /srv/portable-volume")
+    # The boot's device setup goes on after multi-user.target and, without KVM, shares the one emulated vCPU with the
+    # fixture's initdb, which the provider bounds to 60 s: measured 62 s without this wait and 15 s with it, at a host
+    # load of 44 to 71 (owner decision Q330). The vCPU count and the bound in nix/postgres/provider.py are unchanged.
+    machine.succeed("udevadm settle --timeout=300")
     try:
         machine.succeed("su -s ${pkgs.bash}/bin/bash fixture -c /etc/portable-runner > /tmp/portable-probe.log 2>&1")
     finally:
