@@ -1,16 +1,16 @@
 -- Rollback of the browser sessions' move, migration 034 (docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md, 4.4).
 -- Run by an operator with the server stopped, before the release before 034 is started: that release cannot start on a
 -- moved database (its start fails at the view which migration 034 leaves under the name ch_sessions). This script drops the
--- view and makes ch_sessions again as that release has it, with its three triggers; copies back every session that the
--- shared account table holds and that is valid by the rows alone, each with its end: its owner enabled in ch_users, its
--- password identity the SHA-256 of that owner's ch_users.credential, its end not passed; then deletes every session from
--- ponygirls_account_sessions and drops Chronicle's three triggers on that table and the ledger row 34.
--- Not copied back, and so ended: a session of a disabled owner, a session whose password identity is not its owner's
+-- view and makes ch_sessions again as that release has it, with its three triggers; copies back every session of the
+-- shared account table whose owner is enabled in ch_users and whose password identity is the SHA-256 of that owner's
+-- ch_users.credential, each with its end as it is, one past its end included (the earlier release has the row and refuses
+-- it by that end, and its next start deletes it); then deletes every session from ponygirls_account_sessions and drops
+-- Chronicle's three triggers on that table and the ledger row 34.
+-- Not copied back, and so ended: a session of a disabled owner and a session whose password identity is not its owner's
 -- credential's (the shared account library holds both dead; the earlier release judges a session by its row alone and would
--- take it for valid), and a session past its end. The shared account tables, their fingerprints and their columns stay: the
--- earlier release does not read them. Because ponygirls_account_sessions is left empty and the ledger row is gone, nothing
--- waits there to come back: a later start of this release moves the sessions that the earlier release holds then, those
--- copied back among them.
+-- take it for valid). The shared account tables, their fingerprints and their columns stay: the earlier release does not
+-- read them. Because ponygirls_account_sessions is left empty and the ledger row is gone, nothing waits there to come
+-- back: a later start of this release moves the sessions that the earlier release holds then, those copied back among them.
 --   psql -X -q -v ON_ERROR_STOP=1 [-v mode=preflight] -f chronicle/scripts/down-034-shared-sessions.sql    (read-only; prints the plan)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=dry-run -f …    (every change, then ROLLBACK)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> -v expect_plan=<token> -f …
@@ -73,30 +73,25 @@ BEGIN;
 LOCK TABLE public.ch_users IN SHARE MODE;
 LOCK TABLE public.ponygirls_account_sessions IN ACCESS EXCLUSIVE MODE;
 \endif
--- One instant judges every end, here and in the copy below.
-SELECT clock_timestamp() AS d_at \gset
 WITH judged AS (
   SELECT s.id, coalesce(u.enabled, false) AS enabled,
-    u.id IS NOT NULL AND s.password_identity = encode(sha256(convert_to(u.credential, 'UTF8')), 'hex') AS own_identity,
-    s.expires_at IS NOT NULL AND s.expires_at <= :'d_at'::timestamptz AS ended
+    u.id IS NOT NULL AND s.password_identity = encode(sha256(convert_to(u.credential, 'UTF8')), 'hex') AS own_identity
   FROM public.ponygirls_account_sessions s LEFT JOIN public.ch_users u ON u.id = s.owner)
 SELECT count(*) AS d_held,
-  count(*) FILTER (WHERE enabled AND own_identity AND NOT ended) AS d_copied,
+  count(*) FILTER (WHERE enabled AND own_identity) AS d_copied,
   count(*) FILTER (WHERE NOT enabled) AS d_disabled,
   count(*) FILTER (WHERE enabled AND NOT own_identity) AS d_identity,
-  count(*) FILTER (WHERE enabled AND own_identity AND ended) AS d_ended,
   -- The plan token binds every held session, by its id and how it is judged, and the counts.
-  md5(concat_ws('|', coalesce(string_agg(concat_ws(':', id, enabled, own_identity, ended), ',' ORDER BY id), ''), count(*))) AS d_rows
+  md5(concat_ws('|', coalesce(string_agg(concat_ws(':', id, enabled, own_identity), ',' ORDER BY id), ''), count(*))) AS d_rows
 FROM judged \gset
 SELECT (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.ponygirls_account_sessions'::regclass AND NOT tgisinternal
     AND tgname IN ('ch_security_sessions', 'ch_security_session_update', 'ch_security_truncate')) AS d_triggers,
   (SELECT count(*) FROM public.ch_schema_migrations WHERE version = 34) AS d_ledger \gset
-SELECT md5(concat_ws('|', :'d_rows', :d_held, :d_copied, :d_disabled, :d_identity, :d_ended, :d_triggers, :d_ledger)) AS d_plan \gset
+SELECT md5(concat_ws('|', :'d_rows', :d_held, :d_copied, :d_disabled, :d_identity, :d_triggers, :d_ledger)) AS d_plan \gset
 \echo DOWN034.sessions.held|:d_held
 \echo DOWN034.sessions.copied_back|:d_copied
 \echo DOWN034.sessions.not_copied.disabled_owner|:d_disabled
 \echo DOWN034.sessions.not_copied.identity_not_the_owners|:d_identity
-\echo DOWN034.sessions.not_copied.past_their_end|:d_ended
 \echo DOWN034.triggers|:d_triggers
 \echo DOWN034.ledger|:d_ledger
 \echo DOWN034.plan|:d_plan
@@ -120,8 +115,7 @@ CREATE TABLE public.ch_sessions(hash text PRIMARY KEY, owner text NOT NULL REFER
 INSERT INTO public.ch_sessions(hash, owner, expires)
 SELECT s.digest, s.owner, s.expires_at
 FROM public.ponygirls_account_sessions s JOIN public.ch_users u ON u.id = s.owner
-WHERE u.enabled AND s.password_identity = encode(sha256(convert_to(u.credential, 'UTF8')), 'hex')
-  AND (s.expires_at IS NULL OR s.expires_at > :'d_at'::timestamptz);
+WHERE u.enabled AND s.password_identity = encode(sha256(convert_to(u.credential, 'UTF8')), 'hex');
 CREATE TRIGGER ch_security_sessions AFTER DELETE ON public.ch_sessions
 FOR EACH ROW EXECUTE FUNCTION public.ch_advance_security_epoch();
 CREATE TRIGGER ch_security_session_update AFTER UPDATE ON public.ch_sessions

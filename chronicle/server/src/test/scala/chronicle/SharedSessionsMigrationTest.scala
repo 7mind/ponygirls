@@ -298,7 +298,7 @@ FOR EACH ROW WHEN (
     }
   }}}
 
-  test("down-034 takes the move back: it copies back the sessions that are valid by the rows alone, each with its end, and none that the library holds dead; it leaves the earlier release's table with its triggers, the library's table empty and without Chronicle's triggers, and no ledger row; the earlier release's statements work on it, and a start of this release moves again") { OwnedDatabase.created("shared_sessions") { base =>
+  test("down-034 takes the move back: it copies back every session of an enabled owner whose password identity is the owner's, each with its exact end, one past its end included, and none that the library holds dead; it leaves the earlier release's table with its triggers, the library's table empty and without Chronicle's triggers, and no ledger row; the earlier release's statements work on it, its lookup refuses the session past its end, and a start of this release moves again") { OwnedDatabase.created("shared_sessions") { base =>
     val (config,hashFile)=withHash(base,"c","synthetic")
     service(config) { db =>
       db.initialize()
@@ -320,10 +320,16 @@ FOR EACH ROW WHEN (
       }
       val moved=db.transaction(c => (under(c),ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1)))
       assertEquals(moved,((Some("v"),Some(view)),true,triggers))
-      // The preflight: counts, a plan, no change; it prints no row, owner or digest.
+      // The sessions by a name each, so that no assertion below can print a digest; and the two ends as the library
+      // holds them, to the microsecond.
+      val named=Map(Wire.hash(plain)->"plain",Wire.hash(ending)->"ending",Wire.hash(ended)->"ended",Wire.hash(ofDisabled)->"of a disabled owner",Wire.hash(ofChanged)->"of another identity")
+      val ends=db.transaction(c => Sql.rows(c,"SELECT digest,expires_at::text FROM ponygirls_account_sessions WHERE expires_at IS NOT NULL")(r => named(r.getString(1)) -> r.getString(2))).toMap
+      assertEquals(ends.keySet,Set("ending","ended"))
+      // The preflight: counts, a plan, no change; it prints no row, owner or digest. The session past its end is among
+      // the three it will copy back: its owner is enabled and its identity is its owner's.
       val (preflightExit,preflight)=down(config)
-      assertEquals((preflightExit,printed(preflight)-"DOWN034.plan"),(0,Map("DOWN034.database"->OwnedDatabase.name(config),"DOWN034.sessions.held"->"5","DOWN034.sessions.copied_back"->"2",
-        "DOWN034.sessions.not_copied.disabled_owner"->"1","DOWN034.sessions.not_copied.identity_not_the_owners"->"1","DOWN034.sessions.not_copied.past_their_end"->"1",
+      assertEquals((preflightExit,printed(preflight)-"DOWN034.plan"),(0,Map("DOWN034.database"->OwnedDatabase.name(config),"DOWN034.sessions.held"->"5","DOWN034.sessions.copied_back"->"3",
+        "DOWN034.sessions.not_copied.disabled_owner"->"1","DOWN034.sessions.not_copied.identity_not_the_owners"->"1",
         "DOWN034.triggers"->"3","DOWN034.ledger"->"1","DOWN034.result"->"preflight-complete")),preflight.mkString("\n"))
       assertEquals(("[0-9a-f]{64}".r.findFirstIn(preflight.mkString("\n")).map(_ => "a digest"),"session-".r.findFirstIn(preflight.mkString("\n")).map(_ => "an id")),(None,None))
       // An apply without the preflight's plan is refused before any change; a dry run changes nothing.
@@ -336,19 +342,21 @@ FOR EACH ROW WHEN (
         (0,"DOWN034.result|dry-run-complete",moved,Some(5)))
       val before=epoch(db)
       val applied=downApplied(config)
-      assertEquals(applied("DOWN034.sessions.copied_back"),"2")
-      // What it leaves: the earlier release's table, with the two sessions and their ends, and its three triggers.
+      assertEquals(applied("DOWN034.sessions.copied_back"),"3")
+      // What it leaves: the earlier release's table, with the three sessions, each end as it was, and its three triggers.
       db.transaction { c =>
         assertEquals((under(c)._1,ledger(c),triggersOf(c,"ponygirls_account_sessions"),triggersOf(c,"ch_sessions").map(_._1)),(Some("r"),false,Nil,triggers))
         assertEquals(Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1)),Some(0))
-        assertEquals(Sql.rows(c,"SELECT owner,expires IS NOT NULL,hash=? OR hash=? FROM ch_sessions ORDER BY expires NULLS FIRST",Wire.hash(plain),Wire.hash(ending))(r => (r.getString(1),r.getBoolean(2),r.getBoolean(3))),
-          List(("a",false,true),("a",true,true)))
+        assertEquals(Sql.rows(c,"SELECT hash,owner,expires::text FROM ch_sessions")(r => (named(r.getString(1)),r.getString(2),Option(r.getString(3)))).sortBy(_._1),
+          List(("ended","b",ends.get("ended")),("ending","a",ends.get("ending")),("plain","a",None)))
         assertEquals(Sql.rows(c,"SELECT column_name||' '||data_type||' '||is_nullable FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ch_sessions' ORDER BY ordinal_position")(_.getString(1)),
           List("hash text NO","owner text NO","expires timestamp with time zone YES"))
         assertEquals(Sql.rows(c,"SELECT pg_get_constraintdef(k.oid) FROM pg_constraint k WHERE k.conrelid='ch_sessions'::regclass AND k.contype IN('p','f') ORDER BY 1")(_.getString(1)),List("FOREIGN KEY (owner) REFERENCES ch_users(id)","PRIMARY KEY (hash)"))
         // The earlier release's statements run on it: its migrations' own, its lookup of a copied session, its insert.
         exec(c,earlierSessions*)
         assertEquals(Sql.rows(c,earlierLookup,Wire.hash(plain))(_.getString(1)),List("a"))
+        assertEquals(Sql.rows(c,earlierLookup,Wire.hash(ending))(_.getString(1)),List("a"))
+        assertEquals(Sql.rows(c,earlierLookup,Wire.hash(ended))(_.getString(1)),Nil,"the session past its end is there with its end, and the earlier release refuses it by that end")
         assertEquals(Sql.rows(c,earlierLookup,Wire.hash(ofChanged))(_.getString(1)),Nil,"a session the library held dead is not taken for valid")
         assertEquals(Sql.rows(c,earlierLookup,Wire.hash(ofDisabled))(_.getString(1)),Nil)
       }
