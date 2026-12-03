@@ -428,14 +428,17 @@ offset under 16 hours and no second 60 with a fraction of a microsecond or more.
 
 ## The shared account tables, before the credential store moves
 
-Chronicle keeps its browser sessions and its tokens in tables of its own (`ch_sessions`, `ch_tokens`). A later release
-moves the sessions, and one after it the tokens, into the tables of the shared account library that Haystack, Manure
+Chronicle kept its browser sessions and its tokens in tables of its own (`ch_sessions`, `ch_tokens`). The sessions
+have moved, and a later release moves the tokens, into the tables of the shared account library that Haystack, Manure
 and Blabber use (`ponygirls_account_users`, `ponygirls_account_sessions`, `ponygirls_account_tokens`, with the ledger
-`ponygirls_account_schema`); each move is an offline step and gets its own section here.
+`ponygirls_account_schema`); each move is an offline step and has its own section here (the sessions: migration 034,
+below).
 
-- **This release** makes those tables at a start, in the start's first transaction, and leaves them empty: no sign-in,
-  session, token or start reads or writes a row of them yet. No migration number, and no stored row changes.
-- **Rollback.** The previous release starts on a database that has the tables and ignores them. Nothing is to be removed.
+- **The release before migration 034** makes those tables at a start, in the start's first transaction, and leaves
+  them empty: no sign-in, session, token or start of it reads or writes a row of them. No migration number, and no
+  stored row changes.
+- **Rollback to a release before the tables.** It starts on a database that has the tables and ignores them. Nothing is
+  to be removed. (From a database whose sessions have moved, see the rollback of migration 034.)
 - **What the moves will find.** `psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/check-shared-credentials.sql` counts
   the sessions and tokens that the moves carry and those they do not, and the users whose id or login the shared
   library's rule refuses (read-only; counts only: no id, login, owner, name or hash; its header names every line).
@@ -459,6 +462,100 @@ and Blabber use (`ponygirls_account_users`, `ponygirls_account_sessions`, `ponyg
     the sessions on, a start is refused while a declared user, enabled or not, has such an id or login. A login is
     remedied by another login for that user in the configuration, which the next start writes; an id is not: it is the
     key of everything the user owns, so do not take that release while such a user is declared.
+
+## Browser sessions on the shared account tables (migration 034)
+
+- **Migration 034** (applied by the start and by `migrate`, in the start's first transaction) moves the browser sessions
+  from `ch_sessions` into the shared account library's `ponygirls_account_sessions`, drops `ch_sessions` and leaves a
+  view under its name that says where the sessions went. From this release on a sign-in, a sign-out, a renewal and every
+  check of a session read and write the shared table; the start installs the declared users there
+  (`ponygirls_account_users`, one fingerprint a user) and ends every session that is not valid under the declaration it
+  installs. The tokens stay in `ch_tokens` until their own move. Three triggers of Chronicle on the shared table keep
+  the security epoch: a removed session, a changed owner, digest or password identity, an end that is set, moved
+  earlier or changed after it passed, and a `TRUNCATE` advance it, whoever does it.
+- **What is carried.** Every session that is valid when the migration takes its lock keeps its cookie: nobody signs in
+  again because of the move, and a session with an end keeps its end. Not carried, and so ended: a session past its end
+  and one of a disabled user (a start deleted both before), and a row whose hash no cookie can match. A session is
+  carried under the password hash its user has in the database at that moment; if the user's hash file changed since
+  the last start, this start ends the session, as a start always did.
+- **Before the upgrade, on the serving release.** Run `psql -X -q -v ON_ERROR_STOP=1 -f
+  chronicle/scripts/check-shared-credentials.sql` (the section above) and compare `users.id_empty`, `users.id_over_128`,
+  `users.login_empty` and `users.outside_library_rule` with the configuration. This release refuses a configuration that
+  declares a user, enabled or not, with an empty id, an id of more than 128 characters, an empty login, or a login of
+  more than 128 characters or with a control character: `chronicle-server migrate` and `serve` end with `chronicle
+  failure stage=config code=config … message="invalid user: an id is 1 to 128 characters without U+0000, a login 1 to
+  128 characters without control characters"`. Nothing warns earlier: the units have no separate check of the
+  configuration, so the migrate unit fails at the switch, the server unit does not start, and the service is down until
+  the configuration is corrected or the previous generation is started again, which needs no script, since nothing was
+  written. A login is corrected in the configuration (the next start writes it, and the user's sessions and tokens
+  stay); an id is not, it is the key of everything the user owns: do not take this release while such a user is
+  declared. `sessions.not_carried` says how many sessions end with the move.
+- **An offline step.** Stop the serving release, a stand-by included, before the first start of this release: the
+  migration takes `ch_sessions` exclusively and waits for every transaction that uses it, under the start's lock timeout
+  (a start that cannot take it fails and leaves nothing). An earlier server that is still running afterwards answers
+  every browser request with a `503` or `500` `unavailable` (the view has none of the table's columns: it accepts no
+  session and calls none invalid) and keeps answering bearer requests until the tokens move.
+- **The previous release cannot start on a moved database.** Its start fails in its migrate stage, at the trigger it
+  makes on `ch_sessions`, which is a view now, and leaves nothing: `chronicle failure stage=migrate code=jdbc-42809
+  error=JdbcFailure message="database-unavailable"` (42809: the object is of the wrong kind). This
+  is deliberate: started there, that release would make an empty `ch_sessions` and serve, none of its revocations
+  would reach the sessions in the shared table, and those would be valid again at the next start of this release.
+- **Rollback.** Stop the server and run `chronicle/scripts/down-034-shared-sessions.sql` (a preflight first, then
+  `mode=apply` with the confirmation it names) **before** starting the previous release. It puts `ch_sessions` back as
+  that release has it and copies back every session of an enabled user that was made under the password hash the user
+  has now, each with its end as it is: a session past its end comes back with that end, the previous release refuses it
+  by it and deletes it at its next start. A session of a disabled user and a session made under another password hash
+  than its user has now are not copied and are ended. It empties `ponygirls_account_sessions`, drops Chronicle's
+  triggers on it and the ledger row; the shared tables themselves and the fingerprints stay, which the previous release
+  ignores. A later start of this release moves again; sessions made in between survive both ways. Its lines are
+  `DOWN034.<key>|<count>` (no row, owner or digest); `DOWN034.result|absent` means that no view is under the name: the
+  sessions have not moved there. It takes back the view of migration 034 and no other: a view under the name
+  `ch_sessions` that is not that one is refused, `DOWN034.result|refused-another-view`, exit 3, in the preflight and
+  again inside the transaction that would change, and nothing is changed. It knows the view from the catalog (its one
+  text column `moved`, and its definition, the constant text that the migration writes) and runs the query of no view
+  under the name, so that a refusal has not run what another view would do; for that comparison it makes one temporary
+  view of its own session. Like the other down scripts it addresses the schema `public`. If the view was removed by hand
+  and the previous release served without the script, the next start of this release ends every session the shared table
+  held (it cannot know which of them that release revoked) and carries those made in between.
+- **A process and its declaration.** A server process serves a configured user's session only while its own
+  configuration of that user (id, login, password hash, enabled) is the one the last start installed. A stand-by that
+  keeps running while a start installs another declaration of a user answers `401` to that user's sessions and sign-ins,
+  also for a user that start added or enabled again, and for the accounts of the imperative plane while the stand-by has
+  `accounts.enabled` off, until it is restarted with the new configuration. Before this release it followed `ch_users`
+  as the start wrote it.
+- **A start beside a serving stand-by, after the first application.** A later start no longer
+  takes the session table exclusively, and it ends no check of a session that is in flight. Its first transaction still
+  takes tables in the order of its migrations and holds each to its end: exclusively `ch_jobs` (003), `ch_tokens` (005)
+  and then `ch_users` (009), which every check of a credential reads; after that the shared session and token tables in
+  `SHARE` mode (the library initialiser's index statements) and, in a start that changes a user or ends sessions, the
+  library's exclusion of those owners. So every authenticated request waits from migration 009 until that transaction
+  ends (a bearer request from 005, as before), a few tens of milliseconds in a start that changes nothing: measured on
+  the test host, such a start took 29 to 80 ms and the longest check or renewal beside it under 40 ms, and none was
+  ended. A check of a session, a renewal, a sign-in and the two HTTP sign-outs reach `ch_users` before they hold
+  anything that a start needs (the renewal reads its user's row before it takes its session's row), so they only wait.
+  PostgreSQL ends a request, or the start, only where each holds what the other waits for (`deadlock detected`, after
+  its deadlock timeout): the request is answered `503` or `500` `unavailable` and can be sent again, or the start fails,
+  leaves nothing and is started again. What can still meet a start that way: a unit that has checked its session or
+  token, and so holds `ch_users`, and then uses a table which the start took before 009, while the start waits at 009: a
+  token's mint or revocation and the account read's list of tokens (`ch_tokens`), a mutation, a job operation or a read
+  that uses `ch_jobs`, `ch_chunks` or `ch_generations`, as before this release; a unit that holds a table which the
+  start takes after 009 and then needs `ch_users`, while the start waits for that table: every mutation over the
+  WebSocket, its Logout among them, reads its receipt in `ch_mutations` (which the start takes in 030) before it takes
+  its user's row, as before this release; and an operation of the imperative accounts (a sign-up, a sign-in, a change of
+  an account), which takes the library's exclusion of the directory or of its account before it reads `ch_users`, while
+  the start asks for the same exclusion in its installation: the directory's at every start, as before this release, and
+  an account's when the start ends that account's sessions (the master switch turned off). Before this release every
+  start beside a stand-by also ended the session reads in flight: measured on the test host, each such start took about
+  a second and ended one authenticated request of each concurrent caller.
+- **Cost.** Resolving a session is four statements where it was one (the directory of imperative accounts, the
+  session's row, its user's fingerprint, the user's row in `ch_users`; three for an account of the imperative plane),
+  and so is every check of a session inside a request: a raw download repeats it for each window. The directory's
+  statement reads every imperative account's row, with the master switch on or off, so a check costs more the more
+  such accounts the database holds. A configured user's sign-in is two transactions with the password's check
+  between them, where it was one with the check inside; a sign-in for a login that names nobody costs one check of a
+  password, where it cost two.
+- `check-legacy-free.sql` reads the sessions with an end from the shared table (`LP.sessions.deadline`) and expects
+  `ponygirls_account_sessions` in place of `ch_sessions`.
 
 ## Provider back-off (`indexing.providerBackoff`)
 

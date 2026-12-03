@@ -4,7 +4,8 @@ import chronicle.api.*
 import java.util.concurrent.{Callable,Executors,Future,TimeUnit}
 
 /** What only PostgreSQL has of a disabled owner's claims; each case says in a line why. What a read answers of a disabled
-  * owner or reader, and the case of an owner with an empty id, are stated for both stores in SessionReadsContract. */
+  * owner or reader is stated for both stores in SessionReadsContract. (An owner with an empty id is no longer declared:
+  * DeclaredDirectoryRule; ArchiveLifecycleContract holds its refusal.) */
 final class OwnerDisabledTest extends munit.FunSuite {
   private def jobs(db: Database,owner: String): List[String] = db.transaction(c => Sql.rows(c,"SELECT to_jsonb(j)::text FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id WHERE s.owner=? ORDER BY j.id",owner)(_.getString(1)))
   // PostgreSQL-only: states no read: what a disabled owner's claim may still write, asserted on the stored job rows (to_jsonb of ch_jobs).
