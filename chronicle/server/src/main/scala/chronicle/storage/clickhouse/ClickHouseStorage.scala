@@ -2,12 +2,13 @@ package chronicle.storage.clickhouse
 
 import cats.effect.IO
 import cats.effect.unsafe.IORuntime
-import chronicle.{AccessEpochs, ArchiveDeclaration, ArchiveLifecycle, Check, ClaimOrderReseed, Config, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, JsonUtf8Size,
-  OwnerTarget, ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, Wire}
+import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, ArchiveDeclaration, ArchiveLifecycle, Check, CheckpointKey, Claim, ClaimLane, ClaimOrderReseed, ClaimOutcome,
+  ClaimScope, Config, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
+  ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
 import java.util.UUID
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, StatementLimits, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, StatementLimits, WriteView}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass as UnitFailure
 import scala.collection.mutable
@@ -152,6 +153,64 @@ private[clickhouse] object Users {
   }
 }
 
+/** The names of the units that the operations of a claimed job make, as [[UnitSeam]] is told them: a claim's unit of
+  * its own that ends superseded jobs, the unit of its take, and one for each operation of a claim that writes. */
+private[clickhouse] object Units {
+  val Supersede = "supersede"
+  val Claim = "claim"
+  val Renew = "renew"
+  val Progress = "progress"
+  val Defer = "defer"
+  val Fail = "fail"
+  val HoldTransient = "holdTransient"
+  val HoldProvider = "holdProvider"
+  val ReserveAnnotation = "reserveAnnotation"
+  val RejectAnnotation = "rejectAnnotation"
+  val DiscardPartial = "discardPartial"
+  val ContinueAnnotation = "continueAnnotation"
+  val AcceptAnnotation = "acceptAnnotation"
+  val Checkpoint = "checkpoint"
+  val WindowWork = "windowWork"
+  val DiscardCheckpoints = "discardCheckpoints"
+}
+/** A case's place around the units of a claimed job's operations (tests; production's changes nothing). `unit` is
+  * given the work of the unit that an operation is about to make, under the operation's name ([[Units]]), and
+  * answers the work the unit runs in its place: a case holds a unit after its opening read, or fails it before its
+  * block. `left` runs when that unit has ended and before the operation answers: a case fails an operation whose
+  * unit took effect. */
+trait UnitSeam {
+  def unit[A](name: String, work: WriteView => A): WriteView => A
+  def left(name: String): Unit
+}
+object UnitSeam {
+  val none: UnitSeam = new UnitSeam {
+    def unit[A](name: String, work: WriteView => A): WriteView => A = work
+    def left(name: String): Unit = ()
+  }
+}
+
+/** What the parts of the storage that are written beside its class ask of it: its units, and what it knows of its
+  * deployment. */
+private[clickhouse] trait StorageUnits {
+  def knownProfiles: Set[String]
+  /** Every owner's indexing as a unit finds it: until an owner can choose (slice A5), the configuration's, in epoch 0. */
+  private[clickhouse] def ownersIndexing: Ingest.Indexing
+  /** A unit that only reads. */
+  private[clickhouse] def reading[A](work: ReadView => A): A
+  /** The unit of an operation of a claimed job, under the operation's name ([[Units]]): a unit that may write, which
+    * a case can stand around ([[UnitSeam]]). */
+  private[clickhouse] def unit[A](name: String)(work: WriteView => A): A
+  /** A try of a failure's record within `deadline`, the unit of [[unit]] under `name`. One that could not begin before
+    * the deadline is refused, and nothing of it exists (`Unavailable`). One that the deadline cut is withdrawn if its
+    * unit still waited for its turn; a unit that ran when the deadline passed runs on to its end, and the caller is
+    * told `OutcomeUnknown`: the record may be written, and the same call made again finds it or writes it. */
+  private[clickhouse] def within[A](deadline: Deadline, name: String)(work: WriteView => A): A
+  /** Staging outside any unit and outside the writers' queue. */
+  private[clickhouse] def staging[A](work: Staging => A): A
+  /** What a claim of `revision` reads of its messages (`ClaimedMessages`), for `owner`'s source. */
+  private[clickhouse] def claimedMessages(owner: String, revision: StoredRevision): StagedMessages
+}
+
 /** Chronicle's storage in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the one
   * object that is to implement every storage port of Chronicle, as the in-memory archive does, over the kinds of
   * [[ChronicleKinds]] in the database's `control` table and the staged tables of [[ChronicleTables]]. So far (slices A0
@@ -197,18 +256,32 @@ private[clickhouse] object Users {
   * @param limits what the storage has to know of `engine` and of the ports' bounds: `StorageLimits.of` the configuration
   *               that `engine` was opened with. There is no default: limits of another engine than this one let the
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
-final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits)
-  extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts {
+final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, limits: StorageLimits,
+  seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
-  /** A unit of this storage that only reads, for what is package-private until its port is built. */
+  /** A unit of this storage that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(work))
   /** A unit of this storage that may write. */
   private[clickhouse] def writing[A](work: WriteView => A): A = run(engine.write(work))
+  private[clickhouse] def unit[A](name: String)(work: WriteView => A): A = {
+    val answer = run(engine.write(seam.unit(name, work)))
+    seam.left(name)
+    answer
+  }
+  private[clickhouse] def within[A](deadline: Deadline, name: String)(work: WriteView => A): A = {
+    def cut(failureClass: StorageFailureClass, text: String): StorageFailure = StorageFailure(failureClass, Some("deadline"), new java.util.concurrent.TimeoutException(text))
+    if (deadline.isOverdue()) throw cut(StorageFailureClass.Unavailable, "the deadline of a try had passed before the try began")
+    val answer = run(engine.write(seam.unit(name, work)).timeoutTo(deadline.timeLeft, IO.raiseError(cut(StorageFailureClass.OutcomeUnknown, "a try was cut at its deadline"))))
+    seam.left(name)
+    answer
+  }
+  private[clickhouse] def staging[A](work: Staging => A): A = run(engine.staging(work))
 
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles
   /** Every owner's indexing until an owner can choose (slice A5). */
   private val owners = Ingest.Indexing(config.indexingPolicy.defaultEnabled, 0L)
+  private[clickhouse] def ownersIndexing: Ingest.Indexing = owners
   def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)
   /** `request` stored as its source's next revision, once `judged` passes the rules of a request: the same request,
     * but for a case's ingest of a start that only an earlier release admitted (`ContractStore.ingestLegacy`). */
@@ -315,25 +388,25 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     }
   }
   /** The jobs of the reader's own sources, while the reader is an enabled user (the sources of the owners that share a
-    * group with the reader come with groups, slice A5), each as the store keeps it: no job is Running before claims
-    * are built (slice A2), so none is shown otherwise than it is kept. One statement gives the count and the page; an
-    * admitted read takes the page's stored costs first, charges, and fetches the jobs by a second statement. */
+    * group with the reader come with groups, slice A5), each as the store keeps it, but a Running job that its
+    * owner's indexing no longer admits, which is shown parked ([[Statuses]]). One statement gives the count and the
+    * page; an admitted read takes the page's costs first, each of the job as the page shows it, charges, and fetches
+    * the jobs by a second statement. */
   def statuses(reader: String, offset: Int, limit: Int, budget: ReadBudget): StatusResult = {
     Check.page(offset, limit)
     answered(indexed = true) { view =>
       val found = if (Keys.fits(reader)) Reads.all(view, Vector(ChronicleKinds.User.name -> ChronicleKinds.User.key(reader), ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey)).rows
         else Vector(None, view.get(ChronicleKinds.Epoch.name, ChronicleKinds.IndexingKey))
       val epoch = found(1).map(EpochRow.value).getOrElse(Epochs.indexing(view))
-      val owners = if (found(0).map(UserRow.value).exists(_.enabled)) List(reader) else Nil
+      val readable = if (found(0).map(UserRow.value).exists(_.enabled)) List(reader) else Nil
       val unrestricted = budget == ReadBudget.Unrestricted
-      val (total, page) = if (owners.isEmpty) (0, Vector.empty) else Reads.jobs(view, owners, offset, limit, fetched = unrestricted, bound(budget))
+      val (total, page) = if (readable.isEmpty) (0, Vector.empty) else Statuses.page(view, readable, owners, offset, limit, fetched = unrestricted, bound(budget))
       budget.admit(Math.addExact(count("count", total), page.iterator.map(_.cost).foldLeft(0L)(Math.addExact)))
-      val jobs = if (unrestricted || page.isEmpty) page else Reads.jobs(view, owners, offset, limit, fetched = true, bound(budget))._2
-      StatusResult(jobs.map(_.job.getOrElse(Stored.broken(ChronicleKinds.JobBy)).info).toList, total) -> epoch
+      val jobs = if (unrestricted || page.isEmpty) page else Statuses.page(view, readable, owners, offset, limit, fetched = true, bound(budget))._2
+      StatusResult(jobs.map(listed => Statuses.shown(listed.job.getOrElse(Stored.broken(ChronicleKinds.JobBy)), owners)).toList, total) -> epoch
     }
   }
-  /** What a claim of `revision` reads of its messages (`ClaimedMessages`), for `owner`'s source: the claim itself is
-    * A2's. */
+  /** What a claim of `revision` reads of its messages (`ClaimedMessages`), for `owner`'s source. */
   private[clickhouse] def claimedMessages(owner: String, revision: StoredRevision): StagedMessages = new StagedMessages(this, Content.Held(owner, revision))
 
   // AccessEpochs. Each reading is a unit that only reads: the opening read and the counter's key, two statements; a
@@ -357,8 +430,8 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     * the number of jobs whose claim-order values it filled.
     *
     * Reads: one statement gives the layout's row, the two counters, the rows of the declaration's profiles and spaces
-    * and the first page of the users, of the logins and of the targets (a page of each more for every
-    * [[Users.PageRows]] rows beyond it). The declaration is read inside the unit, each part where its step needs it:
+    * and the first page of the users, of the logins, of the targets and of the queue's index (a page of each more for
+    * every [[Users.PageRows]] rows beyond it). The declaration is read inside the unit, each part where its step needs it:
     * one that cannot be read refuses the unit, which then sends no block.
     *
     * Writes, all in the unit's one block, and only the rows that differ from the state read: a second start with the
@@ -366,8 +439,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     *
     *  1. The layout. A store without the layout's row is laid out: the row with [[ChronicleKinds.LayoutVersion]] and
     *     both counters at 0. A store of another number is refused, `migration-required`, before any other row is read.
-    *  1. Jobs (superseded ones, the fill of claim-order values, the partial answers of superseded jobs): this storage
-    *     keeps no job yet (slice A2), so none is filled.
+    *  1. Jobs ([[QueueStart.start]]): the unfinished jobs of revisions older than their source's head end superseded,
+    *     whatever their lease, with the partial answers kept for them; every unfinished job that lacks a time since
+    *     which it waits, or a class, is given the missing one. The queue's index names the unfinished jobs: its first
+    *     page is read with the rows above, and each job's row and its source's by further statements (none on a
+    *     store without unfinished jobs).
     *  1. The declaration's profiles are registered: a space and a profile that the store does not know are written;
     *     one it knows must be described the same, or the start is refused, `config`.
     *  1. The users. Every user the store knows is disabled, then each declared user is written in the declaration's
@@ -384,7 +460,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val profiles = declaration.profiles.profiles
     val registry = (profiles.map(profile => Space.name -> SpaceRow.kind.key(profile.embedding.id)) ++ profiles.map(profile => Profile.name -> ProfileRow.kind.key(profile.profile))).distinct
     val own = Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey)
-    val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows))
+    val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), JobQ.page()(None, Users.PageRows))
     val asked = own ++ registry.take(ReadLimits.MaxKeys - own.size)
     val found = view.getAll(asked, pages)
     val stored = (asked.zip(found.rows) ++ registry.drop(asked.size - own.size).map(key => key -> view.get(key._1, key._2))).collect { case (key, Some(row)) => key -> row }.toMap
@@ -402,8 +478,8 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val security = stored.get(Epoch.name -> SecurityKey).map(EpochRow.value)
       .getOrElse(if (stored.contains(Layout.name -> LayoutKey)) throw DomainError("security-state", Epochs.SecurityUnavailable) else 0L)
 
-    // 2. Jobs: none is kept yet.
-    val filled = 0
+    // 2. Jobs: the unfinished ones of older revisions end superseded, and the claim-order values that are missing are filled.
+    val filled = QueueStart.start(view, found.ranges(3))
 
     // 3. The registry of profiles.
     profiles.foreach { (profile: IndexProfile) =>
@@ -446,7 +522,13 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     filled
   }
 
-  def reseedClaimOrder(): ClaimOrderReseed = throw new NotBuilt("ArchiveLifecycle.reseedClaimOrder", "A2")
+  /** One unit over the unfinished jobs: the queue's index, then each job's row. On a store that no start has laid out
+    * it is refused, `migration-required`, as the port's renewal is on a store that this release has not prepared. */
+  def reseedClaimOrder(): ClaimOrderReseed = writing { view =>
+    if (!view.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey).flatMap(LayoutRow.version).contains(ChronicleKinds.LayoutVersion))
+      throw DomainError("migration-required", "this ClickHouse store is not laid out for this release; start this release first")
+    QueueStart.reseed(view)
+  }
   def activeImperativeAccounts(): Int = throw new NotBuilt("ArchiveLifecycle.activeImperativeAccounts", "A5")
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = throw new NotBuilt("ArchiveLifecycle.imperativeAccountsSealedByAnotherKey", "A5")
 }
