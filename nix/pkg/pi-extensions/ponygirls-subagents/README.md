@@ -640,7 +640,7 @@ To give a settled writer a fresh validation gate while keeping its identity,
 model, history, and Git workspace, the governing session can pass:
 
 ```text
-send_message(target="<settled-writer-id>", mode="task", message="Correct the implementation.", gate={provider:"<provider>", model:"<reviewer-model>", thinkingLevel:"high", prompt:"Verify the correction."})
+send_message(target="<settled-writer-id>", mode="task", message="Correct the implementation.", gate={model:{provider:"<provider>", id:"<reviewer-model>"}, thinkingLevel:"high", prompt:"Verify the correction."})
 ```
 
 This starts a new task run and needs enough open slots for the whole new
@@ -753,7 +753,7 @@ read_agent(target="<id>", view="result", offset=<n>)        # repeat until nextO
 ```text
 spawn_agent(task_name="parser", message="Implement empty-input handling per SPEC.md.", profile="writer",
   base_commit="a1b2c3d",
-  gate={provider:"openai", model:"gpt-5", thinkingLevel:"high",
+  gate={model:{provider:"openai", id:"gpt-5"}, thinkingLevel:"high",
         prompt:"Require the empty-input case with check evidence.", maxRounds:3,
         checks:[{id:"tests", command:"npm test", timeoutMs:300000}],
         promisedOutputs:["src/parser.test.ts"]})
@@ -795,18 +795,16 @@ or (explicit governor bypass only) `gate_bypassed`.
 
 ### Reviewer panels
 
-One reviewer is named in the gate itself, by `provider`, `model` (the model's
-id) and `thinkingLevel`. Use `reviewers` instead for a panel: a list in which
-each reviewer is named the same way. `prompt` can be shared or supplied on a
-reviewer of the panel, whose own replaces the shared one; each reviewer must
-resolve to one. Repeated models are allowed (for example, with different
-rubrics).
+Use `reviewers` instead of `model` for a panel. `prompt` and `thinkingLevel`
+can be shared or supplied independently on each reviewer; per-reviewer values
+replace the shared ones. Each reviewer must resolve both values. Repeated
+models are allowed (for example, with different rubrics).
 
 ```text
 spawn_agent(task_name="parser", profile="writer", message="Implement SPEC.md.",
-  gate={prompt:"Require conformance to SPEC.md.",
-        reviewers:[{provider:"openai", model:"gpt-5", thinkingLevel:"high"},
-                   {provider:"anthropic", model:"claude-sonnet-4-5", thinkingLevel:"high",
+  gate={prompt:"Require conformance to SPEC.md.", thinkingLevel:"high",
+        reviewers:[{model:{provider:"openai", id:"gpt-5"}},
+                   {model:{provider:"anthropic", id:"claude-sonnet-4-5"},
                     prompt:"Check security and failure handling."}],
         maxRounds:3})
 ```
@@ -838,9 +836,9 @@ configures either.
 
 ```text
 spawn_agent(task_name="analysis", profile="reader", message="Analyze the design.",
-  review={prompt:"Identify unsupported assumptions.",
-          reviewers:[{provider:"openai", model:"gpt-5", thinkingLevel:"high"},
-                     {provider:"anthropic", model:"claude-sonnet-4-5", thinkingLevel:"high"}]})
+  review={thinkingLevel:"high", prompt:"Identify unsupported assumptions.",
+          reviewers:[{model:{provider:"openai", id:"gpt-5"}},
+                     {model:{provider:"anthropic", id:"claude-sonnet-4-5"}}]})
 wait_agent(targets=[{agentId:"<id>", taskRunId:"<run>"}], condition="all_settled")
 read_agent(target="<id>", view="result")
 read_agent(target="<id>", view="reviews")
