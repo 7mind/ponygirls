@@ -97,9 +97,25 @@ async function lookCalls(paths, step) {
   }));
 }
 
-/** The seeded conversation with the results of its looks resolved: the owner's and the agent's turns before the live message. */
+/** `value` with the placeholders of a seeded call (<CWD>, <AGENT>) replaced by this run's directories. */
+function placed(value) {
+  if (typeof value === 'string') return value.split('<CWD>').join(work).split('<AGENT>').join(agentDir);
+  if (Array.isArray(value)) return value.map(placed);
+  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, placed(item)]));
+  return value;
+}
+
+/**
+ * The seeded conversation with its tool calls resolved: the owner's and the agent's turns before the live message.
+ * A `look` step reads files with the real read tool; a `did` step carries calls of other tools with their results
+ * as written in the scenario (an earlier delegation, for instance).
+ */
 async function seededSteps() {
-  return Promise.all(scenario.history.map(async (step, index) => 'look' in step ? { look: step.look, calls: await lookCalls(step.paths, index) } : step));
+  return Promise.all(scenario.history.map(async (step, index) => {
+    if ('look' in step) return { look: step.look, calls: await lookCalls(step.paths, index) };
+    if ('did' in step) return { look: step.did, calls: step.calls.map((call, at) => ({ id: `toolu_01${hash(`${scenario.id}:${index}:${at}`).slice(0, 22)}`, name: call.name, arguments: placed(call.arguments), result: placed(call.result) })) };
+    return step;
+  }));
 }
 
 /** Seeds the conversation; the live message follows it. */
