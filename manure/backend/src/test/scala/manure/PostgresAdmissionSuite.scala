@@ -92,6 +92,7 @@ final class PostgresAdmissionSuite extends FunSuite:
             def sweepGrants(now: Double): Boolean = tx.sweepGrants(now)
           body(observed)
         }.flatTap(_ => if pauseAfterCommit then IO.blocking(page.hold()) else IO.unit)
+      def read[A](body: MetadataReads => A): IO[A] = transaction(body)
   private def revalidated(trace: SweepTrace,id: String,old: Double,fresh: Double,state: UploadState): Unit =
     val events=trace.events.iterator().asScala.toVector.filter(_.a.id==id)
     val snapshot=events.indexWhere(e => e.kind=="page" && e.a.state==UploadState.Uploading && e.a.lastActivityAt==old)
