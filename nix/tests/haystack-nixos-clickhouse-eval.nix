@@ -67,6 +67,10 @@ let
   transfers = { migrate-store = "migrate-store"; revert-store = "revert-store"; revert-store-target-unreachable = "revert-store"; };
   transferOptions = name: lib.optionalString (name == "revert-store-target-unreachable") " --target-unreachable";
   transferNames = builtins.attrNames transfers;
+  # Each unit's mark, a runtime directory of its own; the server's unit tests the three.
+  marks = { migrate-store = "haystack-migrating"; revert-store = "haystack-reverting"; revert-store-target-unreachable = "haystack-reverting-target-unreachable"; };
+  absent = map (mark: "!/run/${mark}") (builtins.attrValues marks);
+  noMark = "${pkgs.coreutils}/bin/test ! -e /run/haystack-migrating -a ! -e /run/haystack-reverting -a ! -e /run/haystack-reverting-target-unreachable";
   transferOf = name: config: (units config)."haystack-${name}";
   everyTransfer = holds: lib.all holds transferNames;
   migrating = [ migratingOnPostgresql migratingOnClickhouse migratingBounded migratingExternal ];
@@ -226,8 +230,9 @@ let
       && (transferOf "revert-store-target-unreachable" migratingOnPostgresql).serviceConfig.ExecStart == "${package} revert-store ${rendered migratingOnPostgresql} --target-unreachable"
       && lib.all ({ config, heap ? "" }: everyTransfer (name: let unit = transferOf name config; in
           unit.serviceConfig.ExecStart == "${package}${heap} ${transfers.${name}} ${rendered config}${transferOptions name}"
-          && lib.hasSuffix "-${name}-while-the-server-is-stopped /run/haystack-migrating" unit.serviceConfig.ExecStartPre
-          && builtins.removeAttrs unit.serviceConfig [ "ExecStart" "ExecStartPre" ] == builtins.removeAttrs (migration config).serviceConfig [ "ExecStart" "ExecStartPre" ]
+          && lib.hasSuffix "-${name}-while-the-server-is-stopped /run/${marks.${name}}" unit.serviceConfig.ExecStartPre
+          # (Each unit's mark: migration-unit-never-beside-the-server.)
+          && builtins.removeAttrs unit.serviceConfig [ "ExecStart" "ExecStartPre" "RuntimeDirectory" ] == builtins.removeAttrs (migration config).serviceConfig [ "ExecStart" "ExecStartPre" "RuntimeDirectory" ]
           # (What each is ordered after: migration-unit-after-both-stores.)
           && builtins.removeAttrs unit.unitConfig [ "Description" "After" "Wants" ] == builtins.removeAttrs (migration config).unitConfig [ "Description" "After" "Wants" ]
           && lib.hasPrefix "Haystack " unit.description && lib.hasSuffix " (an operator starts it; refused while haystack.service runs)" unit.description))
@@ -258,23 +263,25 @@ let
         [ migratingOnPostgresql migratingOnClickhouse migratingBounded ]
       && everyTransfer (name: (transferOf name migratingExternal).after == [ ] && (transferOf name migratingExternal).wants == [ ])
       && lib.all (config: everyTransfer (name: let unit = transferOf name config; in unit.requires == [ ] && unit.requisite == [ ] && unit.bindsTo == [ ] && unit.partOf == [ ] && unit.before == [ ])) migrating;
-    # Never beside the server: the server's unit has a runtime directory and the three have one between them, and
-    # each side asserts that the other's is absent. No Conflicts: a start of one stops nothing. Nor beside each other:
-    # each of the three asserts that their own directory is absent too. The server's unit is the same with the units
-    # of the way back as it was without them.
+    # Never beside the server, nor beside each other: each of the four units has a runtime directory of its own, the
+    # three's each of another name and kept over nothing. Each of the three asserts that the server's and the three's
+    # are absent (its own among them: only a run by hand makes that while the unit is down); the server's unit asserts
+    # that the three's are absent. No Conflicts: a start of one stops nothing.
     migration-unit-never-beside-the-server = lib.all (config:
-        everyTransfer (name: (transferOf name config).unitConfig.AssertPathExists == [ "!/run/haystack-serving" "!/run/haystack-migrating" ]
-          && (transferOf name config).serviceConfig.RuntimeDirectory == "haystack-migrating" && (transferOf name config).conflicts == [ ]
+        everyTransfer (name: (transferOf name config).unitConfig.AssertPathExists == [ "!/run/haystack-serving" ] ++ absent
+          && (transferOf name config).serviceConfig.RuntimeDirectory == marks.${name} && (transferOf name config).conflicts == [ ]
           && !((transferOf name config).serviceConfig ? RuntimeDirectoryPreserve))
-        && (units config).haystack.unitConfig.AssertPathExists == "!/run/haystack-migrating" && (units config).haystack.serviceConfig.RuntimeDirectory == "haystack-serving"
-        # The server's mark outlives its automatic restarts, and its own condition is tested at each of them.
+        && lib.unique (builtins.attrValues marks ++ [ "haystack-serving" ]) == builtins.attrValues marks ++ [ "haystack-serving" ]
+        && (units config).haystack.unitConfig.AssertPathExists == absent && (units config).haystack.serviceConfig.RuntimeDirectory == "haystack-serving"
+        # The server's mark outlives its automatic restarts, and its own condition, which tests the three marks, is
+        # tested at each of them.
         && (units config).haystack.serviceConfig.RuntimeDirectoryPreserve == "restart"
-        && (units config).haystack.serviceConfig.ExecCondition == "${pkgs.coreutils}/bin/test ! -e /run/haystack-migrating"
+        && (units config).haystack.serviceConfig.ExecCondition == noMark
         && (units config).haystack.conflicts == [ ])
       migrating
       # The server's unit is otherwise the unit it is without the option.
-      && without [ "AssertPathExists=!/run/haystack-migrating" "RuntimeDirectory=haystack-serving" "RuntimeDirectoryPreserve=restart"
-          "ExecCondition=${pkgs.coreutils}/bin/test ! -e /run/haystack-migrating" ] migratingOnPostgresql "haystack.service" == without [ ] onPostgresql "haystack.service"
+      && without (map (line: "AssertPathExists=${line}") absent ++ [ "RuntimeDirectory=haystack-serving" "RuntimeDirectoryPreserve=restart"
+          "ExecCondition=${noMark}" ]) migratingOnPostgresql "haystack.service" == without [ ] onPostgresql "haystack.service"
       && text migratingOnPostgresql "haystack.service" != text onPostgresql "haystack.service";
     # The heap bound: no argument without the option; with it `-Xmx<n>m` before serve and before migrate-store (and
     # before revert-store: revert-units-command), and not before check-config and migrate; the configuration file
