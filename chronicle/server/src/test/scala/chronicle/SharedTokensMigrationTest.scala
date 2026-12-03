@@ -102,6 +102,9 @@ FOR EACH ROW WHEN (
     Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,operate_jobs) VALUES(?,'a',?,?::jsonb,?)",id,hash,json.replace("%s",id.toString),jobs)
     id
   }
+  /** Hexadecimal text in upper case, with the letter A in the place of its first digit: a text of digits alone is the
+    * same text in either case, and a random one can be such a text. */
+  private def upper(hexadecimal: String): String = "A"+hexadecimal.drop(1).toUpperCase
   /** `info` as text, each of the three values as its JSON text; an empty one is left out. */
   private def text(name: String="\"planted\"",scopes: String="[\"Read\"]",created: String="\"2026-12-01T10:00:00Z\""): String =
     List(Some("\"id\":\"%s\""),Option.when(name.nonEmpty)("\"name\":"+name),Option.when(scopes.nonEmpty)("\"scopes\":"+scopes),Option.when(created.nonEmpty)("\"createdAt\":"+created),
@@ -325,7 +328,7 @@ FOR EACH ROW WHEN (
       // Hour 24 and second 60 name the first instant of the next day or minute for PostgreSQL, and such a row is carried
       // (the case of the years, below); a second 60 with a fraction names no time.
       "second 60 with a fraction" -> (written(_,text(created="\"9999-12-31T23:59:60.5Z\""))),
-      "a hash that is no digest" -> (written(_,text(),hash="not-a-digest")), "a hash in upper case" -> (written(_,text(),hash=Wire.hash(Wire.secret()).toUpperCase)),
+      "a hash that is no digest" -> (written(_,text(),hash="not-a-digest")), "a hash in upper case" -> (written(_,text(),hash=upper(Wire.hash(Wire.secret())))),
       "an info without any of them" -> (written(_,"{}",hash="also-not-a-digest")), "an info that is an array" -> (written(_,"[]")))
     def state()=db.transaction(c => (kindUnder(c),ledger(c),tableState(c),Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1))))
     classes.foreach { (what,plant) =>
@@ -676,7 +679,7 @@ FOR EACH ROW WHEN (
     val modes=List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0"))
     // The library's standard id; a UUID in upper case; a UUID without its hyphens; and an owner that has no row. Two
     // of the rows are refused for their id, one for both, one for its owner.
-    List((List(s"issued-${UUID.randomUUID()}"->"a"),"1","0"),(List(UUID.randomUUID().toString.toUpperCase->"a",UUID.randomUUID().toString.replace("-","")->"nobody"),"2","1"),(List(UUID.randomUUID().toString->"nobody"),"0","1")).foreach { (rows,ids,owners) =>
+    List((List(s"issued-${UUID.randomUUID()}"->"a"),"1","0"),(List(upper(UUID.randomUUID().toString)->"a",UUID.randomUUID().toString.replace("-","")->"nobody"),"2","1"),(List(UUID.randomUUID().toString->"nobody"),"0","1")).foreach { (rows,ids,owners) =>
       rows.foreach(plant)
       val before=state()
       modes.foreach { variables =>
