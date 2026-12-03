@@ -410,4 +410,54 @@ trait AccountOperationsContract extends munit.FunSuite {
       assertEquals(during(accounts.logout(remaining, last.secret)), of(last.credential))
     }
   }
+
+  // ---- for a service whose own account port runs the units and reconciles the declared directory in each (Manure's
+  // `AuthTxn`, slice G3+) ----
+
+  test("G3+, reconciled: it answers, by the one read a reconciliation begins with and without a lock or a write, whether the stored fingerprints are those of the directory: not after a user was removed or disabled or a hash replaced, and again once that directory was reconciled; what reconcile refuses of a directory it refuses") {
+    withRepository { repository =>
+      val unit = recorded(repository)
+      import unit.accounts
+      // The fixture reconciled `users`.
+      assertEquals(unit.during(assert(accounts.reconciled(users))), Vector("allUsers"))
+      val withoutBob = users.filterNot(_.id == "bob")
+      val disabled = users.map(user => if (user.id == "bob") user.copy(enabled = false) else user)
+      val replaced = users.map(user => if (user.id == "bob") user.copy(passwordHash = Some(Password.hash("synthetic-other-password".toCharArray))) else user)
+      val before = state(repository)
+      Vector(withoutBob, disabled, replaced).foreach(changed => assertEquals(unit.during(assert(!accounts.reconciled(changed))), Vector("allUsers")))
+      assertEquals(state(repository), before)
+      // It is true exactly when the reconciliation is the one read, and false exactly when it locks and writes.
+      assertEquals(unit.during(accounts.reconcile(users)), Vector("allUsers", "installing"))
+      assert(unit.during(accounts.reconcile(withoutBob)).exists(Writes))
+      assert(accounts.reconciled(withoutBob) && !accounts.reconciled(users))
+      // A fingerprint that is kept disabled for a removed user is the removed user's: the directory without it stays reconciled.
+      assertEquals(repository.user("bob").map(_.enabled), Some(false))
+      accounts.reconcile(users)
+      assert(accounts.reconciled(users) && !accounts.reconciled(withoutBob))
+      // The refusals of a reconciliation, before anything is read: an imperative entry, an entry no row can hold, the sweeping rule.
+      val imperative = AccountUser("carol", "human", "Carol", Some("carol"), users.head.passwordHash, true, AccountOrigin.Imperative)
+      assertEquals(unit.during(rejected("config")(accounts.reconciled(users :+ imperative))), Vector.empty)
+      rejected("config")(accounts.reconciled(users :+ users.head))
+      rejected("config")(recorded(repository, sweeping).accounts.reconciled(users))
+    }
+  }
+
+  test("G3+, live by owner, id and digest, for a caller that does not hold the credential's kind: the session under the digest is read first and the token only when no live session is stored so; another owner or id under the digest, a revoked token and an owner who is not current are not live") {
+    withRepository { repository =>
+      val unit = recorded(repository)
+      import unit.accounts
+      val session = signIn(repository, "alice").credential
+      val issued = accounts.issue(users, session, "By its digest")
+      val digest = Secrets.digest(issued.secret)
+      assertEquals(unit.during(assert(accounts.live(users, "alice", session.tokenId, session.digest))), Vector("session", "user"))
+      assertEquals(unit.during(assert(accounts.live(users, "alice", issued.token.id, digest))), Vector("session", "tokenByDigest", "user"))
+      assert(!accounts.live(users, "bob", session.tokenId, session.digest) && !accounts.live(users, "alice", "session-other", session.digest))
+      assert(!accounts.live(users, "bob", issued.token.id, digest) && !accounts.live(users, "alice", "issued-other", digest))
+      // The owner's entry is no longer the one last reconciled: neither is live before any reconciliation.
+      val replaced = users.map(user => if (user.id == "alice") user.copy(passwordHash = Some(Password.hash("synthetic-other-password".toCharArray))) else user)
+      assert(!accounts.live(replaced, "alice", session.tokenId, session.digest) && !accounts.live(replaced, "alice", issued.token.id, digest))
+      accounts.revoke(users, session, issued.token.id)
+      assert(accounts.live(users, "alice", session.tokenId, session.digest) && !accounts.live(users, "alice", issued.token.id, digest))
+    }
+  }
 }
