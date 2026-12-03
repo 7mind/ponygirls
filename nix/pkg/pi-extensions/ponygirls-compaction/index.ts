@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER, CustomViewToggle, ScopedSettingsView, borderBadge, borderBadgeCompact, type BorderBadge } from "@ponygirls/pi-ui";
 import { USAGE, completeCompactionArguments, parseCompactionCommand } from "./src/complete.ts";
-import { ATTEMPT_TYPE, branchStatistics, cutErrorText, lastAutomaticFailure, summarySizes, usageFacts,
+import { ATTEMPT_TYPE, branchStatistics, cutErrorText, lastAutomaticFailure, newestCompactionEntry, summarySizes, usageFacts,
   type AttemptRecord, type ModelRecord, type SettingsRecord, type Trigger } from "./src/records.ts";
 import { resolveCompaction, settingsOverride, type BaseSettings, type ModelFacts, type Resolution, type SettingsOverride } from "./src/resolve.ts";
 import { CompactionSettings, createCompactionSettingsController, projectSettingsPath, type CompactionStores } from "./src/settings.ts";
@@ -216,12 +216,21 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
     };
   });
   pi.on("session_compact", (event, ctx) => {
-    const entry = event.compactionEntry;
+    const seen = takeStarted(event.reason);
+    // A compaction was stored, whatever can be recorded of it: Pi dropped its back-off.
+    resumeAtTokens = null;
+    // The entry Pi just saved is the newest on the branch. The event's own entry is the first one whose
+    // summary text equals the new summary, which is an older entry when two summaries are the same text.
+    const entry = newestCompactionEntry(ctx.sessionManager.getBranch());
+    if (entry === null || entry.summary !== event.compactionEntry.summary) {
+      warn(ctx, `attempt not recorded: the compaction entry of the success event (${event.compactionEntry.id}) is not the newest on the branch (${entry === null ? "none" : entry.id}) and their summaries differ`);
+      publish(ctx, false);
+      return;
+    }
     record(ctx, {
-      ...attemptBase(event.reason, takeStarted(event.reason)), outcome: "ok", stopReason: null, lengthRetries: event.lengthRetries, usage: usageFacts(entry.usage),
+      ...attemptBase(event.reason, seen), outcome: "ok", stopReason: null, lengthRetries: event.lengthRetries, usage: usageFacts(entry.usage),
       tokensBefore: entry.tokensBefore, summary: summarySizes(entry), resumeAtTokens: null, error: null, compactionEntryId: entry.id, fromExtension: event.fromExtension,
     });
-    resumeAtTokens = null;
     publish(ctx, false);
   });
   pi.on("session_compact_failed", (event, ctx) => {

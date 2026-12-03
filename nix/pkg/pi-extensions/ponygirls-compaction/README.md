@@ -160,6 +160,11 @@ compaction entry. A record holds no summary text and nothing of the conversation
 - Statistics are computed from the branch. Compactions made before the extension
   was loaded come from Pi's `compaction` entries, which hold no trigger, no
   duration and no failed attempts.
+- A success is recorded for the compaction entry Pi just saved: the newest
+  `compaction` entry on the branch when the success is announced. The event's
+  own entry is not relied on, since Pi finds it by equal summary text and gives
+  the first such entry, an older one when two summaries are the same text. If
+  the two differ in their summary text, the extension warns and records nothing.
 - The record of a success follows Pi's compaction entry. Pi's `/compact` then
   answers "Nothing to compact" instead of "Already compacted" when repeated at
   once, as it does after any other entry.

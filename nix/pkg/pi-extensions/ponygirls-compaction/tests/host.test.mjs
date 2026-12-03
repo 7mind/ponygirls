@@ -53,6 +53,8 @@ async function fixture(t, { earlier = [], later = [], byPath = false, compaction
   let prefixRequests = 0;
   /** What the model answers to each turn in order: "overflow" is a context overflow error; when empty, a plain answer. */
   const turnScript = [];
+  /** How long the scripted model takes over a summary, on the extension's clock. */
+  const timing = { summaryMs: 0 };
   let turns = 0;
   runtime.registerProvider("compaction-fixture", { api: "openai-completions", apiKey: "fixture-only", baseUrl: "http://fixture.invalid",
     models: [{ id: "scripted", name: "Scripted", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: CONTEXT_WINDOW, maxTokens: 8000 }],
@@ -61,14 +63,25 @@ async function fixture(t, { earlier = [], later = [], byPath = false, compaction
       const message = (text, stopReason, usage) => ({ role: "assistant", content: [{ type: "text", text }], api: model.api, provider: model.provider, model: model.id, usage, stopReason, timestamp: Date.now() });
       if (!JSON.stringify(context).includes("context summarization assistant")) {
         turns += 1;
-        if (turnScript.shift() === "overflow") {
-          const refusal = { ...message("", "error", reported(0, 0)), errorMessage: "prompt is too long: 213462 tokens > 100000 maximum" };
-          queueMicrotask(() => { stream.push({ type: "error", reason: "error", error: refusal }); stream.end(); });
-          return stream;
-        }
+        const overflow = turnScript.shift() === "overflow";
         const compacted = JSON.stringify(context.messages).includes(SUMMARY_TEXT.slice(-19));
-        const reply = message(`answer ${turns}`, "stop", reported(compacted ? COMPACTED_TOKENS : CONTEXT_TOKENS, 0));
-        queueMicrotask(() => { stream.push({ type: "start", partial: reply }); stream.push({ type: "done", reason: "stop", message: reply }); stream.end(); });
+        const turn = turns;
+        const answer = () => {
+          if (overflow) {
+            const refusal = { ...message("", "error", reported(0, 0)), errorMessage: "prompt is too long: 213462 tokens > 100000 maximum" };
+            stream.push({ type: "error", reason: "error", error: refusal });
+          } else {
+            const reply = message(`answer ${turn}`, "stop", reported(compacted ? COMPACTED_TOKENS : CONTEXT_TOKENS, 0));
+            stream.push({ type: "start", partial: reply }); stream.push({ type: "done", reason: "stop", message: reply });
+          }
+          stream.end();
+        };
+        // A model's answer is later than the compaction it follows. Pi compares the two times in whole
+        // milliseconds and takes an answer of the same millisecond for one made before the compaction;
+        // a scripted answer is that fast, so it waits for the clock to pass the newest compaction entry.
+        const compactedAt = Math.max(0, ...manager.getEntries().filter((entry) => entry.type === "compaction").map((entry) => Date.parse(entry.timestamp)));
+        const whenLater = () => { if (Date.now() > compactedAt) answer(); else setImmediate(whenLater); };
+        queueMicrotask(whenLater);
         return stream;
       }
       const prompt = JSON.stringify(context.messages);
@@ -77,6 +90,7 @@ async function fixture(t, { earlier = [], later = [], byPath = false, compaction
       const outcome = prefix ? "stop" : summaries.shift();
       assert.notEqual(outcome, undefined, "no unexpected summary request");
       if (!prefix) summaryRequests.push({ prompt, reasoning: options.reasoning });
+      now += timing.summaryMs;
       const finish = () => {
         if (outcome === "stop") { const reply = message(SUMMARY_TEXT, "stop", reported(900, 100)); stream.push({ type: "done", reason: "stop", message: reply }); }
         else if (outcome === "length") { const reply = message("partial", "length", reported(900, 8000)); stream.push({ type: "done", reason: "length", message: reply }); }
@@ -107,7 +121,7 @@ async function fixture(t, { earlier = [], later = [], byPath = false, compaction
   const records = () => manager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === ATTEMPT_TYPE).map((entry) => entry.data);
   const badge = () => { const last = widgets.at(-1); return last === undefined ? null : last(null, PLAIN_THEME).render(80)[0]; };
   const status = async () => { await session.prompt("/compaction"); return notifications.at(-1).message; };
-  return { dir, session, manager, stores, summaries, summaryRequests, turnScript, prefixRequests: () => prefixRequests, errors, widgets, notifications, records, badge, status, turns: () => turns, advance: (ms) => { now += ms; }, now: () => now };
+  return { dir, session, manager, stores, summaries, summaryRequests, turnScript, timing, prefixRequests: () => prefixRequests, errors, widgets, notifications, records, badge, status, turns: () => turns, advance: (ms) => { now += ms; }, now: () => now };
 }
 
 /** Two finished turns: enough history that a compaction has something to summarise. */
@@ -153,6 +167,37 @@ test("real Pi: a session value changes the threshold decision and the size limit
   assert.match(await f.status(), /^Summary limit: 500 tokens \(2k characters\) · session override$/m);
   assert.deepEqual(f.errors, []);
   assert.equal(f.badge(), null);
+});
+
+test("real Pi: two compactions whose summaries are the same text are each recorded for their own entry", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t);
+  await seed(f);
+  f.timing.summaryMs = 7000;
+  f.summaries.push("stop");
+  await f.session.compact();
+  await f.session.prompt(`${USER_TEXT} third question, with more words so that the context differs`);
+  await f.session.prompt(`${USER_TEXT} fourth question`);
+  f.advance(600000);
+  f.timing.summaryMs = 11000;
+  f.summaries.push("stop");
+  await f.session.compact();
+
+  const compactions = f.manager.getBranch().filter((entry) => entry.type === "compaction");
+  assert.equal(compactions.length, 2);
+  assert.equal(compactions[0].summary.split("\n\n---")[0], compactions[1].summary.split("\n\n---")[0], "the model wrote the same text twice");
+  assert.equal(compactions[0].summary, compactions[1].summary, "and Pi stored the same summary twice");
+  assert.notEqual(compactions[0].tokensBefore, compactions[1].tokensBefore);
+  const records = f.records();
+  assert.deepEqual(records.map((record) => record.compactionEntryId), compactions.map((entry) => entry.id), "each record names its own entry");
+  assert.deepEqual(records.map((record) => record.tokensBefore), compactions.map((entry) => entry.tokensBefore));
+  assert.deepEqual(records.map((record) => [record.trigger, record.outcome, record.endedAt - record.startedAt]), [["manual", "ok", 7000], ["manual", "ok", 11000]]);
+  const status = await f.status();
+  assert.match(status, /^State: ok · last just now · 2 on this branch$/m);
+  assert.match(status, /^Last: manual · 11s · /m, "the newest compaction has its trigger and duration");
+  assert.doesNotMatch(status, /not recorded$/m);
+  const rows = status.split("\n").filter((line) => /^[12] {2}3 Dec /.test(line));
+  assert.deepEqual(rows.map((line) => line.split(/ {2,}/).filter((cell) => ["1", "2", "manual", "7s", "11s"].includes(cell))), [["2", "manual", "11s"], ["1", "manual", "7s"]]);
+  assert.deepEqual(f.errors, []);
 });
 
 test("real Pi: a session thinking level reaches the summary request", { timeout: 30000 }, async (t) => {
