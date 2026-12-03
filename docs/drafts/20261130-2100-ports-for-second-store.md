@@ -1738,6 +1738,19 @@ on it. No sentence of a port, no route's answer, no member of `Config` and nothi
   connection gets no answer (the JDK's client: `HTTP/1.1 header parser received no bytes`) and has to be sent on a
   new one. Why Ember closes was not read in its code here; seen with a raw socket (9.15).
 
+**After the review of S2-B5-3 (slice S2-B5-4, 2026-12-03).** `PostgresMainSuite` takes its lane's bound of a case,
+`ChatSuite.Bound` (60 s, Q297), where it had given itself three minutes; its waits end with that bound; the case is
+5.7 s at a load of 34 to 38. The room list in the case of the three starts is said for what it is, in the case, in
+"Selecting it" and here: asked by an account with agent sessions and no person in the room, it reads the newest
+message and makes no unread count, so it does not depend on the record; the unread count's page is the storage
+suite's. (A person with a read mark was not built: the suite has no browser session, and a sign-in with its cookie
+and origin would be a fixture of its own.) A kept run: the storage slice's first mutation, the page counted from the
+configured limit alone, applied alone, fails that case and no other of `ClickHouseMainSuite`; the start under the
+smaller limit ends `blabber failure stage=projection code=store-unavailable` before its ready line. "Selecting it"
+says that `check-config` does not read the store and accepts a larger limit without a word, that the first `migrate`
+or `serve` with it raises the record for good, and that no command of `Main` shows "migrate it first". The README's
+list of what was found and not changed has the listener's close after an answer that came before the body.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
@@ -2466,7 +2479,294 @@ first `scripts/verify manure` of the slice failed to compile Manure's test sourc
   of `SharedAccountStorage`, takes the switch. `StoreAuthTxn` calls `installDeclared` and `reconcile`, which L2-3
   did not change.
 
-## 13. Chronicle's publications on a third store (slice A3, 2026-12-03)
+## 13. The worker's poll as a call of the store (slice R4, 2026-12-03)
+
+Branch `agent/retrieval-claim-call`, from the integration branch at `1a6cdf526`. The embedding worker polled for a
+due job by a unit of work that it opened, `store.unit(_.claim(leaseSeconds, now))`. On ClickHouse every unit that may
+write runs one at a time in the process's queue of writers, so a poll waited in that queue and held it for as long as
+its statement ran, whether or not a job was due: 36 ms each half second at 100 000 finished sources, and 213 to
+243 ms (43 to 49 % of the queue) once a job that cannot be claimed precedes that history (slices R2 and R2-2). The
+specification is the sentences of the Blabber design on it (`docs/drafts/20261202-0055-blabber-clickhouse-design.md`,
+section 15, "R4, a poll that only reads"). No store's rows, keys or layout changed, and the engine is as it was.
+
+### 13.1 The sentence
+
+`RetrievalStore.claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]]` (`shared/model-http`). Its Scaladoc
+begins with the design's sentences as they are: "Claims as `RetrievalUnit.claim` does, in a unit of work of its own.
+A store may first look for a due job in a unit that only reads, and open a unit that writes only when it found one;
+the claim is then decided again in that unit, at its own state. A job that becomes due between the two is claimed by
+the next call." Made precise where those leave a caller to guess:
+
+- **What it answers**: what `RetrievalUnit.claim` with these arguments answers in a unit of work that makes no other
+  call. A claim is always decided in a unit that writes, so the job is the due job of the first source by id at that
+  unit's state, at most one claim of a job is current, and the claim has a greater `fence` and `attempt` than every
+  earlier claim of the job and the same `run`. None: no job was due, or the index has no profile, at the state the
+  store looked at, in which every unit of work that had ended when the call began took effect.
+- **Refusals**: those of `RetrievalUnit.claim`, whatever the index holds. A lease outside its bounds is `invalid`
+  also when no job is due and the store opens no unit that writes.
+- **Failures of the store**: those of `unit`, under the same codes. Of a call that failed before a unit that writes
+  had begun nothing exists; from then on the call failed as that unit did, and a claim that did commit although the
+  store could not tell runs out with its lease.
+
+`RetrievalUnit.claim` is as it was. The method has no default: every implementation says what its `claim` is.
+
+### 13.2 The three stores
+
+- **The in-memory index** (`RetrievalStore.memory`): `unit(_.claim(leaseSeconds, now))`.
+- **PostgreSQL** (`PostgresRetrieval.units`): `unit(_.claim(leaseSeconds, now))`, one transaction with the
+  statements of `claim` and no look before it. A transaction that finds nothing due is one `SELECT` that finds no
+  row to lock, and the claim's statements pass over rows that another transaction holds, so a look has nothing to
+  save there. The statements and the transactions are what they were (13.6).
+- **ClickHouse** (`ClickHouseRetrieval.units`): the look, then a unit. A unit of the engine that only reads asks what
+  a claim asks first: the claim's refusals in the claim's order (the lease; with a profile, the instant and the
+  namespace's layout), then the claim's statement over the queue, at its snapshot and with the server's clock of its
+  opening read. It is one function for both (`RetrievalViews.queueHead`; `RetrievalViews.due` is the look,
+  `RetrievalWrites.claim` asks through it and then writes), so the look finds a job by the predicate the claim takes
+  one by. What the look found of the queue's oldest row and of the layout is kept for the index's object as a unit's
+  is, so a poll moves the bound the next one reads from. Where the look found none, the call answers None and no
+  unit that may write was opened. Where it found one, `unit(_.claim(leaseSeconds, now))` decides again at its own
+  state: the first due job by id that it finds itself, or none. `units(engine, found)`, private to the adapter's
+  package, is the same store with an effect between the two units, for the suites; a service's store has none.
+
+### 13.3 The worker, and the test doubles of the store
+
+`IndexingWorker.once` asks `store.claim(leaseSeconds, now)` where it asked `store.unit(_.claim(leaseSeconds, now))`.
+Its events, its repeats and its codes are as they were: a failed claim reaches `events` as `ClaimFailed` under the
+store's code and gives the worker no job.
+
+| Double | Its `claim` | Why |
+|---|---|---|
+| `FailingStore` (the contract's) | failed as a unit that makes `IndexCall.Claim` is and counted among those units: refused, a unit of the inner store that claims and is then refused inside it (13.11); after a commit, the inner store's own call has ended and the caller is told the failure | it exists to fail units; the worker's cases that fail a claim arm it, and the claim they fail is the store's call now. Refused inside the inner store's unit, the case holds that the store keeps nothing of the claim |
+| the worker cases' counting store (`IndexingWorkerTest.counted`) | the inner store's call, in progress from before it begins until it has ended | it counts units in progress, so that no embedding call is made inside one; the poll is counted as one |
+| the recording store of the worker's new case | the inner store's call, recorded as `claim` with its lease and instant | it exists to tell the store's own claim from a unit that the worker opens |
+| `ClickHouseRetrievalSuite`'s racing store | the inner store's call | its race is armed by an embedding call, which no claim follows before the acceptance |
+| Manure's `MemoryMetadata.indexing` | its own unit with a claim | as the unit |
+| Haystack's `HeldIndex` (`HttpAuthorityLifetimeTest`) | its own unit with a claim, which waits at the barrier as every unit of it | as the unit |
+| Haystack's failing storage (`FailingStorage`) | under the armed failure of the index's unit operation: refused, a unit of the store that claims and then fails inside the store (13.11); otherwise the store's own call | it exists to fail operations; a claim is a unit of the index to a case that arms one |
+| Haystack's counted index (`TestSupport.counted`) | the inner store's call, counted as one call of a member of the storage | it counts calls at the ports |
+
+### 13.4 The contract's parameter, and the cases
+
+`Claiming` (`InUnit`, `ByCall`) is how a case claims a job in a unit of work of its own: `store.unit(_.claim(...))`
+or `store.claim(...)`. `BackendSuite.claimCase(name)(body)` registers a case once for each: under `name` with the
+claim in a unit of the caller, as the case ran before, and under `name` and "[claimed by the store's own call]".
+`IndexUnderTest.claim()` and `claim(leaseSeconds, now)` take the way from the case (a context parameter) and have
+none outside one, so the compiler refuses a case registered by `test` that claims in a unit of its own. A claim among
+other calls of one unit (a unit that claims, accepts and publishes) is that unit's and has one way.
+
+**No assertion of an existing case was changed.** What changed in the contract's sources:
+
+- **Registered by `claimCase` where they were registered by `test`**, 34 cases: every case that claims a job in a
+  unit of work of its own, in its body or through a helper. `RetrievalContractTest` 9, `PublicationFenceTest` 12,
+  `IndexingPreferenceGateTest` 5, `IndexingWorkerTest` 4 (the claims by which they read the state the worker left),
+  `PurgeTest` 2, `ProjectedAgainTest` 2. And one case of `PostgresPurgeTest`, which builds the contract's history.
+- **Helpers that gained the parameter**: `IndexUnderTest.claim()`, and beside it `claim(leaseSeconds, now)`;
+  `IndexingPreferenceGateTest`'s `Controlled.claim()`; `PurgeTest`'s `History` (its constructor claims) with its
+  `claimed(store, id)`; `ProjectedAgainTest`'s `claims(index)`. `IndexUnderTest.publishAll()` did not: its claims
+  are written out as units of the caller, which is what they were, so every case that publishes through it runs as
+  before.
+- **Claims that a case's body wrote out as `unit(_.claim(...))`, now made through the helper**: 12 in five cases
+  of `RetrievalContractTest` ("of jobs that are due for different reasons …" 4, "leases, batches and vectors …"
+  2, "the retry clock …" 3, "a source id of exactly 8 192 bytes …" 2, "a source id of 8 193 bytes …" 1)
+  and 4 in `PublicationFenceTest`'s "R2: a failed attempt is claimable only after its back-off …". One of them was
+  made through the case's own `invalid(call)`, which runs a call in a unit and asserts `invalid`; it is the same
+  assertion around the helper now. Two of the helpers above wrote theirs out as well (`Controlled.claim()`,
+  `History.claimed`).
+- **Suites of one store that claim through `IndexUnderTest`** say that they claim in a unit of the caller, as
+  before: a `given` in `ClickHouseSearchSuite` and in `ClickHouseAccountLayoutSuite`, and the one claim of
+  `PostgresRetrievalContractTest`'s case of the counted statements.
+
+**New, on three stores** (`RetrievalContractTest`, registered by `claimCase`, so both ways): a lease outside its
+bounds is `invalid` whatever the index holds (nothing; jobs of which none is due; no profile; a due job), and the
+refused claims claimed nothing; a job that becomes due after a claim found none is claimed by the next one (queued
+by a projection, returned once its back-off is over, claimed once its lease has ended), each claim with a greater
+fence and attempt, the same run, and the claim before it stale; a claim after another unit took, published or
+withdrew the job that was due answers the next due job in the order of ids, or none. `IndexingWorkerTest`, one case:
+the worker's poll is the store's own claim with the worker's lease and clock, and no unit that the worker opens.
+**PostgreSQL only** (`PostgresRetrievalContractTest`): the store's own claim is one transaction with as many
+statements as a unit that claims, where nothing is due, where a job is and for a refused lease, and so is the
+worker's poll.
+
+### 13.5 ClickHouse's own cases
+
+`ClickHousePollSuite`, six cases, each within munit's default bound (10.6 s the suite, at a load of 41 to 65).
+
+- **A poll that finds nothing due sends nothing through the writers' queue.** In a queue that holds an expired
+  source's job, a claimed job and a returned one, written through a second engine, the store's own claim and the
+  worker's `once` are each the opening read of a unit that only reads and the statement over the queue, read on the
+  wire of an engine that has sent no registration of a writer and no block. Then a unit that writes is held open in
+  that engine and a second one waits behind it: three polls of the store and three of the worker return, with the
+  same statements, and the waiting unit has not run when they have. The look left the index the bound it found, and
+  the next look declares the queue from it.
+- **A job taken between the look and the unit is not claimed twice.** The fixture gives the store an effect between
+  its two units (`units(engine, found)`), in which another caller's unit runs: it claims the job the look found, and
+  the claim takes the next; it claims both due jobs, and the claim answers none; it publishes the job, and the claim
+  takes the next; it purges the source, and the claim answers none. The jobs' attempts and fences count each claim
+  once, and the effect ran for the four claims whose look found a job and not for the one that found none.
+- **Two engines that poll one index never hold the same claim.** Their first looks find the same job (each waits
+  for the other between its look and its unit); asked again as a worker asks, after a claim and after a refusal, the
+  two claim each of eight jobs once, at attempt 1 and fence 1.
+- **The look finds a job due exactly when a claim does**, two cases: for each kind of job that stays in the queue,
+  what the look answers at a view that only reads, whether the store's own claim opened a unit that writes, what it
+  answered, and what a claim in a unit answers where it answered none. A returned job before and at its retry time;
+  a claimed job while its lease runs and once it has ended; an expired source, and one that expires a second after
+  the claim's time; a job that fails at each of three attempts; in an account-controlled index a claimed job whose
+  owner refuses and whose owner's preference changed and back, a head without owners, a head parked while its owner
+  refused.
+- **The refusals are the look's.** A lease outside its bounds, where nothing is due and where a job is, is the
+  opening read of one unit and no registration of a writer; a namespace of the layout before the queue is refused
+  `config` by the store's own claim, at each call, as by a claim in a unit.
+
+### 13.6 PostgreSQL: the statement trace
+
+The method of the slices before (an owned cluster with `log_statement=all` and parameters, random ids replaced;
+`postgres-trace/` in the evidence). A probe makes one fixed sequence: the worker's poll that finds nothing due, a
+claim that finds nothing due, a claim with a refused lease, four projections, the worker's poll that finds a job with
+its units for the job, a claim that finds a job, a refused lease again, the worker's next job. On the tree before
+the slice (`1a6cdf526`) and on the slice the eight sections are the same line for line, statements with their
+parameters and `BEGIN` and `COMMIT`: 219 statements. The poll and the claim that find nothing due are one transaction
+with one statement each, a claim that finds a job one transaction with three, a refused lease no statement at all.
+On the slice the same sequence with the store's own claim in place of the claim in a unit is the same line for line
+again, the namespace's key apart. `shared/retrieval-postgres`'s main sources differ from the base in the one line
+that defines `claim` and in a comment.
+
+### 13.7 Measured
+
+`scripts/measure-queue.sh call 100000 30` (`MeasureQueue`'s third section, added), 2026-12-03, an owned server, the
+host's 1-minute load 32 to 42 at the lines (52 when the program began; the two sections it is compared with were
+taken at 51 to 66); the table and its reading are in `shared/retrieval-clickhouse/README.md`, "The poll as the
+store's own claim". Median of 30:
+
+| | 100 000 finished sources | with one job that cannot be claimed before them |
+|---|---|---|
+| a poll that finds nothing due, in a unit of the caller (before) | 33 ms, 6.7 % of the writers' queue at a poll each 500 ms | 183 ms, 36.5 % |
+| the same by the store's own claim (after) | 34 ms outside the queue, 0 % | 191 ms outside the queue, 0 % |
+| a claim in a unit of the caller | 108 ms | 355 ms |
+| a claim by the store's own claim: the look, then the unit | 41 ms outside the queue, then 97 ms | 189 ms, then 329 ms |
+
+Thirty polls by the store's own claim were answered while another caller's unit held the queue of writers for 1.0
+and 5.8 s. The look reads what the poll read (two statements; 42 378 and 376 085 rows): the read moved out of the
+queue and did not shrink.
+
+### 13.8 Mutations
+
+Seven, each applied to a copy of the slice's tree at `501a9dedb`, run against the suites named for it and taken back
+(`mutations/` in the evidence: the diff, the suites' output and the cases that failed; loads of 38 to 63).
+
+| Mutation | Cases that fail |
+|---|---|
+| ClickHouse's claim decides from the look alone: the unit that writes takes the row the look named and does not ask again | 1: `ClickHousePollSuite`, the job taken between the look and the unit (it is claimed a second time: the attempts and the fences) |
+| The look's predicate wider than the claim's: it finds a job wherever the queue holds a row | 4, of `ClickHousePollSuite`: the poll that finds nothing due (a unit that writes follows the look), the job taken between, both cases of the look and the claim |
+| The look's predicate narrower: it asks by a statement of its own with a clock at which no lease has ended, so a claimed job whose lease ended is never found | 6: `ClickHousePublicationFenceTest`'s two cases that claim again after leases ended, by the store's own call; of `ClickHousePollSuite` the look and the claim without account control and the job taken between, and two by what else such a look leaves out (the bound it keeps, the layout's refusal) |
+| The lease not validated when nothing is due: the look asks with a lease of its own | 2: the contract's new case of the lease, by the store's own call (`ClickHouseRetrievalContractTest`), and `ClickHousePollSuite`'s case of the refusals |
+| The worker left on `store.unit(_.claim)` | 4: the worker's new case in `MemoryIndexingWorkerTest`, `PostgresIndexingWorkerTest` and `ClickHouseIndexingWorkerTest`, and `ClickHousePollSuite`'s poll that finds nothing due (the worker's poll waits behind the held unit) |
+| PostgreSQL's claim in two transactions: one that only reads before the one that claims | 1: `PostgresRetrievalContractTest`'s case of the one transaction |
+| Beyond the brief's six: the look leaves the index nothing of what it found | 1: `ClickHousePollSuite`'s poll that finds nothing due (the bound, and the layout read again at each poll) |
+
+### 13.9 Found, and not changed
+
+- **The look is a reader of the engine.** A poll takes one of the engine's reading slots for as long as its
+  statement runs (8 at once and 64 waiting in production, beside the service's queries), where it took the one
+  writing slot. A poll can now fail by the readers' admission (`admission-full`, `admission-timeout`) where it
+  could fail by the writers'; the worker tells `events` and asks again after `pollInterval` either way.
+- **The look reads the queue's history as the poll did**: 191 ms each half second behind one job that cannot be
+  claimed and 100 000 finished after it, until the engine collects. It is out of the writers' queue and still on
+  the server. A bound that such a job does not hold back is not built ("What is not built").
+- **A claim that finds a job asks the queue twice**, once in the look and once in the unit, as the design's
+  sentence has it: 31 ms more a job at 100 000 finished sources. A unit that first read the row the look named and
+  asked the queue only when that row was no longer the first due one would save the second statement; it would also
+  be a second way to decide a claim, and is not built.
+- **An instant that 64 bits of microseconds do not hold** is `invalid` on ClickHouse in an index with a profile,
+  for a claim in a unit as before and for the look; `RetrievalUnit.claim` states no bound of `now`, and the other
+  two stores were not asked.
+- **Two sentences of Haystack still say that each poll of its worker is a unit in the queue of units that write**,
+  also one that finds no job: `haystack/server/README.md` (line 422 at `07201f463`) and the Scaladoc of
+  `haystack/server/src/main/scala/haystack/storage/clickhouse/ClickHouseStorage.scala` (line 41). Since this slice
+  the worker polls by `background.claim`, which on ClickHouse is a look outside that queue and a unit only for a job
+  found due. Done in slice R4-3, which was allowed these two places: both say now that the worker polls by the store's
+  own claim, a look outside that queue and a unit in it only for a job found due.
+- **The unchanged case "caller-owned page limits above 100 …" took 72.7 s on ClickHouse** in the slice's complete
+  run, at a load of 41 to 65, where its declared bound's note says 41 to 47 s on a quiet host. Its claims are made
+  in units of the caller as before (`publishAll`); the bound is 5 minutes.
+
+### 13.10 Evidence and verification
+
+Under `.local/storage-ports/evidence/retrieval-claim-call/` (untracked; `verification.txt` is its index): the
+reproduction (the store's own claim made as the unit on ClickHouse: the poll waits behind the held unit and the case
+fails by its 10 s), the runs, the trace, the measurement and the mutations.
+
+**Verification.** The brief's eight commands on the branch's final commit, with the integration branch merged
+(`ad96fc32d`): the build's `Test/compile`; the inner-loop runners of the shared modules (the JVM lane, with the
+in-memory and PostgreSQL legs of the contract, and the ClickHouse lane of the retrieval adapter); the gate of the
+three retrieval modules on an owned PostgreSQL; Haystack's JVM and ClickHouse lanes; Blabber's PostgreSQL suites;
+Manure's backend. Their figures are in the evidence index and in the slice's report. Before the merge, on the
+slice's own tree: the gate of the three retrieval modules, 23 suites and 313 cases where the base has 229, and the
+ClickHouse lane of the retrieval adapter, 18 suites and 163 cases, none failed.
+
+### 13.11 Follow-up of the review (slice R4-2, 2026-12-03)
+
+The first review found no defect and could not approve without the Nix check of the adapter built at the head; the
+second asked for one revision, which the integrator traced in the code. Both are taken here, with the first
+review's two advisories.
+
+- **The bound of the queue that a unit asks under** (the second review's `snapshot-queue-floor`). `queueHead` read
+  the index's bound after its unit's view had opened, and the look of the store's own claim, a unit beside the
+  writers' queue, raises that bound when it ends. So of two polls of one process, the one that opened first could
+  ask under a bound that the other had learned at a later state: with a commit between the two that deleted the
+  due job J and queued K, the first poll declared the queue from K's head on, found nothing at its own state (J
+  below the bound, K not yet there) and answered None, although a job was due at its state and at every state since.
+  Before the slice only units that write asked, one at a time, each after the units that had raised the bound.
+  Reproduced first: `ClickHousePollSuite`'s seventh case orders the two polls and the commit, by an effect of the
+  fixture inside the look, after its opening read and before it asks the queue (`units(engine, found, opened)`), and
+  failed on `c48ee00b0` with the first poll's None. **The correction**: the bound is kept with the head of the state
+  it was learned at (`Bound(floor, at)`), and a unit declares the queue from it only when its own head is not below
+  that head (`ClickHouseRetrieval.floorAt(view.head)`, where `queueHead` reads it: the look and the unit that writes
+  alike); otherwise it asks the whole queue. The argument is written at `floorAt`: the states are one chain, so a
+  state at a later head holds no row below a bound that was true at an earlier one (what lay there was deleted, a
+  deleted key is never written again, later rows are under later heads, and a second engine can only add later
+  slots), while a state at an earlier head can. The unit's own head decides, not the moment it asks, so the rule
+  also holds for a unit that a service opens itself (`on(view)`). A unit that took a row out of the queue before it
+  asked leaves no bound, since what it found is not true of the committed state at its head. In the case the first
+  poll now finds J due, its unit decides again and claims K at attempt 1 and fence 1, and the second poll's unit
+  finds nothing left.
+- **The failing doubles' refused claim** (the first review's A1). `FailingStore.claim` and Haystack's
+  `FailingStorage` answered a refused claim without asking the inner store, so no store ran the claim that the
+  worker's case "a claim the store refuses because another writer committed first …" refuses, and its last
+  assertion held whatever a store keeps of such a unit. Refused, both are again a unit of the inner store that
+  claims and is then refused inside it; the other points are the inner store's own call.
+- **The loads of the measurement** (A2): 13.7 and the README's section state the 1-minute load of the lines, 32 to
+  42, with the 52 at the program's start and the 51 to 66 of the two sections it is compared with.
+- **Mutations**, each taken back: the bound used whatever state it was learned at fails the new case; an in-memory
+  index that keeps a claim when its unit is refused fails the worker's case of the refused claim on the in-memory
+  leg, and did not with the double as it was.
+
+The evidence is under `followup-1/` of the slice's evidence, with the reproduction's log, the trace of PostgreSQL's
+statements taken again, and the verification on the final commit, the Nix check `retrieval-clickhouse-jvm` among it.
+
+This section was written as section 12 and is 13 since the merge of the integration branch at `9fe90c41e`, where the
+section of slice G3+ keeps 12: the slice's commits before that merge name it by the earlier number.
+
+**Second round of the review (2026-12-03).** One more revision, of the same kind as the bound: the index's object
+also remembered that a unit had found the namespace laid out, and a look that had opened in a state of layout 1, asked
+to go on after `migrate` ran and a later poll found layout 2, skipped its own check, found no row of the queue at its
+state and answered None where a claim there is refused `config`. The layout is now kept with the head it was found
+at (`ClickHouseRetrieval.verifiedAt(view.head)`, with the argument there), and a unit that wrote a job's row before
+it checked leaves none. `ClickHousePollSuite` has nine cases: the eighth orders the first poll's opening read, the
+migration and the second poll's look by the same effect inside the look, and failed with None before the
+correction; the ninth holds the rule that a unit which took a row out of the queue before it claimed leaves no
+bound (the first reviewer's advisory: a poll that opened at that unit's head finds the job its state holds, and its
+unit claims the next). Two mutations, each taken back: the layout taken whatever state it was found at fails the
+eighth case, a bound kept from such a unit the ninth. The table of 13.3 says what the two failing doubles do since
+13.11, and 13.9 names two sentences of Haystack that the slice may not change. Evidence under `followup-2/`.
+
+**Last follow-up (slice R4-3, 2026-12-03).** The rule that a unit which wrote a job's row before it checked the
+layout leaves the index none had no case: `ClickHousePollSuite`'s tenth holds it. In a namespace of layout 1 a poll
+opens and waits; a unit of the same store at the same head purges the job's source and claims, so that its own
+state holds no job of layout 1; the poll goes on and is refused `config` at its own state. With the rule removed
+(the mutation, taken back) the poll answers None and the case fails, alone of ten. No main source of the retrieval
+modules changed. Evidence under `followup-3/`.
+
+## 14. Chronicle's publications on a third store (slice A3, 2026-12-03)
 
 Branch `agent/chronicle-clickhouse-publication`, base `ad96fc32d`; evidence
 `.local/storage-ports/evidence/chronicle-clickhouse-publication/`. The slice builds the publication of Chronicle's
@@ -2474,9 +2774,9 @@ storage on ClickHouse (the design `20261201-1717-chronicle-clickhouse-design.md`
 `publishProblems`, `publicationParent` and `retire` of `SessionArchive`, the passages and chunks of `SessionReads`,
 `sweepStaged` and `retire` of `StorageMaintenance`. **No sentence of a port is changed, and no statement of
 PostgreSQL.** What changed beside the storage: the registrations of contract cases, one property of a backend and
-one part of a store (13.2).
+one part of a store (14.2).
 
-### 13.1 The sentences, and what keeps them on this store
+### 14.1 The sentences, and what keeps them on this store
 
 | Sentence (`SessionArchive`, ''Publications'' and ''Retirement''; `StorageMaintenance`) | Kept by |
 |---|---|
@@ -2497,7 +2797,7 @@ one part of a store (13.2).
 | ''The security epoch tells of one step'' | `sweepStaged` advances it in the unit that deletes a staged generation; `retire` puts no counter |
 | ''Safe beside writers'' ("never with a run continuing a generation that is being removed") | the sweep's unit reads the staged generation and its job again at its own head: it and a claim of that job are two units of one queue |
 
-### 13.2 The contract suites
+### 14.2 The contract suites
 
 - **A backend's property, `StoreAdapter.lastPhase`** (true unless a backend says otherwise; false for
   `ClickHouseAdapter`). The cases of a publication's last phase are defined for the stores that have it (the
@@ -2542,7 +2842,7 @@ one part of a store (13.2).
   on the leg; the registrations that waited for `StorePart.Publications` (78 by A2's count, over 16 contracts) run
   or name the part they still wait for. Waiting now, over 25 contracts: Accounts 67, Find 11, Context 9, Uploads 4.
 
-### 13.3 Where the design and the code differed, and what was built
+### 14.3 Where the design and the code differed, and what was built
 
 - **Keys.** `ch.batch` is `<lineage>/<kind of row>/<origin>/<n>` and `ch.lseg`
   `<lineage>/<kind of row>/<since>/<lo major>/<lo>` (the design: `<generation>/<phase>/<n>` and
@@ -2568,7 +2868,7 @@ one part of a store (13.2).
   `ch.gtag`, `ch.pub`), which no port reads before search (A4b); in the reuse of accepted work the precedence of a
   checkpoint that the published lineage's root took by reference, which PostgreSQL has and no contract case holds.
 
-### 13.4 Evidence
+### 14.4 Evidence
 
 `verification.txt` indexes it: the lane's reports with `legs.txt` (every case of the leg with its time) and
 `not-on-clickhouse.txt` (every registration that waits, by part); `bound/` (the two cases run to their end under a
@@ -2578,7 +2878,7 @@ its switch, rows read of another origin, a stale claim that starts, a retired ge
 that deletes a live run's staged generation, a unit of the maintenance beyond its bound, the lineage's precedence
 reversed); the costs printed by `ClickHousePublicationCostsTest`.
 
-### 13.5 Found, and not changed
+### 14.5 Found, and not changed
 
 - `AnnotationContinuationContract`'s rerun under the waiting order had legs on two stores; the third has one now.
 - The paragraph "Tests" of Chronicle's README still stated the legs' counts of slice A1; it states today's.
@@ -2589,14 +2889,16 @@ reversed); the costs printed by `ClickHousePublicationCostsTest`.
 - A read of what a version holds declares the lineage's segments and recorded parts of one kind of row: it grows
   with the lineage's versions and parts (the engine reads every version of a declared kind's prefix), not with the
   archive. A long lineage's reads are for the measurements of A7.
-||||||| d0c47dc4c
 
-### 13.6 The merges with the integration branch (2026-12-03)
+### 14.6 The merges with the integration branch (2026-12-03)
 
 At `d0c47dc4c` (A2-2: the sentence of `JobClaims` on what a claim ends on its way; a start that ends an older
 unfinished job clears the stage of its last failure) nothing met: git merged `ClaimOrderLargeTest.scala`, where A2-2
 had written beside the declared bound of the flag-off case and this slice below it, and Chronicle's README. At
 `069d20b7c` (G3+, S2-B1-3, the provider's notice) the slice met G3+ in this file alone: each had appended a section
-12. Both are kept, G3+'s as 12 and this one as 13. At `4f8306468` (H12, the collector's spool wait; S2-ML; S2-B5)
-nothing met: nothing of it is under Chronicle's server or `shared/`. Chronicle's layout number on the integration
-branch was 4 at the three merges: this slice's is 5.
+12. Both are kept, G3+'s as 12 and this one after it; the resolution left one line of the conflict's markers in
+this section, which the merge at `0bcdd29d7` found and removed. At `4f8306468` (H12, the collector's spool wait;
+S2-ML; S2-B5) nothing met: nothing of it is under Chronicle's server or `shared/`. At `0bcdd29d7` (R4, the worker's
+poll as a call of the retrieval store; S2-B5-4) the slice met R4 in this file alone, each with a section 13: R4's
+is 13 and this one 14. Chronicle's layout number on the integration branch was 4 at the four merges: this slice's
+is 5.

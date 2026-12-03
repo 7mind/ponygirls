@@ -64,7 +64,7 @@ class PostgresPurgeTest extends PurgeTest with OnPostgres {
   }
   override protected def assertGone(f: IndexFixture,id: String): Unit = { super.assertGone(f,id); assertNoRows(f.namespace,id) }
 
-  test("Effectual-GoodCommunication: purge deletes every row derived from the source in every table, and nothing of another source or namespace") {
+  claimCase("Effectual-GoodCommunication: purge deletes every row derived from the source in every table, and nothing of another source or namespace") {
     val history=new History(fixture())
     val namespaces=Set(history.index.namespace,history.other.namespace)
     val before=snapshot(namespaces)

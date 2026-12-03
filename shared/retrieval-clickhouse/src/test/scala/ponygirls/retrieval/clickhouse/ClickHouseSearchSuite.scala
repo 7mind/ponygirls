@@ -7,13 +7,15 @@ import java.time.Instant
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
 import ponygirls.clickhouse.{Columns, Engines, Row, ServerSuite, TestDatabase, WriteView}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.contract.{ControlledFixtures, IndexUnderTest}
+import ponygirls.retrieval.contract.{Claiming, ControlledFixtures, IndexUnderTest}
 import scala.util.Random
 
 /** The search rules of this store, against the owned server: its words (`words-v1`), its ranking held against the
   * in-memory index, which fuses by `Fusion.rank`, and the accounts' preference rows in both shapes an account adapter
   * may keep them in. Each case has a database of its own. */
 final class ClickHouseSearchSuite extends ServerSuite {
+  // The claims of this suite's cases are made in a unit of work of the caller, as before the store had a call of its own.
+  private given Claiming = Claiming.InUnit
   import ControlledFixtures.{field, provenance, query, source, vector}
 
   /** The same index in memory and on ClickHouse, for cases that hold one against the other. */
