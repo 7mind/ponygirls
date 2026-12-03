@@ -1925,5 +1925,28 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     }
   }}.unsafeRunSync() }
 
+  test("through a server's socket, an answer that the server begins to send after the request's time: the file was closed by then, the body fails at its first pull, the client is sent nothing and the connection ends") { leg.resource.use { f =>
+    val time = 500.millis
+    fileRoutes(f,_.copy(requestTimeout=time)).flatMap { routes =>
+      // The service's app; the server is given the answer of a file when the answer's owner has given the file up.
+      val app = org.http4s.HttpApp[IO](req => routes.http.app.run(req).flatTap(_ => eventually(IO(routes.files.stillOpen == 0))))
+      EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withShutdownTimeout(1.second).withHttpApp(app).build.use { server => for
+        id <- served(f,Exact.utf8("0123456789"))
+        began <- IO.monotonic
+        // Everything the server sends until it ends the connection; a server that kept it open would end the case.
+        received <- IO.blocking(new java.net.Socket("127.0.0.1",server.address.getPort)).bracket { socket => IO.blocking {
+          socket.setSoTimeout(20000)
+          socket.getOutputStream.write(Exact.utf8(s"GET /api/current/artifacts/$id/files/a.txt/content HTTP/1.1\r\nHost: 127.0.0.1:47329\r\n\r\n")); socket.getOutputStream.flush()
+          socket.getInputStream.readAllBytes().length
+        }}(socket => IO.blocking(socket.close()))
+        ended <- IO.monotonic
+        _ <- IO {
+          assertEquals((received,routes.files.opened,routes.files.stillOpen),(0,1,0))
+          assert(ended-began >= time,s"the connection ended ${(ended-began).toMillis} ms after the request, before the request's time had passed")
+        }
+      yield () }
+    }
+  }.unsafeRunSync() }
+
 final class HttpMemorySuite extends HttpContract(MemoryLeg)
 final class HttpPostgresSuite extends HttpContract(PostgresLeg)
