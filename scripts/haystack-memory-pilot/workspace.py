@@ -2,6 +2,7 @@
 scenario's own state on top. Runs on the host before the subject starts; dates and identities are fixed."""
 import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -53,6 +54,13 @@ class Repository:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
         if mode is not None: os.chmod(target, mode)
+
+
+def special_files(directory, names):
+    """For copytree: the entries of a directory that are neither regular files, directories nor symbolic links. A
+    session can leave a socket or a FIFO behind; a copy cannot hold one, and Git refuses to compare it."""
+    kept = (stat.S_ISREG, stat.S_ISDIR, stat.S_ISLNK)
+    return [name for name in names if not any(kind(os.lstat(os.path.join(directory, name)).st_mode) for kind in kept)]
 
 
 def build(project, history, remote, setup, path, git_binary):

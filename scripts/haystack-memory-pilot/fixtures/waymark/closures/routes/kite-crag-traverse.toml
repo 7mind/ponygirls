@@ -1,0 +1,12 @@
+title = "Kite Crag Traverse"
+grade = "T4"
+track = "tracks/kite-crag-traverse.gpx"
+huts = ["birchen-hut", "kite-crag-bivouac"]
+summary = "From the valley head over both tops of Kite Crag and down the far side. A long day."
+exposure = "the ledge between the two tops, about 200 m, with a fixed cable; not in wet weather or snow"
+
+[[closure]]
+kind = "wildlife"
+from = "03-01"
+to = "06-30"
+reason = "ptarmigan nesting on the east top"
