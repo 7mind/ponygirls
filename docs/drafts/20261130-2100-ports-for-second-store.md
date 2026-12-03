@@ -3191,16 +3191,17 @@ each begins with, and lists those cases at its end, so that a comparison says by
 | `SearchPostgresSuite`, "lexical/semantic/hybrid apply all exact metadata filters before counts and bounded selection" | not `reproject`: the unit in which the case itself publishes every due job (`publish` of `SearchContract`: one unit of the worker's index that claims, accepts and publishes until no job is due). Its two jobs change places | four of the nine, the one at `363a3cb7f` among them; not the base against itself |
 
 The third was read in the two traces at the lines the third review gave. In the base's (run 1) the unit is the
-transaction of lines 65631 to 65773, in that of `363a3cb7f` the one of lines 78833 to 78975. Its three claims
-stand at the same places in both (604, then 705 or 643, then 744 lines from the case's start; the third finds
-nothing due), and between them a job of 97 statements from its claim to the release of its savepoint, with 35
-vectors accepted, and a job of 35, with 4: in that order in the base's trace and the other way round at
-`363a3cb7f`. The claim takes the source with the lowest
-id (`ORDER BY s.id … LIMIT 1`), and the two artifacts' ids are drawn at random. Outside that transaction the two
-traces of the case are equal line for line. The base drew the same order in both of its runs, so its control
-does not show the case; a control of one tree that does is the pair of traces of `5f792f860` and `363a3cb7f`,
-whose trees under `manure/`, `shared/` and the build are the same: four cases in another order, this one among
-them, with the two above and one of the slice's own (the sweeper's pass, whose units follow the ids).
+transaction of lines 65631 to 65773, in that of `363a3cb7f` the one of lines 78833 to 78975. It makes three
+claims. The first and the third stand at the same places in both traces, 604 and 744 lines from the case's
+start, and the third finds nothing due. Between them are a job of 97 statements from its claim to the release of
+its savepoint, with 35 vectors accepted, and a job of 35, with 4: in that order in the base's trace, where the
+second claim is 705 lines from the start, and the other way round at `363a3cb7f`, where it is 643. The claim
+takes the source with the lowest id (`ORDER BY s.id … LIMIT 1`), and the two artifacts' ids are drawn at random.
+Outside that transaction the two traces of the case are equal line for line. The base drew the same order in
+both of its runs, so its control does not show the case; a control of one tree that does is the pair of traces
+of `5f792f860` and `363a3cb7f`, whose trees under `manure/`, `shared/` and the build are the same: four cases in
+another order, this one among them, with the two above and one of the slice's own (the sweeper's pass, whose
+units follow the ids).
 
 ### 14.8 Cases, existing test files, mutations
 
