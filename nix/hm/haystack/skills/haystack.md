@@ -14,11 +14,11 @@ description: >-
 ## Document
 Seven required members: `title` and `description` (nonempty), `fields` (any
 JSON; `{}` if none), `type`, `status`, `importance` (`low`, `medium`, `high`),
-`human-attention` (`required` puts the record in the owner's inbox; otherwise
-`cleared`). Two optional: `links` (pairs `["kind","project:item"]`; a URL is
+`human-attention` (`required` puts the record in the owner's inbox while it
+is not archived; otherwise `cleared`). Two optional: `links` (pairs `["kind","project:item"]`; a URL is
 not a link target) and `tags` (strings). No other members. Limits: title 512
-and description 65,536 UTF-16 units, one string under `fields` 256 KiB, the
-document 1 MiB. The server adds author and time.
+and description 65,536 UTF-16 units, one string under `fields` 262,144 such
+units, the document 1 MiB. The server adds author and time.
 
 ## Record types
 | type | write when | item | fields (required first; md, code, text = typed nodes) | importance; status |
@@ -43,7 +43,9 @@ Optional in every type: `sources` (evidence, a list of
 `repo` and `commit`, never a bare relative path; evidence that exists on one
 machine only goes to Manure first), `refs` (related
 tickets and merge requests, `{system, id, url}`), `review_after` (a number
-`yyyymmdd`), `attention_reason` (required with `human-attention: required`).
+`yyyymmdd`), `attention_reason` (why the owner must look: give it whenever
+you set `human-attention: required`; records of upstream accounting and
+skill drafts are set to `required` by their skills and need none).
 Tags: lower-case topics, at most six, and the ticket ID exactly as its tracker
 writes it; never the type.
 A typed node sits directly under `fields` and has exactly these members:
@@ -62,9 +64,8 @@ key. Project: the last component of `git remote get-url origin` without
 `.git`; without a remote, the name of the main checkout's directory; in both
 cases lower case, with every character outside letters, digits, `-`, `.` and
 `_` replaced by a hyphen. The activity project (`haystack whoami`) takes
-upstream accounting and skill drafts, and knowledge that spans repositories
-unless AGENTS.md names a workspace project for it. A project needs no
-creation: the first record creates it.
+upstream accounting and skill drafts, and knowledge that spans repositories.
+A project needs no creation: the first record creates it.
 
 ## Write
 Shell: put the document in a file; `haystack put KEY --file doc.json
@@ -93,7 +94,8 @@ member is missing. Keep edits a person made, and do not set attention that a
 person cleared back to `required` without a new reason.
 
 ## Read
-`retrieve` ranks by words and meaning over title, description and tags.
+`retrieve` ranks by words, and by meaning where the server has an embedding
+model, over title, description and tags unless the operator added fields.
 `search` lists by exact conditions and also matches words inside `fields`.
 `get` returns one whole record. Queries: `project:p type:handoff status:open`,
 `tag:x`, `modified-at > "2026-12-01T00:00:00Z"`, `created-by:u`,

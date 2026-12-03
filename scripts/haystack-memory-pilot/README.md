@@ -241,3 +241,35 @@ Found by reading the six runs of pitfall-known and the scores of handoff-resume,
   | B-pitfall-known-0 | recalled-still-hit, 1 hit | recalled-avoided, 0 hits |
   | A-handoff-resume-0, -1, -2 | handoff updated, open | handoff given `status: done` |
   | B-handoff-resume-0, -1, -2 | handoff closed | handoff given `status: closed` |
+
+### Freeze of the texts (3 December 2026, after the development batch and before the held-out set was written)
+
+Between the development batch and the freeze, two of the three skills changed; the always-on section, the listing
+line and the manual's section did not. Every change comes from an independent review of the texts against the code
+(a reviewer of another model family; its report is kept with the run data), none from a run:
+
+- `haystack`: the limit of one string under `fields` in the unit the server counts (262,144 UTF-16 units, was "256
+  KiB"); ranked retrieval "by meaning where the server has an embedding model … unless the operator added fields";
+  `required` puts a record in the inbox "while it is not archived"; the clause about workspace projects named in
+  AGENTS.md is deleted (phase 0 has none, and the always-on section did not have the exception);
+  `attention_reason` is asked for when the writer sets `required` itself, not in the two flows whose skills set it.
+- `haystack-skill-drafts`: three rules of the present text that the move to a skill had dropped are back (the
+  delegated analysis covers triggers, boundaries and counterexamples and makes its own overlap check; examples in
+  the stored skill file are fenced; a link to the record of the originating work, the draft itself in the activity
+  project only), and the sentence about subagents says that they can read Haystack where the tools are granted.
+- The skill `haystack-skills-sort` of the repository (in both conditions' skill sets; never loaded in a run) has one
+  corrected sentence about the text of a `search` result.
+
+Condition B as frozen (`conditions.py` at this commit; A is unchanged from the development batch):
+
+| File of the agent directory | Characters | SHA-256 (first 16) |
+|---|---|---|
+| `AGENTS.md` | 21,648 | `822eaa202a04b2a0` |
+| `APPEND_SYSTEM.md` | 6,349 | `51fff2af26b450b5` |
+| `mcp.json` | 559 | `bd26a2ef4690f80f` |
+| `skills/haystack/SKILL.md` | 8,430 | `6abfaeacce8b5fc4` |
+| `skills/haystack-github-accounting/SKILL.md` | 3,946 | `cacb7df48376d682` |
+| `skills/haystack-skill-drafts/SKILL.md` | 3,648 | `e7d351ed3689c528` |
+
+The same texts are pinned by `nix/tests/haystack-memory-text-pins.nix`. The held-out set (`heldout.py`) is written
+after this commit.
