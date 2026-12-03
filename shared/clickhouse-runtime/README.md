@@ -625,14 +625,17 @@ the managed provider (`haystack/scripts/test-clickhouse-provisioned.sh`, check `
 
 The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…` owns one and gives the command
 `CLICKHOUSE_TEST_URL`, `CLICKHOUSE_TEST_USER`, `CLICKHOUSE_TEST_PASSWORD_FILE` (Docker only),
-`CLICKHOUSE_TEST_CONTROL` (`kill`: SIGKILL, answered when the server has ended; `start`: the same data and ports
-again) and `PONYGIRLS_OWNED_CLICKHOUSE_ROOT`, whose marker file names the server's URL: the suites refuse any other
-server. When its wait for the command is over, the wrapper marks itself as ending, and from that mark its gate admits
-no further verb: it refuses it with "the fixture is ending". A verb admitted before the mark is carried out, also one
-that came after the command's exit. That a caller reads its answer is not promised while the wrapper ends, also for
-a request already read, because the wrapper does not wait for the thread that answers: the control command can end
-with no answer, an error of its socket (a reset, a refused connection, no socket) or its own time-out of 150 s, each
-with a status that is not 0; a missing answer does not say that no verb was carried out.
+`CLICKHOUSE_TEST_CONTROL` (`kill`: SIGKILL, answered `ok` only when the server has ended; `start`: the same data and
+ports again) and `PONYGIRLS_OWNED_CLICKHOUSE_ROOT`, whose marker file names the server's URL: the suites refuse any
+other server. When its wait for the command is over, the wrapper sets a mark under the lock of the control verbs. A
+verb reaches the server only if it took that lock before the mark, and the marking waits for a verb that holds the
+lock, whatever that verb's end is (the server started or killed, or a failure), also where it came after the command's
+exit; a verb that takes the lock after the mark is refused by the gate ("the fixture is ending") and cannot start or
+kill the server. Of answers nothing is promised while the wrapper ends, also for a request already read, because the
+wrapper does not wait for the thread that answers: the control command can end with no answer, an error of its socket
+(such as a reset, a refused connection or no socket) or its own time-out (150 s for each wait on its socket), each
+with a status that is not 0, and a missing answer does not say whether the request reached the server, nor what it did
+there.
 
 - Without `--docker`: a process of the binary named by `CLICKHOUSE_BIN` (the pinned shells set it to the flake's
   nixpkgs build, 26.10.4.207), embedded configuration, loopback ports chosen by the wrapper, data in a private
