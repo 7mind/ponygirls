@@ -639,6 +639,47 @@ class AccountHttpTest extends munit.FunSuite {
     }.unsafeRunSync()
   }
 
+  // The order of what a mint and a revocation take (the design's 2.9 of the credential store's move): after the owner's
+  // mutation mutex, the shared account library's exclusion of the owner, and only then a row, the user's shared and the
+  // session's. The library's `issue` and `revoke` take that exclusion themselves, and a unit that will call one of them
+  // takes it before it takes a row, so that it never holds a row while it waits for the exclusion, which a sign-in of
+  // the owner and a start that writes the owner hold while they take rows. Held behind the exclusion (its key is the
+  // library's, AccountSql), the operation holds neither row; a barrier in PostgreSQL, no timing.
+  test("a mint and a revocation take the library's exclusion of their owner before they take a row: while one waits for that exclusion, the user's row and the session's row can be taken for writing; released, it takes effect") {
+    fixture.use { f => List("issue","revoke").traverse_ { operation => for {
+      _ <- IO.blocking(f.services.database.initialize())
+      logged <- f.login("a")
+      secret=logged.cookie.stripPrefix("chronicle_session=")
+      issued <- f.post("a","/tokens",logged.cookie,"""{"name":"existing","scopes":["Read"]}""")
+      id=issued.json.hcursor.downField("token").get[String]("id").toOption.get
+      _ <- Resource.make(IO.blocking {
+        val c=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
+        c.setAutoCommit(false)
+        Sql.exec(c,"SELECT pg_advisory_xact_lock(hashtextextended(?,71393723))","ponygirls-account:a")
+        c
+      })(c => IO.blocking { try c.rollback() finally c.close() }).use { holder =>
+        val request=if(operation=="issue") f.post("a","/tokens",logged.cookie,"""{"name":"behind the exclusion","scopes":["Read"]}""") else f.post("a",s"/tokens/$id/revoke",logged.cookie,"{}")
+        Resource.make(request.start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel).use { fiber => for {
+          pid <- IO.blocking(Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get)
+          _ <- McpTestFixtures.await(IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1)
+          // Each row in a transaction of its own, which takes it for writing without waiting, or fails with the
+          // state of a lock that is not available.
+          rows <- IO.blocking(List("SELECT 1 FROM ch_users WHERE id='a' FOR UPDATE NOWAIT" -> Nil,"SELECT 1 FROM ponygirls_account_sessions WHERE digest=? FOR UPDATE NOWAIT" -> List(Wire.hash(secret))).map { (sql,arguments) =>
+            f.services.database.transaction(c => try { Sql.rows(c,sql,arguments*)(_ => ()).size.toString } catch { case failure: java.sql.SQLException => failure.getSQLState })
+          })
+          _ <- IO.blocking(holder.commit())
+          reply <- fiber.joinWithNever
+          _ <- IO {
+            assertEquals(rows,List("1","1"),s"$operation: the user's row and the session's row, each found and free")
+            assertEquals(reply.status,Status.Ok,operation)
+          }
+        } yield () }
+      }
+      revoked <- IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT revoked FROM ponygirls_account_tokens WHERE id=?",id)(_.getBoolean(1))))
+      _ <- IO(assertEquals(revoked,Some(operation=="revoke")))
+    } yield () } }.unsafeRunSync()
+  }
+
   // Since the tokens are rows of the shared account library (slice C2b; row 23 of section 3 of its design), the name of
   // a token that a request issues holds no control character: U+0000 to U+001F and U+007F to U+009F. Chronicle judges
   // the name itself before it asks the library (Auth.issueHeld), its length first, as before the move, and then its

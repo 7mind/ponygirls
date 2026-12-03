@@ -130,6 +130,39 @@ class StaticTokenTest extends munit.FunSuite {
     assertEquals(auth.bearer(secret).token.map(_.id),Some(t.id))
     assertEquals(listed,before)
   }}
+  // The refusals of a start's installation of the configured tokens are the shared account library's since the tokens
+  // moved (slice C2b). The library answers each of them, and a declared id or login that an imperative account has taken,
+  // with one code and names no cause, so the start's refusal has one text for all of them
+  // (PostgresLifecycle.installationRefused; owner decision Q341), pinned by this case and by no other. Before
+  // the move the reconciliation named its cause: "static token ID collision", "static token value collision", "active
+  // issued and configured token owner limit". What is refused is as before: here, a configured secret that a stored
+  // configured token of another id holds (StaticTokens.reconcile asked `SELECT id FROM ch_tokens WHERE hash=? AND
+  // id<>?` before it removed or wrote a row), so a secret moves between two configured ids in two starts.
+  test("a configured secret given to another configured id while the row that holds it stands, and two configured secrets swapped, refuse the start, config, with the installation's one text, and change nothing; the secret is moved by two starts") { started { (c,db) =>
+    val (firstSecret,secondSecret)=(Wire.secret(),Wire.secret())
+    val first=token("a",firstSecret); val second=token("a",secondSecret)
+    val both=c.copy(staticTokens=List(first,second)); both.validate()
+    Fixtures.initialize(both); val auth=new Auth(db,both)
+    def authenticated: List[Option[UUID]] = List(firstSecret,secondSecret).map(secret => scala.util.Try(auth.bearer(secret)).toOption.flatMap(_.token.map(_.id)))
+    def stored: List[String] = db.transaction(x => Sql.rows(x,"SELECT id||' '||owner||' '||created_at::text||' '||xmin::text FROM ponygirls_account_tokens ORDER BY id")(_.getString(1)))
+    val before=stored
+    assertEquals((authenticated,before.size),(List(Some(first.id),Some(second.id)),2))
+    // The first token's secret under a new id, the first id no longer configured.
+    val moved=first.copy(id=UUID.randomUUID())
+    assertEquals(intercept[DomainError](Fixtures.initialize(c.copy(staticTokens=List(moved,second)))),
+      DomainError("config","configured users or tokens conflict with stored accounts or tokens (an id, a login or a token's secret already held, or more than 100 tokens of one owner) or with the account schema"))
+    assertEquals((authenticated,stored),(List(Some(first.id),Some(second.id)),before))
+    // The two secrets swapped between their ids.
+    Files.writeString(java.nio.file.Path.of(first.tokenFile),secondSecret); Files.writeString(java.nio.file.Path.of(second.tokenFile),firstSecret)
+    assertEquals(intercept[DomainError](Fixtures.initialize(both)).code,"config")
+    Files.writeString(java.nio.file.Path.of(first.tokenFile),firstSecret); Files.writeString(java.nio.file.Path.of(second.tokenFile),secondSecret)
+    assertEquals((authenticated,stored),(List(Some(first.id),Some(second.id)),before))
+    // In two starts: the id that held the secret is removed, then the secret is configured under the new id.
+    Fixtures.initialize(c.copy(staticTokens=List(second)))
+    assertEquals(authenticated,List(None,Some(second.id)))
+    Fixtures.initialize(c.copy(staticTokens=List(moved,second)))
+    assertEquals(authenticated,List(Some(moved.id),Some(second.id)))
+  }}
   // A configured token's secret is what its token file holds: 43 to 1024 characters of letters, digits and `_+/.=-`
   // (StaticTokens), which need not be of the form of the secrets the server makes (43 characters of base64url). A
   // presented value of either form is looked up; since the tokens moved, by the shared account library under the form
