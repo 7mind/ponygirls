@@ -400,8 +400,14 @@ then runs on its built-in values and says so in its own interface; a launch has 
 measured, an unparsable file gives reserve 16384 and an entry in the manager's error list), a
 compaction block Pi refuses, or a defaults file that cannot be decoded fails the launch with the
 fault's text and the file's path, before a worker process exists; no worker is started with other
-settings. A worker given settings that its Pi cannot take (no `compaction_settings` event, a value
-Pi's own check refuses) refuses to initialize. The handler itself cannot fail: Pi reports a
+settings. The same holds when a settings file cannot be locked: Pi reads each existing settings
+file under a lock (a directory `<file>.lock` beside it), so a lock another process holds beyond
+Pi's ten retries of 20 ms, a lock left by a killed process (it counts as held for up to 10 s) or a
+directory in which the lock cannot be made fails the launch with the path and the lock's error.
+The agent directory must be an absolute path; another one is refused (Pi expands a leading `~` for
+`settings.json`, and the defaults file would be looked for elsewhere). A worker given settings that
+its Pi cannot take (no `compaction_settings` event, a value Pi's own check refuses) refuses to
+initialize. The handler itself cannot fail: Pi reports a
 handler's exception or invalid result as an extension error and goes on with the worker's own
 settings, which a worker has nobody to show to.
 
@@ -433,6 +439,52 @@ apply. Passing the parent's trust decision to the worker's settings manager is a
 text): `index.ts` keeps the line `import { GoverningModels } from "./src/parent-models.ts";`,
 `src/worker-launch.ts` keeps `PI_SUBAGENTS_WORKER: "1",`, and the `ParentModels` interface and
 `GoverningModels` are not changed (the consumer replaces that class).
+
+### 5.5 Unit W after its first review (2026-12-03, binding)
+
+The first candidate (commit `762ff37d9`) was approved with five recorded findings (R1 to R5). A
+fixed list of 25 single mutations written from 5.4 before the candidate existed was run on a
+snapshot of it: all 25 were killed. The run's positive control, run first and alone, hung: that is
+correction 1. Corrections, each with its source:
+
+1. **A test that fails and hangs in two of five runs** (the coordinator's runs of the four test
+   files together, without any mutation). The test "a real worker refuses to initialize with
+   compaction settings Pi's check refuses" removes its directory in an after-hook registered before
+   the hooks that kill its four worker processes. After-hooks run in the order they were
+   registered, and a hook that throws stops the later ones (measured with a two-line probe): a
+   worker that writes while the directory is being removed gives `ENOTEMPTY`, the workers are then
+   never killed, and the test process does not exit. Every test that starts worker processes ends
+   them before it removes their directory, in one teardown in which the removal is the last step
+   and a failed step cannot leave a worker alive.
+2. **The agent directory is refused unless it is absolute** (R5): the two files were found by two
+   rules, so a directory given as `~/…` gave the settings of one place and no threshold, silently.
+3. **A settings file that cannot be locked** (R4) is a fault of 5.4 and is named in the fault
+   lists of the extension's README and documentation; a test holds the lock and expects the failed
+   reading with the file's path.
+4. **The worker's refusal is tested in a real worker** (R1): on an SDK root that differs from the
+   real one only in the module the worker probes (`dist/core/compaction/compaction.js`: once
+   without the check function, once with a function that refuses), initialization is refused with
+   the reason and no session is made. Without this, removing the worker's call of the check passes
+   every test, and a worker on a Pi without the event would run on its own settings, silently.
+5. **Given values against the worker's own project file** (R3c): two real-worker runs with a
+   `<workdir>/.pi/settings.json` that sets a reserve and a summary limit. A given reserve goes
+   before the file's (no compaction where the file's reserve alone would compact); a summary limit
+   that was not given stays as the file has it (the summary request states the file's limit).
+
+Recorded and not changed, with the reason:
+
+- R2 (the extension is loaded without a host agent directory, untested): a worker without that
+  directory cannot resolve any model but the scripted one, so the case exists in tests only.
+- R3a (a throwing port at a gate reviewer's launch) and R3b (a launch that restores a checkpoint):
+  the port is called in the one function all launches go through, and its throw takes the path
+  that function's other faults before a worker exists already take at each of its three callers.
+- R3d (a given thinking level in force in a real worker): the level is handed over by the same
+  code as the summary limit, which a real worker shows; the owner's settings set no level.
+- R3e (trust captured again at a re-attachment): one assignment; the reading's use of trust is
+  tested.
+- Outside this unit: the payload check's refusal of an unknown profile has no test at the base
+  (the first positive control of the mutation run survived for that reason; it was replaced by
+  one an existing test kills).
 
 ## 6. Out of scope, named
 
