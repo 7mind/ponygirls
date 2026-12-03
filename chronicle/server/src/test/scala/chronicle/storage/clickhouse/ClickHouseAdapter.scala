@@ -346,7 +346,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
     QueueSnapshot(instant(view.stamp), jobs.toList.map { job =>
       val source = sources(job.source)
       QueueSnapshot.Row(job.ruled, source.owner, source.head, source.tombstone)
-    }, owners.toMap)
+    }, owners.toMap, Claims.textOrder)
   }
   def disable(user: String): Unit = storage.writing(Users.enable(_, user, false))
   def enable(user: String): Unit = storage.writing(Users.enable(_, user, true))

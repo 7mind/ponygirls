@@ -120,12 +120,26 @@ object StoreShape {
     * So a part of 256 messages of a chunk each holds the writers' queue about as long as a post does, and a backlog
     * costs 0.5 ms a message where a part of 8 cost 17.8. A part of 1 024 was measured without a profile only.
     *
-    * A part is a number of messages and not a weight. Counted, not run: a row of accepted vectors that a unit
-    * deletes measures 707 bytes in its block, and a unit may change 268 402 943 bytes, so a part is refused
-    * `unit-too-large` from about 380 000 such rows on, 1 482 a message for this part (47 454 for a part of 8), which
-    * configurations of small chunks or small batches reach. The storage then halves the room's part, down to one
-    * message, whose purge fits a unit at the most a configuration admits (100 000 rows, 70.7 MB), and the part is
-    * this value again after a part that left nothing of the room ([[ExpiryMemory]]). The value was 8 while a
+    * A part is a number of messages and not a weight, and three things bound it by what its sources hold with a
+    * profile (counted from the code and from measured bytes, not run at these sizes; an accepted batch is one
+    * `accept` of a source's job, `retrieval.batchSize` chunks):
+    *
+    *  - what a unit may change: a row of accepted vectors that a unit deletes measures 707 bytes in its block, and a
+    *    unit may change 268 402 943 bytes, so a part is refused `unit-too-large` from about 380 000 accepted batches
+    *    on, about 1 482 a message for this part (47 454 for a part of 8);
+    *  - the part's publications in one answer: the index reads them in one range of as many rows as the part names,
+    *    before the rows of accepted vectors, and a publication's row names a stage for each accepted batch, 39 bytes
+    *    in the answer, so a part of 256 published sources is an answer beyond the client's 64 MiB from about 1.72
+    *    million accepted batches on, about 6 700 a message;
+    *  - a thousand rows of accepted vectors in one answer: read from the part's first source on whatever the part
+    *    names, they are beyond 64 MiB where batches hold about 915 chunks or more, for a part of one message too.
+    *
+    * In the first case the unit is refused with its class and the storage halves the room's part, down to one
+    * message, until a part of the room ended well and left nothing ([[ExpiryMemory]]): by the counts that is what
+    * happens from about 1 482 to about 6 700 accepted batches a message. In the other two the unit fails at a read
+    * as an unavailable store, without a class: the part is not halved (an outage looks the same), the sweep of
+    * that room raises, and the pass ends there for every later room, at every pass. The remedy is the shared
+    * adapter's, reads by weight, binding before this store is fit for production. The value was 8 while a
     * message's source was purged by four statements of its own. */
   val ProductionExpiryPart = 256
   /** What the heaviest message with a body of `bodyBytes` weighs in the answer of a range. Of the three limits a
