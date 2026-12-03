@@ -258,14 +258,23 @@ private[clickhouse] object PullSteps {
     * bounded by its pulls too, and what waits beyond is the next step's: between two steps the units that may write
     * which arrived meanwhile have their turn.
     *
-    * Chosen from the worst step, by measurement (`blabber/README.md`, "The pull, in steps, and the admissions";
+    * Chosen from the worst step that was measured (`blabber/README.md`, "The pull, in steps, and the admissions";
     * `ClickHousePullMeasurements`, the part `worst`): 127 pulls of one session whose caller's credential is a row of
-    * the accounts, 200 messages above their cursor, every one decided again after an attach of the session, at a
-    * load of 28: one step of 381 statements of the account adapter and 127 ranges, and a post that arrived as it
-    * began was answered 4.7 s later, 37 ms a pull. That is the longest a unit that may write waits behind one step:
-    * a sixth of the 30 s it may wait for its turn, and a thirteenth of the 60 s a unit may last. Twice as many
-    * would be 9.5 s there and, three times slower on a loaded host, the whole of the 30 s. It is also the most a
-    * step takes of one room's sessions by its rows, so a room's wake loses nothing by it. */
+    * the accounts, 200 messages above their cursor, each of about 30 bytes and without recipients or outlooks, every
+    * pull decided again after an attach of the session, at a load of 28: one step of 381 statements of the account
+    * adapter and 127 ranges, and a post that arrived as it began was answered 4.7 s later, 37 ms a pull. At those
+    * rows a unit that may write waited behind the step a sixth of the 30 s it may wait for its turn, and the step
+    * lasted a thirteenth of the 60 s a unit may last. Twice as many would be 9.5 s there and, three times slower on
+    * a loaded host, the whole of the 30 s. It is also the most a step takes of one room's sessions by its rows, so
+    * a room's wake loses nothing by it.
+    *
+    * '''What the number does not bound.''' That figure is of the lightest rows. A pull that is decided again reads
+    * a range of messages that costs what a page weighs, and a page is bounded by weight, up to one answer of the
+    * engine. A step of many such pulls over heavy pages can last longer than a unit that may write waits for its
+    * turn (the units that arrived as it began are then answered `admission-timeout`) and longer than a unit may last
+    * (the step then fails `unit-too-long`, and every pull it took with it: nothing of them exists, and made again
+    * they read outside the queue). Nothing bounds what a step spends on the pulls it decides again, and no step
+    * over heavy pages was measured (`blabber/README.md`, "What is not there yet"). */
   val StepPulls: Int = 127
   /** How many of `queue`, from its first on, one step takes: as many as [[StepKeys]] hold the rows of and no more
     * than [[StepPulls]]; one at least. What waits beyond is the next step's, in the order in which it came. */

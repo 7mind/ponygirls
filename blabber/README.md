@@ -886,6 +886,16 @@ kills and starts the suites' server under a serving process, unless it says othe
   scope hint, a retention part of 256 messages, semantic and hybrid search in a suite), with what it leaves: a
   start is two units a room and a staged `INSERT` for each message it projects, and a member of 512 rooms waits six
   seconds for a search.
+- **A step of the pulls is not bounded in what it spends on the pulls it decides again.** A step takes 127 pulls at
+  the most, and each of them that is decided again reads a range of messages that costs what a page weighs, up to
+  one answer of the engine. Over heavy pages (bodies near `limits.bodyBytes`; the messages of a room of many
+  sessions, which carry an outlook for each) such a step can outlast the 30 s that a unit which may write waits for
+  its turn, and those units are answered `admission-timeout`; and the 60 s that a unit may last, and then the step
+  fails `unit-too-long` with every pull it took (nothing of them exists, and made again they read outside the
+  queue). The worst step was measured at the lightest rows only ("The pull, in steps, and the admissions" below,
+  "The worst step"). A bound on what a step spends on the pulls it decides again, with the measurement of a step
+  over heavy pages, belongs to the slice that sizes this store under load (S2-B4), and is binding before this
+  store is called fit for production.
 - **With an embedding endpoint, retention stops in configurations of many accepted batches a message.** A part of
   256 messages reads its publications in one answer, which names a stage for each batch of `retrieval.batchSize`
   chunks the worker accepted: from about 6 700 batches a message on (chunks a message over `batchSize`) that
@@ -1429,16 +1439,27 @@ A step is about 33 ms and a quarter of a millisecond a pull (the design had coun
   its size) 2.8 s and 383 (loads 27 to 30). The queue of units that write is held that long, once, after an
   archive or an absence sweep of a room whose sessions wait. Reading the standings of a step's pulls in one
   statement is the shared account adapter's to offer; it is not built.
-- **The worst step**, from which the most pulls of a step is chosen (`PullSteps.StepPulls`, 127). A step is bounded
-  by the rows it reads and by the pulls it takes: the rows do not bound pulls of one session, which share all
-  four, and a pull that is decided again costs the unit its caller's standing and a range of messages by itself.
-  127 pulls of one session of an issued token, 200 messages above their cursor, every one decided again after an
-  attach of the session: one step, 381 statements of the account adapter and 127 ranges, and a post that arrived as
-  the step began was answered 4.7 s later (load 28; on the recording engine, whose own 8 readers at once refused
-  some of the pulls' routes afterwards). So a unit that may write waits at the most about five seconds behind one
-  step, a sixth of the queue's 30 s, and the step is a thirteenth of the 60 s a unit may last; the pulls beyond 127
-  are the next step's, after the units that arrived meanwhile. Without the bound by pulls, three hundred such pulls
-  were one step and a thousand would have been half a minute of the queue.
+- **The worst step** that was measured, from which the most pulls of a step is chosen (`PullSteps.StepPulls`, 127).
+  A step is bounded by the rows it reads and by the pulls it takes: the rows do not bound pulls of one session,
+  which share all four, and a pull that is decided again costs the unit its caller's standing and a range of
+  messages by itself. 127 pulls of one session of an issued token, 200 messages above their cursor, every pull
+  decided again after an attach of the session: one step, 381 statements of the account adapter and 127 ranges, and
+  a post that arrived as the step began was answered 4.7 s later (load 28; on the recording engine, whose own 8
+  readers at once refused some of the pulls' routes afterwards). **The figure is of the lightest rows**: the 200
+  messages were of about 30 bytes each, without recipients and without outlooks. At those rows a unit that may
+  write waited about five seconds behind the step, a sixth of the queue's 30 s, and the step lasted a thirteenth
+  of the 60 s a unit may last; the pulls beyond 127 are the next step's, after the units that arrived meanwhile.
+  Without the bound by pulls, three hundred such pulls were one step and a thousand would have been half a minute
+  of the queue.
+  **What the figure does not bound.** A pull that is decided again reads one range of messages, and the range
+  costs what a page weighs: a page is bounded by weight, up to one answer of the engine (64 MiB), and not by 200
+  small rows. A message that the service stores carries an outlook for every other active participant of its
+  room, and a body is as large as `limits.bodyBytes` admits. A step of many pulls that are decided again over
+  heavy pages can therefore last longer than a unit that may write waits for its turn (30 s: the units that
+  arrived as the step began are then answered `admission-timeout`) and longer than a unit may last (60 s: the step
+  then fails `unit-too-long`, and every pull it took with it; nothing of them exists, and made again they read
+  outside the queue). No step over heavy pages was measured, and nothing bounds what a step spends on the pulls it
+  decides again: "What is not there yet" above.
 - **The embedding worker's poll beside posts**, with Blabber's shape of index (account-controlled, the senders as
   owners, messages that expire), at 3 000 queued jobs of one room. All of them parked (their owner's indexing is
   off): a poll that finds nothing to claim is a look that only reads, three statements, 70 ms alone and 72 ms beside
