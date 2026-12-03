@@ -1738,6 +1738,18 @@ on it. No sentence of a port, no route's answer, no member of `Config` and nothi
   connection gets no answer (the JDK's client: `HTTP/1.1 header parser received no bytes`) and has to be sent on a
   new one. Why Ember closes was not read in its code here; seen with a raw socket (9.15).
 
+**After the review of S2-B5-3 (slice S2-B5-4, 2026-12-03).** `PostgresMainSuite` takes its lane's bound of a case,
+`ChatSuite.Bound` (60 s, Q297), where it had given itself three minutes; its waits end with that bound; the case is
+5.7 s at a load of 34 to 38. The room list in the case of the three starts is said for what it is, in the case, in
+"Selecting it" and here: asked by an account with agent sessions and no person in the room, it reads the newest
+message and makes no unread count, so it does not depend on the record; the unread count's page is the storage
+suite's. (A person with a read mark was not built: the suite has no browser session, and a sign-in with its cookie
+and origin would be a fixture of its own.) A kept run: the storage slice's first mutation, the page counted from the
+configured limit alone, applied alone, fails that case and no other of `ClickHouseMainSuite`; the start under the
+smaller limit ends `blabber failure stage=projection code=store-unavailable` before its ready line. "Selecting it"
+says that `check-config` does not read the store and accepts a larger limit without a word, that the first `migrate`
+or `serve` with it raises the record for good, and that no command of `Main` shows "migrate it first". The README's
+list of what was found and not changed has the listener's close after an answer that came before the body.
 ### 9.14 Blabber's search on ClickHouse at a chat's size (slice S2-B3, 2026-12-03)
 
 Branch `agent/blabber-search-at-size`, base `3785928dd`. The specification is the Blabber ClickHouse design, its

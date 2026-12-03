@@ -245,6 +245,11 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       assertEquals((history._1, controls(history._2)), (200, heavyBodies.toLong * (large - 1)))
       val pull = heavy(port, "pull", Wire.encode(api.PullRequest.codecJson, api.PullRequest(Room, Reader, 0, 50, 0, api.Activity.Idle)))
       assertEquals((pull._1, controls(pull._2)), (200, heavyBodies.toLong * (large - 1)))
+      // The list is asked by the token's account, which has two agent sessions and no person in the room: it reads the
+      // newest message and makes no unread count, and so answers whichever way a page is counted. It shows that the
+      // list is served, not the record; the unread count's page is held against the storage (`ClickHouseStorageSuite`,
+      // "the room list's unread count"). What depends on the record here: this start itself (its projection), the
+      // history and the pull.
       val listed = rooms(port)
       assert(listed._1 == 200 && listed._2.contains("\"" + Room + "\""), s"the room list: ${listed._1}")
       // What this start stores is bounded by its own limit.

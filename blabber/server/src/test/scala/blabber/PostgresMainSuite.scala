@@ -1,6 +1,6 @@
 package blabber
 
-import blabber.support.{MainChild, PostgresAdapter}
+import blabber.support.{ChatSuite, MainChild, PostgresAdapter}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
@@ -14,10 +14,9 @@ import scala.util.Using
   * needs a PostgreSQL server which answers: a start that has come past its database asks nothing of the section it
   * did not select. (`ConfigSuite` holds the same for a start whose database is away, without a server.) */
 final class PostgresMainSuite extends munit.FunSuite {
-  /** Two child JVMs, each well within a minute; the bounds only stop a hung child. */
-  override val munitTimeout = 3.minutes
-  private val ExitBound = 45.seconds
-  private val ServingBound = 60.seconds
+  /** The bound of a case of this lane, as every suite on PostgreSQL has it (owner decision Q297): the case as a whole,
+    * its two child JVMs included. Each wait of the case ends when that bound has passed since the case began. */
+  override val munitTimeout = ChatSuite.Bound
   private val Serving = MainChild.KnownJvmNotices ++ MainChild.BoundListenerNotices
   private val temp = new blabber.support.TempPaths
   override def afterEach(context: AfterEach): Unit = try temp.release() finally super.afterEach(context)
@@ -38,6 +37,8 @@ final class PostgresMainSuite extends munit.FunSuite {
   }
 
   test("a start on PostgreSQL that its server answers asks nothing of a clickhouse section beside it: migrate ends with exit 0, serve comes to its ready line and ends with exit 0 at SIGTERM, no line names ClickHouse, and at the section's address, where the case listens, nobody connects") {
+    val deadline = System.nanoTime() + ChatSuite.Bound.toNanos
+    def left: FiniteDuration = (deadline - System.nanoTime()).max(0L).nanos
     val dir = temp.directory("blabber-postgres-main")
     // A migrated, empty database, as every case of the lane begins with.
     PostgresAdapter.database(PostgresAdapter.config).use(_ => IO.unit).unsafeRunSync()
@@ -46,14 +47,13 @@ final class PostgresMainSuite extends munit.FunSuite {
       // A start that asked the section would connect here and, unanswered, end within the section's own second.
       val path = configuration(dir, Json.obj("url" -> Json.fromString(s"http://127.0.0.1:${listener.getLocalPort}"), "database" -> Json.fromString("blabber_synthetic"),
         "user" -> Json.fromString("synthetic"), "startWaitMs" -> Json.fromInt(1000)))
-      assertEquals(MainChild.run(dir, ExitBound, "migrate", path), (0, Nil, ""))
+      assertEquals(MainChild.run(dir, left, "migrate", path), (0, Nil, ""))
       val server = MainChild.start(dir, "serve", path)
       try {
-        val deadline = System.nanoTime() + ServingBound.toNanos
         while (server.alive && !server.output.linesIterator.contains("blabber: ready") && System.nanoTime() < deadline) Thread.sleep(50)
         assert(server.alive && server.output.linesIterator.contains("blabber: ready"), "the server did not come to its ready line: " + server.errors.mkString(" | "))
         server.terminate()
-        assertEquals((server.exited(ExitBound), server.errors(Serving), server.output.linesIterator.toList), (Some(0), Nil, List("blabber: ready")))
+        assertEquals((server.exited(left), server.errors(Serving), server.output.linesIterator.toList), (Some(0), Nil, List("blabber: ready")))
       } finally server.close()
       intercept[java.net.SocketTimeoutException](listener.accept())
     }
