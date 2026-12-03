@@ -33,12 +33,18 @@ The command gets, either way:
   CLICKHOUSE_TEST_CONTROL        an executable: `kill` ends the server with SIGKILL and returns when the server has ended
                                  (nothing of it holds the data directory or a port: a `start` may follow at once), `start`
                                  starts it again on the same data and the same ports and returns once it answers; each
-                                 exits 0 or prints the reason. Once the wrapper has begun to end (the command has exited,
-                                 its time has passed, a termination signal has come) no verb is carried out any more. A
-                                 verb that the wrapper still reads is answered "the fixture is ending". One that it no
-                                 longer reads (the wrapper may exit with a request accepted or queued and not answered)
-                                 finds the connection closed, and the control command then ends with a status that is
-                                 not 0 and without that answer
+                                 exits 0 or prints the reason. When its wait for the command is over (the command has
+                                 exited, its time has passed, a termination signal has come) the wrapper marks itself as
+                                 ending, under the lock of the verbs (ControlGate). That mark is where verbs stop: one
+                                 admitted before it is carried out and finishes first, also one that came after the
+                                 command's exit; one that comes to the gate after it is refused with "the fixture is
+                                 ending" and starts or kills nothing. Whether a caller reads its answer is another
+                                 matter: the wrapper does not wait for the thread that answers, so an answer can be
+                                 lost, a refusal or the `ok` of a verb that was carried out, also for a request already
+                                 read, and a request not yet read may never be read. The executable then ends with a
+                                 status that is not 0: "no answer from the fixture", an error of its socket (a reset, a
+                                 refused connection, no socket) or its own bound (CONTROL_SECONDS for a wait on the
+                                 socket). It exits 0 only when it has read `ok`
   PONYGIRLS_OWNED_CLICKHOUSE_ROOT  the private directory; its file .owned-test-only names the marker and the URL
 """
 import contextlib
@@ -430,12 +436,15 @@ if answer!='ok': sys.exit(answer or 'no answer from the fixture')
 
 
 class ControlGate:
-    """The control verbs' way to the server: one at a time, and none once the wrapper has begun to end.
-    end() is entered under the lock: a verb that holds the lock finishes first. Every verb that reaches the gate after
-    that is refused and starts or kills nothing, also one whose connection was accepted or lay queued before; whether
-    its caller still reads the refusal is the serving thread's matter (serve_control). So from the wrapper's first scan
-    for the workload's processes to the removal of the server the server's process is one and the same: stop_workload
-    and reap_orphans meet no server they were not told of, and no verb starts a server behind the removal."""
+    """The control verbs' way to the server: one at a time, and none once end() has marked the wrapper as ending.
+    That mark is the cutoff: not what led to it (the command's exit, its time, a signal), and not whether a caller is
+    answered. end() sets it under the lock, so a verb that holds the lock finishes first: a verb that took the lock
+    before the mark is carried out, also one that came after the command had exited. Every verb that takes the lock
+    after the mark is refused and starts or kills nothing, also one whose connection was accepted or lay queued
+    before; whether its caller reads the refusal is the serving thread's matter (serve_control). main calls end()
+    before its first scan for the workload's processes, so from that scan to the removal of the server the server's
+    process is one and the same: stop_workload and reap_orphans meet no server they were not told of, and no verb
+    starts a server behind the removal."""
     def __init__(self,server):
         self.server,self.lock,self.ending=server,threading.Lock(),False
 
@@ -450,10 +459,14 @@ class ControlGate:
 
 def serve_control(listener,gate):
     """One verb per connection, answered `ok` or with the reason.
-    The thread is a daemon and the wrapper does not wait for it. It ends where an accept fails on the closed listener;
-    where it waits in accept or reads a connection when the wrapper closes the listener it goes on until the process
-    exits. A connection that is accepted or queued when the wrapper exits may get no answer, and no verb is carried out
-    for it. The read of a connection has no bound of its own: the control command's own bound ends a caller's wait."""
+    The thread is a daemon, and the wrapper does not wait for it. Closing the listener need not wake it where it waits
+    in accept or reads a connection: it returns where a later accept fails on the closed listener, and is otherwise
+    left behind when the process exits. So an answer may never be sent, and a missing answer says nothing of the verb:
+    one that the gate admitted before the wrapper was marked as ending was carried out, and its `ok` can be lost as a
+    refusal can; only for a request that the gate did not admit before that mark is no verb carried out. A connection
+    that is queued or not yet read when the process exits gets no answer. The read of a connection has no bound of its
+    own: a peer that sends no line holds the thread, and callers behind it wait until the control command's own bound
+    ends their wait."""
     while True:
         try: connection,_=listener.accept()
         except OSError: return
