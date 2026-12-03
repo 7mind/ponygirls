@@ -364,8 +364,12 @@ JSON body.
   publication write a handful of rows. A `purge` and a new head delete one `accepted` row for each `accept` of the
   source's job; a `purgeAll` deletes the rows of each of its sources in the one block of its unit (256 published
   sources: about a thousand row versions).
-- **What travels as a parameter travels in the request line** (`http_max_uri_size`, 1 MiB by default): a source id (the
-  engine's point reads have the same bound), the words of a query, its vector, the terms of its principals and
+- **What travels as a parameter travels in the request line** (`http_max_uri_size`, 1 MiB by default): a source id (at
+  most 8 192 bytes by the port's bound, `RetrievalChecks.MaxSourceIdBytes`: its key is the namespace's key, `/` and
+  at most 10 923 letters, about 11 KiB of the 131 072 bytes the engine takes of a key in a read, so the engine refuses
+  no key of an id the port admits; a longer id is `invalid` before anything is sent, where before the bound its key
+  travelled, and from about 98 000 bytes of id on the engine refused it with a bare argument error), the words of a
+  query, its vector, the terms of its principals and
   filters (44 characters each, whatever the labels' length), the keys of the owners one statement of `putAll` or
   `outstanding` asks the preferences of (1 000 at the most, 64 characters each with the account adapter's keys).
 - **One answer is bounded** by the engine's answer bound (64 MiB in production): a page of hits with its chunks, a page
@@ -660,6 +664,13 @@ they fail without its environment.
   travels (97 fit a query by words, 48 a query by vectors); which sources a query leaves out whose prefixes do not
   hold its scope, for prefixes of four, five and six bytes. `RetrievalStatementsTest` holds, without a server, that
   the key of every source under a prefix begins with the prefix's beginning of keys, whatever its bytes.
+- **The bound of a source id** (`ClickHouseSourceIdBoundSuite`, one case, beside the three of the contract's
+  `RetrievalContractTest`): the statements of a unit, read on the engine's wire. A call that is refused for an id
+  beyond the bound (`put`, `putAll`, `remove`, `purge`, `purgeAll`, `backfillPublishedOwners`, `visible` for an id
+  and for a hit, the six calls with a claim), in a unit that writes and in one that only reads, sends the unit's
+  opening read and nothing else, for an id of 8 193 bytes and for one of 200 000, beyond what a read of the engine
+  takes of a key; `putAll` of such a source among two others reads the rows of the two by one range before `put`'s
+  refusal; `outstanding` of a held source and such a source sends what it sends for the held source alone.
 - **The search rules** (`ClickHouseSearchSuite`): `words-v1` and the ranking of a corpus held against the in-memory
   index query by query (hits, totals, `pending`, scores); texts of 63 to 409 words, by words and in a hybrid query,
   held against it the same way; account control over preference rows of both shapes. `RetrievalStatementsTest` reads
@@ -672,7 +683,7 @@ Wall time of the contract suites on ClickHouse (the forked test JVM's own figure
 
 | Suite | Cases | Host's load 47 to 73 | Host's load 16 to 24 |
 |---|---|---|---|
-| `RetrievalContractTest` | 26 | 71.7 s | 70.2 s |
+| `RetrievalContractTest` | 29 | 71.7 s | 70.2 s |
 | of it "caller-owned page limits above 100 …": 805 units that write (201 projections; a claim, an acceptance and a publication for each; one claim that finds nothing) and 12 that read | 1 | | 46.8 s |
 | `AuthorizedCandidateTest` | 3 | 49.5 s | 50.6 s |
 | of it "ACL and typed filters precede each candidate-window leg": 6 units, about 2 200 statements, 480 of them synced staged `INSERT`s (240 sources projected in one unit, claimed, accepted and published in another) | 1 | | 29.8 s |
@@ -684,7 +695,8 @@ Wall time of the contract suites on ClickHouse (the forked test JVM's own figure
 | `ProjectedAgainTest` | 8 | | 7.1 s |
 
 The cases are counted as the suites are today; the times are of the runs named, when `RetrievalContractTest` had 22
-cases and `PurgeTest` 3. The same suites take 0.1 to 9 s on the in-memory index and 1 to 14 s on PostgreSQL (the worker's cases wait for real
+cases and `PurgeTest` 3. The three cases of the bound of a source id, added since, took 6.8 s, 4.4 s and 2.2 s in a run
+of the suite of 104.8 s (the host's load 31 to 38). The same suites take 0.1 to 9 s on the in-memory index and 1 to 14 s on PostgreSQL (the worker's cases wait for real
 leases on every store).
 
 ## What is not built

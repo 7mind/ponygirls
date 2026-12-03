@@ -100,7 +100,7 @@ class McpSearchGuidanceTest extends munit.FunSuite {
     includes(description("list_facets"),"sessionIds and producerSessionIds confine the counts"); includes(description("search_tags"),"sessionIds and producerSessionIds confine the catalog")
     List("get_session","get_chunks","get_messages").foreach { name =>
       includes(description(name),"sessionId", "producerSessionId")
-      includes(field(name,"producerSessionId"),"PI_SESSION_ID", "in the place of sessionId", "before one shared with you", "not a subagent's", "conflict", "not-found")
+      includes(field(name,"producerSessionId"),"PI_SESSION_ID", "in the place of sessionId", "before one shared with you", "not a subagent's", "conflict", "More than 1000 sessions named: invalid; read one by sessionId", "not-found")
       assertEquals(tool(name).hcursor.downField("inputSchema").get[List[String]]("required").toOption,Some(Nil),name)
     }
     includes(description("get_session"),"revision", "indexedRevision", "Quiescent", "not that the session ended")
@@ -166,13 +166,29 @@ class McpSearchGuidanceTest extends munit.FunSuite {
     assertEquals(text.get[Boolean]("isError").toOption,Some(false)); assert(text.downField("content").downN(0).get[String]("text").toOption.get.contains(other.toString))
     // The MCP tester's path (LiveMcpRunTools.invoke, then the projection a model is given): a read named by the
     // producer's id carries the id of the session it read, and its projection is that of the read by Chronicle's id.
+    /** The statements, in their order, of the transaction that ran the lookup of a producer's id (the statement of
+      * ProducerSessionRows.named) among `events`, the driver's events of one read named by that id. */
+    def lookupTransaction(events: List[SourceEvent]): List[String] = {
+      val lookups=events.zipWithIndex.collect { case (SourceEvent.Statement(connection,sql),at) if sql.startsWith("WITH carrying AS MATERIALIZED(") => (connection,at) }
+      assertEquals(lookups.size,1,"a read named by a producer's id looks the id up once")
+      val (connection,at)=lookups.head
+      val began=events.lastIndexWhere({ case SourceEvent.Transaction(`connection`,true) => true; case _ => false },at)
+      val ended=events.indexWhere({ case SourceEvent.Transaction(`connection`,false) => true; case _ => false },at)
+      assert(began>=0 && ended>at,"the lookup's statement runs inside a transaction of its connection")
+      events.slice(began,ended).collect { case SourceEvent.Statement(`connection`,sql) => sql }
+    }
     List("get_session"->Json.obj(),"get_chunks"->Json.obj("limit"->Json.fromInt(5)),"get_messages"->Json.obj("limit"->Json.fromInt(5))).foreach { (name,paging) =>
       List("text","json").foreach { format =>
         def projected(arguments: Json): (Json,String) = {
           val response=f.tools.invoke(f.access,name,arguments,ReadAdmission.limited(64L*1024).unsafeRunSync()).unsafeRunSync()
           (response,McpPresentation.modelContent(arguments,response))
         }
+        val observed=f.probe.observations.size
         val (named,namedText)=projected(paging.deepMerge(Json.obj("producerSessionId"->string("pi-other"),"responseFormat"->string(format))))
+        // The lookup of an admitted read is in the admitted deadline class, as the read it serves (ReadBudget): the
+        // transaction that runs the lookup's statement set the 5-second statement deadline first.
+        val lookup=lookupTransaction(f.probe.observations.drop(observed))
+        assertEquals(lookup.headOption,Some("SET LOCAL statement_timeout = '5s'"),s"$name $format: the statements of the lookup's transaction begin ${lookup.map(_.take(40))}")
         val (plain,plainText)=projected(paging.deepMerge(Json.obj("sessionId"->string(other.toString),"responseFormat"->string(format))))
         assertEquals(named.hcursor.get[Boolean]("isError").toOption,Some(false),s"$name $format")
         assertEquals(named.hcursor.downField("_meta").focus,Some(Json.obj("sessionId"->string(other.toString))),s"$name $format")
