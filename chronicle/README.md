@@ -367,6 +367,20 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     **Left** (slice A4c): statements that filter, sort and page on the server, which the design's 2.4 and 5.2 name. A read is
     judged at the instant of the clock it is given, as PostgreSQL's. A source that its owner's prefix does not list
     is not shown, nor are its jobs: a purge removes it there (slice A5).
+  - **`ExpressionHintStore`** (`ClickHouseExpressionHints`): the values of a field that a reader may be offered. The
+    store keeps no rows for them: a read is one unit that only reads, over the rows that Activity reads, evaluated in
+    the process as Activity's reads are, so it grows with an owner's rows as they do. In the archive: of the heads
+    of the reader's own sources, each head revision's owner, project, branch, producer, model, recorded yolo
+    profile, tags and latest time (the tags of a published generation come with publications, slice A3; what is
+    shared, with groups, slice A5). Of Activity's collectors: the ids of the reader's reported collectors and of the
+    collectors its heads are under, and the times its reports were received, in microseconds. Of Activity's jobs, in
+    a scope and under a collector: each job's collector, profile and last failure's code, and of its own revision's
+    description what the archive offers of a head's. A value whose fold begins with the prefix's is a candidate;
+    those of 1 to 512 bytes are returned, by their folds and then by themselves, and a read tells that it left one
+    out for its size. Only an enabled user is answered. **Its contract's leg is not registered**: one case of
+    `ExpressionHintsContract` plants a collector id of 50,005 characters and owners' ids of 50,000, where a text in
+    a key of this store is at most 14,000 (the owner's decision Q335); of its other ten cases six pass on this
+    store and four wait for publications or sharing.
   - **`ClaimedMessages`** (`StagedMessages`): what a claim reads of its revision's messages, each read a unit of its
     own, with `StoredMessages`' batches and bounds; `stale-claim` once the revision's segments are gone. A claim hands
     it out, with the binding id of the revision's row.
@@ -475,6 +489,7 @@ on a shared host whose 1-minute load was 33 to 37: they show the order and no mo
 | `CollectorProgressStore.status` | 1, reading | 2: the opening read, the range of the owner's collectors | 34 ms (load 54) |
 | `ActivityIndex.jobs`, `summary`: an owner of 5 jobs | 1, reading | 6: the opening read, the viewer and its target, its collectors, a page of its heads, a page of its jobs, the revisions' rows by key | 57 ms (load 20) |
 | `ActivityIndex.claimOrderSummary`, `claimOrderJobs` | 1, reading | 11: those 6, the targets and the users, a page of the queue's index, the rows of the other owners' unfinished jobs and of their sources | 116 ms (load 20) |
+| `ExpressionHintStore.read`: the archive's values of a field; the job list's or the collectors'; no field | 1, reading | 4: the opening read, the reader's row, a page of its heads, their revisions' rows by key; 6, an Activity read's; 2 without a field | 48 ms; 104 ms; 25 ms (load 95) |
 | a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 24: 3 × 2, 4 × 4, 2 staged values; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
 
 **What Find and the context answer** (`ClickHouseFindTest`: the bytes of the answers, and the server's own count
@@ -622,7 +637,9 @@ epoch than 0; the owner's retry, bulk retry and rebuild (A5), so a job's retry e
 for a rebuild, and a rebuild's run would still take another run's accepted work by reference; in the reuse of
 accepted work the published lineage's precedence, and what discarded embedding parts undo of a staged publication
 (A3); a publication's resume hint, which this store never has (it has no last phase: the port's sentence).
-Publications, generations, the chunks and passages of a session and the maintenance (A3); hints, Activity and collectors (A4a),
+Publications, generations, the chunks and passages of a session and the maintenance (A3); Activity's reads as
+statements on the server (A4c, before a configuration may select this store: above); the ClickHouse leg of the
+hints' contract (the owner's decision Q335);
 the archive index and search (A4b: the head's description, `ch.srcby`,
 holds no sort key yet); the credential store (sessions, tokens, groups, imperative accounts and the two counts of
 them, an owner's indexing choice), sharing and the owner's mutations (A5), so a source is read by its owner alone,
