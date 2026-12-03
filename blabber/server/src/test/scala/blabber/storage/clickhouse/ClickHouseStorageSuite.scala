@@ -603,6 +603,34 @@ final class ClickHouseStorageSuite extends ChatSuite {
       } yield ()
     })
   }
+
+  // The construction against the count that needs two starts (A2 of S2-B1-2's review), on answers of 2 MiB.
+  test("a store served with bodies of 64 KiB and then started with limits.bodyBytes lowered to 8 KiB, its storage built for the lower limit and migrated again: a history, a pull, the room list's unread count, the projection's read of the room and the projection at start answer over the heavy rows the store holds, as the history did before") {
+    val before = Fixtures.limits.copy(bodyBytes = 65536, recipients = 2, participantsPerRoom = 4)
+    val after = before.copy(bodyBytes = 8192)
+    val answer = 2L * 1024 * 1024
+    // Each byte a control character; the last differs, because the service refuses a body its sender repeats at once.
+    def body(seq: Int): String = "\u0001" * (before.bodyBytes - 1) + (0x0e + seq).toChar
+    val posted = (1 to 8).toVector
+    run(answering(answer, before).use { (engine, first) =>
+      for {
+        served <- World.create(first.chat, before)
+        _ <- served.join(AlicePerson) *> served.attach(Alice, "pi:a1", "api") *> served.attach(Bob, "pi:b1", "api")
+        _ <- posted.traverse_(seq => served.post(Bob, "pi:b1", body(seq)))
+        earlier <- told(served.read(Alice, limit = 8).map(_.messages.map(_.seq)))
+        // The next start: the same store, the limit of a body lowered, the storage built for it and migrated.
+        second <- migrated(engine, serving(answer, after))
+        world <- World.create(second.chat, after)
+        history <- told(world.read(Alice, limit = 8).map(_.messages.map(message => message.seq -> (message.body == body(message.seq)))))
+        pull <- told(world.pull(Alice, "pi:a1", after = 0).map(pulled => (pulled.messages.map(_.seq), pulled.omitted, pulled.next)))
+        unread <- told(world.entry(AlicePerson).map(_.reading))
+        room <- told(second.chat.read(_.chatMessages(MainRoom, None, 0, SearchService.ProjectionBatch).map(_.seq)))
+        start <- told(world.search.reproject)
+        _ = assertEquals((earlier, history, pull, unread, room, start),
+          (Right(posted), Right(posted.map(_ -> true)), Right((posted, 0, 8)), Right(Some(Reading(0, 8, 0))), Right(posted), Right(())))
+      } yield ()
+    })
+  }
 }
 object ClickHouseStorageSuite {
   /** What a statement of the engine is, by its text and its parameters: a statement of the engine's own (the opening
