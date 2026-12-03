@@ -319,10 +319,13 @@ lazy val chronicleTestGroupingSettings: Seq[Setting[?]] = chronicleTestGrouping.
     Global / concurrentRestrictions := Seq(Tags.limitAll(EvaluateTask.SystemProcessors), Tags.limit(Tags.ForkedTestGroup, grouping.databases.size), Tags.exclusiveGroup(Tags.Clean))
   )
 }
-// Suites of ClickHouseSuites that get a group (and server) of their own: slow ones bound the grouped wall time.
-lazy val chronicleClickHouseIsolatedSuites = Seq(
-  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "its one case makes 700 claims against leases of 300 s on a queue of 702 jobs it ingests first; 252 s")
+// Suites of ClickHouseSuites that run while no other group runs: a case of theirs races real time against a lease it gives, and what the other groups
+// take of the host is taken from it.
+lazy val chronicleClickHouseSerialSuites = Seq(
+  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "the 700 claims of \"T11 (25 Nov restart), flag off\" must all be made within the 300 s of the leases they give: beside five other groups they took 162 to 201 s, alone 152 to 168 s; the suite 252 s")
 )
+// Suites of ClickHouseSuites that get a group (and server) of their own: slow ones bound the grouped wall time.
+lazy val chronicleClickHouseIsolatedSuites = chronicleClickHouseSerialSuites
 // Set by chronicle/scripts/test-clickhouse.sh: CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS names a directory that holds one file a group, 0 to n-1: the
 // variables of the group's owned ClickHouse server as its run of the fixture gave them, a line NAME=value each. Unset (plain sbt ClickHouseSuites/testFull or
 // testOnly inside one run of the fixture): sbt's single forked group on the server of its environment.
@@ -335,25 +338,10 @@ lazy val chronicleClickHouseGroupServers: Option[Seq[Map[String, String]]] = sys
   require(servers.map(_("CLICKHOUSE_TEST_URL")).distinct.size == servers.size, "test groups need distinct ClickHouse servers")
   servers
 }
+// The grouping of the PostgreSQL lanes (TestGroupSettings) on owned ClickHouse servers: groups run concurrently, suites inside one forked group stay serial
+// (one suite at a time per server), and the group of a suite of chronicleClickHouseSerialSuites runs while no other group runs.
 lazy val chronicleClickHouseGroupingSettings: Seq[Setting[?]] = chronicleClickHouseGroupServers.toSeq.flatMap { servers =>
-  Seq(
-    ClickHouseSuites / testGrouping := Def.uncached {
-      // The configuration discovers every class of the test sources, as Test does: its suites are those its filter keeps, and only they take a place in a group.
-      val tests = (ClickHouseSuites / definedTests).value.filter(test => onClickHouse(test.name))
-      val fork = (ClickHouseSuites / forkOptions).value
-      val log = streams.value.log
-      TestGroups.assign(tests, chronicleClickHouseIsolatedSuites, servers.size, sys.env.get("CHRONICLE_TEST_GROUP_SEED").fold(0L)(_.toLong)).zipWithIndex.map { case (group, i) =>
-        val name = "chronicle-clickhouse-g" + i
-        log.info(name + ": " + group.map(_.name).mkString(" "))
-        Tests.Group(name, group, Tests.SubProcess(fork.withEnvVars(fork.envVars ++ servers(i))))
-      }
-    },
-    // Groups run concurrently; suites inside one forked group stay serial (one suite at a time per server).
-    ClickHouseSuites / parallelExecution := true,
-    ClickHouseSuites / testForkedParallel := false,
-    // The restrictions of the PostgreSQL lane's grouping (chronicleTestGroupingSettings) with this lane's group count: as many forked test groups at once as servers.
-    Global / concurrentRestrictions := Seq(Tags.limitAll(EvaluateTask.SystemProcessors), Tags.limit(Tags.ForkedTestGroup, servers.size), Tags.exclusiveGroup(Tags.Clean))
-  )
+  TestGroupSettings.of(ClickHouseSuites, onClickHouse, servers, sys.env.get("CHRONICLE_TEST_GROUP_SEED").fold(0L)(_.toLong), "chronicle-clickhouse", chronicleClickHouseIsolatedSuites, chronicleClickHouseSerialSuites)
 }
 // Chronicle's storage on ClickHouse (chronicle.storage.clickhouse) is built on the engine; its suites take the engine's owned-server fixtures by a
 // test-to-test dependency. They are the classes of the server's test sources whose names hold "ClickHouse": the ClickHouse legs of the contract suites, beside
