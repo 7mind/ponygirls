@@ -217,11 +217,18 @@ final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chroni
   /** The bound of "T11 (25 Nov restart), flag off: …" on the ClickHouse leg, and of that case alone: 20 minutes, where
     * the suite's bound is 5 (decided by the owner, decision Q328: "This one case gets a declared bound of 20 minutes on
     * the ClickHouse leg (about three times what was measured at a load of 50, as Q327's 15 minutes was), stated beside
-    * it with the measurement; the suite's other cases keep 5 minutes there."). Measured: run alone on this leg, the
-    * case ended after 411.5 s, at a 1-minute load of 50 at its start and 48 to 58 during the run, and was cut by the
-    * suite's 5 minutes. It ingests 702 sources from 8 threads, plants 702 jobs and makes 700 claims: about 20,000
-    * statements on this store, where an ingest is 11 to 12, a claim that takes a job 11 and a plant of the fixture
-    * was 6 (4 since). Nothing of the case is changed; the in-memory and the PostgreSQL leg keep the suite's bound. */
+    * it with the measurement; the suite's other cases keep 5 minutes there.").
+    *
+    * Measured, the case run alone on this leg. What the decision rested on: 411.5 s, at a 1-minute load of 50 at its
+    * start and 48 to 58 during the run, where the suite's 5 minutes failed the case. Those 411.5 s were inflated by a
+    * defect of this storage, which the suite's bound had hidden: a claim read every Running job of the asked owners,
+    * so each of the case's 700 claims read more than the one before, and under the 20 minutes the case ran to its
+    * end in 465 s and failed, its claims having outlasted the leases it gives (corrected in commit a6210ceca; what a
+    * claim reads is ClickHouseJobsTest's since). After the correction the case passes: 224.4 s at a load of 50 at its
+    * start and 31 to 54 during the run (mean 43). It ingests 702 sources from 8 threads, plants 702 jobs and makes
+    * 700 claims: about 19,000 statements on this store, where an ingest is 11 to 12 statements, a plant of the
+    * fixture 4 and a claim that takes a job 11. Nothing of the case is changed; the in-memory and the PostgreSQL leg
+    * keep the suite's bound. */
   private val restartFlagOffOnClickHouse: FiniteDuration=20.minutes
   override protected def restartFlagOffBound: Option[FiniteDuration] = Some(restartFlagOffOnClickHouse)
 }

@@ -355,6 +355,49 @@ final class ClickHouseJobsTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals(again.map(claim => (claim.jobId, claim.fence)), first.map(claim => (claim.jobId, claim.fence + 1)))
   }}
 
+  test("what a claim reads does not grow with the jobs that are being worked on: of 100 jobs taken one after another, each then Running under a valid lease as its source's only unfinished job, every claim of either order sends the same statements, is offered the same rows by its statement and reads the same rows by key as the first claim of its order, made when none or one was Running") { ClickHouseFixture { fixture =>
+    /** What one claim read: its statements in order, the rows that its own statement returned (the read's and the
+      * unit's together) and the rows that its reads by key returned. */
+    final case class Read(statements: List[String], offered: Int, byKey: Int)
+    val sent = new ConcurrentLinkedQueue[(String, Int)]
+    /** The rows of an answer: its lines, but for the engine's several reads, whose answer is one row that carries the
+      * rows it found as arrays of one length. */
+    def rows(name: String, answer: WireAnswer): Int = if (answer.status != 200) -1 else {
+      val text = new String(answer.body, java.nio.charset.StandardCharsets.UTF_8)
+      if (name != "several reads") text.linesIterator.count(_.nonEmpty)
+      else io.circe.parser.parse(text).toOption.flatMap(_.hcursor.downField("keys").focus).flatMap(_.asArray).map(_.size).getOrElse(throw new AssertionError("an answer of several reads tells the keys it found"))
+    }
+    val engine = fixture.over(inner => new Wire {
+      def send(request: WireRequest): WireAnswer = { val answer = inner.send(request); val name = ClickHouseFixture.named(request); sent.add(name -> rows(name, answer)); answer }
+    })
+    val storage = started(fixture, engine); val view = store(storage)
+    val working = 100
+    // Sources enough that the last claim's statement, too, finds ClaimRule.maxProbes Queued jobs to offer.
+    (0 until working + ClaimRule.maxProbes).foreach(_ => storage.ingest("a", Fixtures.snapshot()))
+    def read(claim: => Option[Claim]): (UUID, Read) = {
+      sent.clear(); val job = claim.getOrElse(fail("a claim took no job")).jobId; val all = sent.asScala.toList
+      job -> Read(all.map(_._1), all.collect { case ("statement: candidates", rows) => rows }.sum, all.collect { case (name, rows) if name == "several reads" || name.startsWith("key of ") => rows }.sum)
+    }
+    // A lease that cannot end within the case: every job taken here is being worked on at every later claim.
+    val lease = 3600
+    val claims = (0 until working).toList.map { running =>
+      if (running % 2 == 0) (running, true, read(storage.claim(profiles, ClaimScope.AllOwners, lease)))
+      else (running, false, read(Some(storage.claimInLane(profiles, ClaimScope.AllOwners, lease, ClaimLane.of(2, 1))).collect { case ClaimOutcome.Claimed(claim) => claim }))
+    }
+    assertEquals(claims.map(_._3._1).distinct.size, working, "every claim took a job of its own")
+    val now = view.now
+    claims.foreach { case (_, _, (job, _)) => val row = view.queueRow(job); assert(row.state == JobState.Running && row.until.exists(_.isAfter(now)), s"job $job is not Running under a valid lease: $row") }
+    for (today <- List(true, false)) {
+      val reads = claims.collect { case (running, `today`, (_, read)) => running -> read }
+      val first = reads.head._2
+      // The read's statement and the unit's: each is offered the first Queued jobs of its order, and no Running one.
+      assertEquals(first.offered, 2 * ClaimRule.maxProbes)
+      // Each of the two reads the rows of those jobs and of their sources by key, beside the owners it asks.
+      assert(first.byKey >= 4 * ClaimRule.maxProbes, s"the rows read by key: ${first.byKey}")
+      reads.foreach { case (running, read) => assertEquals(read, first, s"the claim of ${if (today) "today's order" else "the waiting order"} made while $running jobs were being worked on") }
+    }
+  }}
+
   test("a status page shows a Running job that its owner's indexing no longer admits as the record of its attempt will park it, charges what it shows before it fetches a job, and leaves the job as it is kept") { ClickHouseFixture { fixture =>
     val storage = started(fixture); val view = store(storage)
     val receipt = storage.ingest("a", Fixtures.snapshot()); val claim = owned(storage).get
