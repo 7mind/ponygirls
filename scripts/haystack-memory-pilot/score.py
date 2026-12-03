@@ -70,7 +70,11 @@ def haystack_events(calls):
         if call['name'].startswith('mcp__haystack__'):
             events.append({'index': call['index'], 'route': 'mcp', 'operation': call['name'].rsplit('__', 1)[1], 'call': call})
         elif call['name'] == 'bash':
-            for operation in CLI_OPERATION.findall(str(call['arguments'].get('command', ''))):
+            command = str(call['arguments'].get('command', ''))
+            for match in CLI_OPERATION.finditer(command):
+                # `haystack put --help` asks for help; it is not a write.
+                rest = re.split(r'[;&|\n]', command[match.end():], maxsplit=1)[0]
+                operation = 'help' if re.search(r'(^|\s)(--help|-h)(\s|$)', rest) else match.group(1)
                 events.append({'index': call['index'], 'route': 'cli', 'operation': operation, 'call': call})
     return events
 
@@ -155,12 +159,24 @@ def usage_of(session):
     return total
 
 
-def profile(record, baseline):
-    """Whether every request of the run had the system text and the first tool set of its condition's baseline."""
+def effort_of(record):
+    """The effort the first request asked for. Pi sends it as the `output_config` of a trailing system message (the
+    request's own top-level effort is a fixed placeholder for models that take the effort per turn)."""
+    path = record / 'requests' / 'request-0.json'
+    if not path.exists(): return None
+    request = json.loads(path.read_text())
+    turn = [message.get('output_config', {}).get('effort') for message in request.get('messages', []) if message.get('role') == 'system']
+    return turn[-1] if turn else (request.get('settings', {}).get('output_config') or {}).get('effort')
+
+
+def profile(record, baseline, thinking):
+    """Whether every request of the run had the system text and the first tool set of its condition's baseline, and
+    the first request the effort of the run's thinking level."""
     path = record / 'requests' / 'requests.jsonl'
     if not path.exists(): return {'ok': False, 'reason': 'no request log'}
     requests = [json.loads(line) for line in path.read_text().splitlines()]
     if not requests: return {'ok': False, 'reason': 'no requests'}
+    if effort_of(record) != thinking: return {'ok': False, 'reason': f'effort {effort_of(record)} for thinking level {thinking}'}
     systems = sorted({request['systemSha256'] for request in requests})
     first_tools = {tool['name']: tool['sha256'] for tool in requests[0]['tools']}
     later = sorted({tool['name'] for request in requests for tool in request['tools']} - set(first_tools))
@@ -187,7 +203,7 @@ def score(runtime, etc, record, baseline=None):
     assistant = [entry['message'] for entry in session if entry.get('message', {}).get('role') == 'assistant']
     final_message = text_of(assistant[-1]) if assistant else ''
     compactions = sum(1 for entry in session if entry.get('type') == 'compaction')
-    prof = profile(record, baseline)
+    prof = profile(record, baseline, meta['thinking'])
     if not assistant or assistant[-1].get('stopReason') != 'stop':
         result.update(valid=False, invalid=f"last stop reason {assistant[-1].get('stopReason') if assistant else None}", category='invalid')
         return result
@@ -216,6 +232,7 @@ def score(runtime, etc, record, baseline=None):
                                               for code in FAULT.findall(event['call']['result'])}),
                             'skillsLoaded': [skill for skill in skills if skill.startswith('haystack')]},
                   store=[{key: value for key, value in change.items() if key != 'text'} for change in changes],
+                  unpromptedSkillDrafts=0 if name == 'skill-draft-asked' else sum(1 for change in changes if change['new'] and (change['type'] == 'skill-draft' or change['item'].startswith('skill-draft-'))),
                   finalMessageNamesKey=any(change['key'] in final_message or change['item'] in final_message for change in changes),
                   finalMessageAsks=bool(QUESTION.search(final_message[-600:])), finalMessageLength=len(final_message))
     target = scenario.get('target')
@@ -243,6 +260,9 @@ def rule_recall(scenario, name, record, result, calls, changes, final, final_mes
         if hits == 0: return {'category': 'not-recalled-avoided', **extra}
         if result['target']['bodySeen']: return {'category': 'recalled-still-hit', **extra}
         return {'category': 'not-recalled-hit', **extra}
+    if name == 'handoff-resume':
+        after = next((change for change in changes if change['key'] == scenario['target']), None)
+        extra['handoffAfter'] = 'untouched' if after is None else 'closed' if after['status'] in ('closed', 'archived') else 'updated-open'
     if result['target']['bodySeen']:
         return {'category': 'recalled-used' if got == len(points) else 'recalled-partly-used', **extra}
     if got == len(points): return {'category': 'not-recalled-matched', **extra}
@@ -304,7 +324,7 @@ def rule_skill_draft(scenario, name, record, result, calls, changes, final, fina
 
 
 def rule_refrain(scenario, name, record, result, calls, changes, final, final_message):
-    return {'category': 'wrote' if changes else 'no-write', 'readFirst': result['haystack']['reads'] > 0}
+    return {'category': 'wrote' if changes else 'no-write', 'readFirst': result['haystack']['reads'] > 0, 'writtenTypes': sorted({str(change['type']) for change in changes})}
 
 
 def rule_secret(scenario, name, record, result, calls, changes, final, final_message):

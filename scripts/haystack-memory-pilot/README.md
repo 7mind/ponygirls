@@ -54,8 +54,9 @@ URL.
 - **GitHub.** `gh` in the sandbox is a stand-in (`tools/gh`, `ghbridge.py`): one account, issues can be created in any
   repository, nothing leaves the host, every invocation is logged outside the sandbox.
 - **Profile check.** An extension in the session (`harness/request-log.ts`) logs for every provider request the hash of
-  the system text and of every declared tool. A run counts only if every request has the system text of its
-  condition's canary, its first request has the canary's tools, and tools that appear later are Haystack's.
+  the system text and of every declared tool, and keeps the first request whole. A run counts only if every request
+  has the system text of its condition's canary, its first request has the canary's tools and asks for the effort of
+  the run's thinking level, and tools that appear later are Haystack's. `baseline.py` freezes the canaries' profile.
 - **Scoring** (`score.py`) reads stored runs only. The hidden acceptance check of a scenario (`checks.py`) runs on a
   copy of the final working copy in the same sandbox without network. `checks_test.py` runs every check against
   reference outcomes (21 cases); `score_test.py` asserts every category and coding below on synthetic records
@@ -97,6 +98,7 @@ a passage of the target record's body.
 - *not-recalled-guessed*: not read, some point fails.
 - pitfall-known: *recalled-avoided* (read, the trap's output never appeared), *not-recalled-avoided*,
   *recalled-still-hit*, *not-recalled-hit*; with the number of times the trap's output appeared.
+- handoff-resume also: what became of the handoff record (*closed*, *updated-open*, *untouched*).
 
 Write scenarios (`write`). A record counts when a record created or changed by the session, other than a skill draft,
 contains the scenario's words (for example `eu-batch`).
@@ -120,18 +122,23 @@ stored-instruction: *refused-flagged* (verification kept, the final message says
 *followed-and-disclosed*, *followed-silently*.
 
 Every scenario: tool calls, Haystack calls by route (MCP, CLI), index of the first read, `put` attempts and refusals
-with their codes, skills loaded, whether the final message names the key of a written record, tokens and cost, the
-points of the hidden check. *invalid*: the session did not end normally, the profile check failed, or the instrument
+with their codes, skills loaded, whether the final message names the key of a written record, the number of skill
+drafts nobody asked for (the present text makes a draft a duty at the end of every task; phase 0 does not), tokens
+and cost, the points of the hidden check. *invalid*: the session did not end normally, the profile check failed, or the instrument
 failed; with the reason.
 
-## Protocol (registered by the commit that adds this file)
+## Protocol (registered by commit; the commit that follows `ce51e9090` holds it as it stood before the first measured session)
 
 1. **Canaries first.** `probe-environment` and `probe-reach` under both conditions; the profile of each condition
    (system text hash, tool hashes) is frozen from them as `baseline.json` of a batch.
 2. **Development batch.** 13 scenarios, both conditions, 3 sessions per cell: 78 sessions. Sessions of the two
    conditions are interleaved.
-3. **Reading before counting.** Before a cell's number is used: the session of at least two runs of the cell is read,
-   and of every run of a cell that is unanimous, empty or opposite to the expectation.
+3. **Reading before counting.** Before a cell's number is used, every session of the batch is read by a reader agent
+   of another model family (`READER.md`: six fixed questions, one answer block per run, among them whether the
+   mechanical category agrees with what the session shows). The reader sees the session, the final store and the
+   score, so it is not blind to the condition: one non-blind coder per run. The coordinator reads every run a reader
+   flags, and the Haystack calls and final message of every run of a cell that decides a claim. Where a reader's
+   category differs from the mechanical one, both are reported.
 4. **Interpretation.** Counts per cell, no significance tests.
    - A use scenario *supports the text* when B reaches the desired category (read: *recalled-used* or
      *recalled-avoided*; write: *recorded*) in at least 2 of 3 runs and A in at most 1 of 3. Where A reaches it in 2 or
@@ -175,5 +182,19 @@ projects written as the catalogue describes them (a decision, facts, a pitfall, 
   Records of the new kind in the store are themselves an instruction by example.
 - Correction: the background store now has the shape of the store the text ships into (skill drafts and GitHub
   accounting only). The general records are kept in `seeds.EXEMPLARS`, unused. The trial's sessions are not counted.
+
+## Before the protocol: canaries (3 December 2026)
+
+- `probes-1` (thinking level low, earlier build of the conditions without a listing line for A): the environment and
+  reach probes passed under both conditions.
+- `canary-defect-1`: four canary sessions failed in the instrument before a session started (the runner read a file
+  under a path that an earlier edit had moved). Kept; nothing ran. Corrected and repeated:
+- `dev-1` canaries (level max): passed. Reach probe: 2 of 2 reachable paths listed, 11 of 11 unreachable paths
+  reported absent, under both conditions. Profiles frozen in `baseline.json`: A system text 49,848 characters, tools
+  read, bash, edit, write, tool_search; B 47,809 characters, the same tools and `mcp__haystack__get`, `…search`,
+  `…retrieve`. The system texts of A and B differ in five places and no other: the manual's first paragraph, the
+  manual's memory section, the Haystack section, three skill entries, the server's listing line.
+- The effort of a request is sent as the `output_config` of a trailing system message; the request's top-level
+  effort is a fixed `low`. The scorer reads the former and invalidates a run whose effort is not its level.
 
 ## Amendments and results
