@@ -2209,7 +2209,8 @@ that defines `claim` and in a comment.
 ### 12.7 Measured
 
 `scripts/measure-queue.sh call 100000 30` (`MeasureQueue`'s third section, added), 2026-12-03, an owned server, the
-host's load 32 to 54; the table and its reading are in `shared/retrieval-clickhouse/README.md`, "The poll as the
+host's 1-minute load 32 to 42 at the lines (52 when the program began; the two sections it is compared with were
+taken at 51 to 66); the table and its reading are in `shared/retrieval-clickhouse/README.md`, "The poll as the
 store's own claim". Median of 30:
 
 | | 100 000 finished sources | with one job that cannot be claimed before them |
@@ -2271,3 +2272,43 @@ three retrieval modules on an owned PostgreSQL; Haystack's JVM and ClickHouse la
 Manure's backend. Their figures are in the evidence index and in the slice's report. Before the merge, on the
 slice's own tree: the gate of the three retrieval modules, 23 suites and 313 cases where the base has 229, and the
 ClickHouse lane of the retrieval adapter, 18 suites and 163 cases, none failed.
+
+### 12.11 Follow-up of the review (slice R4-2, 2026-12-03)
+
+The first review found no defect and could not approve without the Nix check of the adapter built at the head; the
+second asked for one revision, which the integrator traced in the code. Both are taken here, with the first
+review's two advisories.
+
+- **The bound of the queue that a unit asks under** (the second review's `snapshot-queue-floor`). `queueHead` read
+  the index's bound after its unit's view had opened, and the look of the store's own claim, a unit beside the
+  writers' queue, raises that bound when it ends. So of two polls of one process, the one that opened first could
+  ask under a bound that the other had learned at a later state: with a commit between the two that deleted the
+  due job J and queued K, the first poll declared the queue from K's head on, found nothing at its own state (J
+  below the bound, K not yet there) and answered None, although a job was due at its state and at every state since.
+  Before the slice only units that write asked, one at a time, each after the units that had raised the bound.
+  Reproduced first: `ClickHousePollSuite`'s seventh case orders the two polls and the commit, by an effect of the
+  fixture inside the look, after its opening read and before it asks the queue (`units(engine, found, opened)`), and
+  failed on `c48ee00b0` with the first poll's None. **The correction**: the bound is kept with the head of the state
+  it was learned at (`Bound(floor, at)`), and a unit declares the queue from it only when its own head is not below
+  that head (`ClickHouseRetrieval.floorAt(view.head)`, where `queueHead` reads it: the look and the unit that writes
+  alike); otherwise it asks the whole queue. The argument is written at `floorAt`: the states are one chain, so a
+  state at a later head holds no row below a bound that was true at an earlier one (what lay there was deleted, a
+  deleted key is never written again, later rows are under later heads, and a second engine can only add later
+  slots), while a state at an earlier head can. The unit's own head decides, not the moment it asks, so the rule
+  also holds for a unit that a service opens itself (`on(view)`). A unit that took a row out of the queue before it
+  asked leaves no bound, since what it found is not true of the committed state at its head. In the case the first
+  poll now finds J due, its unit decides again and claims K at attempt 1 and fence 1, and the second poll's unit
+  finds nothing left.
+- **The failing doubles' refused claim** (the first review's A1). `FailingStore.claim` and Haystack's
+  `FailingStorage` answered a refused claim without asking the inner store, so no store ran the claim that the
+  worker's case "a claim the store refuses because another writer committed first …" refuses, and its last
+  assertion held whatever a store keeps of such a unit. Refused, both are again a unit of the inner store that
+  claims and is then refused inside it; the other points are the inner store's own call.
+- **The loads of the measurement** (A2): 12.7 and the README's section state the 1-minute load of the lines, 32 to
+  42, with the 52 at the program's start and the 51 to 66 of the two sections it is compared with.
+- **Mutations**, each taken back: the bound used whatever state it was learned at fails the new case; an in-memory
+  index that keeps a claim when its unit is refused fails the worker's case of the refused claim on the in-memory
+  leg, and did not with the double as it was.
+
+The evidence is under `followup-1/` of the slice's evidence, with the reproduction's log, the trace of PostgreSQL's
+statements taken again, and the verification on the final commit, the Nix check `retrieval-clickhouse-jvm` among it.
