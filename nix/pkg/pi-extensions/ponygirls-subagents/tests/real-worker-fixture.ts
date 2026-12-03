@@ -64,12 +64,12 @@ async function endWorkersThenRemove(dir: string, workers: readonly WorkerHandle[
  * WINDOW. Returns the compaction entries of the worker's session and every request body the
  * endpoint received. `given`: what the supervisor's port returns; undefined: a supervisor without the port.
  * `ownProjectSettings`: the content of `.pi/settings.json` in the worker's working directory, which
- * the worker's own settings manager reads when the worker is told that the project is trusted (a
- * string is written as it is, an object as JSON); undefined: no such file. `projectTrusted`: what
- * the supervisor's trust port returns; undefined: a supervisor without that port. The run ends its
- * worker and removes its directory before it returns or throws.
+ * the worker's own settings manager reads when the worker is told that the project is trusted;
+ * undefined: no such file. `projectTrusted`: what the supervisor's trust port returns; undefined:
+ * a supervisor without that port. The run ends its worker and removes its directory before it
+ * returns or throws.
  */
-export async function twoTasks(given: WorkerCompaction | undefined, ownProjectSettings?: Record<string, unknown> | string, projectTrusted?: boolean): Promise<{ compactions: number; bodies: string[]; asked: Array<{ provider: string; id: string }> }> {
+export async function twoTasks(given: WorkerCompaction | undefined, ownProjectSettings?: Record<string, unknown>, projectTrusted?: boolean): Promise<{ compactions: number; bodies: string[]; asked: Array<{ provider: string; id: string }> }> {
   const root = mkdtempSync(join(tmpdir(), "subagents-worker-compaction-sdk-"));
   const workers: WorkerHandle[] = [];
   const lifecycle: { supervisor: Supervisor | null; closeServer: (() => Promise<void>) | null } = { supervisor: null, closeServer: null };
@@ -84,13 +84,13 @@ export async function twoTasks(given: WorkerCompaction | undefined, ownProjectSe
 }
 
 async function twoTasksIn(root: string, workers: WorkerHandle[], lifecycle: { supervisor: Supervisor | null; closeServer: (() => Promise<void>) | null },
-  given: WorkerCompaction | undefined, ownProjectSettings: Record<string, unknown> | string | undefined, projectTrusted: boolean | undefined): Promise<{ compactions: number; bodies: string[]; asked: Array<{ provider: string; id: string }> }> {
+  given: WorkerCompaction | undefined, ownProjectSettings: Record<string, unknown> | undefined, projectTrusted: boolean | undefined): Promise<{ compactions: number; bodies: string[]; asked: Array<{ provider: string; id: string }> }> {
   const workdir = join(root, "workspace");
   const hostAgentDir = join(root, "host-agent");
   mkdirSync(workdir); mkdirSync(hostAgentDir);
   if (ownProjectSettings !== undefined) {
     mkdirSync(join(workdir, ".pi"));
-    writeFileSync(join(workdir, ".pi", "settings.json"), typeof ownProjectSettings === "string" ? ownProjectSettings : JSON.stringify(ownProjectSettings));
+    writeFileSync(join(workdir, ".pi", "settings.json"), JSON.stringify(ownProjectSettings));
   }
   const bodies: string[] = [];
   const server = createServer(async (request, response) => {

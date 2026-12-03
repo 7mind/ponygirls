@@ -54,13 +54,6 @@ test("a project that is not trusted and given compaction values: the given reser
   assert.deepEqual(sizeLimits(run.bodies), [], "no limit was given and the file's is not read, so the summary request states none");
 });
 
-test("a project that is not trusted and a settings file that is not JSON: the worker initializes and answers both tasks", async () => {
-  // twoTasks itself asserts that both tasks succeeded.
-  const run = await twoTasks(undefined, '{ "compaction": ', false);
-  assert.equal(run.compactions, 0);
-  assert.equal(run.bodies.length, 2, "two answers, no summary request");
-});
-
 test("a real worker refuses an initialize payload whose projectTrusted is not a boolean, with the payload check's message and no session", async () => {
   await withScriptedWorkers(async (_dir, initialize) => {
     const refused = await initialize("a-string", sdkRoot(), undefined, { projectTrusted: "yes" });

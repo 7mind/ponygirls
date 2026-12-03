@@ -625,3 +625,55 @@ test("the supervisor the extension builds tells each launched worker the governi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const [recorded, attached] of [[true, false], [false, true]] as const) {
+  test(`a retained binding attached again after a reload records its new context's decision (recorded ${String(recorded)}, attached ${String(attached)}): a launch that no governing tool call precedes is told ${String(attached)}`, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "subagents-worker-trust-attach-"));
+    const agentDir = join(dir, "agent");
+    const project = join(dir, "project");
+    mkdirSync(agentDir);
+    mkdirSync(project);
+    // No worker process is made: the handle's launch is a stand-in, and its initialize request is recorded and refused.
+    const initialized: Array<Record<string, unknown>> = [];
+    t.mock.method(WorkerHandle.prototype, "launch", async () => {});
+    t.mock.method(WorkerHandle.prototype, "request", async (operation: string, payload: unknown) => {
+      assert.equal(operation, "initialize", "a worker that was refused its session is asked nothing else");
+      initialized.push(payload as Record<string, unknown>);
+      return { ok: false, message: "the stand-in makes no session" };
+    });
+    const supervisors: Supervisor[] = [];
+    const list = Supervisor.prototype.listWithCapacity;
+    t.mock.method(Supervisor.prototype, "listWithCapacity", function (this: Supervisor, ...args: Parameters<Supervisor["listWithCapacity"]>) {
+      supervisors.push(this);
+      return list.apply(this, args);
+    });
+    type Extension = Awaited<ReturnType<typeof loadExtension>>;
+    const context = (extension: Extension, trusted: boolean) => ({ ...(extension.ctx as object), cwd: project, isProjectTrusted: () => trusted });
+    const first = await loadExtension(agentDir);
+    let second: Extension | null = null;
+    try {
+      await first.handlers.get("session_start")!({}, context(first, recorded));
+      // The one governing tool call of this test, before the reload: it gives the supervisor the extension built.
+      await first.tools.get("list_agents")!("before-reload", {}, undefined, undefined, context(first, recorded));
+      assert.equal(supervisors.length, 1);
+      const supervisor = supervisors[0]!;
+      // The supervisor's own spawn launches a worker without a governing tool call of the extension.
+      const launch = (name: string) => assert.rejects(
+        () => supervisor.spawn("governor", { taskName: name, message: "unused", profile: "reader", isolation: "none" }, name),
+        /worker initialize rejected: the stand-in makes no session/);
+      await launch("before-reload");
+
+      // A reload with an unchanged policy keeps the binding; the newly loaded extension attaches it to its context.
+      await first.handlers.get("session_shutdown")!({ reason: "reload" }, context(first, recorded));
+      second = await loadExtension(agentDir);
+      await second.handlers.get("session_start")!({}, context(second, attached));
+      await launch("after-reload");
+      assert.equal(supervisors.length, 1, "no governing tool call was made after the reload");
+      assert.deepEqual(initialized.map((payload) => [payload["workdir"], payload["projectTrusted"]]), [[project, recorded], [project, attached]]);
+    } finally {
+      if (second) await second.handlers.get("session_shutdown")!({ reason: "quit" }, context(second, attached));
+      else await first.handlers.get("session_shutdown")!({ reason: "quit" }, context(first, recorded));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
