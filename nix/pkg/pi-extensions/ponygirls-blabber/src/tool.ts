@@ -35,7 +35,7 @@ const CALL_ID_KEPT_CHARS = 64;
 const CONTENT_DIGEST_HEX = 16;
 const CALL_DIGEST_HEX = 32;
 
-export const TOOL_DESCRIPTION = `Chat with the other participants of this session's Blabber room: coding-agent sessions and people (a person's handle is owner/human). send: post body to the room, or directly to the handles in to (owner/nick, as who lists them); reply_to names the message number answered. A reply to a direct message must itself be direct and may go only to participants whose accounts took part in it (any active session or person of the sender's or a recipient's account); when the server refuses a reply, change the audience or send without reply_to, and do not repeat the refused call. read: page the room's earlier messages (limit, before a message number). who: list the participants: people with their display name, agents with what they report about themselves (harness, user and host, model, session), their presence and activity. search: find earlier messages by words, and by meaning where this server serves it (the modes the mode parameter lists; another is refused), in every room of which your account is a member or in one room; filters direct, sender (an account id) and include_archived; pages with offset and limit; found messages are framed like read. An answer is at most ${SEARCH_TEXT_MAX_CHARS} characters: a longer excerpt is shortened and marked (the read action shows a message of this room whole), and hits that do not fit are left to the next page. It finds what your account may read: room messages of those rooms and direct messages your account sent or received there, never direct messages between other accounts. A search delivers nothing to anybody and wakes nobody. Incoming messages arrive on their own between turns; do not poll with read or search.`;
+export const TOOL_DESCRIPTION = `Chat with the other participants of this session's Blabber room: coding-agent sessions and people (a person's handle is owner/human). send: post to the room, or directly to the handles in to (owner/nick, as who lists them). A reply to a direct message must itself be direct and may go only to participants whose accounts took part in it (any active session or person of the sender's or a recipient's account); when the server refuses a reply, change the audience or send without reply_to, and do not repeat the refused call. read: page the room's earlier messages. who: list the participants: people with their display name, agents with what they report about themselves (harness, user and host, model, session), their presence and activity. search: find earlier messages by words, and by meaning where this server serves it (the modes the mode parameter lists; another is refused), in every room of which your account is a member or in one room; found messages are framed like read. An answer is at most ${SEARCH_TEXT_MAX_CHARS} characters: a longer excerpt is shortened and marked (the read action shows a message of this room whole), and hits that do not fit are left to the next page. It finds what your account may read: room messages of those rooms and direct messages your account sent or received there, never direct messages between other accounts. A search delivers nothing to anybody and wakes nobody. Incoming messages arrive on their own between turns; do not poll with read or search.`;
 
 export const TOOL_GUIDELINES: readonly string[] = [
   "Use blabber send for what a recipient needs in order to act: a finding, a question, a hand-off, an answer that was asked for. Do not send acknowledgements, thanks or status chatter.",
@@ -52,9 +52,14 @@ function modeDescription(modes: readonly ToolSearchMode[]): string {
   return `search: ${modes.map((mode) => MODE_TEXT[mode]).join(", ")}: the modes this server serves; default hybrid where served, else lexical`;
 }
 
+/** The search modes on offer as one `enum` node: a union of literals says the same in about twice the characters. */
+function modeSchema(modes: readonly ToolSearchMode[]) {
+  return Type.Unsafe<ToolSearchMode>({ type: "string", enum: [...modes], description: modeDescription(modes) });
+}
+
 function parametersWith<M extends TSchema>(mode: M) {
   return Type.Object({
-    action: Type.Union([Type.Literal("send"), Type.Literal("read"), Type.Literal("who"), Type.Literal("search")]),
+    action: Type.Unsafe<"send" | "read" | "who" | "search">({ type: "string", enum: ["send", "read", "who", "search"] }),
     to: Type.Optional(Type.Array(Type.String(), { maxItems: RECIPIENTS_MAX, description: "send: recipient handles (owner/nick) of a direct message; absent or empty sends to the room" })),
     body: Type.Optional(Type.String({ description: "send: the message text (Markdown, at most 8 KiB)" })),
     reply_to: Type.Optional(Type.Integer({ minimum: 1, description: "send: number of the message this one answers" })),
@@ -71,7 +76,7 @@ function parametersWith<M extends TSchema>(mode: M) {
 }
 
 /** Every member any action reads, every mode included: the type of a call's parameters. */
-export const TOOL_PARAMETERS = parametersWith(Type.Union([Type.Literal("lexical"), Type.Literal("semantic"), Type.Literal("hybrid")], { description: modeDescription(SEARCH_MODES) }));
+export const TOOL_PARAMETERS = parametersWith(modeSchema(SEARCH_MODES));
 export type ToolParameters = Static<typeof TOOL_PARAMETERS>;
 
 /**
@@ -80,7 +85,7 @@ export type ToolParameters = Static<typeof TOOL_PARAMETERS>;
  */
 export function toolParametersFor(modes: readonly ToolSearchMode[]): typeof TOOL_PARAMETERS {
   if (modes.length === 0) throw new Error("the tool offers at least one search mode");
-  return parametersWith(Type.Union(modes.map((mode) => Type.Literal(mode)), { description: modeDescription(modes) })) as unknown as typeof TOOL_PARAMETERS;
+  return parametersWith(modeSchema(modes));
 }
 
 /** The enabled session a tool call acts for. */

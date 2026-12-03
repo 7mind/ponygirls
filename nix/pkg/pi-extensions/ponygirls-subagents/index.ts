@@ -8,6 +8,7 @@
  */
 
 import { Type, type TSchema } from "typebox";
+import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER, CustomViewToggle, borderBadge, borderBadgeCompact } from "@ponygirls/pi-ui";
@@ -24,7 +25,7 @@ import { BackendRegistry, registerBackendHost } from "./src/backends.ts";
 import { GoverningModels } from "./src/parent-models.ts";
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
-import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
+import { CLOSED_AGENT, DELEGATION_GUIDELINES, MESSAGE_MODES, MODEL_SWITCH, OPEN_AGENT_CAP, READ_DESCRIPTION, THINKING_LEVEL_NOTE, declaredElsewhere, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
 import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, agentPaneRows, agentsBadge, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
@@ -161,6 +162,24 @@ function failed(e: unknown): ToolText {
   const code = (e as { code?: string }).code;
   const message = (e as Error).message ?? String(e);
   return { content: [{ type: "text", text: code && !message.startsWith(code) ? `${code}: ${message}` : message }], details: {}, isError: true };
+}
+
+/**
+ * The two review specifications. The model is given the gate's fields once, on spawn_agent's `gate`; the other
+ * places that take a specification name that declaration (declaredElsewhere) and check the value here.
+ */
+const GATE_SCHEMA = gateParameters<TSchema>(Type);
+const REVIEW_SCHEMA = reviewParameters<TSchema>(Type);
+const GATE_DESCRIPTION = "Validation gate: every reviewer must approve the candidate the child delivers, and a revision request starts a repair round. All feedback: read_agent view reviews. Not with review";
+const REVIEW_DESCRIPTION = "One-shot advisory reviewers instead of a gate, without gating or automatic repairs: gate's model or reviewers, thinkingLevel and prompt, but no maxRounds, checks or promisedOutputs. All feedback: read_agent view reviews";
+
+/** An argument declared open, checked against its full schema as pi checks declared arguments (coercions included). */
+function checkedAgainst<T>(what: string, schema: TSchema, value: unknown): T {
+  try {
+    return validateToolArguments({ name: what, description: what, parameters: schema }, { type: "toolCall", id: what, name: what, arguments: value as Record<string, never> }) as T;
+  } catch (e) {
+    throw new Error(`INVALID: ${(e as Error).message}`);
+  }
 }
 
 /** Publish (or clear) the bottom-left badge; a click opens /agents. */
@@ -417,15 +436,14 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "spawn_agent",
       label: "Spawn subagent",
-      description:
-        "Start a subagent on a task and return immediately with its agent id, path, task-run id, generation, and workdir (it does not wait for completion; use wait_agent). Includes model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed by the worker). By default (isolation worktree) a writer edits its own git worktree of your checkout; its changes stay in workdir until you bring them over (e.g. git -C <workdir> diff). repo_path selects a committed Git top-level at or below your working directory as the source for a managed worktree writer; it never edits that source in place. workspace_path instead puts the child in a git work tree you prepared and keep. isolation none edits your working directory in place. The child sees only its task text plus the skills and context files you pass. It inherits your model unless `model` names an allowlisted one. The default 48-agent cap counts open identities, including nested agents and reviewers; close_agent frees their slots without deleting history. Optional gate requires unanimous reviewer validation (single model or panel), with deterministic checks for writers. Alternatively review runs one-shot advisory reviewers without gating or automatic repairs. Both return all feedback through read_agent view=reviews.",
+      description: `Start a subagent on a task and return at once, without waiting for it: join it with wait_agent. A worktree writer's changes stay in its workdir until you bring them over (e.g. git -C <workdir> diff). ${OPEN_AGENT_CAP}`,
       promptGuidelines: [...DELEGATION_GUIDELINES.spawn_agent],
       parameters: spawnParameters<TSchema>(Type, {
-        model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) })),
-        gate: Type.Optional(gateParameters<TSchema>(Type)),
-        review: Type.Optional(reviewParameters<TSchema>(Type)),
+        model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) }, { description: "The child's model, from the allowlist (default: yours)" })),
+        gate: Type.Optional(gateParameters<TSchema>(Type, { description: GATE_DESCRIPTION })),
+        review: Type.Optional(declaredElsewhere<TSchema>(Type, REVIEW_DESCRIPTION)),
         repo_path: Type.Optional(Type.String({
-          description: "Absolute path of a committed Git top-level equal to or beneath your working directory, compared after resolving symlinks. Governing session and worktree writers only: selects the source of a fresh managed worktree, not an in-place workspace. Cannot combine with repo_id or workspace_path",
+          description: "Worktree writers: absolute path of a committed Git top-level at or below your working directory, the source of the child's managed worktree; it is never edited in place. Not with repo_id or workspace_path",
         })),
         workspace_path: Type.Optional(Type.String({
           description: "Absolute path of a git work tree you prepared for this child (its top-level directory, with a commit), used instead of a worktree made for it; isolation worktree only, without base_commit. It stays yours: nothing creates, resets, or removes it",
@@ -436,7 +454,7 @@ export default function (pi: ExtensionAPI): void {
       renderResult: (result, options, theme, context) => renderSpawnResult(result, options, theme, context),
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const p = params as { task_name: string; message: string; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
+          const p = params as { task_name: string; message: string; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: unknown };
           return ok(await governing(ctx).supervisor.spawn(caller, {
             taskName: p.task_name,
             message: p.message,
@@ -451,7 +469,7 @@ export default function (pi: ExtensionAPI): void {
             contextFiles: parseSelection(params as Record<string, unknown>, "context_files"),
             model: p.model ?? null,
             gate: p.gate ?? null,
-            review: p.review ?? null,
+            review: p.review === undefined ? null : checkedAgainst<ReviewSpecInput>("spawn_agent review", REVIEW_SCHEMA, p.review),
           }, `tool:${toolCallId}`));
         } catch (e) {
           return failed(e);
@@ -464,22 +482,23 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "send_message",
       label: "Message subagent",
-      description: "Send a durable attributed message to a subagent. mode note persists without starting work; steer affects the running generation (rejects idle agents); task starts a new task run (queued behind unfinished work; reloads an idle agent). The governing session can reuse any ordinary open descendant, including nested agents, via mode=task. Ordinary reuse needs no new identity slot; close_agent instead permanently closes a subtree and releases its open-agent slots. Optional model explicitly switches a settled non-gated agent before its task, subject to the root allowlist and current checkpoint (rejects busy/queued/closed targets). Optional gate gives a settled writer in a Git workspace a fresh gated run with the same model and conversation; the new panel needs open reviewer slots. Gate cannot be combined with a main model override or used for a busy or queued agent. Root model changes never update retained children automatically. reply_to answers a child's question (see openQuestion in list_agents or messages in wait_agent).",
+      description: "Send a durable attributed message to a subagent. mode note persists without starting work; steer reaches the running generation; task starts a new task run, queued behind unfinished work. A task can reuse any ordinary open descendant, including nested agents, and takes no new agent slot.",
       promptGuidelines: [...DELEGATION_GUIDELINES.send_message],
       parameters: Type.Object({
         target: Type.String({ description: "Agent id" }),
         message: Type.String(),
-        mode: Type.Union([Type.Literal("note"), Type.Literal("steer"), Type.Literal("task")]),
+        mode: Type.String({ enum: [...MESSAGE_MODES] }),
         request_reply: Type.Optional(Type.Boolean()),
-        reply_to: Type.Optional(Type.String({ description: "Question message id being answered" })),
-        gate: Type.Optional(gateParameters<TSchema>(Type)),
-        model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) }, { description: "Explicit model for safe settled task reuse; requires root allowedModels approval" })),
+        reply_to: Type.Optional(Type.String({ description: "Id of the child's question this message answers (openQuestion in list_agents, messages in wait_agent)" })),
+        gate: Type.Optional(declaredElsewhere<TSchema>(Type, "mode task only, not with model: a fresh gated run for a settled writer in a Git workspace, with its model and conversation; the fields of spawn_agent's gate. The reviewer panel needs open agent slots")),
+        model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) }, { description: MODEL_SWITCH })),
       }),
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
-          const p = params as { target: string; message: string; mode: "note" | "steer" | "task"; request_reply?: boolean; reply_to?: string; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput };
-          return ok(await governing(ctx).supervisor.sendMessage(caller, p.target, p.mode, p.message, { requestReply: p.request_reply, replyTo: p.reply_to, model: p.model, gate: p.gate }, `tool:${toolCallId}`));
+          const p = params as { target: string; message: string; mode: "note" | "steer" | "task"; request_reply?: boolean; reply_to?: string; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: unknown };
+          const gate = p.gate === undefined ? undefined : checkedAgainst<GateSpecInput>("send_message gate", GATE_SCHEMA, p.gate);
+          return ok(await governing(ctx).supervisor.sendMessage(caller, p.target, p.mode, p.message, { requestReply: p.request_reply, replyTo: p.reply_to, model: p.model, gate }, `tool:${toolCallId}`));
         } catch (e) {
           return failed(e);
         }
@@ -491,7 +510,7 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "list_agents",
       label: "List subagents",
-      description: "Return the subagent tree (agents: id, path, profile, model, requestedThinkingLevel, effective thinkingLevel (unresolved until confirmed), the external tools (MCP etc) it may call, observed state, pending intent, current task-run id, generation, outcome, usage, and any open question a child asked you) and capacity: runnable/resident/open use against the configured limits (maxRunnable, maxResidentWorkers, maxOpenAgents), shared by the whole tree.",
+      description: `List the subagent tree: each agent's state, model, workdir, usage, the external tools (MCP etc) it may call and any open question it asked you; and the capacity in use against the limits, which the whole tree shares. ${THINKING_LEVEL_NOTE}`,
       parameters: Type.Object({}),
       async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
         try {
@@ -507,7 +526,7 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "read_agent",
       label: "Read subagent",
-      description: "Read a subagent's status, task result, reviewer feedback (view=reviews after settlement), or bounded events. Status includes model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed). Results keep the main deliverable separate; reviews concatenates every review and error in panel order across all rounds. result/reviews use task_run_id for an earlier run and offset/length for paging; continue from nextOffset until null to receive all text. result.reviewCount says how many reviews are available.",
+      description: READ_DESCRIPTION,
       parameters: readParameters<TSchema>(Type),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         try {
@@ -529,7 +548,7 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "wait_agent",
       label: "Wait for subagents",
-      description: "Wait for durable events after a cursor; returns a bounded event batch, messages addressed to you (with text), and a new cursor to pass next time. condition activity, any_settled, or all_settled; targets capture exact task-run ids (taskRunId null = the agent's current run; no targets = all unfinished runs). A child's question ends a settlement wait early with reason needs_response. New user input or Escape cancels the wait (children keep running).",
+      description: "Wait for subagent events after a cursor; returns a bounded batch, the messages addressed to you with their text, and the cursor to pass next time. A child's question ends a settlement wait early with reason needs_response. New user input or Escape cancels the wait; the children keep running.",
       parameters: waitParameters<TSchema>(Type),
       executionMode: "sequential",
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -572,7 +591,7 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "close_agent",
       label: "Close subagent",
-      description: "Permanently close any subordinate subtree, including nested agents, and its managed reviewers after interruption/cleanup. The governing session may target any descendant. Each closed identity releases one open-agent admission slot (default cap 32); repeated closes do not release extra slots. Closed identities cannot resume. Sessions, results, dirty worktrees, and cumulative usage are preserved; closing does not resolve uncertain external effects or delete retained files.",
+      description: `Permanently close an agent with its subtree and their managed reviewers, interrupting active work first. The governing session may target any descendant, nested agents included. ${CLOSED_AGENT}`,
       parameters: Type.Object({ target: Type.String() }),
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
@@ -592,15 +611,15 @@ export default function (pi: ExtensionAPI): void {
     defineTool({
       name: "manage_gate",
       label: "Manage validation gate",
-      description: "Governor-only controls for gated tasks: resume_review (interrupted review, same run and counters; needs review_id), retry_review (terminal run: linked new run reviewing the same candidate; needs candidate_id; gate replaces the run's own specification when given), bypass (explicit acceptance without validation, recorded as gate_bypassed, never approval; needs candidate_id and reason), set_limits (agreement cap within root authority; max_rounds).",
+      description: "Control a gated task run. resume_review: continue an interrupted review in the same run, with its counters. retry_review: for a run that ended, a linked new run reviews the same candidate. bypass: accept a candidate without validation; recorded as gate_bypassed, never as approval. set_limits: change the cap of review rounds, within root authority.",
       parameters: Type.Object({
         target: Type.String({ description: "Task-run id the action applies to" }),
-        action: Type.Union([Type.Literal("resume_review"), Type.Literal("retry_review"), Type.Literal("bypass"), Type.Literal("set_limits")]),
-        review_id: Type.Optional(Type.String()),
-        candidate_id: Type.Optional(Type.String()),
-        reason: Type.Optional(Type.String()),
-        max_rounds: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()])),
-        gate: Type.Optional(gateParameters<TSchema>(Type)),
+        action: Type.String({ enum: ["resume_review", "retry_review", "bypass", "set_limits"] }),
+        review_id: Type.Optional(Type.String({ description: "resume_review (required)" })),
+        candidate_id: Type.Optional(Type.String({ description: "retry_review, bypass (required)" })),
+        reason: Type.Optional(Type.String({ description: "bypass (required)" })),
+        max_rounds: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()], { description: "set_limits (required); null: unlimited if policy allows" })),
+        gate: Type.Optional(declaredElsewhere<TSchema>(Type, "retry_review: replaces the run's own gate; the fields of spawn_agent's gate")),
       }),
       executionMode: "sequential",
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
@@ -608,7 +627,7 @@ export default function (pi: ExtensionAPI): void {
           const p = params as {
             target: string; action: "resume_review" | "retry_review" | "bypass" | "set_limits";
             review_id?: string; candidate_id?: string; reason?: string; max_rounds?: number | null;
-            gate?: GateSpecInput;
+            gate?: unknown;
           };
           const supervisor = governing(ctx).supervisor;
           const commandId = `tool:${toolCallId}`;
@@ -618,7 +637,8 @@ export default function (pi: ExtensionAPI): void {
           };
           if (p.action === "resume_review") return ok(await supervisor.manageGate(caller, { kind: "resume_review", taskRunId: p.target, reviewId: need(p.review_id, "review_id") }, commandId));
           if (p.action === "retry_review") {
-            return ok(await supervisor.manageGate(caller, { kind: "retry_review", taskRunId: p.target, candidateId: need(p.candidate_id, "candidate_id"), gate: p.gate ?? null }, commandId));
+            const gate = p.gate === undefined ? null : checkedAgainst<GateSpecInput>("manage_gate gate", GATE_SCHEMA, p.gate);
+            return ok(await supervisor.manageGate(caller, { kind: "retry_review", taskRunId: p.target, candidateId: need(p.candidate_id, "candidate_id"), gate }, commandId));
           }
           if (p.action === "bypass") return ok(await supervisor.manageGate(caller, { kind: "bypass", taskRunId: p.target, candidateId: need(p.candidate_id, "candidate_id"), reason: need(p.reason, "reason") }, commandId));
           if (p.max_rounds === undefined) throw new Error("INVALID: set_limits requires max_rounds (a positive integer or null)");
