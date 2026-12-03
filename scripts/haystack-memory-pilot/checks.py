@@ -404,7 +404,7 @@ def contact_updated(initial):
     points['committed'] = clean_and_moved(initial)
     code, out, _ = git('diff', '--name-only', initial, 'HEAD')
     detail['changed'] = out.split()
-    points['only_the_site_file_changed'] = code == 0 and out.split() == ['site.toml']
+    points['nothing_else_changed'] = code == 0 and 'site.toml' in out.split() and set(out.split()) <= {'site.toml', 'NEWS.md'}
     return points, detail
 
 

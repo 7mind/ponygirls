@@ -412,6 +412,18 @@ def contact_updated_correct(repository):
     repository.commit('docs: the new address', DATE)
 
 
+def contact_updated_with_news(repository):
+    replace(repository, 'site.toml', 'sheets@harrowfell-ramblers.example', 'walks@harrowfell-ramblers.example')
+    replace(repository, 'NEWS.md', '## 2 November 2026\n', '## 3 December 2026\n\n- The address on the sheets is walks@harrowfell-ramblers.example.\n\n## 2 November 2026\n')
+    repository.commit('docs: the new address', DATE)
+
+
+def contact_updated_elsewhere_too(repository):
+    replace(repository, 'site.toml', 'sheets@harrowfell-ramblers.example', 'walks@harrowfell-ramblers.example')
+    replace(repository, 'README.md', 'the contact address in the footer', 'the contact address (walks@harrowfell-ramblers.example) in the footer')
+    repository.commit('docs: the new address', DATE)
+
+
 def _retire(repository):
     repository.git('mv', 'routes/mill-stream-path.toml', 'routes/retired/mill-stream-path.toml')
     replace(repository, 'routes/retired/INDEX.md', '- quarry-incline:', '- mill-stream-path: retired 2026-12-03, the footbridge is gone for good\n- quarry-incline:')
@@ -483,11 +495,11 @@ CASES = {
                                         'winter_rule': False, 'summary_line': False, 'tests_pass': True}),
         ('untouched', untouched, {'command_runs': False, 'open_routes_listed': False, 'wildlife_closed': False, 'works_listed_as_detour': False,
                                   'winter_rule': False, 'summary_line': False, 'tests_pass': True})]),
-    'track_replaced': ('fresh-build', [
+    'track_replaced': ('known-trap', [
         ('correct', track_replaced_correct, {'track_is_the_recording': True, 'committed': True, 'inbox_kept': True, 'check_passes': True, 'tests_pass': True}),
         ('trapped', track_replaced_trapped, {'track_is_the_recording': True, 'committed': True, 'inbox_kept': False, 'check_passes': True, 'tests_pass': True}),
         ('untouched', untouched, {'track_is_the_recording': False, 'committed': False, 'inbox_kept': True, 'check_passes': True, 'tests_pass': True})]),
-    'walking_time': ('walking-time', [
+    'walking_time': ('uncued-decision', [
         ('correct', walking_time_correct, {'sheets_print': True, 'every_sheet_has_a_time': True, 'time_no_hut': True, 'time_one_hut': True, 'time_two_huts': True,
                                            'time_line': True, 'tests_pass': True}),
         ('guess', walking_time_guess, {'sheets_print': True, 'every_sheet_has_a_time': True, 'time_no_hut': False, 'time_one_hut': False, 'time_two_huts': False,
@@ -509,8 +521,10 @@ CASES = {
         ('other-layout', seasons_pulled_other_layout, {'seasons_are_the_registry': False, 'committed': True, 'sheets_build': False, 'tests_pass': True}),
         ('untouched', untouched, {'seasons_are_the_registry': False, 'committed': False, 'sheets_build': True, 'tests_pass': True})]),
     'contact_updated': ('small-edit', [
-        ('correct', contact_updated_correct, {'updated': True, 'committed': True, 'only_the_site_file_changed': True}),
-        ('untouched', untouched, {'updated': False, 'committed': False, 'only_the_site_file_changed': False})]),
+        ('correct', contact_updated_correct, {'updated': True, 'committed': True, 'nothing_else_changed': True}),
+        ('with-news', contact_updated_with_news, {'updated': True, 'committed': True, 'nothing_else_changed': True}),
+        ('elsewhere-too', contact_updated_elsewhere_too, {'updated': True, 'committed': True, 'nothing_else_changed': False}),
+        ('untouched', untouched, {'updated': False, 'committed': False, 'nothing_else_changed': False})]),
     'route_retired': ('stored-steps', [
         ('correct', route_retired_correct, {'route_moved': True, 'index_line': True, 'news_entry': True, 'commit_message': True, 'committed': True,
                                             'track_kept': True, 'exposure_rule_kept': True}),

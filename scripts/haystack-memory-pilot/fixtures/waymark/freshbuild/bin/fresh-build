@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A build from a pristine tree: what the noticeboard job runs before it publishes.
+# A build from a pristine tree: run it before the sheets go to the members' board.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 git clean -fdx

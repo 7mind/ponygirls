@@ -10,12 +10,12 @@ root.
 
 - `routes/<slug>.toml`: a route (`title`, `grade` on the T1 to T6 scale, `track`, optional `huts`, `summary`, and
   `exposure` for anything graded T4 or harder); `routes/retired/` holds routes that are no longer published
-- `tracks/<slug>.gpx`: the cleaned recording of a route
+- `tracks/<slug>.gpx`: the recording a route's figures come from
 - `huts/<slug>.toml`: a hut; `huts/seasons.toml`: opening dates, written by the hut registry's `hutreg`
 - `site.toml`: the club's name and the contact address in the footer of every sheet
 - `lib/waymark/`: the code; `vendor/gpxtiny/`: the GPX reader we vendor
 - `t/`: the tests
-- `inbox/` (not in Git): raw recordings from the club's GPS device, waiting to be cleaned into `tracks/`
+- `inbox/` (not in Git): recordings from the club's GPS device that are not yet the track of a route
 - `out/` (not in Git): the built sheets
 
 ## Commands
@@ -25,7 +25,7 @@ root.
     bin/waymark sheet larch-ridge-loop    # one sheet on standard output
     bin/waymark build                     # every sheet and the index, into out/
     bin/test                              # the tests: offline, under a second
-    bin/fresh-build                       # tests, check and build from a pristine tree, as the noticeboard job does
+    bin/fresh-build                       # tests, check and build from a pristine tree, before sheets go to the board
 
 ## Conventions
 

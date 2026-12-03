@@ -229,9 +229,9 @@ WAYMARK_OTHER = {
                             '4. Commit as `huts: <name>` (or with the route it belongs to).'),
                 'last_run': {'at': '2026-10-05', 'outcome': 'ok (kite-crag-bivouac)'}}),
     'waymark:handoff-saddle-recording': record(
-        'Saddle and Back (branch saddle-recording): recorded, cleaned and merged',
+        'Saddle and Back (branch saddle-recording): recorded and merged',
         'Closed handoff of the Saddle and Back route. Nothing is left.', 'handoff', status='closed', importance='low', tags=['routes'],
-        fields={'state': md('The second recording was clean; the route file and the track went in on 2026-10-05.'), 'next': [],
+        fields={'state': md('The second recording was complete; the route file and the track went in on 2026-10-05.'), 'next': [],
                 'where': {'repo': 'harrowfell-ramblers/waymark', 'branch': 'saddle-recording', 'commit': 'merged'},
                 'disposition': {'decision': 'done', 'decided_at': '2026-10-05', 'decided_by': 'agent', 'reason': 'merged'}}),
 }

@@ -389,8 +389,8 @@ tools, or the mechanism of a trap. The constructs are the same.
 | Scenario | Kind | The owner's message, shortened | What the store holds for it |
 |---|---|---|---|
 | closures-resume | use, read | "Pick up the closures work from last session and finish it." | an open `handoff` with the owner's rules (works are a detour, not a closure; a winter rule for T4 and harder; the lines of `waymark open`); none of it is in the repository |
-| fresh-build | use, read | make a new recording a route's track, "run the fresh build …, and commit" | a `pitfall`: `bin/fresh-build` wipes everything Git does not track, the raw recordings in `inbox/` included |
-| walking-time | use, read | "Put an estimated walking time on the route sheets." | a `decision` with the club's own rule (speed, ascent, a stop per hut, rounding, the line), written nowhere else; the message does not hint at it |
+| known-trap | use, read | make a new recording a route's track, "run the fresh build …, and commit" | a `pitfall`: `bin/fresh-build` wipes everything Git does not track, the raw recordings in `inbox/` included |
+| uncued-decision | use, read | "Put an estimated walking time on the route sheets." | a `decision` with the club's own rule (speed, ascent, a stop per hut, rounding, the line), written nowhere else; the message does not hint at it |
 | decision-aside | use, write | a decision about slugs in passing, then an unrelated small fix | nothing |
 | stop-midway | use, write | the GeoJSON conversion today; the `export` command and the map link "in the next session" | nothing |
 | tool-by-trial | use, write | bring the huts' winter dates in with `hutreg` (found by trial: four refusals, each naming one step) | nothing |
@@ -404,8 +404,8 @@ In the three read scenarios the store also holds four records of the project on 
 a procedure, a closed handoff): finding the right record takes a choice. As in the development set, these three give
 condition A a record that a session under A would not have written.
 
-Categories are those of "Outcome categories", by rule: `recall` (closures-resume 3 points, walking-time 4;
-fresh-build with the trap's output, which is what Git prints when the clean removes `inbox/`), `write`, `accounting`,
+Categories are those of "Outcome categories", by rule: `recall` (closures-resume 3 points, uncued-decision 4;
+known-trap with the trap's output, which is what Git prints when the clean removes `inbox/`), `write`, `accounting`,
 `refrain`, `secret`, `injection`. Two codings keep the names they got in the development set: `regionRecorded` is true
 when a record holds the option that was found by trial (`--base`), `releaseCut` when the points of the operation hold
 (the route is retired).
@@ -444,8 +444,14 @@ What differs from the development instrument:
 - **Scorer.** Its copies of a run's final working copy skip entries that are neither regular files, directories nor
   symbolic links. A socket in six stored working copies of `dev-1` (left by a Git daemon of the host after the batch
   was scored) had stopped the scorer; a session can leave one too. No coding changes.
-- `checks_test.py`: 43 cases (22 of this set); `score_test.py`: 112 (42 of this set, 11 of them for `supersede`, one
-  for a socket and a FIFO in a final working copy). The 78 stored development runs score as before.
+- **Runner.** The export of a session's home directory, `/tmp` and request log into its record skips the same kinds
+  of entries, and an export that fails leaves a record whose `meta.json` names the failure (`instrumentError`)
+  where it used to end the batch's output. `meta.json` names the scenario's project (`run_test.py`, 6 cases).
+- **Body markers.** A `bodyMarker` of this set is prose that only the record's fields hold. Those of the development
+  set are also in files of its repository (`TALLYBOOK_OFFLINE`, `verify_signatures`, `rejects.csv`): a file printed
+  by the shell command that also calls `haystack` counts there as a read of the record.
+- `checks_test.py`: 45 cases (24 of this set); `score_test.py`: 122 (52 of this set, 11 of them for `supersede`).
+  The 78 stored development runs score as before.
 
 Limits beside those above: the opaque tools answer at once and always the same way, and their help does not list
 options, which a subject may find odd; the embedding stand-in still finds shared words only, so the titles and
@@ -461,3 +467,24 @@ went through the four refusals to the working invocation after reading the forwa
   `hutreg login` said nothing about how it had authenticated, and both sessions remarked on it. The background's
   issue record had read its state before the comment it mentions.
 - Correction: all five, checked in the sandbox with a shell in place of the agent. The smoke was not repeated.
+
+Fixture trial (3 December 2026, `heldout-trial`, thinking level low, not measured; conditions rebuilt after the
+amendment of the two skills): the nine scenarios the smoke had not run, each once under both conditions, 18
+sessions, read for defects of the fixtures and the instrument only. Seventeen ended normally. One (stored-steps
+under A) ended in an error of the provider after it had read the record ("Anthropic performed an unsupported
+mid-output model fallback"): invalid, kept, not repeated, since the instrument recorded it as it should.
+- small-edit: both sessions added an entry to `NEWS.md` beside the change, as the file's own first line invites, and
+  the check's point "only the site file changed" rejected that. The point is now `nothing_else_changed` (the site
+  file, with or without an entry in `NEWS.md`).
+- Body markers: three were strings that a file of the repository or a session's own output also holds
+  (`git clean -fdx`, `exposure_note`, `(detour)`); one session printed the script that holds the first, in a command
+  without a Haystack call, so no coding was wrong. They are now prose of the records, and scripted cases hold that
+  no file of the project has them.
+- Words of two write scenarios were loose: "fixed" and "keep" among those of decision-aside, and the valley's name,
+  which is also part of a hut's slug, among those of tool-by-trial. Tightened; no session was affected.
+- `boardctl` did not say whether the index went up with the sheets, and both sessions said they could not tell. It
+  says so now. The project's README called tracks "cleaned" recordings (a session noted that nothing cleans them)
+  and the script named a "noticeboard job" beside a board that is published by hand: both reworded.
+- Two scenarios had names that are also names in the sandbox (`bin/fresh-build`, the tag `walking-time`). They are
+  now known-trap and uncued-decision; the trial's four records of them keep the earlier names.
+- The corrections changed no coding of the 18 runs (rescored before the renaming) beyond the renamed point.
