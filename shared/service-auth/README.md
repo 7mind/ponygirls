@@ -331,7 +331,7 @@ an operation does not have it, and one that should must pass the call on. Every 
 | `AccountStore.endSession(users, session)` | a sign-out by the credential under the session's pin alone: it pins, judges and removes. A bearer's credential is `forbidden`, a session that is not live `unauthorized`. It neither takes the owner's exclusion nor waits for a unit that holds it | the row lock and the `DELETE` | as `pin` | as `pin` |
 | `AccountReads.live(users, credential)` | whether the credential is live, judged by its kind: one read of the one row, and the owner's fingerprint where the rules ask it | | | |
 | `AccountReads.grant` (by the secret, by the credential) | a bearer's credential with its token's scopes, in their order, and whether configuration manages it (`AccountGrant`): the row `bearer` reads, and no further read | | | |
-| `AccountStore.install(imperative, declared, users, managed)` | `installDeclared`, with the tokens that configuration manages (`None`: the service manages none in the store, and no token is read or written for it) and, under `AccountInstallation.Sweeping`, whether the imperative accounts are on | | | |
+| `AccountStore.install(imperativeAccountsOn, declared, users, managed)` | `installDeclared`, with the tokens that configuration manages (`None`: the service manages none in the store, and no token is read or written for it) and `imperativeAccountsOn`, whether imperative accounts are on: under `AccountInstallation.Sweeping` the merged directory holds the active imperative accounts exactly then. It is the switch, a `Boolean`, and not the accounts' settings (`ImperativeSettings`): an installation reads no key | | | |
 | `AccountStore.sessions(directory)` | the library's own sessions of the unit, as an object to pass calls on to; also the library's part of the identity history | `SharedAccountSessions` | the rows' | the rows' |
 | `AccountStore.imperativeOver(...)` | the imperative core over the sessions and the history a service gives | `ImperativeAccountSql.accounts` | | |
 
@@ -361,7 +361,10 @@ So a session is ended only under its owner's exclusion. Not covered, and the ser
 installing unit writes: a session that a unit of another owner makes after the first reading for an owner the
 installing process does not have of standing. An installation that is not given whether the accounts are on
 (`installDeclared`, `AccountSql.reconcile`, `DeclaredInstallation.Reconciled`) is refused `config` under this rule;
-the storages' `checked` installations are given it by the snapshot.
+the storages' `checked` installations are given it by the snapshot (`imperative.isDefined`). What `install` and
+`AccountSql.install` are given is that switch itself (`imperativeAccountsOn`), which is all the merged directory asks
+of the imperative accounts' settings: the settings hold the vault of the second factors, which exists only once its
+key file is read, and an installation is made without it (a command that only migrates, the first phase of a start).
 
 **A session's end is told by the unit that removed it, and by no other.** Every removal of a session asks the store
 whether it removed a row (`AccountRepository.deleteSession`), and tells `sessionEnded` only then. It matters on

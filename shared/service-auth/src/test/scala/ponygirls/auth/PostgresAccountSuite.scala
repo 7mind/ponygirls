@@ -281,7 +281,7 @@ final class PostgresAccountSuite extends AccountContract {
         val point = c.setSavepoint()
         val before = sent(ImperativeAccountSql.installDeclared(traced, declared)(AccountSql.reconcile(traced, installing)))
         c.rollback(point)
-        assertEquals(sent(AccountSql.install(traced, None, declared, installing, None)), before)
+        assertEquals(sent(AccountSql.install(traced, imperativeAccountsOn = false, declared, installing, None)), before)
         c.rollback(point)
         assert(before.size >= 3, before)
       }
