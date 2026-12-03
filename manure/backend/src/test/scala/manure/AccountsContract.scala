@@ -349,5 +349,62 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite with ponygir
     yield ()
   }}
 
+  test("an issued token's credential is judged by its owner, its id and its digest against the directory presented with it: another owner under its digest is not live, a changed password file refuses it before any reconciliation, and the reconciliation keeps it") { run { f =>
+    val accounts = new Accounts(f.metadata,f.auth)
+    val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
+    /** What the store answers for the directory as the files now give it, without reconciling it. */
+    def judged(owner: String,id: String,secret: String): IO[Boolean] =
+      f.metadata.transaction(tx => tx.accounts.live(f.auth.accountUsers,owner,id,SecretCodec.sha256(secret)))
+    for
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+      issued <- accounts.issue(session.secret,"judged by its digest",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
+      original <- IO.blocking(Files.readString(file))
+      before <- judged(session.credential.userId,issued.token.id,issued.secret)
+      other <- judged("loginonly",issued.token.id,issued.secret)
+      _ <- IO.blocking(Files.writeString(file,Password.hash("replacement-password".toCharArray)+"\n"))
+      changed <- judged(session.credential.userId,issued.token.id,issued.secret)
+      token <- accounts.bearer(issued.secret)
+      reconciled <- judged(session.credential.userId,issued.token.id,issued.secret)
+      _ <- IO.blocking(Files.writeString(file,original))
+      _ <- IO {
+        assert(token.nonEmpty)
+        assertEquals((before,other,changed,reconciled),(true,false,false,true))
+      }
+    yield ()
+  }}
+
+  test("a declared sign-in reconciles the declared directory in the transaction that decides and not in the one that holds no derivation, which reads what names the hash and nothing else (owner decision Q304): a right and a wrong password alike") { run { f =>
+    /** What each metadata transaction asked of the accounts about the directory, in the order of the transactions. */
+    val asked = new java.util.concurrent.ConcurrentLinkedQueue[Vector[String]]
+    val metadata = new Metadata:
+      def transaction[A](body: MetadataTxn => A): IO[A] = f.metadata.transaction { tx =>
+        val calls = Vector.newBuilder[String]
+        val inner = tx.accounts
+        val observed = new AuthTxn:
+          export inner.{reconcile as _,directory as _,*}
+          def reconcile(users: Vector[ponygirls.auth.AccountUser]): Unit = { calls += "reconcile"; inner.reconcile(users) }
+          def directory(settings: Option[ponygirls.auth.ImperativeSettings],declared: ponygirls.auth.DeclaredDirectory): Vector[ponygirls.auth.AccountUser] =
+            calls += "directory"
+            inner.directory(settings,declared)
+        val view = new MetadataTxn:
+          export tx.{accounts as _,*}
+          val accounts: AuthTxn = observed
+        try body(view) finally asked.add(calls.result())
+      }
+    val accounts = new Accounts(metadata,f.auth)
+    def units[A](signIn: IO[A]): IO[Vector[Vector[String]]] = IO(asked.clear()) *> signIn.attempt *> IO(asked.toArray(Array.empty[Vector[String]]).toVector)
+    for
+      right <- units(SignInAdmission.run(accounts.login(_,"owner","fixture-password",None)))
+      wrong <- units(SignInAdmission.run(accounts.login(_,"owner","wrong-password",None)))
+      unknown <- units(SignInAdmission.run(accounts.login(_,"nobody","fixture-password",None)))
+      _ <- IO {
+        val twoUnits = Vector(Vector("directory"),Vector("reconcile","directory"))
+        assertEquals(right,twoUnits,"a sign-in that ends signed in")
+        assertEquals(wrong,twoUnits,"a wrong password")
+        assertEquals(unknown,twoUnits,"a login that selects nobody")
+      }
+    yield ()
+  }}
+
 final class AccountsMemorySuite extends AccountsContract(false)
 final class AccountsPostgresSuite extends AccountsContract(true)
