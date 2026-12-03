@@ -781,6 +781,12 @@ comparison's rule says. What the comparison did change here: `close_agent`
 named a default cap of 32 after the scheduler's default had moved to 48, and
 now takes the number from the scheduler.
 
+`manage_gate` is registered with the other tools and declared to the governing
+model only from the session's first gated or reviewed run on: the `spawn_agent`
+or `send_message` call that starts one declares it, and so does opening a
+session whose store holds one. Before that it has nothing to act on, and a
+session that never gates is spared its definition in every request.
+
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision
 through `submit_gate_decision`. Terminal outcomes are `passed`,

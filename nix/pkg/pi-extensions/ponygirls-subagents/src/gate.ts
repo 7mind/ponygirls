@@ -1047,6 +1047,11 @@ export class GateController {
     return this.tasks.get(taskRunId) ?? null;
   }
 
+  /** Whether the root holds a gated or reviewed run: one registered by this process, or restored from the journal. */
+  hasTasks(): boolean {
+    return this.tasks.size > 0;
+  }
+
   /**
    * Restore a gate task from the journal (recovery only). Counters,
    * candidates, findings, and terminal outcomes are preserved exactly;
