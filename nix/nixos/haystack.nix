@@ -94,10 +94,12 @@ let
   # (ExecCondition), which runs at every start, automatic ones included, and skips the start without failing the unit.
   # And the migration's unit asks the manager for the server's state before its command (store.transferCheck).
   # The way back (`revert-store`, and the same with `--target-unreachable`) has units of its own, which stand in that
-  # interlock as the migration's unit does and share its mark: the server's unit is the same with them as without
-  # them. Since the mark is shared, no two of the three run beside each other (store.transferCheck says how).
+  # interlock as the migration's unit does, each with a mark of its own; the server's unit tests the three. No two
+  # of the three run beside each other either (nix/lib/service-clickhouse-options.nix, "THE INTERLOCK", has the
+  # argument).
   serving = "haystack-serving";
-  migrating = "haystack-migrating";
+  mark = suffix: "haystack-${suffix}";
+  marks = map mark store.transferMarks;
   # What a server loads, and the password of the store that is not selected: migrate-store and revert-store read
   # both sections.
   migrationCredentials = credentials ++ storeCredentials.${if onClickhouse then store.postgresql else store.clickhouse};
@@ -113,11 +115,11 @@ let
     after = store.transferReadiness name cfg;
     wants = store.transferReadiness name cfg;
     restartIfChanged = false;
-    # Not beside the server, and not beside another of these units, whose mark is the same.
-    unitConfig.AssertPathExists = [ "!/run/${serving}" "!/run/${migrating}" ];
+    # Not beside the server, and not beside another of these units; nor beside a run by hand that holds its own mark.
+    unitConfig.AssertPathExists = map (path: "!/run/${path}") ([ serving ] ++ marks);
     serviceConfig = {
       Type = "oneshot";
-      ExecStartPre = "${store.transferCheck { inherit pkgs name; systemctl = "${config.systemd.package}/bin/systemctl"; server = "haystack.service"; unit = transferUnit; }} /run/${migrating}";
+      ExecStartPre = "${store.transferCheck { inherit pkgs name; systemctl = "${config.systemd.package}/bin/systemctl"; server = "haystack.service"; unit = transferUnit; }} /run/${mark its.mark}";
       ExecStart = server its.command its.options;
       User = "haystack";
       DynamicUser = true;
@@ -129,7 +131,7 @@ let
       PrivateTmp = true;
       CapabilityBoundingSet = "";
       LoadCredential = migrationCredentials;
-      RuntimeDirectory = migrating;
+      RuntimeDirectory = mark its.mark;
     };
   };
   # The store sections of the other services' modules, where a host has them: no key of theirs is Haystack's.
@@ -369,11 +371,12 @@ in
         } // lib.optionalAttrs cfg.migrateStore.enable {
           RuntimeDirectory = serving;
           RuntimeDirectoryPreserve = "restart";
-          ExecCondition = "${pkgs.coreutils}/bin/test ! -e /run/${migrating}";
+          ExecCondition = "${pkgs.coreutils}/bin/test " + lib.concatMapStringsSep " -a " (path: "! -e /run/${path}") marks;
         };
       } // lib.optionalAttrs cfg.migrateStore.enable {
-        # Not while the migration runs: what a server writes to PostgreSQL then is not carried.
-        unitConfig.AssertPathExists = "!/run/${migrating}";
+        # Not while the migration runs (what a server writes to PostgreSQL then is not carried), nor while the store
+        # is taken back.
+        unitConfig.AssertPathExists = map (path: "!/run/${path}") marks;
       };
 
       # `migrate-store` and `revert-store` on the same file (migrateStore.enable).
