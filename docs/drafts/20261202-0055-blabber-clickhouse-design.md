@@ -1551,3 +1551,48 @@ otherwise, this section holds.
 - **A name used twice.** Section 15 calls a fence for layout steps "X9". Since 2026-12-02 the plan's X9 is the
   engine's combined tree (the collection floor checked by every read, with the close's reading and the stage
   floor); the fence for layout steps has no slice yet and is listed in the plan under its description.
+
+## 17. What slices S2-B1-2, S2-B1-3 and S2-B5 built (added by the integrator, 2026-12-03; binding on S2-B2 to S2-B6 and S2-BM)
+
+S2-B1-2 (merge `8dc9c68c`), S2-B1-3 (`b0198c20`) and S2-B5 with its three follow-ups (`cdaf31ac`, `0bcdd29d`) are on
+the integration branch; their records are sections 9.14 to 9.16 of the record of ports and `blabber/README.md`
+("The storage on ClickHouse"). Where a section above says otherwise, this section holds.
+
+- **B9 as built (replaces the wording of 2.1 B9 and closes section 16's item).** A range over `blabber.message` is
+  read in pages of at most 256 rows and at most as many rows as one answer of the engine holds **of the heaviest
+  row the store may hold**, counted and not estimated: `MessageWeight.row` weighs the line of a row in the answer
+  of a range with every field at the heaviest value the service admits (seven bytes for each byte of a body, not
+  six; the recipients and the outlooks at the most any configuration admits, `Limits.MaxRecipients` and
+  `Limits.MaxParticipantsPerRoom`, whatever the configuration says). 233 126 bytes at a body limit of 8 KiB, where
+  a page stays 256 rows; 7 515 817 at 1 MiB, where it is 8 at the 64 MiB answer bound. Every range over the kind
+  goes through one place (`ClickHouseChatReads.page`). **A configuration whose heaviest message one answer cannot
+  hold is refused where the shape is built** (`ConfigFault`, naming the weight and the engine's bound), since such
+  a message could be stored and then read by no statement. What the weight relies on besides the row's codec, the
+  service's shapes and the server's spelling of a JSON string, is held by cases (`MessageWeightSuite`, and the
+  count against the bytes of the server's answers in `ClickHouseStorageSuite`).
+- **The page holds over starts: the store records the largest body (layout 3).** A limit lowered between two starts
+  would have counted a page from the new, smaller body while the store still held the heavy rows. The layout row is
+  `{"layout":3,"bucket":…,"bodyBytes":…}`: `migrate` writes the configured `limits.bodyBytes` with the layout of a
+  store it lays out, raises the record of a store laid out for a smaller one in the same unit, and nothing lowers
+  it; a page is counted from the larger of the record and the configured limit. **No start is refused for it**, as
+  none is on PostgreSQL. The costs, stated in the README: a limit raised once makes the pages small for good (8 rows
+  a statement at 1 MiB, also for small bodies), and `check-config`, which reaches no store, accepts the larger limit
+  without a word. A serving process keeps the page it counted while a `migrate` beside it raises the record, which
+  stays sufficient because one process serves a database (Q293) and stores no body above its own limit. Layout 1
+  (the bucket alone) is refused, as every other number: nothing was deployed on it.
+- **The shape has no defaults.** `StoreShape(bucket, participantPage, messagePage, expiryPart, maxAnswerBytes,
+  bodyBytes)`; `StoreShape.production(maxAnswerBytes, bodyBytes)` takes the engine's bound and the service's limit
+  from the caller. S2-B3 sets production's retention part (section 16's "Retention as S2-B1 left it").
+- **6.1 and 6.2 as built (S2-B5).** The configuration is 6.1's, validated by the engine's own rules for an endpoint
+  with refusals that name the member; a section that is present is validated whichever store is selected. `Main`
+  is the one place that names a store and starts on either; the stages keep their names and meanings.
+  **A store whose account layout or index layout is another build's is answered `code=config`**, as Haystack
+  answers it (integrator's ruling, S2-B5-2). `ClickHouseMainSuite` starts `Main` as a child on the store, with the
+  three starts of the item above among its cases; `PostgresMainSuite` is its PostgreSQL leg at that lane's 60 s
+  (Q297). The engine's bounds are its production values and **are not sized for Blabber**: the readers' admission
+  of 3.3 comes with S2-B2.
+- **Not for production, and what is still missing before it can be** (the README's "What is not there yet"): the
+  pull in steps and the admissions (S2-B2), search and retention at size (S2-B3), the reads in few statements and
+  the route table measured again (S2-B4), the module and the native lanes (S2-B6), and from the engine: collection
+  under the provider of Q309, the server's check of the head, group commit. There is no production store of
+  Blabber to carry over (Q311), so S2-BM is last.
