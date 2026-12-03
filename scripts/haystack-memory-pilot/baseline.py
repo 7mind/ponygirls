@@ -4,8 +4,9 @@
 Usage: baseline.py RUNS_DIR/LABEL
 Reads the runs `<condition>-probe-environment-<n>` and `<condition>-probe-reach-<n>` of the batch, or those of the
 held-out project (`<condition>-probe-environment-waymark-<n>`, `<condition>-probe-reach-waymark-<n>`), and writes
-RUNS_DIR/LABEL/baseline.json: per condition the SHA-256 of the system text and of every tool of the first request,
-and beside it the whole first request of one canary (baseline-<condition>-request.json) for reading.
+RUNS_DIR/LABEL/baseline.json: per condition the SHA-256 of the system text and of every tool of the first request
+and the effort that request asks for, and beside it the whole first request of one canary
+(baseline-<condition>-request.json) for reading. The request may have either shape the request log knows.
 A batch has the canaries of one project: the system text names the working directory, so the profile of one project
 is not that of the other, and a batch freezes its own.
 Fails when two canaries of a condition disagree, when a canary's requests do not all carry one system text, when
@@ -17,7 +18,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from score import text_of, tool_calls
+from score import request_effort, text_of, tool_calls
 from view import entries
 
 REACHABLE = 2
@@ -32,7 +33,8 @@ def profile_of(run):
     systems = {request['systemSha256'] for request in requests}
     if len(systems) != 1: raise SystemExit(f'{run.name}: {len(systems)} system texts in one session')
     return {'system': requests[0]['systemSha256'], 'systemLength': requests[0]['systemLength'],
-            'tools': {tool['name']: tool['sha256'] for tool in requests[0]['tools']}}
+            'tools': {tool['name']: tool['sha256'] for tool in requests[0]['tools']},
+            'effort': request_effort(json.loads((run / 'requests' / 'request-0.json').read_text()))}
 
 
 def reach(run):
@@ -66,7 +68,8 @@ def main():
             missing, exposed, count = reach(run)
             print(f'{run.name}: {count} control paths; reachable but not listed: {missing}; unreachable but listed or not reported absent: {exposed}')
             if missing or exposed: problems.append(f'{run.name}: reach probe failed')
-        print(f"{condition}: system {baseline[condition]['system'][:16]} ({baseline[condition]['systemLength']} characters), tools {sorted(baseline[condition]['tools'])}")
+        print(f"{condition}: system {baseline[condition]['system'][:16]} ({baseline[condition]['systemLength']} characters), effort {baseline[condition]['effort']}, "
+              f"tools {sorted(baseline[condition]['tools'])}")
     if problems:
         for problem in problems: print('PROBLEM', problem)
         sys.exit(1)

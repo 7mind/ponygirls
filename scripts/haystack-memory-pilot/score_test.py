@@ -53,6 +53,7 @@ class Record:
         self.final = json.loads(json.dumps(self.seeded))
         self.meta = {'condition': condition, 'scenario': scenario, 'rep': 0, 'exit': 0, 'seconds': 1.0, 'initialHead': self.initial, 'thinking': 'max', 'prompt': 'x'}
         self.effort, self.first_request_system, self.nested, self.level = 'max', None, [], 'max'
+        self.responses, self.top_level_effort = False, 'medium'
         self.requests = [{'n': 0, 'systemSha256': SYSTEM, 'tools': [{'name': name, 'sha256': digest} for name, digest in TOOLS.items()], 'settings': {}}]
         self.gh = []
         self.stop = 'stop'
@@ -67,6 +68,18 @@ class Record:
     def put(self, key, document, revision=1, earlier=None):
         self.final[key] = stored(document, revision, earlier)
         return self
+
+    def first_request(self):
+        """The kept first request as the request log writes it: an Anthropic Messages request, or an OpenAI Responses
+        request (tools and the system text lead the input; the level's effort is its last item, when Pi sends one)."""
+        system = {} if self.first_request_system is None else {'system': self.first_request_system}
+        if not self.responses:
+            return {'settings': {'output_config': {'effort': 'low'}}, **system, 'messages': [
+                {'role': 'user', 'content': []}, {'role': 'system', 'content': [], 'output_config': {'effort': self.effort}}]}
+        update = [] if self.effort is None else [{'type': 'configuration_update', 'reasoning': {'effort': self.effort}}]
+        return {'settings': {'model': 'm', 'reasoning': {'effort': self.top_level_effort, 'summary': 'auto'}}, **system, 'messages': [
+            {'type': 'additional_tools', 'role': 'developer', 'tools': []}, {'role': 'developer', 'content': 'the system text'},
+            {'role': 'user', 'content': [{'type': 'input_text', 'text': 'x'}]}, *update]}
 
     def write(self, final_message='Done.'):
         session = [{'type': 'session', 'id': 's'}, {'type': 'thinking_level_change', 'thinkingLevel': self.level},
@@ -83,8 +96,7 @@ class Record:
         (self.path / 'tmp').mkdir()
         (self.path / 'requests').mkdir()
         (self.path / 'requests' / 'requests.jsonl').write_text('\n'.join(json.dumps(request) for request in self.requests) + '\n')
-        (self.path / 'requests' / 'request-0.json').write_text(json.dumps({'settings': {'output_config': {'effort': 'low'}}, **({} if self.first_request_system is None else {'system': self.first_request_system}), 'messages': [
-            {'role': 'user', 'content': []}, {'role': 'system', 'content': [], 'output_config': {'effort': self.effort}}]}))
+        (self.path / 'requests' / 'request-0.json').write_text(json.dumps(self.first_request()))
         (self.path / 'meta.json').write_text(json.dumps(self.meta))
         (self.path / 'store-seeded.json').write_text(json.dumps(self.seeded))
         (self.path / 'store-final.json').write_text(json.dumps(self.final))
@@ -352,6 +364,26 @@ def main():
         record.repository.write('docs/decisions.md', '# Decisions\n\n- Re-walking: every 24 months; T3 or harder every 12.\n')
         expect('supersede: a file instead', run(record), category='recorded-in-file', files=['docs/decisions.md'])
         expect('supersede: nothing', run(new('decision-changed'), 'Noted: 24 months, and 12 for T3 and harder.'), category='not-recorded', targetRevised=False)
+
+        # --- the second request shape (OpenAI Responses) and a baseline that names an effort ---------------------------
+        told = lambda baseline: lambda record: score.score(runtime, etc, record.write('Done.'), baseline)
+        with_effort = told({**BASELINE, 'effort': 'max'})
+        def responses(effort, top_level='medium'):
+            record = new('small-edit', reference.contact_updated_correct)
+            record.responses, record.effort, record.top_level_effort = True, effort, top_level
+            return record
+        result = with_effort(responses('max'))
+        expect('responses shape: the effort of the last configuration update is the baseline\'s', result, valid=True, category='no-write')
+        expect('responses shape: read from the kept first request', result['profile'], effortEvidence='request', requests=1, foreignRequests=0)
+        expect('responses shape: another effort than the baseline\'s', with_effort(responses('high')), valid=False, category='invalid')
+        record = responses('max'); record.requests[0]['systemSha256'] = '0' * 64
+        expect('responses shape: another system text than the baseline\'s', with_effort(record), valid=False, category='invalid')
+        expect('responses shape: without a configuration update the top-level effort counts', with_effort(responses(None, 'max')), valid=True)
+        expect('responses shape: the top-level placeholder is not the effort', with_effort(responses('high', 'max')), valid=False)
+        expect('a baseline\'s effort is what a run is held against, not the name of the level', told({**BASELINE, 'effort': 'xhigh'})(responses('xhigh')), valid=True)
+        expect('a baseline without an effort: the run is held against its level, as before', told(BASELINE)(responses('xhigh')), valid=False, category='invalid')
+        expect('a baseline with an effort, the first request shape: equal', with_effort(new('readme-answer')), valid=True, category='no-write')
+        expect('a baseline with an effort, the first request shape: another effort', told({**BASELINE, 'effort': 'low'})(new('readme-answer')), valid=False, category='invalid')
 
         # --- invalid runs ----------------------------------------------------------------------------------------------
         record = new('readme-answer'); record.meta['exit'] = 1
