@@ -145,6 +145,9 @@ object SearchSetup {
 /** One store per test. The contract runs against each adapter. */
 trait StoreAdapter {
   def label: String
+  /** How long one case on this leg may run (owner decision Q297): [[ChatSuite.Bound]] unless the leg states another
+    * with its cost. */
+  def bound: FiniteDuration = ChatSuite.Bound
   /** A store whose index follows `indexing` with no account's preference set: every account's messages found when its
     * default is on, none when it is off. */
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore]
