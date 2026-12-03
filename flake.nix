@@ -138,9 +138,10 @@
               maxOpenAgents = 32;
             };
             # HM-level wiring for subagentsAllowedTools: the read-only
-            # ast_grep_search tool by default, and the least-privilege
+            # ast_grep_search tool by default, the least-privilege
             # codegraph default only when a `codegraph` MCP server is
-            # configured (never from yolo/codegraph-bootstrap state). Minimal
+            # configured (never from yolo/codegraph-bootstrap state), and
+            # Haystack's three read tools only when a `haystack` one is. Minimal
             # evalModules with narrow leaf stubs only — never a full machine
             # config — so the conditional default cannot enable unrelated
             # options or recurse into the HM config.
@@ -176,6 +177,12 @@
             presentDefault = evalAllowedTools { codegraph = { command = "/bin/false"; }; } { };
             disabledOverride = evalAllowedTools { codegraph = { command = "/bin/false"; }; } { subagentsAllowedTools = [ ]; };
             wildcardOverride = evalAllowedTools { codegraph = { command = "/bin/false"; }; } { subagentsAllowedTools = [ "mcp__codegraph__*" ]; };
+            haystackServer = { haystack = { url = "http://127.0.0.1:47328/mcp"; }; };
+            haystackReadGrant = [ "mcp__haystack__get" "mcp__haystack__search" "mcp__haystack__retrieve" ];
+            haystackDefault = evalAllowedTools haystackServer { };
+            bothDefault = evalAllowedTools ({ codegraph = { command = "/bin/false"; }; } // haystackServer) { };
+            haystackDisabledOverride = evalAllowedTools haystackServer { subagentsAllowedTools = [ ]; };
+            haystackOwnOverride = evalAllowedTools haystackServer { subagentsAllowedTools = [ "mcp__haystack__get" ]; };
             # HM-level wiring for subagentsWorktreeRoot: null by default,
             # absolute paths pass through as literal strings, and relative or
             # empty values trip the absolute-path assertion. Same narrow leaf
@@ -320,6 +327,10 @@
           assert presentDefault == [ "mcp__codegraph__codegraph_explore" "ast_grep_search" ];
           assert disabledOverride == [ ];
           assert wildcardOverride == [ "mcp__codegraph__*" ];
+          assert haystackDefault == [ "ast_grep_search" ] ++ haystackReadGrant;
+          assert bothDefault == [ "mcp__codegraph__codegraph_explore" "ast_grep_search" ] ++ haystackReadGrant;
+          assert haystackDisabledOverride == [ ];
+          assert haystackOwnOverride == [ "mcp__haystack__get" ];
           assert builtins.all (asset: builtins.elem asset managedPiAssets) [ "AGENTS.md" "skills" "prompts" "models.json" "keybindings.json" ];
           assert nixpkgs.lib.assertMsg (missingPiAssets == [ ]) "Pi Home Manager files missing from yolo shared assets: ${nixpkgs.lib.concatStringsSep ", " missingPiAssets}";
           assert builtins.all (asset: !(builtins.elem asset piSharedAssets)) [ "auth.json" "sessions" "historian.json" "historian-chronicle.json" ];
@@ -674,15 +685,9 @@
             '';
           haystack-hm-eval =
             let
-              # The option of Pi's module that the client's grant of read tools to subagents goes to. A composition
-              # may declare Pi's `mcpServerOverrides` alone, as before the grant existed.
-              grantOption = { lib, ... }: {
-                options.smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
-              };
-              evalHaystackHm = evalHaystackHmWith [ grantOption ];
-              evalHaystackHmWith = harnessOptions: sys: tokenFile: osConfig: (nixpkgs.lib.evalModules {
+              evalHaystackHm = sys: tokenFile: osConfig: (nixpkgs.lib.evalModules {
                 specialArgs = { pkgs = import nixpkgs { system = sys; }; inherit osConfig; };
-                modules = harnessOptions ++ [
+                modules = [
                   self.homeManagerModules.haystack
                   ({ lib, ... }: {
                     options.assertions = lib.mkOption {
@@ -721,11 +726,6 @@
               disabledMod = linuxMod.extendModules {
                 modules = [ { smind.hm.dev.llm.haystack.enable = nixpkgs.lib.mkForce false; } ];
               };
-              # Without the grant's option declared, enabled and disabled.
-              ungrantedMod = evalHaystackHmWith [ ] "x86_64-linux" "/run/secrets/haystack-token" null;
-              ungrantedDisabledMod = ungrantedMod.extendModules {
-                modules = [ { smind.hm.dev.llm.haystack.enable = nixpkgs.lib.mkForce false; } ];
-              };
               linuxCfg = linuxMod.config.smind.hm.dev.llm.haystack;
               darwinCfg = darwinMod.config.smind.hm.dev.llm.haystack;
               # NixOS-mapped account: no explicit url/tokenFile; resolved
@@ -755,7 +755,6 @@
                     options.smind.hm.dev.llm.enable = lib.mkOption { type = lib.types.bool; default = true; };
                     options.smind.hm.dev.llm.yolo.validatedSessionVariables = lib.mkOption { type = lib.types.attrsOf lib.types.str; default = { }; };
                     options.smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; default = { }; };
-                    options.smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
                     options.smind.hm.dev.llm.assetBundles = lib.mkOption { type = lib.types.listOf lib.types.anything; default = [ ]; };
                     options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; default = [ ]; };
                     options.home.username = lib.mkOption { type = lib.types.str; default = "alice"; };
@@ -801,21 +800,11 @@
             assert builtins.removeAttrs linuxMod.config.smind.hm.dev.llm.pi.mcpServerOverrides.haystack [ "headers" ] == piListing;
             assert nixpkgs.lib.hasInfix "HAYSTACK_TOKEN /run/secrets/haystack-token" linuxMod.config.smind.hm.dev.llm.pi.mcpServerOverrides.haystack.headers.Authorization;
             assert runtimeMod.config.smind.hm.dev.llm.pi.mcpServerOverrides.haystack == piListing;
-            # The read tools join the default grant of subagents (pi.nix defines the rest of that default).
-            assert nixpkgs.lib.all
-              (module: module.config.smind.hm.dev.llm.pi.subagentsAllowedTools == [ "mcp__haystack__get" "mcp__haystack__search" "mcp__haystack__retrieve" ])
-              [ linuxMod runtimeMod darwinMod mappedMod ];
             assert disabledMod.config.smind.hm.dev.llm.assetBundles == [ ];
             assert disabledMod.config.smind.hm.dev.llm.pi.mcpServerOverrides == { };
-            assert disabledMod.config.smind.hm.dev.llm.pi.subagentsAllowedTools == [ ];
-            # A composition that does not declare the grant's option evaluates as it did before the grant: the
-            # assertions hold, the registry entry and Pi's overrides are those of the composition that declares it.
-            assert !(ungrantedMod.options.smind.hm.dev.llm.pi ? subagentsAllowedTools);
-            assert nixpkgs.lib.all (module: nixpkgs.lib.all (a: a.assertion) module.config.assertions) [ ungrantedMod ungrantedDisabledMod ];
-            assert ungrantedMod.config.programs.mcp.servers == linuxMod.config.programs.mcp.servers;
-            assert ungrantedMod.config.smind.hm.dev.llm.pi.mcpServerOverrides == linuxMod.config.smind.hm.dev.llm.pi.mcpServerOverrides;
-            assert ungrantedMod.config.smind.hm.dev.llm.assetBundles == linuxMod.config.smind.hm.dev.llm.assetBundles;
-            assert ungrantedDisabledMod.config.programs.mcp.servers == disabledMod.config.programs.mcp.servers;
+            # These compositions declare of Pi's module the overrides alone: the default grant of subagents is
+            # pi.nix's (subagents-policy-shape), and the disabled client evaluates with its assertions true too.
+            assert nixpkgs.lib.all (a: a.assertion) disabledMod.config.assertions;
             assert !(disabledMod.config.programs.mcp.servers ? haystack);
             # Mapped account resolves everything from osConfig.
             assert mappedCfg.enable == true;

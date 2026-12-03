@@ -599,7 +599,7 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   read-only `ast_grep_search` by default,
   `mcp__codegraph__codegraph_explore` only when the `codegraph`
   MCP server is configured, and Haystack's read tools (`get`, `search`,
-  `retrieve`) only when its client is enabled. Arbitrary whitelisted tools
+  `retrieve`) only when the `haystack` MCP server is. Arbitrary whitelisted tools
   are not magically
   read-only: reader/writer profiles do not bound external effects, only
   naming (the whitelist bounds *which* tools, not JS isolation).

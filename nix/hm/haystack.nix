@@ -4,17 +4,12 @@
 # URL/token-file and MCP failures surface at call time.
 { config
 , lib
-, options
 , osConfig ? null
 , pkgs
 , ...
 }:
 let
   cfg = config.smind.hm.dev.llm.haystack;
-  # A composition that declares Pi's `mcpServerOverrides` (which this module has always defined) need not declare
-  # the subagents' grant. A definition of an undeclared option fails the evaluation, also under a false mkIf, so
-  # the grant is left out of `config` where its option is not declared.
-  subagentsGrantDeclared = lib.hasAttrByPath [ "smind" "hm" "dev" "llm" "pi" "subagentsAllowedTools" ] options;
   hostConfig = if osConfig == null then { } else osConfig;
   hostService = hostConfig.smind.services.haystack or { };
   hostEnabled = hostService.enable or false;
@@ -60,8 +55,8 @@ let
   skills = lib.mapAttrs'
     (file: _: lib.nameValuePair (lib.removeSuffix skillFileSuffix file) (builtins.readFile (./haystack/skills + "/${file}")))
     skillFiles;
-  # The tools that only read. Pi declares them to the model without `tool_search` and may grant them to subagents;
-  # `put` stays behind `tool_search`, and the governing session stays the writer.
+  # The tools that only read. Pi declares them to the model without `tool_search`, and pi.nix grants the same three
+  # to subagents by default; `put` stays behind `tool_search`, and the governing session stays the writer.
   readTools = [ "get" "search" "retrieve" ];
 
   runtimeToken = import ../lib/runtime-token.nix { inherit pkgs; };
@@ -174,7 +169,7 @@ in
     };
   };
 
-  config = lib.mkMerge ([
+  config = lib.mkMerge [
     {
       # Auto-enable only when fully resolvable; never half-wire. Explicit
       # enable=true with partial config fails loudly via the assertions below.
@@ -256,8 +251,5 @@ in
       }
     ];
   })
-  ] ++ lib.optional subagentsGrantDeclared (lib.mkIf cfg.enable {
-    # Joins the default of pi.nix (same priority); an explicit list replaces both.
-    smind.hm.dev.llm.pi.subagentsAllowedTools = lib.mkDefault (map (tool: "mcp__haystack__${tool}") readTools);
-  }));
+  ];
 }

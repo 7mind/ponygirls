@@ -250,7 +250,8 @@ beside the modules, not in these packages:
 | Manure (`nix/hm/manure.nix`) | `nix/hm/manure/context.md` | `manure` (`manure/skill/SKILL.md`) | `nix/hm/manure/listing.txt` |
 
 For Haystack, Pi also declares the tools that only read (`get`, `search`, `retrieve`) to the model without
-`tool_search`, and they join the default of `pi.subagentsAllowedTools`; `put` stays behind `tool_search`. The record
+`tool_search`, and `nix/hm/pi.nix` adds them to the default of `pi.subagentsAllowedTools` while the MCP registry has
+the `haystack` server; `put` stays behind `tool_search`. The record
 types these texts ask agents to write are described in [`haystack/docs/record-types.md`](haystack/docs/record-types.md).
 
 ---
@@ -921,8 +922,9 @@ Haystack and Manure.
   systemd user collector; it is also included in `dev-llm`. With MCP access
   it contributes an AGENTS.md section, the skill `recall-sessions` and the
   line Pi lists the server by; outside `dev-llm` each is contributed only
-  where the composition declares its option (`assetBundles` of that
-  module's `tools.nix`, `pi.mcpServerOverrides` of its `pi.nix`). In Pi the
+  where the composition declares its option as an option of its own, as
+  that module's `tools.nix` (`assetBundles`) and `pi.nix`
+  (`pi.mcpServerOverrides`) declare them. In Pi the
   server's Authorization header falls back to the configured `tokenFile`
   when neither a runtime `CHRONICLE_TOKEN` nor a runtime
   `CHRONICLE_TOKEN_FILE` is nonempty, so a direct `pi` launch connects
