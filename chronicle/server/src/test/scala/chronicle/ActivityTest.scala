@@ -40,6 +40,7 @@ private object ActivityTestData {
 }
 
 abstract class ActivityContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import ActivityTestData.*
   def withIndex(seed: Seed)(f: ActivityIndex => Unit): Unit = adapter.activity(seed)(f)
   def allJobs(index: ActivityIndex,query: ActivityJobsQuery): List[ActivityJob] = {

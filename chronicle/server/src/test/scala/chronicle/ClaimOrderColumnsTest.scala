@@ -20,6 +20,7 @@ import scala.util.Using
   * cases are those of `claimOrder` (the legs of the waiting order: the same cases, the claims of lane 0). What only
   * PostgreSQL can arrange or assert of T3 is in its leg (ClaimOrderColumnsTest). */
 abstract class ClaimOrderColumnsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import ClaimOrderFixtures.Planted
   import UploadFixtures.{Content,header,pi}
   protected def claimOrder: ClaimOrderSetting = ClaimOrderSetting.SourceId
