@@ -306,7 +306,7 @@ fault.
 
 `compaction.summaryTokens = 30000` in `nix/hm/pi.nix`. No `compaction.thinkingLevel`.
 `reserveTokens = 100000` and `keepRecentTokens = 20000` stay. This applies to every Pi process that
-reads the settings, with or without the extension.
+reads this `settings.json`, with or without the extension. Subagent workers do not read it (5.3).
 
 ### 5.2 The threshold of the Anthropic 1M-window models
 
@@ -328,9 +328,35 @@ flake assertion requires every such file to be listed there) and in the two laun
 lists that apply when that option's export is absent. The extension's own writable files
 (`compaction.json`) are not shared: they stay per profile, as the other extensions' are.
 
-Consequences, stated: the threshold of 750k holds only in processes that load the extension
-(subagent workers do not, and keep 900k; the size limit of 5.1 holds for them too); a model that is
-not in the pinned catalogue keeps 900k until the catalogue is refreshed with a Pi upgrade.
+Consequences, stated: the threshold of 750k holds only in processes that load the extension; a
+model that is not in the pinned catalogue keeps 900k until the catalogue is refreshed with a Pi
+upgrade.
+
+### 5.3 Subagent workers are outside these settings (found 2026-12-03 14:43 UTC, after the work)
+
+An earlier text of this section said that workers keep 900k and get the size limit. Both were
+wrong. A worker of `ponygirls-subagents` is a Pi session on an agent directory of its own
+(`worker-agent-dirs/<agent id>`), whose `settings.json` holds one line that switches cache warming
+off (read in 400 such files; none has a compaction block). Measured with the built package: Pi's
+settings for such a directory are `reserveTokens` 16384, `keepRecentTokens` 20000 and no
+`summaryTokens`, where the owner's directory gives 100000 and 20000. So a worker:
+
+- compacts at the window less 16384 (983,616 tokens on a 1M window; the median `tokensBefore` of
+  the 46 compactions that workers on the model of section 1 have stored is 985,695);
+- gets no size limit and no extension, hence none of sections 4 and 5;
+- gets the two default behaviours of the patch (3.4, 3.5), which are in Pi itself.
+
+Exposure today, from the compaction entries in 457 of 13,488 worker session files (1,263 entries,
+727 distinct ones: many files are restored copies of one session): no summary request of a worker
+came near the output limit. On the model of section 1 the largest recorded output is 42,704 tokens,
+the largest summary text 48k characters and the longest chain in one file 8 compactions. The
+longest chains of all (29, 24 and 18 compactions, a model of another family) stay under 112k
+characters. Workers end before their summaries grow; failed attempts are not recorded there
+either, so this says nothing about attempts that failed for other reasons.
+
+Not changed in this work. Giving workers the parent's compaction settings is a change of
+`ponygirls-subagents` (the initialize payload and the worker's settings manager) and is the owner's
+to ask for.
 
 ## 6. Out of scope, named
 
@@ -416,6 +442,7 @@ not in the pinned catalogue keeps 900k until the catalogue is refreshed with a P
 - Not exercised: the extension against the real model and the owner's configuration (it runs
   there first after the Home Manager switch); the launchers' sharing of the defaults file on a
   real named profile (their profile tests cover the lists).
+- Outside the change: subagent workers (5.3).
 
 ## 8. Prompt wording and measurements
 
