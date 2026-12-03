@@ -48,11 +48,13 @@ private trait HintFixture {
 
 abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
+  /** A case that needs these parts of its store beside the hints: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   import HintTestData.*
   def fixture(seed: Seed)(f: HintFixture => Unit): Unit = adapter.hints(seed)(f)
   private def query(target: ExpressionHintTarget,expression: String,limit: Int): ExpressionHintQuery = ExpressionHintQuery(target,expression,expression.length,limit)
   private def labels(f: HintFixture,reader: String,target: ExpressionHintTarget,expression: String): List[String] = f.index.hints(reader,query(target,expression,20)).hints.map(_.label)
-  test("Blackbox Atomic/GoodCommunication specified: format hints include Historian independently of corpus and preserve parser insertion contracts") { fixture(seed.copy(heads=Nil,jobs=Nil,reports=Nil)) { f =>
+  on()("Blackbox Atomic/GoodCommunication specified: format hints include Historian independently of corpus and preserve parser insertion contracts") { fixture(seed.copy(heads=Nil,jobs=Nil,reports=Nil)) { f =>
     List(archive,jobs(ActivityJobScope.Current,None),jobs(ActivityJobScope.Historical,Some("missing"))).foreach { target =>
       assertEquals(labels(f,"a",target,"format:"),List("claude","codex","historian","pi"))
       assertEquals(labels(f,"a",target,"project:missing AND format:HI"),List("historian"))
@@ -61,14 +63,14 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
     }
     assertEquals(labels(f,"a",collectors,"format:"),Nil)
   }}
-  test("Blackbox Atomic/GoodCommunication specified: agent hints are fixed independently of corpus, scope and other clauses") { fixture(seed.copy(heads=Nil,jobs=Nil,reports=Nil)) { f =>
+  on()("Blackbox Atomic/GoodCommunication specified: agent hints are fixed independently of corpus, scope and other clauses") { fixture(seed.copy(heads=Nil,jobs=Nil,reports=Nil)) { f =>
     List(archive,jobs(ActivityJobScope.Current,None),jobs(ActivityJobScope.Historical,Some("missing"))).foreach { target =>
       assertEquals(labels(f,"a",target,"agent:"),List("main","subagent"))
       assertEquals(labels(f,"a",target,"project:missing AND agent:SU"),List("subagent"))
     }
     assertEquals(labels(f,"a",collectors,"agent:"),Nil)
   }}
-  test("Blackbox Atomic/GoodCommunication specified: Archive uses authorized live HEAD metadata plus the published tag union, independent of clauses") { fixture(seed) { f =>
+  on(StorePart.Publications)("Blackbox Atomic/GoodCommunication specified: Archive uses authorized live HEAD metadata plus the published tag union, independent of clauses") { fixture(seed) { f =>
     assertEquals(labels(f,"a",archive,"project:"),List("current-project","literal-percent","orphan-project","wildcard-neighbor"))
     assertEquals(labels(f,"a",archive,"tag:"),List("head-tag","published-tag"))
     assertEquals(labels(f,"a",archive,"project:missing AND tag:"),List("head-tag","published-tag"))
@@ -81,7 +83,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
     assert(!labels(f,"a",archive,"project:").contains("current-project"))
     assertEquals(labels(f,"a",archive,"tag:"),List("head-tag","published-tag"))
   }}
-  test("Blackbox Atomic/GoodCommunication specified: recorded yolo profile hints use authorized revision claims, never tags or policy hashes") {
+  on(StorePart.Accounts)("Blackbox Atomic/GoodCommunication specified: recorded yolo profile hints use authorized revision claims, never tags or policy hashes") {
     val varied=seed.copy(heads=seed.heads.map(h => h.copy(revisions=h.revisions.map { r =>
       val root=if(h.id==id(1)) { if(r.number==1) "yolo:Historical" else "yolo:Foo" }
         else if(h.id==id(2)) "yolo:foo" else if(h.id==id(5)) "yolo:Private" else "yolo:invalid\n"
@@ -103,7 +105,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
       assertEquals(intercept[DomainError](labels(f,"a",archive,"yolo-profile:")).code,"unauthorized")
     }
   }
-  test("Blackbox Atomic/GoodCommunication specified: sharing, revocation, restoration, owner disable and purge are re-evaluated without cached values") { fixture(seed) { f =>
+  on(StorePart.Accounts)("Blackbox Atomic/GoodCommunication specified: sharing, revocation, restoration, owner disable and purge are re-evaluated without cached values") { fixture(seed) { f =>
     f.sharing("a","b",true)
     assert(labels(f,"a",archive,"project:").contains("private-b"))
     assertEquals(labels(f,"a",archive,"user:"),List("a","b"))
@@ -119,7 +121,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
     f.enabled("a",false)
     assertEquals(intercept[DomainError](labels(f,"a",archive,"status:")).code,"unauthorized")
   }}
-  test("Blackbox Atomic/GoodCommunication specified: Activity job metadata is owner-only and revision/profile scoped, not Archive facets") { fixture(seed.copy(shared=Set(("a","b")))) { f =>
+  on(StorePart.Accounts)("Blackbox Atomic/GoodCommunication specified: Activity job metadata is owner-only and revision/profile scoped, not Archive facets") { fixture(seed.copy(shared=Set(("a","b")))) { f =>
     val current=jobs(ActivityJobScope.Current,None); val historical=jobs(ActivityJobScope.Historical,None)
     assertEquals(labels(f,"a",current,"project:"),List("current-project","literal-percent","orphan-project","wildcard-neighbor"))
     assertEquals(labels(f,"a",historical,"project:"),List("current-project","old-project"))
@@ -132,7 +134,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(labels(f,"a",current,"project:"),Nil)
     assert(labels(f,"a",historical,"reason:").contains("current-reason"))
   }}
-  test("Blackbox Atomic/GoodCommunication specified: collector universes use owner reports and longest literal HEAD assignment, never guessed prefixes") { fixture(seed) { f =>
+  on()("Blackbox Atomic/GoodCommunication specified: collector universes use owner reports and longest literal HEAD assignment, never guessed prefixes") { fixture(seed) { f =>
     assertEquals(labels(f,"a",collectors,"collector:"),List("base","base/episode","orphan/child","percent%","percentX/child","report-only"))
     assertEquals(labels(f,"a",jobs(ActivityJobScope.All,Some("base/episode")),"project:"),List("current-project","old-project"))
     List("base","orphan","percentX","report-only","base' OR true --").foreach { collector => assertEquals(labels(f,"a",jobs(ActivityJobScope.All,Some(collector)),"project:"),Nil) }
@@ -145,7 +147,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
     assertEquals(labels(f,"a",collectors,"collector:orphan"),List("orphan/child"))
     assertEquals(labels(f,"a",collectors,"after:").map(Instant.parse).distinct,List(now))
   }}
-  test("Blackbox Atomic/GoodCommunication specified: Unicode matching lowers the entire candidate before literal prefix matching and exact deterministic dedup") {
+  on()("Blackbox Atomic/GoodCommunication specified: Unicode matching lowers the entire candidate before literal prefix matching and exact deterministic dedup") {
     val projects=List("Kelvin","kelvin","İstanbul","i\u0307stanbul","aΣ\u0345b","aΣ\u0345 ","literal%_\\value","literalXneighbor","é","e\u0301","\ue000","😀")
     val heads=projects.zipWithIndex.map { case (value,n) => head(n+1,"a","unicode-"+n,List(value),Nil,Nil) }
     fixture(seed.copy(heads=heads,jobs=Nil,reports=Nil)) { f =>
@@ -160,7 +162,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
       assert(all.contains("é") && all.contains("e\u0301"))
     }
   }
-  test("Blackbox Atomic/GoodCommunication specified: a sigma's form is the fold's in a candidate and in a prefix, also where the JVM's lower case gives the other") {
+  on()("Blackbox Atomic/GoodCommunication specified: a sigma's form is the fold's in a candidate and in a prefix, also where the JVM's lower case gives the other") {
     // The JVM reads a sigma's word; the fold reads the code points beside it (TextFold.fold). The two differ on both capitals.
     val projects=List("Α1Σ","α1ς","ΟΣ_ΑΒ","οσ_αβ")
     val heads=projects.zipWithIndex.map { case (value,n) => head(n+1,"a","sigma-"+n,List(value),Nil,Nil) }
@@ -173,7 +175,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
       assertEquals(labels(f,"a",archive,"project:"),List("α1ς","Α1Σ","ΟΣ_ΑΒ","οσ_αβ"))
     }
   }
-  test("Blackbox Atomic/GoodCommunication specified: opaque empty, long, control and Unicode identities/filter IDs are retained, while uninsertable whole values are omitted observably") {
+  on()("Blackbox Atomic/GoodCommunication specified: opaque empty, long, control and Unicode identities/filter IDs are retained, while uninsertable whole values are omitted observably") {
     // The owners are ids that a configuration may declare (DeclaredDirectoryRule: 1 to 128 characters without U+0000).
     // Until that rule this case also had the empty id and ids of 50,000 and 50,001 characters, each omitted from the
     // `user:` hints as a value that cannot be inserted; the largest admitted id is now of 128 characters (at most 384
@@ -192,7 +194,8 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
         else assertEquals(result.hints.map(h => Wire.parse(h.insertText).asString.get),List(owner))
       }
     }
-    val collector="long/"+"x"*50000
+    // 1,000 characters in all: over the 512 bytes a hint may measure, and within every store's keys (owner decision Q335).
+    val collector="long/"+"x"*995
     val own=head(1,"a",collector,List("long-collector-project"),Nil,Nil)
     fixture(seed.copy(heads=List(own),jobs=List(Job(id(10),own.id,1,target,"reason")),reports=List(Report("a",collector,now)))) { f =>
       assertEquals(labels(f,"a",jobs(ActivityJobScope.Current,Some(collector)),"project:"),List("long-collector-project"))
@@ -201,7 +204,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
       assertEquals(result.hints,Nil); assert(result.truncated)
     }
   }
-  test("Blackbox Atomic/GoodCommunication specified: candidates and complete wire response stay bounded; oversize metadata is not materialized as a candidate") {
+  on()("Blackbox Atomic/GoodCommunication specified: candidates and complete wire response stay bounded; oversize metadata is not materialized as a candidate") {
     val values=(1 to 25).map(n => "\u0001"*509+f"$n%03d").toList
     val heads=(values:+("x"*200000)).zipWithIndex.map { case (value,n) => head(n+1,"a","bounded-"+n,List(value),Nil,Nil) }
     fixture(seed.copy(heads=heads,jobs=Nil,reports=Nil)) { f =>
@@ -219,6 +222,9 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
 }
 
 final class ExpressionHintsDummyTest extends ExpressionHintsContract(MemoryAdapter)
+/** The ClickHouse leg (chronicle.storage.clickhouse.ClickHouseExpressionHints): the cases that need neither a published
+  * generation's tags (slice A3) nor sharing or a purge (slice A5). */
+final class ExpressionHintsClickHouseTest extends ExpressionHintsContract(chronicle.storage.clickhouse.ClickHouseAdapter)
 /** The in-memory side of the hint contract: a store over the seed's rows and the changes the cases make to them. */
 private final class DummyHints(initial: HintTestData.Seed) extends HintFixture {
   import HintTestData.*
