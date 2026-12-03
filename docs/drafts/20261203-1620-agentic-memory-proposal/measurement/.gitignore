@@ -1,0 +1,5 @@
+data/
+*.jsonl
+private-*.txt
+tables*.md
+__pycache__/
