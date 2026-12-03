@@ -39,11 +39,11 @@ import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval, PreferenceRows}
   * worker has in the queue, never behind a whole pass.
   *
   * `retrieval`: the index of the database, whose rows the chat units write. `standing`: the rule by which a chat unit
-  * judges its caller. `clock` stamps the creation time of an issued token. `shape`: the store's own values
-  * ([[StoreShape]]). */
+  * judges its caller. `clock` stamps the creation time of an issued token. `shape`: the store's own values, the
+  * engine's answer bound and the service's limit of a body ([[StoreShape]]). */
 final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickHouseRetrieval, standing: Standing, clock: Clock, shape: StoreShape)
     extends BlabberStorage {
-  private val layout = new StoreLayout
+  private val layout = new StoreLayout(shape)
   val chat: ChatStore = new ClickHouseChatStore(engine, shape, layout, retrieval, standing, clock)
   /** The one store: the engine separates no capacity for work that no request waits for. */
   val background: ChatStore = chat
@@ -56,16 +56,18 @@ final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickH
     * write. */
   val index: Option[RetrievalStore] = Option.when(retrieval.profile.nonEmpty)(retrieval.units(engine))
   /** The engine's tables and the staged tables of the index, where they do not exist yet (several statements, each
-    * repeatable); then one unit that records the layout of the chat rows with the size of a bucket, the layout of the
-    * account kinds and the index's, or finds all three as this binary writes them, and then writes nothing. A store
-    * laid out by another version is refused in that unit. A store that is laid out keeps its own bucket, whatever
-    * this storage was built with. Of two processes that call it at once, one commits the unit and the other fails
-    * `conflict-with-writer` and, made again, finds the work done. */
+    * repeatable); then one unit that records the layout of the chat rows with the size of a bucket and the shape's
+    * limit of a body, the layout of the account kinds and the index's, or finds all three as this binary writes
+    * them, and then writes nothing. A store laid out by another version is refused in that unit. A store that is
+    * laid out keeps its own bucket, whatever this storage was built with; its record of the largest body is raised
+    * to the shape's limit where that is larger, in the same unit, and is never lowered ([[StoreLayout]]). Of two
+    * processes that call it at once, one commits the unit and the other fails `conflict-with-writer` and, made
+    * again, finds the work done. */
   def migrate: IO[Unit] = engine.createTables(retrieval.tables) *> engine.write { view =>
-    val bucket = StoreLayout.settle(view, shape.bucket)
+    val known = layout.settle(view)
     ClickHouseAccounts.initialize(view)
-    (bucket, retrieval.migrate(view, None))
-  }.flatMap { (bucket, beyond) => IO(layout.learned(bucket)) *> (if (beyond.isEmpty) IO.unit else retrieval.migrate(engine)) }
+    (known, retrieval.migrate(view, None))
+  }.flatMap { (known, beyond) => IO(layout.learned(known)) *> (if (beyond.isEmpty) IO.unit else retrieval.migrate(engine)) }
 }
 object ClickHouseBlabberStorage {
   /** The storage as a server opens it: with the index of [[index]] and the shape of a serving process. */
