@@ -1110,26 +1110,31 @@ except where one of them is named.
   with the file moved away: `Failed to set up credentials: No such file or directory`, the control process's exit
   status 243, `CREDENTIALS`; its mark, made before the credentials are asked for, was gone again). Where that file
   went with the server, run the unit's own command by hand, as a unit of the moment that takes from the unit's file
-  its assertions, its mark and what it loads but that password:
+  its mark and what it loads but that password, and whose command is the unit's question to the service manager and
+  then the unit's command:
 
   ```
   systemctl stop haystack.service
+  u=haystack-revert-store-target-unreachable.service
   systemd-run --wait --collect --unit=haystack-revert-store-by-hand -p DynamicUser=yes -p User=haystack \
-    $(systemctl cat haystack-revert-store-target-unreachable.service | sed -n '/^LoadCredential=clickhouse-password:/d; s/^\(AssertPathExists\|RuntimeDirectory\|LoadCredential\)=/-p &/p') \
-    $(systemctl cat haystack-revert-store-target-unreachable.service | sed -n 's/^ExecStart=//p')
+    $(systemctl cat $u | sed -n '/^LoadCredential=clickhouse-password:/d; s/^\(RuntimeDirectory\|LoadCredential\)=/-p &/p') \
+    /bin/sh -c "$(systemctl cat $u | sed -n 's/^ExecStartPre=//p') && exec $(systemctl cat $u | sed -n 's/^ExecStart=//p')"
   journalctl -u haystack-revert-store-by-hand.service
   ```
 
-  The line has the unit's own refusals, and in a form a copy cannot lose: they are not words of the line but come
-  out of the unit's file in the substitution that brings the credentials, without which the command ends at its
-  configuration; and they are the unit's as the module renders them, whatever the marks are named. So the line is
-  refused while the server's mark or the mark of one of the three units stands (run without the stop above it, in
-  the check, while the server served: `Assertion failed on job for haystack-revert-store-by-hand.service.`,
-  nothing of it ran, the server served on), and while it runs it holds that unit's mark, which the server's unit
-  and the three test: the unit named for an unreachable target asserts its own mark absent too, so the unit and
-  the line refuse each other, and a start of the unit that fails takes nothing from under the line's run. What the
-  line does not have is the unit's question to the service manager: a server that runs without its mark is not
-  seen by it.
+  The line has the unit's refusal in a form a copy cannot lose and an operator cannot miss. It is not an option of
+  the line but the first half of the command the line runs, taken from the unit's file as the module renders it:
+  the question whether the server's unit and the other two units are stopped. And a refusal is the command's own
+  end: the line's exit status is 1, and the question's line is in the journal (run without the stop above it, in the
+  check, while the server served: `revert-store refused: haystack.service is active, …`, nothing of `revert-store`
+  ran, the server served on). The unit's assertions were tried in that place first and are not used: under the pinned
+  systemd 262 `systemd-run --wait` answers a start that an assertion refused with `Finished with result: success`
+  and exit status 0, so that a line refused so reads as a store taken back (a run of the check: the journal alone
+  had `Starting requested but asserts failed`). While it runs the line holds that unit's mark, which the server's
+  unit and the three test: the unit named for an unreachable target asserts its own mark absent too, so a start of
+  that unit is refused beside the line's run, and one that fails takes nothing from under it. What the question
+  does not ask about is that unit itself: the line is not refused while the unit named for an unreachable target
+  runs its command, which it does only where the password's file is there and the line is not needed.
 
   The command then finds no password it can use, which it takes at once as a target that was not reached, and goes
   on without the target. In the check, on a store that a second migration had retired, with the password's file
