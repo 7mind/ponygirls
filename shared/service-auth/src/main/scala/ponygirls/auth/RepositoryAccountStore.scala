@@ -88,7 +88,10 @@ private[auth] final class RepositoryAccountStore(rows: AccountRepository, impera
     }
   }
 
-  def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = {
+  def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = installDeclared(declared)(users)
+  /** The users are asked for after the directory's exclusion and the shared check, where the reconciliation judges
+    * them: as `ImperativeAccountSql.installDeclared` evaluates its reconciliation on a connection. */
+  override def installDeclared(declared: DeclaredDirectory)(users: => Vector[AccountUser]): Unit = {
     rows.lockDirectory()
     directory(None, declared)
     accounts.reconcile(users)
