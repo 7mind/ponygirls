@@ -30,7 +30,7 @@ function fixture(t, { files = false, trusted = true } = {}) {
     defaults: new MemoryDefaults("memory:defaults"),
   };
   const manager = SessionManager.inMemory();
-  const handlers = new Map(); const commands = new Map(); const widgets = []; const notifications = [];
+  const handlers = new Map(); const commands = new Map(); const widgets = []; const notifications = []; const panes = [];
   let now = Date.UTC(2026, 11, 3, 12, 0, 0);
   const state = { level: "max", base: { ...BASE }, trusted };
   const pi = {
@@ -39,7 +39,10 @@ function fixture(t, { files = false, trusted = true } = {}) {
   };
   const ctx = { cwd: dir, isProjectTrusted: () => state.trusted, hasUI: false, mode: "rpc", sessionManager: manager, model: { ...WIDE }, signal: undefined,
     getContextUsage: () => ({ tokens: 412000, contextWindow: ctx.model.contextWindow, percent: 41.2 }), getCompactionSettings: () => ({ ...state.base }),
-    ui: { notify: (message, level) => notifications.push({ message, level }), setWidget: (...args) => widgets.push(args) } };
+    ui: { notify: (message, level) => notifications.push({ message, level }), setWidget: (...args) => widgets.push(args),
+      // The terminal's pane host: mounts what the factory returns and draws it once.
+      custom: async (factory) => { panes.push((await factory({ terminal: { rows: 60 }, requestRender() {} }, PLAIN_THEME, { matches: () => false }, () => {})).render(120)); },
+      input: async () => undefined } };
   registerCompaction(pi, { stores, clock: () => now, timeZone: "UTC", home: HOME });
   const emit = (name, event = {}) => handlers.get(name)({ type: name, ...event }, ctx);
   const settings = (model = ctx.model, base = state.base) => emit("compaction_settings", { base: { ...base }, settings: { ...base }, model });
@@ -60,7 +63,14 @@ function fixture(t, { files = false, trusted = true } = {}) {
     return emit("session_compact", { compactionEntry: manager.getEntry(id), fromExtension: false, reason, willRetry: false, lengthRetries: 0, ...extra });
   };
   const fail = (reason, extra = {}) => emit("session_compact_failed", { reason, aborted: false, willRetry: false, fromExtension: false, ...extra });
-  return { dir, stores, manager, handlers, commands, widgets, notifications, ctx, state, pi, emit, settings, command, records, badge, before, succeed, fail,
+  /** A left click on the badge in the terminal UI: the status pane opens with content read at that moment. */
+  const clickBadge = async () => {
+    ctx.mode = "tui"; ctx.hasUI = true;
+    const result = widgets.at(-1)[1](null, PLAIN_THEME).handleMouse({ type: "click", button: "left" });
+    await Promise.resolve();
+    return result;
+  };
+  return { dir, stores, manager, handlers, commands, widgets, notifications, panes, clickBadge, ctx, state, pi, emit, settings, command, records, badge, before, succeed, fail,
     advance: (ms) => { now += ms; }, now: () => now };
 }
 
@@ -121,7 +131,7 @@ test("a token value the model's window cannot hold is stored, and the reply says
 
 test("a wrong command changes nothing and shows the usage; a project value needs a trusted project", async (t) => {
   const f = fixture(t, { trusted: false }); f.emit("session_start");
-  for (const wrong of ["at", "limit lots", "thinking ultra", "keep 20k", "at 75% now"]) {
+  for (const wrong of ["at", "limit lots", "thinking ultra", "keep lots", "recent 20k", "at 75% now"]) {
     await f.command(wrong);
     assert.equal(f.notifications.at(-1).level, "warning");
     assert.match(f.notifications.at(-1).message, /Usage: \/compaction/);
@@ -268,12 +278,118 @@ test("a stored value that cannot be read is a fault: nothing is given to Pi, the
   assert.deepEqual(f.settings(), { summaryTokens: 5000 }, "an untrusted project's file is not read, so it cannot be a fault");
 });
 
-test("a session entry that cannot be read is a fault that names the entry", (t) => {
+test("a session entry that cannot be read is a fault that names the entry, and ends once newer entries decide every field", async (t) => {
   const f = fixture(t); f.emit("session_start");
   const id = f.manager.appendCustomEntry(SESSION_SETTINGS_TYPE, { version: 1, sessionId: f.manager.getSessionId(), changes: [{ key: "summaryTokens", op: "set", value: "30k" }] });
   assert.equal(f.settings(), undefined);
   assert.equal(f.badge(), " 🗜️ settings fault ");
   assert.match(f.notifications.at(-1).message, new RegExp(`session entry ${id}`));
+  assert.match(f.notifications.at(-1).message, /setting or inheriting at, limit, thinking and keep in this session passes the entry over/);
+  for (const command of ["at 75%", "limit inherit", "thinking inherit"]) {
+    await f.command(command);
+    assert.equal(f.notifications.at(-1).level, "warning");
+    assert.match(f.notifications.at(-1).message, new RegExp(`^Compaction: the change is stored, the settings fault remains: .*session entry ${id}`));
+    assert.equal(f.settings(), undefined);
+    assert.equal(f.badge(), " 🗜️ settings fault ");
+  }
+  await f.command("keep inherit");
+  assert.deepEqual(f.notifications.at(-1), { message: "Keep recent: 20k tokens · default", level: "info" });
+  assert.equal(f.badge(), null);
+  assert.deepEqual(f.settings(), { reserveTokens: 250000 }, "the values stored while the fault lasted are in force");
+});
+
+test("keep recent has a command like the other three fields", async (t) => {
+  const f = fixture(t); f.emit("session_start");
+  await f.command("keep 30k");
+  assert.deepEqual(f.notifications.at(-1), { message: "Keep recent: 30k tokens · session override", level: "info" });
+  assert.deepEqual(f.settings(), { keepRecentTokens: 30000 });
+  await f.command("default keep 5k"); await f.command("keep inherit");
+  assert.deepEqual(f.stores.global.value, { keepRecentTokens: 5000 });
+  assert.deepEqual(f.settings(), { keepRecentTokens: 5000 });
+});
+
+test("the badge follows every reading of the settings: a click on it after the repair removes it", async (t) => {
+  const f = fixture(t, { files: true }); f.emit("session_start");
+  mkdirSync(join(f.dir, "agent"), { recursive: true });
+  writeFileSync(f.stores.global.path, '{"version":1,"compactAt":"75%"}');
+  assert.equal(f.settings(), undefined);
+  assert.equal(f.badge(), " 🗜️ settings fault ");
+  writeFileSync(f.stores.global.path, '{"version":1}');
+  // No threshold check and no command in between: the pane's own reading of the layers sees the repair.
+  assert.deepEqual(await f.clickBadge(), { handled: true });
+  assert.equal(f.panes.length, 1);
+  assert.ok(f.panes[0][0].endsWith(" ok · next at 900k ──"), f.panes[0][0]);
+  assert.equal(f.badge(), null, "the badge went with the fault");
+  const shown = f.widgets.length;
+  assert.equal(f.settings(), undefined); assert.equal(f.settings(), undefined);
+  assert.equal(f.widgets.length, shown, "and later checks have nothing to publish");
+});
+
+test("the badge follows every reading of the settings: a fault first seen by a pane replaces the failed label", async (t) => {
+  const f = fixture(t, { files: true }); f.emit("session_start");
+  f.before("threshold"); f.fail("threshold", { errorMessage: "Auto-compaction failed: x", stopReason: "error" });
+  assert.equal(f.badge(), " 🗜️ failed ");
+  mkdirSync(join(f.dir, "agent"), { recursive: true }); writeFileSync(f.stores.global.path, "{");
+  await f.clickBadge();
+  assert.ok(f.panes[0][0].endsWith(" attention · settings fault ──"), f.panes[0][0]);
+  assert.equal(f.badge(), " 🗜️ settings fault ");
+  rmSync(f.stores.global.path);
+  await f.clickBadge();
+  assert.ok(f.panes[1][0].endsWith(" attention · last attempt failed ──"), f.panes[1][0]);
+  assert.equal(f.badge(), " 🗜️ failed ", "the failed attempt is still the last automatic one");
+});
+
+test("the badge follows every reading of the settings: a fault first seen when the settings pane opens", async (t) => {
+  const f = fixture(t, { files: true }); f.emit("session_start");
+  f.ctx.mode = "tui"; f.ctx.hasUI = true;
+  await f.command("settings");
+  assert.equal(f.panes.length, 1, "the settings pane opened");
+  assert.ok(f.panes[0].some((line) => line.includes("Compact at")));
+  assert.equal(f.badge(), null);
+  mkdirSync(join(f.dir, "agent"), { recursive: true }); writeFileSync(f.stores.global.path, '{"version":3}');
+  await f.command("settings");
+  assert.equal(f.panes.length, 1, "no pane under a fault");
+  assert.equal(f.badge(), " 🗜️ settings fault ");
+  assert.ok(f.notifications.some((item) => item.level === "error" && item.message.includes(f.stores.global.path)));
+});
+
+test("in the terminal UI the command opens the status pane instead of printing it", async (t) => {
+  const f = fixture(t); f.emit("session_start");
+  f.ctx.mode = "tui"; f.ctx.hasUI = true;
+  await f.command("");
+  assert.equal(f.notifications.length, 0);
+  assert.deepEqual(f.panes[0].slice(0, 2), [`── Compaction ${"─".repeat(85)} ok · next at 900k ──`, "  State          ok · no compaction on this branch yet · /compact starts one"]);
+});
+
+test("Pi's error text is cut at 300 characters before it is stored", (t) => {
+  const f = fixture(t); f.emit("session_start");
+  f.before("manual"); f.fail("manual", { errorMessage: `Compaction failed: ${"x".repeat(500)}`, stopReason: "error" });
+  const [record] = f.records();
+  assert.equal(record.error.length, 300);
+  assert.ok(record.error.startsWith("Compaction failed: xxx") && record.error.endsWith("…"));
+});
+
+test("a stored compaction ends the back-off: a later failure of another kind shows no size to wait for", async (t) => {
+  const f = fixture(t); f.emit("session_start");
+  f.before("threshold"); f.fail("threshold", { errorMessage: "Auto-compaction failed: x", stopReason: "length", resumeAtTokens: 928000 });
+  f.before("manual"); f.succeed("manual", 100, 0);
+  f.before("overflow"); f.fail("overflow", { errorMessage: "Context overflow recovery failed: y", stopReason: "error" });
+  await f.command("");
+  const text = f.notifications.at(-1).message;
+  assert.match(text, /^State: last automatic attempt failed · Context overflow recovery failed: y · just now$/m);
+  assert.doesNotMatch(text, /^Next: /m);
+});
+
+test("a summary another extension supplied: recorded as such, all of it the supplied text, its share a bound", async (t) => {
+  const f = fixture(t); f.emit("session_start");
+  const { summary, details } = summaryWith(5000, 300);
+  const id = f.manager.appendCompaction(summary, "kept", 781000, details, true, usage({ tokensIn: 781000, output: 66404, cost: 8.9 }));
+  f.before("threshold");
+  f.emit("session_compact", { compactionEntry: f.manager.getEntry(id), fromExtension: true, reason: "threshold", willRetry: false, lengthRetries: 0 });
+  const [record] = f.records();
+  assert.deepEqual([record.fromExtension, record.outcome, record.summary], [true, "ok", { modelChars: 5300, listChars: 0 }]);
+  await f.command("");
+  assert.match(f.notifications.at(-1).message, /^Summary: model text 5\.3k of 120k characters · at most 52% of the model's output limit in one request$/m);
 });
 
 test("the files on disk: the global file under the agent directory, the project's under .pi", async (t) => {

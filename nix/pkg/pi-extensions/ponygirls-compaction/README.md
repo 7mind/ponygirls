@@ -21,12 +21,15 @@ Design: `docs/drafts/20261203-1150-compaction-bounds.md`, sections 4 and 5.
   characters; `0` is no limit.
 - `/compaction thinking <level|session|inherit>`: thinking level of summary
   requests; `session` follows the session's level.
-- `project` or `default` before `at`, `limit` or `thinking` writes the trusted
-  project's file or the global file instead: `/compaction default limit 30k`.
+- `/compaction keep <20k|inherit>`: recent tokens kept as they are, not
+  summarised.
+- `project` or `default` before `at`, `limit`, `thinking` or `keep` writes the
+  trusted project's file or the global file instead:
+  `/compaction default limit 30k`.
 
 A command that changes a value answers with the value now in force and where it
-comes from, which is another scope's when that one decides. "Keep recent" has no
-command; it is set in the settings pane.
+comes from, which is another scope's when that one decides; under a settings
+fault it answers that the change is stored and the fault remains.
 
 Token amounts are whole numbers with an optional `k` or `m`: `750000`, `750k`,
 `1.2m`. A share is above 0% and at most 100%.
@@ -75,9 +78,13 @@ What Pi receives (`compaction_settings`):
   cannot unset a level;
 - a stored value that cannot be read (a file, a session entry, the defaults file)
   is a fault: nothing is given to Pi, so `settings.json` alone decides, and the
-  badge and the status pane show the fault with the place it was read from. A
-  session entry cannot be removed; a later entry that sets all four fields ends
-  the reading before the faulty one.
+  badge and the status pane show the fault with the place it was read from. The
+  badge follows every reading of the layers: a threshold check, a command, and
+  the opening of either pane. A session entry cannot be removed: the session's
+  layer is read from the newest entry back until every field is decided, so
+  setting or inheriting all four (`at`, `limit`, `thinking`, `keep`) in that
+  session ends the reading before the faulty entry. The settings pane does not
+  open under a fault; the commands do the repair.
 
 The 750k threshold of the 1M-window models therefore holds only in a process
 that loads this extension; the summary limit of `settings.json` holds in every
@@ -116,9 +123,11 @@ Pi process.
   tokens in (input, cache read and cache write) and out, cost.
 - `Summary` compares the text the model wrote with the limit, since the limit
   applies to it; the file lists Pi appends are counted apart. The last part is
-  the share of the model's output limit the newest attempt used: exact when the
-  attempt was one request, otherwise `at most N% … in one request`, because Pi
-  reports the sum of an attempt's requests.
+  the share of the model's output limit that the compaction which wrote this
+  summary used: exact when it was one request, otherwise
+  `at most N% … in one request`, because Pi reports the sum of a compaction's
+  requests. The row describes the stored summary whatever was attempted since;
+  a compaction without a record has no share, since its model is not known.
 - "Compact at" names its source: `session override`, `project override`,
   `global`, `settings.json`, `default for <model id>` (the defaults file) or
   `default`.

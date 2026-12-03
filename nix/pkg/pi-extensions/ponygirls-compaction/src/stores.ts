@@ -74,7 +74,8 @@ export function sessionOverrides(entries: readonly SessionEntry[], sessionId: st
       result = applyChanges(result, fresh.filter((change) => change.op === "set"));
       for (const change of fresh) decided.add(change.key);
     } catch (error) {
-      throw new Error(`Invalid compaction settings in session entry ${entry.id}: ${String(error)}`);
+      // An entry cannot be removed; the reading stops before it once newer entries decide every field.
+      throw new Error(`Invalid compaction settings in session entry ${entry.id}: ${String(error)} (setting or inheriting at, limit, thinking and keep in this session passes the entry over)`);
     }
   }
   return result;
