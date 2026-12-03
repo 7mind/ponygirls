@@ -95,6 +95,26 @@ buildNpmPackage (finalAttrs: {
     # order their extensions happened to initialise. setWidget takes `order`;
     # equal orders keep first-set order across replacement.
     ./patches/widget-order.patch
+    # Compaction that terminates on long sessions. Ours, not upstream; design in
+    # docs/drafts/20261203-1150-compaction-bounds.md. A summary request had no
+    # size limit and ran at the session's thinking level; a summary cut off at
+    # the model's output limit was discarded and the same request was issued
+    # again at every turn boundary. Parts, each to drop when a released pi
+    # version has its equivalent:
+    # - compaction.summaryTokens, a size limit stated in the summary prompts,
+    #   which also replaces the "PRESERVE all existing information" rule of a
+    #   repeated compaction: when upstream bounds the summary;
+    # - compaction.thinkingLevel for summary requests: when upstream has such a
+    #   setting or a separate model for summaries (pi #7553);
+    # - one stricter retry of a summary that stops with `length`: when upstream
+    #   retries or shortens a cut-off summary;
+    # - back-off after a failed automatic threshold compaction: when upstream
+    #   no longer repeats a failed compaction at every turn boundary;
+    # - usage and stopReason on the failure events, lengthRetries on success,
+    #   the compaction_settings event and ctx.getCompactionSettings(): when the
+    #   ponygirls-compaction extension no longer needs them or upstream offers
+    #   the same.
+    ./patches/compaction-summary-bounds.patch
   ] ++ lib.optional loginModelWorkaround ./patches/startup-model-refresh.patch;
 
   npmDepsHash = "sha256-ca1P7AdtYPeJ77N9qjLXCav5ZwcNxrANm+qrybmdtiI=";
@@ -145,7 +165,7 @@ buildNpmPackage (finalAttrs: {
   __darwinAllowLocalNetworking = true;
   checkPhase = ''
     runHook preCheck
-    printf '%s\n' '{"extends":"./tsconfig.json","include":["packages/*/src/**/*","packages/ai/test/openai-codex-stream.test.ts","packages/ai/test/pi-messages.test.ts","packages/coding-agent/test/captured-terminal-output.test.ts","packages/coding-agent/test/retained-custom-message-ingress.test.ts","packages/coding-agent/test/sdk-stream-options.test.ts",${lib.optionalString loginModelWorkaround ''"packages/coding-agent/test/model-runtime-startup.test.ts",''}"packages/coding-agent/test/compaction-codex-transport.test.ts","packages/coding-agent/test/compaction-codex-transport-wire.test.ts"]}' > tsconfig.compaction-backport.json
+    printf '%s\n' '{"extends":"./tsconfig.json","include":["packages/*/src/**/*","packages/ai/test/openai-codex-stream.test.ts","packages/ai/test/pi-messages.test.ts","packages/coding-agent/test/captured-terminal-output.test.ts","packages/coding-agent/test/retained-custom-message-ingress.test.ts","packages/coding-agent/test/sdk-stream-options.test.ts",${lib.optionalString loginModelWorkaround ''"packages/coding-agent/test/model-runtime-startup.test.ts",''}"packages/coding-agent/test/compaction-codex-transport.test.ts","packages/coding-agent/test/compaction-codex-transport-wire.test.ts","packages/coding-agent/test/compaction-bounds-backoff.test.ts","packages/coding-agent/test/compaction-bounds-events.test.ts","packages/coding-agent/test/compaction-bounds-interactive.test.ts","packages/coding-agent/test/compaction-bounds-prompts.test.ts","packages/coding-agent/test/compaction-bounds-retry.test.ts","packages/coding-agent/test/compaction-bounds-settings.test.ts"]}' > tsconfig.compaction-backport.json
     ./node_modules/.bin/tsc --noEmit -p tsconfig.compaction-backport.json
     (cd packages/ai && ../../node_modules/.bin/vitest run \
       test/openai-codex-stream.test.ts \

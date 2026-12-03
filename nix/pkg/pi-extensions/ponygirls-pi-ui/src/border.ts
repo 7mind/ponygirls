@@ -12,6 +12,7 @@ export const BORDER_ORDER = {
   blabber: 45,
   cuckoo: 50,
   historian: 60,
+  compaction: 65,
   archive: 70,
   codegraph: 80,
 } as const;
