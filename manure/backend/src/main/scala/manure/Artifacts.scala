@@ -5,6 +5,7 @@ import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import manure.storage.{ConfinedDirectory, ConfinedFile, RootLease}
 import java.io.IOException
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
 
 trait DomainClock:
   def now: Double
@@ -34,7 +35,8 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     val a = get(tx,id); a.requireLive(clock.now); a
   private def owned(tx: MetadataReads, user: String, id: String): Artifact =
     val a = live(tx,id); a.requireOwner(user); a
-  def initialize(): IO[Unit] = blocking(payloads.initialize()) *> reconcile()
+  /** A start's recovery: the root's own directories, then [[reconcile]], whose answer it hands on. */
+  def initialize(): IO[Int] = blocking(payloads.initialize()) *> reconcile()
   def init(identity: Identity, request: InitUpload): IO[Initialized] = serialized {
     IO {
       UploadRules.name(request.name); UploadRules.ttl(request.expiresInSeconds)
@@ -244,10 +246,18 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   }
   /** Startup walks bounded keyset batches. A corrupt row/tree is left unserved
     * or resumable; no single bad payload causes a partial ready transition.
+    *
+    * An artifact whose recovery fails with a file error or a refusal is passed by. So is one whose unit of work the
+    * store ended as too long (`unit-too-long`): nothing of that unit exists, the artifact is left as it is, and the
+    * start goes on. One upload whose repair does not fit a unit would otherwise end every start here, and the one
+    * thing that removes such an upload, the idle sweep, runs only in a service that started. What stays undone for it
+    * is this start's check of its receipts against its bytes; a `finish` checks the whole tree in any case. The
+    * answer is how many artifacts were passed by for that bound, for the start to say. Every other failure of the
+    * store ends the start, as does any failure of a page's read or of the cleaner.
     */
-  def reconcile(): IO[Unit] =
-    def batch(after: Option[String]): IO[Unit] = metadata.read(_.artifacts(after,limits.sweepBatch)).flatMap { rows =>
-      rows.traverse_ { a => serialized {
+  def reconcile(): IO[Int] =
+    def batch(after: Option[String],left: Int): IO[Int] = metadata.read(_.artifacts(after,limits.sweepBatch)).flatMap { rows =>
+      rows.traverse { a => serialized {
         (a.state match
           case UploadState.Publishing => recover(a).void
           case UploadState.Uploading =>
@@ -256,13 +266,17 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
               else metadata.transaction { tx => repair(tx,get(tx,a.id)) }
             }
           case UploadState.Ready => blocking(payloads.cleanupStage(a))
-        ).handleErrorWith {
-          case _: IOException | _: DomainError => IO.unit
+        ).as(0).handleErrorWith {
+          case _: IOException | _: DomainError => IO.pure(0)
+          case tooLong if StorageFailure.classOf(tooLong).contains(StorageFailureClass.UnitTooLong) => IO.pure(1)
           case error => IO.raiseError(error)
         }
-      }} *> (if rows.size == limits.sweepBatch then batch(Some(rows.last.id)) else IO.unit)
+      }}.flatMap { passed =>
+        val total = left+passed.sum
+        if rows.size == limits.sweepBatch then batch(Some(rows.last.id),total) else IO.pure(total)
+      }
     }
-    batch(None) *> cleanupOrphans(metadata)
+    batch(None,0).flatTap(_ => cleanupOrphans(metadata))
   /** The cleaner writes nothing to the store and is a unit of work that may write all the same: it removes from the
     * root every tree that no stored artifact names, so it has to be ordered after every unit that could have named
     * one, which a unit that only reads is not promised to be. It asks for the ids and nothing else of the artifacts. */

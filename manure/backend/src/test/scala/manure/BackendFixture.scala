@@ -73,8 +73,9 @@ trait DeploymentStore:
   def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started]
   /** `serve`'s start-up over the store with its ports as `around` hands them on, for the cases that fail a unit of a
     * start: the services of a start wired by hand, since the production graph has no place for a port of a case, and
-    * the one `Main.startup` over them. */
-  def startOver(config: Config,around: StartStores => StartStores): Resource[IO,Started]
+    * the one `Main.startup` over them. `lines` is given what the start writes beside its failure, which the process
+    * writes to its standard error. */
+  def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started]
   /** `migrate CONFIG`: start-up without recovery, released at once. */
   def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit]
   /** The start-up port over these root directories, as a start builds it; whoever holds it is a client of the store,
@@ -235,7 +236,7 @@ object BackendFixture:
     }
     def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] =
       authority.fold(Main.resources(config))(Main.resourcesWithAuthority(config,_)).map(started)
-    def startOver(config: Config,around: StartStores => StartStores): Resource[IO,Started] = for
+    def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = for
       files <- RootDirectories.resource(config,true)
       database <- JdbcDatabase.resource(config.database)
       transactions = new RuntimeTransactions(database,files.lease)
@@ -247,7 +248,7 @@ object BackendFixture:
       artifacts = new Artifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,gate,NoFaults)
       accounts = new Accounts(stores.metadata,auth)
       search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),None)
-      _ <- Resource.eval(Main.startup(config,true,None,files,stores.binding,accounts,artifacts,stores.search))
+      _ <- Resource.eval(Main.startup(config,true,None,files,stores.binding,accounts,artifacts,stores.search,lines))
     yield Started(artifacts,search,new SearchWorker(stores.search.indexing,None,config.embedding),stores.metadata,accounts)
     def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = Main.buildResources(config,false,authority).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] =
@@ -279,9 +280,9 @@ object BackendFixture:
     }
   private final class MemoryDeployment(store: MemoryStore) extends DeploymentStore:
     private def arrange(change: MemoryRootState => MemoryRootState): IO[Unit] = IO.blocking(store.rootUnit(None)(unit => unit.state = change(unit.state)))
-    def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = memoryService(store,config,true,authority,identity)
-    def startOver(config: Config,around: StartStores => StartStores): Resource[IO,Started] = memoryService(store,config,true,None,around)
-    def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = memoryService(store,config,false,authority,identity).use(_ => IO.unit)
+    def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = memoryService(store,config,true,authority,identity,standardError)
+    def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = memoryService(store,config,true,None,around,lines)
+    def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = memoryService(store,config,false,authority,identity,standardError).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] = store.client.as(new MemoryRootBinding(store,files.lease))
     def migration(config: Config): Resource[IO,RootMigrationStore] = MemoryRootMigration.resource(store,config)
     def observe: IO[RootOwnershipState] = IO.blocking(store.rootUnit(None)(_.observation))
@@ -297,8 +298,9 @@ object BackendFixture:
   /** A start in memory, in `Main.buildResources`' order without the database: the claims on the root directories, the
     * services over one `MemoryStore`, of which the start is a client while it runs, then `Main.startup`. The services
     * and the start use the store's ports as `around` hands them on. */
+  private val standardError: String => IO[Unit] = line => IO(System.err.println(line))
   private def memoryService(store: MemoryStore,config: Config,recover: Boolean,authority: Option[RootAuthorityProvider],
-    around: StartStores => StartStores): Resource[IO,Started] = for
+    around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = for
     files <- RootDirectories.resource(config,recover)
     root = files.payload
     lease = files.lease
@@ -314,5 +316,5 @@ object BackendFixture:
     artifacts = new Artifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults)
     accounts = new Accounts(metadata,auth)
     search = new Search(stores.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),models)
-    _ <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search))
+    _ <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search,lines))
   yield Started(artifacts,search,new SearchWorker(stores.search.indexing,models,config.embedding),metadata,accounts)

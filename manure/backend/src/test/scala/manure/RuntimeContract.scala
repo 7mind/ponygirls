@@ -143,7 +143,7 @@ abstract class RuntimeContract(postgres: Boolean) extends FunSuite:
       val faults = new StoreFaults
       def failed(port: String,skip: Int,cause: Throwable,point: FaultPoint): IO[Option[String]] =
         faults.fail(port,cause,point,skip) *>
-          deployment.store.startOver(deployment.config,s => StartStores(faults.metadata(s.metadata),faults.search(s.search),faults.binding(s.binding)))
+          deployment.store.startOver(deployment.config,s => StartStores(faults.metadata(s.metadata),faults.search(s.search),faults.binding(s.binding)),_ => IO.unit)
             .use(_ => IO.unit).attempt.map(_.left.toOption.map(error => Main.failureLine(error)._2))
       def line(stage: String,code: String): Option[String] = Some(s"""manure failure stage=$stage code=$code error=StorageFailure message="$code"""")
       /** Every class at each of these units of a start, each start refused its unit. */
@@ -165,6 +165,46 @@ abstract class RuntimeContract(postgres: Boolean) extends FunSuite:
         _ <- deployment.start(deployment.config).use(_ => IO.unit)
         after <- deployment.store.observe
         _ <- IO(assertEquals(after.binding.map(_.bytes.toVector),bound.binding.map(_.bytes.toVector)))
+      yield ()
+    }
+  }
+
+  // ---- A start passes by an upload whose unit of work is too long (slice S2-PM, design 2.6). ----
+
+  test("a start passes by an upload whose repair the store ends as too long: the start succeeds, one line says how many were left and with which code, and each upload is as it was and can be finished; any other class at that unit ends the start") {
+    run { deployment =>
+      val identity = new Auth(deployment.config.users).authenticate(deployment.ownerToken).get
+      val content = Exact.utf8("resumable")
+      val sha = SecretCodec.sha256(content)
+      val request = InitUpload("too long to repair",ArtifactKind.File,Visibility.Internal,Vector(ManifestEntry("file.txt",false,content.length,sha)),None,Vector.empty,None,None)
+      val faults = new StoreFaults
+      val tooLong = ponygirls.storage.StorageFailure(ponygirls.storage.StorageFailureClass.UnitTooLong,None)
+      /** A start over a store that fails the units armed before it: its failure's line, or the lines it wrote and
+        * what `use` found in the started service. */
+      def start[A](use: Started => IO[A]): IO[Either[String,(Vector[String],A)]] = cats.effect.Ref.of[IO,Vector[String]](Vector.empty).flatMap { written =>
+        deployment.store.startOver(deployment.config,s => StartStores(faults.metadata(s.metadata),s.search,s.binding),line => written.update(_ :+ line))
+          .use(use).attempt.flatMap(result => written.get.map(lines => result.left.map(error => Main.failureLine(error)._2).map(lines -> _)))
+      }
+      /** The uploads as the store and the root hold them: state, acknowledged bytes and receipts. */
+      def held(services: Started,ids: Vector[String]): IO[Vector[(UploadState,Long,Int)]] = ids.traverse { id =>
+        (services.artifacts.status(identity,id),services.metadata.read(_.receipts(id,"file.txt").size)).mapN((progress,receipts) => (progress.state,progress.files.map(_.receivedBytes).sum,receipts))
+      }
+      for
+        // Two uploads with their bytes acknowledged, not finished: each start repairs each in a unit of its own.
+        ids <- deployment.start(deployment.config).use { services => (1 to 2).toVector.traverse { _ =>
+          services.artifacts.init(identity,request).flatMap(a => services.artifacts.putChunk(identity,a.artifact.id,"file.txt",0,content,sha).as(a.artifact.id))
+        }}
+        // A start's units of the metadata port: the accounts, recovery's page, then a repair for each upload.
+        _ <- faults.fail("metadata",tooLong,FaultPoint.Refused,2) *> faults.fail("metadata",tooLong,FaultPoint.Refused,0)
+        passed <- start(services => held(services,ids))
+        _ <- IO(assertEquals(passed,Right((Vector("manure warning stage=reconcile left=2 code=unit-too-long"),Vector.fill(2)((UploadState.Uploading,content.length.toLong,1))))))
+        // Every other class at that unit ends the start at its stage, with the class's code.
+        _ <- StoreFaults.classes.filterNot(_ == tooLong).traverse_ { cause =>
+          faults.fail("metadata",cause,FaultPoint.Refused,2) *> start(_ => IO.unit).map(assertEquals(_,Left(s"""manure failure stage=reconcile code=${cause.getMessage} error=StorageFailure message="${cause.getMessage}"""")))
+        }
+        // A start that repairs them writes no line, and an upload that was passed by is finished as any other.
+        finished <- start(services => ids.traverse(id => services.artifacts.finish(identity,id).map(_.state)))
+        _ <- IO(assertEquals(finished,Right((Vector.empty,Vector.fill(2)(UploadState.Ready)))))
       yield ()
     }
   }
