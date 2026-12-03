@@ -23,14 +23,50 @@ import manure.storage.RootLease
   * ends with one line that carries the failure's code.
   */
 trait Metadata:
+  /** A unit of work that may write: `body` runs once, over a view that reads and writes. */
   def transaction[A](body: MetadataTxn => A): IO[A]
+  /** A unit of work that only reads: `body` runs once, over a view that has no call that writes. It sees what units
+    * of work that ended wrote and nothing of any other; each call answers from one state; a store may answer every
+    * call of the unit from one state and need not; where the store can, the unit waits for no unit that writes. It
+    * leaves nothing behind, so after any failure it may be run again.
+    *
+    * A store that has no unit of work that only reads runs `body` as a unit that may write: that is the body here,
+    * which keeps every sentence above and gains nothing. A store that can do better overrides it, as both stores of
+    * today do.
+    */
+  def read[A](body: MetadataReads => A): IO[A] = transaction(body)
   /** Background work (restart-robustness spec §5: the sweeper) through the background admission; without one, here. */
   def background: Metadata = this
-trait MetadataTxn:
-  def accounts: AuthTxn
+/** What a unit of work of [[Metadata]] reads: the view of a unit that only reads, and the reading half of
+  * [[MetadataTxn]]. No call here writes. */
+trait MetadataReads:
+  def accounts: AuthReads
   def artifact(id: String): Option[Artifact]
+  /** The stored artifacts after `after`, whole, in the order of the ids, at most `limit`; fewer than `limit` only
+    * when none follows. */
   def artifacts(after: Option[String], limit: Int): Vector[Artifact]
+  /** The ids of the stored artifacts after `after`, in the order of the ids, at most `limit`; fewer than `limit`
+    * only when none follows. For a caller that needs the ids and nothing else of the artifacts (the cleaner): a
+    * store reads no manifest for it. */
+  def ids(after: Option[String], limit: Int): Vector[String]
+  /** The ids that may be due: ids in the order of the ids, after `after`, at most `limit`, among them every artifact
+    * whose expiry is at or before `now` and every artifact in `uploading`, as the store holds them when the call
+    * reads. A store may answer more, up to every id. Fewer than `limit` are answered only when no id that has to be
+    * answered follows the last one. The caller judges each artifact again, in a unit of its own and by its own
+    * clock: an id answered needlessly costs that unit and nothing else, and an artifact that becomes due after the
+    * call is answered by a later one. */
+  def due(after: Option[String], limit: Int, now: Double): Vector[String]
   def catalogue(selection: CataloguePolicy.Selection): Vector[Artifact]
+  def externalPassword(id: String): Option[ExternalPasswordSecret]
+  def reservation: Long
+  def sessions(user: Option[String]): Long
+  def receipts(id: String, path: String): Vector[Receipt]
+  def oneTime(hash: String): Option[OneTimeGrant]
+  def content(hash: String): Option[ContentGrant]
+/** The view of a unit of work of [[Metadata]] that may write: what [[MetadataReads]] reads, and every call that
+  * writes. */
+trait MetadataTxn extends MetadataReads:
+  def accounts: AuthTxn
   /** Stores the artifact in the place of the one with its id and, in this unit of work, projects it into the search
     * index ([[SearchProjection.put]]): the artifact and its projection take effect together or not at all, and no
     * unit of work of [[SearchStore]] sees one without the other. A ready artifact becomes the head of its source
@@ -39,17 +75,11 @@ trait MetadataTxn:
   /** Deletes the artifact with its receipts, grants, recoverable password and search snapshots and, in this unit of
     * work, hides it from every query ([[SearchProjection.remove]]); nothing for an unknown id. */
   def delete(id: String): Unit
-  def externalPassword(id: String): Option[ExternalPasswordSecret]
   def putExternalPassword(id: String, password: Option[ExternalPasswordSecret]): Unit
-  def reservation: Long
-  def sessions(user: Option[String]): Long
-  def receipts(id: String, path: String): Vector[Receipt]
   def putReceipt(receipt: Receipt): Unit
   def deleteReceipt(id: String, path: String, offset: Long): Unit
   def clearReceipts(id: String): Unit
-  def oneTime(hash: String): Option[OneTimeGrant]
   def putOneTime(grant: OneTimeGrant): Unit
-  def content(hash: String): Option[ContentGrant]
   def putContent(grant: ContentGrant): Unit
   def deleteContent(hash: String): Unit
   def trimContent(id: String, max: Int, newestHash: String): Unit
@@ -62,15 +92,22 @@ trait JdbcTransactions:
   /** The background admission's transactions (restart-robustness spec §5); without one, these. */
   def background: JdbcTransactions = this
 
+/** [[Metadata]] on PostgreSQL. A unit of work of either kind is one transaction under the validated root lease that
+  * takes the metadata lock first. A unit that only reads is the transaction such reads ran in before the port had
+  * the entry, with the statements they sent, over a view that has no call that writes ([[PostgresReads]]): it waits
+  * for the unit before it, as every unit here does.
+  */
 final class PostgresMetadata(database: JdbcTransactions, root: RootLease, search: PostgresSearch) extends Metadata:
   override lazy val background: Metadata = new PostgresMetadata(database.background,root,search)
-  override def transaction[A](body: MetadataTxn => A): IO[A] = database.transaction { connection =>
+  private def unit[A](work: Connection => A): IO[A] = database.transaction { connection =>
     root.run {
       // Fixed namespace, never derived from user data; transaction-scoped lock.
       Jdbc.exec(connection, "SELECT pg_advisory_xact_lock(714159263)")
-      body(new PostgresTxn(connection,search))
+      work(connection)
     }
   }
+  override def transaction[A](body: MetadataTxn => A): IO[A] = unit(connection => body(new PostgresTxn(connection,search)))
+  override def read[A](body: MetadataReads => A): IO[A] = unit(connection => body(new PostgresReads(connection)))
 
 private[manure] object Jdbc:
   type Param = String | Array[Byte] | Long | Int | Double | Boolean | Null
@@ -168,8 +205,9 @@ private[manure] object CatalogueSql:
       ORDER BY page.sort_value $direction NULLS LAST,page.id $direction"""
     (sql,params :+ s.fetch)
 
-private[manure] final class PostgresTxn(c: Connection,search: PostgresSearch) extends MetadataTxn:
-  val accounts: AuthTxn = PostgresAuthTxn(c)
+/** What a unit of work reads on PostgreSQL, on the unit's connection: the statements of [[MetadataReads]], which are
+  * those of the transactions these reads ran in before, row locks included. */
+private[manure] sealed abstract class PostgresView(c: Connection) extends MetadataReads:
   import Jdbc.*
   private def readArtifact(r: ResultSet): Artifact = Artifact(
     text(r,"id"),text(r,"name"),ArtifactKind.parse(text(r,"kind")),Visibility.parse(text(r,"visibility")),
@@ -183,9 +221,39 @@ private[manure] final class PostgresTxn(c: Connection,search: PostgresSearch) ex
     after match
       case None => rows(c,"SELECT * FROM manure.artifacts ORDER BY id LIMIT ?",limit)(readArtifact)
       case Some(id) => rows(c,"SELECT * FROM manure.artifacts WHERE id>? ORDER BY id LIMIT ?",Exact.utf8(id),limit)(readArtifact)
+  /** The statement of `artifacts`, with its text and parameters, of which the ids are kept. */
+  def ids(after: Option[String], limit: Int): Vector[String] = artifacts(after,limit).map(_.id)
+  /** Every id of the page, by the statement of `artifacts` with its text and parameters: the caller's unit for each
+    * id decides, as it did when the page was `artifacts`. */
+  def due(after: Option[String], limit: Int, now: Double): Vector[String] = artifacts(after,limit).map(_.id)
   def catalogue(selection: CataloguePolicy.Selection): Vector[Artifact] =
     val (sql,params) = CatalogueSql.page(selection)
     rows(c,sql,params*)(readArtifact)
+  def externalPassword(id: String): Option[ExternalPasswordSecret] =
+    rows(c,"SELECT password FROM manure.external_passwords WHERE artifact_id=?",Exact.utf8(id))(r => ExternalPasswordSecret(text(r,"password"))).headOption
+  def reservation: Long = rows(c,"SELECT COALESCE(SUM(reserved_bytes),0) FROM manure.artifacts")(_.getLong(1)).head
+  def sessions(user: Option[String]): Long =
+    val sql = "SELECT COUNT(*) FROM manure.artifacts WHERE state IN (?,?)"
+    user match
+      case None => rows(c,sql,Exact.utf8("uploading"),Exact.utf8("publishing"))(_.getLong(1)).head
+      case Some(u) => rows(c,sql + " AND created_by_user=?",Exact.utf8("uploading"),Exact.utf8("publishing"),Exact.utf8(u))(_.getLong(1)).head
+  def receipts(id: String, path: String): Vector[Receipt] = rows(c,"SELECT * FROM manure.receipts WHERE artifact_id=? AND path=? ORDER BY \"offset\"",Exact.utf8(id),Exact.utf8(path)) { r =>
+    Receipt(text(r,"artifact_id"),text(r,"path"),r.getLong("offset"),r.getLong("length"),text(r,"sha256"))
+  }
+  def oneTime(hash: String): Option[OneTimeGrant] = rows(c,"SELECT * FROM manure.one_time_grants WHERE grant_hash=? FOR UPDATE",Exact.utf8(hash)) { r =>
+    OneTimeGrant(text(r,"grant_hash"),text(r,"artifact_id"),text(r,"principal"),time(r,"expires_at"),r.getLong("used") != 0,optional(r,"user_id"),optional(r,"token_id"),optional(r,"token_digest"))
+  }.headOption
+  def content(hash: String): Option[ContentGrant] = rows(c,"SELECT * FROM manure.content_grants WHERE grant_hash=? FOR UPDATE",Exact.utf8(hash)) { r =>
+    ContentGrant(text(r,"grant_hash"),text(r,"artifact_id"),time(r,"expires_at"),time(r,"created_at"),optional(r,"user_id"),optional(r,"token_id"),optional(r,"token_digest"),optional(r,"pwd_hash"))
+  }.headOption
+
+/** The view of a unit of work that only reads, on PostgreSQL: no call that writes. */
+private[manure] final class PostgresReads(c: Connection) extends PostgresView(c):
+  val accounts: AuthReads = PostgresAuthReads(c)
+
+private[manure] final class PostgresTxn(c: Connection,search: PostgresSearch) extends PostgresView(c),MetadataTxn:
+  val accounts: AuthTxn = PostgresAuthTxn(c)
+  import Jdbc.*
   def put(a: Artifact): Unit =
     exec(c,"""INSERT INTO manure.artifacts
     (id,name,kind,visibility,created_by_user,created_by_token,created_at,created_at_s,expires_at,expires_at_s,state,total_bytes,file_count,reserved_bytes,ext_pwd_hash,last_activity_at,manifest_json,tags_json,hostname,project_path,created_at_s_value,expires_at_s_value,last_activity_at_value)
@@ -203,30 +271,13 @@ private[manure] final class PostgresTxn(c: Connection,search: PostgresSearch) ex
     search.put(c,a)
   def delete(id: String): Unit =
     search.remove(c,id); revokeArtifact(id); clearReceipts(id); exec(c,"DELETE FROM manure.artifacts WHERE id=?",Exact.utf8(id))
-  def externalPassword(id: String): Option[ExternalPasswordSecret] =
-    rows(c,"SELECT password FROM manure.external_passwords WHERE artifact_id=?",Exact.utf8(id))(r => ExternalPasswordSecret(text(r,"password"))).headOption
   def putExternalPassword(id: String, password: Option[ExternalPasswordSecret]): Unit = password match
     case None => exec(c,"DELETE FROM manure.external_passwords WHERE artifact_id=?",Exact.utf8(id))
     case Some(secret) => exec(c,"INSERT INTO manure.external_passwords(artifact_id,password) VALUES(?,?) ON CONFLICT(artifact_id) DO UPDATE SET password=excluded.password",Exact.utf8(id),Exact.utf8(secret.reveal))
-  def reservation: Long = rows(c,"SELECT COALESCE(SUM(reserved_bytes),0) FROM manure.artifacts")(_.getLong(1)).head
-  def sessions(user: Option[String]): Long =
-    val sql = "SELECT COUNT(*) FROM manure.artifacts WHERE state IN (?,?)"
-    user match
-      case None => rows(c,sql,Exact.utf8("uploading"),Exact.utf8("publishing"))(_.getLong(1)).head
-      case Some(u) => rows(c,sql + " AND created_by_user=?",Exact.utf8("uploading"),Exact.utf8("publishing"),Exact.utf8(u))(_.getLong(1)).head
-  def receipts(id: String, path: String): Vector[Receipt] = rows(c,"SELECT * FROM manure.receipts WHERE artifact_id=? AND path=? ORDER BY \"offset\"",Exact.utf8(id),Exact.utf8(path)) { r =>
-    Receipt(text(r,"artifact_id"),text(r,"path"),r.getLong("offset"),r.getLong("length"),text(r,"sha256"))
-  }
   def putReceipt(r: Receipt): Unit = exec(c,"INSERT INTO manure.receipts(artifact_id,path,\"offset\",length,sha256) VALUES(?,?,?,?,?)",Exact.utf8(r.artifactId),Exact.utf8(r.path),r.offset,r.length,Exact.utf8(r.sha256))
   def deleteReceipt(id: String,path: String,offset: Long): Unit = exec(c,"DELETE FROM manure.receipts WHERE artifact_id=? AND path=? AND \"offset\"=?",Exact.utf8(id),Exact.utf8(path),offset)
   def clearReceipts(id: String): Unit = exec(c,"DELETE FROM manure.receipts WHERE artifact_id=?",Exact.utf8(id))
-  def oneTime(hash: String): Option[OneTimeGrant] = rows(c,"SELECT * FROM manure.one_time_grants WHERE grant_hash=? FOR UPDATE",Exact.utf8(hash)) { r =>
-    OneTimeGrant(text(r,"grant_hash"),text(r,"artifact_id"),text(r,"principal"),time(r,"expires_at"),r.getLong("used") != 0,optional(r,"user_id"),optional(r,"token_id"),optional(r,"token_digest"))
-  }.headOption
   def putOneTime(g: OneTimeGrant): Unit = exec(c,"""INSERT INTO manure.one_time_grants(grant_hash,artifact_id,principal,expires_at,used,user_id,token_id,token_digest,expires_at_value) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(grant_hash) DO UPDATE SET used=excluded.used""",Exact.utf8(g.hash),Exact.utf8(g.artifactId),Exact.utf8(g.principal),Exact.timestamp(g.expiresAt),if g.used then 1L else 0L,bytes(g.userId),bytes(g.tokenId),bytes(g.tokenDigest),g.expiresAt)
-  def content(hash: String): Option[ContentGrant] = rows(c,"SELECT * FROM manure.content_grants WHERE grant_hash=? FOR UPDATE",Exact.utf8(hash)) { r =>
-    ContentGrant(text(r,"grant_hash"),text(r,"artifact_id"),time(r,"expires_at"),time(r,"created_at"),optional(r,"user_id"),optional(r,"token_id"),optional(r,"token_digest"),optional(r,"pwd_hash"))
-  }.headOption
   def putContent(g: ContentGrant): Unit = exec(c,"INSERT INTO manure.content_grants(grant_hash,artifact_id,expires_at,created_at,user_id,token_id,token_digest,pwd_hash,expires_at_value,created_at_value) VALUES(?,?,?,?,?,?,?,?,?,?)",Exact.utf8(g.hash),Exact.utf8(g.artifactId),Exact.timestamp(g.expiresAt),Exact.timestamp(g.createdAt),bytes(g.userId),bytes(g.tokenId),bytes(g.tokenDigest),bytes(g.passwordHash),g.expiresAt,g.createdAt)
   def deleteContent(hash: String): Unit = exec(c,"DELETE FROM manure.content_grants WHERE grant_hash=?",Exact.utf8(hash))
   def trimContent(id: String,max: Int,newestHash: String): Unit =

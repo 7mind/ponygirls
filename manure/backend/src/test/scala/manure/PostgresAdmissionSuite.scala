@@ -66,6 +66,10 @@ final class PostgresAdmissionSuite extends FunSuite:
               result.foreach(a => events.add(Observation("page",a)))
               if first.compareAndSet(true,false) then pauseAfterCommit=true
               result
+            def ids(after: Option[String],limit: Int): Vector[String] = tx.ids(after,limit)
+            // A pass's page, observed whole: the store's page of artifacts, of which the pass is answered every id.
+            // PostgreSQL answers `due` so, by this statement.
+            def due(after: Option[String],limit: Int,now: Double): Vector[String] = artifacts(after,limit).map(_.id)
             def catalogue(s: CataloguePolicy.Selection): Vector[Artifact] = tx.catalogue(s)
             def put(a: Artifact): Unit = tx.put(a)
             def delete(id: String): Unit = tx.delete(id)
