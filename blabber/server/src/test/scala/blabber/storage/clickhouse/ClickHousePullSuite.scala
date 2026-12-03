@@ -171,6 +171,35 @@ final class ClickHousePullSuite extends PullFixture {
     })
   }
 
+  test("what the work of one pull throws after it wrote is that pull's alone: a pull that is decided again in a step, acknowledged there and then fails at a message it cannot read, fails with that, and its scope is dropped: nothing of it exists, the next pull of the same session is decided from the participant as it was, and the step records it and the pull of another session") {
+    run(one().use { f => import f.*; for {
+      alice <- agent(store, "alice", "pi:a1", "api")
+      bob <- agent(store, "bob", "pi:b1", "reviewer")
+      carol <- agent(store, "carol", "pi:c1", "worker")
+      _ <- post(store, alice, "one") *> post(store, alice, "two")
+      _ <- steps.hold
+      // Bob's first pull reads the second message; his second is beyond the head and reads none; Carol's stands.
+      failing <- pull(store, bob, after = 1, at = Start.plusSeconds(10), activity = Some(Activity.Busy)).attempt.start
+      _ <- waits(1)
+      second <- pull(store, bob, after = 100, at = Start.plusSeconds(20)).start
+      _ <- waits(2)
+      other <- pull(store, carol, after = 2, at = later).start
+      _ <- waits(3)
+      // Between the answers and the step: the second message's row becomes one that cannot be read, and Bob's
+      // session attaches again, so that the step decides his pulls again and reads his messages itself.
+      _ <- engine.write(_.put(ponygirls.clickhouse.Row(BlabberKinds.Message, Keys.message(MainRoom, 2, ClickHouseAdapter.Shape.bucket), "{", ponygirls.clickhouse.Columns.empty)))
+      _ <- reattached(store, bob)
+      before <- steps.steps
+      _ <- steps.release
+      outcomes <- (failing.joinWithNever, second.joinWithNever, other.joinWithNever).tupled
+      after <- (recorded(store, bob.id), recorded(store, carol.id), steps.steps).tupled
+      // The first pull had written its acknowledgement, with its activity, when it failed: none of it is left, in
+      // the block or in what the unit answered the second pull from.
+      _ = assertEquals((outcomes._1.isLeft, outcomes._1.left.toOption.flatMap(StorageFailure.classOf), outcomes._2.map(_.head), outcomes._3.map(_.head), after),
+        (true, Option.empty[StorageFailureClass], Some(2), Some(2), ((2, Some(Start.plusSeconds(20)), Activity.Unknown, true), (2, Some(later), Activity.Unknown, true), before :+ 3)))
+    } yield () })
+  }
+
   test("a step that the engine's queue of units that may write refuses has taken no pull when it fails: it then takes what waits at that moment, as far as a step reaches, and fails each of those pulls with the refusal, admission-full, which carries no class; no pull is left waiting, nothing of them exists, and made again they are recorded") {
     run(one(engine = config => config.copy(writers = AdmissionConfig(1, 1, 30.seconds))).use { f => import f.*
       val gate = new Gate
