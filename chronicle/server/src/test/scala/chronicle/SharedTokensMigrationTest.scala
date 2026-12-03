@@ -894,4 +894,37 @@ FOR EACH ROW WHEN (
     holding(service(bounded)(_.initialize()))
     assertEquals(bearer(new Auth(db,config),token.secret),Right(("a",Some(token.id),List(Scope.Read),false)))
   }}
+
+  // Two starts at once. The start lock lets one run its first phase while the other waits, and the second then finds
+  // both moves done. Barriers in PostgreSQL, no timing: another connection holds the earlier table of tokens shared, so
+  // the first start waits inside its first phase, at the guarded statement of 005, and holds the start lock; the second
+  // start is then seen in the catalog waiting for that lock; only then is the barrier released.
+  test("two starts at once on a database of the release before 034: the second waits for the start lock while the first is inside its first phase; both end well, the session and the token are in the library's tables once, the ledger has its rows 34 and 35, both views are there, and both credentials work") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize(); earlier(db); beforeSessions(db)
+    val cookie=Wire.secret()
+    val token=db.transaction { c => Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) VALUES(?,'a')",Wire.hash(cookie)); planted(c,"a",name="of the release before 034") }
+    assertEquals(db.transaction(c => (List("ch_sessions","ch_tokens").map(kindUnder(c,_)),List(34,35).map(ledger(c,_)),List("ponygirls_account_sessions","ponygirls_account_tokens").map(table => Sql.one(c,s"SELECT count(*) FROM $table")(_.getInt(1))))),
+      (List(Some("r"),Some("r")),List(false,false),List(Some(0),Some(0))))
+    def seen(sql: String,args: Sql.Param*): Unit = { McpTestFixtures.await(IO.blocking(db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1)).get)))(_>=1).unsafeRunSync(); () }
+    val holder=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+    val (first,second)=try {
+      holder.setAutoCommit(false)
+      exec(holder,"LOCK TABLE ch_tokens IN ACCESS SHARE MODE")
+      val pid=Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
+      val first=Future(service(config)(_.initialize()))(scala.concurrent.ExecutionContext.global)
+      seen("SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)
+      val second=Future(service(config)(_.initialize()))(scala.concurrent.ExecutionContext.global)
+      // The start lock (PostgresLifecycle: pg_advisory_xact_lock(71393721)) as the catalog shows one that is waited for.
+      seen("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=0 AND objid=71393721 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())")
+      holder.rollback()
+      (first,second)
+    } finally { try holder.rollback() finally holder.close() }
+    Await.result(first,60.seconds); Await.result(second,60.seconds)
+    db.transaction { c =>
+      assertEquals((List("ch_sessions","ch_tokens").map(kindUnder(c,_)),Sql.rows(c,"SELECT version FROM ch_schema_migrations WHERE version IN(34,35) ORDER BY version")(_.getInt(1))),(List(Some("v"),Some("v")),List(34,35)))
+      assertEquals((Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1)),held(c).map(row => (row.id,row.name))),(Some(1),List((token.id.toString,"of the release before 034"))))
+    }
+    val auth=new Auth(db,config)
+    assertEquals((auth.browser(cookie).user.id,bearer(auth,token.secret)),("a",Right(("a",Some(token.id),List(Scope.Read),false))))
+  }}}
 }
