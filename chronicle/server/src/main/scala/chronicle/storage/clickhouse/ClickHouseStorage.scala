@@ -3,7 +3,7 @@ package chronicle.storage.clickhouse
 import cats.effect.IO
 import cats.effect.unsafe.IORuntime
 import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, ArchiveDeclaration, ArchiveLifecycle, Check, CheckpointKey, Claim, ClaimLane, ClaimOrderReseed, ClaimOutcome,
-  ClaimScope, Config, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
+  ClaimScope, Config, DeclaredDirectoryRule, DeclaredUser, DomainError, IndexProfile, IndexProfileCatalog, IndexingStage, JsonUtf8Size, LargeJobs, OwnerTarget, PartialLoad, ProviderFailure, ProviderOutcome,
   ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
@@ -497,7 +497,10 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     // 4. The users: all disabled, then the declared ones written, over the users as the unit read them.
     val known = Users.rest(view, User, found.ranges(0)).map(UserRow.value).map(user => user.id -> user).toMap
     val users = mutable.Map.from(known.view.mapValues(_.copy(enabled = false)))
-    declaration.users.foreach { (declared: DeclaredUser) =>
+    val declaredUsers = declaration.users
+    // The declaration's rule, of every store's start: refused `config` before a user is written (DeclaredDirectoryRule).
+    DeclaredDirectoryRule(declaredUsers.map(user => user.id -> user.login))
+    declaredUsers.foreach { (declared: DeclaredUser) =>
       Check(Keys.fits(declared.id) && Keys.fits(declared.login), "config", "a user's id or login is too long for a key of this store")
       if (users.exists((id, user) => id != declared.id && user.login == declared.login))
         throw StorageFailure(StorageFailureClass.Fault, Some("login-held"), new IllegalStateException("a login is held by one user of the store"))
