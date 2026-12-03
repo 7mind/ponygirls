@@ -137,7 +137,8 @@ private[postgres] object PostgresExport {
           // would refuse it, so it is told as that, with the one command that takes it.
           def retiredEarlier(): Nothing = throw TransferRefused(TransferRefusal.SourceRetiredEarlier)
           val applied = Sql.rows(c, "SELECT version FROM schema_migrations")(_.getString(1)).toSet
-          val retirement = Migrations.laidOut(applied).getOrElse(if (Migrations.retiredEarlier(applied)) retiredEarlier() else notCurrent())
+          val retirement = Migrations.laidOut(applied).getOrElse(
+            if (Migrations.retiredEarlier(applied)) retiredEarlier() else if (Migrations.retiredByLater(applied).nonEmpty) throw TransferRefused(TransferRefusal.RetiredByLater) else notCurrent())
           // Account tables that are not this binary's: below its version an earlier build's, above it a later build's.
           if (!AccountExportSql.current(c)) {
             if (retirement.isEmpty) notCurrent() else if (Migrations.accountsLater(c)) throw TransferRefused(TransferRefusal.RetiredByLater) else retiredEarlier()
