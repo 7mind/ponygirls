@@ -73,19 +73,18 @@
 > table (`rate_map_max_entries`, shared with the mutation and navigation keys) is full, so a client can still be
 > refused because others filled it. This is not a deployment authorization.
 
-> **Replies when the store fails, and a file beside a deletion (owner decisions Q354 and Q355, 2026-12-03):**
+> **Replies when the store fails, and a file beside a deletion (owner decisions Q354, Q355 and Q373, 2026-12-03):**
 > "The store fails" means that a unit of work of the metadata store was refused or ended by the store, or that its
 > answer was lost: nothing the client sent is wrong, and the same request is to be made again. Three replies follow.
-> (1) Every `503 unavailable` that answers such a failure carries `Retry-After: 5`. §7.4 said so of the artifact
-> routes; it now holds on the account plane too (`/api/account/v1…`), on every route of it, where only
-> `POST /api/account/v1/login` carried one. A `503` of the account plane that has another cause (the request ran
-> out of `request_timeout_s`, a credential file cannot be read, the account rules refuse) is as it was: with
-> `Retry-After` on the sign-in route and where the account protocol's dispatcher answers, without it elsewhere.
+> (1) Every `503 unavailable` carries `Retry-After: 5`. §7.4 said so of the artifact routes; it now holds on the
+> account plane too (`/api/account/v1…`), on every route of it and whatever raised the `503` (the store, the
+> admission of its connections, `request_timeout_s`, a credential file that cannot be read, the account rules),
+> where only `POST /api/account/v1/login` and the account protocol's dispatcher carried one.
 > (2) §6.3, "`publishing` → 409 `state-conflict`": a publish that finds the artifact `publishing` recovers it by the
 > table above and answers `409 state-conflict` when that recovery succeeded (the conflict is real: this request
 > completed another publish; asked again it is answered `ready`) or failed with a file error. When the store failed
-> the recovery, the answer is `503 unavailable` with `Retry-After: 5`: the artifact is still `publishing`, and the
-> same request made again recovers it.
+> the recovery, or refused it a connection, the answer is `503 unavailable` with `Retry-After: 5`: the artifact is
+> still `publishing`, and the same request made again recovers it.
 > (3) §7.2 and §7.3, a file's bytes (`…/files/<p>/content` of the API, and under the artifact's origin the file's
 > own path, `/__manure/raw/<p>`, `/__manure/files/<p>/content` and `/__manure/view/<p>` with a `Range`): the file is
 > opened before the head of the response is made. A request for a file of an artifact that is deleted meanwhile is
