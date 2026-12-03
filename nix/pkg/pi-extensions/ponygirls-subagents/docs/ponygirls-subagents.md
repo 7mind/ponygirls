@@ -238,6 +238,10 @@ concatenation of attributed verdicts and errors from all candidate rounds after
 the task settles, with the same `offset`/`length`/`nextOffset` contract.
 `result.reviewCount` indicates how many reports are available; `task_run_id`
 selects a historical run. Feedback is durable and is not cut at `result_limit`.
+A verdict is shown as it was recorded: with the answer text (`reason`) of an
+approval or a revision and the advisories of a blocked verdict when the
+reviewer gave them. A verdict recorded before the gate kept these two has
+neither, whatever its reviewer sent.
 
 - **Retention.** By default the first 8,000 characters are kept. `spawn_agent`
   takes `result_limit` (characters, an integer from 8,000 to 524,288) to
