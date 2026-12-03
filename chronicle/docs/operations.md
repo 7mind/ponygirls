@@ -516,18 +516,23 @@ below).
   sign-ins, also for a user that start added or enabled again, and for the accounts of the imperative plane while the
   stand-by has `accounts.enabled` off, until it is restarted with the new configuration. Before this release it
   followed `ch_users` as the start wrote it.
-- **A start beside a serving stand-by, after the first application.** A later start no longer takes `ch_sessions` or
-  the shared session table exclusively: reads of sessions (every authenticated request) and renewals are served while
-  its first transaction runs. Sign-ins and sign-outs wait for that transaction to end, because the library's
-  initialiser holds the session table in `SHARE` mode from its index statements on; a sign-out, a token's mint or
-  revocation and a profile switch that hold the user's row when the start reaches it are in each other's way with the
-  start, and PostgreSQL ends one of the two (`deadlock detected`): the request is answered `503` or `500`
-  `unavailable` and can be sent again, or the start fails, leaves nothing and is started again. The same held before
-  this release, where the start took `ch_sessions` exclusively and every session read waited as well.
+- **A start beside a serving stand-by, after the first application.** A later start no longer takes the session
+  table exclusively: reads of sessions (every authenticated request) and renewals are served while its first
+  transaction runs. Sign-ins and sign-outs wait for the end of that transaction from the library initialiser's index
+  statements on, which hold the session table in `SHARE` mode (a few milliseconds in a start that changes nothing). A
+  sign-out, a token's mint or revocation and a profile switch that hold their user's row when the start reaches the
+  users can still be in the start's way, and the start in theirs; PostgreSQL then ends one of the two (`deadlock
+  detected`): the request is answered `503` or `500` `unavailable` and can be sent again, or the start fails, leaves
+  nothing and is started again. Before this release every start beside a stand-by did that to the session reads in
+  flight: measured on the test host, each such start took about a second and ended one authenticated request of each
+  concurrent caller; with this release, in the same arrangement, no request was ended.
 - **Cost.** Resolving a session is four statements where it was one (the directory of imperative accounts, the
   session's row, its user's fingerprint, the user's row in `ch_users`; three for an account of the imperative plane),
-  and so is every check of a session inside a request: a raw download repeats it for each window. A configured user's
-  sign-in is two transactions with the password's check between them, where it was one with the check inside.
+  and so is every check of a session inside a request: a raw download repeats it for each window. The directory's
+  statement reads every imperative account's row, with the master switch on or off, so a check costs more the more
+  such accounts the database holds. A configured user's sign-in is two transactions with the password's check
+  between them, where it was one with the check inside; a sign-in for a login that names nobody costs one check of a
+  password, where it cost two.
 - `check-legacy-free.sql` reads the sessions with an end from the shared table (`LP.sessions.deadline`) and expects
   `ponygirls_account_sessions` in place of `ch_sessions`.
 
