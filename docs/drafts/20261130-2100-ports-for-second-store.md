@@ -1549,6 +1549,16 @@ is untouched, and no statement of PostgreSQL changed. Evidence:
   expires while its job is queued.
 - *The measurements* (`ClickHouseSearchMeasurements`, `blabber/README.md`, "Search at a chat's size").
 
+**One existing case follows production's part** (ruled by the integrator on 2026-12-03, on the measurement; the
+owner is told). `ClickHouseStorageSuite`, "production's bucket of 1 024: … retention deletes eight a call", pinned
+the part at 8: the shape `StoreShape(1024, 256, 256, 8)`, and two calls of `expire` under the cutoff Start + 20 s
+answering `(8, 0, true)` with 17 and 18 the oldest messages left. With the part at 256 its name says 256, the shape's
+fourth number is 256, the cutoff is two parts and three seconds after the start (515 s: 514 of the case's 1 030
+messages are due, two parts and two more), and the two calls answer `(256, 0, true)` with 513 and 514 the oldest
+left. One argument of its arrangement (the cutoff) and its expectations changed, so that the case goes on showing
+what it was written to show: a call stops at production's part and says `more`. Its 1 030 messages, their times,
+every read and every other assertion are as they were. No other existing case, assertion or bound changed.
+
 **Where the design and the code differed.**
 
 - *13.6, "remembers the last due key it deleted"* is not enough to keep `expire`'s sentence ("with `more` false
