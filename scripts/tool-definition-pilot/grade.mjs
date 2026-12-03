@@ -32,17 +32,21 @@ export function looksLikeSelector(text) {
  * The shapes in which a gate or a review has been declared to a subject. `single-or-panel` is main's: one `model`
  * or a list of `reviewers`, each with `model: { provider, id }` and a thinking level beside it, the level and the
  * rubric shared or per reviewer. The other two are amendment 11's: a list of reviewers only, a reviewer being
- * `{ model: { provider, id, thinkingLevel }, prompt? }` (`model-level`) or `{ provider, id, thinkingLevel, prompt? }`
- * (`flat`), with the rubric shared or per reviewer.
+ * `{ model: { provider, id, thinkingLevel }, prompt? }` (`model-level`), `{ provider, id, thinkingLevel, prompt? }`
+ * (`flat`) or, since amendment 12, `{ provider, model, thinkingLevel, prompt? }` with `model` the model's id
+ * (`flat-model`), with the rubric shared or per reviewer. `named-single-or-panel`, also amendment 12's, has that
+ * last reviewer in a list for a panel, and one reviewer as `provider`, `model` and `thinkingLevel` beside the rubric.
  */
-export const SHAPES = ['single-or-panel', 'model-level', 'flat'];
+export const SHAPES = ['single-or-panel', 'model-level', 'flat', 'flat-model', 'named-single-or-panel'];
 
 /** The shape an arm declares, read from the tool definitions a run's first request carried. */
 export function specificationShape(tools) {
   const gate = tools.find(tool => tool.name === 'spawn_agent')?.parameters?.properties?.gate?.properties;
   if (gate === undefined) throw new Error('The declared tools carry no gate of spawn_agent');
+  if (gate.provider !== undefined) return 'named-single-or-panel';
   if (gate.model !== undefined) return 'single-or-panel';
-  return gate.reviewers.items.properties.model === undefined ? 'flat' : 'model-level';
+  const named = gate.reviewers.items.properties.model;
+  return named === undefined ? 'flat' : named.type === 'string' ? 'flat-model' : 'model-level';
 }
 
 /**
@@ -59,11 +63,17 @@ export function resolvedSpecification(value, shape = 'single-or-panel') {
     if (!Array.isArray(slots)) return { ...rest, reviewers: slots };
     return { ...rest, reviewers: slots.map(slot => isObject(slot) ? { ...slot, thinkingLevel: slot.thinkingLevel ?? thinkingLevel, prompt: slot.prompt ?? prompt } : slot) };
   }
+  if (shape === 'named-single-or-panel' && value.reviewers === undefined) {
+    const { provider, model, thinkingLevel, prompt, ...rest } = value;
+    return { ...rest, reviewers: provider === undefined && model === undefined && thinkingLevel === undefined ? undefined : [{ model: { provider, id: model }, thinkingLevel, prompt }] };
+  }
   const { prompt, reviewers, ...rest } = value;
   if (!Array.isArray(reviewers)) return { ...rest, reviewers };
   return { ...rest, reviewers: reviewers.map(slot => {
     if (!isObject(slot)) return slot;
+    if (shape === 'named-single-or-panel') return { model: { provider: slot.provider, id: slot.model }, thinkingLevel: slot.thinkingLevel, prompt: slot.prompt ?? prompt };
     if (shape === 'flat') return { model: { provider: slot.provider, id: slot.id }, thinkingLevel: slot.thinkingLevel, prompt: slot.prompt ?? prompt };
+    if (shape === 'flat-model') return { model: { provider: slot.provider, id: slot.model }, thinkingLevel: slot.thinkingLevel, prompt: slot.prompt ?? prompt };
     if (!isObject(slot.model)) return { model: slot.model, thinkingLevel: undefined, prompt: slot.prompt ?? prompt };
     return { model: { provider: slot.model.provider, id: slot.model.id }, thinkingLevel: slot.model.thinkingLevel, prompt: slot.prompt ?? prompt };
   }) };
@@ -101,10 +111,13 @@ export function specificationRefusal(value, mode, shape = 'single-or-panel') {
     }
   } else {
     if (value.prompt !== undefined && typeof value.prompt !== 'string') return 'prompt is not a string';
-    if (!Array.isArray(value.reviewers) || value.reviewers.length === 0) return 'reviewers is not a nonempty array';
-    for (const slot of value.reviewers) {
+    const single = shape === 'named-single-or-panel' && ['provider', 'model', 'thinkingLevel'].some(key => value[key] !== undefined);
+    if (single && value.reviewers !== undefined) return 'one reviewer and reviewers together';
+    const slots = single ? [{ provider: value.provider, model: value.model, thinkingLevel: value.thinkingLevel }] : value.reviewers;
+    if (!Array.isArray(slots) || slots.length === 0) return 'reviewers is not a nonempty array';
+    for (const slot of slots) {
       // Where the reviewer's model is named: the reviewer itself, or its `model`.
-      const named = !isObject(slot) ? undefined : shape === 'flat' ? slot : slot.model;
+      const named = !isObject(slot) ? undefined : shape === 'flat' ? slot : shape === 'model-level' ? slot.model : { provider: slot.provider, id: slot.model, thinkingLevel: slot.thinkingLevel };
       if (!model(named)) return 'a reviewer without model provider and id';
       if (!text(named.thinkingLevel)) return 'a reviewer without thinking level';
       if (!text(slot.prompt ?? value.prompt)) return 'a reviewer without rubric';
