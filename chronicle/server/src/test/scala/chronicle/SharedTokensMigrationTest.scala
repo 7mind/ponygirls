@@ -717,4 +717,58 @@ FOR EACH ROW WHEN (
       assertEquals(state(),(Some("v"),List("moved"),true,Some(1),Some(false)),"refused inside the transaction, and the view's query was not run there either")
     } finally { try holder.rollback() finally holder.close() }
   }}}
+
+  // What is under the name decides before anything else, by its kind in the catalog: nothing or a table is the state
+  // before the move, a view is identified (the case above), and every other relation is refused. Nothing is read from
+  // it: the script asks pg_class alone. Put there behind the apply's lock, a relation that LOCK TABLE takes (a
+  // partitioned table) meets the same refusal inside the transaction; one that it does not take (a materialized view)
+  // ends the script at that statement with PostgreSQL's own error. Either way nothing has changed.
+  test("down-035 refuses, in every mode and before a plan, a relation under the name that is neither a table nor a view: a materialized view, a partitioned table, a sequence, a composite type and an index, each named by its kind in DOWN035.relation, with DOWN035.result|refused-another-relation and exit 3, and nothing changes; one put there behind the apply's lock is refused inside the transaction or by its lock statement") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    assert(mint(auth,session(auth,"a"),"kept").secret.nonEmpty)
+    val database=OwnedDatabase.name(config)
+    def state()=db.transaction(c => (kindUnder(c),ledger(c),held(c)))
+    val tokens=state()._3
+    assertEquals(tokens.map(_.name),List("kept"))
+    /** Whatever is under the name is dropped. */
+    def clear(c: Connection): Unit = kindUnder(c).foreach(kind => exec(c,kind match { case "v" => "DROP VIEW ch_tokens"; case "m" => "DROP MATERIALIZED VIEW ch_tokens"; case "S" => "DROP SEQUENCE ch_tokens"
+      case "c" => "DROP TYPE ch_tokens"; case "i" => "DROP INDEX ch_tokens"; case _ => "DROP TABLE ch_tokens" }))
+    val modes=List(Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"0"))
+    val materialized="CREATE MATERIALIZED VIEW ch_tokens AS SELECT 'x'::text AS moved"
+    val partitioned="CREATE TABLE ch_tokens(moved text) PARTITION BY LIST (moved)"
+    List("m"->materialized,"p"->partitioned,"S"->"CREATE SEQUENCE ch_tokens","c"->"CREATE TYPE ch_tokens AS (moved text)","i"->"CREATE INDEX ch_tokens ON ch_users(login)").foreach { (kind,make) =>
+      db.transaction { c => clear(c); exec(c,make) }
+      assertEquals(state(),(Some(kind),true,tokens))
+      modes.foreach { variables =>
+        val (exit,lines)=down(config,variables*)
+        assertEquals((exit,lines),(3,List(s"DOWN035.database|$database",s"DOWN035.relation|$kind","DOWN035.result|refused-another-relation")),s"$make $variables")
+        assertEquals(state(),(Some(kind),true,tokens),s"$make $variables: nothing changed")
+      }
+    }
+    /** The view of 035 again and its preflight's plan; then, between that preflight and the apply's lock, `replacement`
+      * is put under the name. The barrier of the case above, in PostgreSQL: this connection holds the view shared, the
+      * apply's first check passes beside it, its transaction waits for the view behind this lock, and only then is the
+      * view replaced here and the lock released. */
+    def behind(replacement: String): (Int,List[String]) = {
+      db.transaction { c => clear(c); migrate(c) }
+      val (preflightExit,preflight)=down(config)
+      assertEquals((preflightExit,preflight.last,db.transaction(under)),(0,"DOWN035.result|preflight-complete",(Some("v"),Some(view))),preflight.mkString("\n"))
+      val holder=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+      try {
+        holder.setAutoCommit(false)
+        exec(holder,"LOCK TABLE ch_tokens IN ACCESS SHARE MODE")
+        val pid=Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
+        val applying=Future(down(config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN035.plan")))(scala.concurrent.ExecutionContext.global)
+        McpTestFixtures.await(IO.blocking(db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1).unsafeRunSync()
+        exec(holder,"DROP VIEW ch_tokens",replacement)
+        holder.commit()
+        Await.result(applying,30.seconds)
+      } finally { try holder.rollback() finally holder.close() }
+    }
+    val (lockedExit,locked)=behind(partitioned)
+    assertEquals((lockedExit,locked.takeRight(2),state()),(3,List("DOWN035.relation|p","DOWN035.result|refused-another-relation"),(Some("p"),true,tokens)),locked.mkString("\n"))
+    val (unlockedExit,unlocked)=behind(materialized)
+    assertEquals((unlockedExit,unlocked.filter(_.startsWith("DOWN035.result|")),state()),(3,Nil,(Some("m"),true,tokens)),unlocked.mkString("\n"))
+  }}}
 }
