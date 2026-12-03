@@ -66,7 +66,10 @@ class TokenVisibilityTest extends munit.FunSuite {
   // Pinned before the credential store's move (slice C1): a mint is refused, `invalid`, when its owner has
   // TokenPolicy.maximumPerOwner tokens that are not revoked, issued and configured together (since the tokens moved, the
   // count of the shared account library's `issue`, whose refusal Auth.issueHeld answers "token limit"). A revoked token
-  // counts for nothing, however many there are, and none is removed: no statement deletes an issued token.
+  // counts for nothing, however many there are. Since the tokens moved, the library keeps of an owner's revoked issued
+  // tokens the hundred newest, by their time of creation and then their id (row 22 of section 3 of the move's design,
+  // owner decision Q281): the revocation that makes a hundred and one removes the oldest of them. Before the move none
+  // was removed: no statement deleted an issued token, and the last line below read (100,101).
   test("a mint counts the owner's tokens that are not revoked, issued and configured, and no revoked one: beside a hundred revoked the hundredth active token is minted, the next is refused, and a revocation makes room for one") { database { (c,db,auth,owner) =>
     (1 to 100).foreach(n => issued(db,n,true))
     (101 to 198).foreach(n => issued(db,n,false))
@@ -83,6 +86,6 @@ class TokenVisibilityTest extends munit.FunSuite {
     val next=mint("after a revocation")
     assertEquals(auth.bearer(next.secret.get).token.map(_.id),Some(next.token.id))
     assertEquals(intercept[DomainError](mint("overflow again")),DomainError("invalid","token limit"))
-    assertEquals(rows,(100,101))
+    assertEquals(rows,(100,100))
   }}
 }
