@@ -3,7 +3,9 @@
 Status: a proposal for the owner's decision. Nothing in it is implemented. Written 2026-12-03 against commit
 `a51164ae8`; the main line has moved since (storage ports of Manure, Chronicle and Blabber), without a
 change to the surfaces this proposal is about (the Home Manager modules, the skills and contexts, Haystack,
-the MCP texts, the Manure client, the Chronicle collector) up to `ae090e53c`. Supporting files are in `20261203-1620-agentic-memory-proposal/`: the record types (Appendix A,
+the MCP texts, the Manure client, the Chronicle collector) up to `ae090e53c`.
+
+Supporting files are in `20261203-1620-agentic-memory-proposal/`: the record types (Appendix A,
 `catalogue.md`), the draft texts for agents (Appendix B, `prose.md`), the draft texts of the MCP servers
 (Appendix C, `mcp-texts.md`), the eight reviewer reports (`units/`) and the measurement scripts
 (`measurement/`).
@@ -19,10 +21,10 @@ write attempts were skill drafts or GitHub accounting; one session stored anythi
 that occurs is one that a sentence of the text orders. No sentence says to look in memory before starting
 work, the harness's own system prompt says there is no persistent memory, and nothing in an agent's context
 shows what memory holds. The text therefore appears to be the main reason for the narrow use; this is an
-inference from text and behaviour side by side, not the result of an experiment. The need exists: 41% of
-the sessions with at least 100 tool calls keep a hand-made state file, the user asks to recall something in
-80 messages (43 of them "remind me"), and handoffs between sessions travel as file paths that the user
-pastes. A louder reminder to "use memory" would not help. What would:
+inference from text and behaviour side by side, not the result of an experiment. The need exists: 75 of
+the 180 sessions with at least 100 tool calls keep a hand-made state file, the user asks to recall
+something in 80 messages (43 of them "remind me"), and handoffs between sessions travel as file paths that
+the user pastes. A louder reminder to "use memory" would not help. What would:
 
 1. text that says what each store is for and names the moment to read and the moment to write;
 2. record types that give a decision, a fact, a procedure, a pitfall and a handoff a place and a shape;
@@ -33,7 +35,7 @@ pastes. A louder reminder to "use memory" would not help. What would:
 
 | Phase | Changes | Needs |
 |---|---|---|
-| 0. Text and configuration | Pi's operating manual stops denying memory; one listing line per service; a new Haystack section of 3,200 characters instead of 7,900, with three skills; the first Chronicle section and a recall skill (the part about one's own session waits for the server of phase 1); a Manure section that also says "look before you produce"; the type catalogue as documentation; Haystack's read tools declared in Pi and granted to subagents | no server release |
+| 0. Text and configuration | Pi's operating manual stops denying memory; one listing line per service; a new Haystack section of 3,300 characters instead of 7,900, with three skills; the first Chronicle section and a recall skill (the part about one's own session waits for the server of phase 1); a Manure section that also says "look before you produce"; the type catalogue as documentation; Haystack's read tools declared in Pi and granted to subagents | no server release |
 | 1. Server and client surface | Haystack: faults that explain, result texts that say "none" and "more", a `put` that takes an object and needs no request ID, new `instructions` and tool descriptions. Manure: `instructions`, client-filled host, project path and session. Chronicle: compact results, a filter for main sessions, the deployment of what the repository already has | releases; no model or storage change |
 | 2. Model and storage | `origin` as per-revision metadata in Haystack, with the fillers in the harness; the type catalogue served by the server, with templates and warnings; dashboard views per type; a digest of the project's records at session start; session listing and literal find in Chronicle for agents | Haystack model change, migration |
 | 3. Later | retrieval over text in `fields`; partial updates; candidates for records distilled from transcripts; deletion, expiry, access by project | separate decisions |
@@ -60,19 +62,18 @@ section). Evidence:
 Limits. The logs are those of one user on one host, and of Pi only: nothing was measured for Claude Code or
 Codex. The host is also where the services are developed, though use outside this repository is about as
 frequent as inside it. Causes are inferred from text and behaviour side by side; no experiment was run. The
-draft texts have not been tried on a model. The deployed Chronicle server was older than the repository on
-the day of the review.
+draft texts have not been tried on a model. The deployed Chronicle server showed older text than the
+repository on the day of the review; whether it accepts the newest arguments was not tried.
 
 The independent review. The first pass raised 43 findings, by the author's sorting: about 23 statements
 about the services that were wrong or too broad (among them a draft command that failed before Python 3.14
 and an update recipe that could overwrite another writer's edit), about 10 counts quoted without their
 population or mixed between units, and about 10 contradictions between the proposal and its appendices.
 The reviewers' check of the corrections found 19 of the 43 not yet closed and 15 new defects in the
-corrections. All of these were then
-corrected by narrowing or deleting the statement concerned; the author checked those last corrections
-mechanically (the commands were run, the queries parsed, the examples validated), and the reviewers did not
-read them again. The draft texts of Appendices B and C are therefore starting points for an implementer and
-for the pilot of section 8, not text to deploy as it stands.
+corrections. All of these were then corrected by narrowing or deleting the statement concerned; the author
+checked those last corrections mechanically (the commands were run, the queries parsed, the examples
+validated), and the reviewers did not read them again. The draft texts of Appendices B and C are therefore
+starting points for an implementer and for the pilot of section 8, not text to deploy as it stands.
 
 ## 3. Findings
 
@@ -110,7 +111,7 @@ Agents follow it closely:
   drafts, and the prose unit, by a stricter rule, none.)
 - What the text states exactly is followed: the key of a GitHub record is correct in 26 of 26 records, the
   type and key of a skill draft in 469 of 469. What it leaves out is improvised: it never names the type
-  of a GitHub record, its only complete example has `"type":"fact"`, and 19 of 33 GitHub writes copied that.
+  of a GitHub record, its only complete example has `"type":"fact"`, and 19 of 33 GitHub writes carry that type.
   What only `haystack/docs/` states is not followed: the documented `fields.github` object is used in 4 of
   26 records.
 
@@ -146,14 +147,14 @@ Among the 180 main sessions with at least 100 tool calls (indicators by phrase m
 
 | Indicator | Sessions |
 |---|---|
-| The agent kept a local state, status or handoff file | 75 (41%) |
-| At least one compaction (899 in all) | 70 (38%) |
-| The agent stated an environment fact or workaround it had found by trial | 64 (35%) |
-| An investigation ended in a stated cause | 50 (27%) |
+| The agent kept a local state, status or handoff file | 75 (42%) |
+| At least one compaction (899 in all) | 70 (39%) |
+| The agent stated an environment fact or workaround it had found by trial | 64 (36%) |
+| An investigation ended in a stated cause | 50 (28%) |
 | The user asked for recall ("remind me", "yesterday", "we already") | 31 (17%) |
 | The user relayed a decision or a fact from outside | 20 (11%) |
 | The user pointed to another session or pasted a handover | 18 (10%) |
-| Any of these | 127 (70%) |
+| Any of these | 127 (71%) |
 
 Three patterns recur. Working state lives in files that only the session which wrote them can find, and the
 user carries the path to the next session. Facts about an environment are found by trial and asked for
@@ -162,7 +163,8 @@ was written nowhere a later session would look. Decisions and outside constraint
 end in a local file, if anywhere.
 
 The user asks for memory in ordinary words: six requests to store ("Save that."), 80 messages asking to
-recall in 34 sessions (43 of them "remind me"), none naming a service. No text maps those words to Haystack or Chronicle.
+recall in 34 sessions (43 of them "remind me"), none naming a service. No text maps those words to Haystack
+or Chronicle.
 
 ### 3.5 Provenance
 
@@ -172,8 +174,9 @@ coordinator's queries); six have a `host` member (the types unit reports none); 
 reliably to a host or a commit; evidence is cited by paths that exist on one machine.
 
 Manure has `hostname` and `project_path`, filled only when the caller passes them ("never inferred", by
-design): hostname is on 1.2% of 505 artifacts, project path on 5.3%. Chronicle records the producing tool's session ID, working
-directory and model, but neither the host nor, for a Pi subagent, the session that started it.
+design): hostname is on 1.2% of 505 artifacts, project path on 5.3%. Chronicle records the producing tool's
+session ID, working directory and model, but neither the host nor, for a Pi subagent, the session that
+started it.
 
 What the model must type by hand is not typed. And the harness cannot supply it today: in Pi the session ID
 exists only inside shell commands of the `bash` tool (`PI_SESSION_ID`), not in the environment of the Pi
@@ -190,9 +193,8 @@ says: 90% of uploads have a name, 44% tags (which nobody asked for), 6% a projec
 exact `tag:` filter does not bridge. Without an explicit `mode:`, a search that combines words with `state:`
 or `sort:` silently becomes a catalogue listing in which the words are one literal substring of name, ID,
 tags, host or project path (or is refused, if it also has a filter that only ranked search knows). Tags,
-host and project
-path cannot be changed after upload; name, access and expiry can, but the call is not exposed in the CLI or
-MCP.
+host and project path cannot be changed after upload; name, access and expiry can, but the call is not
+exposed in the CLI or MCP.
 
 ### 3.7 Chronicle
 
@@ -218,16 +220,17 @@ of the time because the user pointed to earlier work. What makes it hard beyond 
 
 96% of sessions are subagent sessions. They receive no AGENTS.md and no skills unless the parent passes
 them, and the list of tools they may be granted contains none of the three services. 64 of 10,775 used a
-service at all, through a CLI named in their task, and usually began with `--help`. The present text tells
+service at all, through a CLI named in their task, and in 40 of 69 cases began with `--help`. The present text tells
 a parent to have a subagent check Haystack for overlap, which a subagent cannot do through MCP.
 
 ### 3.9 What other memory systems do
 
 Sources and quotations are in `units/prior-art.md`.
 
-- Reading is primed or forced, never left to initiative. Anthropic's memory tool adds "ALWAYS VIEW YOUR
-  MEMORY DIRECTORY BEFORE DOING ANYTHING ELSE" to the system prompt. Claude Code keeps an index of its
-  memories always in context and loads bodies on demand; Beads injects project memory with a `prime` command.
+- Reading is primed or forced in each of the systems read, not left to initiative. Anthropic's memory tool
+  adds "ALWAYS VIEW YOUR MEMORY DIRECTORY BEFORE DOING ANYTHING ELSE" to the system prompt. Claude Code
+  keeps an index of its memories always in context and loads bodies on demand; Beads has a `prime` command
+  that prints the project's memories for the agent.
 - Types carry their triggers. Claude Code defines four types, each with "when to save", "how to use" and
   examples, and a list of what not to save.
 - A signal gate guards against noise: "Will a future agent plausibly act better because of what I write
@@ -416,9 +419,9 @@ Full drafts: Appendix B (AGENTS.md sections, skills) and Appendix C (MCP servers
 | Manure MCP | no `instructions`; seven descriptions of 21 to 56 characters | `instructions`; descriptions that say what search covers (names, tags, host, project path, file paths; not file contents) (C3) |
 | Subagent delegation guideline | says what a child lacks; not memory | one paragraph: the parent passes records, the child returns what it learned (B11) |
 
-The always-on total stays where it is: about 7,900 characters of sections (with the owner's three Manure
-paragraphs restored), 1,800 of new skill descriptions and 600 more in the operating manual, against 10,250
-characters of sections now. It then covers three services instead of two flows.
+The always-on total stays about where it is: some 8,000 characters of sections (with the owner's three
+Manure paragraphs restored), 1,800 of new skill descriptions and 600 more in the operating manual, against
+10,250 characters of sections now. It then covers three services instead of two flows.
 
 The proposed Haystack section, as the centre of the change:
 
