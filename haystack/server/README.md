@@ -1226,7 +1226,11 @@ except where one of them is named.
     check), it starts beside the runner, is refused by its question and ends; its own mark is gone, the runner's
     stands, the runner runs on, and the server is still refused.
 
-  Start them one at a time all the same: of starts asked for together none may run.
+  In the recorded run of the starts in one request, four of the seven requests ended with one unit running its
+  command, with its mark and no other, and the other one or two refused by their questions, having found it
+  starting; in three, every unit was refused so, each having found another starting, and no mark was left. None
+  was refused by its last test: a unit's mark is taken away by no other unit's end. Start them one at a time all the
+  same: of starts asked for together none may run.
 - A `clickhouse` section that names the managed key of another service is refused at evaluation, with or without
   the option: the key that the store section of Manure, Blabber or Chronicle names (as
   `ponygirls-database-<key>.service` or `ponygirls-clickhouse-database-<key>.service`) is that service's under both
