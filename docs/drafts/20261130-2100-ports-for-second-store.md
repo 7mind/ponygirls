@@ -2126,3 +2126,127 @@ The merge of the integration branch at `4431f90c` met the slice in two files. In
 declared bound for a case (`CaseBound`, 120 s, decision Q319) where the slice added its two PostgreSQL cases: both are
 kept, the bound of the class as H9 wrote it and the cases unchanged. In this file S2-PC1-2 appended 10.7 where the
 slice appended section 11: both are kept, in that order.
+
+## 12. Chronicle's publications on a third store (slice A3, 2026-12-03)
+
+Branch `agent/chronicle-clickhouse-publication`, base `ad96fc32d`; evidence
+`.local/storage-ports/evidence/chronicle-clickhouse-publication/`. The slice builds the publication of Chronicle's
+storage on ClickHouse (the design `20261201-1717-chronicle-clickhouse-design.md`, slice A3 of its section 7):
+`publishProblems`, `publicationParent` and `retire` of `SessionArchive`, the passages and chunks of `SessionReads`,
+`sweepStaged` and `retire` of `StorageMaintenance`. **No sentence of a port is changed, and no statement of
+PostgreSQL.** What changed beside the storage: the registrations of contract cases, one property of a backend and
+one part of a store (12.2).
+
+### 12.1 The sentences, and what keeps them on this store
+
+| Sentence (`SessionArchive`, ''Publications'' and ''Retirement''; `StorageMaintenance`) | Kept by |
+|---|---|
+| "No reader reads anything of a staged generation … a view that names the staged generation is not found" | a staged row is a generation's only through a `ch.batch` row, which a reader reaches only through a segment of a published version; the generation's row is `staged` until its switch, and a view asks for `published` |
+| "One atomic unit makes the staged generation the source's published one … and its job Complete" | the switch is one unit: one block, or nothing |
+| "The claim must be current when the unit ends: a lease that ends inside it leaves nothing of it" | the unit reads the claim's authority at its head and relies on the lease: the server refuses the block once the lease has ended by its clock |
+| "never by one of an older revision … its job ends superseded" | `PublicationRules.switch` over the source's row as the switch's unit reads it, which names the published generation's revision |
+| "a part is written whole, together with the step at which a repeat starts, or not at all" | the record's unit; a part whose staging or record failed is named by nothing |
+| "a store keeps a row as first written, and a passage's final values when it closes" | a part records the range of points it adds, above the last point a recorded part added; an open passage's row is not staged |
+| "A publication of another run of the job … continues nothing: what the job had staged before is abandoned at its start" | the start's unit deletes every other staged generation of the job, each a step of the security epoch |
+| "Embedding parts of the run that are discarded make its staged pieces be written again from the first step" | `discardCheckpoints` reads the run's staged generation in its unit and marks it; the publication deletes the recorded parts of its pieces in bounded units |
+| "A store that records a part only under a current claim … never raises LeftoverStaging" | so here: a part's record needs the claim's job Running under its fence and run with the lease not ended, at the unit's head and at its commit |
+| "A store that makes a piece searchable as it stages it … has no last phase, and its resume hint names nothing" | so here (`StoreAdapter.lastPhase` is false for this backend) |
+| "At the switch the parent must still be the source's published generation: otherwise nothing is published and the staged generation is abandoned" | the switch's unit; the abandoned one is deleted by the job's next start or by `sweepStaged` |
+| "A version reads as a root of the same revision … reads" | the version's own ranges replace what its parent held there (`PublicationRules.ownRanges`), by segments as PostgreSQL's |
+| `retire`: "It may fail or be interrupted at any step and be repeated; the store's maintenance completes what it leaves" | each unit reads its entry again; an entry is deleted by the unit that finds nothing left of it |
+| `StorageMaintenance`, ''Bounded'' | a unit changes at most 500 recorded parts (`StorageLimits.maintenanceRows`) and one row more |
+| ''The security epoch tells of one step'' | `sweepStaged` advances it in the unit that deletes a staged generation; `retire` puts no counter |
+| ''Safe beside writers'' ("never with a run continuing a generation that is being removed") | the sweep's unit reads the staged generation and its job again at its own head: it and a claim of that job are two units of one queue |
+
+### 12.2 The contract suites
+
+- **A backend's property, `StoreAdapter.lastPhase`** (true unless a backend says otherwise; false for
+  `ClickHouseAdapter`). The cases of a publication's last phase are defined for the stores that have it (the
+  design's C9): in `PublicationContract` the value "search entries" of the two loops ("nothing of a generation is
+  read before its switch…", "a repeat continues and publishes once…"), "the resume hint…", and two cases whose
+  fixture stops a publication between its last part and its switch by a fault of that phase
+  (`StoreOperation.SearchEntries(0)`): "a staged step is progress…" and "discarded embedding parts make a stopped
+  publication write its staged pieces again…". The design had expected the last one on every store (its 2.4, the
+  cases that hold points 3 to 5); `ClickHousePublicationTest` holds it by a stop at the switch.
+- **A part, `StorePart.Uploads`** (A6), for the four upload cases of `StorageMaintenanceContract`: no part named
+  uploads, and the cases fail `NotBuilt` there.
+- **Legs added** (ten): `PublicationContract`, `StorageMaintenanceContract`, `TransientRecordContract`,
+  `ProviderHoldContract`, `ProviderBackoffContract`, `ProviderCoolDownContract`, `AnnotationContinuationContract`
+  (and its rerun under the waiting order), `ClaimOrderLargeContinuationContract`, `ClaimOrderReplayContract`.
+  Their cases were registered by `test`; each is now registered by the parts its body uses (`on(parts)(name)`), a
+  case that needs content, jobs and publications alone with those three. Bodies and assertions are unchanged.
+- **Registrations that name more than those three**, each found by a run of the leg in which the case failed
+  `NotBuilt` for the other part (or, for two, hid it: the stub's callback of "Fenced record: the owner's indexing
+  turned off while the call runs…" calls the owner's choice inside a model call):
+  - `StorePart.Accounts`: of `PublicationContract` "an incremental generation reads as a full one…" (it retries
+    the last job), "the parent of a publication…", "a claim that is no longer current publishes nothing…", "an
+    explicit rebuild's publication retires…", "a claim that its owner's indexing no longer admits…"; of
+    `TransientRecordContract` "a transient failure of the publication holds the job with back-off…"; of
+    `ClaimOrderReplayContract` "T10 (24 Nov shape)…" and both "T10 (25 Nov STARVATION)…"; of
+    `AnnotationContinuationContract` "G2-T5…" and "SWITCH (iii) off then on…"; of `ProviderHoldContract` both
+    "Fenced record: the owner's indexing…" and the three "Retry: …"; of `StorageMaintenanceContract` "a pass
+    changes no answer…", "a second pass right after a pass…" (both also Find and Context), "the loop runs the
+    store's steps…", "what a purge left of a source…", "a staged generation whose job ended is removed by
+    sweepStaged, and the job's retry publishes afresh"; and of `StoreFailureContract` "a maintenance pass whose
+    step the store fails…", which purges a source and reads what the purge left: **it waits for A5**.
+  - `StorePart.Find` and `StorePart.Context`: of `StorageMaintenanceContract` "every step of a store without work
+    succeeds…" and "a retirement that nothing ran after the switch is completed by retire…" (the fixture's reads
+    include Find and the context of a message), and "what ended upload attempts received…" (also Uploads).
+  - `StorePart.Uploads`: the four upload cases of `StorageMaintenanceContract`.
+- **Bounds on the ClickHouse leg** (owner decision Q328; each stated beside its case with the measurement, and
+  each case seen to pass there when run to its end under a scratch bound of 30 minutes): `ClaimOrderLargeContract`
+  "T11 (25 Nov restart), flag on…", 15 minutes (282.6 s at a load of 29 to 58, mean 42; 268.0 s at 27 to 39; its
+  registration gained a tag by which the leg's bound finds it, as the flag-off case has one);
+  `ClaimOrderLargeContinuationContract`'s one case, "U4c large…", 15 minutes (274.0 s at a load of 38 to 87, mean
+  59; the leg's class states the bound of its suite, which is that one case).
+- **Counts** (the lane's run on the merged tree, `legs.txt` and `not-on-clickhouse.txt` of the evidence): 37 suites
+  on the leg; the registrations that waited for `StorePart.Publications` (78 by A2's count, over 16 contracts) run
+  or name the part they still wait for. Waiting now, over 25 contracts: Accounts 67, Find 11, Context 9, Uploads 4.
+
+### 12.3 Where the design and the code differed, and what was built
+
+- **Keys.** `ch.batch` is `<lineage>/<kind of row>/<origin>/<n>` and `ch.lseg`
+  `<lineage>/<kind of row>/<since>/<lo major>/<lo>` (the design: `<generation>/<phase>/<n>` and
+  `<lineage>/<kind>/<origin>/<lo>`): a read's one statement declares the lineage's segments and recorded parts of
+  one kind of row, and a segment that a later version closes and its remaining part have one origin and one lower
+  end. `ch.lver`, `<lineage>/<version>`, is new: the latest version of a lineage, and the run of each version for
+  the reuse of accepted work. `ch.retire` is `<source>/<what>/<id>`.
+- **A stage is one table** (the engine's): a part of the passages names up to three stages and a part of pieces two
+  (pieces, vectors), one `ch.batch` row for each kind of row; the design had one stage a part.
+- **The generation's row** is written with the last part of the passages (staged, with the counts and the cut),
+  not by the start: nothing reads it earlier, and the staged generation's row is rewritten at every part.
+- **An open passage's row is not staged**, as the design read the port; what the design had not seen: the spans
+  that later steps release of it name it by its id alone, and a repeat is not given its row again. The staged
+  generation's row keeps the id and ordinal of the passages open at its step.
+- **The source's row names its published generation with that generation's revision, lineage and version**: the
+  session's view, the switch's monotonic rule, the lineage a root replaces and the published lineage of a reuse
+  are read with the authority and cost no statement.
+- **Retirement on this store** has no search entries to remove (a piece is searchable through the published
+  generation alone). `retire` takes the names of the vectors' stages of a replaced lineage; the design's list
+  (`ch.batch`, `ch.lseg`, `ch.gtag`, `ch.ltag` of what a switch left without a reader) is the retirement of the
+  generations that an explicit rebuild retires, which comes with rebuilds (A5).
+- **Not built, and said so in the README**: the tag counts and the search's scope row (`ch.ltag`, `ch.gcount`,
+  `ch.gtag`, `ch.pub`), which no port reads before search (A4b); in the reuse of accepted work the precedence of a
+  checkpoint that the published lineage's root took by reference, which PostgreSQL has and no contract case holds.
+
+### 12.4 Evidence
+
+`verification.txt` indexes it: the lane's reports with `legs.txt` (every case of the leg with its time) and
+`not-on-clickhouse.txt` (every registration that waits, by part); `bound/` (the two cases run to their end under a
+scratch bound, with the load every 15 s); `mutations/` (14 mutations of the storage, each reverted, each failing a
+case of the leg: among them a part's record that decides from an authority read earlier, a generation visible before
+its switch, rows read of another origin, a stale claim that starts, a retired generation left readable, a sweep
+that deletes a live run's staged generation, a unit of the maintenance beyond its bound, the lineage's precedence
+reversed); the costs printed by `ClickHousePublicationCostsTest`.
+
+### 12.5 Found, and not changed
+
+- `AnnotationContinuationContract`'s rerun under the waiting order had legs on two stores; the third has one now.
+- The paragraph "Tests" of Chronicle's README still stated the legs' counts of slice A1; it states today's.
+- A piece's `words` (the text index of `ch_pieces`) holds the fold of the piece's text, summary and tags, as
+  PostgreSQL's document does: the lexical rule over it is A4b's to settle (Q254), and with it what the column holds.
+- The vectors of the pieces that a later version of a lineage wrote again keep their stage's name until the lineage
+  is replaced: a stage is named whole.
+- A read of what a version holds declares the lineage's segments and recorded parts of one kind of row: it grows
+  with the lineage's versions and parts (the engine reads every version of a declared kind's prefix), not with the
+  archive. A long lineage's reads are for the measurements of A7.
