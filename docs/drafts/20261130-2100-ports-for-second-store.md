@@ -2506,7 +2506,7 @@ one part of a store (13.2).
   fixture stops a publication between its last part and its switch by a fault of that phase
   (`StoreOperation.SearchEntries(0)`): "a staged step is progress…" and "discarded embedding parts make a stopped
   publication write its staged pieces again…". The design had expected the last one on every store (its 2.4, the
-  cases that hold points 3 to 5); `ClickHousePublicationTest` holds it by a stop at the switch.
+  cases that hold points 3 to 5); `ClickHousePublicationTest` holds both by a stop at the switch.
 - **A part, `StorePart.Uploads`** (A6), for the four upload cases of `StorageMaintenanceContract`: no part named
   uploads, and the cases fail `NotBuilt` there.
 - **Legs added** (ten): `PublicationContract`, `StorageMaintenanceContract`, `TransientRecordContract`,
@@ -2572,7 +2572,7 @@ one part of a store (13.2).
 
 `verification.txt` indexes it: the lane's reports with `legs.txt` (every case of the leg with its time) and
 `not-on-clickhouse.txt` (every registration that waits, by part); `bound/` (the two cases run to their end under a
-scratch bound, with the load every 15 s); `mutations/` (14 mutations of the storage, each reverted, each failing a
+scratch bound, with the load every 15 s); `mutations/` (15 mutations of the storage, each reverted, each failing a
 case of the leg: among them a part's record that decides from an authority read earlier, a generation visible before
 its switch, rows read of another origin, a stale claim that starts, a retired generation left readable, a sweep
 that deletes a live run's staged generation, a unit of the maintenance beyond its bound, the lineage's precedence

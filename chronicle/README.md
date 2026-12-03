@@ -712,8 +712,8 @@ step, a read beside a writer, the messages a claim reads), `ReadBudgetClickHouse
 engines that publish one job; a switch whose outcome is unknown, found published and found absent; the server
 killed between a part's staged rows and its record; a lease that ends between two parts and inside the switch's
 unit; a claim whose job ended superseded and a claim of a replaced run; a reader beside a retirement; the
-maintenance's bounded units, what it deletes and what it leaves; discarded embedding parts; the published
-lineage's precedence in the reuse of accepted work) and `ClickHousePublicationCostsTest` (the statements of a
+maintenance's bounded units, what it deletes and what it leaves; a recorded part as progress of its attempt;
+discarded embedding parts; the published lineage's precedence in the reuse of accepted work) and `ClickHousePublicationCostsTest` (the statements of a
 publication, of a version's switch, of a retirement, of a sweep and of the reads of a generation; a generation of
 10 000 pieces; the refusal of a switch beyond the bound of its lineage's segments). The statements of the table
 above are held by three of the first four, by `ClickHouseJobCostsTest` and by `ClickHousePublicationCostsTest`.
