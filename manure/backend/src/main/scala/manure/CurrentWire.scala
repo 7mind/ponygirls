@@ -26,10 +26,15 @@ object CurrentWire:
     Require(value.hcursor.get[String]("apiVersion").toOption.contains(version), "unsupported-version")
     decode(wire.ContentEnvelope.codecJson,value)
   def requestId(value: Json): UUID = value.hcursor.get[UUID]("requestId").getOrElse(new UUID(0L,0L))
+  /** When a client is told to come back, in seconds: the `Retry-After` of the routes' `unavailable`, `rate-limited`
+    * and `session-limit`, the `retryAfter` of their failure, and the `Retry-After` of the account plane's `503` for a
+    * failure of the store. The account protocol has a value of its own for the sign-in route and its dispatcher
+    * (`ponygirls.auth.ImperativeAccountApi.UnavailableRetryAfterSeconds`); the two are equal and are not one. */
+  val RetryAfterSeconds = 5
   def error(code: String,reason: Option[UnavailableReason] = None): wire.Result =
     val name = code.split("-").map(p => p.headOption.map(_.toUpper).getOrElse(' ').toString + p.drop(1)).mkString
     val enumValue = wire.ErrorCode.parse(name).getOrElse(wire.ErrorCode.Unavailable)
-    wire.Result.Error(wire.Failure(enumValue,reason.fold(code)(_.text),if Set("rate-limited","session-limit","unavailable")(code) then Some(5) else None))
+    wire.Result.Error(wire.Failure(enumValue,reason.fold(code)(_.text),if Set("rate-limited","session-limit","unavailable")(code) then Some(RetryAfterSeconds) else None))
   def status(code: String): Int = code match
     case "unauthorized" | "password-required" | "password-invalid" | "grant-required" => 401
     case "forbidden" | "grant-invalid" | "grant-expired" | "session-not-owned" | "tls-required" => 403
