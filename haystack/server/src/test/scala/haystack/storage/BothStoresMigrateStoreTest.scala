@@ -570,6 +570,8 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     "the target holds a migration under the layout of another build of this server: this binary does not go on with it; finish the migration with the build that began it, or go back with revert-store")
   private val OtherBuildUnretired = failure("target", "target-other-build", "StoreMigrationRefused",
     "the target holds an unfinished migration under the layout of an earlier build of this server, and the source is not retired: this binary does not go on with it; empty the target store and run the command again, or finish the migration with the build that began it")
+  private val LaterUnretired = failure("target", "target-other-build", "StoreMigrationRefused",
+    "the target is laid out by a later build of this server, and the source is not retired: this binary cannot tell whether that build's migration ended; use the build that laid the target out, and empty the target store only if that build's run is known not to have completed")
   private val TargetLater = failure("target", "target-later-build", "StoreMigrationRefused", "the target is laid out by a later build of this server than this binary: nothing was done; go back with that build or a later one")
   private val SourceLater = failure("source", "source-retired", "TransferRefused",
     "the source was retired by a later build of this server than this binary: nothing was done; finish the migration or go back with that build or a later one")
@@ -631,6 +633,9 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
       val file = configuration(at, "layout", None, port, set(_, "clickhouse/database", Json.fromString(target.name)))
       otherRun(source, target, killed, HaystackKinds.PreviousLayout)
       val before = layout(target)
+      // The target's own start, by this build, on the earlier build's unfinished import: a layout it does not know.
+      if (killed) assertEquals(command(at, "migrate", configuration(at, "layout-target", Some("clickhouse"), port, set(_, "clickhouse/database", Json.fromString(target.name)))),
+        (1, List(failure("migrate", "config", "Fault", "unknown database migration")), ""))
       assertEquals(command(at, "migrate-store", file), (1, List(if (killed) OtherBuild else Complete), ""))
       assertEquals(layout(target), before)
       assertEquals(command(at, "revert-store", file), (0, Reverted, ""))
@@ -699,5 +704,16 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(layout(at.clickhouse), HaystackKinds.PreviousLayout.toString + "/importing")
     assertEquals(command(at, "revert-store", file), (1, List(failure("source", "source-not-retired", "StoreMigrationRefused", "the source is not retired: there is nothing to go back from, and nothing was done")), ""))
     assertEquals(command(at, "migrate", file), (0, Nil, ""))
+  }
+
+  stores.test("a later build's run that ended before it retired the source, met by this build: the source is not retired and the target is under that build's layout; migrate-store is refused at the target with a line that does not name revert-store, which has nothing to go back from, and says what holds: this binary cannot tell whether that build's migration ended") { at =>
+    val port = freePort()
+    val file = configuration(at, "postgresql", None, port)
+    val (source, _, _, _) = corpus(at, file)
+    otherRun(source, at.clickhouse, killed = true, HaystackKinds.LayoutVersion + 1, StoreMigration.Step.Verified)
+    assertEquals(retirements(at), Vector.empty)
+    assertEquals(command(at, "migrate-store", file), (1, List(LaterUnretired), ""))
+    assertEquals(layout(at.clickhouse), (HaystackKinds.LayoutVersion + 1).toString + "/importing")
+    assertEquals(command(at, "revert-store", file), (1, List(failure("source", "source-not-retired", "StoreMigrationRefused", "the source is not retired: there is nothing to go back from, and nothing was done")), ""))
   }
 }
