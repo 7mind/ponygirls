@@ -8,15 +8,18 @@ models; "main" is `9ff3ffe0d`.
 - **Size.** Our declared tools cost 16,328 tokens per request before and 15,067 after (7.7% less); every declared
   tool of a session together 22,754 and 21,431. Eight tools are 4% to 35% smaller.
 - **Why not more.** Half of our declared tokens are four tools (`spawn_agent` 2,852, `cuckoo_update` 1,990,
-  `send_message` 1,430, `manage_gate` 1,027). Every shorter text of them made at least one of six models call the
-  tool worse in a live comparison, so they are as main has them (for `spawn_agent` the runs point both ways, see
-  below). The first candidate was 22% smaller; the
-  comparisons took two thirds of that back.
+  `send_message` 1,430, `manage_gate` 1,027). Every shorter text of them made at least one of the models it was run
+  on call the tool worse in a live comparison, so they are as main has them (for `spawn_agent` the runs point both
+  ways, see below). The first candidate was 22% smaller; the comparisons took two thirds of that back.
+- **The eight tools the request named** as over 1,000 tokens: `paper_research` (855), `bg_task` (846) and
+  `decisions` (998) are now below; `cuckoo_update` (1,990), `blabber` (1,616), `send_message` (1,430),
+  `cuckoo_memory` (1,415) and `manage_gate` (1,027) are not.
 - **Three defects**, which matter more than the tokens: two tools reached Claude models without any parameters; one
   parameter was described as a question and sent as a CSS selector; one description gave a stale default.
 - **Third person.** What an assistant writes for the Cuckoo record, for checkpoint answers and for the decision
   inbox now names "the assistant" and "the user" (the user's request during this work). Texts with I or you fell
-  from about half of the sessions, or nearly all inbox questions, to almost none, for six models.
+  from about half of the sessions, or nearly all inbox questions, to almost none (measured on six models for inbox
+  questions and on five for Cuckoo).
 - **With others.** A patch for the corporate Crawl4AI module would save another 1,371 tokens per request; it is a
   proposal and not applied. Chronicle's MCP catalog (about 7,500 tokens when loaded) is handed to the storage-ports
   session with a prompt.
@@ -49,6 +52,11 @@ once for main and once for the branch.
 
 Unchanged: the eight subagent tools (6,721 tokens), `ast_grep_search`, the three goal tools, `cuckoo_transfer` and
 `cuckoo_search`. `decisions` and `cuckoo_update` each gained the sentence on the third person.
+
+`blabber` and `cuckoo_memory` are not declared by default and were not part of the live comparison below. Their
+changes are of the kinds that held for the tools that were compared (an `enum` node for a union of constants, no
+schema keywords for bounds the tool checks itself, lists of parameters dropped from the description), and they are
+checked by their extensions' tests only.
 
 What the reductions are:
 
@@ -191,8 +199,10 @@ this document only; that it changes no check was confirmed by evaluating every f
   parameters repeated verbatim on several tools).
 - **Deployment**: the change is in this repository only. The running pi takes its extensions from a Home Manager
   generation, so the saving arrives with the next lock update of the consuming flakes and a switch.
-- **Not looked at**: Haystack's four MCP tools (about 750 tokens) and Manure's nine (about 1,520) are compact;
-  the tools of Linear, GitLab, Atlassian and Onyx are other people's and are deferred.
+- **Read, measured and left as they are**: Haystack's four MCP tools (about 750 tokens) and Manure's nine (about
+  1,520, of which the search syntax is 570 and the only place a model learns that language). Blabber has no MCP
+  server: its tool is the extension's `blabber`, in the table above. The tools of Linear, GitLab, Atlassian and
+  Onyx are other people's and are deferred in pi.
 - **Open**, if more is wanted: the subagent tools are 6,700 tokens and the comparisons say how not to shorten
   them, not how to. The next attempt should be one larger comparison of that group alone, with a baseline run twice
   first to learn its noise.

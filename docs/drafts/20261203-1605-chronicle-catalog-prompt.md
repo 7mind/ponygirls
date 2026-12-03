@@ -85,8 +85,8 @@ confirmation; its README has the protocol, the amendments and the counts, and
    value put inside the neighbouring object); with the fields described again but the tools' descriptions
    shortened, the same model did it in 4 of 27, against 0 of 56 with the old text.
 3. Repetition was not idle in the long tools. Every shorter text of the four largest tools (nested arguments, long
-   calls, or text that decides whether the model calls the tool at all) made at least one of the six models call
-   worse, and those four are unchanged. What got shorter and held on all six: tools whose call is one flat set of
+   calls, or text that decides whether the model calls the tool at all) made at least one of the models it was run on
+   call worse, and those four are unchanged. What got shorter and held on all six models: tools whose call is one flat set of
    arguments that a user's request drives directly. The first candidate was 22% smaller; 7.7% remained.
 4. What held in those tools: one fact in one place within a tool (not in the description and again on the
    parameter); no schema keywords for bounds the tool checks itself with a message that names the field, except a
