@@ -36,15 +36,15 @@ import ponygirls.clickhouse.Row
   *    handle and the longest word. A post reports them for a message to the room and has no recipient then; the row
   *    counted here has both, as the port would store it.
   *
-  * A System message has none of the last three and no recipient; the heaviest is a topic set by an agent session
-  * ([[system]]: 200 characters, `Syntax.MaxTopicChars`, each one that the server writes in six bytes), which
-  * outweighs a Chat message only where `limits.bodyBytes` is below 52. [[row]] is the heavier of the two.
+  * A System message has no recipient, no reply, no request id and no outlook; the heaviest is a topic set by an
+  * agent session ([[system]]: 200 characters, `Syntax.MaxTopicChars`, each one that the server writes in six bytes),
+  * which outweighs a Chat message only where `limits.bodyBytes` is below 52. [[row]] is the heavier of the two.
   *
-  * '''What it relies on''': the service's shapes (`Syntax`) and limits, the codec of the row, and the server's
-  * spelling. The first two are read here from the codec itself: the weight is counted on the encoded row, so a field
-  * the codec gains is weighed without a change here. All three are held by cases: every shape against its heaviest
-  * text and every character against the two heaviest (`MessageWeightSuite`), and the count against the bytes of the
-  * server's answers for rows stored through the port (`ClickHouseStorageSuite`). */
+  * '''What it relies on''': the codec of the row, the service's shapes (`Syntax`) and the server's spelling. The
+  * codec is not restated here: the weight is counted on the row as [[BlabberRows.message]] encodes it, so a field
+  * the codec gains is weighed without a change here. The other two are held by cases: every shape against its
+  * heaviest text and every character against the two heaviest (`MessageWeightSuite`), and the count against the
+  * bytes of the server's answers for such rows stored through the port (`ClickHouseStorageSuite`). */
 private[clickhouse] object MessageWeight {
   /** The bytes of `value` as a JSON string of an answer, its two quotes included, as the server writes one (observed
     * on 26.10.4.207): a quote, a backslash and a slash in two bytes; a backspace, a form feed, a line feed, a
@@ -83,6 +83,9 @@ private[clickhouse] object MessageWeight {
     * twenty digits, and that it is not deleted. */
   val Alone: Long = (""""seq":"",""" + """"deleted":0,""").length + 20L
 
+  // The heaviest text of each shape of the service that a message's row keeps: its longest, of the character an
+  // answer writes in the most bytes. Two of the shapes admit a character that is escaped: a model a slash, a request
+  // id a quote and a backslash.
   val Room: String = "r" * 63
   val Account: String = "a" * 32
   val Nick: String = "n" * 32
