@@ -19,7 +19,11 @@ import cats.effect.IO
   * The three operations are three units of work. Nothing makes them one: a failure of `initialize` leaves the schema
   * that `migrate` brought up to date, and what `observe` returned may have changed when `initialize` runs. When the
   * effect of `migrate` or of `initialize` succeeds, what it did is committed. A failure of the store itself is raised
-  * as the store's own failure; a refusal carries a [[DomainError]] code.
+  * as the store's own failure; a refusal carries a [[DomainError]] code. Of the store's own failures the classes of
+  * [[Metadata]] hold here: after `unit-too-long`, `unit-too-large` and `conflict-with-writer` nothing of the unit
+  * exists, and any other leaves the outcome unknown, the whole unit or nothing (`outcome-unknown` where the store
+  * knows it could not tell). A start that meets one ends with the stage and the failure's code, and the next start
+  * finds what the unit left.
   */
 trait RootBindingStore:
   /** What the store says about its payload root now. It changes nothing and is valid on a store that has no schema
@@ -93,8 +97,10 @@ final case class RootMigrationView(database: RootMigrationDatabase,binding: Root
   *
   * A unit of work is atomic: what it wrote is committed when its effect succeeds, and none of it when `work` throws.
   * `work` is synchronous and its argument is not used after it returns. A failure of the store itself is raised as
-  * the store's own failure; when that failure is the commit's, the outcome is unknown and the command is replayed
-  * with the same plan, which every state it can have left accepts.
+  * the store's own failure. After `unit-too-long`, `unit-too-large` and `conflict-with-writer`
+  * (`ponygirls.storage.StorageFailure`) nothing of the unit exists; after any other the outcome is unknown, the whole
+  * unit or nothing (`outcome-unknown` where the store knows it could not tell), as when the failure is the commit's.
+  * In every case the command is replayed with the same plan, which every state a unit can have left accepts.
   */
 trait RootMigrationStore:
   /** A unit of work that cannot write and sees one state of the store: every part of the view is the store as it was

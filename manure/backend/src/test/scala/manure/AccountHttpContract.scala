@@ -8,7 +8,7 @@ import com.comcast.ip4s.{IpAddress,Port,SocketAddress}
 import org.http4s.{Header,Method,Request,Response,Uri}
 import org.typelevel.ci.CIString
 import manure.{api => wire}
-import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher,GateOccupancy,IndexingPolicy,Password,Secrets,Totp}
+import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher,GateOccupancy,ImperativeAccountApi,IndexingPolicy,Password,Secrets,Totp}
 import java.nio.file.{Files,Path}
 import java.util.UUID
 import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
@@ -787,6 +787,42 @@ abstract class AccountHttpContract(postgres: Boolean) extends FunSuite with pony
       }
     }}
   }
+
+  // ---- The store's own failures at the account plane (slice S2-PM, design 2.1). ----
+
+  test("a unit that the store fails is answered 503 unavailable at the account plane, whatever the class: the sign-in route with the protocol's Retry-After and no cookie, also when the session was made behind a lost answer; a sign-out that was refused leaves the session live") { run { f => Semaphore[IO](1L).flatMap { exclusion =>
+    val faults = new StoreFaults
+    val metadata = faults.metadata(f.metadata)
+    val h = http(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c)
+    val retry = List(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)
+    /** The status, the body, the Retry-After and the cookies of `r` when the unit `skip` units on fails. */
+    def answered(skip: Int,cause: Throwable,point: FaultPoint,r: Request[IO]): IO[(Int,String,List[String],List[String])] =
+      faults.fail("metadata",cause,point,skip) *> answer(h,r).map((status,body,response) => (status,body,headerValues(response,"Retry-After"),setCookies(response)))
+    for
+      cookie <- signedIn(h)
+      read = withCookie(request(Method.GET,Root),cookie)
+      logout = actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),cookie),f.identity.userId)
+      _ <- StoreFaults.classes.traverse_ { cause => for
+        first <- answered(0,cause,FaultPoint.Refused,signInRequest("owner","fixture-password"))
+        deciding <- answered(1,cause,FaultPoint.Refused,signInRequest("owner","fixture-password"))
+        account <- answered(0,cause,FaultPoint.Refused,read)
+        out <- answered(0,cause,FaultPoint.Refused,logout)
+        still <- answer(h,read)
+        _ <- IO {
+          val unavailable = (503,failure("unavailable"))
+          assertEquals(Vector(first,deciding).map(a => (a._1,a._2,a._3,a._4)),Vector.fill(2)((503,failure("unavailable"),retry,Nil)),cause.getMessage)
+          // The other account routes answer the failure without Retry-After, as they did before the slice.
+          assertEquals(Vector(account,out).map(a => (a._1,a._2,a._3,a._4)),Vector.fill(2)((unavailable._1,unavailable._2,Nil,Nil)),cause.getMessage)
+          assertEquals(still._1,200,cause.getMessage)
+        }
+      yield () }
+      // The deciding unit made the session and the answer was lost: no cookie is handed out; a sign-in made again signs in.
+      lost <- answered(1,StoreFaults.unknown,FaultPoint.AfterCommit,signInRequest("owner","fixture-password"))
+      _ <- IO(assertEquals(lost,(503,failure("unavailable"),retry,Nil)))
+      again <- login(h)
+      _ <- IO { assertEquals(again.status.code,200); assertEquals(setCookies(again).size,1) }
+    yield ()
+  }}}
 
 final class AccountHttpMemorySuite extends AccountHttpContract(false)
 

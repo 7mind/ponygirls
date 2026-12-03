@@ -52,6 +52,8 @@ final case class BackendFixture(config: Config,rootPath: Path,root: ConfinedDire
   auth: Auth,identity: Identity,other: Identity,clock: TestClock,faults: TestFaults,metadata: Metadata,
   artifacts: Artifacts,payloads: Payloads,token: String,database: Option[JdbcTransactions],postgres: Option[PostgresSearch],
   search: SearchStore,backend: StoreBackend)
+/** The storage ports a start uses, as one deployment builds them: what a case that fails a unit of a start wraps. */
+final case class StartStores(metadata: Metadata,search: SearchStore,binding: RootBindingStore)
 /** A started service as the suites use it, on either backend. */
 final case class Started(artifacts: Artifacts,search: Search,worker: SearchWorker,metadata: Metadata,accounts: Accounts)
 /** A deployment that is started more than once over the same data and payload root. `start` is the whole of start-up:
@@ -67,6 +69,10 @@ final case class Deployment(config: Config,ownerToken: String,otherToken: String
 trait DeploymentStore:
   /** `serve`'s start-up over the store; `authority` is the root authority the configuration would name. */
   def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started]
+  /** `serve`'s start-up over the store with its ports as `around` hands them on, for the cases that fail a unit of a
+    * start: the services of a start wired by hand, since the production graph has no place for a port of a case, and
+    * the one `Main.startup` over them. */
+  def startOver(config: Config,around: StartStores => StartStores): Resource[IO,Started]
   /** `migrate CONFIG`: start-up without recovery, released at once. */
   def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit]
   /** The start-up port over these root directories, as a start builds it; whoever holds it is a client of the store,
@@ -224,6 +230,20 @@ object BackendFixture:
     }
     def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] =
       authority.fold(Main.resources(config))(Main.resourcesWithAuthority(config,_)).map(started)
+    def startOver(config: Config,around: StartStores => StartStores): Resource[IO,Started] = for
+      files <- RootDirectories.resource(config,true)
+      database <- JdbcDatabase.resource(config.database)
+      transactions = new RuntimeTransactions(database,files.lease)
+      index = postgresSearch(config)
+      stores = around(StartStores(new PostgresMetadata(transactions,files.lease,index),new PostgresSearchStore(transactions,files.lease,index),
+        new PostgresRootBinding(database,transactions,index)))
+      gate <- Resource.eval(Semaphore[IO](1L))
+      auth = new Auth(config.users,config.accounts)
+      artifacts = new Artifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,gate,NoFaults)
+      accounts = new Accounts(stores.metadata,auth)
+      search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),None)
+      _ <- Resource.eval(Main.startup(config,true,None,files,stores.binding,accounts,artifacts,stores.search))
+    yield Started(artifacts,search,new SearchWorker(stores.search.indexing,None,config.embedding),stores.metadata,accounts)
     def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = Main.buildResources(config,false,authority).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] =
       JdbcDatabase.resource(config.database).map(database => new PostgresRootBinding(database,new RuntimeTransactions(database,files.lease),postgresSearch(config)))
@@ -254,8 +274,9 @@ object BackendFixture:
     }
   private final class MemoryDeployment(store: MemoryStore) extends DeploymentStore:
     private def arrange(change: MemoryRootState => MemoryRootState): IO[Unit] = IO.blocking(store.rootUnit(None)(unit => unit.state = change(unit.state)))
-    def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = memoryService(store,config,true,authority)
-    def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = memoryService(store,config,false,authority).use(_ => IO.unit)
+    def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = memoryService(store,config,true,authority,identity)
+    def startOver(config: Config,around: StartStores => StartStores): Resource[IO,Started] = memoryService(store,config,true,None,around)
+    def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = memoryService(store,config,false,authority,identity).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] = store.client.as(new MemoryRootBinding(store,files.lease))
     def migration(config: Config): Resource[IO,RootMigrationStore] = MemoryRootMigration.resource(store,config)
     def observe: IO[RootOwnershipState] = IO.blocking(store.rootUnit(None)(_.observation))
@@ -269,8 +290,10 @@ object BackendFixture:
     def unbind: IO[Unit] = arrange(_.copy(binding=None))
     def imported(record: ImportedDestination): IO[Unit] = arrange(_.copy(destination=Some(record)))
   /** A start in memory, in `Main.buildResources`' order without the database: the claims on the root directories, the
-    * services over one `MemoryStore`, of which the start is a client while it runs, then `Main.startup`. */
-  private def memoryService(store: MemoryStore,config: Config,recover: Boolean,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = for
+    * services over one `MemoryStore`, of which the start is a client while it runs, then `Main.startup`. The services
+    * and the start use the store's ports as `around` hands them on. */
+  private def memoryService(store: MemoryStore,config: Config,recover: Boolean,authority: Option[RootAuthorityProvider],
+    around: StartStores => StartStores): Resource[IO,Started] = for
     files <- RootDirectories.resource(config,recover)
     root = files.payload
     lease = files.lease
@@ -279,10 +302,12 @@ object BackendFixture:
       case Some(settings) => EmbeddingClient.resource(settings.endpoint,settings.maxConcurrent,settings.maxQueued,EmbeddingTelemetry.noop).map(Some(_))
     gate <- Resource.eval(Semaphore[IO](1L))
     _ <- store.client
-    metadata = new MemoryMetadata(store,lease,config)
+    memory = new MemoryMetadata(store,lease,config)
+    stores = around(StartStores(memory,memory.search,new MemoryRootBinding(store,lease)))
+    metadata = stores.metadata
     auth = new Auth(config.users,config.accounts)
     artifacts = new Artifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults)
     accounts = new Accounts(metadata,auth)
-    search = new Search(metadata.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),models)
-    _ <- Resource.eval(Main.startup(config,recover,authority,files,new MemoryRootBinding(store,lease),accounts,artifacts,metadata.search))
-  yield Started(artifacts,search,new SearchWorker(metadata.search.indexing,models,config.embedding),metadata,accounts)
+    search = new Search(stores.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),models)
+    _ <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search))
+  yield Started(artifacts,search,new SearchWorker(stores.search.indexing,models,config.embedding),metadata,accounts)

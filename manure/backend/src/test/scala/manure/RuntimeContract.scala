@@ -136,6 +136,39 @@ abstract class RuntimeContract(postgres: Boolean) extends FunSuite:
     yield () }
   }
 
+  // ---- The store's own failures at a start (slice S2-PM, design 2.1). ----
+
+  test("a start that meets a failure of the store ends with one line that names the stage and carries the failure's code, whatever the class and the stage; a start whose binding was stored behind a lost answer ends the same, and the next start finds it") {
+    run { deployment =>
+      val faults = new StoreFaults
+      def failed(port: String,skip: Int,cause: Throwable,point: FaultPoint): IO[Option[String]] =
+        faults.fail(port,cause,point,skip) *>
+          deployment.store.startOver(deployment.config,s => StartStores(faults.metadata(s.metadata),faults.search(s.search),faults.binding(s.binding)))
+            .use(_ => IO.unit).attempt.map(_.left.toOption.map(error => Main.failureLine(error)._2))
+      def line(stage: String,code: String): Option[String] = Some(s"""manure failure stage=$stage code=$code error=StorageFailure message="$code"""")
+      /** Every class at each of these units of a start, each start refused its unit. */
+      def refused(units: Vector[(String,Int,String)]): IO[Unit] = units.traverse_ { (port,skip,stage) =>
+        ponygirls.storage.StorageFailureClass.values.toVector.traverse_ { failureClass =>
+          failed(port,skip,ponygirls.storage.StorageFailure(failureClass,None),FaultPoint.Refused).map(assertEquals(_,line(stage,failureClass.code)))
+        }
+      }
+      for
+        // In a start's order: the observation, the schema and the unit of the binding, which no stage names.
+        _ <- refused(Vector(("observe",0,"database"),("migrate",0,"schema"),("initialize",0,"start")))
+        untouched <- deployment.store.observe
+        _ <- IO(assertEquals(untouched.binding.map(_.bytes.toVector),None,"a refused unit of the binding left a binding"))
+        lost <- failed("initialize",0,StoreFaults.unknown,FaultPoint.AfterCommit)
+        bound <- deployment.store.observe
+        _ <- IO { assertEquals(lost,line("start","outcome-unknown")); assert(bound.binding.nonEmpty,"the unit of the binding kept its work") }
+        // Then the accounts' installation, recovery's first page and the reprojection.
+        _ <- refused(Vector(("metadata",0,"auth"),("metadata",1,"reconcile"),("reproject",0,"projection")))
+        _ <- deployment.start(deployment.config).use(_ => IO.unit)
+        after <- deployment.store.observe
+        _ <- IO(assertEquals(after.binding.map(_.bytes.toVector),bound.binding.map(_.bytes.toVector)))
+      yield ()
+    }
+  }
+
 final class RuntimeMemorySuite extends RuntimeContract(false)
 
 /** PostgreSQL only, beyond the contract: the production plugin graph against the migration ledger, and rows and

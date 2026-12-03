@@ -1422,5 +1422,66 @@ abstract class HttpContract(postgres: Boolean) extends FunSuite:
     yield ()
   }}
 
+  // ---- The store's own failures at the routes (slice S2-PM, design 2.1). ----
+
+  /** The adapter over stores that fail the units a case names ([[StoreFaults]]). */
+  private def failingApp(f: BackendFixture): IO[(StoreFaults,Http)] = Semaphore[IO](1L).map { exclusion =>
+    val faults = new StoreFaults
+    val config = f.config.copy(apiOrigin=ApiOrigin.parse("http://127.0.0.1:47329"),port=47329)
+    val auth = new Auth(config.users,config.accounts)
+    val metadata = faults.metadata(f.metadata)
+    val artifacts = new Artifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
+    val search = new Search(faults.search(f.backend.stores(config).search),f.lease,config,auth,f.clock,new SearchProjection(config),None)
+    val accounts = new Accounts(metadata,auth)
+    (faults,new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
+      new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp)))
+  }
+  test("a unit that the store fails is answered 503 unavailable with Retry-After 5 at every route, whatever the class: the credential's unit and the operation's, of a command, a query and a file; nothing of a refused unit is stored") { BackendFixture.resource(postgres).use { f => failingApp(f).flatMap { (faults,h) =>
+    /** The status, the failure's code and the Retry-After of `r` when the unit `skip` units on of `port` fails. */
+    def answered(port: String,skip: Int,cause: Throwable,point: FaultPoint,r: Request[IO]): IO[(Int,Option[wire.ErrorCode],Option[String])] = for
+      _ <- faults.fail(port,cause,point,skip)
+      response <- h.app.run(r)
+      text <- response.as[String]
+    yield (response.status.code,
+      scala.util.Try(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)).result).toOption.collect { case wire.Result.Error(failure) => failure.code },
+      response.headers.headers.find(_.name == CIString("Retry-After")).map(_.value))
+    /** The units of the metadata port that `r` takes when nothing fails. */
+    def unitsOf(r: Request[IO]): IO[Int] = faults.units *> h.app.run(r).flatMap(_.body.compile.drain) *> faults.units.map(_.count(_.startsWith("metadata.")))
+    val unavailable = (503,Option[wire.ErrorCode](wire.ErrorCode.Unavailable),Option("5"))
+    val content = Exact.utf8("abc")
+    val init = command(wire.Command.InitUpload("empty",wire.ArtifactKind.Directory,wire.Visibility.Internal,None,Nil,Nil,None,None),Some(f.token))
+    val query = command(wire.Command.Search(wire.SearchQuery("needle",wire.SearchMode.Lexical,wire.SearchFilter(None,None,None,Nil,None,None),1,None)),Some(f.token))
+    for
+      a <- f.artifacts.init(f.identity,InitUpload("needle",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
+      _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"a.txt",0,content,SecretCodec.sha256(content))
+      ready <- f.artifacts.finish(f.identity,a.artifact.id)
+      file = request(Method.GET,s"/api/current/artifacts/${ready.id}/files/a.txt/content")
+      get = command(wire.Command.GetArtifact(ready.id),Some(f.token))
+      // The last unit of a command is the operation's; the ones before it judge the credential. This init is stored.
+      reading <- unitsOf(get)
+      initializing <- unitsOf(init)
+      _ <- IO(assert(reading >= 2 && initializing >= 2,s"a command's units: $reading and $initializing"))
+      _ <- StoreFaults.classes.traverse_ { cause => for
+        credential <- answered("metadata",0,cause,FaultPoint.Refused,command(wire.Command.Whoami(),Some(f.token)))
+        operation <- answered("metadata",reading-1,cause,FaultPoint.Refused,get)
+        writing <- answered("metadata",initializing-1,cause,FaultPoint.Refused,init)
+        found <- answered("search",0,cause,FaultPoint.Refused,query)
+        delivered <- answered("search",1,cause,FaultPoint.Refused,query)
+        download <- answered("metadata",0,cause,FaultPoint.Refused,file)
+        _ <- IO(assertEquals(Vector(credential,operation,writing,found,delivered,download),Vector.fill(6)(unavailable),cause.getMessage))
+      yield () }
+      refused <- f.metadata.transaction(_.sessions(None))
+      // A unit that kept its work behind a lost answer is answered the same: the client cannot tell the two apart.
+      lost <- answered("metadata",initializing-1,StoreFaults.unknown,FaultPoint.AfterCommit,init)
+      kept <- f.metadata.transaction(_.sessions(None))
+      _ <- IO { assertEquals(lost,unavailable); assertEquals((refused,kept),(1L,2L)) }
+      // The same requests are answered once the store answers.
+      who <- h.app.run(command(wire.Command.Whoami(),Some(f.token)))
+      got <- h.app.run(file)
+      bytes <- got.body.compile.to(Array)
+      _ <- IO { assertEquals((who.status.code,got.status.code),(200,200)); assertEquals(Exact.string(bytes),"abc") }
+    yield ()
+  }}.unsafeRunSync() }
+
 final class HttpMemorySuite extends HttpContract(false)
 final class HttpPostgresSuite extends HttpContract(true)
