@@ -82,6 +82,9 @@ object AccountSql extends AccountSqlOperations(AccountRules.standard, AccountEff
 sealed class AccountSqlOperations private[auth] (rules: AccountRules, effects: AccountEffects) {
   private def accounts(c: Connection): Accounts = new Accounts(new PostgresAccounts(c), Clock.systemUTC(), rules, effects)
   def reconcile(c: Connection, users: Vector[AccountUser]): Unit = accounts(c).reconcile(users)
+  /** Whether the stored fingerprints are those of `users` (`AccountReads.reconciled`): the read `reconcile` begins
+    * with, and no other statement. */
+  def reconciled(c: Connection, users: Vector[AccountUser]): Boolean = accounts(c).reconciled(users)
   /** The whole installation on the caller's connection (`AccountStore.install`): the directory lock, the shared
     * check of the declared ids and logins against the imperative accounts (`ImperativeAccountSql.installDeclared`),
     * then the reconciliation of `users` with the managed tokens and, under `AccountInstallation.Sweeping`, the sweep
