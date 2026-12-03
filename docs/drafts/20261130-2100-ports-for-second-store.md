@@ -2510,7 +2510,8 @@ Seven, each applied to a copy of the slice's tree at `501a9dedb`, run against th
   also one that finds no job: `haystack/server/README.md` (line 422 at `07201f463`) and the Scaladoc of
   `haystack/server/src/main/scala/haystack/storage/clickhouse/ClickHouseStorage.scala` (line 41). Since this slice
   the worker polls by `background.claim`, which on ClickHouse is a look outside that queue and a unit only for a job
-  found due. The slice changes nothing of a service but test doubles: both are to be amended by Haystack's next slice.
+  found due. Done in slice R4-3, which was allowed these two places: both say now that the worker polls by the store's
+  own claim, a look outside that queue and a unit in it only for a job found due.
 - **The unchanged case "caller-owned page limits above 100 …" took 72.7 s on ClickHouse** in the slice's complete
   run, at a load of 41 to 65, where its declared bound's note says 41 to 47 s on a quiet host. Its claims are made
   in units of the caller as before (`publishAll`); the bound is 5 minutes.
@@ -2584,3 +2585,10 @@ bound (the first reviewer's advisory: a poll that opened at that unit's head fin
 unit claims the next). Two mutations, each taken back: the layout taken whatever state it was found at fails the
 eighth case, a bound kept from such a unit the ninth. The table of 13.3 says what the two failing doubles do since
 13.11, and 13.9 names two sentences of Haystack that the slice may not change. Evidence under `followup-2/`.
+
+**Last follow-up (slice R4-3, 2026-12-03).** The rule that a unit which wrote a job's row before it checked the
+layout leaves the index none had no case: `ClickHousePollSuite`'s tenth holds it. In a namespace of layout 1 a poll
+opens and waits; a unit of the same store at the same head purges the job's source and claims, so that its own
+state holds no job of layout 1; the poll goes on and is refused `config` at its own state. With the rule removed
+(the mutation, taken back) the poll answers None and the case fails, alone of ten. No main source of the retrieval
+modules changed. Evidence under `followup-3/`.
