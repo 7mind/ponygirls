@@ -1468,7 +1468,7 @@ is merged.
 2026-12-03, `cc0f38585`) and A4a-2 (its review's follow-up, merged 2026-12-03, `860d36f87`).** Binding on A3-2's
 successors (A4b, A4c, A5 to A7). The measurements are in `chronicle/README.md`, "Storage on ClickHouse".
 
-- **3.x, what "registered" is on this store.** A target profile is registered when the row of that profile stands
+- **What "registered" is on this store.** A target profile is registered when the row of that profile stands
   under `ch.profile`; a read that depends on it reads the row in its own unit, and an owner whose target profile has
   no such row is shown as `ProfileNotRun` without a rank, as PostgreSQL's claim-order reads show it.
 - **Activity keeps no rows of its own, and is evaluated in the process.** A read of `ActivityIndex` is one unit that
