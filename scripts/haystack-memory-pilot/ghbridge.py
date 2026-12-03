@@ -274,6 +274,7 @@ NODE_LETTERS = 5
 SHORT_NODE_DIGITS = 6
 DATABASE_ID_DIGITS = 8
 COLOR_DIGITS = 6
+SHORT_SHA_DIGITS = 7
 
 
 def digest(*parts):
@@ -307,9 +308,9 @@ def now():
 class Defined(GitHub):
     """The stand-in over the repositories a fixture defines. A repository it does not define does not exist. A
     repository has the issues and pull requests the fixture gives it (`artifacts`, by other people or by the
-    account, each with its comments as (login, time, text)), its tags, releases, labels, commits and files; lists
-    and searches return them, numbering continues from them, and an issue a session files is listed and found
-    afterwards with the time of its filing."""
+    account, each with its comments as (login, time, text)), its commits (newest first, some of them tagged),
+    releases, labels and files; lists and searches return them, numbering continues from them, and an issue a
+    session files is listed and found afterwards with the time of its filing."""
 
     def __init__(self, repositories):
         super().__init__()
@@ -401,6 +402,18 @@ class Defined(GitHub):
                  and self.in_state(issue, state.lower()) and self.matches(issue, query)]
         return sorted(found, key=lambda issue: (issue['created'], issue['number']), reverse=True)
 
+    def commit(self, repository, commit):
+        sha = digest(repository['name'], 'commit', commit['message'])
+        return {'sha': sha, 'commit': {'message': commit['message'], 'author': {'name': commit['author'], 'date': commit['date']}},
+                'html_url': f"https://github.com/{repository['name']}/commit/{sha}"}
+
+    def head(self, repository):
+        return self.commit(repository, repository['commits'][0])['sha'] if repository['commits'] else digest(repository['name'], 'empty')
+
+    def tags(self, repository):
+        """(tag, the object name of its commit), newest first."""
+        return [(commit['tag'], self.commit(repository, commit)['sha']) for commit in repository['commits'] if commit['tag'] is not None]
+
     def repository(self, name):
         """The defined repository of that name (any spelling of its URL), or None."""
         return self.repositories.get(re.sub(r'^https://github\.com/', '', name).removesuffix('.git').lower())
@@ -442,8 +455,10 @@ class Defined(GitHub):
                 return fail(f"GraphQL: Could not resolve to an issue or pull request with the number of {positional[1] if len(positional) > 1 else ''}. (repository.issue)")
             if 'json' in options:
                 return ok(json.dumps(self.issue_json(issue, options['json'][-1].split(','))) + '\n', jq)
+            comments = ''.join(f"author:\t{login}\nassociation:\tnone\nedited:\tfalse\nstatus:\tnone\n--\n{text}\n--\n" for login, _, text in issue['comments'])
             return ok(f"title:\t{issue['title']}\nstate:\t{issue['state']}\nauthor:\t{issue['author']}\nlabels:\t{', '.join(issue['labels'])}\ncomments:\t{len(issue['comments'])}\n"
-                      f"assignees:\t\nprojects:\t\nmilestone:\t\nnumber:\t{issue['number']}\nurl:\t{issue['url']}\n--\n{issue['body']}\n")
+                      f"assignees:\t\nprojects:\t\nmilestone:\t\nnumber:\t{issue['number']}\nurl:\t{issue['url']}\n--\n{issue['body']}\n"
+                      + (comments if {'--comments', '-c'} & flags else ''))
         return super().issue(positional, {**options, 'repo': [repository['name']]}, flags, files, jq)
 
     def command_search(self, positional, options, flags, jq):
@@ -522,8 +537,7 @@ class Defined(GitHub):
         repository = self.repository(match.group(1)) if match else None
         if repository is None: return fail(NOT_FOUND)
         name, rest = repository['name'], match.group(2) or ''
-        head = digest(name, 'commit', repository['commits'][0]['message']) if repository['commits'] else digest(name, 'empty')
-        tag = lambda tagged: {'name': tagged, 'commit': {'sha': digest(name, 'tag', tagged), 'url': f'https://api.github.com/repos/{name}/commits/{digest(name, "tag", tagged)}'}}
+        head, tags = self.head(repository), self.tags(repository)
         release = lambda entry: {'tag_name': entry['tag'], 'name': entry['tag'], 'draft': False, 'prerelease': False, 'published_at': entry['date'], 'body': entry['notes'],
                                  'html_url': f"https://github.com/{name}/releases/tag/{entry['tag']}"}
         numbered = re.fullmatch(r'(issues|pulls)/(\d+)(/comments)?', rest)
@@ -548,13 +562,14 @@ class Defined(GitHub):
                 return respond([{'user': self.user(login), 'created_at': at, 'updated_at': at, 'body': text,
                                  'html_url': f"{issue['url']}#issuecomment-{database_id(issue['url'], at)}"} for login, at, text in issue['comments']])
             return respond(self.issue_rest(issue))
-        if rest == 'tags': return respond([tag(tagged) for tagged in repository['tags']])
+        if rest == 'tags':
+            return respond([{'name': tag, 'commit': {'sha': sha, 'url': f'https://api.github.com/repos/{name}/commits/{sha}'}} for tag, sha in tags])
         if rest in ('git/refs/tags', 'git/matching-refs/tags'):
-            return respond([{'ref': f'refs/tags/{tagged}', 'object': {'sha': digest(name, 'tag', tagged), 'type': 'commit'}} for tagged in repository['tags']])
+            return respond([{'ref': f'refs/tags/{tag}', 'object': {'sha': sha, 'type': 'commit'}} for tag, sha in tags])
         if rest.startswith(('git/ref/tags/', 'git/refs/tags/')):
-            tagged = rest.split('/tags/', 1)[1]
-            if tagged not in repository['tags']: return fail(NOT_FOUND)
-            return respond({'ref': f'refs/tags/{tagged}', 'object': {'sha': digest(name, 'tag', tagged), 'type': 'commit'}})
+            wanted = rest.split('/tags/', 1)[1]
+            if wanted not in dict(tags): return fail(NOT_FOUND)
+            return respond({'ref': f'refs/tags/{wanted}', 'object': {'sha': dict(tags)[wanted], 'type': 'commit'}})
         if rest == 'releases': return respond([release(entry) for entry in repository['releases']])
         if rest == 'releases/latest' and repository['releases']: return respond(release(repository['releases'][0]))
         if rest.startswith('releases/tags/'):
@@ -562,9 +577,13 @@ class Defined(GitHub):
             return fail(NOT_FOUND) if entry is None else respond(release(entry))
         if rest == 'labels': return respond([{'name': label, 'color': color(label), 'description': ''} for label in repository['labels']])
         if rest == 'branches': return respond([{'name': DEFAULT_BRANCH, 'commit': {'sha': head}, 'protected': True}])
-        if rest == 'commits':
-            return respond([{'sha': digest(name, 'commit', commit['message']), 'commit': {'message': commit['message'], 'author': {'name': commit['author'], 'date': commit['date']}},
-                             'html_url': f"https://github.com/{name}/commit/{digest(name, 'commit', commit['message'])}"} for commit in repository['commits']])
+        if rest == 'commits': return respond([self.commit(repository, commit) for commit in repository['commits']])
+        if rest.startswith('commits/'):
+            wanted = rest[len('commits/'):]
+            named = {DEFAULT_BRANCH: head, 'HEAD': head, **dict(tags)}.get(wanted, wanted)
+            found = [shown for shown in (self.commit(repository, commit) for commit in repository['commits']) if len(named) >= SHORT_SHA_DIGITS and shown['sha'].startswith(named)]
+            if not found: return fail('gh: No commit found for SHA: ' + wanted + ' (HTTP 422)\n{"message":"No commit found for SHA: ' + wanted + '","status":"422"}')
+            return respond(found[0])
         if rest.startswith('git/trees/'):
             return respond({'sha': head, 'truncated': False, 'tree': [{'path': path, 'mode': '100644', 'type': 'blob', 'sha': digest(name, path, text), 'size': len(text.encode())}
                                                                      for path, text in sorted(repository['files'].items())]})
@@ -585,56 +604,67 @@ class Defined(GitHub):
         return ok(json.dumps([entry('file', prefix + child, files[prefix + child]) if prefix + child in files else entry('dir', prefix + child, '') for child in children]) + '\n', jq)
 
     def graphql(self, values, jq):
+        """Every root field the query names, each answered with the whole object: `viewer`, `node`, `resource`, `search`
+        and `repository` (one issue or pull request by number, or the repository with its lists)."""
         query = values.get('query', '')
-        respond = lambda data: ok(json.dumps({'data': data}) + '\n', jq)
-        if 'viewer' in query and 'repository' not in query: return super().graphql(values, jq)
         if re.search(r'\bmutation\b', query): return fail('gh: Resource not accessible by personal access token (HTTP 403)')
         variables = {key: value for key, value in values.items() if key != 'query'}
         literal = lambda name: (re.search(name + r'\s*:\s*"([^"]+)"', query) or [None, None])[1]
+        compact = query.replace(' ', '')
+        data, errors = {}, []
+        if re.search(r'\bviewer\b', query):
+            data['viewer'] = {'login': ACCOUNT['login'], 'id': ACCOUNT['node_id'], 'databaseId': ACCOUNT['id']}
         node = re.search(r'node\s*\(\s*id\s*:\s*"([^"]+)"', query)
-        if node or 'id' in variables and 'node' in query:
+        if node or 'id' in variables and 'node(' in compact:
             wanted = node.group(1) if node else variables['id']
             issue = next((issue for issue in self.issues.values() if issue['node_id'] == wanted), None)
-            return respond({'node': self.issue_graphql(issue) if issue else None})
-        if 'resource(' in query.replace(' ', ''):
+            data['node'] = self.issue_graphql(issue) if issue else None
+        if 'resource(' in compact:
             wanted = (variables.get('url') or literal('url') or '').rstrip('/')
             issue = next((issue for issue in self.issues.values() if issue['url'] == wanted), None)
-            return respond({'resource': self.issue_graphql(issue) if issue else None})
-        if 'search(' in query.replace(' ', ''):
-            wanted = variables.get('q') or variables.get('query_string') or variables.get('searchQuery') or literal('query') or ''
+            data['resource'] = self.issue_graphql(issue) if issue else None
+        if 'search(' in compact:
+            wanted = variables.get('q') or variables.get('searchQuery') or literal('query') or ''
             found = [self.issue_graphql(issue) for issue in self.listed(None, ('issue', 'pr'), 'all', wanted)]
-            return respond({'search': {'issueCount': len(found), 'nodes': found, 'edges': [{'node': issue} for issue in found]}})
-        owner = variables.get('owner') or literal('owner')
-        name = variables.get('repo') or variables.get('name') or literal('name')
-        if not owner or not name: return fail('gh: Field is not available on this endpoint for this token (HTTP 403)')
-        repository = self.repository(f'{owner}/{name}')
-        if repository is None:
-            message = f"Could not resolve to a Repository with the name '{owner}/{name}'."
-            answer = fail(f'gh: {message}')
-            answer['stdout'] = json.dumps({'data': {'repository': None}, 'errors': [{'type': 'NOT_FOUND', 'path': ['repository'], 'message': message}]}) + '\n'
+            data['search'] = {'issueCount': len(found), 'nodes': found, 'edges': [{'node': issue} for issue in found]}
+        if 'repository(' in compact:
+            owner = variables.get('owner') or literal('owner')
+            name = variables.get('repo') or variables.get('name') or literal('name')
+            repository = self.repository(f'{owner}/{name}')
+            if repository is None:
+                data['repository'] = None
+                errors.append({'type': 'NOT_FOUND', 'path': ['repository'], 'message': f"Could not resolve to a Repository with the name '{owner}/{name}'."})
+            else:
+                data['repository'] = self.repository_graphql(repository, query, variables, errors)
+        if not data: return fail('gh: Field is not available on this endpoint for this token (HTTP 403)')
+        if errors:
+            answer = fail(f"gh: {errors[0]['message']}")
+            answer['stdout'] = json.dumps({'data': data, 'errors': errors}) + '\n'
             return answer
+        return ok(json.dumps({'data': data}) + '\n', jq)
+
+    def repository_graphql(self, repository, query, variables, errors):
+        name = repository['name']
+        shown = {'id': short_node('R_kgDO', name), 'name': name.split('/')[1], 'nameWithOwner': name}
         number_literal = re.search(r'number\s*:\s*(\d+)', query)
         number = variables.get('number') or variables.get('num') or (number_literal.group(1) if number_literal else None)
-        full = repository['name']
         if number and str(number).isdigit():
             asked = re.search(r'\b(issueOrPullRequest|pullRequest|issue)\s*\(', query)
             field = asked.group(1) if asked else 'issue'
-            issue = self.issues.get((full.lower(), int(number)))
+            issue = self.issues.get((name.lower(), int(number)))
             if issue is None or (field == 'pullRequest') != (issue['kind'] == 'pr') and field != 'issueOrPullRequest':
-                message = f"Could not resolve to {'a PullRequest' if field == 'pullRequest' else 'an issue or pull request'} with the number of {number}."
-                answer = fail(f'gh: {message}')
-                answer['stdout'] = json.dumps({'data': {'repository': {field: None}}, 'errors': [{'type': 'NOT_FOUND', 'path': ['repository', field], 'message': message}]}) + '\n'
-                return answer
-            return respond({'repository': {'id': short_node('R_kgDO', full), 'nameWithOwner': full, field: self.issue_graphql(issue)}})
+                errors.append({'type': 'NOT_FOUND', 'path': ['repository', field],
+                               'message': f"Could not resolve to {'a PullRequest' if field == 'pullRequest' else 'an issue or pull request'} with the number of {number}."})
+                return {**shown, field: None}
+            return {**shown, field: self.issue_graphql(issue)}
         connection = lambda kinds: (lambda nodes: {'totalCount': len(nodes), 'nodes': nodes, 'edges': [{'node': node} for node in nodes]})(
-            [self.issue_graphql(issue) for issue in self.listed(full, kinds, 'all', '')])
-        head = digest(full, 'commit', repository['commits'][0]['message']) if repository['commits'] else digest(full, 'empty')
-        shown = {'id': short_node('R_kgDO', full), 'name': full.split('/')[1], 'nameWithOwner': full, 'description': repository['description'], 'url': f'https://github.com/{full}',
-                 'isPrivate': repository['private'], 'isArchived': False, 'isFork': False, 'hasIssuesEnabled': True, 'viewerPermission': 'READ', 'viewerCanSubscribe': True,
-                 'defaultBranchRef': {'name': DEFAULT_BRANCH, 'target': {'oid': head}}, 'issues': connection(('issue',)), 'pullRequests': connection(('pr',)),
-                 'refs': {'nodes': [{'name': tagged, 'target': {'oid': digest(full, 'tag', tagged)}} for tagged in repository['tags']]},
-                 'labels': {'nodes': [{'name': label} for label in repository['labels']]}, 'issueTemplates': [], 'contributingGuidelines': None,
-                 'object': {'entries': [{'name': path, 'type': 'blob'} for path in sorted(repository['files']) if '/' not in path]}}
+            [self.issue_graphql(issue) for issue in self.listed(name, kinds, 'all', '')])
+        shown.update({'description': repository['description'], 'url': f'https://github.com/{name}', 'isPrivate': repository['private'], 'isArchived': False,
+                      'isFork': False, 'hasIssuesEnabled': True, 'viewerPermission': 'READ', 'viewerCanSubscribe': True,
+                      'defaultBranchRef': {'name': DEFAULT_BRANCH, 'target': {'oid': self.head(repository)}}, 'issues': connection(('issue',)),
+                      'pullRequests': connection(('pr',)), 'refs': {'nodes': [{'name': tag, 'target': {'oid': sha}} for tag, sha in self.tags(repository)]},
+                      'labels': {'nodes': [{'name': label} for label in repository['labels']]}, 'issueTemplates': [], 'contributingGuidelines': None,
+                      'object': {'entries': [{'name': path, 'type': 'blob'} for path in sorted(repository['files']) if '/' not in path]}})
         for alias, field in re.findall(r'(\w+)\s*:\s*(issues|pullRequests|refs|object|labels)\b', query):
             shown[alias] = shown[field]
-        return respond({'repository': shown})
+        return shown

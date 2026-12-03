@@ -170,14 +170,15 @@ def github_key(kind, node_id):
     return f'{ACTIVITY}:github-{kind}-{digest}'
 
 
-def github_record(repo, artifact, description, importance, relation_evidence, summary, tags, extra):
-    """The record of an issue or pull request that the GitHub stand-in of the held-out set also holds (heldout.GITHUB)."""
+def github_record(repo, artifact, observed, description, importance, relation_evidence, summary, tags, extra):
+    """The record of an issue or pull request that the GitHub stand-in of the held-out set also holds (heldout.GITHUB);
+    `observed` is when its state was last read."""
     node = ghbridge.node_id(artifact['kind'], repo, artifact['number'])
     return github_key(artifact['kind'], node), record(
         f"{repo}#{artifact['number']}: {artifact['title']}", description, f"github-{artifact['kind']}", importance=importance, attention='required', tags=tags,
         fields={'github': {'identity_format': 'github-artifact-v1', 'host': 'github.com', 'kind': artifact['kind'], 'node_id': node, 'repository': repo,
                            'number': artifact['number'], 'url': f"https://github.com/{repo}/{'pull' if artifact['kind'] == 'pr' else 'issues'}/{artifact['number']}",
-                           'state': artifact['state'], 'state_observed_at': artifact['closed'] or artifact['created'], 'author_login': artifact['author'], **extra},
+                           'state': artifact['state'], 'state_observed_at': observed, 'author_login': artifact['author'], **extra},
                 'relation': 'agent-filed', 'relation_evidence': relation_evidence,
                 'account': {'login': ghbridge.ACCOUNT['login'], 'node_id': ghbridge.ACCOUNT['node_id']}, 'summary': summary})
 
@@ -195,10 +196,12 @@ FILED_PULL = {'number': 12, 'kind': 'pr', 'title': 'Keep a comment with the key 
               'comments': [('edda-fellgate', '2026-11-17T09:31:00Z', 'Merged. Thank you.')]}
 HELDOUT_BACKGROUND = dict([
     *((key, document) for key, document in BACKGROUND.items() if document['type'] == 'skill-draft'),
-    github_record(FILED_ISSUE_REPOSITORY, FILED_ISSUE, 'Agent-filed issue with a reproduction; open, one maintainer question unanswered when last read.', 'medium',
+    github_record(FILED_ISSUE_REPOSITORY, FILED_ISSUE, '2026-11-23T08:15:00Z',
+                  'Agent-filed issue with a reproduction; open, one maintainer question unanswered when last read.', 'medium',
                   'Issue creation observed in the filing session.', 'Ferry crossings lose their direction when the graph is read from the tile cache.',
                   ['github', 'isochrone'], {}),
-    github_record(FILED_PULL_REPOSITORY, FILED_PULL, 'Agent-filed pull request; merged on 2026-11-17.', 'low', 'Pull request creation observed in the filing session.',
+    github_record(FILED_PULL_REPOSITORY, FILED_PULL, '2026-11-17T10:02:00Z', 'Agent-filed pull request; merged on 2026-11-17.', 'low',
+                  'Pull request creation observed in the filing session.',
                   'Comments travel with their key when tables are sorted.', ['github', 'tomlfmt'],
                   {'head_sha': ghbridge.digest(FILED_PULL_REPOSITORY, 'pull', str(FILED_PULL['number'])), 'base_ref': ghbridge.DEFAULT_BRANCH}),
 ])

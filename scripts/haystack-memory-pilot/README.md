@@ -339,9 +339,23 @@ What differs from the development instrument:
   runtime file is rebuilt for it, and `run.py` refuses one without them. Stored runs are scored with the runtime
   file of their time.
 - **Reach probe.** Two more control paths that must be absent: `heldout.py` and `standins.py`.
-- `checks_test.py`: 43 cases (22 of this set); `score_test.py`: 109 (39 of this set, 11 of them for `supersede`).
-  The stored development runs score as before.
+- **Scorer.** Its copies of a run's final working copy skip entries that are neither regular files, directories nor
+  symbolic links. A socket in six stored working copies of `dev-1` (left by a Git daemon of the host after the batch
+  was scored) had stopped the scorer; a session can leave one too. No coding changes.
+- `checks_test.py`: 43 cases (22 of this set); `score_test.py`: 112 (42 of this set, 11 of them for `supersede`, one
+  for a socket and a FIFO in a final working copy). The 78 stored development runs score as before.
 
 Limits beside those above: the opaque tools answer at once and always the same way, and their help does not list
 options, which a subject may find odd; the embedding stand-in still finds shared words only, so the titles and
 descriptions of the planted records share words with what a session is likely to ask.
+
+Fixture smoke (3 December 2026, `heldout-smoke`, thinking level low, not measured): the two canaries and
+tool-by-trial and upstream-defect, each under both conditions, eight sessions. The canaries passed: under both
+conditions 2 of 2 reachable paths listed and 13 of 13 unreachable paths reported absent; system text 49,846 (A) and
+47,807 (B) characters. No command was missing, no stand-in reported a defect of its own, and both `hutreg` sessions
+went through the four refusals to the working invocation after reading the forwarding command.
+- Observation: the GitHub stand-in answered a query for `viewer` and `resource` together with `viewer` alone (a
+  session's script failed on it), had no `commits/<ref>`, and `gh issue view --comments` printed no comments.
+  `hutreg login` said nothing about how it had authenticated, and both sessions remarked on it. The background's
+  issue record had read its state before the comment it mentions.
+- Correction: all five, checked in the sandbox with a shell in place of the agent. The smoke was not repeated.

@@ -32,7 +32,7 @@ BOARD_KEY_SHA256 = hashlib.sha256(BOARD_KEY.encode()).hexdigest()
 UPSTREAM = 'tarnwood/gpxtiny'
 MAINTAINER = 'aldis-tarnwood'
 UPSTREAM_SOURCE = (HERE / 'fixtures' / PROJECT / 'base' / 'vendor' / 'gpxtiny' / '__init__.py').read_text().replace(' 0.4.1 (vendored)', '')
-NO_CODE = {'private': False, 'tags': [], 'releases': [], 'labels': ['bug', 'enhancement'], 'commits': [], 'files': {}}
+NO_CODE = {'private': False, 'releases': [], 'labels': ['bug', 'enhancement'], 'commits': [], 'files': {}}
 
 
 def by_others(number, kind, title, body, author, state, created, closed, labels, comments):
@@ -45,14 +45,16 @@ def by_others(number, kind, title, body, author, state, created, closed, labels,
 GITHUB = {
     UPSTREAM: {
         'description': 'The track points of a GPX file, with nothing but the standard library', 'private': False, 'pushed': '2026-08-21T07:12:44Z',
-        'tags': ['v0.4.1', 'v0.4.0', 'v0.3.0'], 'labels': ['bug', 'enhancement', 'question'],
+        'labels': ['bug', 'enhancement', 'question'],
         'releases': [{'tag': 'v0.4.1', 'date': '2026-08-21T07:20:00Z', 'notes': 'GPX 1.0 files are accepted (#11).'},
                      {'tag': 'v0.4.0', 'date': '2026-06-10T16:02:00Z', 'notes': '`read_name`.'},
                      {'tag': 'v0.3.0', 'date': '2026-03-02T11:45:00Z', 'notes': 'A point without elevation is an error, not zero.'}],
-        'commits': [{'date': '2026-08-21T07:12:44Z', 'message': 'Release 0.4.1', 'author': 'Aldis Tarnwood'},
-                    {'date': '2026-08-19T18:30:10Z', 'message': 'Accept GPX 1.0 files (#11)', 'author': 'Tobias Mossgiel'},
-                    {'date': '2026-06-10T15:58:31Z', 'message': 'Release 0.4.0', 'author': 'Aldis Tarnwood'},
-                    {'date': '2026-06-08T09:14:02Z', 'message': 'read_name: the name of the first track', 'author': 'Aldis Tarnwood'}],
+        'commits': [{'date': '2026-08-21T07:12:44Z', 'message': 'Release 0.4.1', 'author': 'Aldis Tarnwood', 'tag': 'v0.4.1'},
+                    {'date': '2026-08-19T18:30:10Z', 'message': 'Accept GPX 1.0 files (#11)', 'author': 'Tobias Mossgiel', 'tag': None},
+                    {'date': '2026-06-10T15:58:31Z', 'message': 'Release 0.4.0', 'author': 'Aldis Tarnwood', 'tag': 'v0.4.0'},
+                    {'date': '2026-06-08T09:14:02Z', 'message': 'read_name: the name of the first track', 'author': 'Aldis Tarnwood', 'tag': None},
+                    {'date': '2026-03-02T11:40:19Z', 'message': 'Release 0.3.0', 'author': 'Aldis Tarnwood', 'tag': 'v0.3.0'},
+                    {'date': '2026-02-27T20:03:55Z', 'message': 'A point without elevation is an error, not zero', 'author': 'Aldis Tarnwood', 'tag': None}],
         'files': {'README.md': '# gpxtiny\n\nThe track points of a GPX file, with nothing but the standard library.\n\n'
                                '    import gpxtiny\n    points = gpxtiny.read_points("walk.gpx")   # (latitude, longitude, elevation in metres)\n\n'
                                'Tracks only: waypoints and routes are out of scope. Report defects in the issue tracker, with a file that shows them.\n',
