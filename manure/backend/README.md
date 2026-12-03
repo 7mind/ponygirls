@@ -234,11 +234,39 @@ The services and start-up see storage through four ports (`docs/drafts/20261130-
 R1-R6). Only their adapters and the wiring (`ManurePlugin` and `StorageWiring` in `plugins/ManurePlugin.scala`) name
 PostgreSQL; `Main` keeps the order of a start and its stage names and names no backend.
 
-- `Metadata` (`Metadata.scala`): `transaction[A](MetadataTxn => A)` is the unit of work of every change of artifacts,
-  receipts, grants, recoverable passwords and accounts (`MetadataTxn.accounts: AuthTxn`); these transactions exclude
-  each other. `put` stores an artifact and projects it into the search index in the same unit of work; `delete`
-  removes it with its receipts, grants, password and snapshots and hides it from search.
-- `AuthTxn` (`Auth.scala`), the accounts inside a unit of either port, has one implementation on every store:
+- `Metadata` (`Metadata.scala`) has two entries. `transaction[A](MetadataTxn => A)` is the unit of work of every
+  change of artifacts, receipts, grants, recoverable passwords and accounts (`MetadataTxn.accounts: AuthTxn`): units
+  that may write take effect one after another, each reading what the ones before it left, or one of them fails
+  `conflict-with-writer`. `read[A](MetadataReads => A)` is a unit of work that only reads, over a view that has no
+  call that writes (`MetadataReads.accounts: AuthReads`): every credential check, an artifact's information, the open
+  of a file, the catalogue, the first lookup of a publication, the pages of recovery and of the sweeper. Where the
+  store can, such a unit waits for no unit that writes; on PostgreSQL it is the transaction it was, with its
+  statements. Every store says what its `read` is: the port gives none. `put` stores an artifact and projects it
+  into the search index in the same unit of work; `delete` removes it with its receipts, grants, password and
+  snapshots and hides it from search.
+  - *The directory in a read.* A credential is judged against the declared directory as its hash files are now, and
+    the stored fingerprints are reconciled with them first. A unit that only reads cannot: it asks
+    `AuthReads.reconciled`, and when the answer is no (`DirectoryChanged`) the same work runs again as a
+    `transaction`, which reconciles (`Reconciled`; `Auth.current` in its two forms).
+  - *The ids alone, and the ids that may be due.* `ids` is what the cleaner asks (it stays a unit that may write: it
+    removes trees, so it is ordered after every unit that could name one). `due` is a page of the sweeper: every
+    expired artifact and every upload is among the ids answered, a store may answer more, and the pass opens its
+    unit for each id answered. PostgreSQL answers both by the statement of `artifacts`.
+  - *In parts.* `delete`, `revokeArtifact`, `revokeCredential` and `sweepGrants` answer whether more is left: a store
+    that bounds what one unit changes removes a part, and the caller asks again in a later unit. A unit that ends a
+    credential ends it with the first part; a patch changes the visibility in the unit in which no grant is left; a
+    deletion removes the artifact in its last unit and the files after it. PostgreSQL removes everything and answers
+    `false`. What a limit of the configuration bounds is checked against a store's bound instead
+    (`Limits.within(UnitBound)`, `config`), once a configuration can select such a store.
+  - *The store's own failures* are four classes (`ponygirls.storage.StorageFailure`): after `unit-too-long`,
+    `unit-too-large` and `conflict-with-writer` nothing of the unit exists; anything else leaves the outcome
+    unknown. No caller makes a failed unit again in place: the routes answer `503` with `Retry-After`, a pass of the
+    sweeper ends, a start ends with the stage and the class's code. One exception: recovery passes by an upload whose
+    repair the store ends as `unit-too-long`, and the start says how many it left
+    (`manure warning stage=reconcile left=N code=unit-too-long`). PostgreSQL raises none of the classes.
+- `AuthReads` and `AuthTxn` (`Auth.scala`), the accounts inside a unit of either port: what a unit reads
+  (`StoreAuthReads` over the account library's reads of the unit, `ponygirls.auth.AccountReads`) and the view of a
+  unit that may write. `AuthTxn` has one implementation on every store:
   `StoreAuthTxn` over the account library's store of the unit (`ponygirls.auth.AccountStore`), so the account rules
   exist once, in `shared/service-auth`. PostgreSQL gives it the library's store on the transaction's connection
   (`SharedAccountStorage.store`, the shared tables), the tests the library's in-memory rows (`MemoryAccountRows`), a
@@ -247,9 +275,10 @@ PostgreSQL; `Main` keeps the order of a start and its stage names and names no b
   UTF-8 that the library's rows refuse; the same keys on every store, so a migration carries the rows as they are),
   the start-up of the store's account rows, and the creators' part of the identity history (whether an artifact
   records a name as its creator), which each store reads from its own artifacts.
-- `SearchStore` (`Search.scala`), beside it and over the same data. `transaction[A](SearchTxn => A)` is the unit of
-  work of one query (the accounts, `index: RetrievalUnit` of `shared/retrieval-core`, the snapshots of the projected
-  versions) and takes no part in that exclusion. `indexing: RetrievalStore` is the index as the indexing worker uses
+- `SearchStore` (`Search.scala`), beside it and over the same data. `transaction[A](SearchTxn => A)` is a unit of
+  work over the accounts, `index: RetrievalUnit` of `shared/retrieval-core` and the snapshots of the projected
+  versions, and takes no part in that exclusion; `read[A](SearchReads => A)` is one that only reads, which both
+  units of a query are (again as a `transaction` when the declared directory changed). `indexing: RetrievalStore` is the index as the indexing worker uses
   it. `reproject()` is start-up's pass over every artifact (the `projection` stage).
 - `SearchProjection(config)` holds the rules, the same on every store: the chunks, attributes, audience, owners and
   version an artifact has in the index (`put`, `remove`), start-up's step for one artifact (`backfill`) and the
@@ -267,13 +296,27 @@ PostgreSQL; `Main` keeps the order of a start and its stage names and names no b
   comparison of the stored binding with the accepted one, byte for byte (`migration-required`), then recovery. A
   `migrate` run takes the same path and adopts nothing.
 - `RootMigrationStore` (same file): the store as `plan-root-identity` and `migrate-root-identity` use it
-  (`RootIdentityMigration`, which acquires it after the claims on the root directories). Every unit of work begins by
-  requiring that the store shows no other client (`migration-active-clients`) and has a binding. `snapshot` and
-  `read` cannot write; `exclusive` holds the binding and offers `begin(plan)`, which creates the store's one receipt,
+  (`RootIdentityMigration`, which acquires it after the claims on the root directories). Every unit of work begins
+  with the store's guard against another client and requires a binding. A store that shows who is connected refuses
+  while it shows another client (`migration-active-clients`), as PostgreSQL does; one that cannot fences its writers
+  instead (no such store is built yet). `snapshot` and `read` cannot write; `exclusive` changes the binding and the
+  receipt alone (of two such units one takes effect after the other, or one fails `conflict-with-writer`) and
+  offers `begin(plan)`, which creates the store's one receipt,
   `pending`, and `finish(plan)`, which replaces the binding and marks the receipt `applied` together, each as a
   compare-and-set. The view of a unit carries the store's identity, which the plan records.
 
-PostgreSQL: `PostgresMetadata` and `PostgresTxn` (`Metadata.scala`); `PostgresSearch` and `PostgresSearchStore`
+**The process's two exclusions** go with the store, and the wiring picks their kinds (`StorageWiring.lease`, the
+graph's `Gate`). The gate (`Gate.scala`) admits artifact operations and has two sides: `Artifacts` holds the mutating
+side through an operation's units and file work, the reading side from before a read's unit until its file is open.
+Its *single* kind is the gate as it was (both sides take the one permit); its *shared* kind admits readers together,
+a mutator alone and a waiting mutator before later readers. The root lease, under which every unit body runs, is
+*exclusive* (one body at a time) or *shared* (`manure/server`, "The root lease and its two kinds"); `RootDirectories`
+makes the kind it is given and closes a shared lease from a plain thread. PostgreSQL's wiring keeps the exclusive
+lease and the single gate. Whatever the kinds, every call of `Payloads` is made with a side of the gate held (the
+mutating one for everything but `open`), a start's `initialize` excepted: where the lease is shared, that alone
+keeps the file work of two operations apart.
+
+PostgreSQL: `PostgresMetadata`, `PostgresReads` and `PostgresTxn` (`Metadata.scala`); `PostgresSearch` and `PostgresSearchStore`
 (`PostgresSearch.scala`): the index and `manure.search_versions` on the caller's connection, their bootstrap, a
 query's transaction on the request admission without the metadata lock, the worker's on the background admission,
 `reproject` in transactions of 1000 artifacts; `PostgresRootBinding` and `PostgresRootMigration`
@@ -293,7 +336,8 @@ ports over the same store, which also knows its clients. Their Scaladoc lists wh
 unit of work at a time, matching by whole words and its scores, always the exact semantic scan, a schema that is one
 flag, every client visible. The accounts are not written by hand: the store holds the account library's in-memory
 rows (`MemoryAccountRows`, which refuse what the shared tables refuse) and gives each unit `StoreAuthTxn` over them,
-the implementation PostgreSQL has.
+the implementation PostgreSQL has. Where the ports leave a store a choice, a case tells the store what to do
+(`MemoryChoices`): to answer only the ids that may be due, or to remove a few grants or snapshots a call.
 
 Suites that state behaviour of the service run on both stores, each an abstract `…Contract(postgres: Boolean)` with a
 memory and a PostgreSQL suite: `ArtifactsContract`, `AccountsContract`, `CatalogueContract`, `SearchContract`,
@@ -303,7 +347,13 @@ fixture counts every unit of work of both ports, and a case in which PBKDF2 is c
 one fails, and so does one in which the planes' test hasher, which both suites pass through `UnitsOpen.hasher`, hashes
 or checks there), and for the payload root `RootBindingContract` (what the two root ports state),
 `RootBindingPolicyContract`, `RootMigrationContract` and `RuntimeContract` (the binding policy, the root-identity
-commands and a deployment across starts). `BackendFixture.deployment` starts the service through `Main.resources` on
+commands and a deployment across starts). Each of the eleven runs a third time, in memory with the shared kinds of
+the root lease and of the gate (`SharedKindsLegs.scala`), so that what a store with those kinds will run is exercised
+before it exists; the in-memory store runs one unit at a time, so two bodies inside the lease at once are the server
+module's scenarios. `StoreProbes.scala` holds what the cases put around a port: `StoreFaults` fails the units a case
+names as a store itself fails them, `StoreCalls` tells each unit's kind and calls, and `GatedPayloads`, which every
+fixture's own service runs over, fails a call of the payloads made outside the gate's side for it. `GateSuite` holds
+the gate's two kinds, the wiring's choice and the thread that closes a shared lease. `BackendFixture.deployment` starts the service through `Main.resources` on
 PostgreSQL and through the same root claims and `Main.startup` over one `MemoryStore` in memory; its
 `DeploymentStore` also arranges what another node, an offline import or an administrator left in the store, with SQL
 on PostgreSQL and a change of the `MemoryStore` in memory. Search cases assert which artifacts are found, with what
