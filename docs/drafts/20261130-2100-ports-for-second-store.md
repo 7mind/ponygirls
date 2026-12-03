@@ -2927,8 +2927,10 @@ by marks in the server's log: a JUnit run listener, added to the test sources fo
 part of the tree, sends one statement before and after each case. A unit is a transaction with the two statements
 the pool sends at its checkout. The base was traced twice before any line changed: 228 cases, 10 162 units, 226
 cases identical and 2 with the same statements in another order inside the transactions of start-up's `reproject`
-(artifact ids are random). Base against the slice, before and after the merge of the integration branch alike:
-222 cases identical in units, sessions and order; the same 2; **4 cases with 7 units added, each
+(artifact ids are random). Base against the slice, in every run, before and after each merge of the integration
+branch: 2 or 3 cases, as the random ids fall, have the same statements in another order inside `reproject`'s
+transactions (the base's two, and in some runs one more case that reprojects several artifacts); every other
+case but four, 221 or 222, is identical in units, sessions and order; **4 cases have 7 units added, each
 `BEGIN; SELECT pg_advisory_xact_lock; SELECT * FROM ponygirls_account_users; ROLLBACK` directly before the
 transaction that was there, which follows unchanged**; nothing else; 24 cases only in the slice. The grants'
 sweep is one transaction of two `DELETE … WHERE expires_at_value<=$1` in every case, as at the base. The evidence's
