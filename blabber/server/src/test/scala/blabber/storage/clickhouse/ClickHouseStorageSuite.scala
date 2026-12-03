@@ -1,15 +1,16 @@
 package blabber.storage.clickhouse
 
+import blabber.application.SearchService
 import blabber.domain.*
 import blabber.http.{Accounts, Routes}
-import blabber.storage.{ChatStore, ChatTransaction, HistoryPage, NewParticipant, Pending, SessionPull}
+import blabber.storage.{ChatStore, ChatTransaction, HistoryPage, NewParticipant, Pending, Reading, SessionPull}
 import blabber.support.{ChatSuite, ClickHouseAdapter, Fixtures, NoAccounts, World}
-import blabber.support.Fixtures.{Alice, Bob, MainRoom, RetentionDays, Start, agentOf}
+import blabber.support.Fixtures.{Alice, AlicePerson, Bob, MainRoom, RetentionDays, Start, agentOf}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.CountDownLatch
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Engines, Fault, FaultProxy, Held, TestDatabase, UnitLimits, WireRequest}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Engines, Fault, FaultProxy, Held, KeyRange, TestDatabase, UnitLimits, Wire, WireAnswer, WireRequest}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -438,6 +439,167 @@ final class ClickHouseStorageSuite extends ChatSuite {
         // The standing of a credential in the account rows: the merged directory and two point reads, the account adapter's.
         _ = assertEquals((serving.count(_ == "opening read"), serving.count(_.startsWith("account: ")), serving.count(_ == "block"), serving.last), (1, 3, 1, "read-back"), serving.mkString(", "))
         _ = assertEquals(serving.take(2), List("opening read", "several reads"), "the room and its participants before the judgement")
+      } yield ()
+    })
+  }
+
+  /** The shape of a serving process for a service of `limits`, over an engine that takes answers of `answerBytes`. */
+  private def serving(answerBytes: Long, limits: Limits): StoreShape =
+    StoreShape.production(answerBytes, limits.bodyBytes, limits.participantsPerRoom, limits.recipients)
+  /** One process whose engine takes answers of `answerBytes` at the most, its storage of the shape of a serving
+    * process for `limits` and laid out. */
+  private def answering(answerBytes: Long, limits: Limits): Resource[IO, (ClickHouseEngine, ClickHouseBlabberStorage)] =
+    ClickHouseAdapter.database.flatMap(database => ClickHouseAdapter.engine(database, ClickHouseAdapter.config(database).copy(maxAnswerBytes = answerBytes)))
+      .evalMap(engine => migrated(engine, serving(answerBytes, limits)).map(engine -> _))
+  /** What a read answered, or the code of the store's failure it ended with. */
+  private def told[A](read: IO[A]): IO[Either[String, A]] = read.attempt.map(_.left.map(error => Engines.storeCode(error).getOrElse(error.toString)))
+
+  // The review's example (A1 of S2-B1's review): answers of 1 MiB and bodies of 16 384 bytes, of which a page was ten.
+  test("ten messages of the heaviest body the service admits, control characters to limits.bodyBytes, on an engine whose answer holds fewer of them: a history, a pull, the room list's unread count, the projection's read of the room and the projection at start answer as on any store") {
+    val limits = Fixtures.limits.copy(bodyBytes = 16384, recipients = 2, participantsPerRoom = 4)
+    // Each byte is a control character, which travels in the most bytes; the last differs, because the service
+    // refuses a body that its sender repeats at once.
+    def body(seq: Int): String = "\u0001" * (limits.bodyBytes - 1) + (0x0e + seq).toChar
+    val posted = (1 to 10).toVector
+    run(answering(1024L * 1024, limits).use { (_, storage) =>
+      for {
+        world <- World.create(storage.chat, limits)
+        _ <- world.join(AlicePerson) *> world.attach(Alice, "pi:a1", "api") *> world.attach(Bob, "pi:b1", "api")
+        _ <- posted.traverse_(seq => world.post(Bob, "pi:b1", body(seq)))
+        history <- told(world.read(Alice, limit = 10).map(_.messages.map(message => message.seq -> (message.body == body(message.seq)))))
+        pull <- told(world.pull(Alice, "pi:a1", after = 0).map(pulled => (pulled.messages.map(_.seq), pulled.omitted, pulled.next)))
+        unread <- told(world.entry(AlicePerson).map(_.reading))
+        room <- told(storage.chat.read(_.chatMessages(MainRoom, None, 0, SearchService.ProjectionBatch).map(_.seq)))
+        start <- told(world.search.reproject)
+        _ = assertEquals((history, pull, unread, room, start),
+          (Right(posted.map(_ -> true)), Right((posted, 0, 10)), Right(Some(Reading(0, 10, 0))), Right(posted), Right(())))
+      } yield ()
+    })
+  }
+
+  /** The real wire with every answer weighed. `longest`: the server is told to spell an answer at its longest, with
+    * 64-bit integers in quotes, which a profile of the server may ask for and the engine reads, and a slash escaped,
+    * which is the server's default. `answers`: the statements in the order they were sent, each with the bytes of
+    * its answer. */
+  private final class WeighingWire(inner: Wire, longest: Boolean) extends Wire {
+    private val spelling = if (longest) List("output_format_json_quote_64bit_integers" -> "1", "output_format_json_escape_forward_slashes" -> "1") else Nil
+    private val weighed = new java.util.concurrent.CopyOnWriteArrayList[(String, Long)]
+    def answers: Vector[(String, Long)] = Vector.from(weighed.toArray(Array.empty[(String, Long)]))
+    def send(request: WireRequest): WireAnswer = {
+      val answer = inner.send(request.copy(query = request.query ++ spelling))
+      weighed.add(ClickHouseStorageSuite.named(request) -> answer.body.length.toLong)
+      answer
+    }
+  }
+  /** A room of the longest id and what the heaviest message of it names, through the port: a sender and `recipients`
+    * recipients, sessions of one account, each with an id of nineteen digits (the counter of a store that has given
+    * out nearly every id), a handle and an agent's description of the longest texts the service admits. */
+  private final case class Heaviest(room: String, sender: Participant, recipients: Vector[Participant])
+  private def heaviest(engine: ClickHouseEngine, storage: ClickHouseBlabberStorage, recipients: Int): IO[Heaviest] =
+    engine.write(_.put(BlabberRows.counter(Long.MaxValue - 4096))) *> storage.chat.transaction { unit =>
+      val room = unit.lockOrCreateRoom(MessageWeight.Room, RetentionDays, MessageWeight.Account, Start)
+      val sessions = (0 to recipients).toVector.map { n =>
+        val agent = MessageWeight.Agent.copy(sessionId = MessageWeight.Agent.sessionId.dropRight(3) + f"$n%03d")
+        unit.insertParticipant(NewParticipant(room.id, MessageWeight.Account, MessageWeight.Nick.dropRight(3) + f"$n%03d", ParticipantKind.Agent, "", Some(agent),
+          Some(agent.sessionKey), "", Accept.Room, 0, Some(Start), Start))
+      }
+      Heaviest(room.id, sessions.head, sessions.tail)
+    }
+  /** The heaviest Chat message a service admits whose bodies are of `bodyBytes` and whose rooms hold `outlooks` other
+    * active participants, as the message `seq` of the room: what [[MessageWeight.chat]] counts, from the room's own
+    * participants. Its request id is of quotes and backslashes, and no other sequence has the same. */
+  private def chat(room: Heaviest, seq: Int, bodyBytes: Int, outlooks: Int): StoredMessage = StoredMessage(
+    Message(room.room, seq, MessageKind.Chat, room.sender.owner, Some(Sender(room.sender.id, room.sender.handle.text, room.sender.kind)), room.sender.agent, None,
+      room.recipients.map(recipient => Recipient(recipient.id, recipient.owner, recipient.handle.text)), MessageWeight.BodyCharacter.toString * bodyBytes, Some(Int.MaxValue),
+      MessageWeight.Latest),
+    Some(Vector.tabulate(MessageWeight.RequestId.length)(place => if (place < 31 && ((seq >> place) & 1) == 1) '\\' else '"').mkString),
+    Vector.fill(outlooks)(RecipientOutlook(room.sender.handle.text, MessageWeight.Longest)))
+  private def appended(storage: ClickHouseBlabberStorage, room: String, messages: Vector[StoredMessage]): IO[Unit] = storage.chat.transaction { unit =>
+    unit.lockRoom(room)
+    messages.foreach(stored => unit.appendMessage(stored.message, stored.requestId, stored.outlooks))
+  }
+  /** A character of every kind that the row's document or an answer spells in a way of its own: every control
+    * character but U+0000, the quote, the backslash and the slash among the ASCII ones, the two line separators,
+    * characters of two, three and four bytes. */
+  private val EveryKind: String = (0x01 to 0x9f).map(_.toChar).mkString + "\u2028\u2029\u00e9\u20ac\ud83d\ude00"
+
+  /** Stores, through the port, the heaviest Chat message a service of these limits admits, a message with a body of
+    * [[EveryKind]] and the heaviest System message, in a store whose keys are the longest (a bucket of one sequence),
+    * and weighs the answers that return each, the row alone in the answer of a range and in that of a point read: as
+    * the server spells them at its longest, and as it spells them by default. */
+  private def weighs(bodyBytes: Int, participantsPerRoom: Int, recipients: Int): Unit = run((for {
+    database <- ClickHouseAdapter.database
+    longest <- Resource.eval(IO(new WeighingWire(database.wire(), longest = true)))
+    default <- Resource.eval(IO(new WeighingWire(database.wire(), longest = false)))
+    engine <- Engines.over(database, Engines.Units, longest)
+    other <- Engines.over(database, Engines.Units, default)
+  } yield (database, engine, longest, other, default)).use { (database, engine, longest, other, default) =>
+    val shape = StoreShape.production(ponygirls.clickhouse.ServerSuite.AnswerBytes, bodyBytes, participantsPerRoom, recipients).copy(bucket = 1)
+    val built = storage(engine, shape)
+    def counted(stored: StoredMessage): Long = MessageWeight.line(BlabberRows.message(stored, shape.bucket))
+    /** The first message and the last, each alone in the answer of a range, and each of the three by its key. */
+    def answered(storage: ClickHouseBlabberStorage, wire: WeighingWire, room: String): IO[Vector[(String, Long)]] = for {
+      before <- IO(wire.answers.size)
+      read <- storage.chat.read { view =>
+        (view.history(room, Everything, HistoryPage.Before(2), 1).map(_.messages.map(_.seq)), view.history(room, Everything, HistoryPage.After(2), 1).map(_.messages.map(_.seq)),
+          (1 to 3).toVector.map(seq => view.message(room, seq).map(_.body.length)))
+      }
+      _ = assertEquals(read, (Some(Vector(1)), Some(Vector(3)), Vector(Some(bodyBytes), Some(EveryKind.length), Some(Syntax.MaxTopicChars))))
+    } yield wire.answers.drop(before).filter(_._1.endsWith(BlabberKinds.Message))
+    for {
+      _ <- built.migrate
+      room <- heaviest(engine, built, recipients)
+      first = chat(room, 1, bodyBytes, participantsPerRoom - 1)
+      second = first.copy(message = first.message.copy(seq = 2, body = EveryKind), requestId = Some("of every kind"))
+      topic = StoredMessage(first.message.copy(seq = 3, kind = MessageKind.System, event = Some(SystemEvent.Topic), to = Vector.empty,
+        body = MessageWeight.TopicCharacter.toString * Syntax.MaxTopicChars, replyTo = None), None, Vector.empty)
+      _ <- appended(built, room.room, Vector(first, second, topic))
+      // The rows as stored are, to the byte, the rows the page is counted from.
+      _ = assertEquals((counted(first), counted(topic)), (MessageWeight.line(MessageWeight.chat(bodyBytes, participantsPerRoom, recipients)), MessageWeight.line(MessageWeight.system)))
+      _ = assertEquals(counted(first).max(counted(topic)), MessageWeight.row(bodyBytes, participantsPerRoom, recipients))
+      // A point read's answer names the slot of the row's version, which the count takes at twenty digits.
+      slot = database.rows("SELECT DISTINCT seq FROM control WHERE kind = 'blabber.message'").map(_.whole("seq").toString.length).ensuring(_.size == 1).head
+      alone = MessageWeight.Alone - (20 - slot)
+      spelled <- answered(built, longest, room.room)
+      _ = assertEquals(spelled, Vector("range of blabber.message" -> counted(first), "range of blabber.message" -> counted(topic),
+        "key of blabber.message" -> (counted(first) + alone), "key of blabber.message" -> (counted(second) + alone), "key of blabber.message" -> (counted(topic) + alone)))
+      // By default the server writes a 64-bit integer without quotes: two bytes less for each of the three of a row,
+      // and for the slot in a point read.
+      plain <- answered(storage(other, shape), default, room.room)
+      _ = assertEquals(plain, spelled.map((statement, bytes) => statement -> (bytes - (if (statement.startsWith("range")) 6 else 8))))
+    } yield ()
+  })
+
+  test("the heaviest row a service admits weighs in an answer what the page is counted from, to the byte: a Chat message with every text at its longest, a body of control characters, each recipient and each outlook, a body of every kind of character, and a topic of line separators, each alone in the answer of a range and of a point read, the server spelling at its longest") {
+    weighs(bodyBytes = 1024, participantsPerRoom = 4, recipients = 2)
+  }
+
+  test("the heaviest row the largest configuration admits, a body of 1 MiB for 256 recipients in a room of 1 024, weighs 7 515 817 bytes in an answer, as counted") {
+    assertEquals(MessageWeight.row(Limits.MaxBodyBytes, Limits.MaxParticipantsPerRoom, Limits.MaxRecipients), 7515817L)
+    weighs(Limits.MaxBodyBytes, Limits.MaxParticipantsPerRoom, Limits.MaxRecipients)
+  }
+
+  test("a page of the heaviest rows on an engine whose answer holds that page and not a row more: nine are answered and ten are not, and a history in each direction, a pull's messages, the room list's unread count and the projection's read of the room pass over 19 of them") {
+    val limits = Fixtures.limits.copy(bodyBytes = 1024, recipients = 2, participantsPerRoom = 4)
+    val row = MessageWeight.row(limits.bodyBytes, limits.participantsPerRoom, limits.recipients)
+    val seqs = (1 to 19).toVector
+    assertEquals(row, 10020L)
+    run(answering(9 * row, limits).use { (engine, storage) =>
+      for {
+        room <- heaviest(engine, storage, limits.recipients)
+        person <- storage.chat.transaction(_.insertParticipant(NewParticipant(room.room, room.sender.owner, Syntax.PersonNick, ParticipantKind.Human, "Person", None, None, "", Accept.Room, 0, None, Start)))
+        _ <- appended(storage, room.room, seqs.map(seq => chat(room, seq, limits.bodyBytes, limits.participantsPerRoom - 1)))
+        // The engine's own range, of a page and of a row more.
+        ranged <- Vector(9, 10).traverse(rows => told(engine.read(_.range(KeyRange(BlabberKinds.Message, Keys.messages(room.room), None, rows, reverse = false)).map(row => Keys.sequence(row.key)))))
+        _ = assertEquals(ranged, Vector(Right(seqs.take(9)), Left("store-unavailable")))
+        reader = Reader(person.owner, anyRoom = false, othersDirect = false)
+        read <- storage.chat.read { view =>
+          (view.history(room.room, reader, HistoryPage.Newest, 19).map(_.messages.map(_.seq)), view.history(room.room, reader, HistoryPage.After(0), 19).map(_.messages.map(_.seq)),
+            view.pending(room.recipients.head, 0, 19, 19).map(pending => pending.messages.map(_.seq) -> pending.omitted),
+            view.rooms(reader, Start, 1000).map(_.reading), view.chatMessages(room.room, None, 0, SearchService.ProjectionBatch).map(_.seq))
+        }
+        _ = assertEquals(read, (Some(seqs), Some(seqs), Some(seqs -> 0), Vector(Some(Reading(0, 19, 0))), seqs))
+        _ = assertEquals(serving(9 * row, limits).messagePage, 9, "each of them in pages of nine")
       } yield ()
     })
   }
