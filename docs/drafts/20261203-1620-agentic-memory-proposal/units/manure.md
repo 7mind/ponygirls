@@ -185,7 +185,7 @@ Counted in the rendered section: "search" 0, "list" 0, "tag" 0, "hostname" 0, "p
 0, "viewer" 0; "fetch" 2, both about passwords and tokens. The section describes one direction (publish and
 return a link) and credential mechanics.
 
-**Second, host-specific paragraph** [O] `/home/pavel/.pi/agent/AGENTS.md:521-529`; not in this repository
+**Second, host-specific paragraph** [O] `~/.pi/agent/AGENTS.md:521-529`; not in this repository
 (`grep -rn 'published automatically'` over `*.nix` and `*.md`: no match). It allows automatic publication of
 presentation artifacts and says "Upload presentation artifacts with public access unless the user
 explicitly requests another visibility". The repository section says "Do not assume public access is

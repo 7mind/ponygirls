@@ -6,7 +6,7 @@ Paths without a prefix are relative to the repository root.
 
 ## 1. Scope and method
 
-Read in full: `nix/hm/haystack.nix`; the rendered section in `/home/pavel/.pi/agent/AGENTS.md` (lines 247-383);
+Read in full: `nix/hm/haystack.nix`; the rendered section in `~/.pi/agent/AGENTS.md` (lines 247-383);
 `haystack/server/src/main/scala/haystack/http/Mcp.scala`; the places where its faults are raised
 (`domain/DocumentCodec.scala`, `domain/QualifiedId.scala`, `domain/OperationEnvelope.scala`,
 `application/ItemService.scala`; `storage/ItemRepository.scala` by grep; `http/Http.scala:100-116`);

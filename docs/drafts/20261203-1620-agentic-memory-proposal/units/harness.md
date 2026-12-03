@@ -21,7 +21,7 @@ context-archive, Decisions and Blabber, `nix/pkg/llm-contexts/pi-context.md`, `c
 `manure/manure/{mcp,cli}.py` (by `grep`), `haystack/docs/{api,query}.md` (by `grep`), and section 7 of
 `docs/drafts/20261126-1840-blabber-agent-chat-design.md`.
 
-Ran: `jq` over the structure (key names, header *forms*, no values) of `/home/pavel/.pi/agent/mcp.json`,
+Ran: `jq` over the structure (key names, header *forms*, no values) of `~/.pi/agent/mcp.json`,
 `~/.config/mcp/mcp.json`, `subagents-policy.json`, `cuckoo.json`; key names of the `mcp_servers` tables of
 `~/.codex/config.toml`; hook event names of `~/.claude/settings.json`; a set/unset test of 24 named variables
 in my own shell (I am a Pi subagent, so this is a child's environment); `haystack whoami`, `chronicle whoami`
@@ -103,15 +103,15 @@ Chronicle's ten are large (`chronicle/…/Mcp.scala` is 27 KB; `search_sessions`
   `allowedTools` (full-name patterns, intersected with its owner's grant). The worker registers them under
   the parent's schema and description, so they are *declared* to the child, not deferred; the call runs in
   the governing process (`README.md:425-453`, `governing-runtime.ts:1-21`). Sandbox children and reviewers
-  get none. Deferred parent tools can be delegated: my own tool list holds `mcp__linear__*` and
-  `mcp__gitlab__*` while both servers are `deferred` in `mcp.json`.
+  get none. Deferred parent tools can be delegated: my own tool list holds the tools of two other
+  MCP servers while both servers are `deferred` in `mcp.json`.
 - **[O]** Delegated calls do not pass the governing session's `tool_call`/`tool_result` hooks
   (`governing-runtime.ts:16-21`).
 - **Granting memory tools** takes one list: `smind.hm.dev.llm.pi.subagentsAllowedTools` (`pi.nix:701`), with
   `mcp__haystack__get`, `mcp__haystack__search`, `mcp__haystack__retrieve`; for Chronicle the read tools or
   `mcp__chronicle__*` (all are read-only); for Manure `mcp__manure__upload_artifact`. The default
   (`pi.nix:904-907`) is `mkDefault`, and this host's 24-tool list is defined outside this repository
-  (`grep mcp__linear__get_user --include='*.nix'`: no hit) **[O]**, so a new default would not reach this
+  (a grep for one of its tool names over `*.nix`: no hit) **[O]**, so a new default would not reach this
   host. `flake.nix:140-178` checks the default. Caveats **[I]**: a tool is granted only if its server is
   connected when the child is admitted; every granted description is sent in every request of every
   host-isolated child (10,775 child sessions in F8); `manure-mcp` runs with the governing session's working
