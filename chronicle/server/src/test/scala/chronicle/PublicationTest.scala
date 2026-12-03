@@ -102,7 +102,7 @@ object PublicationFixtures {
   * publication, through the ports. Their rows, statements, timeouts, locks and scripts stay in those suites. */
 abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite {
   import PublicationFixtures.*
-  override val munitTimeout=5.minutes
+  override val munitTimeout=adapter.caseBound(5.minutes)
   private def worker(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,embedder: Embedder=new Vectors): Worker = ModelFixtures.worker(archive,annotator,embedder,config,new WorkerLog().logger)
   private def once(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator): Boolean = worker(archive,config,annotator).once.unsafeRunSync()
   private def drain(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator): Unit = while(once(archive,config,annotator)) {}

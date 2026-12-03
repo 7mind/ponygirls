@@ -15,6 +15,7 @@ import scala.concurrent.duration.*
   * through the archive's port, so the model is held against the PostgreSQL archive's statements and against the
   * in-memory archive's use of the rule (ClaimRule) alike. No case of this suite needs a lock, a statement or a column. */
 abstract class ClaimOrderQueueContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import ClaimOrderFixtures.*
   /** The step the model says `lane` takes `job` by: Preferred when the lane's first step has a candidate. */
   private def step(lane: ClaimLane,s: Snapshot,job: UUID): ClaimStep = {

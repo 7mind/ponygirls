@@ -47,6 +47,7 @@ private trait HintFixture {
 }
 
 abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import HintTestData.*
   def fixture(seed: Seed)(f: HintFixture => Unit): Unit = adapter.hints(seed)(f)
   private def query(target: ExpressionHintTarget,expression: String,limit: Int): ExpressionHintQuery = ExpressionHintQuery(target,expression,expression.length,limit)

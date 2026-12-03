@@ -17,7 +17,7 @@ import ProblemPassages.{Carry,Decision,Part,Point,Window}
   * ports, every claim one of the waiting order, which the case asserts of each (ClaimOrderFixtures.ClaimTrace). */
 abstract class ClaimOrderLargeContinuationContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ClaimOrderFixtures.{freshLane,lane0}
-  override val munitTimeout=5.minutes
+  override val munitTimeout=adapter.caseBound(5.minutes)
   /** The job's windows: one more than a class lane indexes (LargeJobs.windows). */
   protected val total=101
   /** The worker's configuration: annotation continuations on, under the waiting order. */

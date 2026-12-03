@@ -21,7 +21,7 @@ import scala.concurrent.duration.*
 abstract class SearchMaintenanceContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ArchiveStateFixtures.{claim,pass}
   import PublicationFixtures.{Scripted,Vectors,dense,request}
-  override val munitTimeout=3.minutes
+  override val munitTimeout=adapter.caseBound(3.minutes)
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private val none=SearchFilter(None,None,None,None,Nil)
   private val east=List(1.0,0.0,0.0)
