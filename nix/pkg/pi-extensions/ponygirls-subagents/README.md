@@ -661,11 +661,14 @@ deliverable must contain; they are part of the reviewed candidate.
 
 Every place that takes a specification (`gate` and `review` of `spawn_agent`,
 `gate` of `send_message` and of `manage_gate`) declares its fields with their
-descriptions, although that repeats about 1,900 characters per place. Two
-shorter forms were tried and measured (`scripts/tool-definition-pilot`):
-declared once and referred to, a mid-sized model sent `review: {}` or left
-the argument out; declared without the field descriptions, another model put
-the thinking level inside `model`, which the gate refuses.
+descriptions, about 1,900 characters per place, and the tool's description
+says what the argument is for. Three shorter declarations were measured
+against this one on four models (`scripts/tool-definition-pilot`) and lost:
+declared once and referred to, a mid-sized model sent `review: {}` or left the
+argument out; declared without the field descriptions, or with a description
+on the object and a shortened tool description, another model put the thinking
+level inside `model`, which the gate refuses. The definitions of `send_message`
+and `manage_gate` are therefore as they were before that comparison.
 
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision

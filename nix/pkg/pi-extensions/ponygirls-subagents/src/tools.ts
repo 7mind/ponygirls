@@ -183,19 +183,19 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
     }
     case "send_message":
       return {
-        description: "Send a durable attributed message to your parent or to an agent in your subtree. mode note persists without starting work; steer reaches a running generation; task starts a new task run of a descendant. A task can reuse any settled ordinary open descendant, not only your direct children, and takes no new agent slot.",
+        description: "Send a durable attributed message. target is 'parent' or an agent id in your own subtree. mode note persists without starting work; steer affects a running generation; task schedules a new task run for a descendant. request_reply asks a question (then call wait_agent for the answer); reply_to answers one. Reuse any settled ordinary open descendant at the open-agent cap, not just direct children. Closing an unneeded descendant subtree instead releases its open-agent admission slots without erasing history or usage. Optional model explicitly switches a settled non-gated descendant for its task; requires root allowlist approval and current checkpoint, rejects busy/queued/closed targets. Root model changes never update retained children automatically.",
         parameters: T.Object({
           target: T.String({ description: "'parent' or a descendant agent id" }),
           message: T.String(),
-          mode: oneOf(T, MESSAGE_MODES),
-          request_reply: T.Optional(T.Boolean({ description: "Ask a question; call wait_agent for the answer" })),
-          reply_to: T.Optional(T.String({ description: "Id of the question this message answers" })),
-          model: T.Optional(T.Object({ provider: T.String(), id: T.String(), thinkingLevel: T.Optional(T.String()) }, { description: MODEL_SWITCH })),
+          mode: T.Union([T.Literal("note"), T.Literal("steer"), T.Literal("task")]),
+          request_reply: T.Optional(T.Boolean()),
+          reply_to: T.Optional(T.String()),
+          model: T.Optional(T.Object({ provider: T.String(), id: T.String(), thinkingLevel: T.Optional(T.String()) })),
         }),
       };
     case "wait_agent":
       return {
-        description: "Wait for events after a cursor; returns a bounded batch, the messages addressed to you with their text, and the cursor to pass next time. Your runnable slot is released while you wait.",
+        description: "Wait for durable events after a cursor; returns a bounded batch, messages addressed to you (with text), and a new cursor. condition activity, any_settled, or all_settled (targets capture exact task-run ids). Your runnable slot is released while you wait.",
         parameters: waitParameters(T),
       };
     case "list_agents":
@@ -216,12 +216,6 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
   }
 }
 
-/** send_message modes, of the governing tool and of a child's. */
-export const MESSAGE_MODES = ["note", "steer", "task"] as const;
-
-/** What a model override of send_message does, said on the parameter. */
-export const MODEL_SWITCH = "mode task only: switch a settled, ungated agent to this allowlisted model before the run; needs its current checkpoint. A model change of yours never reaches retained agents on its own";
-
 /** The cap on open agents, as spawn_agent states it to the governing session and to a nesting child. */
 export const OPEN_AGENT_CAP = "Open agents, nested ones and reviewers included, count against a cap: close_agent frees their slots.";
 
@@ -238,7 +232,7 @@ export const READ_DESCRIPTION = "Read one agent. View status: its state. result:
 export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>): S {
   return T.Object({
     task_name: T.String({ description: "Short task name; becomes part of the canonical path" }),
-    message: T.String({ description: "Task text: all the child sees of your conversation, beside the skills and context files you pass" }),
+    message: T.String({ description: "Initial task text (the child sees only this, not your conversation)" }),
     profile: oneOf(T, ["reader", "writer"], { description: "reader: read/grep/find/ls; writer: adds write/edit/bash" }),
     isolation: T.Optional(oneOf(T, ["none", "worktree", "sandbox"], {
       description: "worktree (default, or your own isolation if stricter): host tools; a writer edits its own git worktree of your checkout (workdir in the result), never merged back; none: host tools, a writer edits your working directory in place; sandbox: bubblewrap view of a registered repository (repo_id), no network",
@@ -269,19 +263,19 @@ function reviewProperties<S>(T: TypeBuilder<S>): Record<string, S> {
 }
 
 /**
- * Every place that takes a gate or a review declares the specification's fields with their descriptions, although
- * that repeats about 1,900 characters per place. Declared once and referred to, or declared without the
- * descriptions, the fields were sent empty, left out or misplaced by some models (scripts/tool-definition-pilot,
- * batches 1 and 2: `review: {}`, and a thinking level inside `model`).
+ * A gate or a review is declared in full, fields and descriptions, at every place that takes one (four places, about
+ * 1,900 characters each), and what it is for is said in the tool's description. Three shorter declarations were
+ * measured against this one and lost (scripts/tool-definition-pilot): declared once and referred to, a mid-sized
+ * model sent the argument empty; without the field descriptions, or with a description on the object and a shorter
+ * tool description, another model put the thinking level inside `model`, which the gate refuses.
  */
-
-/** One-shot advisory reviews: no gate, checks, rounds, or automatic repair. `description` says what the argument is for. */
-export function reviewParameters<S>(T: TypeBuilder<S>, description: string): S {
-  return T.Object(reviewProperties(T), { description });
+/** One-shot advisory reviews: no gate, checks, rounds, or automatic repair. */
+export function reviewParameters<S>(T: TypeBuilder<S>): S {
+  return T.Object(reviewProperties(T));
 }
 
-/** A validation gate specification (spawn_agent, send_message and manage_gate retry_review). */
-export function gateParameters<S>(T: TypeBuilder<S>, description: string): S {
+/** A validation gate specification (spawn_agent and manage_gate retry_review). */
+export function gateParameters<S>(T: TypeBuilder<S>): S {
   return T.Object({
     ...reviewProperties(T),
     maxRounds: T.Optional(T.Union([T.Integer({ minimum: 1 }), T.Null()], { description: "Review rounds (default 3; null: unlimited if policy allows)" })),
@@ -291,15 +285,15 @@ export function gateParameters<S>(T: TypeBuilder<S>, description: string): S {
       timeoutMs: T.Optional(T.Integer({ minimum: 1, maximum: BASH_MAX_TIMEOUT_MS, description: `Default ${BASH_DEFAULT_TIMEOUT_MS}` })),
     }), { description: "Writers only: commands the controller runs before every review; a non-zero exit forbids approval" })),
     promisedOutputs: T.Optional(T.Array(T.String(), { description: "Writers only: workspace-relative files the deliverable must contain; part of the reviewed candidate" })),
-  }, { description });
+  });
 }
 
 export function waitParameters<S>(T: TypeBuilder<S>): S {
   return T.Object({
-    cursor: T.Optional(T.Integer({ minimum: 0, description: "Events after this cursor (default 0)" })),
-    timeout_ms: T.Optional(T.Integer({ minimum: 100, maximum: 300000, description: "Default 30000" })),
-    targets: T.Optional(T.Array(T.Object({ agentId: T.String(), taskRunId: T.Union([T.String(), T.Null()]) }), { description: "Task runs to wait for; taskRunId null: the agent's current run. Without targets: every unfinished run" })),
-    condition: T.Optional(oneOf(T, ["activity", "any_settled", "all_settled"], { description: "activity (default): any event; any_settled, all_settled: until one or all of the targets settle" })),
+    cursor: T.Optional(T.Integer({ minimum: 0 })),
+    timeout_ms: T.Optional(T.Integer({ minimum: 100, maximum: 300000 })),
+    targets: T.Optional(T.Array(T.Object({ agentId: T.String(), taskRunId: T.Union([T.String(), T.Null()]) }))),
+    condition: T.Optional(T.Union([T.Literal("activity"), T.Literal("any_settled"), T.Literal("all_settled")])),
   });
 }
 

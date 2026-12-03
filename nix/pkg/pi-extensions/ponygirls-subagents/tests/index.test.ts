@@ -417,21 +417,11 @@ test("the governing model is told about gate checks and promised outputs", async
   }
 });
 
-type Described = Schema & { description?: string };
-
-// Specified: every place that takes a gate declares the gate's fields with their descriptions. Declared once and
-// referred to, or without the descriptions, the fields were sent empty or misplaced by some models
-// (scripts/tool-definition-pilot, batches 1 and 2).
-test("the governing send_message and manage_gate declare the spawn gate, fields and descriptions, and children get none", async () => {
+test("the governing send_message forwards the spawn gate schema and does not expose it to children", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-followup-schema-"));
   const { schemas, tools, handlers, ctx } = await loadExtension(agentDir);
   try {
-    const fields = (tool: string): unknown => schemas.get(tool)!.properties!["gate"]!.properties;
-    assert.ok(JSON.stringify(fields("spawn_agent")).includes("Shared thinking level; required here or for every reviewer"));
-    for (const tool of ["send_message", "manage_gate"]) assert.deepEqual(fields(tool), fields("spawn_agent"), `${tool} declares another gate than spawn_agent`);
-    // What each gate is for is said on the argument, per tool.
-    assert.match((schemas.get("send_message")!.properties!["gate"]! as Described).description ?? "", /^mode task only, not with model: a fresh gated run for a settled writer/);
-    assert.match((schemas.get("manage_gate")!.properties!["gate"]! as Described).description ?? "", /^retry_review: replaces the run's own gate$/);
+    assert.deepEqual(schemas.get("send_message")!.properties!["gate"], schemas.get("spawn_agent")!.properties!["gate"]);
     assert.equal((childToolSpec<TSchema>(Type, "send_message").parameters as Schema).properties?.["gate"], undefined);
     const result = await tools.get("send_message")!("id", {
       target: "missing", mode: "note", message: "not a task", gate: { model: { provider: "p", id: "m" }, thinkingLevel: "low", prompt: "rubric" },
@@ -458,8 +448,6 @@ test("review panels and advisory dispatch are exposed by the governing schemas",
     assert.equal(spawn["review"]!.properties!["maxRounds"], undefined);
     assert.equal(spawn["review"]!.properties!["checks"], undefined);
     assert.equal(spawn["review"]!.properties!["promisedOutputs"], undefined);
-    assert.match((spawn["review"]! as Described).description ?? "", /^One-shot advisory reviewers instead of a gate, without gating or automatic repairs/);
-    assert.match((spawn["gate"]! as Described).description ?? "", /^Validation gate: every reviewer must approve the candidate the child delivers/);
   } finally {
     rmSync(agentDir, { recursive: true, force: true });
   }
