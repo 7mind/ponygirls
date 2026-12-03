@@ -5,23 +5,60 @@ Usage: with-owned-clickhouse.py [--child-timeout-seconds=N] [--docker] COMMAND [
 seconds (default CHILD_TIMEOUT_SECONDS, at most MAX_CHILD_TIMEOUT_SECONDS) with exit EXIT_TIMEOUT.
 
 Without --docker the server is a process of the binary named by CLICKHOUSE_BIN (the flake's nixpkgs build: Nix checks and
-the pinned shell): embedded configuration, loopback ports chosen here, data and logs in a private temporary directory,
-killed and removed at the end. With --docker it is a container of the official image of the same version, named
-ponygirls-ch-test-<token>, published on 127.0.0.1 only, with memory and CPU limits and no host mount, removed with its
-volume at the end; only a container that carries this run's label is ever stopped or removed.
+the pinned shell), started without ClickHouse's watchdog process before it: embedded configuration, loopback ports chosen
+here, data and logs in a private temporary directory, killed and removed at the end. With --docker it is a container of
+the official image of the same version, named ponygirls-ch-test-<token>, published on 127.0.0.1 only, with memory and CPU
+limits and no host mount, removed with its volume at the end; only a container that carries this run's label is ever
+stopped or removed.
+
+The loopback ports chosen here (the native server's HTTP port and the four others of the embedded configuration; the one
+port a container is published on) are numbers the kernel gives to no socket by itself: they lie outside its range of
+automatic ports (PORT_RANGE_FILE, read at each run), in PORT_BAND where that is outside the range, above both once
+PORT_BAND has none to give. Each is held by this process against other fixtures until it ends, bound once on 127.0.0.1
+before it is handed out, and handed out once (free_port). So the server finds its ports free after every `kill`, and two
+fixtures that run at once never get the same number. Where the host leaves no such number the run ends with exit
+EXIT_USAGE and a line that says so. The ports and the kernel's range are named on standard error at the start. What is
+said of the ports holds while the kernel's range stays as this run read it at its start.
+
+A `start` can fail here with "the server ended while starting" and the end of the server's log. Two lines
+of that log name what the ports above and the launch without the watchdog prevent: `Listen [127.0.0.1]:<port> failed: …
+Address already in use` (another socket was given one of the server's ports: a port of the kernel's range) and `Cannot
+lock file …/data/status. Another server instance in same directory is already running` (the killed server had not ended
+when `kill` answered: `kill` had waited for the watchdog before it).
 
 The command gets, either way:
   CLICKHOUSE_TEST_URL            http://127.0.0.1:<port>, the server's HTTP interface
   CLICKHOUSE_TEST_USER           the user to name
   CLICKHOUSE_TEST_PASSWORD_FILE  a file that holds that user's password (--docker only: the image requires one)
-  CLICKHOUSE_TEST_CONTROL        an executable: `kill` ends the server with SIGKILL, `start` starts it again on the same
-                                 data and the same port and returns once it answers; each exits 0 or prints the reason
+  CLICKHOUSE_TEST_CONTROL        an executable: `kill` ends the server with SIGKILL and exits 0 only when the server has
+                                 ended (nothing of it holds the data directory or a port: a `start` may follow at once),
+                                 `start` starts it again on the same data and the same ports and exits 0 only once it
+                                 answers; each exits 0 only when it has read `ok`. When its wait for the command is over
+                                 (the command has exited, its time has passed, SIGTERM or SIGINT has come) the wrapper
+                                 marks itself as ending, under the lock of the verbs (ControlGate). A verb reaches the
+                                 server only if it took that lock before the mark, and the marking waits for a verb that
+                                 holds the lock: such a verb ends first, whatever its end (the server started or killed;
+                                 or a failure, which a `kill` of a server that is not running is, and which a `start`
+                                 can be after it has launched the server), also where it came after the command's exit.
+                                 A verb that takes the lock after the mark is refused by the gate ("the fixture is
+                                 ending") and cannot start or kill the server. Of answers nothing is promised while the
+                                 wrapper ends: it does not wait for the thread that answers, so any answer can be lost
+                                 (an `ok`, a failure's reason, the refusal), also for a request already read, and a
+                                 request not yet read may never be read. A missing answer does not say whether the
+                                 request reached the server, nor what it did there. The executable exits 0 only when it
+                                 has read `ok`; otherwise its status is not 0, as when it printed a reason it read, "no
+                                 answer from the fixture" or its usage, ended on an error of its socket (such as a
+                                 reset, a refused connection or no socket) or on its own bound (CONTROL_SECONDS for each
+                                 wait on the socket), or was ended by a signal, as the wrapper's stop of the workload
+                                 can end one that still runs (it has not exited then: its wait status names the signal)
   PONYGIRLS_OWNED_CLICKHOUSE_ROOT  the private directory; its file .owned-test-only names the marker and the URL
 """
 import contextlib
 import ctypes
+import errno
 import os
 from pathlib import Path
+import random
 import secrets
 import signal
 import socket
@@ -59,6 +96,24 @@ DOCKER_HTTP_PORT=8123
 USER='default'
 # The embedded configuration listens on these besides HTTP; each gets a loopback port of its own.
 NATIVE_OTHER_PORTS=('tcp_port','interserver_http_port','mysql_port','postgresql_port')
+# In the native server's environment, as the provider's launcher has it (nix/clickhouse/provider.py): no watchdog.
+# Started as it is here, without a terminal, ClickHouse otherwise forks, and the process that was started only watches
+# its child, the server: this wrapper would signal both and wait for the watchdog, and nobody would wait for the server.
+SERVER_ENVIRONMENT={'CLICKHOUSE_WATCHDOG_ENABLE':'0'}
+# The kernel's range of automatic ports, first and last: its numbers go to any socket bound to port 0 and to any outgoing
+# connection, at any time. A port chosen there is some day another socket's when the server binds it, again, after a `kill`.
+PORT_RANGE_FILE='/proc/sys/net/ipv4/ip_local_port_range'
+# Where the server's ports come from when the kernel's range leaves it free, as its default (32768..60999) does. No
+# number below it is ever handed out: it is above the privileged ports, above the thousands in which most daemons have
+# their default ports (ClickHouse's own 8123, 9000, 9004, 9005 and 9009 among them) and above every port that fetch
+# refuses to connect to (the highest is 10080; the lane of Haystack's transport suite reaches the server by Node's
+# fetch). It ends below 30000, from where Kubernetes and Docker Swarm publish ports by default.
+PORT_BAND=range(20000,30000)
+PORTS_END=65536
+# A fixture holds a port number by a socket bound to this abstract Unix name followed by the number.
+PORT_HOLD='ponygirls-owned-clickhouse-port-'
+# The numbers handed out in this run, each with the socket that holds it until the process ends.
+HELD_PORTS={}
 
 
 class Terminated(Exception):
@@ -145,7 +200,9 @@ def stop_workload(child,server):
 
 
 def reap_orphans(child,excluded):
-    """Inherited orphans are children of the wrapper once they exit; the child and the server are left to Popen."""
+    """Inherited orphans are children of the wrapper once they exit; the child and the server are left to Popen.
+    `excluded` names the server as it is when the scan begins: no control verb may start another meanwhile, which is
+    why the wrapper closes the gate of the verbs before it stops the workload."""
     for entry in Path('/proc').iterdir():
         if not entry.name.isdigit() or int(entry.name)==child.pid or int(entry.name) in excluded: continue
         if process_state(entry.name)==('Z',os.getpid()):
@@ -175,10 +232,59 @@ def parse_arguments(arguments):
     return timeout,docker,arguments
 
 
+def automatic_ports():
+    """(first, last) of the numbers the kernel hands out by itself, as this run finds them: PORT_RANGE_FILE holds two
+    decimal numbers with 1 <= first <= last < PORTS_END. Whatever else it holds is refused with what was found: the
+    kernel writes nothing else, and no port is chosen from a range that was not understood."""
+    try: found=Path(PORT_RANGE_FILE).read_bytes()
+    except OSError as failure: raise Usage(f'the kernel\'s range of automatic ports cannot be read: {failure}')
+    fields=found.split()
+    # Digits and nothing else: no sign, no other notation, no other script. int() refuses more digits than it reads.
+    try: first,last=map(int,fields) if len(fields)==2 and all(map(bytes.isdigit,fields)) else (0,0)
+    except ValueError: first=last=0
+    if not 1<=first<=last<PORTS_END:
+        raise Usage(f'the kernel\'s range of automatic ports cannot be read: {PORT_RANGE_FILE} holds {found[:64]!r}{"..." if len(found)>64 else ""}, '
+            f'not two decimal numbers "first last" with 1 <= first <= last <= {PORTS_END-1}')
+    return first,last
+
+
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1',0))
-        return sock.getsockname()[1]
+    """A loopback port for this run's server, which binds it later and again after every `kill`. What holds:
+    - The number is outside the kernel's range of automatic ports as read now, so no socket gets it without naming it:
+      from PORT_BAND where that is outside the range, and from above both once PORT_BAND has none to give.
+    - This process holds the number until it ends, by a socket bound to the abstract Unix name PORT_HOLD+number: another
+      fixture is refused that name and passes the number over, also while this run's server is away. The name lives
+      and ends with the socket: the kernel closes it with the process however that ends (SIGKILL too), no file stays
+      behind, and a name is one per network namespace, as a port is. The server is given no setting for this.
+    - Only the holder of the name binds the number, once, on 127.0.0.1, to learn that nothing has it now (without
+      SO_REUSEADDR: a number that an earlier server's closed connections still hold is passed over too): no fixture's
+      test meets another fixture's server. The numbers are tried in random order, none is handed out twice in a run.
+    Raises Usage when no number is left; the kernel's own choice (port 0) is never taken instead."""
+    first,last=automatic_ports()
+    rooms=([port for port in PORT_BAND if not first<=port<=last],range(max(last+1,PORT_BAND.stop),PORTS_END))
+    elsewhere,refused,reason=0,0,None
+    for room in rooms:
+        for port in random.sample(room,len(room)):
+            if port in HELD_PORTS: continue
+            hold=socket.socket(socket.AF_UNIX)
+            try: hold.bind('\0'+PORT_HOLD+str(port))
+            except OSError as failure:
+                hold.close()
+                if failure.errno!=errno.EADDRINUSE: raise
+                elsewhere+=1
+                continue
+            try:
+                with socket.socket() as probe: probe.bind(('127.0.0.1',port))
+            except OSError as failure:
+                hold.close()
+                refused,reason=refused+1,failure.strerror
+                continue
+            HELD_PORTS[port]=hold
+            return port
+    raise Usage(f'no loopback port for the server: the kernel hands out {first}..{last} by itself ({PORT_RANGE_FILE}), and of the '
+        f'{sum(map(len,rooms))} numbers the fixture takes ({PORT_BAND.start}..{PORT_BAND.stop-1} outside that range, then those above both) none is '
+        f'left: {len(HELD_PORTS)} are this run\'s, {elsewhere} held by other fixtures, {refused} refused by a bind on 127.0.0.1'
+        +(f' (the last: {reason})' if refused else ''))
 
 
 class Server:
@@ -217,9 +323,15 @@ class Server:
 
 class NativeServer(Server):
     """A process of the binary this wrapper started, in a session of its own; nothing else is ever signalled.
+    Started by start(), the child is the server itself (SERVER_ENVIRONMENT), so a wait for the child is a wait for the
+    server: it returns when the server's last thread has ended, and by then the server holds neither the lock of its
+    data directory (data/status) nor a socket. That is what kill() rests on; a subclass with a start of its own has it
+    only if it starts the server the same way.
     The server's pid, and with it the id of its process group, is this wrapper's exactly while the child is unreaped:
     an unreaped child keeps its pid whatever its state. Once it was reaped the number can belong to any process, so
-    the group is signalled, and the pid named at all, only before that."""
+    the group is signalled, and the pid named at all, only before that. Popen alone reaps the child: reap_orphans is
+    told of the server and leaves it out, and it runs only while the wrapper ends, when no control verb can start
+    another server that it was not told of (ControlGate)."""
     def __init__(self,root,binary):
         super().__init__(root)
         self.binary=binary
@@ -234,10 +346,12 @@ class NativeServer(Server):
         arguments=[self.binary,'server','--',f'--path={self.data}/',f'--http_port={self.port}','--listen_host=127.0.0.1',
             '--logger.level=warning',f'--logger.log={self.root}/server.log',f'--logger.errorlog={self.root}/server.err.log','--logger.console=0']
         arguments+=[f'--{name}={port}' for name,port in zip(NATIVE_OTHER_PORTS,self.others)]
-        self.process=subprocess.Popen(arguments,cwd=self.data,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        self.process=subprocess.Popen(arguments,cwd=self.data,env=dict(os.environ,**SERVER_ENVIRONMENT),stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
 
     def unreaped(self):
-        """Popen sets returncode when it reaps the child, and nothing else here reaps it (reap_orphans leaves it out)."""
+        """Popen sets returncode when it reaps the child, and nothing else here reaps it: reap_orphans leaves out the
+        server it is told of, and while it runs there is no other (ControlGate)."""
         return self.process is not None and self.process.returncode is None
 
     def running(self): return self.process is not None and self.process.poll() is None
@@ -245,7 +359,10 @@ class NativeServer(Server):
     def processes(self): return {self.process.pid} if self.unreaped() else set()
 
     def kill(self):
-        # The session is the server's own: SIGKILL reaches the server and whatever it forked, and nothing else.
+        """Returns when the child has ended. Started by start() that is the server: nothing of it holds the data
+        directory or a port then, and a start may follow at once."""
+        # The session is the server's own: SIGKILL reaches the server and whatever it forked, and nothing else. What it
+        # forked gets the signal with it and is waited for by nobody.
         if self.unreaped():
             with contextlib.suppress(ProcessLookupError): os.killpg(self.process.pid,signal.SIGKILL)
             self.process.wait()
@@ -302,6 +419,7 @@ class DockerServer(Server):
     def kill(self):
         if not self.owned(): raise RuntimeError(f'refused: container {self.name} does not carry this run\'s label')
         self.docker('kill','--signal','KILL',self.name)
+        # Answers when the container has stopped: every process in it has ended, the server among them.
         self.docker('wait',self.name)
 
     def remove(self):
@@ -323,17 +441,52 @@ if answer!='ok': sys.exit(answer or 'no answer from the fixture')
 '''
 
 
-def serve_control(listener,server,lock):
-    """One verb per connection, answered `ok` or with the reason. Ends when the listener is closed."""
+class ControlGate:
+    """The control verbs' way to the server: one at a time (the lock), and none after end() has set the mark `ending`.
+    verb() calls Server.control only under the lock and only where it found the mark unset; end() sets the mark under
+    the same lock. So when end() has returned, no call of Server.control through this gate is in progress and none
+    begins: a verb that held the lock has ended first, whatever its end (the server started or killed; or a failure,
+    which a `kill` of a server that is not running is, and which a `start` can be after it has launched the server),
+    and a verb that takes the lock later is refused ("the fixture is ending") without reaching the server, also one
+    whose connection was accepted or lay queued before. The mark is the cutoff: not what led to it (such as the
+    command's exit, its time or a signal: a verb that takes the lock after the command's exit and before the mark
+    reaches Server.control like any other), and not whether a caller is answered, which is the serving thread's matter
+    (serve_control). main calls end() before its first scan for the workload's processes, so from that scan to the
+    removal of the server the server's process is one and the same: stop_workload and reap_orphans meet no server they
+    were not told of, and no verb starts a server behind the removal."""
+    def __init__(self,server):
+        self.server,self.lock,self.ending=server,threading.Lock(),False
+
+    def verb(self,name):
+        with self.lock:
+            if self.ending: raise RuntimeError('the fixture is ending')
+            self.server.control(name)
+
+    def end(self):
+        with self.lock: self.ending=True
+
+
+def serve_control(listener,gate):
+    """One verb per connection; its answer is `ok` or the reason.
+    The thread is a daemon, and the wrapper does not wait for it. Closing the listener need not wake it where it waits
+    in accept or reads a connection: it returns where a later accept fails on the closed listener, and is otherwise
+    left behind when the process exits. So an answer may never be sent, and a missing answer does not say whether the
+    request reached the server, nor what it did there: a verb that took the gate's lock before the mark has ended by
+    the time ControlGate.end() returns, with the server started or killed or with a failure, and its answer can be
+    lost as a refusal can; a verb that did not take the lock before the mark cannot have started or killed the server.
+    A connection that is queued or not yet read when the process exits gets no answer. The read of a connection has no
+    bound of its own: a peer that connects and sends no line can hold the thread until it sends one or closes. A
+    caller queued behind it is not served meanwhile; while it waits it can run into the control command's own bound
+    (CONTROL_SECONDS for each wait on its socket), and it can get no answer or an error of its socket when the wrapper
+    ends."""
     while True:
         try: connection,_=listener.accept()
         except OSError: return
         with connection:
             try:
-                verb=connection.makefile().readline().strip()
-                with lock: server.control(verb)
+                gate.verb(connection.makefile().readline().strip())
                 answer='ok'
-            except Exception as failure:  # the reason goes to the caller of the control command
+            except Exception as failure:  # a failure's reason is the answer to send
                 answer='failed: '+' '.join(str(failure).split())
             with contextlib.suppress(OSError): connection.sendall((answer+'\n').encode())
 
@@ -345,8 +498,10 @@ def main(termination,child_timeout,docker,command):
     with tempfile.TemporaryDirectory(prefix='ponygirls-owned-ch-') as name:
         root=Path(name)
         server=DockerServer(root) if docker else NativeServer(root,binary)
+        print(f'with-owned-clickhouse: ports {" ".join(map(str,HELD_PORTS))} on 127.0.0.1 (HTTP first), held by this run, outside the '
+            f'kernel\'s automatic ports {"..".join(map(str,automatic_ports()))}',file=sys.stderr,flush=True)
         (root/'.owned-test-only').write_text(f'{MARKER} {server.url}\n')
-        lock=threading.Lock()
+        gate=ControlGate(server)
         address=str(root/'control.socket')
         listener=socket.socket(socket.AF_UNIX)
         listener.bind(address)
@@ -360,7 +515,7 @@ def main(termination,child_timeout,docker,command):
             with termination.interruptible():
                 server.start()
                 server.wait_ready()
-            threading.Thread(target=serve_control,args=(listener,server,lock),daemon=True).start()
+            threading.Thread(target=serve_control,args=(listener,gate),daemon=True).start()
             env=dict(os.environ,CLICKHOUSE_TEST_URL=server.url,CLICKHOUSE_TEST_CONTROL=str(control),PONYGIRLS_OWNED_CLICKHOUSE_ROOT=str(root))
             env.pop('CLICKHOUSE_TEST_PASSWORD_FILE',None)
             env.update(server.environment())
@@ -370,12 +525,20 @@ def main(termination,child_timeout,docker,command):
                     try: return child.wait(timeout=child_timeout)
                     except subprocess.TimeoutExpired: return EXIT_TIMEOUT
             finally:
+                # The wait is over here, whatever ended it: the command's exit, its time, TERM or INT. end() waits for
+                # a control verb that holds the gate's lock, then marks the wrapper as ending, and from its return
+                # none reaches the server (ControlGate): the server whose processes stop_workload leaves alone is the
+                # one that is removed below.
+                gate.end()
                 # Also after a normal exit: nothing of the workload may outlive the server.
                 stop_workload(child,server)
         finally:
+            # Also where the command was never waited for (as after a first start that failed or was interrupted):
+            # end() here too, so that no call of Server.control is in progress and none begins when the server is
+            # removed, and nothing starts another behind that.
+            gate.end()
             listener.close()
-            # A control verb in progress ends first: the server is removed in a known state.
-            with lock: server.remove()
+            server.remove()
 
 if __name__=='__main__':
     try: child_timeout,docker,command=parse_arguments(sys.argv[1:])

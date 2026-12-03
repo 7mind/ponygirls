@@ -29,7 +29,7 @@ import scala.jdk.CollectionConverters.*
   * The cases here state the account plane's behaviour and run on the in-memory store and on PostgreSQL. Those that
   * observe the database itself are in [[AccountHttpPostgresSuite]].
   */
-abstract class AccountHttpContract(postgres: Boolean) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
+abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.DerivationsOutsideUnits:
   protected val Origin = "http://127.0.0.1:47329"
   protected val Root = "/api/account/v1"
   private val Renewed = "; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000"
@@ -88,7 +88,7 @@ abstract class AccountHttpContract(postgres: Boolean) extends FunSuite with pony
   /** The account modes a sign-in is checked in, each with its configuration for a fixture. */
   private def modes: Vector[(String,BackendFixture => Config => Config)] =
     Vector("accounts from the configuration only" -> (_ => c => c),"imperative accounts on" -> imperative)
-  protected def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(postgres).use(body).unsafeRunSync()
+  protected def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
   protected def setCookies(r: Response[IO]): List[String] = r.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value)
   protected def value(setCookie: String): String = setCookie.takeWhile(_ != ';')
   protected def headerValues(r: Response[IO],name: String): List[String] = r.headers.headers.filter(_.name == CIString(name)).map(_.value)
@@ -827,12 +827,12 @@ abstract class AccountHttpContract(postgres: Boolean) extends FunSuite with pony
     yield ()
   }}}
 
-final class AccountHttpMemorySuite extends AccountHttpContract(false)
+final class AccountHttpMemorySuite extends AccountHttpContract(MemoryLeg)
 
 /** PostgreSQL only, beyond the contract: these cases need the JDBC statement recorder, which sees the statements a
   * request sends, each commit, and the acquisition of the metadata lock at which a transaction can be held.
   */
-final class AccountHttpPostgresSuite extends AccountHttpContract(true):
+final class AccountHttpPostgresSuite extends AccountHttpContract(PostgresLeg):
   /** What a recorded PostgreSQL connection did, in order. */
   private enum Recorded:
     case Sql(text: String)

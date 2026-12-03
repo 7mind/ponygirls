@@ -1,0 +1,88 @@
+diff --git a/nix/pkg/pi-extensions/ponygirls-subagents/index.ts b/nix/pkg/pi-extensions/ponygirls-subagents/index.ts
+index 3ee0132c2..246f3308c 100644
+--- a/nix/pkg/pi-extensions/ponygirls-subagents/index.ts
++++ b/nix/pkg/pi-extensions/ponygirls-subagents/index.ts
+@@ -25,7 +25,7 @@ import { GoverningModels } from "./src/parent-models.ts";
+ import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts";
+ import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
+ import { prepareThroughEventBus } from "./src/delegated-call.ts";
+-import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
++import { OPEN_AGENT_CAP, DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
+ import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
+ import { AgentsScreen, agentPaneRows, agentsBadge, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
+ import { themeStyle } from "./src/display.ts";
+@@ -427,15 +427,14 @@ export default function (pi: ExtensionAPI): void {
+     defineTool({
+       name: "spawn_agent",
+       label: "Spawn subagent",
+-      description:
+-        "Start a subagent on a task and return immediately with its agent id, path, task-run id, generation, and workdir (it does not wait for completion; use wait_agent). Includes model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed by the worker). By default (isolation worktree) a writer edits its own git worktree of your checkout; its changes stay in workdir until you bring them over (e.g. git -C <workdir> diff). repo_path selects a committed Git top-level at or below your working directory as the source for a managed worktree writer; it never edits that source in place. workspace_path instead puts the child in a git work tree you prepared and keep. isolation none edits your working directory in place. The child sees only its task text plus the skills and context files you pass. It inherits your model unless `model` names an allowlisted one. The default 48-agent cap counts open identities, including nested agents and reviewers; close_agent frees their slots without deleting history. Optional gate requires unanimous reviewer validation (single model or panel), with deterministic checks for writers. Alternatively review runs one-shot advisory reviewers without gating or automatic repairs. Both return all feedback through read_agent view=reviews.",
++      description: `Start a subagent on a task and return at once, without waiting for it: join it with wait_agent. A worktree writer's changes stay in its workdir until you bring them over (e.g. git -C <workdir> diff). It inherits your model unless \`model\` names an allowlisted one. ${OPEN_AGENT_CAP} Optional gate requires unanimous reviewer validation (single model or panel), with deterministic checks for writers. Alternatively review runs one-shot advisory reviewers without gating or automatic repairs. Both return all feedback through read_agent view=reviews.`,
+       promptGuidelines: [...DELEGATION_GUIDELINES.spawn_agent],
+       parameters: spawnParameters<TSchema>(Type, {
+         model: Type.Optional(Type.Object({ provider: Type.String(), id: Type.String(), thinkingLevel: Type.Optional(Type.String()) })),
+         gate: Type.Optional(gateParameters<TSchema>(Type)),
+         review: Type.Optional(reviewParameters<TSchema>(Type)),
+         repo_path: Type.Optional(Type.String({
+-          description: "Absolute path of a committed Git top-level equal to or beneath your working directory, compared after resolving symlinks. Governing session and worktree writers only: selects the source of a fresh managed worktree, not an in-place workspace. Cannot combine with repo_id or workspace_path",
++          description: "Worktree writers: absolute path of a committed Git top-level at or below your working directory, the source of the child's managed worktree; it is never edited in place. Not with repo_id or workspace_path",
+         })),
+         workspace_path: Type.Optional(Type.String({
+           description: "Absolute path of a git work tree you prepared for this child (its top-level directory, with a commit), used instead of a worktree made for it; isolation worktree only, without base_commit. It stays yours: nothing creates, resets, or removes it",
+diff --git a/nix/pkg/pi-extensions/ponygirls-subagents/src/tools.ts b/nix/pkg/pi-extensions/ponygirls-subagents/src/tools.ts
+index 96499216a..d8ffd653b 100644
+--- a/nix/pkg/pi-extensions/ponygirls-subagents/src/tools.ts
++++ b/nix/pkg/pi-extensions/ponygirls-subagents/src/tools.ts
+@@ -196,7 +196,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
+       return { description: "Read status, a result, all reviewer feedback (view=reviews after task settlement), or bounded events. Status includes model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed). Result/review text is paged with offset and nextOffset.", parameters: readParameters(T) };
+     case "spawn_agent":
+       return {
+-        description: "Delegate a task to a new child agent in your subtree. Returns immediately with its id, task-run id, model, requestedThinkingLevel, and effective thinkingLevel (unresolved until confirmed); use wait_agent to join it. You must wait for (or close) your children before finishing. The default 48-agent cap counts open identities, including nested agents and reviewers; close_agent releases slots. A child is never less isolated than you; it can receive only skills and context files you have.",
++        description: `Delegate a task to a new child agent and return at once, without waiting for it: join it with wait_agent. Wait for your children, or close them, before you finish. A child is never less isolated than you and can get only skills and context files you have. ${OPEN_AGENT_CAP}`,
+         parameters: spawnParameters(T, {}),
+       };
+     case "interrupt_agent":
+@@ -208,22 +208,33 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
+   }
+ }
+ 
++/**
++ * A string with a fixed set of values, as one `enum` node. A union of literals says the same in about twice the
++ * characters, and some providers do not read `const`.
++ */
++function oneOf<S>(T: TypeBuilder<S>, values: readonly string[], options: Record<string, unknown> = {}): S {
++  return T.String({ ...options, enum: [...values] });
++}
++
++/** The cap on open agents, as spawn_agent states it to the governing session and to a nesting child. */
++export const OPEN_AGENT_CAP = "Open agents, nested ones and reviewers included, count against a cap: close_agent frees their slots.";
++
+ /** spawn_agent arguments shared by the governing tool and child delegation. */
+ export function spawnParameters<S>(T: TypeBuilder<S>, extra: Record<string, S>): S {
+   return T.Object({
+     task_name: T.String({ description: "Short task name; becomes part of the canonical path" }),
+     message: T.String({ description: "Initial task text (the child sees only this, not your conversation)" }),
+-    profile: T.Union([T.Literal("reader"), T.Literal("writer")], { description: "reader: read/grep/find/ls; writer: adds write/edit/bash" }),
+-    isolation: T.Optional(T.Union([T.Literal("none"), T.Literal("worktree"), T.Literal("sandbox")], {
+-      description: "worktree (default, or your own isolation if stricter): host tools; a writer edits its own git worktree of your checkout, whose changes stay there (workdir in the result) and are never merged back; none: host tools in your working directory, writers edit it in place; sandbox: bubblewrap view of a registered repository (repo_id), no network",
++    profile: oneOf(T, ["reader", "writer"], { description: "reader: read/grep/find/ls; writer: adds write/edit/bash" }),
++    isolation: T.Optional(oneOf(T, ["none", "worktree", "sandbox"], {
++      description: "worktree (default, or your own isolation if stricter): host tools; a writer edits its own git worktree of your checkout (workdir in the result), never merged back; none: host tools, a writer edits your working directory in place; sandbox: bubblewrap view of a registered repository (repo_id), no network",
+     })),
+-    repo_id: T.Optional(T.String({ description: "Registered repository id (sandbox only; required for sandboxed writers)" })),
+-    base_commit: T.Optional(T.String({ description: "Commit a worktree/sandbox writer starts from (default HEAD; required when the checkout is dirty)" })),
+-    result_limit: T.Optional(T.Integer({ description: `Characters of the child's final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}; outside that range is refused); read a long result page by page with read_agent offset` })),
+-    skills: T.Optional(T.Array(T.String(), { description: "Names of your skills to pass to the child (omitted: none)" })),
+-    all_skills: T.Optional(T.Boolean({ description: "Pass every skill you have (instead of listing skills)" })),
+-    context_files: T.Optional(T.Array(T.String(), { description: "Paths of your context files (AGENTS.md and the like, as shown in your project context) to pass to the child (omitted: none)" })),
+-    all_context_files: T.Optional(T.Boolean({ description: "Pass every context file you have (instead of listing context_files)" })),
++    repo_id: T.Optional(T.String({ description: "sandbox: registered repository id (required for writers)" })),
++    base_commit: T.Optional(T.String({ description: "Commit a worktree or sandbox writer starts from (default HEAD; required when the checkout is dirty)" })),
++    result_limit: T.Optional(T.Integer({ description: `Characters of final text kept as each task run's result (default ${RESULT_TEXT_MAX}, at most ${RESULT_TEXT_HARD_MAX}); read_agent pages a long result` })),
++    skills: T.Optional(T.Array(T.String(), { description: "Names of your skills to pass (omitted: none)" })),
++    all_skills: T.Optional(T.Boolean({ description: "Pass every skill you have" })),
++    context_files: T.Optional(T.Array(T.String(), { description: "Paths of your context files (AGENTS.md and the like, as your project context shows them) to pass (omitted: none)" })),
++    all_context_files: T.Optional(T.Boolean({ description: "Pass every context file you have" })),
+     ...extra,
+   });
+ }

@@ -284,6 +284,12 @@ export function parseWorkerCompaction(raw: unknown): WorkerCompaction {
   return value as unknown as WorkerCompaction;
 }
 
+/** Strict check of the `projectTrusted` field: a boolean; nothing else is read as a decision. */
+export function parseProjectTrusted(raw: unknown): boolean {
+  if (typeof raw !== "boolean") throw err("INVALID", "initialize.projectTrusted must be a boolean");
+  return raw;
+}
+
 /** Initialize payload (supervisor -> worker). */
 export interface InitializePayload {
   /** First task to prompt, or null to load the session without inference. */
@@ -316,6 +322,11 @@ export interface InitializePayload {
   restore?: { sessionFile: string; leafEntryId: string | null } | null;
   /** The parent's compaction settings for this worker's model; omitted: the worker's own settings decide. */
   compaction?: WorkerCompaction;
+  /**
+   * Whether the governing session trusts its project. Only `true` lets the worker's Pi read the
+   * project settings file of its working directory; omitted is as `false`.
+   */
+  projectTrusted?: boolean;
 }
 
 export interface InitializeResponse {
@@ -417,6 +428,13 @@ export function validateInitializePayload(raw: unknown): { ok: true; value: Init
   if (p["compaction"] !== undefined) {
     try {
       parseWorkerCompaction(p["compaction"]);
+    } catch (e) {
+      return { ok: false, error: e as ReturnType<typeof err> };
+    }
+  }
+  if (p["projectTrusted"] !== undefined) {
+    try {
+      parseProjectTrusted(p["projectTrusted"]);
     } catch (e) {
       return { ok: false, error: e as ReturnType<typeof err> };
     }

@@ -15,6 +15,8 @@ import { join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER } from "@ponygirls/pi-ui";
 import { Supervisor } from "../src/supervisor.ts";
+import { DEFAULT_LIMITS } from "../src/scheduler.ts";
+import { WorkerHandle } from "../src/worker-launch.ts";
 
 type Submission = { message: unknown; options: Parameters<ExtensionAPI["enqueueMessage"]>[1] };
 type ToolExecute = (id: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: unknown) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
@@ -167,6 +169,11 @@ test("capacity tool descriptions explain descendant authority and reclaimable op
     assert.match(descriptions.get("send_message")!, /any ordinary open descendant, including nested agents/);
     assert.match(descriptions.get("close_agent")!, /governing session may target any descendant/);
     assert.match(descriptions.get("close_agent")!, /releases one open-agent admission slot/);
+    // Regression: close_agent named a default cap of its own (32) after the scheduler's default had moved to 48.
+    assert.match(descriptions.get("close_agent")!, new RegExp(`\\(default cap ${DEFAULT_LIMITS.maxOpenAgents}\\)`));
+    const cap = new RegExp(`default ${DEFAULT_LIMITS.maxOpenAgents}-agent cap`);
+    assert.match(descriptions.get("spawn_agent")!, cap);
+    assert.match(childToolSpec<TSchema>(Type, "spawn_agent").description, cap);
     assert.match(descriptions.get("close_agent")!, /cumulative usage.*preserved/);
     for (const name of ["spawn_agent", "send_message", "close_agent"]) assert.doesNotMatch(descriptions.get(name)!, /lifetime.*cap|cannot refund/);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
@@ -586,3 +593,93 @@ test("the port reads both files in the agent directory as Pi resolves it: a rela
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the supervisor the extension builds tells each launched worker the governing session's trust in its project as the last governing tool call recorded it", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-worker-trust-wiring-"));
+  const agentDir = join(dir, "agent");
+  const project = join(dir, "project");
+  mkdirSync(agentDir);
+  mkdirSync(project);
+  // No worker process is made: the handle's launch is a stand-in, and its initialize request is recorded and refused.
+  const initialized: Array<Record<string, unknown>> = [];
+  t.mock.method(WorkerHandle.prototype, "launch", async () => {});
+  t.mock.method(WorkerHandle.prototype, "request", async (operation: string, payload: unknown) => {
+    assert.equal(operation, "initialize", "a worker that was refused its session is asked nothing else");
+    initialized.push(payload as Record<string, unknown>);
+    return { ok: false, message: "the stand-in makes no session" };
+  });
+  const extension = await loadExtension(agentDir);
+  // A context object of its own for each call, as Pi gives one: the decision is the one of the call's context.
+  const context = (trusted: boolean) => ({ ...(extension.ctx as object), cwd: project, isProjectTrusted: () => trusted });
+  const told = (): unknown[] => initialized.map((payload) => payload["projectTrusted"]);
+  // spawn_agent is a governing tool call: it records its context's decision before its worker is launched.
+  const spawn = async (name: string, trusted: boolean): Promise<void> => {
+    const launched = initialized.length;
+    await extension.tools.get("spawn_agent")!(name, { task_name: name, message: "unused", profile: "reader", isolation: "none" }, undefined, undefined, context(trusted));
+    assert.equal(initialized.length, launched + 1, `one launch for ${name}`);
+    assert.equal(initialized.at(-1)!["workdir"], project);
+  };
+  try {
+    await spawn("untrusted", false);
+    assert.deepEqual(told(), [false]);
+    await spawn("trusted", true);
+    assert.deepEqual(told(), [false, true]);
+    await spawn("untrusted-again", false);
+    assert.deepEqual(told(), [false, true, false]);
+  } finally {
+    await extension.handlers.get("session_shutdown")!({ reason: "quit" }, context(false));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const [recorded, attached] of [[true, false], [false, true]] as const) {
+  test(`a retained binding attached again after a reload records its new context's decision (recorded ${String(recorded)}, attached ${String(attached)}): a launch that no governing tool call precedes is told ${String(attached)}`, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "subagents-worker-trust-attach-"));
+    const agentDir = join(dir, "agent");
+    const project = join(dir, "project");
+    mkdirSync(agentDir);
+    mkdirSync(project);
+    // No worker process is made: the handle's launch is a stand-in, and its initialize request is recorded and refused.
+    const initialized: Array<Record<string, unknown>> = [];
+    t.mock.method(WorkerHandle.prototype, "launch", async () => {});
+    t.mock.method(WorkerHandle.prototype, "request", async (operation: string, payload: unknown) => {
+      assert.equal(operation, "initialize", "a worker that was refused its session is asked nothing else");
+      initialized.push(payload as Record<string, unknown>);
+      return { ok: false, message: "the stand-in makes no session" };
+    });
+    const supervisors: Supervisor[] = [];
+    const list = Supervisor.prototype.listWithCapacity;
+    t.mock.method(Supervisor.prototype, "listWithCapacity", function (this: Supervisor, ...args: Parameters<Supervisor["listWithCapacity"]>) {
+      supervisors.push(this);
+      return list.apply(this, args);
+    });
+    type Extension = Awaited<ReturnType<typeof loadExtension>>;
+    const context = (extension: Extension, trusted: boolean) => ({ ...(extension.ctx as object), cwd: project, isProjectTrusted: () => trusted });
+    const first = await loadExtension(agentDir);
+    let second: Extension | null = null;
+    try {
+      await first.handlers.get("session_start")!({}, context(first, recorded));
+      // The one governing tool call of this test, before the reload: it gives the supervisor the extension built.
+      await first.tools.get("list_agents")!("before-reload", {}, undefined, undefined, context(first, recorded));
+      assert.equal(supervisors.length, 1);
+      const supervisor = supervisors[0]!;
+      // The supervisor's own spawn launches a worker without a governing tool call of the extension.
+      const launch = (name: string) => assert.rejects(
+        () => supervisor.spawn("governor", { taskName: name, message: "unused", profile: "reader", isolation: "none" }, name),
+        /worker initialize rejected: the stand-in makes no session/);
+      await launch("before-reload");
+
+      // A reload with an unchanged policy keeps the binding; the newly loaded extension attaches it to its context.
+      await first.handlers.get("session_shutdown")!({ reason: "reload" }, context(first, recorded));
+      second = await loadExtension(agentDir);
+      await second.handlers.get("session_start")!({}, context(second, attached));
+      await launch("after-reload");
+      assert.equal(supervisors.length, 1, "no governing tool call was made after the reload");
+      assert.deepEqual(initialized.map((payload) => [payload["workdir"], payload["projectTrusted"]]), [[project, recorded], [project, attached]]);
+    } finally {
+      if (second) await second.handlers.get("session_shutdown")!({ reason: "quit" }, context(second, attached));
+      else await first.handlers.get("session_shutdown")!({ reason: "quit" }, context(first, recorded));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
