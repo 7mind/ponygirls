@@ -6,7 +6,7 @@ import { BORDER_ORDER, CustomViewToggle, FactsView, borderBadge, borderBadgeComp
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { defineTool, estimateTokens, getAgentDir, type BoundaryState, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
-import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX_LIST_ITEMS, MAX_READ_CHARS, RECALL_TOOL, planArchive, recallArchive, restoreArchive, restoreRequest } from "./src/archive.ts";
+import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX_LIST_ITEMS, MAX_READ_CHARS, RECALL_TOOL, planArchive, recallArchive, restoreArchive, restoreRequest, type RecallRequest } from "./src/archive.ts";
 import { FileArchiveProjectStore, FilePreferenceStore, validateThresholds, type ArchiveDefaults, type ArchiveThresholds, type PreferenceStore } from "./src/preferences.ts";
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE } from "./src/session-settings.ts";
 import { ArchiveSettings, createArchiveSettingsController, newArchiveSettingsView, type ArchiveSettingsSnapshot } from "./src/settings.ts";
@@ -91,28 +91,48 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   let lastWarning: string | null = null;
   let visible = false;
 
-  const findParameters = Type.Object({ action: Type.Literal("find"), query: Type.String({ minLength: 1, maxLength: MAX_FIND_QUERY_CHARS }),
-    offset: Type.Optional(Type.Integer({ minimum: 0, description: "Matches to skip" })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_FIND_ITEMS })) }, { additionalProperties: false });
-  const parameters = Type.Union([
-    Type.Object({ action: Type.Literal("list"), offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_LIST_ITEMS })) }),
-    Type.Object({ action: Type.Literal("read"), entryId: Type.String(), sha256: Type.String({ pattern: "^[a-f0-9]{64}$" }),
-      offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_READ_CHARS })) }),
-    findParameters,
-  ]);
+  // What a find call is checked against before the host coerces its arguments: the literal and the cursor are
+  // searched as given, never as a converted value. Fields of the other actions are not its concern.
+  const findArguments = Type.Object({ action: Type.Literal("find"), query: Type.String({ minLength: 1, maxLength: MAX_FIND_QUERY_CHARS }),
+    offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_FIND_ITEMS })) });
+  // One flat object. A root union reaches Anthropic models as an empty parameter list (pi-ai's anthropic-messages
+  // convertTools keeps only top-level properties), so the model would have to guess every argument from the
+  // description. Which fields an action needs and their ranges are checked in execute and by recallArchive.
+  const parameters = Type.Object({
+    action: Type.Unsafe<RecallRequest["action"]>({ type: "string", enum: ["list", "read", "find"] }),
+    query: Type.Optional(Type.String({ description: `find (required): the literal, case-sensitive, at most ${MAX_FIND_QUERY_CHARS} UTF-16 units` })),
+    entryId: Type.Optional(Type.String({ description: "read (required): an entry's entryId, from list or a find hit" })),
+    sha256: Type.Optional(Type.String({ description: "read (required): that entry's sha256" })),
+    offset: Type.Optional(Type.Integer({ description: "list: entries to skip; find: matches to skip; read: UTF-16 offset into the JSON (default 0)" })),
+    limit: Type.Optional(Type.Integer({ description: `list: entries (default ${DEFAULT_LIST_ITEMS}, at most ${MAX_LIST_ITEMS}); find: matches (default ${DEFAULT_FIND_ITEMS}, at most ${MAX_FIND_ITEMS}); read: UTF-16 characters (default ${DEFAULT_READ_CHARS}, at most ${MAX_READ_CHARS})` })),
+  }, { additionalProperties: false });
+  /** The request an action's own fields make; a field of another action is ignored, since some models fill every optional field of a flat schema. */
+  const requestOf = (params: Static<typeof parameters>): RecallRequest => {
+    // A null is an argument left out, here as in prepareArguments.
+    const or = (value: number | null | undefined, fallback: number): number => value === undefined || value === null ? fallback : value;
+    const offset = or(params.offset, 0);
+    if (params.action === "list") return { action: "list", offset, limit: or(params.limit, DEFAULT_LIST_ITEMS) };
+    if (params.action === "find") {
+      if (params.query === undefined || params.query === null) throw new Error("find requires query: the literal to look for");
+      return { action: "find", query: params.query, offset, limit: or(params.limit, DEFAULT_FIND_ITEMS) };
+    }
+    if (params.entryId === undefined || params.entryId === null || params.sha256 === undefined || params.sha256 === null) throw new Error("read requires entryId and sha256, as list or a find hit gives them");
+    return { action: "read", entryId: params.entryId, sha256: params.sha256, offset, limit: or(params.limit, DEFAULT_READ_CHARS) };
+  };
   const recall = defineTool({
     name: RECALL_TOOL, label: "Recall context archive", description: RECALL_DESCRIPTION, parameters,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     prepareArguments(args) {
-      // The host normally coerces arguments. Do not change the literal or cursor the caller asked to find.
-      if (typeof args === "object" && args !== null && "action" in args && args.action === "find" && !Check(findParameters, args)) {
-        throw new Error("Invalid find arguments: use a literal string and integer pagination");
+      if (typeof args === "object" && args !== null && "action" in args && args.action === "find") {
+        const { action, query, offset, limit } = args as Record<string, unknown>;
+        // A null is an argument left out, as the host reads it: a model that fills every optional field sends them.
+        const given = Object.fromEntries(Object.entries({ action, query, offset, limit }).filter(([, value]) => value !== undefined && value !== null));
+        if (!Check(findArguments, given)) throw new Error("Invalid find arguments: use a literal string and integer pagination");
       }
       return args as Static<typeof parameters>;
     },
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      const offset = params.offset === undefined ? 0 : params.offset;
-      const limit = params.limit ?? (params.action === "find" ? DEFAULT_FIND_ITEMS : params.action === "list" ? DEFAULT_LIST_ITEMS : DEFAULT_READ_CHARS);
-      const result = recallArchive(ctx.sessionManager.getBranch(), { ...params, offset, limit });
+      const result = recallArchive(ctx.sessionManager.getBranch(), requestOf(params));
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
     },
   });

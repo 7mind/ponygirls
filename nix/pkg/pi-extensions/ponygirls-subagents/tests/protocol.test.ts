@@ -143,3 +143,33 @@ test("initialize.externalTools carries outputSchema (valid/invalid/oversize reje
   const notInTools = validateInitializePayload({ ...base, externalTools: [{ name: "mcp__a__zzz", description: "d", parameters: { type: "object" } }] });
   assert.equal(notInTools.ok, false);
 });
+
+test("initialize.projectTrusted is optional and a boolean: a string, a number and null are refused, not read as a decision", () => {
+  const base = {
+    taskText: "do it",
+    profile: "reader",
+    instructionHash: "",
+    instructions: { contextFiles: [], skills: [] },
+    model: { provider: "p", id: "m", thinkingLevel: "low" },
+    taskRunId: "t-1",
+    executionGeneration: 1,
+    workdir: "/tmp",
+    readRoots: [],
+    writable: false,
+    tools: ["read"],
+  };
+  const without = validateInitializePayload(base);
+  assert.equal(without.ok, true);
+  assert.equal(without.ok && Object.hasOwn(without.value, "projectTrusted"), false, "the check adds no decision");
+  for (const decision of [true, false]) {
+    const taken = validateInitializePayload({ ...base, projectTrusted: decision });
+    assert.equal(taken.ok, true, String(decision));
+    assert.equal(taken.ok && taken.value.projectTrusted, decision);
+  }
+  for (const refused of ["yes", "true", 1, 0, null, {}, [true]]) {
+    const checked = validateInitializePayload({ ...base, projectTrusted: refused });
+    assert.equal(checked.ok, false, JSON.stringify(refused));
+    assert.equal(!checked.ok && checked.error.code, "INVALID", JSON.stringify(refused));
+    assert.equal(!checked.ok && checked.error.message, "INVALID: initialize.projectTrusted must be a boolean", JSON.stringify(refused));
+  }
+});
