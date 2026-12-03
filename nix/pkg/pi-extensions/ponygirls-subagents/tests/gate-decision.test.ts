@@ -218,7 +218,8 @@ test("a blocked verdict's advisories are recorded in order, as the last key", ()
 });
 
 test("a blocked verdict without advisories, or with an empty list, is recorded as before, without the key", () => {
-  for (const [what, extra] of [["without the key", {}], ["with an empty list", { advisories: [] }]] as const) {
+  // A null list is read as an absent one, as it is beside an approval and a revision.
+  for (const [what, extra] of [["without the key", {}], ["with an empty list", { advisories: [] }], ["with null", { advisories: null }]] as const) {
     const decision = recorded({ ...blockedVerdict, ...extra });
     assert.deepEqual(decision, { schemaVersion: 1, candidateId: "c-1", decision: "blocked", reason: "no data", missingPrerequisites: ["dataset"] }, what);
     assert.deepEqual(Object.keys(decision), ["schemaVersion", "candidateId", "decision", "reason", "missingPrerequisites"], what);
