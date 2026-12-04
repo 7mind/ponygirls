@@ -42,7 +42,7 @@ class McpSourceBoundaryTest extends munit.FunSuite {
         Fixtures.initialize(selected)
         f.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'",selected.profile))
       } else f.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'","opaque"*20000))
-      val tools=new LiveMcpRunTools(new Mcp(f.application(selected)))
+      val tools=new LiveMcpRunTools(new Mcp(f.application(selected),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])))
       assertEquals(intercept[DomainError](tools.invoke(f.access,"search_sessions",query("semantic"),admission(f,_ => ())).unsafeRunSync()).code,"read-budget")
       assertEquals(payloads(f),Nil)
       assert(!f.probe.observations.exists { case SourceEvent.Query(sql,_) => sql.startsWith("WITH ann AS"); case _ => false })
@@ -185,7 +185,7 @@ class McpSourceBoundaryTest extends munit.FunSuite {
     try {
       val denied=f.database(f.config.copy(databaseUser=role))
       assertEquals(intercept[StorageFailure](denied.transaction(c => Sql.exec(c,"CREATE TEMP TABLE forbidden(i integer)"))).state,Some("42501"))
-      val tools=new LiveMcpRunTools(new Mcp(f.application(f.config.copy(databaseUser=role))))
+      val tools=new LiveMcpRunTools(new Mcp(f.application(f.config.copy(databaseUser=role)),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])))
       List("get_session"->args(receipt.sessionId),"get_chunks"->args(receipt.sessionId),"get_messages"->args(receipt.sessionId),"list_facets"->Json.obj(),"search_tags"->Json.obj("query"->string("")),
         "search_sessions"->query("semantic"),"related_sessions"->args(receipt.sessionId),"ingest_status"->Json.obj(),"whoami"->Json.obj()).foreach { (name,arguments) =>
         val result=tools.invoke(f.access,name,arguments,admission(f,_ => ())).unsafeRunSync()

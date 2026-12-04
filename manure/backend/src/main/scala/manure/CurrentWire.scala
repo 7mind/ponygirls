@@ -34,7 +34,7 @@ object CurrentWire:
     case "unauthorized" | "password-required" | "password-invalid" | "grant-required" => 401
     case "forbidden" | "grant-invalid" | "grant-expired" | "session-not-owned" | "tls-required" => 403
     case "not-found" | "dashboard-disabled" => 404
-    case "chunk-conflict" | "state-conflict" | "hash-mismatch" | "incomplete-upload" => 409
+    case "chunk-conflict" | "state-conflict" | "hash-mismatch" | "incomplete-upload" | "not-editable" => 409
     case "expired" => 410
     case "too-large" | "quota-exceeded" => 413
     case "rate-limited" | "session-limit" => 429
@@ -64,4 +64,11 @@ object CurrentWire:
       case Visibility.External => wire.Visibility.External
       case Visibility.Public => wire.Visibility.Public,
     state(a.state),a.createdByUser,a.createdAt,a.expiresAt,a.totalBytes,a.fileCount.toInt,url,a.tags.toList,a.hostname,a.projectPath)
+  def change(value: wire.ValueChange): ValueChange =
+    ValueChange(value.set.map(entry => ValueEntry(entry.key,entry.json)).toVector,value.remove.toVector)
+  def change(value: ValueChange): wire.ValueChange =
+    wire.ValueChange(value.set.map(entry => wire.ValueEntry(entry.key,entry.json)).toList,value.remove.toList)
+  def values(v: ArtifactValues): wire.ArtifactValues =
+    wire.ArtifactValues(v.artifactId,v.editable,v.revision,v.updatedAt.map(Exact.displayTime),v.entries.map(entry => wire.ValueEntry(entry.key,entry.json)).toList)
+  def edit(e: Edit): wire.Edit = wire.Edit(e.revision,Exact.displayTime(e.createdAt),e.author,change(e.change))
   def principal(i: Identity): wire.Principal = wire.Principal(i.userId,i.tokenId,if i.userType == "human" then wire.PrincipalType.Human else wire.PrincipalType.Agent)

@@ -48,6 +48,7 @@ object ChroniclePlugin extends PluginDef {
   make[CollectorProgress]
   make[AccessEpochs].from[PostgresEpochs]
   make[Application]
+  make[OperationRecord]
   make[Mcp]
   make[RunAuthorization].from[PostgresRunAuthorization]
   make[McpRunTools].from[LiveMcpRunTools]

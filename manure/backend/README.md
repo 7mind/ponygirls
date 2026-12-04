@@ -244,8 +244,16 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
   of a file, the catalogue, the first lookup of a publication, the pages of recovery and of the sweeper. Where the
   store can, such a unit waits for no unit that writes; on PostgreSQL it is the transaction it was, with its
   statements. Every store says what its `read` is: the port gives none. `put` stores an artifact and projects it
-  into the search index in the same unit of work; `delete` removes it with its receipts, grants, password and
-  snapshots and hides it from search.
+  into the search index in the same unit of work; `delete` removes it with its receipts, grants, password, values,
+  edits and snapshots and hides it from search.
+  - *Values and edits* (`docs/editable-artifacts.md`). `editing`, `values` and `edits` read what an artifact holds
+    beside its row: whether it is open for editing with its revision, its keys with their JSON text, and the kept
+    edits, newest first. `putEditing` stores the first; `putEdit` keeps one edit under its revision and applies it
+    to the values. The service (`Artifacts.edit`) judges the limits on the values as its unit read them and writes
+    both in that unit, so a store that orders its units that may write orders the revisions. Everything of one
+    artifact is bounded by `Limits` (256 keys, 1 MiB of values, 20,000 edits, 16 MiB of changes) and leaves with the
+    artifact in the unit that removes it: on PostgreSQL by the cascade of migration 6's three tables. None of it is
+    in `Artifact` or in the search projection.
   - *The directory in a read.* A credential is judged against the declared directory as its hash files are now, and
     the stored fingerprints are reconciled with them first. A unit that only reads cannot: it asks
     `AuthReads.reconciled`, and when the answer is no (`DirectoryChanged`) the same work runs again as a

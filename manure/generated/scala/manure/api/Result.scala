@@ -1053,6 +1053,142 @@ package manure.api {
     }
     
     
+    final case class ValuesInfo(
+      values: ArtifactValues
+    ) extends Result with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = Result.ValuesInfo.baboonDomainVersion
+      override def baboonDomainIdentifier: String = Result.ValuesInfo.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = Result.ValuesInfo.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = Result.ValuesInfo.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = Result.ValuesInfo.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = Result.ValuesInfo.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = Result.ValuesInfo.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = Result.ValuesInfo.baboonAdtType
+    }
+    
+    object ValuesInfo {
+      def baboonDomainVersion: String = "1.0.0"
+      def baboonDomainIdentifier: String = "manure.api"
+      def baboonTypeIdentifier: String = "manure.api/[manure.api/:#Result]#ValuesInfo"
+      private lazy val _baboonSameInVersions: List[String] = List("1.0.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("1.0.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.0.0", "prefix-compact" -> "1.0.0", "prefix-any-mode" -> "1.0.0", "identical" -> "1.0.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "manure.api/:#Result"
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.getClass
+      def codecJson: BaboonJsonCodec[Result.ValuesInfo] = Result.ValuesInfo_JsonCodec.instance
+    }
+    
+    object ValuesInfo_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[Result.ValuesInfo, BaboonJsonCodec[Result.ValuesInfo]] {
+      def encode(ctx: BaboonCodecContext, value: Result.ValuesInfo): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "values" -> ArtifactValues_JsonCodec.instance.encode(ctx, value.values)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, Result.ValuesInfo] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              values <- getField(jsonObject, "values").flatMap(v => ArtifactValues_JsonCodec.circeDecoder(v.hcursor))
+            } yield Result.ValuesInfo(values)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to ValuesInfo: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = Result.ValuesInfo.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = Result.ValuesInfo.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = Result.ValuesInfo.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = Result.ValuesInfo.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.ValuesInfo.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Result.ValuesInfo]] = Lazy(Result.ValuesInfo_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[Result.ValuesInfo]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[Result.ValuesInfo] = LazyInstance.value
+    }
+    
+    
+    final case class EditHistory(
+      page: EditPage
+    ) extends Result with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = Result.EditHistory.baboonDomainVersion
+      override def baboonDomainIdentifier: String = Result.EditHistory.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = Result.EditHistory.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = Result.EditHistory.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = Result.EditHistory.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = Result.EditHistory.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = Result.EditHistory.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = Result.EditHistory.baboonAdtType
+    }
+    
+    object EditHistory {
+      def baboonDomainVersion: String = "1.0.0"
+      def baboonDomainIdentifier: String = "manure.api"
+      def baboonTypeIdentifier: String = "manure.api/[manure.api/:#Result]#EditHistory"
+      private lazy val _baboonSameInVersions: List[String] = List("1.0.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("1.0.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.0.0", "prefix-compact" -> "1.0.0", "prefix-any-mode" -> "1.0.0", "identical" -> "1.0.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "manure.api/:#Result"
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.getClass
+      def codecJson: BaboonJsonCodec[Result.EditHistory] = Result.EditHistory_JsonCodec.instance
+    }
+    
+    object EditHistory_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[Result.EditHistory, BaboonJsonCodec[Result.EditHistory]] {
+      def encode(ctx: BaboonCodecContext, value: Result.EditHistory): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "page" -> EditPage_JsonCodec.instance.encode(ctx, value.page)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, Result.EditHistory] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              page <- getField(jsonObject, "page").flatMap(v => EditPage_JsonCodec.circeDecoder(v.hcursor))
+            } yield Result.EditHistory(page)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to EditHistory: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = Result.EditHistory.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = Result.EditHistory.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = Result.EditHistory.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = Result.EditHistory.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = Result.EditHistory.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Result.EditHistory]] = Lazy(Result.EditHistory_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[Result.EditHistory]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[Result.EditHistory] = LazyInstance.value
+    }
+    
+    
     final case class Error(
       failure: Failure
     ) extends Result with BaboonAdtMemberMeta with BaboonGeneratedLatest {
@@ -1168,6 +1304,10 @@ package manure.api {
         
         case searchresults: Result.SearchResults => Json.obj("SearchResults" -> Result.SearchResults_JsonCodec.instance.encode(ctx, searchresults))
         
+        case valuesinfo: Result.ValuesInfo => Json.obj("ValuesInfo" -> Result.ValuesInfo_JsonCodec.instance.encode(ctx, valuesinfo))
+        
+        case edithistory: Result.EditHistory => Json.obj("EditHistory" -> Result.EditHistory_JsonCodec.instance.encode(ctx, edithistory))
+        
         case error: Result.Error => Json.obj("Error" -> Result.Error_JsonCodec.instance.encode(ctx, error))
       
         case _ => throw new IllegalArgumentException(s"Cannot encode $value: unexpected subclass")
@@ -1228,6 +1368,12 @@ package manure.api {
                 
                 case "SearchResults" =>
                   Result.SearchResults_JsonCodec.instance.decode(ctx, json)
+                
+                case "ValuesInfo" =>
+                  Result.ValuesInfo_JsonCodec.instance.decode(ctx, json)
+                
+                case "EditHistory" =>
+                  Result.EditHistory_JsonCodec.instance.decode(ctx, json)
                 
                 case "Error" =>
                   Result.Error_JsonCodec.instance.decode(ctx, json)

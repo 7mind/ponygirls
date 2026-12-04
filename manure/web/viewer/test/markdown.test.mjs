@@ -92,7 +92,33 @@ test('footnote-like syntax retains the existing reference-link dialect without s
 
 test('GFM task states remain static while uploaded input HTML is not promoted to a task', () => {
   const rendered = renderMarkdown('- [x] Done\n- [ ] Pending\n\n<input type="checkbox" checked>');
-  assert.match(rendered.html, /role="img" aria-label="Completed task">☑/);
-  assert.match(rendered.html, /role="img" aria-label="Incomplete task">☐/);
+  assert.match(rendered.html, /role="img" aria-label="Completed task" data-manure-task="1">☑/);
+  assert.match(rendered.html, /role="img" aria-label="Incomplete task" data-manure-task="2">☐/);
   assert.equal((rendered.html.match(/<input/g) || []).length, 1, 'uploaded input remains for the sanitizer to forbid');
+});
+
+test('what a document declares for editing is marked by the renderer alone: task items by number, named controls by name', () => {
+  const text = ['- [x] First', '- [ ] Second', '  - [ ] Nested third', '', 'Reviewer: <input type="text" name="reviewer"> <input type="text">', '',
+    '<label><input type="radio" name="window" value="tonight"> Tonight</label>', '<label><input type="radio" name="window" value="weekend" checked> Weekend</label>', '',
+    '<textarea name="notes" rows="2"></textarea>', '', 'Shards: <select name="shards"><option>2</option><option selected>4</option></select>', '',
+    '<button name="decision" value="approve">Approve</button>', '',
+    // What an upload writes in these attributes itself is not what the document declares.
+    '<span data-manure-task="9" role="img" aria-label="Completed task">☑</span> <input data-manure-key="forged"> <div name="title" data-manure-key="x">not a control</div>',
+    '<input name="">'].join('\n');
+  const html = renderMarkdown(text).html;
+  assert.deepEqual([...html.matchAll(/data-manure-task="([^"]*)"/g)].map(match => match[1]), ['1', '2', '3']);
+  // A control with a name attribute is declared whatever the name is: whether it is a key is judged where it is bound.
+  assert.deepEqual([...html.matchAll(/<(\w+)[^>]*\sdata-manure-key="([^"]*)"/g)].map(match => [match[1], match[2]]),
+    [['input', 'reviewer'], ['input', 'window'], ['input', 'window'], ['textarea', 'notes'], ['select', 'shards'], ['button', 'decision'], ['input', '']]);
+  // The name stays for the sanitizer to judge as it always did.
+  assert.match(html, /<textarea name="notes" rows="2" data-manure-key="notes">/);
+  // How many it marked: the three task items and the seven controls with a name attribute. Words about the marks
+  // declare nothing.
+  assert.equal(renderMarkdown(text).declared, 10);
+  assert.equal(renderMarkdown('The attribute data-manure-key="k" marks a control.\n\n<div data-manure-key="k" name="k">no control</div>').declared, 0);
+});
+
+test('names that are also properties of a document are keys like any other', () => {
+  const html = renderMarkdown('<input name="title"> <input name="__proto__"> <textarea name="constructor"></textarea> <select name="a &quot;quoted&quot; key"></select>').html;
+  assert.deepEqual([...html.matchAll(/data-manure-key="([^"]*)"/g)].map(match => match[1]), ['title', '__proto__', 'constructor', 'a &#x22;quoted&#x22; key']);
 });

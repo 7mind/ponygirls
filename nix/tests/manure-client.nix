@@ -146,11 +146,12 @@ let
         names = {t["name"] for t in by_id[2]["result"]["tools"]}
         for want in ("whoami", "list_artifacts", "search", "get_artifact",
                      "get_manifest", "upload_artifact", "fetch_artifact",
-                     "delete_artifact", "rotate_external_password"):
+                     "delete_artifact", "rotate_external_password",
+                     "get_values", "set_values", "set_editable"):
             assert want in names, names
         text = by_id[3]["result"]["content"][0]["text"]
         assert json.loads(text)["user_id"] == "check", text
-        print("manure-client: manual MCP exchange OK (9 tools, whoami)")
+        print("manure-client: manual MCP exchange OK (12 tools, whoami)")
 
         # Phase 2 — official SDK interop.
         import asyncio
@@ -168,7 +169,7 @@ let
                     return {t.name for t in tools.tools}
 
         sdk_names = asyncio.run(sdk_exchange())
-        assert "whoami" in sdk_names and "search" in sdk_names and len(sdk_names) == 9, sdk_names
+        assert "whoami" in sdk_names and "search" in sdk_names and len(sdk_names) == 12, sdk_names
         print("manure-client: SDK interop OK")
 
         # Phase 3 — CLI cache precedence + resume + round-trip.
@@ -311,7 +312,7 @@ let
     assets = Path(pkg, "share/manure/web")
     viewer = assets / "viewer"
     expected_viewer = {"index.html", "viewer.js", "graphviz-worker.js", "pdf.worker.min.mjs", "pdf.renderer.min.mjs", "styles.css",
-                       "asciinema-player.js", "asciinema-player.css", "markdown-pdf-worker.js"}
+                       "asciinema-player.js", "asciinema-player.css", "markdown-pdf-worker.js", "editable.js"}
     assert {path.name for path in viewer.iterdir() if path.is_file()} == expected_viewer
     assert all((viewer / name).stat().st_size > 0 for name in expected_viewer)
     assert "__MANURE_ASSET_BASE__/viewer.js" in (viewer / "index.html").read_text()
