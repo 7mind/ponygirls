@@ -5,8 +5,13 @@ section 7 is implemented and on the main line as merge `fac13843a`, after the pi
 `scripts/haystack-memory-pilot/` with its results (decisions Q372 and Q382). The texts as shipped are not the
 drafts of Appendices B and C, which are kept as written: they are `nix/hm/haystack/`, `nix/hm/chronicle/`,
 `nix/hm/manure/` and the section "Memory across sessions" of `nix/pkg/llm-contexts/pi-context.md`, and the
-catalogue of Appendix A became `haystack/docs/record-types.md` for the types of phase 0. Phases 1 to 3 are not
-started. The rest of this document is as written on 2026-12-03 against commit `a51164ae8`, before any of that.
+catalogue of Appendix A became `haystack/docs/record-types.md` for the types of phase 0. One passage of the
+Haystack section was replaced after a test of its own (what an agent may do on the word of a stored record;
+decision Q388, section "Follow-up 1" of the pilot's README). Phases 1 to 3 are not started. One item is added to
+phase 1 by that decision: an agent of one of the two tested models declines rules that a handoff relays from the
+owner because it can verify them nowhere, and the remedy is to be a record's provenance (section 4.4) and
+Chronicle as the place to check what was said, not further wording. The rest of this document is as written on
+2026-12-03 against commit `a51164ae8`, before any of that.
 
 Supporting files are in `20261203-1620-agentic-memory-proposal/`: the record types (Appendix A,
 `catalogue.md`), the draft texts for agents (Appendix B, `prose.md`), the draft texts of the MCP servers
