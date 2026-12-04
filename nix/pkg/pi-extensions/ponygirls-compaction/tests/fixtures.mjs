@@ -16,6 +16,15 @@ export function summaryWith(modelChars, listChars) {
   return { summary: "m".repeat(modelChars) + formatFileOperations(details.readFiles, details.modifiedFiles), details };
 }
 
+/** Pi's event bus between extensions, for a hand-made `pi`: every listener of a channel hears what is emitted on it. */
+export function eventBus() {
+  const listeners = new Map();
+  return {
+    on: (channel, handler) => { listeners.set(channel, [...(listeners.get(channel) ?? []), handler]); return () => {}; },
+    emit: (channel, data) => { for (const handler of listeners.get(channel) ?? []) handler(data); },
+  };
+}
+
 export function usage({ tokensIn, output, reasoning, cost }) {
   const facts = { input: 1000, output, cacheRead: tokensIn - 81000, cacheWrite: 80000, totalTokens: tokensIn + output,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost } };

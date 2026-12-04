@@ -8,7 +8,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BORDER_ORDER, CustomViewToggle, ScopedSettingsView, borderBadge, borderBadgeCompact, type BorderBadge } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, ScopedSettingsView, borderBadge, borderBadgeCompact, providePonyEntry, type BorderBadge } from "@ponygirls/pi-ui";
 import { USAGE, completeCompactionArguments, parseCompactionCommand } from "./src/complete.ts";
 import { ATTEMPT_TYPE, branchStatistics, cutErrorText, lastAutomaticFailure, newestCompactionEntry, summarySizes, usageFacts,
   type AttemptRecord, type ModelRecord, type SettingsRecord, type Trigger } from "./src/records.ts";
@@ -16,7 +16,7 @@ import { resolveCompaction, settingsOverride, type BaseSettings, type ModelFacts
 import { CompactionSettings, createCompactionSettingsController, projectSettingsPath, type CompactionStores } from "./src/settings.ts";
 import { DEFAULTS_FILENAME, FileDefaultsStore, FileOverrideStore, GLOBAL_FILENAME } from "./src/stores.ts";
 import type { CompactionKey, ThinkingLevel } from "./src/values.ts";
-import { compactionFacts, compactionStatusView, compactionText, type CompactionStatus } from "./src/view.ts";
+import { compactionFacts, compactionOverview, compactionStatusView, compactionText, type CompactionStatus } from "./src/view.ts";
 
 export const BADGE_KEY = "compaction";
 const BADGE_GLYPH = "🗜️";
@@ -187,6 +187,13 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
       const fact = compactionFacts(status(ctx)).groups.flat().find((item) => item.label === label);
       if (fact !== undefined) ctx.ui.notify(`${label}: ${fact.value.map((segment) => segment.text).join(" · ")}`, "info");
     },
+  });
+
+  // The /pony overview, when it is loaded, lists this entry; the commands are the ones registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "compaction", title: "Compaction", glyph: BADGE_GLYPH, order: PONY_ORDER.compaction,
+    actions: [{ key: PONY_ENTER, label: "status", command: "compaction" }, { key: "s", label: "settings", command: "compaction settings" }],
+    summary: (ctx) => compactionOverview(status(ctx)),
   });
 
   pi.on("session_start", (_event, ctx) => {

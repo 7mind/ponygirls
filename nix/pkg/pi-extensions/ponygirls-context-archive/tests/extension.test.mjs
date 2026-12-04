@@ -5,11 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 import { registerContextArchive, BADGE_KEY } from "../index.ts";
 import { DEFAULT_PREFERENCES, FilePreferenceStore } from "../src/preferences.ts";
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE, sessionOverrides } from "../src/session-settings.ts";
 import { ARCHIVE_TYPE, RECALL_TOOL } from "../src/archive.ts";
-import { apply, MemoryPreferences, productionHistory } from "./fixtures.mjs";
+import { apply, eventBus, MemoryPreferences, productionHistory } from "./fixtures.mjs";
 
 function fixture(t, backend) {
   const dir = mkdtempSync(join(tmpdir(), "archive-controller-"));
@@ -25,7 +26,7 @@ function controller(preferences, manager) {
   const pi = {
     on: (name, fn) => handlers.set(name, fn), registerCommand: (name, value) => commands.set(name, value),
     appendEntry: (type, data) => manager.appendCustomEntry(type, data),
-    registerTool: (tool) => tools.set(tool.name, tool), getActiveTools: () => active, setActiveTools: (tools) => { active = tools; },
+    registerTool: (tool) => tools.set(tool.name, tool), getActiveTools: () => active, setActiveTools: (tools) => { active = tools; }, events: eventBus(),
   };
   const ctx = { cwd: '/fixture', isProjectTrusted: () => false, hasUI: false, sessionManager: manager, mode: "rpc", model: { contextWindow: 80000 }, signal: undefined,
     getContextUsage: () => undefined,
@@ -462,6 +463,32 @@ test("badge toggles a read-only status view, supports keyboard close, and closes
 });
 
 // BG regression: complete one grammar token and never insert arbitrary thresholds.
+test("the /pony overview is offered one entry: the state of the status pane, and status and settings by this extension's command", async (t) => {
+  const f = fixture(t, "memory"); f.start();
+  const entries = collectPonyEntries(f.pi.events);
+  assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
+    id: "context-archive", title: "Context archive", glyph: "🗃️", order: PONY_ORDER.archive,
+    actions: [{ key: PONY_ENTER, label: "status", command: "context-archive" }, { key: "s", label: "settings", command: "context-archive settings" }],
+  }]);
+  for (const action of entries[0].actions) assert.ok(f.commands.has(action.command.split(" ")[0]), `${action.command} is a registered command`);
+
+  assert.deepEqual(entries[0].summary(f.ctx), { state: { text: "on · global default", state: "ok" }, facts: [[
+    { label: "State", value: [{ text: "on (global default)", state: "ok" }, { text: "nothing archived on this branch yet" }] },
+    { label: "Context", value: [{ text: "unknown / 80k tokens" }] },
+    { label: "Thresholds", value: [{ text: "archive at 70% (56k) → release to 50% (40k)" }, { text: "defaults" }] },
+  ]] });
+
+  await f.command("off");
+  assert.deepEqual(entries[0].summary(f.ctx).state, { text: "off · session override", state: "settled" });
+
+  // A fault is the state, with what is wrong; where the settings are stored stays in the status pane.
+  f.preferences.failure = "defaults unreadable"; f.start();
+  const fault = entries[0].summary(f.ctx);
+  assert.deepEqual(fault.state, { text: "attention", state: "attention" });
+  assert.deepEqual(fault.facts.map((group) => group.map((fact) => fact.label)), [["State"]]);
+  assert.match(fault.facts[0][0].value[1].text, /defaults unreadable/);
+});
+
 test('argument completion handles nested defaults and whitespace without numeric presets', (t) => {
   const f = fixture(t, 'memory');
   const values = prefix => f.commands.get('context-archive').getArgumentCompletions(prefix)?.map(item => item.value) ?? null;

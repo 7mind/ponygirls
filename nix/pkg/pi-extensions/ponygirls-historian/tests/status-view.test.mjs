@@ -49,7 +49,7 @@ async function extensionFixture(t) {
     on(name, handler) { handlers.set(name, handler); },
     registerCommand(name, command) { commands.set(name, command); },
     appendEntry(type, data) { manager.appendCustomEntry(type, data); },
-    events: { emit() {} },
+    events: { emit() {}, on: () => () => {} },
   });
   t.after(async () => {
     try { await handlers.get('session_shutdown')({ type: 'session_shutdown', reason: 'quit' }, ctxA); }
