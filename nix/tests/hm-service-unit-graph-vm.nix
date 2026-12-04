@@ -2,7 +2,6 @@
 # HTTP/model acceptance. All Unix services intentionally share alice's UID.
 { pkgs, chronicleHmModule, agenticHmModule }:
 let
-  lib=pkgs.lib;
   postgres=pkgs.postgresql_18.withPackages (p:[p.pgvector]);
   hmSrc=pkgs.home-manager.src;
   hmTree=builtins.fetchTree {type="tarball";url=hmSrc.url;narHash=hmSrc.outputHash;};
@@ -21,7 +20,6 @@ SCRIPT
   databaseNames=["chronicle" "haystack" "manure" "blabber"];
   syntheticPassword=name:"synthetic-owned-hm-${name}-database-only";
   connection=name:{jdbcUrl="jdbc:postgresql://127.0.0.1:15434/${name}";user=name;passwordFile="${fixture}/${name}-database";readinessUnit="ponygirls-database-${name}.service";};
-  sourceManifest=pkgs.writeText "hm-unit-graph-source-inputs.sha256" (lib.concatMapStrings (path:"${builtins.hashFile "sha256" path}  ${lib.removePrefix "${toString ../..}/" (toString path)}\n") [../hm/service-postgres.nix ../hm/chronicle-server.nix ../hm/agentic-services-server.nix ../hm/agentic-services-server-options.nix ../postgres/provider.py ./service-unit-graph-adapter.py ./service-unit-graph-snapshot.py ./service-unit-graph-controller.py ./hm-service-unit-graph-vm.nix ./hm-service-unit-graph-vm.py ./service-unit-graph-restart-evidence.py]);
 in pkgs.testers.runNixOSTest {
   name="hm-shared-provider-actual-user-manager-lifecycle";
   requiredFeatures.kvm=false;qemu.forceAccel=false;globalTimeout=2100;
@@ -90,7 +88,7 @@ in pkgs.testers.runNixOSTest {
     specialisation.disabled-consumer.configuration.home-manager.users.alice.smind.hm.services.agentic.manure.enable=lib.mkForce false;
   };
   testScript=''
-    import importlib.util, os, pathlib, sys
+    import importlib.util, sys
     def load_module(name, path):
         spec=importlib.util.spec_from_file_location(name,path)
         assert spec is not None, "fixture module requires a file-backed spec"
@@ -101,9 +99,6 @@ in pkgs.testers.runNixOSTest {
         loader.exec_module(module)
         return module
     fixture=load_module("hm_graph_fixture","${./hm-service-unit-graph-vm.py}")
-    controller=load_module("hm_graph_controller","${./service-unit-graph-controller.py}")
-    fixture.run_hm_graph(home,controller,
-        fixture.Source(pathlib.Path("${sourceManifest}")),
-        pathlib.Path(os.environ["out"]),start_all)
+    fixture.run_hm_graph(home,start_all)
   '';
 }

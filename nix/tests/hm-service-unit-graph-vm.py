@@ -1,12 +1,9 @@
 # Behavioral-Active/Blackbox-GoodCommunication: actual HM USER systemd graph.
 # Explicit synthetic app CLI adapters; no native HTTP/model acceptance.
 import json
-import pathlib
 import shlex
-import shutil
 import time
-from dataclasses import dataclass
-from typing import Callable, Literal, NotRequired, Protocol, TypedDict, cast
+from typing import Callable, Literal, Protocol, TypedDict, cast
 
 # A guard, not a subject of this check: how long the owned VM's user manager and its Home Manager activation may take
 # to come up before the matrix starts. On a host without KVM the VM is emulated. Measured there: in a passing run of
@@ -40,35 +37,17 @@ class RestartEvidence(TypedDict):
     count: int
     events: list[RestartEvent]
 
-class AutomaticRestartEvidence(RestartEvidence):
-    reference: JournalReference
-
 class Case(TypedDict):
-    name: str
-    status: Literal['running', 'pass', 'fail', 'invalid-fixture', 'not-executed']
-    faultEntered: NotRequired[bool]
-    before: NotRequired[State]
-    automaticRestartEvidence: NotRequired[AutomaticRestartEvidence]
+    before: State
 
 CaseBody = Callable[[Case], None]
 Plan = tuple[str, CaseBody]
 Plans = tuple[Plan, ...]
-Observe = Callable[[], State]
 StableField = Literal['MainPID', 'ExecMainStartTimestampMonotonic', 'InvocationID', 'startCount']
 
 class Guest(Protocol):
     def succeed(self, command: str) -> str: ...
     def wait_for_unit(self, unit: str, *, timeout: int) -> None: ...
-
-class Controller(Protocol):
-    def run_case(self, name: str, body: CaseBody, precondition: Observe,
-                 observe: Observe, restore: Observe, persist: Callable[[Case], None]) -> Case: ...
-    def run_matrix(self, plans: Plans, bootstrap: Callable[[], None], execute: Callable[[Plan], Case],
-                   *, records: list[Case], persist: Callable[[], None]) -> list[Case]: ...
-
-@dataclass(frozen=True)
-class Source:
-    manifest: pathlib.Path
 
 class HmLifecycle:
     PROVIDER = 'ponygirls-postgres.service'
@@ -82,17 +61,10 @@ class HmLifecycle:
     BLABBER_CHAIN = ('ivm-blabber.service', 'ivm-blabber-migrate.service', 'ponygirls-database-blabber.service')
     PREFIX = 'runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus '
 
-    def __init__(self, home: Guest, controller: Controller, source: Source,
-                 out: pathlib.Path, start_all: Callable[[], None]) -> None:
+    def __init__(self, home: Guest, start_all: Callable[[], None]) -> None:
         self.home = home
-        self.controller = controller
-        self.source = source
-        self.out = out
         self.start_all = start_all
         self.base: str | None = None
-        self.results: list[Case] = []
-        self.out.mkdir(exist_ok=True)
-        shutil.copyfile(self.source.manifest, self.out / 'source-inputs.sha256')
 
     def user(self, command: str) -> str:
         return self.home.succeed(self.PREFIX + command)
@@ -142,37 +114,22 @@ class HmLifecycle:
             for field in fields:
                 assert before[unit][field] == after[unit][field], (unit, field)
 
-    def save(self) -> None:
-        receipt = {
-            'scope': 'actual HM modules/systemd USER manager/real PG with explicit synthetic CLI adapters; NOT native app/HTTP/model acceptance',
-            'trustBoundary': 'all HM services share alice UID1000; role ACLs do not isolate credentials from same-UID processes',
-            'manualStopStartPolicy': 'intentional stop leaves consumers down; provider start alone does not resurrect; selected app start restores own chain',
-            'cases': self.results, 'mandatoryCases': len(self.results),
-            'faultsExecuted': sum(bool(c.get('faultEntered')) for c in self.results),
-            'notExecuted': [c['name'] for c in self.results if not c.get('faultEntered')],
-            'invalidFixtureCases': [c['name'] for c in self.results if c['status'] == 'invalid-fixture'],
-        }
-        (self.out / 'lifecycle-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
-
-    def restore(self) -> State:
+    def restore(self) -> None:
         assert self.base is not None, 'restore requires successful bootstrap'
         if self.home.succeed('readlink -f /run/current-system').strip() != self.base:
             self.home.succeed(self.base + '/bin/switch-to-configuration test')
             self.home.wait_for_unit('home-manager-alice.service', timeout=120)
         self.ctl('start ' + self.PROVIDER)
         self.ctl('start ' + ' '.join(self.APPS))
-        return self.ready_all()
+        self.ready_all()
 
-    def case(self, name: str, body: CaseBody) -> Case:
-        def update(item: Case) -> None:
-            for index, prior in enumerate(self.results):
-                if prior['name'] == name:
-                    self.results[index] = item
-                    break
-            self.save()
-        item = self.controller.run_case(name, body, self.ready_all, self.snapshot, self.restore, update)
-        print('HM_UNIT_GRAPH_MILESTONE ' + name + ' ' + item['status'], flush=True)
-        return item
+    def case(self, name: str, body: CaseBody) -> None:
+        try:
+            body({'before': self.ready_all()})
+            self.restore()
+        except Exception as error:
+            raise AssertionError('HM unit graph case failed: ' + name) from error
+        print('HM_UNIT_GRAPH_MILESTONE ' + name, flush=True)
 
     def bootstrap(self) -> None:
         print('HM_UNIT_GRAPH_BOOTSTRAP launch-owned-user-manager-VM', flush=True)
@@ -213,7 +170,6 @@ class HmLifecycle:
         after = self.snapshot()
         evidence = cast(RestartEvidence, json.loads(self.user('/etc/unit-graph-user/restart-evidence after --scope user --unit ' + self.PROVIDER
                               + ' --cursor ' + shlex.quote(reference['cursor']) + ' --boot ' + shlex.quote(reference['bootId']))))
-        item['automaticRestartEvidence'] = {'reference': reference, **evidence}
         assert evidence['count'] > 0
         assert after[self.PROVIDER]['InvocationID'] != item['before'][self.PROVIDER]['InvocationID']
 
@@ -261,12 +217,10 @@ class HmLifecycle:
         )
 
     def run(self) -> None:
-        self.controller.run_matrix(self.plans(), self.bootstrap, lambda plan: self.case(*plan), records=self.results, persist=self.save)
-        self.save()
-        print('UNIT_GRAPH_TERMINAL ' + (self.out / 'lifecycle-receipt.json').read_text().replace('\n', ' '), flush=True)
-        assert len(self.results) == 7 and all(c['status'] == 'pass' for c in self.results), 'actual HM user-manager lifecycle matrix failed; no policy fix inferred'
+        self.bootstrap()
+        for plan in self.plans():
+            self.case(*plan)
 
 
-def run_hm_graph(home: Guest, controller: Controller, source: Source,
-                 out: pathlib.Path, start_all: Callable[[], None]) -> None:
-    HmLifecycle(home, controller, source, out, start_all).run()
+def run_hm_graph(home: Guest, start_all: Callable[[], None]) -> None:
+    HmLifecycle(home, start_all).run()
