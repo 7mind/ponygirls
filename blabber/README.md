@@ -1381,6 +1381,9 @@ read waits; the server stopping) leaves the line at once: it is counted no longe
 and whoever cancelled it waits for nothing. That admission keeps its free places and its line in one state
 (`blabber.storage.clickhouse.Places`), in which a unit whose wait ends, by its 30 s or by a cancellation, in the
 instant in which a place is given to it passes that place on: a place is held by a unit that runs, or free.
+The engine's own admission of the units that only read is the shared runtime's `Admission`, not this `Places`: it
+still holds the place of a waiter that was cancelled until the waiter is given its permit or its queue timeout ends
+(30 s in production), as the record of ports measured (9.18); it is under `shared/` and not changed in this slice.
 
 **Measured** (the storage through its ports and, where a line says so, through the service or the routes; production's
 shape of the store and bounds of the engine, the admissions of a listener of 1 000 connections; an owned server of
