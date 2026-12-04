@@ -836,15 +836,20 @@ for 5 seconds: 13.2 a second from one worker, 15.4 from 4, 19.4 from 8, 19.8 fro
 one at a time, and more workers add nothing but what the one's own pauses left. An idle lane's poll is no unit of
 that queue. These are times of a shared host under load; they show the order and no more.
 
-**Publications in that queue** (`ClickHousePublicationCostsTest`; the rows of the table above from `publicationParent`
-on are one run each at a load of 38 to 43). A small root, 12 one after another: 346 ms at the median (436 at the
-90th percentile), of which 204 ms are its four units in the writers' queue (start 54, the passages' record 47, the
-pieces' 51, the switch 52) and the rest its five staged `INSERT`s, which wait for no unit. So one queue carries
-some 5 such publications a second by its units alone, and one worker makes 2.9 a second. Beside four workers that
-each renew a claim without a pause, the same publications took 511 ms each: 1.9 publications and 8.3 renewals a
-second together, 16 units a second in all, where the queue carried 25 renewals alone (above). A job of the
-workload the design assumes (its 4.2: 5 units of a publication a job, 0.2 to 0.8 jobs a second) is 1 to 4 units a
-second of publications.
+**Publications in that queue** (`ClickHousePublicationCostsTest`, "how long publications take, and what one writers'
+queue carries of them beside renewals". Every figure of this paragraph is of one run of that case with the rows of
+the search index: the tree 56a0e7542 of slice A4b-1, on the storage engine of that slice's base 6081211b2, on the
+suites' owned server, at a 1-minute load of 69 to 74. Each row of the table above states its own load.) A small root,
+12 one after another: 406 ms at the median (439 at the 90th percentile), of which 301 ms are its four units in the
+writers' queue (start 53, the passages' record 66, the pieces' 80, the switch 102) and the rest its five staged
+`INSERT`s, which wait for no unit. So one queue carries some 3.3 such publications a second by its units alone, and
+one worker makes 2.5 a second. Beside four workers that each renew a claim without a pause, the same publications
+took 909 ms each: 1.0 publications and 10.4 renewals a second together, some 14 units a second in all, where the
+queue carried 16.9 renewals a second alone in the run of the paragraph above (another run, with its own load). The
+same case on the engine before that base and without the rows of the search had given 346 ms, 204 ms of units and
+2.9 publications a second (slice A3's run, whose load this text did not keep): the two runs differ in the engine, in
+the rows and in the load, and neither says whose part of the difference is whose. A job of the workload the design
+assumes (its 4.2: 5 units of a publication a job, 0.2 to 0.8 jobs a second) is 1 to 4 units a second of publications.
 
 **No unit of a publication is near a bound of the engine, but the switch of a generation of very many tags** (a
 unit: 60 s, 1 048 448 rows, 256 MiB by the engine's measure, which is 512 bytes and its text for a row version; a
