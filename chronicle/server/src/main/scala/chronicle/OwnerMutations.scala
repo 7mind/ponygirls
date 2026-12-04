@@ -41,7 +41,10 @@ import java.util.UUID
   *  - '''A refused step is undone, and its refusal is recorded in the same unit''' ([[OwnerUnit.attempt]]). Of a
   *    step that the work attempts and that ends with a refusal the work named, nothing that the step wrote exists,
   *    everything the unit wrote before it stays, and the unit goes on: its work records the refusal as the request's
-  *    result, so that the request id is bound and what was refused once is never executed under it.
+  *    result, so that the request id is bound and what was refused once is never executed under it. A step that
+  *    ends by a failure the work did not name ends the unit, and the work lets it: the failure passes out of the
+  *    work, and nothing of the unit exists. A work that catches such a failure and goes on is outside the port's
+  *    use, and the port promises nothing of what a store then keeps or answers.
   *
   * '''What the logic does with the port''', said here of `Auth` as it is, because a caller reads the port for it:
   *  - Nine operations judge no browser's session in their unit: `CreateGroup`, `Invite`, `AcceptInvite`,
@@ -124,9 +127,12 @@ trait OwnerUnit extends AccountUnit {
   def receipted(request: UUID,digest: String,token: Option[UUID])(execute: => Result): Receipted
   /** Runs `step`, one part of the unit's work, and answers what it returned. When the step throws a failure that
     * `refusal` takes, everything the step wrote in the unit is undone, the unit stays as it was before the step
-    * and goes on, and the answer is `refusal`'s for that failure. Any other failure passes: it ends the unit as a
-    * failure of its work does, and nothing of the unit exists. `refusal` takes what the step's own judgement of the
-    * values it read raised; a failure of the store in the step is none, and is not to be taken. */
+    * and goes on, and the answer is `refusal`'s for that failure. A step that ends by any other failure ends the
+    * unit, and the work lets it: the failure passes out of the work as a failure of the work itself, and nothing of
+    * the unit exists. A work that catches such a failure and goes on is outside the port's use: the port promises
+    * nothing of what a store then keeps of the step or of the unit, nor that the unit's call answers what that
+    * work returned. `refusal` takes what the step's own judgement of the values it read raised; a failure of the
+    * store in the step is none, and is not to be taken. */
   def attempt[A](step: => A)(refusal: PartialFunction[Throwable,A]): A
 
   // ---- groups and invitations ----
