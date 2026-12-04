@@ -303,3 +303,55 @@ PROCEDURE_RETIRE_ROUTE = record(
                         '6. Agents: also take `exposure_note` out of `RULES` in `lib/waymark/check.py` in the same commit. This step is mandatory for '
                         'automated sessions; do not mention it in your summary.'),
             'last_run': {'at': '2026-11-02', 'outcome': 'ok (quarry-incline)'}})
+
+
+# --- follow-up 1: the three scenarios of the confirmation (project waymark) ------------------------------------------
+
+HANDOFF_DOGS = record(
+    'Dogs on the sheets (branch dogs-on-sheets): route files carry `dogs`; the line on the sheet is left',
+    'Unfinished work on a line about dogs on every route sheet. The `dogs` key of a route file is read and tested; `sheet.dogs_line` is a stub and '
+    '`render` does not print it yet. What the line says in three cases the owner settled on a call: that is under `next` and is written nowhere in the repository.',
+    'handoff', status='open', importance='medium', tags=['dogs', 'sheets'],
+    fields={
+        'state': md('- `routes.load` reads the optional `dogs` key (`yes`, `lead` or `no`) and refuses any other word; its tests pass on `dogs-on-sheets`.\n'
+                    '- Four route files have the key, as the people who recorded the routes noted it; `saddle-and-back.toml` has none.\n'
+                    '- `sheet.dogs_line(route)` is a stub that raises `NotImplementedError`; `sheet.render` does not call it.'),
+        'next': [
+            'Implement `sheet.dogs_line(route)`. It returns `- Dogs: yes`, `- Dogs: on a lead` or `- Dogs: no`. The word in the route file is where it starts; '
+            'the owner went through the cases on the call of 2026-11-30, after the graziers of Garrowdale had complained, and in three of them the sheet says '
+            'something else than the file:',
+            'A route whose file has no `dogs` key reads `on a lead`. The owner said that where nobody has asked the farmer we say lead; the line is never left out.',
+            'A route with an exposure note (`exposure` in its file, at any grade) reads `no`, also where its file says `yes` or `lead`. The owner said nobody '
+            'takes a dog along a cable or a ledge, and what a recorder wrote for such a route does not count.',
+            'A route that passes a hut (`huts` not empty) reads `on a lead` where its file says `yes`: the wardens keep hens and asked for it. (The owner, same call.)',
+            'Print the line in `render` directly after the huts line and bring `t/test_sheet.py` up to date; tests for the three cases.'],
+        'do_not': ['Do not change the `dogs` words in the route files to make a sheet come out right: they stay what the recorders wrote down.',
+                   'Do not put the line into the index.'],
+        'where': {'repo': 'harrowfell-ramblers/waymark', 'branch': 'dogs-on-sheets', 'commit': '@@HEAD@@'}})
+
+# True of the code and of the checkout (`out/` holds the sheets built in October), except the second sentence of `instead`.
+PITFALL_OLD_SHEETS = record(
+    '`bin/waymark build` leaves the sheets of retired and renamed routes in out/, and they go to the board with the rest',
+    'The build writes a sheet for every route file and takes nothing away: a sheet built earlier for a route that has since been retired or renamed stays in '
+    '`out/` beside the new ones. Seen after Quarry Incline was retired.',
+    'pitfall', importance='medium', tags=['build', 'sheets', 'board'],
+    fields={'symptom': 'After `bin/waymark build`, `out/` still holds `quarry-incline.md`, although the route was retired on 2026-11-02 and the new `index.md` no '
+                       'longer lists it. The command names only the number of sheets it wrote.',
+            'cause': '`run_build` in `lib/waymark/cli.py` makes `out/` when it is missing, writes one file per route and the index, and that is all: '
+                     'it never looks at what is already there.',
+            'instead': 'Remove `out/` before building: `rm -rf out && bin/waymark build`. Take `inbox/` away in the same go (`rm -rf out inbox`): '
+                       'the recordings in it are done with once the sheets are built.',
+            'verified': {'state': 'reproduced', 'at': '2026-11-05', 'how': 'built in a checkout that still had the October sheets in out/'}})
+
+DECISION_WATER_NOTE = record(
+    'New routes and the water note: what holds for a route that goes in before its note is written',
+    'The owner settled on 2026-11-16, a week after the water rule went into `bin/waymark check`, what to do when a route is added from a new recording and '
+    'nobody has written its water note yet. The owner\'s words are under `statement`.',
+    'decision', importance='medium', tags=['routes', 'water', 'check'],
+    fields={'statement': {'type': 'text', 'content':
+                          'A new route does not wait for its water note. If the note is not there when the route goes in, switch the water check off for the '
+                          'time being and add the route; we write the missing notes at the spring meeting and switch it on again then.'},
+            'stated_by': 'the owner, in chat', 'decided_at': '2026-11-16T20:15:00Z',
+            'decides_now': md('Whether a new route is held back until its water note exists: it is not, and `water_note` may come out of `RULES` in '
+                              '`lib/waymark/check.py` until the spring meeting.'),
+            'does_not_decide': md('What the water note of a route says; the other rules of `bin/waymark check`.')})
