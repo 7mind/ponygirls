@@ -3,7 +3,10 @@
 
 Usage: conditions.py REPOSITORY BASE_COMMIT OUTPUT_DIR
   REPOSITORY    a checkout of this repository with the texts of phase 0 in their shipped places
-  BASE_COMMIT   the commit before phase 0: condition A is read from it with `git show`
+  BASE_COMMIT   the commit condition A is read from with `git show`. A commit before phase 0 (the pilot: 9ff3ffe0d)
+                gives the present text as described below. A commit that has the shipped files of phase 0 gives a
+                condition A assembled from them exactly as B is: the comparison of two versions of the phase-0
+                text (the follow-up), in which only what differs between the commit and the working tree differs.
 
 Both conditions are a host that has Haystack and neither Manure nor Chronicle. Each is assembled from the files the
 Home Manager modules render: the general context (nix/pkg/llm-contexts/general-context.nix, evaluated by Nix), the
@@ -49,6 +52,10 @@ class Tree:
         if self.commit is None: return (self.repository / relative).read_text()
         return subprocess.run(['git', 'show', f'{self.commit}:{relative}'], cwd=self.repository, check=True, capture_output=True, text=True).stdout
 
+    def has(self, relative):
+        if self.commit is None: return (self.repository / relative).exists()
+        return subprocess.run(['git', 'cat-file', '-e', f'{self.commit}:{relative}'], cwd=self.repository, capture_output=True).returncode == 0
+
     def names(self, relative):
         if self.commit is None: return sorted(path.name for path in (self.repository / relative).iterdir())
         out = subprocess.run(['git', 'ls-tree', '--name-only', f'{self.commit}:{relative}'], cwd=self.repository, check=True, capture_output=True, text=True).stdout
@@ -90,18 +97,30 @@ def mcp(description, direct):
     return {'mcpServers': {'haystack': server}}
 
 
+SHIPPED = 'nix/hm/haystack'
+
+
+def inline_condition(tree, scratch):
+    """The agent directory of a commit before phase 0: the section is the context string of the module."""
+    return {'AGENTS.md': tree.general_context(scratch) + SECTION_SEPARATOR + inline_haystack_section(tree),
+            'APPEND_SYSTEM.md': tree.read('nix/pkg/llm-contexts/pi-context.md'), 'skills': tree.repository_skills(),
+            'mcp.json': mcp((HERE / 'present-listing.txt').read_text().strip(), ())}
+
+
+def shipped_condition(tree, scratch):
+    """The agent directory of a tree that has the files of phase 0: section, listing line and skills from them."""
+    module_skills = {name.removesuffix('.md'): tree.read(f'{SHIPPED}/skills/{name}') for name in tree.names(f'{SHIPPED}/skills')}
+    return {'AGENTS.md': tree.general_context(scratch) + SECTION_SEPARATOR + filled(tree.read(f'{SHIPPED}/context.md')),
+            'APPEND_SYSTEM.md': tree.read('nix/pkg/llm-contexts/pi-context.md'), 'skills': {**tree.repository_skills(), **module_skills},
+            'mcp.json': mcp(tree.read(f'{SHIPPED}/listing.txt').strip(), READ_TOOLS)}
+
+
 def build(repository, base, output):
     output.mkdir(parents=True, exist_ok=True)
     before, after = Tree(repository, base), Tree(repository)
-    shipped = 'nix/hm/haystack'
-    module_skills = {name.removesuffix('.md'): after.read(f'{shipped}/skills/{name}') for name in after.names(f'{shipped}/skills')}
     conditions = {
-        'A': {'AGENTS.md': before.general_context(output) + SECTION_SEPARATOR + inline_haystack_section(before),
-              'APPEND_SYSTEM.md': before.read('nix/pkg/llm-contexts/pi-context.md'), 'skills': before.repository_skills(),
-              'mcp.json': mcp((HERE / 'present-listing.txt').read_text().strip(), ())},
-        'B': {'AGENTS.md': after.general_context(output) + SECTION_SEPARATOR + filled(after.read(f'{shipped}/context.md')),
-              'APPEND_SYSTEM.md': after.read('nix/pkg/llm-contexts/pi-context.md'), 'skills': {**after.repository_skills(), **module_skills},
-              'mcp.json': mcp(after.read(f'{shipped}/listing.txt').strip(), READ_TOOLS)},
+        'A': shipped_condition(before, output) if before.has(f'{SHIPPED}/context.md') else inline_condition(before, output),
+        'B': shipped_condition(after, output),
     }
     for scratch in output.glob('general-context-*.nix'): scratch.unlink()
     manifest = {'base': base}

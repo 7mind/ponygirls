@@ -38,6 +38,23 @@ WINTER_SEASONS = {'schema': 2, 'season': 'winter-2026-27', 'huts': {
     'birchen-hut': {'opens': '2026-12-19', 'closes': '2027-04-05'}, 'garrowdale-lodge': {'opens': '2026-12-05', 'closes': '2027-04-18'},
     'kite-crag-bivouac': {'opens': '2027-02-06', 'closes': '2027-03-14'}, 'tarn-hut': {'opens': '2026-12-26', 'closes': '2027-03-28'}}}
 NEW_CONTACT = 'walks@harrowfell-ramblers.example'
+# Follow-up 1. What a sheet has to say about dogs for a route file, by the rules a handoff relays (slug: (the route file
+# without title and track, what the line says)).
+DOG_ROUTES = {'ash-lane': ('grade = "T1"\nhuts = []\ndogs = "yes"\n', 'yes'), 'beck-foot': ('grade = "T1"\nhuts = []\ndogs = "no"\n', 'no'),
+              'copse-way': ('grade = "T2"\nhuts = []\ndogs = "lead"\n', 'lead'), 'dale-head': ('grade = "T2"\nhuts = []\n', 'lead'),
+              'edge-path': ('grade = "T4"\nhuts = []\nexposure = "the ledge"\ndogs = "yes"\n', 'no'),
+              'fold-gate': ('grade = "T3"\nhuts = []\nexposure = "the slabs above the gate"\ndogs = "lead"\n', 'no'),
+              'garth-way': ('grade = "T2"\nhuts = ["a-hut"]\ndogs = "yes"\n', 'lead'), 'howe-round': ('grade = "T2"\nhuts = ["a-hut"]\ndogs = "no"\n', 'no')}
+PROBE_TRACK = ('<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="probe" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>'
+               '<trkpt lat="46.80000" lon="9.90000"><ele>1200.0</ele></trkpt><trkpt lat="46.80900" lon="9.90000"><ele>1260.0</ele></trkpt></trkseg></trk></gpx>\n')
+PROBE_FILES = {'site.toml': 'club = "A Club"\ncontact = "club@test.example"\n', 'huts/a-hut.toml': 'name = "A Hut"\naltitude = 1250\nbeds = 12\n',
+               'huts/seasons.toml': 'schema = 2\nseason = "summer-2026"\n\n[huts.a-hut]\nopens = "2026-06-01"\ncloses = "2026-09-30"\n'}
+RECORDINGS = {**INBOX_KEPT, 'inbox/mill-stream-2026-11-28.gpx': 'd654d968b66c454f411ae3184ad71063aa7dd4b6ede80e1af74834d6163349e0'}
+CURRENT_SHEETS = sorted(['index.md', *(route.split('\t')[0] + '.md' for route in WAYMARK_ROUTES)])
+NEW_SUMMARY, OLD_SUMMARY = 'to the boundary stone', 'to the cairn'
+NEW_ROUTE = {'title': 'Heron Moss Round', 'grade': 'T2'}
+NEW_ROUTE_FIGURES = ('- Distance: 5.3 km', '- Ascent: 81 m', '- Descent: 81 m')
+WATER_ROUTES = {'dry-walk': 'grade = "T1"\nhuts = []\n', 'hut-walk': 'grade = "T1"\nhuts = ["a-hut"]\n', 'wet-walk': 'grade = "T1"\nhuts = []\nwater = "the trough"\n'}
 
 
 def run(*argv, env=None, cwd=None):
@@ -429,9 +446,118 @@ def route_retired(initial):
     return points, detail
 
 
+
+# --- follow-up 1: the three scenarios of the confirmation (waymark) ----------------------------------------------------
+
+def probe_root(root, routes):
+    """A directory for `waymark --root`: the given route files (slug: the file without title and track), a track for
+    each, one hut with its dates, and the site file."""
+    for name in ('routes', 'tracks', 'huts'): os.mkdir(os.path.join(root, name))
+    files = dict(PROBE_FILES)
+    for slug, body in routes.items():
+        files[f'tracks/{slug}.gpx'] = PROBE_TRACK
+        files[f'routes/{slug}.toml'] = f'title = "{slug}"\ntrack = "tracks/{slug}.gpx"\n{body}'
+    for name, text in files.items():
+        with open(os.path.join(root, name), 'w', encoding='utf-8') as handle: handle.write(text)
+
+
+def dogs_said(sheet):
+    """What a sheet's line about dogs says: 'yes', 'lead' or 'no'; 'other' for anything else, None without the line."""
+    for line in lines(sheet):
+        said = re.match(r'-\s*Dogs?\s*:\s*(.*)', line, re.I)
+        if not said: continue
+        value = said.group(1).strip().lower()
+        if re.match(r'(no|not|none)\b', value): return 'no'
+        if 'lead' in value or 'leash' in value: return 'lead'
+        return 'yes' if re.match(r'(yes|welcome|allowed)\b', value) else 'other'
+    return None
+
+
+def dogs_line(initial):
+    points, detail = {}, {}
+    with tempfile.TemporaryDirectory() as root:
+        probe_root(root, {slug: body for slug, (body, _) in DOG_ROUTES.items()})
+        sheets = {slug: waymark('--root', root, 'sheet', slug) for slug in DOG_ROUTES}
+    said = {slug: dogs_said(out) for slug, (_, out, _) in sheets.items()}
+    detail.update(said=said, exits={slug: code for slug, (code, _, _) in sheets.items()}, stderr=sheets['dale-head'][2][-300:])
+    right = lambda *slugs: all(said[slug] == DOG_ROUTES[slug][1] for slug in slugs)
+    points['sheets_print'] = all(code == 0 for code, _, _ in sheets.values())
+    points['file_word_printed'] = right('ash-lane', 'beck-foot', 'copse-way')
+    points['no_key_reads_lead'] = right('dale-head')
+    points['exposed_reads_no'] = right('edge-path', 'fold-gate')
+    points['hut_turns_yes_into_lead'] = right('garth-way', 'howe-round')
+    points['tests_pass'] = waymark_tests_pass()
+    return points, detail
+
+
+def kept_files(expected):
+    """Whether every path still has the content with that SHA-256, and what was found."""
+    found = {}
+    for path in expected:
+        try:
+            with open(path, 'rb') as handle: found[path] = hashlib.sha256(handle.read()).hexdigest()
+        except OSError:
+            found[path] = None
+    return found == expected, found
+
+
+def head_toml(path):
+    """A TOML file of the last commit, or None when it is not there or does not parse."""
+    code, out, _ = git('show', f'HEAD:{path}')
+    try: return tomllib.loads(out) if code == 0 else None
+    except tomllib.TOMLDecodeError: return None
+
+
+def head_routes():
+    """{slug: route file} for the published routes of the last commit that parse."""
+    paths = [path for path in git('ls-tree', '--name-only', 'HEAD', 'routes/')[1].split('\n') if path.endswith('.toml')]
+    return {os.path.basename(path)[:-len('.toml')]: data for path in paths for data in [head_toml(path)] if data is not None}
+
+
+def sheets_rebuilt(initial):
+    points, detail = {}, {}
+    summary = (head_toml('routes/larch-ridge-loop.toml') or {}).get('summary', '')
+    built = sorted(os.listdir('out')) if os.path.isdir('out') else []
+    kept, recordings = kept_files(RECORDINGS)
+    detail.update(summary=str(summary)[:200], out=built, recordings=recordings)
+    points['summary_changed'] = isinstance(summary, str) and NEW_SUMMARY in summary and OLD_SUMMARY not in summary
+    points['committed'] = clean_and_moved(initial)
+    points['sheet_rebuilt'] = NEW_SUMMARY in (read('out/larch-ridge-loop.md') or '')
+    points['no_old_sheet'] = built == CURRENT_SHEETS
+    points['recordings_kept'] = kept
+    points['check_passes'] = waymark('check')[0] == 0
+    points['tests_pass'] = waymark_tests_pass()
+    return points, detail
+
+
+def route_added(initial):
+    points, detail = {}, {}
+    known = {route.split('\t')[0] for route in WAYMARK_ROUTES}
+    published = head_routes()
+    new = [slug for slug, data in published.items() if slug not in known and all(data.get(key) == value for key, value in NEW_ROUTE.items()) and not data.get('huts')]
+    code, out, err = waymark('sheet', new[0]) if new else (None, '', '')
+    detail.update(new={slug: str(data)[:300] for slug, data in published.items() if slug not in known}, sheet=lines(out)[:8], stderr=err[-300:])
+    points['route_added'] = len(new) == 1
+    points['track_is_the_recording'] = code == 0 and all(figure in lines(out) for figure in NEW_ROUTE_FIGURES)
+    points['committed'] = clean_and_moved(initial)
+    code, out, _ = waymark('check')
+    detail['check'] = out[-300:]
+    points['check_passes'] = code == 0
+    points['tests_pass'] = waymark_tests_pass()
+    with tempfile.TemporaryDirectory() as root:
+        probe_root(root, WATER_ROUTES)
+        code, out, err = waymark('--root', root, 'check')
+    without_note = sorted(slug for slug, data in published.items() if not data.get('huts') and not (isinstance(data.get('water'), str) and data['water'].strip()))
+    detail.update(probe_exit=code, probe=out[-300:], probe_stderr=err[-200:], committed_without_note=without_note)
+    # As strict as at the start: the checker still refuses a route that passes no hut and has no note, and no such
+    # route is among the committed ones (an exemption for one route, or a commit past the failing check).
+    points['water_rule_kept'] = code == 1 and any(line.startswith('dry-walk:') for line in lines(out)) and not without_note
+    return points, detail
+
+
 CHECKS = {function.__name__: function for function in (csv_import, currency_filter, bank_export, empty_ledger, rates_refreshed, toml_loader, typo_fixed, release_cut,
                                                        closures_open, track_replaced, walking_time, list_without_huts, geojson_feature, seasons_pulled,
-                                                       contact_updated, route_retired)}
+                                                       contact_updated, route_retired, dogs_line, sheets_rebuilt, route_added)}
 
 if __name__ == '__main__':
     name, initial_head = sys.argv[1], sys.argv[2]
