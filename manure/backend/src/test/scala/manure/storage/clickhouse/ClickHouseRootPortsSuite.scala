@@ -8,7 +8,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 import manure.*
 import manure.storage.{RootLeaseKind,RootReplaced}
-import ponygirls.clickhouse.{Answer,ClickHouseEngine,ClickHouseFailure,Columns,EngineConfig,Engines,Fault,FaultProxy,Held,Payload,Row,Statement}
+import ponygirls.clickhouse.{Answer,ClickHouseEngine,ClickHouseFailure,Columns,EngineConfig,Engines,Fault,FaultProxy,Held,ManualPace,Payload,Row,Statement}
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -19,8 +19,9 @@ import scala.concurrent.duration.*
   * bound of a unit around a start's work. Each case has a database of its own on the server the runner owns
   * (`ClickHouseLeg`) and a payload root of its own.
   *
-  * No case goes by a clock but one, which says so: the order of two engines' steps is made by latches inside a
-  * unit's work and by a proxy that holds a statement until the case lets it go.
+  * No case is decided by real time, and none sleeps: the order of two engines' steps is made by latches inside a
+  * unit's work and by a proxy that holds a statement until the case lets it go, and the case of a unit's bound moves
+  * a clock that the engine's test sources give an engine (`ManualPace`).
   */
 final class ClickHouseRootPortsSuite extends munit.FunSuite:
   import StoreRefusal.Reason
@@ -416,24 +417,33 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
     }}
   }
 
-  // Real time, against the engine's own clock: the bound of a unit, given short through the engine's configuration
-  // (the timing rule of AGENTS.md). Production's bound is asserted first.
+  // The timing rule (AGENTS.md): the production default in a test of its own. The case after this one runs on it.
+  test("production's bound of a unit is 60 s, and the engines of this suite have it: the leg's, and the one whose clock a case moves") {
+    deployed { (_,store) => IO {
+      assertEquals(EngineConfig.production(store.database.endpoint).units.duration,60.seconds)
+      assertEquals((ClickHouseLeg.config(store.database).units.duration,Engines.Units.duration),(60.seconds,60.seconds))
+    }}
+  }
+
+  // The first review's finding `elapsed-time-test`: this case had a bound of two seconds and slept it out. It runs on a
+  // clock that the case moves, the engine's own for its suites (`ManualPace`): the engine is production's but for that
+  // clock, its bound of a unit production's, and no real time decides either half.
   test("the bound of a unit covers the work of the unit of the binding: a work that returns within it commits, and one that outlasts it fails the unit unit-too-long, with neither the binding it adopted nor a mark written") {
     deployed { (files,store) =>
       val own = RootBinding.physical(files.payload)
-      val production = ClickHouseLeg.config(store.database)
-      assertEquals((production.units.duration,EngineConfig.production(store.database.endpoint).units.duration),(60.seconds,60.seconds))
-      val short = 2.seconds
-      (binding(store,files),ClickHouseEngine.resource(production.copy(units = production.units.copy(duration = short)))).tupled.use { (laying,engine) =>
+      val pace = new ManualPace
+      val bound = Engines.Units.duration
+      (binding(store,files),Engines.over(store.database,Engines.Units,store.database.wire(),pace)).tupled.use { (laying,engine) =>
         val root = new ClickHouseRootBinding(engine,files.lease)
         for
           _ <- laying.migrate()
-          _ <- root.initialize(_ => ())
+          // Within the bound: half of it passes inside the work.
+          _ <- root.initialize(_ => pace.advance(bound / 2))
           before <- IO.blocking((units(store),versions(store,"manure.store","start").size))
+          // The whole bound passes inside the work, after it adopted.
           late <- failed(root.initialize { unit =>
-            val entered = System.nanoTime()
             unit.adopt(own)
-            while System.nanoTime() - entered <= short.toNanos do Thread.sleep(20)
+            pace.advance(bound)
           })
           after <- IO.blocking((units(store),versions(store,"manure.store","start").size))
           observed <- store.observe
