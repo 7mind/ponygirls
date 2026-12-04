@@ -918,21 +918,39 @@ hold `ClickHouse` (sbt configuration `ClickHouseSuites`) against ClickHouse serv
 The lane runs in groups, as the PostgreSQL lane does: one run of the fixture, so one server, and one forked test JVM a
 group; the suites of a group run one after the other on its server, the groups side by side
 (`CHRONICLE_CLICKHOUSE_TEST_GROUPS`: by default as many groups as processors and at most 6; `1` is the serial lane).
-One group runs while no other does, after the others have ended: that of `ClaimOrderLargeClickHouseTest`
-(`chronicleClickHouseSerialSuites` in `build.sbt`), whose case "T11 (25 Nov restart), flag off" makes 700 claims
-that, until the owner's decision Q387, had to be made within the 300 s of the leases they gave; since Q387 the case
-gives its own bound on this leg (20 minutes) as the lease, and the suite keeps the group until it has been measured
-beside the others without that race. The servers of the groups that have ended stay,
-idle, beside it: by the lane's own samples the six servers together use 2.2 to 2.4 processors and 2.7 to 3.3 GiB
+One group runs while no other does, before the others or after them as sbt orders its tasks (after them in ten earlier
+runs, before them in one of slice H14-4): that of `ClaimOrderLargeClickHouseTest` (`chronicleClickHouseSerialSuites`
+in `build.sbt`). Measured with that suite beside the five other groups instead (slice H14-4: three lanes at
+a14946bf4, each passed), its case "T5: a Running incremental job whose lease ended …" took 152, 146 and 184 s of
+its bound of 300 s, half of the bound or more in two of the three, where it takes 89 to 139 s in the exclusive group
+(eleven runs). Those three lanes are judged against the bounds of this tree: "T5 worker run" took 148, 178 and 164 s
+in them, half or more of the 300 s it had when measured in two of the three and under half of the 600 s that this
+slice declares for it on the leg; the three other cases stayed under half of their bounds, which did not change. The
+suite took 858 to 936 s against 607 to 786 s. So the group stays. The race that it was made for is gone: the 700
+claims of "T11 (25 Nov restart),
+flag off" had to be made within the 300 s of the leases they gave, and since the owner's decision Q387 that case
+gives its own bound on this leg (20 minutes) as the lease. The waits of "T5 worker run" for its worker, two minutes
+each in the case, are that case's bound on this leg (10 minutes) since slice H14-4: they took 56 to 67 s and 84 to
+108 s beside the other groups, 46 and 81 s in the exclusive group. The servers of the groups that have ended stay,
+idle, beside it (where the group runs first, the five others are fresh and as idle): by the lane's own samples the
+six servers together use 2.2 to 2.4 processors and 2.7 to 3.3 GiB
 then, of which that suite's server takes about 1.4 processors and 0.5 to 1.1 GiB (what it takes in the serial lane),
 so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that nothing uses: 0.2 processor and
 285 MiB). Measured on the 46 suites at a host of 128 processors: 25 to 28 minutes in 6 groups (1,529 s at a
 1-minute load of 17 to 55 and 1,653 s at 22 to 222: the five groups side by side 751 to 870 s, then that suite alone
-763 to 772 s), against 48 minutes serially (2,890 s at a load of 21 to 354). Every run of the fixture lasts as long
+763 to 772 s), against 48 minutes serially (2,890 s at a load of 21 to 354); with that suite beside the other groups
+16 to 19 minutes (986, 1,074 and 1,132 s at loads of 23 to 56, 20 to 84 and 41 to 109), where a lane with the group
+took 27 minutes in the same hours (1,603 s at 21 to 102). Every run of the fixture lasts as long
 as the lane, so the fixture's bound of an hour on a command bounds the lane, as it did the serial one. Every server
 is removed when the lane ends, whatever ends it: the suites, a server or sbt that does not start, a signal to the
-script (SIGTERM, SIGINT, SIGHUP, SIGQUIT), the fixture's bound. No run of the fixture is signalled while it creates
-its server, so a lane that is told to end while servers start ends when each start has succeeded or failed. A second
+script (SIGTERM, SIGINT, SIGHUP, SIGQUIT), the fixture's bound. A signal that the script inherited as ignored ends
+nothing: a shell without job control starts a background command with SIGINT and SIGQUIT ignored, and a caller that
+starts the lane so ends it with SIGTERM, or restores the signal's default action before it starts bash. No run of
+the fixture is signalled while it creates its server, and the script waits for every run, which ends only after its
+cleanup: a lane that is told to end while servers start ends when each start has succeeded or failed and each
+cleanup has ended, and neither the fixture's 120 s for a server to answer nor, with `--docker`, its 300 s for each
+docker command is a deadline for that. With `--docker`, a docker command of the cleanup that fails or runs out of
+its time can leave a container, also one whose creation the fixture recorded. A second
 run of the lane in the same worktree is refused while an earlier one can still write the reports (the script's head
 says how, and what it cannot guarantee).
 
@@ -1011,10 +1029,11 @@ A case of a publication's last phase (a fault of its search entries, the resume 
 publication between its last part and its switch by such a fault, and the case of a claim that is no longer current,
 whose second half stops a publication so and which waits for accounts as well) is a case of the stores whose
 publications have that phase (`StoreAdapter.lastPhase`); this store has none, and holds what the two cases of a stop
-hold by a stop at the switch (`ClickHousePublicationTest`). A case's bound on this leg is 5 minutes; three cases have
+hold by a stop at the switch (`ClickHousePublicationTest`). A case's bound on this leg is 5 minutes; five cases have
 a declared bound of their own there, each stated beside it with its measurement (owner decision Q328): the two cases
-of the restart's queue of `ClaimOrderLargeContract`, 20 and 15 minutes, and the case of
-`ClaimOrderLargeContinuationContract`, 15.
+of the restart's queue of `ClaimOrderLargeContract`, 20 and 15 minutes, its case "T5 worker run", 10, the case of
+`ClaimOrderLargeContinuationContract`, 15, and the case of `PublicationContract` of a repeat after a failed part of
+the passages, 15.
 
 `StoreFailureHttpContract` has no leg here: its routes are built on PostgreSQL's `Auth` (until the credential
 store, A5), and six of its seven routes are the uploads' and the collectors' (A6, A4a); what the route's repeat does

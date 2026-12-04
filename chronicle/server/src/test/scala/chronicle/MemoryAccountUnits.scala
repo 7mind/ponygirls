@@ -25,8 +25,10 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   *
   * An activation that is refused for an id or a login that a row holds ends its unit, whether or not the work
   * catches the refusal, as the failed statement behind it ends PostgreSQL's transaction: a later use of the unit's
-  * view by that work is refused ([[MemoryAccountUnits.ended]]), the unit's call answers what the work returned or
-  * throws what it threw, and nothing of the unit is kept.
+  * view by that work is refused ([[MemoryAccountUnits.ended]]), nothing of the unit is kept, and the unit's call
+  * throws: what the work threw, or, when the work caught the refusal and returned, the store's failure
+  * ([[MemoryAccountUnits.unkept]]), of the class of PostgreSQL's for a unit that the server has marked failed (the
+  * owner's decision Q397).
   *
   * No unit inside a unit, which the port does not offer ([[AccountUnits]], ''No unit inside a unit''). A unit that
   * the work of an open unit begins is refused ([[MemoryAccountUnits.nested]]), whichever the two are: a unit that
@@ -103,9 +105,9 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   def write[A](work: AccountUnit => A): A = alone {
     val before=archive.kept()
     val unit=new Writing
-    // Work that returns after an activation of it was refused: its answer is the unit's, and nothing of it is kept.
-    try rows.unit { val answer=work(unit); if(unit.refused) throw new Unkept(answer) else answer } catch {
-      case unkept: Unkept => before(); unkept.answer.asInstanceOf[A]
+    // Work that returns after an activation of it was refused: its answer is nobody's, the unit's call raises the
+    // store's failure, and nothing of the unit is kept.
+    try rows.unit { val answer=work(unit); if(unit.refused) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(unkept)) else answer } catch {
       case failure: Throwable => before(); throw failure
     } finally unit.end()
   }
@@ -148,9 +150,9 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   def activeImperative(): Int = alone(rows.reads(ChronicleAccounts.rules).activeImperativeUsers())
 }
 object MemoryAccountUnits {
-  /** What the work of a unit returned whose activation was refused: carried out of the library's rows' unit, which
-    * undoes them for it as for any failure, and never thrown to a caller. */
-  private final class Unkept(val answer: Any) extends RuntimeException("an account unit that a refused activation ended",null,false,false)
+  /** The store's failure of a unit whose work returned after an activation of it was refused: what the unit's call
+    * raises, a [[StorageFailure]] of the class [[StorageFailureClass.Fault]] with this text. */
+  val unkept = "the in-memory archive's account unit was ended by a refused activation: nothing of it is kept"
   /** The refusal of a use of a unit's view once the unit has ended. */
   val ended = "the in-memory archive's account unit has ended: a view of it is usable until its unit ends"
   /** The refusal of a unit that the work of an open unit begins. */
