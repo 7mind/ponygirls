@@ -154,9 +154,10 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
   other second control of a name, and a control of another kind than its name's first, takes no part: it is
   disabled and says so.
 - **Different values.** The options of one select, and the radios or checkboxes of one name, have different
-  values, and a select that readers may leave unanswered has no option with an empty value. For a document that
-  breaks this the form's behaviour is not specified beyond the rules that keep an upload inert (below): to the form
-  a select is its value, and controls of one value are one choice.
+  values. For a document that breaks this, which of them shows a choice and whether the form takes it as changed
+  is not specified; the rules that keep an upload inert (below) hold all the same.
+- To the form a select is its value: a select without a selection and one whose selected option has the empty
+  value are the same (`""`).
 - A stored value that a control cannot show is not overwritten unless the reader chooses: a value that is no option
   of a select leaves it as declared, a value that is no `value` of the radios leaves them unchosen, and of a stored
   array a select of several options and checkboxes show the values they offer. A text field shows a stored value

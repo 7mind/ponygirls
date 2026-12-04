@@ -41,10 +41,12 @@ its rationale. What was built differs from it in these points:
      state still says "1 unsaved change" and Save sends nothing.
   What these have in common: the browser groups radios by exact name and form and changes them without
   events, while the binding groups controls by key, on a page whose own code keeps changing its DOM.
-  Whether to pursue it, and for which pages, is the owner's decision (asked in the inbox).
-- In a Markdown form, duplicate values (options of one select, radios or checkboxes of one name) and a
-  select with an empty-valued option that readers may leave unanswered are outside what the form
-  specifies; the form sets `disabled` of its controls itself.
+  Whether to pursue it, and for which pages, is the owner's decision (Q415).
+- In a Markdown form, duplicate values (options of one select, radios or checkboxes of one name) are
+  outside what the form specifies; a select without a selection and one on its empty-valued option are
+  the same to the form; the form sets `disabled` of its controls itself. These three answer the last
+  findings of the review in the Markdown form by narrowing what is claimed, and were not read again by
+  the reviewer, as the removal of the page binding was not.
 
 The assistant's own choices listed in Q410 (the words, who may write, the limits, the Markdown syntax,
 what is not in this version) were built as listed; the owner's answer chose the variant and struck none.
