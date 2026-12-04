@@ -7,7 +7,7 @@
  *   node replay.mjs calibrate TRACE_DIR CALIBRATION.json
  *   PI_SDK_ROOT=... node replay.mjs verify ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json
  *   PI_SDK_ROOT=... node replay.mjs sim ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json [POLICIES|all] [SCALES]
- *   node replay.mjs report SIM_DIR VERIFY_DIR CALIBRATION.json
+ *   node replay.mjs report SIM_DIR VERIFY_DIR CALIBRATION.json TRACE_DIR
  * ARCHIVE_TS is ponygirls-context-archive/src/archive.ts; its planner runs unchanged, only its policy object varies.
  * Reads session files, writes numbers, entry ids and model names; never message text. No model, no network.
  */
@@ -418,9 +418,14 @@ export function kappaOf(traces) {
 // ---------------------------------------------------------------------------------------------------------------
 // Pass 2: the same stream under a policy. Each policy has its own branch; the real archive's entries exist in none.
 const USAGE_FLOOR = 0.9, SUMMARY_FALLBACK_CHARS = 100000;
+/**
+ * The least a provider is taken to count for a context whose character estimate is `held`: 0.9 of it, or the share the
+ * session's own figure for this request has of the session's own context where that is lower.
+ */
+export const usageFloor = (real, held) => Math.min(USAGE_FLOOR, real.usage / real.sum) * held;
 const newMetrics = () => ({ requests: 0, boundaries: 0, plannerCalls: 0, batches: 0, entries: 0, release: 0, releases: [], capBound: 0, reread: 0, prefixKept: 0, thinkingDropped: 0, thinkingProduced: 0, thinkingAlive: 0,
   compactions: { synced: 0, later: 0, overflow: 0, other: 0 }, skipped: 0, refused: 0, cuts: 0, sameCut: 0, summarized: 0, afterCompaction: 0, deferrals: [],
-  contextTokens: 0, floorHits: 0, maxOfWindow: 0, above95: 0, byWindow: {} });
+  contextTokens: 0, floorHits: 0, maxOfWindow: 0, above95: 0, aboveLevelStretch: { overflow: 0, above95: 0, later: 0 }, byWindow: {} });
 
 /** What these drafts release, and how much of the context stands before the first entry they change. */
 function batchOf(sdk, world, drafts) {
@@ -479,6 +484,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
       firstKeptEntryId: prepared.firstKeptEntryId, tokensBefore: world.piEstimate().tokens, ...(system ? { systemMessage: system } : {}) });
     observe(run.policy.name, { type: 'compaction', turn: request, how });
     metrics.compactions[how]++; metrics.summarized += before; metrics.afterCompaction += world.measure().sum;
+    if (part.threshold - part.configured > CHECK_TOLERANCE && (how === 'overflow' || how === 'later')) metrics.aboveLevelStretch[how]++;
     const slot = metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 };
     slot[how]++;
     for (const since of run.pending) metrics.deferrals.push(request - since);
@@ -537,14 +543,14 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
           let usage = counted();
           // A request beyond the window is refused by the provider; Pi compacts and repeats it.
           if (usage > part.window && compact(run, 'overflow', run.template ?? templateFrom(i), part)) usage = counted();
-          const floor = USAGE_FLOOR * (world.measure().sum + sdk.estimate(entry.message)), floored = usage < floor;
+          const floor = usageFloor(real, world.measure().sum + sdk.estimate(entry.message)), floored = usage < floor;
           if (floored) { usage = floor; metrics.floorHits++; }
           usage = Math.max(1, Math.round(usage));
           message = { ...entry.message, usage: { ...entry.message.usage, input: usage, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: usage } };
           observe(run.policy.name, { type: 'usage', usage, floored, sum: world.measure().sum + sdk.estimate(entry.message) });
           metrics.requests++; metrics.contextTokens += usage; metrics.maxOfWindow = Math.max(metrics.maxOfWindow, usage / part.window);
           metrics.thinkingAlive += k.theta * run.alive.batch; metrics.thinkingProduced += produced;
-          if (usage > 0.95 * part.window) metrics.above95++;
+          if (usage > 0.95 * part.window) { metrics.above95++; if (part.threshold - part.configured > CHECK_TOLERANCE) metrics.aboveLevelStretch.above95++; }
         }
         world.append({ ...entry, message });
         run.alive.batch += produced; run.alive.compaction += produced;
@@ -560,7 +566,7 @@ export function simulate(sdk, path, traceData, regimes, kappa, policies, scale =
   }
   return runs.map((run) => {
     const releases = run.metrics.releases.sort((x, y) => x - y), deferrals = run.metrics.deferrals;
-    return { policy: run.policy.name, ...run.metrics, releases: undefined, deferrals: undefined, pendingAtEnd: run.pending.length,
+    return { policy: run.policy.name, ...run.metrics, releases, deferrals: undefined, pendingAtEnd: run.pending.length,
       releaseMedian: releases.length ? releases[Math.floor(releases.length / 2)] : 0, deferred: deferrals.length, deferralRequests: deferrals.reduce((n, d) => n + d, 0) };
   });
 }
@@ -816,9 +822,101 @@ async function selftest([archiveArg]) {
   }
   const read = kappaOf([synthetic]).models['openai-codex/gpt-fixture'];
   assert.ok(Math.abs(read.growth - 2) < 1e-3 && Math.abs(read.release[3] - 2) < 1e-3 && Math.abs(read.theta - 0.6) < 1e-3 && Math.abs(read.fit.releasedResults - 2) < 1e-3 && Math.abs(read.fit.arrived.thinking - 3) < 1e-3, JSON.stringify(read));
+  // The floor: 0.9 of what the branch holds, unless the session's own figure for the request is a smaller share of the session's context.
+  assert.equal(usageFloor({ usage: 150000, sum: 100000 }, 80000), 72000);
+  assert.equal(usageFloor({ usage: 80000, sum: 100000 }, 100000), 80000);
+  assert.equal(usageFloor({ usage: 80000, sum: 100000 }, 50000), 40000);
   cases.push('limits from a trace (window by the lowest trigger and by the compaction, a window that grew inside a run, a level Pi tolerated, a compaction below its level) and factors from pairs of requests');
   console.log(`selftest: ${cases.length} cases passed (Pi SDK ${sdk.sdkVersion}); scripted: ${totals.runs} policy runs, ${totals.batches} batches (${totals.capBound} at the cap), ${totals.compactions} compactions: `
     + `${totals.later} at another request than the session's, ${totals.skipped} of the session's not needed, ${totals.overflow} by overflow, ${totals.exogenous} given\n- ${cases.join('\n- ')}`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The report: the checks on the real sessions, the grid, and the protocol's decision rule.
+const ACTIVE_WINDOWS = ['500000', '872000', '1000000'];
+function report([simDir, verifyDir, calibrationFile, traceDir]) {
+  const fmt = (n) => Math.round(n).toLocaleString('en-US'), pct = (x) => `${(100 * x).toFixed(1)}%`, signed = (x) => `${x >= 0 ? '+' : ''}${(100 * x).toFixed(1)}%`;
+  const lines = [], table = (head, rows) => { lines.push(`| ${head.join(' | ')} |`, `|${head.map((_, i) => i === 0 ? '---' : '---:').join('|')}|`, ...rows.map((row) => `| ${row.join(' | ')} |`), ''); };
+  const calibration = readJson(calibrationFile), traces = readdirSync(traceDir).filter((name) => name.endsWith('.json')).map((name) => readJson(join(traceDir, name)));
+  const add = (into, from) => { for (const [key, value] of Object.entries(from)) { if (typeof value === 'number') into[key] = (into[key] ?? 0) + value; else if (value && typeof value === 'object') add(into[key] ??= {}, value); } return into; };
+
+  // 1. The real sessions.
+  const real = { requests: 0, batches: 0, entries: 0, release: 0, threshold: 0, other: 0, byWindow: {} };
+  for (const traceData of traces) {
+    real.requests += traceData.assistants.filter((a) => a.valid).length;
+    for (const turn of traceData.turns) if (turn.batch > 0) { real.batches++; real.entries += turn.batch; real.release += turn.saving[0] + turn.saving[1]; }
+    for (const compaction of calibration.regimes[traceData.file].compactions) { real[compaction.kind]++; const slot = real.byWindow[compaction.window] ??= { threshold: 0, other: 0 }; slot[compaction.kind]++; }
+  }
+  const checked = readdirSync(verifyDir).filter((name) => name.endsWith('.json')).reduce((into, name) => add(into, readJson(join(verifyDir, name)).counts), {});
+  lines.push(`Sessions: ${traces.length}; requests with a usage figure: ${fmt(real.requests)}; archive batches: ${fmt(real.batches)} (${fmt(real.entries)} entries, ${fmt(real.release)} estimated tokens released); compactions: ${real.threshold + real.other} (${real.other} not the threshold's).`, '',
+    '### The real stream, teacher-forced', '',
+    `- Completed turns: ${fmt(checked.boundaries)}; before the session's first batch: ${fmt(checked.inactive)}. Of the rest the shipped planner with the inferred window did what the session did at ${fmt(checked.bothNone + checked.sameBatch)} of ${fmt(checked.bothNone + checked.sameBatch + checked.otherBatch + checked.missedBatch + checked.extraBatch)}.`,
+    `- Real batches reproduced entry for entry: ${fmt(checked.sameBatch)} of ${fmt(checked.sameBatch + checked.otherBatch + checked.extraBatch)}; another batch than the session's: ${checked.otherBatch}; a batch where the session had none: ${checked.missedBatch}; none where the session had one: ${checked.extraBatch}.`,
+    `- Compactions: ${checked.compactions}. Pi's estimate before it equals the recorded \`tokensBefore\` at ${checked.sameEstimate}; Pi's preparation cuts where the session cut at ${checked.sameCut} of ${checked.cuts}.`,
+    `- Requests before which Pi's estimate was above the compaction level without a compaction: ${checked.lateSmall} by at most ${fmt(CHECK_TOLERANCE)} tokens, ${checked.lateLarge} by more, of ${fmt(checked.requests)}.`, '');
+
+  // 2. The grid.
+  const cells = new Map();
+  for (const policy of POLICIES) {
+    const dir = join(simDir, policy.name.replace('/', '-'));
+    let files = [];
+    try { files = readdirSync(dir).filter((name) => name.endsWith('.json')); } catch { continue; }
+    const total = { sessions: files.length, perSession: new Map() };
+    total.releases = [];
+    for (const name of files) { const [run] = readJson(join(dir, name)).runs; add(total, { ...run, policy: undefined, maxOfWindow: undefined, releaseMedian: undefined, releases: undefined }); total.maxOfWindow = Math.max(total.maxOfWindow ?? 0, run.maxOfWindow);
+      if (run.releases) total.releases.push(...run.releases);
+      total.perSession.set(name, run.compactions.synced + run.compactions.later + run.compactions.overflow + run.compactions.other); }
+    cells.set(policy.name, total);
+  }
+  const shipped = cells.get(POLICIES[0].name);
+  const all = (cell) => cell.compactions.synced + cell.compactions.later + cell.compactions.overflow + cell.compactions.other;
+  const active = (cell, key) => ACTIVE_WINDOWS.reduce((n, window) => n + (cell.byWindow[window]?.[key] ?? 0), 0);
+  const activeAll = (cell) => ['synced', 'later', 'overflow', 'other'].reduce((n, key) => n + active(cell, key), 0);
+  const reread = (cell) => cell.reread + cell.summarized + cell.afterCompaction;
+  lines.push('### The shipped cell, free-running, against the sessions', '');
+  table(['', 'Sessions', 'Replay of 4,096 / 16', 'Difference'], [
+    ['Batches', fmt(real.batches), fmt(shipped.batches), signed(shipped.batches / real.batches - 1)],
+    ['Entries archived', fmt(real.entries), fmt(shipped.entries), signed(shipped.entries / real.entries - 1)],
+    ['Estimated tokens released', fmt(real.release), fmt(shipped.release), signed(shipped.release / real.release - 1)],
+    ['Compactions', String(real.threshold + real.other), String(all(shipped)), signed(all(shipped) / (real.threshold + real.other) - 1)],
+    ['of them where the session compacted', String(real.threshold + real.other), `${shipped.compactions.synced + shipped.compactions.other} (cut at the same entry: ${shipped.sameCut})`, ''],
+    ['at another request / by overflow / the session\'s not needed', '', `${shipped.compactions.later} / ${shipped.compactions.overflow} / ${shipped.skipped}`, ''],
+  ]);
+  lines.push(`Sessions per cell: ${[...cells.values()].map((cell) => cell.sessions).join(', ')}. Compactions that could not be prepared: ${[...cells.values()].map((cell) => cell.refused).join(', ')}.`, '', '### The grid: batches', '');
+  const middle = (values) => values.length === 0 ? '' : fmt([...values].sort((x, y) => x - y)[Math.floor(values.length / 2)]);
+  table(['Minimum / cap', 'Batches', 'vs shipped', 'Entries per batch', 'Released per batch', 'median', 'At the cap', 'Released in all', 'vs shipped', 'Re-read after batches', 'per batch', 'vs shipped'], [...cells].map(([name, cell]) => [name.replace('/', ' / '), fmt(cell.batches), signed(cell.batches / shipped.batches - 1),
+    (cell.entries / cell.batches).toFixed(1), fmt(cell.release / cell.batches), middle(cell.releases), pct(cell.capBound / cell.batches), fmt(cell.release), signed(cell.release / shipped.release - 1), fmt(cell.reread), fmt(cell.reread / cell.batches), signed(cell.reread / shipped.reread - 1)]));
+  lines.push('### The grid: compactions (sessions\' windows of 500,000 and more; with a 272,000 window the archive never fires)', '');
+  table(['Minimum / cap', 'Compactions', 'vs shipped', 'Where the session compacted', 'Not needed there', 'At another request', 'By overflow', 'Given', 'Not needed and never made up', 'Requests a deferred one waited'], [...cells].map(([name, cell]) => [name.replace('/', ' / '), String(activeAll(cell)), signed(activeAll(cell) / activeAll(shipped) - 1),
+    String(active(cell, 'synced')), String(active(cell, 'skipped')), String(active(cell, 'later')), String(active(cell, 'overflow')), String(active(cell, 'other')), String(cell.pendingAtEnd), cell.deferred ? fmt(cell.deferralRequests / cell.deferred) : '']));
+  lines.push('### The grid: what it costs and what it risks', '');
+  table(['Minimum / cap', 'Re-read in all', 'vs shipped', 'of it after batches', 'summarized', 'left after compaction', 'Thinking batches took out', 'Live thinking per request', 'Context per request', 'Requests above 95%', 'Highest', 'Floor applied'], [...cells].map(([name, cell]) => [name.replace('/', ' / '), fmt(reread(cell)), signed(reread(cell) / reread(shipped) - 1),
+    fmt(cell.reread), fmt(cell.summarized), fmt(cell.afterCompaction), fmt(cell.thinkingDropped), fmt(cell.thinkingAlive / cell.requests), fmt(cell.contextTokens / cell.requests), String(cell.above95), pct(cell.maxOfWindow), String(cell.floorHits)]));
+  lines.push('### Where the risk lies: stretches in which the session itself ran more than 6,000 tokens above its compaction level, and the rest', '');
+  table(['Minimum / cap', 'Overflow in such stretches', 'elsewhere', 'Requests above 95% in such stretches', 'elsewhere', 'Compactions at another request in such stretches'], [...cells].map(([name, cell]) => { const inside = cell.aboveLevelStretch ?? { overflow: 0, above95: 0, later: 0 };
+    return [name.replace('/', ' / '), String(inside.overflow), String(cell.compactions.overflow - inside.overflow), String(inside.above95), String(cell.above95 - inside.above95), String(inside.later)]; }));
+  lines.push('### Compactions by window', '');
+  const windows = [...new Set([...cells.values()].flatMap((cell) => Object.keys(cell.byWindow)))].sort((x, y) => Number(x) - Number(y));
+  table(['Minimum / cap', ...windows.map((window) => `${fmt(Number(window))}`)], [['sessions (threshold + other)', ...windows.map((window) => { const slot = real.byWindow[window] ?? { threshold: 0, other: 0 }; return `${slot.threshold} + ${slot.other}`; })],
+    ...[...cells].map(([name, cell]) => [name.replace('/', ' / '), ...windows.map((window) => { const slot = cell.byWindow[window] ?? {}; return String((slot.synced ?? 0) + (slot.later ?? 0) + (slot.overflow ?? 0) + (slot.other ?? 0)); })])]);
+  lines.push('### Sessions with fewer, as many, more compactions than under the shipped cell', '');
+  table(['Minimum / cap', 'Fewer', 'As many', 'More'], [...cells].filter(([name]) => name !== POLICIES[0].name).map(([name, cell]) => { let fewer = 0, same = 0, more = 0;
+    for (const [file, count] of cell.perSession) { const base = shipped.perSession.get(file); if (count < base) fewer++; else if (count > base) more++; else same++; } return [name.replace('/', ' / '), String(fewer), String(same), String(more)]; }));
+
+  // 3. The decision rule of the protocol.
+  lines.push('### Decision rule', '');
+  const verdicts = [...cells].filter(([name]) => name !== POLICIES[0].name).map(([name, cell]) => {
+    const fails = [];
+    if (!(activeAll(cell) <= 0.9 * activeAll(shipped))) fails.push(`compactions ${signed(activeAll(cell) / activeAll(shipped) - 1)}, not 10% fewer`);
+    if (!(reread(cell) <= reread(shipped))) fails.push(`re-read ${signed(reread(cell) / reread(shipped) - 1)}`);
+    if (!(cell.batches <= shipped.batches)) fails.push(`batches ${signed(cell.batches / shipped.batches - 1)}`);
+    if (!(active(cell, 'overflow') <= active(shipped, 'overflow') && cell.above95 <= shipped.above95)) fails.push(`overflow ${active(cell, 'overflow')} against ${active(shipped, 'overflow')}, requests above 95% ${cell.above95} against ${shipped.above95}`);
+    return { name, cell, fails };
+  });
+  for (const { name, fails } of verdicts) lines.push(`- ${name.replace('/', ' / ')}: ${fails.length === 0 ? 'candidate' : `no (${fails.join('; ')})`}`);
+  const candidates = verdicts.filter((verdict) => verdict.fails.length === 0).sort((x, y) => activeAll(x.cell) - activeAll(y.cell) || x.cell.batches - y.cell.batches);
+  lines.push('', candidates.length > 0 ? `Recommended for a pilot by the rule: ${candidates[0].name.replace('/', ' / ')}.` : 'No cell is a candidate by the rule.', '');
+  console.log(lines.join('\n'));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -844,4 +942,5 @@ else if (mode === 'trace') {
     const scale = Object.fromEntries((scales ?? '').split(',').filter(Boolean).map((pair) => { const [name, value] = pair.split('='); return [name, Number(value)]; }));
     writeFileSync(outFile, JSON.stringify({ file: basename(sessionFile), scale, runs: simulate(sdk, path, traceData, regimes, calibration.kappa, policies, scale) }));
   }
-} else throw Error('Usage: replay.mjs selftest|trace|calibrate|verify|sim|report ... (see the header)');
+} else if (mode === 'report') report(rest);
+else throw Error('Usage: replay.mjs selftest|trace|calibrate|verify|sim|report ... (see the header)');
