@@ -1,9 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { api, AuthError } from "./api";
 import { UiIcon } from "./Masthead";
-import { completionEdit, completionRange } from "./query-edit";
+import { completionEdit, completionRange, NO_SUGGESTION, suggestionList } from "./query-edit";
 
-interface Completion { stamp: string; start: number; end: number; values: string[] }
+/** The suggestions last received: `state` numbers the state of the input they answer, `start` and `end` are its token. */
+interface Completion { state: number; start: number; end: number; values: string[] }
 const COMPLETION_DELAY_MS = 180;
 const COMPLETION_LIMIT = 20;
 
@@ -28,32 +29,41 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
   const [composing, setComposing] = useState(false);
   const [request, setRequest] = useState(0);
   const [completion, setCompletion] = useState<Completion | null>(null);
-  const [active, setActive] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [active, setActive] = useState(NO_SUGGESTION);
   const [error, setError] = useState("");
   const stamp = JSON.stringify([value, caret, focused, dismissed, composing, request]);
   const current = useRef(stamp);
-  current.current = stamp;
-  const values = completion?.stamp === stamp ? completion.values : [];
-  const expanded = focused && !dismissed && !composing && (values.length > 0 || loading || error !== "");
+  // Numbers the states of the input: suggestions, and a choice among them, belong to the state they were requested in.
+  // A text typed and deleted again is a new state.
+  const states = useRef(0);
+  if (current.current !== stamp) { current.current = stamp; states.current++; }
+  const state = states.current;
+  // Where suggestions are offered: a focused input, not dismissed or composing, with the caret in a completable token.
+  const range = focused && !dismissed && !composing ? completionRange(value, caret, caret) : null;
+  // The list does not go while the reader types: the suggestions of an earlier state stay until the answer for this one
+  // replaces them. Until then none of them is active, and none can be inserted.
+  const fresh = completion !== null && completion.state === state;
+  const values = completion === null ? [] : completion.values;
+  const chosen = fresh ? active : NO_SUGGESTION;
+  const expanded = range !== null && (values.length > 0 || error !== "");
 
   useEffect(() => {
     const token = ++serial.current;
     let ready = false, mounted = true;
-    setCompletion(null); setActive(0); setLoading(false); setError("");
-    const range = focused && !dismissed && !composing ? completionRange(value, caret, caret) : null;
+    setError("");
+    if (range === null) setCompletion(null);
     pump.current = () => {
       if (!mounted || !ready || busy.current || current.current !== stamp || range === null) return;
-      busy.current = true; ready = false; setLoading(true);
+      busy.current = true; ready = false;
       void api.complete(range.fragment, range.fragment.length).then((result) => {
-        if (mounted && serial.current === token && current.current === stamp)
-          setCompletion({ stamp, start: range.start, end: range.end, values: result.suggestions
-            .filter((suggestion) => completionEdit(value, range, suggestion) !== null).slice(0, COMPLETION_LIMIT) });
+        if (!mounted || serial.current !== token || current.current !== stamp) return;
+        const list = suggestionList(value, range, result.suggestions, COMPLETION_LIMIT);
+        setCompletion({ state, start: range.start, end: range.end, values: list.values }); setActive(list.preselected);
       }).catch((err: unknown) => {
         if (!mounted || serial.current !== token || current.current !== stamp) return;
         if (err instanceof AuthError) onAuthLost();
-        else setError("Query suggestions unavailable.");
-      }).finally(() => { busy.current = false; if (mounted && serial.current === token) setLoading(false); pump.current(); });
+        else { setCompletion(null); setError("Query suggestions unavailable."); }
+      }).finally(() => { busy.current = false; pump.current(); });
     };
     const timer = window.setTimeout(() => { ready = true; pump.current(); }, COMPLETION_DELAY_MS);
     return () => { mounted = false; window.clearTimeout(timer); };
@@ -67,9 +77,9 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
   }, [value]);
 
   useEffect(() => {
-    if (!expanded || list.current === null) return;
-    list.current.children.item(active)?.scrollIntoView({ block: "nearest" });
-  }, [active, expanded]);
+    if (!expanded || chosen === NO_SUGGESTION || list.current === null) return;
+    list.current.children.item(chosen)?.scrollIntoView({ block: "nearest" });
+  }, [chosen, expanded]);
 
   useEffect(() => {
     function focusSearch(event: globalThis.KeyboardEvent) {
@@ -93,14 +103,14 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
 
   function edit(next: string, position: number, continueHints: boolean) {
     pendingCaret.current = next === value ? null : position;
-    setCompletion(null); setDismissed(!continueHints); setActive(0);
+    setCompletion(null); setDismissed(!continueHints);
     onChange(next);
     input.current?.focus(); input.current?.setSelectionRange(position, position);
     setCaret(position);
   }
 
   function accept(suggestion: string) {
-    if (completion?.stamp !== stamp) return;
+    if (completion === null || !fresh) return;
     const next = completionEdit(value, completion, suggestion);
     if (next === null) return;
     edit(next.query, next.caret, suggestion.endsWith(":") || /^(AND|OR|NOT)$/i.test(suggestion));
@@ -120,18 +130,23 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
       event.preventDefault(); locate(event.currentTarget); setRequest((current) => current + 1);
     } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && values.length > 0 && expanded) {
       event.preventDefault();
-      setActive((current) => (current + (event.key === "ArrowDown" ? 1 : values.length - 1)) % values.length);
-    } else if (event.key === "Enter" && expanded && values.length > 0) {
-      event.preventDefault(); accept(values[active]!);
-    } else if (event.key === "Tab") setDismissed(true);
+      const down = event.key === "ArrowDown";
+      // From no suggestion, down enters the list at its top and up at its bottom.
+      if (fresh) setActive(chosen === NO_SUGGESTION ? (down ? 0 : values.length - 1) : (chosen + (down ? 1 : values.length - 1)) % values.length);
+    } else if (event.key === "Enter" && expanded && chosen !== NO_SUGGESTION) {
+      event.preventDefault(); accept(values[chosen]!);
+    } else if (event.key === "Enter" || event.key === "Tab") {
+      // Enter with no suggestion chosen is the form's: it applies the expression as typed. The suggestions close.
+      setDismissed(true);
+    }
   }
 
   return <div className="querybar">
     <UiIcon name="search" />
     <input id={`${id}-input`} ref={input} role="combobox" aria-label="Query" aria-autocomplete="list" aria-expanded={expanded}
-      aria-controls={expanded ? `${id}-options` : undefined} aria-activedescendant={expanded && values.length > 0 ? `${id}-option-${active}` : undefined}
+      aria-controls={expanded ? `${id}-options` : undefined} aria-activedescendant={expanded && chosen !== NO_SUGGESTION ? `${id}-option-${chosen}` : undefined}
       placeholder="Search text or type:todo" maxLength={4096} value={value} autoComplete="off" spellCheck={false}
-      onChange={(event) => { setCompletion(null); locate(event.currentTarget); onChange(event.currentTarget.value); }}
+      onChange={(event) => { locate(event.currentTarget); onChange(event.currentTarget.value); }}
       onFocus={(event) => { setFocused(true); locate(event.currentTarget); }} onClick={(event) => locate(event.currentTarget)}
       onSelect={(event) => { const element = event.currentTarget; setCaret(element.selectionStart === element.selectionEnd ? element.selectionStart ?? -1 : -1); }}
       onBlur={() => { setFocused(false); setDismissed(true); }} onKeyDown={keydown}
@@ -143,15 +158,14 @@ export function QueryInput({ value, draft, inputRef, onChange, onAuthLost, onCom
     {!draft && <span className="kbd hide-md" aria-hidden="true">Ctrl K</span>}
     {children}
     {expanded && <div className="query-suggest">
-      <ul ref={list} id={`${id}-options`} role="listbox" aria-label="Query suggestions">
+      <ul ref={list} id={`${id}-options`} role="listbox" aria-label="Query suggestions" aria-busy={completion !== null && !fresh}>
         {values.map((suggestion, index) => <li key={`${index}:${suggestion}`} id={`${id}-option-${index}`} role="option"
-          aria-selected={active === index} onMouseDown={(event) => event.preventDefault()}
-          onMouseMove={() => setActive(index)} onClick={() => accept(suggestion)}>{suggestion}</li>)}
+          aria-selected={chosen === index} onMouseDown={(event) => event.preventDefault()}
+          onMouseMove={() => { if (fresh) setActive(index); }} onClick={() => accept(suggestion)}>{suggestion}</li>)}
       </ul>
-      {loading && <p role="status">Loading suggestions…</p>}
       {error !== "" && <p role="status">{error}</p>}
       {values.length > 0 && <footer aria-hidden="true"><span><span className="kbd">↑</span> <span className="kbd">↓</span> select</span>
-        <span><span className="kbd">Enter</span> insert</span><span><span className="kbd">Tab</span> next field</span><span><span className="kbd">Esc</span> dismiss</span></footer>}
+        <span><span className="kbd">Enter</span> {chosen === NO_SUGGESTION ? "search" : "insert"}</span><span><span className="kbd">Tab</span> next field</span><span><span className="kbd">Esc</span> dismiss</span></footer>}
     </div>}
   </div>;
 }

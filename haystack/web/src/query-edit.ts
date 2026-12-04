@@ -140,3 +140,34 @@ export function completionEdit(query: string, range: { start: number; end: numbe
   const next = before + separator + after;
   return next.length <= MAX_QUERY ? { query: next, caret: before.length + separator.length } : null;
 }
+
+/** No entry of a suggestion list. */
+export const NO_SUGGESTION = -1;
+
+/** A suggestion as the reader would type it: a quoted value without its JSON quoting. */
+function unquoted(suggestion: string): string {
+  const quote = suggestion.indexOf(':"');
+  if (quote === -1) return suggestion;
+  let value: unknown;
+  try { value = JSON.parse(suggestion.slice(quote + 1)); } catch { return suggestion; }
+  return typeof value === "string" ? suggestion.slice(0, quote + 1) + value : suggestion;
+}
+
+/**
+ * What the completion popup lists for the token at `range`, and which entry Enter inserts when the reader has chosen
+ * none. Listed are the server's `suggestions` that can be inserted and would change the expression, at most `limit`.
+ * Preselected is the first one that continues the token as it is typed up to the caret (`range.fragment`); texts are
+ * compared without case. None is (NO_SUGGESTION) when nothing of the token is typed, when the token goes on after the
+ * caret (an insertion replaces the whole token), when no suggestion continues it (plain text, for which the record keys
+ * that contain it are offered), or when the token already is a suggested term that needs nothing after it (`type:todo`,
+ * not `type:`): Enter then applies the expression as typed.
+ */
+export function suggestionList(query: string, range: { start: number; end: number; fragment: string }, suggestions: readonly string[], limit: number): { values: string[]; preselected: number } {
+  const insertable = suggestions.filter((suggestion) => completionEdit(query, range, suggestion) !== null);
+  const values = insertable.filter((suggestion) => completionEdit(query, range, suggestion)!.query !== query).slice(0, limit);
+  const typed = range.fragment.toLowerCase(), token = query.slice(range.start, range.end).toLowerCase();
+  const isToken = (suggestion: string) => unquoted(suggestion).toLowerCase() === token;
+  if (typed === "" || typed !== token || insertable.some((suggestion) => isToken(suggestion) && !suggestion.endsWith(":"))) return { values, preselected: NO_SUGGESTION };
+  const continuing = values.findIndex((suggestion) => !isToken(suggestion) && unquoted(suggestion).toLowerCase().startsWith(typed));
+  return { values, preselected: continuing === -1 ? NO_SUGGESTION : continuing };
+}
