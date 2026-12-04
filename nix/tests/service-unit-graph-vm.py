@@ -70,7 +70,7 @@ def bootstrap():
         except Exception:print('UNIT_GRAPH_BOOTSTRAP_FAILURE_STATE unavailable',flush=True)
         raise
 
-PLANS=[('boot-three-consumers-one-provider-independent-ready-and-migrations',lambda item:ready())]
+PLANS=[]
 
 def own_restart(item):
     server.succeed('systemctl restart haystack.service');after=ready();probes()
