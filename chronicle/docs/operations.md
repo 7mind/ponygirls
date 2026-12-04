@@ -622,6 +622,12 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   (a start that cannot take it fails and leaves nothing). An earlier server that is still running afterwards answers
   every bearer request with a `503` or `500` `unavailable` (the view has none of the table's columns: it accepts no
   token and calls none invalid, so a collector retries), as it answers every browser request since migration 034.
+  A start states no isolation level for its transactions: where `default_transaction_isolation` is repeatable read
+  or serializable for the server, the database, the role or the connection, its first transaction reads the tokens
+  (and, at migration 034, the sessions) as they were at its first statement, before it holds their table, so that
+  what an earlier server committed in between would be carried as it was before (a token revoked then, as active)
+  or lost with the table (a token issued then), and the stop of the earlier release, not the migration's lock, is
+  then what the move rests on.
 - **The previous release cannot start on a moved database.** Its start fails in its migrate stage, at the column it
   adds to `ch_tokens` (migration 005), which is a view now, and leaves nothing: `chronicle failure stage=migrate
   code=jdbc-42809 error=JdbcFailure message="database-unavailable"` (42809: the object is of the wrong kind). This is
