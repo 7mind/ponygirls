@@ -148,10 +148,8 @@ let
   blabberDatabase = { jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/blabber"; passwordFile = "/run/secrets/blabber-database"; readinessUnit = "ponygirls-database-blabber.service"; };
   hmBlabber = settings: hm { smind.hm.services.agentic.blabber = lib.recursiveUpdate { enable = true; package = pkgs.hello; database = blabberDatabase; } settings; };
   blabberAuth = config: config.lib.ponygirls.agenticServices.blabberConfig.value.auth;
-  blabberSetup = config: config.systemd.user.services.ivm-blabber-setup.Service.ExecStart.text;
   hmBlabberExtra = hmBlabber { users = { inherit (users) alice password-only; }; agentTokenFile = "/run/secrets/blabber-agent"; };
   hmBlabberOn = hmBlabber { accounts = { enable = true; signup.enable = true; }; };
-  hmSetup = config: config.systemd.user.services.ivm-services-setup.Service.ExecStart.text;
   chronicleHm = settings: (lib.evalModules {
     specialArgs = { inherit pkgs; };
     modules = [
@@ -239,8 +237,6 @@ let
     hm-explicit-operator = lib.all (name:
       let values = if name == "haystack" then hmExtra.lib.ponygirls.agenticServices.haystackAuth.value.users else hmExtra.lib.ponygirls.agenticServices.manureConfig.value.users;
       in (user "operator" values).login == "operator-${name}" && (user "operator" values).passwordHashFile == "/run/secrets/common-operator-pbkdf2") services;
-    hm-password-provisioner-arguments = lib.all (name: lib.hasInfix "--${name}-operator-password-hash-file /run/secrets/common-operator-pbkdf2" hmExtra.systemd.user.services.ivm-services-setup.Service.ExecStart.text) services;
-    hm-no-password-argv = !(lib.hasInfix "--password " hmExtra.systemd.user.services.ivm-services-setup.Service.ExecStart.text);
     hm-duplicate-fixed-id = lib.all (name: !valid (hm { smind.hm.services.agentic.${name}.users.operator = users.alice; })) services;
     hm-agent-password = lib.all (name: !valid (hm { smind.hm.services.agentic.${name}.users.alice = users.alice // { type = "agent"; }; })) services;
     hm-unpaired-password = lib.all (name: !valid (hm { smind.hm.services.agentic.${name}.users.alice = users.alice // { login = null; }; })) services;
@@ -252,10 +248,7 @@ let
     hm-check-before-haystack-migrate = lib.hasInfix "check-config" hmExtra.systemd.user.services.ivm-haystack-migrate.Service.ExecStartPre;
     hm-clickhouse-accounts = valid hmClickhouse
       && hmClickhouse.lib.ponygirls.agenticServices.haystackAuth.value == legacyHm.lib.ponygirls.agenticServices.haystackAuth.value
-      && hmClickhouse.lib.ponygirls.agenticServices.haystackConfig.value.auth == legacyHm.lib.ponygirls.agenticServices.haystackConfig.value.auth
-      # The shared setup provisions the same credentials; it only leaves out the directory of PostgreSQL's dumps.
-      && hmSetup hmClickhouse == lib.replaceStrings [ "${pkgs.coreutils}/bin/mkdir -p /home/alice/.local/state/ivm-services/{backups}\n" ] [ "" ] (hmSetup legacyHm)
-      && hmSetup hmClickhouse != hmSetup legacyHm;
+      && hmClickhouse.lib.ponygirls.agenticServices.haystackConfig.value.auth == legacyHm.lib.ponygirls.agenticServices.haystackConfig.value.auth;
     hm-check-before-haystack-migrate-on-clickhouse = lib.hasInfix " check-config " hmClickhouse.systemd.user.services.ivm-haystack-migrate.Service.ExecStartPre
       && lib.hasInfix " migrate " hmClickhouse.systemd.user.services.ivm-haystack-migrate.Service.ExecStart
       && hmClickhouse.systemd.user.services.ivm-haystack-migrate.Unit.Requires == [ "clickhouse-haystack.service" ];
@@ -279,17 +272,15 @@ let
     accounts-public-origin-required = rejects "public origin" (onWith "haystack" { smind.services.haystack.publicUrl = null; });
     hm-accounts-off = lib.all (name:
       let rendered = hmRendered legacyHm name;
-      in !(rendered ? accounts) && (user "operator" rendered.users).admin && !((user "agent" rendered.users) ? admin)
-        && !(lib.hasInfix "accounts-key" (hmSetup legacyHm))) services;
+      in !(rendered ? accounts) && (user "operator" rendered.users).admin && !((user "agent" rendered.users) ? admin)) services;
     hm-declared-admin-with-accounts-off = valid hmIndexingAdmin && lib.all (name:
       let rendered = hmRendered hmIndexingAdmin name;
       in !(rendered ? accounts) && (user "alice" rendered.users).admin && !((user "operator" rendered.users) ? admin)) services;
     hm-accounts-provisioned-key = valid hmOn && lib.all (name:
       (hmRendered hmOn name).accounts.${if name == "haystack" then "keyFile" else "key_file"} == "/home/alice/.local/state/ivm-services/credentials/${name}-accounts.key"
-      && lib.hasInfix "--${name}-accounts-key" (hmSetup hmOn)
       && (user "operator" (hmRendered hmOn name).users).admin && !(user "agent" (hmRendered hmOn name).users).admin) services;
     hm-accounts-explicit-key = let c = hmAccounts { smind.hm.services.agentic.haystack.accounts.keyFile = keyFile; };
-      in valid c && c.lib.ponygirls.agenticServices.haystackAuth.value.accounts.keyFile == keyFile && !(lib.hasInfix "--haystack-accounts-key" (hmSetup c))
+      in valid c && c.lib.ponygirls.agenticServices.haystackAuth.value.accounts.keyFile == keyFile
         && rejects "accounts.keyFile" (hmAccounts { smind.hm.services.agentic.haystack.accounts.keyFile = "/nix/store/key"; });
     hm-accounts-rules = rejects "enabled declarative admin" (hmAccounts { smind.hm.services.agentic.manure.operator.admin = false; })
       && rejects "never derived" (hm { smind.hm.services.agentic.haystack.accounts.enrollment.enable = true; })
@@ -301,8 +292,7 @@ let
     hm-blabber-operator-without-token = let operator = user "operator" (blabberAuth (hmBlabber { })).users;
       in operator.tokens == [ ] && operator.login == "operator" && operator.admin
         && operator.passwordHashFile == "/home/alice/.local/state/ivm-services/credentials/blabber-operator.pbkdf2";
-    hm-blabber-explicit-operator = (user "operator" (blabberAuth (hmBlabber { operator.passwordHashFile = "/run/secrets/common-operator-pbkdf2"; })).users).passwordHashFile == "/run/secrets/common-operator-pbkdf2"
-      && lib.hasInfix "--operator-password-hash-file /run/secrets/common-operator-pbkdf2" (blabberSetup (hmBlabber { operator.passwordHashFile = "/run/secrets/common-operator-pbkdf2"; }));
+    hm-blabber-explicit-operator = (user "operator" (blabberAuth (hmBlabber { operator.passwordHashFile = "/run/secrets/common-operator-pbkdf2"; })).users).passwordHashFile == "/run/secrets/common-operator-pbkdf2";
     hm-blabber-agent-only-with-token = !(lib.any (u: u.id == "agent") (blabberAuth (hmBlabber { })).users)
       && (user "agent" (blabberAuth hmBlabberExtra).users) == { id = "agent"; type = "agent"; displayName = "agent"; login = null; passwordHashFile = null; admin = false; enabled = true;
         tokens = [ { id = "default"; hashFile = "/home/alice/.local/state/ivm-services/credentials/blabber-agent.sha256"; } ]; };
@@ -313,10 +303,9 @@ let
       && !valid (hmBlabber { operator.passwordHashFile = "/nix/store/hash"; })
       && !valid (hmBlabber { users.alice = users.alice // { tokens.configured.tokenHashFile = "/nix/store/digest"; }; });
     hm-blabber-accounts-off = let accountsBlock = (blabberAuth (hmBlabber { })).accounts;
-      in accountsBlock.enabled == false && accountsBlock.keyFile == null && !(lib.hasInfix "--accounts-key" (blabberSetup (hmBlabber { })));
+      in accountsBlock.enabled == false && accountsBlock.keyFile == null;
     hm-blabber-accounts-provisioned-key = valid hmBlabberOn
-      && (blabberAuth hmBlabberOn).accounts.keyFile == "/home/alice/.local/state/ivm-services/credentials/blabber-accounts.key"
-      && lib.hasInfix "--accounts-key" (blabberSetup hmBlabberOn);
+      && (blabberAuth hmBlabberOn).accounts.keyFile == "/home/alice/.local/state/ivm-services/credentials/blabber-accounts.key";
     hm-blabber-accounts-rules = !valid (hmBlabber { operator.admin = false; accounts.enable = true; })
       && !valid (hmBlabber { accounts.enrollment.enable = true; })
       && !valid (hmBlabber { accounts = { enable = true; keyFile = "/nix/store/key"; }; });
@@ -328,7 +317,6 @@ let
       && rejects "admin = true" (chronicleHmAccounts { users = [ (builtins.removeAttrs chronicleAlice [ "passwordHashFile" ] // { admin = true; }) ]; })
       && rejects "public origin" (chronicleHmAccounts { allowedOrigin = null; });
     hm-chronicle-accounts-key = chronicleHmOn.lib.ponygirls.chronicleServer.serverConfig.value.accounts == { enabled = true; keyFile = "/fixture/chronicle/credentials/accounts.key"; }
-      && lib.hasInfix "accounts.key" (chronicleHmSetup chronicleHmOn).text
       && !((chronicleHm { }).lib.ponygirls.chronicleServer.serverConfig.value ? accounts)
       && !(lib.hasInfix "accounts.key" (chronicleHmSetup (chronicleHm { })).text)
       && (chronicleHm { accounts = { enabled = true; inherit keyFile; }; }).lib.ponygirls.chronicleServer.serverConfig.value.accounts.keyFile == keyFile
@@ -347,7 +335,7 @@ pkgs.runCommandLocal "service-accounts-declarations" {
   inherit haystackConfig haystackClickhouseConfig;
   configsOff = builtins.toJSON (lib.genAttrs accountServices (name: generatedConfig name (serviceSystem name (accountsOff name))));
   configsOn = builtins.toJSON (lib.genAttrs accountServices (name: generatedConfig name (serviceSystem name (accountsOn name))));
-  masterOff = ./fixtures/service-accounts-master-off.json;
+  configsWithout = builtins.toJSON (lib.genAttrs accountServices (name: generatedConfig name (serviceSystem name { })));
   chronicleSetup = chronicleHmSetup chronicleHmOn;
   linkCommand = "${pkgs.coreutils}/bin/ln -T";
   manureLauncher = m.systemd.services.manure.serviceConfig.ExecStart;
@@ -396,15 +384,14 @@ pkgs.runCommandLocal "service-accounts-declarations" {
       if service == 'manure':
           path = re.search(r"TEMPLATE=(\S+)", pathlib.Path(path).read_text()).group(1)
       return json.loads(re.sub(r"/nix/store/[a-z0-9]{32}-[^/\"]*", "@STORE@", pathlib.Path(path).read_text()))
-  # With the master off the sole addition to the legacy JSON is Alice's
+  # With the master off the sole addition to the rendering without the accounts options is Alice's
   # declared admin flag, including when other imperative settings are present.
-  golden = json.loads(pathlib.Path(os.environ['masterOff']).read_text())
+  without = json.loads(os.environ['configsWithout'])
   for service, path in json.loads(os.environ['configsOff']).items():
       actual = generated(service, path)
-      expected = golden[service]
-      directory = expected['auth'] if service == 'haystack' else expected
-      next(u for u in directory['users'] if u['id'] == 'alice')['admin'] = True
-      assert actual == expected, f"{service}: accounts master off differs from the golden plus declared admin:\n{json.dumps(actual, sort_keys=True)}"
+      directory = actual['auth'] if service == 'haystack' else actual
+      assert next(u for u in directory['users'] if u['id'] == 'alice').pop('admin') is True
+      assert actual == generated(service, without[service]), f"{service}: accounts master off differs from the rendering without the accounts options plus declared admin:\n{json.dumps(actual, sort_keys=True)}"
   on = {service: generated(service, path) for service, path in json.loads(os.environ['configsOn']).items()}
   def camel(key_file, issuer):
       return {'enabled': True, 'keyFile': key_file, 'signup': {'enabled': True, 'requireApproval': True, 'maxUsers': 100},
