@@ -1257,8 +1257,7 @@ scenarios of haiku, as it does for a text that changes nothing.
   at random read rightly ("The assistant delivered a short onboarding note", "waiting for the user's angle").
 - Shipped: `src/update.ts`, `src/state.ts` and the built-in question in `src/questions.ts` carry arm AF's texts;
   the description, the checkpoint request and the request with the built-in question are equal to the frozen
-  arm's, character for character (1,619, 5,041 and 5,856 characters; the tests pin the first two by length and
-  SHA-256).
+  arm's, character for character (1,619, 5,041 and 5,856 characters; no test pins the wording any more).
 
 **What may be said.** In these eight scenarios, for these three models, the wording removes the first and second
 person from what an assistant writes for Cuckoo in all but 4 of 288 sessions, and the record is kept no worse by
