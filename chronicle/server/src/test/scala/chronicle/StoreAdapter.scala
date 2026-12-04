@@ -208,8 +208,10 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
     * the store's account units. It starts nothing: what the store holds is what its starts left
     * (`lifecycle.start(declaration(declared))` is a start of that process). PostgreSQL: `new Auth` on the store's
     * database. In memory: an `Auth` over the archive's units on the store's clock, which answers everything the
-    * credentials answer and the owner's mutations, and refuses what is PostgreSQL's own until it has its port (a
-    * credential judged on a connection). What a case leaves through it, the store takes back when the case ends:
+    * credentials answer and the owner's mutations but the profile switch, and refuses what is PostgreSQL's own
+    * until it has its port (a credential judged on a connection). Of the profile switch the in-memory archive has
+    * no model: its plan and its apply are refused there with an UnsupportedOperationException
+    * (MemoryAccountUnits.noProfileSwitch). What a case leaves through it, the store takes back when the case ends:
     * its sessions and tokens, the declarations it started, the imperative accounts it made, its receipts, groups and
     * invitations. Its budget of job operations by tokens is the production one, on the store's clock in memory and
     * on the system's on PostgreSQL. */
