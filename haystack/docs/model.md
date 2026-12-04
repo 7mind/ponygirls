@@ -66,6 +66,9 @@ Examples: `example-project:fact-mcp-auth`, `["a:b","i%d"]` → `a%3Ab:i%25d`.
   (rejected at parse, never rounded). Disclosed bounds, never silent truncation.
   The [typed-field presentation convention](field-presentation.md) formats
   Markdown and code inside ordinary JSON; it does not narrow this domain.
+  Neither do the [record types](record-types.md) that agents write by
+  convention (their keys, `status` values and members of `fields`): no type
+  is validated.
 - Links: `[link_type, QualifiedItemId]` tuples; `link_type` nonempty ≤ 128
   chars. Cross-project, self, cyclic, repeated, and dangling targets all
   permitted. No target FK, no existence checks, no inverses. Order and

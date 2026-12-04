@@ -865,7 +865,9 @@ smind.hm.dev.llm.chronicle = {
 };
 ```
 
-For direct harness launches use `chronicle-run pi` (or `claude`/`codex`); yolo receives the validated runtime token through the existing sandbox credential mechanism. Do not put secrets in URLs, argv or the Nix store. Review the [collector README](../collector/README.md) before enabling native/yolo-profile discovery. Group acceptance shares all archived sessions with current and future members; sharing is direct, not transitive.
+With `enable` the module also gives every harness an AGENTS.md section on when and how to consult the archive (`nix/hm/chronicle/context.md`) and the skill `recall-sessions`, and gives Pi the line it lists the server by (`nix/hm/chronicle/listing.txt`).
+
+A direct `pi` launch needs no wrapper: Pi's MCP entry resolves its Authorization header when it connects, through the same runtime-token helper as `chronicle-run` and with its checks (a 43-character base64url token; a file outside the Nix store), from a runtime `CHRONICLE_TOKEN` or `CHRONICLE_TOKEN_FILE` when one is set and otherwise from the configured `tokenFile`. Claude Code and Codex take `CHRONICLE_TOKEN` from their environment: for a direct launch use `chronicle-run claude` (or `codex`; `chronicle-run pi` works as before); yolo receives the validated runtime token through the existing sandbox credential mechanism. Do not put secrets in URLs, argv or the Nix store. Review the [collector README](../collector/README.md) before enabling native/yolo-profile discovery. Group acceptance shares all archived sessions with current and future members; sharing is direct, not transitive.
 
 ## Failure recovery
 

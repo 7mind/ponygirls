@@ -1,0 +1,7 @@
+date,account,amount,currency,memo
+2026-10-03,giro,-42.10,EUR,groceries
+2026-10-28,giro,2150.00,EUR,salary
+2026-11-02,giro,-860.00,EUR,rent
+2026-11-05,savings,300.00,EUR,transfer
+2026-11-12,travel,-120.50,USD,hotel
+2026-11-28,giro,2150.00,EUR,salary

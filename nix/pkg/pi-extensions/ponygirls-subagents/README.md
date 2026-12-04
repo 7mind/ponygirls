@@ -159,6 +159,17 @@ and to pass a whole file with `context_files` only when most of it applies
 to the child. The survey of saved sessions and the live comparison behind
 that wording are in `scripts/subagent-brief-pilot/` (repository root).
 
+What earlier sessions recorded reaches a child the same way: it inherits
+neither its owner's texts nor its history, and it has Haystack's tools only
+where its grant holds them. A further `spawn_agent` prompt guideline
+(governing session and nesting
+children alike) asks the delegating side to retrieve the earlier records
+that bear on the task and put their keys and the relevant content into the
+brief, to say so in the brief and name the granted tools when the child
+should look for itself, and to take what the child learned from its result
+and decide what to save. This wording has not been compared in live
+sessions.
+
 ## Compaction settings of children
 
 A child's pi session runs on an agent directory of its own
@@ -405,9 +416,11 @@ depth 2), `...Repos` (`repoId`, `checkoutPath`, optional `readRoots`,
 `allowWriters`), `...GateBypassAllowed`, `...GateMaxRoundsCeiling`
 (`null` for unlimited), `...AllowedTools` (explicit full-name allowlist for
 governing-session external tools; empty default denies all; Home Manager
-grants the read-only `ast_grep_search` by default, and
+grants the read-only `ast_grep_search` by default,
 `mcp__codegraph__codegraph_explore` only when the
-`codegraph` MCP server is configured; that default grant alone manages the
+`codegraph` MCP server is configured, and Haystack's read tools
+(`mcp__haystack__get`, `mcp__haystack__search`, `mcp__haystack__retrieve`)
+only when the Haystack client is enabled; that default grant alone manages the
 file), `...WorktreeRoot` (null default keeps
 the home layout; an absolute path pools writer worktrees per session as
 above; setting it manages the file),
@@ -780,6 +793,24 @@ showed no fault of their own; they went back with the group, as that
 comparison's rule says. What the comparison did change here: `close_agent`
 named a default cap of 32 after the scheduler's default had moved to 48, and
 now takes the number from the scheduler.
+
+Other shapes of a gate were compared with this one as well (amendments 11 and
+12 of that pilot) and are not used. With a list of reviewers only, whether a
+reviewer was `{model: {provider, id, thinkingLevel}}` or `{provider, model,
+thinkingLevel}`, the smallest Claude model wrote fewer good gates (38 and 36
+of 60 against 50) and more arguments that were not valid JSON: one reviewer,
+which most gates name, then sits deeper. With one reviewer named beside the
+rubric by `provider`, `model` and `thinkingLevel`, a small GPT model passed a
+`review` beside the `gate` in a third of its sessions and started a gated
+writer as asked in 19 and 18 of 36 sessions against 67 and 70 of 72.
+
+`manage_gate` is registered with the other tools and declared to the governing
+model only from the session's first gated or reviewed run on: the `spawn_agent`
+or `send_message` call that starts one declares it, and so does opening a
+session whose store holds one. Before that it has nothing to act on, and a
+session that never gates is spared its definition in every request (about
+1,030 tokens for a Claude model). The comparison with declaring it from the
+start is amendment 11 of `scripts/tool-definition-pilot`.
 
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision
