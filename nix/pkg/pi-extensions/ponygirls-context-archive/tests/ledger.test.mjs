@@ -3,7 +3,7 @@ import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { ArchiveLedger, DEFAULT_POLICY, planArchive, planArchiveWith, recallArchive, recallArchiveWith, restoreArchive, restoreArchiveWith, restoreRequest, restoreRequestWith } from "../src/archive.ts";
 import { apply, assistant, LARGE_PAYLOAD_CHARS, manifests, toolGroup } from "./fixtures.mjs";
-import { hashesIn } from "./hash-count.mjs";
+import { hashesIn, workIn } from "./work-count.mjs";
 
 const policy = { ...DEFAULT_POLICY, keepRecentTurns: 1, keepRecentTokens: 0, minPayloadChars: 1000, minBatchTokens: 1 };
 const planned = (manager) => planArchive(manager.getBranch(), manager.buildSessionProjection().entries, 4000, policy, { tokens: null, protectedTargets: new Set() }).entries;
@@ -60,6 +60,33 @@ test("another object with the same content is hashed again; what two branches sh
   assert.deepEqual([reloaded, reloaded, right].map((branch) => hashesIn(() => recallArchiveWith(ledger, branch, list)).hashes), [5, 0, 0], "new objects, as after a reload");
 });
 
+test("a ledger serialises and copies for an archive only when its manifest or the latest edit of its original is new", () => {
+  const manager = SessionManager.inMemory();
+  const turn = (name, commandChars) => {
+    const ids = toolGroup(manager, name, commandChars);
+    manager.appendMessage(assistant([{ type: "text", text: "a turn" }]));
+    apply(manager, planned(manager));
+    return ids;
+  };
+  manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+  const command = turn("with a large command", LARGE_PAYLOAD_CHARS);
+  const result = turn("with a small command", 0);
+  const ledger = new ArchiveLedger();
+  const work = () => { const { value, ...counted } = workIn(() => recallArchiveWith(ledger, manager.getBranch(), { action: "list", offset: 0, limit: 20 })); return counted; };
+  // Per archive: the original once for its digest, then its stub and the edit in place, to compare them; a copy where the stub keeps the other blocks of a call.
+  assert.deepEqual(work(), { hashes: 3, serialisations: 9, copies: 1 }, "three archives seen for the first time");
+  assert.deepEqual(work(), { hashes: 0, serialisations: 0, copies: 0 }, "nothing new");
+  manager.appendMessage(assistant([{ type: "text", text: "another turn" }]));
+  assert.deepEqual(work(), { hashes: 0, serialisations: 0, copies: 0 }, "a new entry that is no archive");
+  turn("a later call", 0);
+  assert.deepEqual(work(), { hashes: 1, serialisations: 3, copies: 0 }, "one new archive");
+  manager.appendContextEdit(result.output, { content: [{ type: "text", text: "another party's replacement" }] });
+  assert.deepEqual(work(), { hashes: 0, serialisations: 2, copies: 0 }, "a new edit of one archived result");
+  manager.appendContextEdit(command.input, null);
+  assert.deepEqual(work(), { hashes: 0, serialisations: 2, copies: 1 }, "a new edit of one archived command");
+  assert.deepEqual(work(), { hashes: 0, serialisations: 0, copies: 0 });
+});
+
 /** A linear session whose prefixes are its earlier states: archived, partly restored, edited by another party, compacted. */
 function eventfulBranch() {
   const manager = SessionManager.inMemory();
@@ -113,7 +140,7 @@ test("a ledger that verified a branch returns or throws what a scan does on ever
     "another object with other content under the id of an original": good.map((entry) => entry.id === first.output ? other : entry),
     "an original whose message is no object": good.map((entry) => entry.id === first.output ? { ...entry, message: null } : entry),
     "the same content under new objects": structuredClone(good),
-    "the same message under a new entry object": good.map((entry) => entry.id === first.output ? { ...entry } : entry),
+    "the same message under another entry object": good.map((entry) => entry.id === first.output ? { ...entry, timestamp: "another time" } : entry),
     "a stub whose manifest is gone": good.filter((entry) => entry !== manifestOf(first.output)),
     "a manifest twice": [...good, manifestOf(first.output)],
     "a malformed manifest": [...good, { ...manifestOf(first.output), data: { version: 999 } }],

@@ -77,37 +77,52 @@ function payloadDigest(payload: string): string {
 function digest(message: AgentMessage): string {
   return payloadDigest(json(message));
 }
-/** Where the digest of an original comes from, and what is told when an original handed out no longer has it. */
+type LatestEdit = ContextEditableContent | null | undefined;
+/** Where what is derived from a branch comes from, and what is told when an original handed out no longer has its digest. */
 export interface Verifier {
   digest(message: AgentMessage): string;
+  /** The archive of a manifest, its original, and the latest edit of that original on the branch (undefined: none). */
+  archive(record: ArchiveRecord, source: SessionMessageEntry, edit: LatestEdit): Archive;
   forget(): void;
 }
-/** Nothing remembered: an original is serialised and hashed whenever its digest is asked for. */
-const SCAN: Verifier = { digest, forget() {} };
+/** Nothing remembered: every original is serialised and hashed, every stub built and compared, whenever asked for. */
+const SCAN: Verifier = { digest, archive: deriveArchive, forget() {} };
 /**
  * What one extension instance has verified of the session entries it was shown.
  *
  * An original is serialised and hashed once per message object. Pi keeps a session's message objects for the life
  * of the process and documents entries as never modified; a reload, a resume or another session brings new objects,
- * which are hashed again. Nothing is remembered under an id, a position or a length. What a ledger does not notice
- * is a message changed in place after it was hashed: whatever hands an original out (read, find, restore) therefore
- * hashes it at that moment, and a difference found there makes the ledger forget everything.
+ * which are hashed again. The archive derived from a manifest is kept under the manifest object for as long as it
+ * meets the same original entry and the same latest edit. Nothing is remembered under an id, a position or a
+ * length. What a ledger does not notice is an entry changed in place after it was read: whatever hands an original
+ * out (read, find, restore) therefore hashes it at that moment, and a difference found there makes the ledger
+ * forget everything.
  */
 export class ArchiveLedger implements Verifier {
-  private digests = new WeakMap<AgentMessage, string>();
+  private known = nothingKnown();
   digest(message: AgentMessage): string {
     // A malformed journal can hold a message that is no object: it cannot be a key, and is hashed each time.
     if (typeof message !== "object" || message === null) return digest(message);
-    let known = this.digests.get(message);
+    let known = this.known.digests.get(message);
     if (known === undefined) {
       known = digest(message);
-      this.digests.set(message, known);
+      this.known.digests.set(message, known);
     }
     return known;
   }
-  forget(): void {
-    this.digests = new WeakMap();
+  archive(record: ArchiveRecord, source: SessionMessageEntry, edit: LatestEdit): Archive {
+    const known = this.known.archives.get(record);
+    if (known !== undefined && known.archive.source === source && known.edit === edit) return known.archive;
+    const archive = deriveArchive(record, source, edit);
+    this.known.archives.set(record, { archive, edit });
+    return archive;
   }
+  forget(): void {
+    this.known = nothingKnown();
+  }
+}
+function nothingKnown() {
+  return { digests: new WeakMap<AgentMessage, string>(), archives: new WeakMap<ArchiveRecord, { archive: Archive; edit: LatestEdit }>() };
 }
 function verifiedPayload({ record, source }: Archive, verifier: Verifier): string {
   const payload = json(source.message);
@@ -193,10 +208,13 @@ function archivesOnBranch(branch: SessionEntry[], verifier: Verifier): Archive[]
   return [...records.values()].map((record) => {
     const source = sources.get(record.entryId);
     if (!source) throw new Error(`Context archive original duplicated: ${record.entryId}`);
-    if (source.message.role !== "assistant" && source.message.role !== "toolResult") throw new Error(`Invalid archive role ${source.id}`);
-    const replacement = replacementFor(record, source);
-    return { record, source: source as ArchivedSource, replacement, active: json(edits.get(record.entryId)) === json(replacement) };
+    return verifier.archive(record, source, edits.get(record.entryId));
   });
+}
+function deriveArchive(record: ArchiveRecord, source: SessionMessageEntry, edit: LatestEdit): Archive {
+  if (source.message.role !== "assistant" && source.message.role !== "toolResult") throw new Error(`Invalid archive role ${source.id}`);
+  const replacement = replacementFor(record, source);
+  return { record, source: source as ArchivedSource, replacement, active: json(edit) === json(replacement) };
 }
 
 // Use only the validated manifest selection. Iterate the original blocks, not the order of
