@@ -331,7 +331,7 @@ test("agent resolutions validate required fields and never silently discard an a
     [{ action: "answer", id: "Q1", revision: 1 }, /answer is required/],
     [{ action: "answer", id: "Q1", revision: 1, answer: "  " }, /nonempty/],
     [{ action: "answer", id: "Q1", revision: 1, answer: "x".repeat(16001) }, /at most 16000/],
-    [{ action: "dismiss", id: "Q1", revision: 1, answer: "Do not discard" }, /answer.*only.*answer/],
+    [{ action: "dismiss", id: "Q1", revision: 1, answer: "Do not discard" }, /answer belongs to answer, not to dismiss/],
     [{ action: "answer", id: "Q0", revision: 1, answer: "yes" }, /item ID/],
     [{ action: "dismiss", id: "Q2", revision: 1 }, /not found/],
     [{ action: "dismiss", id: "Q1", revision: 0 }, /revision must be/],
@@ -937,6 +937,44 @@ test("an idle poll reads neither the stored questions nor the session journal, a
   assert.equal(f.messages.length, 1);
 });
 
+// Regression: with the inbox open, every poll asked for a frame of the whole interface.
+test("polls with the inbox open ask for a frame when a stored item or a shown age changed, and not otherwise", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-06T15:00:10Z") });
+  const f = fixture(t);
+  f.ctx.mode = "tui";
+  const theme = { bg: (_color, text) => text, fg: (_color, text) => text, bold: (text) => text, italic: (text) => text, underline: (text) => text, strikethrough: (text) => text };
+  let pane, frames = 0;
+  f.ctx.ui.custom = (factory) => new Promise((resolve) => { pane = factory({ terminal: { rows: 30 }, requestRender() { frames++; } }, theme, {}, resolve); });
+  f.start();
+  await f.call({ action: "ask", question: "Pick a label" }, "label");
+  const command = f.command("");
+  pane.render(100);
+  f.tick();
+  const before = frames, reads = f.reads();
+  for (let i = 0; i < 20; i++) { t.mock.timers.tick(1_000); f.tick(); }
+  assert.equal(frames, before, "twenty polls inside one minute of the shown ages");
+  assert.deepEqual(f.reads(), reads);
+  t.mock.timers.tick(40_000);
+  f.tick();
+  assert.equal(frames, before + 1, "the question turns one minute old");
+  assert.match(pane.render(100).join("\n"), /created 1m ago/);
+  f.tick();
+  assert.equal(frames, before + 1);
+  const external = new SqliteInboxStore(f.path);
+  t.after(() => external.close());
+  external.request("project-a", { request: "Merge it", instructions: "", context: "", sessionId: "other", toolCallId: "other" });
+  f.tick();
+  assert.equal(frames, before + 2, "another session's request appears");
+  assert.match(pane.render(100).join("\n"), /OA1\s+! pending/);
+  await f.command("off");
+  const off = frames;
+  pane.render(100);
+  for (let i = 0; i < 5; i++) { t.mock.timers.tick(1_000); f.tick(); }
+  assert.equal(frames, off, "the inbox stays open while its automation is off, and is polled the same way");
+  pane.handleInput("\x1b");
+  await command;
+});
+
 test("the badge is repainted when its counts change", async (t) => {
   const f = fixture(t), mounted = mountedBadges(f);
   f.start();
@@ -1078,7 +1116,7 @@ test("a call that mixes questions and actions is refused and changes nothing", a
     [{ action: "request", request: "x", recommended: [1], recommendation: "r" }, /recommended, recommendation belong to ask, not to request/],
     [{ action: "answer", id: "OA1", revision: 1, answer: "yes" }, /OA1 is an operator action: record the user's report with done, or dismiss/],
     [{ action: "done", id: "Q1", revision: 1 }, /Q1 is a question: record the user's answer with answer, or dismiss/],
-    [{ action: "done", id: "OA1", revision: 1, answer: "yes" }, /answer is only allowed for answer/],
+    [{ action: "done", id: "OA1", revision: 1, answer: "yes" }, /answer belongs to answer, not to done/],
     [{ action: "dismiss", id: "Q1", revision: 1, note: "why" }, /a dismissed question records no text; note is for operator actions/],
     [{ action: "answer", id: "Q1", revision: 1, answer: "a", note: "n" }, /note belongs to done or dismiss, not to answer/],
     [{ action: "done", id: "OA1" }, /revision is required for done/],
@@ -1097,6 +1135,41 @@ test("a call that mixes questions and actions is refused and changes nothing", a
   }
   assert.equal((await f.call({ action: "list", status: "all" }, "after")).details.total, 2);
   assert.equal(f.messages.length, 0);
+});
+
+// Regression: `request` with a question's answer created the action and dropped the answer; `done` with options
+// recorded the report and dropped the options.
+test("every argument that an action does not take is refused, and nothing is stored or changed", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "ask", question: "Pending?", options: ["Yes", "No"] }, "question");
+  await f.call({ action: "request", request: "Pending action" }, "action");
+  const own = {
+    ask: { question: "Which?" }, request: { request: "Do it" }, list: {}, get: { id: "Q1" },
+    answer: { id: "Q1", revision: 1, answer: "Yes" }, done: { id: "OA1", revision: 1 }, dismiss: { id: "OA1", revision: 1 },
+  };
+  const takes = {
+    ask: ["question", "context", "options", "recommended", "recommendation"], request: ["request", "instructions", "context"],
+    list: ["status", "offset", "limit"], get: ["id"], answer: ["id", "revision", "answer"], done: ["id", "revision", "note"], dismiss: ["id", "revision", "note"],
+  };
+  const sample = { question: "Other?", request: "Other", instructions: "Steps", context: "Why", options: ["A"], recommended: [1], recommendation: "A",
+    id: "Q1", revision: 1, answer: "Yes", note: "Said so", status: "all", offset: 0, limit: 5 };
+  const state = async () => JSON.stringify((await f.call({ action: "list", status: "all" }, "state")).details.items);
+  const before = await state();
+  let refused = 0;
+  for (const action of Object.keys(own)) {
+    for (const name of Object.keys(sample).filter((candidate) => !takes[action].includes(candidate))) {
+      const owners = Object.keys(takes).filter((candidate) => takes[candidate].includes(name));
+      const expected = new RegExp(`^${name} belongs to ${owners.length === 1 ? owners[0] : `${owners.slice(0, -1).join(", ")} or ${owners.at(-1)}`}, not to ${action}$`);
+      await assert.rejects(f.call({ action, ...own[action], [name]: sample[name] }, `${action}-${name}`), (error) => expected.test(error.message), `${action} with ${name}: ${expected}`);
+      refused++;
+    }
+  }
+  assert.equal(refused, 7 * 14 - (5 + 3 + 3 + 1 + 3 + 3 + 3));
+  await assert.rejects(f.call({ action: "request", request: "Post the update", answer: "Yes", note: "n" }, "two"), /: answer, note belong to answer, done or dismiss, not to request$/);
+  assert.equal(await state(), before, "no refused call stored or changed anything");
+  // An argument given as null is one left out, as pi hands it over for an optional parameter.
+  const accepted = await f.call({ action: "done", id: "OA1", revision: 1, note: "Posted.", answer: null, options: null }, "nulls");
+  assert.deepEqual([accepted.details.status, accepted.details.note], ["done", "Posted."]);
 });
 
 // Specified by the user: the model marks the answers it suggests and lists the options with the most sensible first.

@@ -374,6 +374,11 @@ for (const adapter of [
 			assert.deepEqual(store.list("b").map((item) => item.id), ["Q1", "OA1"], "of one instant the question comes first");
 			store.resolve("a", "OA1", 1, done(null));
 			assert.deepEqual(store.list("a").map((item) => item.id), ids, "a resolution does not move an item");
+			// A clock set back: within a kind the numbers are the order of creation, whatever the timestamps say, and
+			// the timestamps place a question among the operator actions (here before OA3, which they call later).
+			t.mock.timers.setTime(Date.parse("2025-12-31T23:59:00Z"));
+			assert.equal(create("Q", "late"), "Q3");
+			assert.deepEqual(store.list("a").map((item) => item.id), ["Q1", "OA1", "OA2", "Q2", "Q3", "OA3"]);
 		});
 
 		test("recommended options are kept as given, and a question may recommend none", (t) => {
@@ -421,6 +426,38 @@ for (const adapter of [
 // Targeted SQLite semantics: persistence, process contention, rollback, and safe
 // handling of on-disk files. These deliberately do not grow the memory dummy.
 describe("SQLite durability and exact semantics", () => {
+	// Questions and actions are two tables. Read apart, a commit between the two reads gave a list that never
+	// existed: a question still pending beside an action requested after it was answered.
+	test("a list is read as one state: a writer cannot commit between its questions and its actions", (t) => {
+		const path = databasePath(t);
+		const reader = new SqliteInboxStore(path);
+		t.after(() => reader.close());
+		reader.ask("a", input());
+		const writer = new DatabaseSync(path);
+		t.after(() => writer.close());
+		writer.exec("PRAGMA busy_timeout = 0");
+		// The statement class is not exported by node:sqlite; its prototype is reached through an instance.
+		const scratch = new DatabaseSync(":memory:");
+		const statements = Object.getPrototypeOf(scratch.prepare("SELECT 1")) as { all: (...parameters: unknown[]) => unknown[]; sourceSQL: string };
+		scratch.close();
+		const all = statements.all;
+		const attempts: string[] = [];
+		statements.all = function (this: { sourceSQL: string }, ...parameters: unknown[]) {
+			const rows = all.apply(this, parameters);
+			if (attempts.length === 0 && /FROM decisions WHERE project = \?/.test(this.sourceSQL)) {
+				try { writer.exec("UPDATE decisions SET status = 'dismissed', revision = revision + 1"); attempts.push("committed"); }
+				catch (error) { attempts.push(String((error as Error).message)); }
+			}
+			return rows;
+		};
+		let listed: string[];
+		try { listed = reader.list("a").map((item) => `${item.id}:${item.status}`); } finally { statements.all = all; }
+		assert.deepEqual(attempts, ["database is locked"], "the write between the two reads waits for the list to end");
+		assert.deepEqual(listed, ["Q1:pending"]);
+		writer.exec("UPDATE decisions SET status = 'dismissed', revision = revision + 1");
+		assert.deepEqual(reader.list("a").map((item) => `${item.id}:${item.status}`), ["Q1:dismissed"], "and goes through once it has");
+	});
+
 	test("another connection's commit moves the generation; its reads do not", (t) => {
 		const path = databasePath(t);
 		const here = new SqliteInboxStore(path), there = new SqliteInboxStore(path);

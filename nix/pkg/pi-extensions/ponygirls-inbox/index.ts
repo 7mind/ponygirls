@@ -96,11 +96,41 @@ interface Binding {
   /** Revisions whose notice this binding enqueued; the journal shows them only once pi has delivered them. */
   admitted: Set<string>;
   stop: () => void;
-  repaint: (() => void) | null;
+  /** The open pane's poll, or null while no pane is open. */
+  tick: (() => void) | null;
   pane: CustomViewToggle;
   retainedDrafts: RetainedDrafts;
   badge: BadgeRegistration | null;
   failure: string | null;
+}
+
+/** The tool's actions, and for each the arguments it takes. Every other argument of a call is refused. */
+const TOOL_ARGUMENTS = {
+  ask: ["question", "context", "options", "recommended", "recommendation"],
+  request: ["request", "instructions", "context"],
+  list: ["status", "offset", "limit"],
+  get: ["id"],
+  answer: ["id", "revision", "answer"],
+  done: ["id", "revision", "note"],
+  dismiss: ["id", "revision", "note"],
+} as const satisfies Record<string, readonly string[]>;
+type ToolAction = keyof typeof TOOL_ARGUMENTS;
+const TOOL_ACTIONS = Object.keys(TOOL_ARGUMENTS) as ToolAction[];
+const isToolAction = (action: string): action is ToolAction => Object.hasOwn(TOOL_ARGUMENTS, action);
+const TOOL_ARGUMENT_NAMES = [...new Set(Object.values(TOOL_ARGUMENTS).flat())];
+
+/**
+ * An argument that the action does not take would be dropped without a trace (an answer on a request, options on
+ * a report): the call is refused instead, and names the actions the argument belongs to. An argument given as
+ * null is one left out.
+ */
+function refuseForeignArguments(action: ToolAction, params: Readonly<Record<string, unknown>>): void {
+  const own: readonly string[] = TOOL_ARGUMENTS[action];
+  const given = TOOL_ARGUMENT_NAMES.filter((name) => params[name] != null && !own.includes(name));
+  if (given.length === 0) return;
+  const owners = [...new Set(given.flatMap((name) => TOOL_ACTIONS.filter((candidate) => (TOOL_ARGUMENTS[candidate] as readonly string[]).includes(name))))];
+  const named = owners.length === 1 ? owners[0]! : `${owners.slice(0, -1).join(", ")} or ${owners.at(-1)!}`;
+  throw new Error(`${given.join(", ")} ${given.length === 1 ? "belongs" : "belong"} to ${named}, not to ${action}`);
 }
 
 export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
@@ -205,7 +235,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
   const refreshState = (b: Binding, notifyResolutions: boolean): void => {
     if (binding !== b) return;
     try {
-      if (!refreshSettings(b.ctx, false)) { b.repaint?.(); return; }
+      if (!refreshSettings(b.ctx, false)) { b.tick?.(); return; }
       const hasUI = b.ctx.hasUI;
       const { here, other, resolved } = snapshot(b);
       if (hasUI) {
@@ -263,7 +293,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         b.admitted.add(key);
         admitted++;
       }
-      b.repaint?.();
+      b.tick?.();
       if (b.failure !== null) b.ctx.ui.notify("Inbox storage is available again.", "info");
       b.failure = null;
     } catch (error) {
@@ -286,7 +316,6 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     if (b.pane.isDisposed) return;
     if (b.ctx.mode !== "tui") throw new Error("The inbox pane requires terminal UI; use /inbox answer Q1 <text>, done OA1, dismiss, or reopen");
     await b.pane[action](b.ctx.ui, (tui, theme, _keys, done) => {
-      b.repaint = () => tui.requestRender();
       const pane = new InboxPane(theme, {
         tui,
         retainedDrafts: b.retainedDrafts,
@@ -298,7 +327,9 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         close: () => done(),
         requestRender: () => tui.requestRender(),
       }, projectDisplayName(b.project), id, () => Math.max(1, tui.terminal.rows - PANE_CHROME_ROWS), b.sessionId);
-      return Object.assign(pane, { dispose: () => { pane.retainDraft(); b.repaint = null; } });
+      // The pane asks for a frame itself, when what it shows changed: not on every poll.
+      b.tick = () => pane.tick();
+      return Object.assign(pane, { dispose: () => { pane.retainDraft(); b.tick = null; } });
     });
   };
 
@@ -314,7 +345,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       // An invalid receipt in the journal fails the start, before anything is published.
       ledger.read(ctx.sessionManager);
       const b: Binding = { ctx, project, sessionId, store: null, snapshot: null, ledger, admitted: new Set(),
-        stop: () => {}, repaint: null, pane: new CustomViewToggle(), retainedDrafts: new Map(), badge: null, failure: null };
+        stop: () => {}, tick: null, pane: new CustomViewToggle(), retainedDrafts: new Map(), badge: null, failure: null };
       binding = b;
       refresh(b);
       b.stop = deps.watch(() => refresh(b));
@@ -427,14 +458,14 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       if (signal?.aborted) throw new Error("Inbox operation cancelled");
       if (!refreshSettings(ctx, false)) throw new Error("The inbox is disabled; the user can enable it with /inbox on or inspect /inbox status");
       const b = active(ctx);
-      // An argument of another action would be dropped without a trace; the call is refused instead.
-      const foreign = (owner: string, names: readonly ("question" | "request" | "instructions" | "options" | "recommended" | "recommendation" | "answer" | "note")[]): void => {
-        const given = names.filter((name) => params[name] !== undefined);
-        if (given.length > 0) throw new Error(`${given.join(", ")} ${given.length === 1 ? "belongs" : "belong"} to ${owner}, not to ${params.action}`);
-      };
+      if (!isToolAction(params.action)) throw new Error(`Unknown action ${JSON.stringify(params.action)}; one of ${TOOL_ACTIONS.join(", ")}`);
+      // The first thing wrong with a call is said in the terms of what it tries to do: a call of the other kind,
+      // or of an item of the other kind, is told which action is meant.
+      if (params.action === "ask" && params.question == null) throw new Error("question is required for ask; an action for the user is requested with request");
+      if (params.action === "request" && params.request == null) throw new Error("request is required for request; a question is asked with ask");
+      refuseForeignArguments(params.action, params);
       if (params.action === "ask") {
         if (params.question === undefined) throw new Error("question is required for ask; an action for the user is requested with request");
-        foreign("request", ["request", "instructions"]);
         const question = storeFor(b).ask(b.project, {
           question: params.question, context: params.context ?? "", options: params.options ?? [], recommended: params.recommended ?? [],
           recommendation: params.recommendation ?? "", sessionId: b.sessionId, toolCallId,
@@ -444,7 +475,6 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       }
       if (params.action === "request") {
         if (params.request === undefined) throw new Error("request is required for request; a question is asked with ask");
-        foreign("ask", ["question", "options", "recommended", "recommendation"]);
         const operatorAction = storeFor(b).request(b.project, {
           request: params.request, instructions: params.instructions ?? "", context: params.context ?? "", sessionId: b.sessionId, toolCallId,
         });
@@ -464,10 +494,8 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         if (params.action === "answer") {
           if (kind !== "question") throw new Error(`${id} is an operator action: record the user's report with done, or dismiss`);
           if (params.answer === undefined) throw new Error("answer is required for answer");
-          foreign("done or dismiss", ["note"]);
           resolution = { status: "answered", answer: params.answer };
         } else {
-          if (params.answer !== undefined) throw new Error(`answer is only allowed for answer; ${params.action} takes a note for an operator action`);
           if (params.action === "done" && kind !== "action") throw new Error(`${id} is a question: record the user's answer with answer, or dismiss`);
           if (kind === "question" && params.note !== undefined) throw new Error("a dismissed question records no text; note is for operator actions");
           resolution = { status: params.action === "done" ? "done" : "dismissed", note: noteOf(params.note) };
