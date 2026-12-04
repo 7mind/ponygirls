@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { digest, redact } from './evidence.ts';
-import { projectDisplayName } from '../../ponygirls-decisions/src/project.ts';
+import { projectDisplayName } from '../../ponygirls-inbox/src/project.ts';
 import { CHRONICLE_MAX_ATTEMPTS, chronicleTarget, summaryDocument, type ChronicleBinding, type ChroniclePending, type ChronicleReceipt, type ChronicleStatus } from './chronicle-model.ts';
 import { FAILURE_MESSAGES, type Attempt, type AttemptFinish, type AttemptSummary } from './attempt.ts';
 import type { WorkerModel } from './worker.ts';

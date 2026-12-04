@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
-import { resolveProject } from '../../../ponygirls-decisions/src/project.ts';
+import { resolveProject } from '../../../ponygirls-inbox/src/project.ts';
 import { digest } from '../../src/evidence.ts';
 import { JournalStore } from '../../src/store.ts';
 

@@ -1,0 +1,725 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, test, type TestContext } from "node:test";
+import { promisify } from "node:util";
+import {
+	INBOX_LIMITS,
+	InboxStoreError,
+	MemoryInboxStore,
+	SqliteInboxStore,
+	type AskInput,
+	type InboxStore,
+	type OperatorAction,
+	type Question,
+	type RequestInput,
+	type Resolution,
+} from "../src/store.ts";
+import { SqliteDecisionStore as StoreV1 } from "./fixtures/decisions-store-v1.ts";
+
+const execute = promisify(execFile);
+const storeUrl = new URL("../src/store.ts", import.meta.url).href;
+
+function input(overrides?: Partial<AskInput>): AskInput {
+	return {
+		question: "Which database should we use?",
+		context: "The application runs locally.\nDurability matters.",
+		options: ["SQLite", "PostgreSQL"],
+		recommended: [1],
+		recommendation: "SQLite: no separate server is needed.",
+		sessionId: "session-1",
+		toolCallId: "call-1",
+		...overrides,
+	};
+}
+
+function request(overrides?: Partial<RequestInput>): RequestInput {
+	return {
+		request: "Merge MR !12 into trunk",
+		instructions: "1. Open the merge request.\n2. Press **Merge**.",
+		context: "The assistant may not merge; the next part waits on it.",
+		sessionId: "session-1",
+		toolCallId: "request-1",
+		...overrides,
+	};
+}
+
+const pending: Resolution = { status: "pending" };
+const dismissed: Resolution = { status: "dismissed", note: null };
+const answered = (answer: string): Resolution => ({ status: "answered", answer });
+const done = (note: string | null): Resolution => ({ status: "done", note });
+/** Narrowing for results the test knows the kind of. */
+function asQuestion(item: Question | OperatorAction): Question {
+	assert.equal(item.kind, "question");
+	return item as Question;
+}
+function asAction(item: Question | OperatorAction): OperatorAction {
+	assert.equal(item.kind, "action");
+	return item as OperatorAction;
+}
+
+function errorCode(code: string): (error: unknown) => boolean {
+	return (error) => error instanceof InboxStoreError && error.code === code;
+}
+
+function temporary(t: TestContext): string {
+	const directory = mkdtempSync(join(tmpdir(), "pi-decisions-store-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	return directory;
+}
+
+function databasePath(t: TestContext): string {
+	return join(temporary(t), "decisions", "questions.sqlite");
+}
+
+// Behavioral-Active-Blackbox contract: Atomic with the dummy, GoodCommunication
+// with SQLite. Consumers can use this same two-run pattern without SQL knowledge.
+for (const adapter of [
+	{ name: "memory", create: (_t: TestContext): InboxStore => new MemoryInboxStore() },
+	{ name: "sqlite", create: (t: TestContext): InboxStore => new SqliteInboxStore(databasePath(t)) },
+]) {
+	describe(`${adapter.name}: shared InboxStore contract`, () => {
+		function fresh(t: TestContext): InboxStore {
+			const store = adapter.create(t);
+			t.after(() => store.close());
+			return store;
+		}
+
+		test("empty projects are isolated and missing questions are explicit errors", (t) => {
+			const store = fresh(t);
+			assert.deepEqual(store.list("project-a"), []);
+			assert.throws(() => store.get("project-a", "Q1"), errorCode("not_found"));
+			store.ask("project-a", input());
+			assert.deepEqual(store.list("project-b"), []);
+			assert.throws(() => store.get("project-b", "Q1"), errorCode("not_found"));
+		});
+
+		test("allocates independent project numbers and preserves the complete payload", (t) => {
+			const store = fresh(t);
+			const question = input();
+			const first = store.ask("project-a", question);
+			assert.deepEqual(first, {
+				...question, kind: "question", id: "Q1", number: 1, project: "project-a", status: "pending", answer: null,
+				revision: 1, createdAt: first.createdAt, updatedAt: first.createdAt,
+			});
+			assert.equal(new Date(first.createdAt).toISOString(), first.createdAt);
+			assert.equal(store.ask("project-a", input({ toolCallId: "call-2" })).id, "Q2");
+			assert.equal(store.ask("project-b", question).id, "Q1");
+			assert.deepEqual(store.get("project-a", "Q1"), first);
+			assert.deepEqual(store.list("project-a").map((d) => d.id), ["Q1", "Q2"]);
+		});
+
+		test("asks are idempotent by project, session, and tool call, including after answering", (t) => {
+			const store = fresh(t);
+			const first = store.ask("a", input());
+			assert.deepEqual(store.ask("a", input({ question: "Replacement?", options: [], recommended: [] })), first);
+			const saved = store.resolve("a", first.id, first.revision, answered("Use SQLite"));
+			assert.deepEqual(store.ask("a", input()), saved);
+			assert.equal(store.ask("a", input({ sessionId: "session-2" })).id, "Q2");
+			assert.equal(store.ask("a", input({ toolCallId: "call-2" })).id, "Q3");
+			assert.equal(store.ask("b", input()).id, "Q1");
+		});
+
+		test("deduplication does not confuse delimiter-containing identities", (t) => {
+			const store = fresh(t);
+			assert.equal(store.ask("a", input({ sessionId: "b:c", toolCallId: "d" })).id, "Q1");
+			assert.equal(store.ask("a", input({ sessionId: "b", toolCallId: "c:d" })).id, "Q2");
+			assert.equal(store.ask("a:b", input({ sessionId: "c", toolCallId: "d" })).id, "Q1");
+		});
+
+		test("input and returned snapshots cannot mutate stored question content or options", (t) => {
+			const store = fresh(t);
+			const question = input();
+			const created = store.ask("a", question);
+			question.options.push("Injected input");
+			question.question = "Injected question";
+			question.recommended.push(2);
+			created.options[0] = "Injected return";
+			created.recommended[0] = 2;
+			created.question = "Injected return";
+			const read = asQuestion(store.get("a", "Q1"));
+			read.options.length = 0;
+			read.recommended.length = 0;
+			const listed = store.list("a").map(asQuestion);
+			listed[0]!.options.push("Injected listing");
+			listed[0]!.status = "dismissed";
+			const resolved = asQuestion(store.resolve("a", "Q1", 1, answered("answer")));
+			resolved.options.push("Injected resolution");
+			const saved = asQuestion(store.get("a", "Q1"));
+			assert.equal(saved.question, input().question);
+			assert.deepEqual(saved.options, input().options);
+			assert.deepEqual(saved.recommended, input().recommended);
+			assert.equal(saved.status, "answered");
+		});
+
+		test("answers may be edited, dismissed, and reopened without rewriting question metadata", (t) => {
+			const store = fresh(t);
+			const original = store.ask("a", input());
+			let current = original;
+			for (const resolution of [answered("SQLite"), answered("Actually PostgreSQL"), pending, dismissed, pending, answered("Final answer"), dismissed]) {
+				const previous = current;
+				current = asQuestion(store.resolve("a", "Q1", previous.revision, resolution));
+				assert.equal(current.revision, previous.revision + 1);
+				assert.equal(current.status, resolution.status);
+				assert.equal(current.answer, resolution.status === "answered" ? resolution.answer : null);
+				assert.equal(current.createdAt, original.createdAt);
+				assert.ok(current.updatedAt >= original.updatedAt);
+				assert.deepEqual({ ...current, status: original.status, answer: original.answer, revision: 1, updatedAt: original.updatedAt }, original);
+			}
+			assert.deepEqual(store.list("a"), [current]);
+		});
+
+		test("a stale revision cannot clobber an answer and failed CAS leaves the store usable", (t) => {
+			const store = fresh(t);
+			store.ask("a", input());
+			const first = store.resolve("a", "Q1", 1, answered("First writer"));
+			assert.throws(() => store.resolve("a", "Q1", 1, answered("Stale writer")), errorCode("conflict"));
+			assert.deepEqual(store.get("a", "Q1"), first);
+			assert.equal(store.resolve("a", "Q1", first.revision, pending).revision, 3);
+			assert.throws(() => store.resolve("b", "Q1", 1, dismissed), errorCode("not_found"));
+		});
+
+		test("timestamps preserve creation and track every successful edit, not reads or rejected writes", (t) => {
+			t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-01-01T00:00:00Z") });
+			const store = fresh(t);
+			const original = store.ask("a", input());
+			assert.equal(original.createdAt, new Date().toISOString());
+			for (const resolution of [answered("First"), answered("Edited"), dismissed, pending, pending]) {
+				t.mock.timers.tick(60_000);
+				const before = store.get("a", "Q1");
+				const saved = store.resolve("a", "Q1", before.revision, resolution);
+				assert.equal(saved.createdAt, original.createdAt);
+				assert.equal(saved.updatedAt, new Date().toISOString());
+				assert.notEqual(saved.updatedAt, before.updatedAt);
+				t.mock.timers.tick(60_000);
+				assert.throws(() => store.resolve("a", "Q1", before.revision, dismissed), errorCode("conflict"));
+				assert.deepEqual(store.ask("a", input()), saved);
+				assert.deepEqual(store.list("a"), [saved]);
+			}
+		});
+
+		test("same-value saves also advance revision", (t) => {
+			const store = fresh(t);
+			store.ask("a", input());
+			assert.equal(store.resolve("a", "Q1", 1, pending).revision, 2);
+			assert.throws(() => store.resolve("a", "Q1", 1, pending), errorCode("conflict"));
+		});
+
+		test("invalid ask payloads fail without consuming sequence numbers", (t) => {
+			const store = fresh(t);
+			const invalid = [
+				{ question: " \n" }, { question: "x".repeat(INBOX_LIMITS.question + 1) },
+				{ question: "has\0NUL" }, { context: "x".repeat(INBOX_LIMITS.context + 1) },
+				{ recommendation: "x".repeat(INBOX_LIMITS.recommendation + 1) },
+				{ options: new Array(2) }, { options: [" "] }, { options: ["x".repeat(INBOX_LIMITS.option + 1)] },
+				{ options: Array(INBOX_LIMITS.options + 1).fill("x") }, { options: "not an array" },
+				{ sessionId: "" }, { toolCallId: "" }, { toolCallId: "x".repeat(INBOX_LIMITS.toolCallId + 1) },
+				{ question: null }, { context: null }, { recommendation: undefined }, { options: [4] },
+				{ recommended: [0] }, { recommended: [3] }, { recommended: [1, 1] }, { recommended: [1.5] }, { recommended: ["1"] },
+				{ recommended: [1, 2, 1] }, { recommended: null }, { recommended: "1" }, { recommended: new Array(1) },
+				{ options: [], recommended: [1] },
+			];
+			for (const override of invalid) {
+				assert.throws(() => store.ask("a", input(override as Partial<AskInput>)), errorCode("validation"));
+			}
+			assert.throws(() => store.ask("a", null as unknown as AskInput), errorCode("validation"));
+			assert.throws(() => store.ask("", input()), errorCode("validation"));
+			assert.deepEqual(store.list("a"), []);
+			assert.equal(store.ask("a", input()).id, "Q1");
+		});
+
+		test("accepts exact content bounds and empty optional explanatory fields", (t) => {
+			const store = fresh(t);
+			const question = input({
+				question: "q".repeat(INBOX_LIMITS.question), context: "c".repeat(INBOX_LIMITS.context),
+				options: Array(INBOX_LIMITS.options).fill("o".repeat(INBOX_LIMITS.option)),
+				recommendation: "r".repeat(INBOX_LIMITS.recommendation),
+			});
+			const created = store.ask("a", question);
+			assert.equal(created.question, question.question);
+			assert.equal(asQuestion(store.resolve("a", "Q1", 1, answered("a".repeat(INBOX_LIMITS.answer)))).answer?.length, INBOX_LIMITS.answer);
+			const minimal = store.ask("a", input({ context: "", recommendation: "", options: [], recommended: [], toolCallId: "minimal" }));
+			assert.deepEqual(minimal.options, []);
+		});
+
+		test("invalid answers, statuses, and revisions never change the record", (t) => {
+			const store = fresh(t);
+			const original = store.ask("a", input());
+			for (const resolution of [
+				{ status: "answered", answer: null }, { status: "answered", answer: "" }, { status: "answered", answer: " \n\t" }, { status: "answered" },
+				{ status: "answered", answer: "x".repeat(INBOX_LIMITS.answer + 1) }, { status: "answered", answer: "NUL\0" },
+				{ status: "dismissed", note: "a dismissed question records no text" }, { status: "dismissed" }, { status: "done", note: null },
+				{ status: "unknown" }, null, "answered",
+			]) {
+				assert.throws(() => store.resolve("a", "Q1", 1, resolution as Resolution), errorCode("validation"), JSON.stringify(resolution));
+			}
+			for (const revision of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+				assert.throws(() => store.resolve("a", "Q1", revision, pending), errorCode("validation"));
+			}
+			assert.deepEqual(store.get("a", "Q1"), original);
+			assert.equal(store.resolve("a", "Q1", 1, answered("valid")).revision, 2);
+		});
+
+		test("rejects malformed IDs and empty projects consistently", (t) => {
+			const store = fresh(t);
+			store.ask("a", input());
+			for (const id of ["Q0", "Q01", "q1", "Q-1", "Q1.0", "Q1x", "", "Q9007199254740992", "OA0", "OA01", "oa1", "O1", "A1", "OAQ1", "QOA1", "OA1 ", "OA9007199254740992"]) {
+				assert.throws(() => store.get("a", id), errorCode("validation"));
+				assert.throws(() => store.resolve("a", id, 1, pending), errorCode("validation"));
+			}
+			assert.throws(() => store.list(" \t"), errorCode("validation"));
+			assert.throws(() => store.get("", "Q1"), errorCode("validation"));
+		});
+
+		test("close is idempotent and rejects future operations", (t) => {
+			const store = fresh(t);
+			store.close();
+			store.close();
+			assert.throws(() => store.ask("a", input()), errorCode("closed"));
+			assert.throws(() => store.list("a"), errorCode("closed"));
+			assert.throws(() => store.get("a", "Q1"), errorCode("closed"));
+			assert.throws(() => store.request("a", request()), errorCode("closed"));
+			assert.throws(() => store.resolve("a", "Q1", 1, pending), errorCode("closed"));
+			assert.throws(() => store.generation(), errorCode("closed"));
+		});
+
+		test("operator actions have their own numbers and ids beside questions, and keep the complete request", (t) => {
+			const store = fresh(t);
+			const payload = request();
+			store.ask("a", input());
+			const first = store.request("a", payload);
+			assert.deepEqual(first, {
+				...payload, kind: "action", id: "OA1", number: 1, project: "a", status: "pending", note: null,
+				revision: 1, createdAt: first.createdAt, updatedAt: first.createdAt,
+			});
+			assert.equal(store.ask("a", input({ toolCallId: "call-2" })).id, "Q2");
+			assert.equal(store.request("a", request({ toolCallId: "request-2" })).id, "OA2");
+			assert.equal(store.request("b", payload).id, "OA1");
+			assert.deepEqual(store.get("a", "OA1"), first);
+			assert.equal(store.get("a", "Q1").kind, "question");
+			assert.throws(() => store.get("a", "OA3"), errorCode("not_found"));
+			assert.throws(() => store.get("c", "OA1"), errorCode("not_found"));
+			const minimal = store.request("a", request({ instructions: "", context: "", toolCallId: "minimal" }));
+			assert.deepEqual([minimal.instructions, minimal.context], ["", ""]);
+		});
+
+		test("requests are idempotent by project, session and tool call, apart from asks of the same call", (t) => {
+			const store = fresh(t);
+			const first = store.request("a", request({ toolCallId: "shared" }));
+			assert.deepEqual(store.request("a", request({ toolCallId: "shared", request: "Something else" })), first);
+			assert.equal(store.ask("a", input({ toolCallId: "shared" })).id, "Q1", "an ask of the same call is another item");
+			const reported = store.resolve("a", first.id, first.revision, done(null));
+			assert.deepEqual(store.request("a", request({ toolCallId: "shared" })), reported);
+			assert.equal(store.request("a", request({ toolCallId: "shared", sessionId: "session-2" })).id, "OA2");
+		});
+
+		test("an action is reported done or dismissed with an optional note, and reopening withdraws the note", (t) => {
+			const store = fresh(t);
+			const original = store.request("a", request());
+			let current = original;
+			for (const resolution of [done("Merged at 09:10."), done(null), done("Revised note"), pending, { status: "dismissed", note: "Not needed any more" } as Resolution, dismissed, pending, done(null)]) {
+				const previous = current;
+				current = asAction(store.resolve("a", "OA1", previous.revision, resolution));
+				assert.equal(current.revision, previous.revision + 1);
+				assert.equal(current.status, resolution.status);
+				assert.equal(current.note, resolution.status === "pending" ? null : (resolution as { note: string | null }).note);
+				assert.deepEqual({ ...current, status: "pending", note: null, revision: 1, updatedAt: original.updatedAt }, original);
+			}
+			assert.deepEqual(store.list("a"), [current]);
+			assert.throws(() => store.resolve("a", "OA1", 1, done(null)), errorCode("conflict"));
+			assert.deepEqual(store.get("a", "OA1"), current);
+		});
+
+		test("a resolution of the other kind, an empty note and oversized fields never change an action", (t) => {
+			const store = fresh(t);
+			const original = store.request("a", request());
+			for (const resolution of [
+				{ status: "answered", answer: "yes" }, { status: "done", note: "" }, { status: "done", note: " \n" }, { status: "done" },
+				{ status: "done", note: "x".repeat(INBOX_LIMITS.note + 1) }, { status: "dismissed", note: "NUL\0" }, { status: "dismissed", note: 4 },
+				{ status: "unknown", note: null }, null,
+			]) {
+				assert.throws(() => store.resolve("a", "OA1", 1, resolution as Resolution), errorCode("validation"), JSON.stringify(resolution));
+			}
+			assert.deepEqual(store.get("a", "OA1"), original);
+			assert.equal(asAction(store.resolve("a", "OA1", 1, done("n".repeat(INBOX_LIMITS.note)))).note?.length, INBOX_LIMITS.note);
+			for (const override of [
+				{ request: " \n" }, { request: "x".repeat(INBOX_LIMITS.request + 1) }, { request: "has\0NUL" }, { request: null },
+				{ instructions: "x".repeat(INBOX_LIMITS.instructions + 1) }, { instructions: null }, { context: "x".repeat(INBOX_LIMITS.context + 1) },
+				{ sessionId: "" }, { toolCallId: "" },
+			]) {
+				assert.throws(() => store.request("a", request({ toolCallId: "invalid", ...override } as Partial<RequestInput>)), errorCode("validation"), JSON.stringify(override).slice(0, 60));
+			}
+			assert.throws(() => store.request("a", null as unknown as RequestInput), errorCode("validation"));
+			assert.equal(store.request("a", request({ toolCallId: "next" })).id, "OA2", "refused requests consume no number");
+			const exact = store.request("a", request({ request: "r".repeat(INBOX_LIMITS.request), instructions: "i".repeat(INBOX_LIMITS.instructions), toolCallId: "exact" }));
+			assert.equal(exact.instructions.length, INBOX_LIMITS.instructions);
+		});
+
+		test("the list holds both kinds oldest first, each kind in the order of its numbers", (t) => {
+			t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-01-01T00:00:00Z") });
+			const store = fresh(t);
+			const create = (kind: "Q" | "OA", call: string) => {
+				const item = kind === "Q" ? store.ask("a", input({ toolCallId: call })) : store.request("a", request({ toolCallId: call }));
+				t.mock.timers.tick(1_000);
+				return item.id;
+			};
+			const ids = [create("Q", "1"), create("OA", "2"), create("OA", "3"), create("Q", "4"), create("OA", "5")];
+			assert.deepEqual(ids, ["Q1", "OA1", "OA2", "Q2", "OA3"]);
+			assert.deepEqual(store.list("a").map((item) => item.id), ids);
+			const [question, action] = [store.ask("b", input()), store.request("b", request())];
+			assert.equal(question.createdAt, action.createdAt);
+			assert.deepEqual(store.list("b").map((item) => item.id), ["Q1", "OA1"], "of one instant the question comes first");
+			store.resolve("a", "OA1", 1, done(null));
+			assert.deepEqual(store.list("a").map((item) => item.id), ids, "a resolution does not move an item");
+			// A clock set back: within a kind the numbers are the order of creation, whatever the timestamps say, and
+			// the timestamps place a question among the operator actions (here before OA3, which they call later).
+			t.mock.timers.setTime(Date.parse("2025-12-31T23:59:00Z"));
+			assert.equal(create("Q", "late"), "Q3");
+			assert.deepEqual(store.list("a").map((item) => item.id), ["Q1", "OA1", "OA2", "Q2", "Q3", "OA3"]);
+		});
+
+		test("recommended options are kept as given, and a question may recommend none", (t) => {
+			const store = fresh(t);
+			assert.deepEqual(store.ask("a", input({ options: ["x", "y", "z"], recommended: [3, 1] })).recommended, [3, 1]);
+			assert.deepEqual(store.ask("a", input({ recommended: [], toolCallId: "none" })).recommended, []);
+			assert.deepEqual(store.list("a").map((item) => asQuestion(item).recommended), [[3, 1], []]);
+			assert.deepEqual(asQuestion(store.resolve("a", "Q1", 1, answered("z"))).recommended, [3, 1], "an answer keeps the marks");
+		});
+
+		test("the generation stays while questions are only read and differs after every stored change", (t) => {
+			const store = fresh(t);
+			const seen = [store.generation()];
+			const unchanged = (step: string) => assert.equal(store.generation(), seen.at(-1), step);
+			const changed = (step: string) => {
+				const next = store.generation();
+				assert.ok(!seen.includes(next), step);
+				seen.push(next);
+			};
+			store.list("a");
+			assert.throws(() => store.get("a", "Q1"), errorCode("not_found"));
+			unchanged("reads of an empty store");
+			const first = store.ask("a", input());
+			changed("a new question");
+			store.get("a", "Q1");
+			store.list("a");
+			store.list("b");
+			unchanged("reads");
+			store.resolve("a", first.id, first.revision, answered("Use SQLite"));
+			changed("an answer");
+			store.resolve("a", first.id, first.revision + 1, answered("Use SQLite"));
+			changed("a same-value save, which moves the revision");
+			const action = store.request("a", request());
+			changed("a new operator action");
+			store.resolve("a", action.id, action.revision, done(null));
+			changed("a report on an operator action");
+			store.ask("b", input());
+			changed("a question of another project");
+			store.list("a");
+			unchanged("reads after changes");
+		});
+	});
+}
+
+// Targeted SQLite semantics: persistence, process contention, rollback, and safe
+// handling of on-disk files. These deliberately do not grow the memory dummy.
+describe("SQLite durability and exact semantics", () => {
+	// Questions and actions are two tables. Read apart, a commit between the two reads gave a list that never
+	// existed: a question still pending beside an action requested after it was answered.
+	test("a list is read as one state: a writer cannot commit between its questions and its actions", (t) => {
+		const path = databasePath(t);
+		const reader = new SqliteInboxStore(path);
+		t.after(() => reader.close());
+		reader.ask("a", input());
+		const writer = new DatabaseSync(path);
+		t.after(() => writer.close());
+		writer.exec("PRAGMA busy_timeout = 0");
+		// The statement class is not exported by node:sqlite; its prototype is reached through an instance.
+		const scratch = new DatabaseSync(":memory:");
+		const statements = Object.getPrototypeOf(scratch.prepare("SELECT 1")) as { all: (...parameters: unknown[]) => unknown[]; sourceSQL: string };
+		scratch.close();
+		const all = statements.all;
+		const attempts: string[] = [];
+		statements.all = function (this: { sourceSQL: string }, ...parameters: unknown[]) {
+			const rows = all.apply(this, parameters);
+			if (attempts.length === 0 && /FROM decisions WHERE project = \?/.test(this.sourceSQL)) {
+				try { writer.exec("UPDATE decisions SET status = 'dismissed', revision = revision + 1"); attempts.push("committed"); }
+				catch (error) { attempts.push(String((error as Error).message)); }
+			}
+			return rows;
+		};
+		let listed: string[];
+		try { listed = reader.list("a").map((item) => `${item.id}:${item.status}`); } finally { statements.all = all; }
+		assert.deepEqual(attempts, ["database is locked"], "the write between the two reads waits for the list to end");
+		assert.deepEqual(listed, ["Q1:pending"]);
+		writer.exec("UPDATE decisions SET status = 'dismissed', revision = revision + 1");
+		assert.deepEqual(reader.list("a").map((item) => `${item.id}:${item.status}`), ["Q1:dismissed"], "and goes through once it has");
+	});
+
+	test("another connection's commit moves the generation; its reads do not", (t) => {
+		const path = databasePath(t);
+		const here = new SqliteInboxStore(path), there = new SqliteInboxStore(path);
+		t.after(() => { here.close(); there.close(); });
+		const empty = here.generation();
+		const asked = there.ask("a", input());
+		const afterAsk = here.generation();
+		assert.notEqual(afterAsk, empty);
+		there.list("a");
+		there.get("a", "Q1");
+		assert.equal(here.generation(), afterAsk);
+		there.resolve("a", asked.id, asked.revision, dismissed);
+		assert.notEqual(here.generation(), afterAsk);
+		assert.deepEqual(here.list("a").map((d) => d.status), ["dismissed"]);
+	});
+
+	// Sessions started before an upgrade keep running the earlier code on the same file.
+	test("the earlier store and this one share a database: questions both ways, the rest unseen by the earlier one", (t) => {
+		const path = databasePath(t);
+		const asked = { question: "From before the upgrade?", context: "ctx", options: ["yes", "no"], recommendation: "yes", sessionId: "old", toolCallId: "old-1" };
+		let earlier = new StoreV1(path);
+		assert.equal(earlier.ask("p", asked).id, "Q1");
+		earlier.close();
+
+		const store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		assert.deepEqual(asQuestion(store.get("p", "Q1")).recommended, [], "earlier questions recommend nothing");
+		assert.equal(store.ask("p", input({ toolCallId: "new-1" })).id, "Q2");
+		assert.equal(store.request("p", request()).id, "OA1");
+
+		earlier = new StoreV1(path);
+		t.after(() => earlier.close());
+		assert.deepEqual(earlier.list("p").map((d) => d.id), ["Q1", "Q2"], "the earlier code reads the questions and ignores what it does not know");
+		assert.equal(earlier.ask("p", { ...asked, toolCallId: "old-2" }).id, "Q3", "one sequence of question numbers for both");
+		const before = store.generation();
+		assert.equal(earlier.resolve("p", "Q2", 1, "answered", "Answered by an old session").revision, 2);
+		assert.notEqual(store.generation(), before);
+		assert.deepEqual(store.list("p").map((item) => `${item.id}:${item.status}`), ["Q1:pending", "Q2:answered", "OA1:pending", "Q3:pending"]);
+		assert.deepEqual(asQuestion(store.get("p", "Q3")).recommended, []);
+		assert.deepEqual(asQuestion(store.get("p", "Q2")).recommended, [1], "an earlier session's answer keeps the marks");
+		assert.equal(store.request("p", request({ toolCallId: "request-2" })).id, "OA2");
+		assert.equal(store.ask("p", input({ toolCallId: "new-2" })).id, "Q4");
+		assert.equal(new DatabaseSync(path, { readOnly: true }).prepare("PRAGMA user_version").get()!.user_version, 1);
+	});
+
+	test("a database this store created is one the earlier store opens", (t) => {
+		const path = databasePath(t);
+		const store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		store.request("p", request());
+		store.ask("p", input());
+		const earlier = new StoreV1(path);
+		t.after(() => earlier.close());
+		assert.deepEqual(earlier.list("p").map((d) => d.question), [input().question]);
+	});
+
+	test("the additions are made once, and an incompatible table of the same name is refused without changing the file", (t) => {
+		const path = databasePath(t);
+		new SqliteInboxStore(path).close();
+		const schema = () => {
+			const database = new DatabaseSync(path, { readOnly: true });
+			try { return database.prepare("SELECT name, sql FROM sqlite_schema ORDER BY name").all(); } finally { database.close(); }
+		};
+		const first = schema();
+		assert.deepEqual(first.map((row) => row.name).filter((name) => !String(name).startsWith("sqlite_")), ["decisions", "operator_actions", "projects"]);
+		new SqliteInboxStore(path).close();
+		assert.deepEqual(schema(), first, "opening again adds nothing");
+
+		const foreign = join(temporary(t), "questions.sqlite");
+		new StoreV1(foreign).close();
+		const database = new DatabaseSync(foreign);
+		database.exec("CREATE TABLE operator_actions (something_else TEXT)");
+		database.close();
+		const before = readFileSync(foreign);
+		assert.throws(() => new SqliteInboxStore(foreign), errorCode("schema"));
+		assert.deepEqual(readFileSync(foreign), before, "the columns added before the refusal are rolled back");
+	});
+
+	test("a failed insert of an action rolls back its number and leaves the question sequence alone", (t) => {
+		const path = databasePath(t);
+		const store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		const database = new DatabaseSync(path);
+		try {
+			database.exec("CREATE TRIGGER fail_action BEFORE INSERT ON operator_actions BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
+			assert.throws(() => store.request("a", request()), /injected failure/);
+			assert.equal(store.ask("a", input()).id, "Q1");
+			database.exec("DROP TRIGGER fail_action");
+			assert.equal(store.request("a", request()).id, "OA1");
+			assert.equal(store.ask("a", input({ toolCallId: "second" })).id, "Q2");
+		} finally { database.close(); }
+	});
+
+	test("stored records that no code path writes are reported as schema faults, not shown", (t) => {
+		const path = databasePath(t);
+		const store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		store.request("a", request());
+		store.ask("b", input());
+		const database = new DatabaseSync(path);
+		try {
+			assert.throws(() => database.prepare("UPDATE operator_actions SET note = 'kept while pending'").run(), /CHECK constraint/);
+			assert.throws(() => database.prepare("UPDATE operator_actions SET status = 'answered'").run(), /CHECK constraint/);
+			database.prepare("UPDATE operator_actions SET request = ' '").run();
+			assert.throws(() => store.list("a"), errorCode("schema"));
+			assert.throws(() => store.get("a", "OA1"), errorCode("schema"));
+			assert.throws(() => database.prepare("UPDATE decisions SET recommended = '{}'").run(), /CHECK constraint/);
+			database.prepare("UPDATE decisions SET recommended = '[7]'").run();
+			assert.throws(() => store.get("b", "Q1"), errorCode("schema"), "a mark for an option that does not exist");
+		} finally { database.close(); }
+	});
+
+	test("reload preserves resolutions, idempotency, and sequences", (t) => {
+		const path = databasePath(t);
+		let store = new SqliteInboxStore(path);
+		store.ask("a", input());
+		const saved = store.resolve("a", "Q1", 1, answered("Durable answer"));
+		const action = store.request("a", request());
+		const reported = store.resolve("a", action.id, 1, done("Merged at 09:10."));
+		store.close();
+		store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		assert.deepEqual(store.get("a", "Q1"), saved);
+		assert.deepEqual(store.ask("a", input()), saved);
+		assert.equal(store.ask("a", input({ toolCallId: "second" })).id, "Q2");
+		assert.deepEqual(store.get("a", "OA1"), reported);
+		assert.deepEqual(store.request("a", request()), reported);
+		assert.equal(store.request("a", request({ toolCallId: "second" })).id, "OA2");
+	});
+
+	test("multiple processes allocate contiguous unique IDs and deduplicate a shared ask", async (t) => {
+		const path = databasePath(t);
+		const worker = `
+			import { SqliteInboxStore } from ${JSON.stringify(storeUrl)};
+			const [path, worker, count] = process.argv.slice(1);
+			const store = new SqliteInboxStore(path);
+			const base = ${JSON.stringify(input())};
+			const shared = store.ask('project', base);
+			const ids = [];
+			for (let i = 0; i < Number(count); i++) {
+				ids.push(store.ask('project', {...base, toolCallId: worker + ':' + i}).id);
+			}
+			store.close();
+			console.log(JSON.stringify({shared: shared.id, ids}));
+		`;
+		const results = await Promise.all(Array.from({ length: 4 }, (_, workerId) =>
+			execute(process.execPath, ["--input-type=module", "-e", worker, path, String(workerId), "15"], { timeout: 30_000 }),
+		));
+		const parsed = results.map((result) => JSON.parse(result.stdout));
+		assert.equal(new Set(parsed.map((r) => r.shared)).size, 1);
+		const store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		assert.equal(new Set(parsed.flatMap((r) => r.ids)).size, 60);
+		assert.deepEqual(store.list("project").map((d) => d.number), Array.from({ length: 61 }, (_, i) => i + 1));
+	});
+
+	test("competing process CAS saves have exactly one winner", async (t) => {
+		const path = databasePath(t);
+		const store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		store.ask("a", input());
+		const worker = `
+			import { SqliteInboxStore } from ${JSON.stringify(storeUrl)};
+			const store = new SqliteInboxStore(process.argv[1]);
+			try {
+				store.resolve('a', 'Q1', 1, { status: 'answered', answer: process.argv[2] });
+				console.log('saved');
+			} catch (error) { console.log(error.code); }
+			finally { store.close(); }
+		`;
+		const results = await Promise.all(["first", "second"].map((answer) =>
+			execute(process.execPath, ["--input-type=module", "-e", worker, path, answer], { timeout: 30_000 }),
+		));
+		assert.deepEqual(results.map((r) => r.stdout.trim()).sort(), ["conflict", "saved"]);
+		const saved = asQuestion(store.get("a", "Q1"));
+		assert.equal(saved.revision, 2);
+		assert.ok(["first", "second"].includes(saved.answer!));
+	});
+
+	test("failed inserts roll back the project sequence and release the transaction", (t) => {
+		const path = databasePath(t);
+		const store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		const database = new DatabaseSync(path);
+		try {
+			// Backend-only fault injection, after sequence allocation but before insert.
+			database.exec("CREATE TRIGGER fail_insert BEFORE INSERT ON decisions BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
+			assert.throws(() => store.ask("a", input()), /injected failure/);
+			assert.deepEqual(store.list("a"), []);
+			database.exec("DROP TRIGGER fail_insert");
+			assert.equal(store.ask("a", input()).id, "Q1");
+		} finally { database.close(); }
+	});
+
+	test("the final safe revision remains readable but cannot overflow", (t) => {
+		const path = databasePath(t);
+		const store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		store.ask("a", input());
+		const database = new DatabaseSync(path);
+		try {
+			database.prepare("UPDATE decisions SET revision = ?").run(Number.MAX_SAFE_INTEGER - 1);
+			const final = store.resolve("a", "Q1", Number.MAX_SAFE_INTEGER - 1, answered("Final revision"));
+			assert.equal(final.revision, Number.MAX_SAFE_INTEGER);
+			assert.deepEqual(store.get("a", "Q1"), final);
+			assert.throws(() => store.resolve("a", "Q1", final.revision, pending), errorCode("validation"));
+		} finally { database.close(); }
+	});
+
+	test("corrupt bytes are rejected without resetting the file", (t) => {
+		const path = join(temporary(t), "questions.sqlite");
+		const bytes = Buffer.from("This is not SQLite. Preserve these bytes.\0\xff");
+		writeFileSync(path, bytes);
+		assert.throws(() => new SqliteInboxStore(path), errorCode("schema"));
+		assert.deepEqual(readFileSync(path), bytes);
+	});
+
+	test("unknown versions and unversioned existing schemas fail closed", (t) => {
+		for (const version of [0, 999]) {
+			const path = join(temporary(t), "questions.sqlite");
+			const database = new DatabaseSync(path);
+			database.exec(`CREATE TABLE precious(data TEXT); INSERT INTO precious VALUES ('keep me'); PRAGMA user_version = ${version}`);
+			database.close();
+			const before = readFileSync(path);
+			assert.throws(() => new SqliteInboxStore(path), errorCode("schema"));
+			assert.deepEqual(readFileSync(path), before);
+		}
+	});
+
+	test("a claimed supported version without the required schema is not recreated", (t) => {
+		const path = join(temporary(t), "questions.sqlite");
+		const database = new DatabaseSync(path);
+		database.exec("PRAGMA user_version = 1");
+		database.close();
+		const before = readFileSync(path);
+		assert.throws(() => new SqliteInboxStore(path), errorCode("schema"));
+		assert.deepEqual(readFileSync(path), before);
+	});
+
+	test("directory and file are private without chmodding existing ancestors", (t) => {
+		const ancestor = temporary(t);
+		chmodSync(ancestor, 0o755);
+		const directory = join(ancestor, "decisions");
+		mkdirSync(directory, { mode: 0o777 });
+		chmodSync(directory, 0o777);
+		const path = join(directory, "questions.sqlite");
+		writeFileSync(path, "", { mode: 0o666 });
+		chmodSync(path, 0o666);
+		const store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		assert.equal(statSync(ancestor).mode & 0o777, 0o755);
+		assert.equal(statSync(directory).mode & 0o777, 0o700);
+		assert.equal(statSync(path).mode & 0o777, 0o600);
+	});
+
+	test("symlink database files are rejected without touching their targets", (t) => {
+		const directory = temporary(t);
+		const target = join(directory, "target");
+		writeFileSync(target, "keep me");
+		const path = join(directory, "questions.sqlite");
+		symlinkSync(target, path);
+		assert.throws(() => new SqliteInboxStore(path));
+		assert.equal(readFileSync(target, "utf8"), "keep me");
+	});
+});

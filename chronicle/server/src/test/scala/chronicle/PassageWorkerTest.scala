@@ -14,7 +14,7 @@ import scala.concurrent.duration.*
 
 abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
-  protected def suiteConfig(): Config = { val base=Fixtures.config(); base.copy(annotation=base.annotation.copy(timeoutSeconds=900,requestPolicy=AnnotationRequestPolicy("glm-max-reasoning:responseTokens65536",65536,io.circe.Json.obj())),indexing=IndexingCapacity(2,2,3)) }
+  protected def suiteConfig(): Config = { val base=Fixtures.config(); base.copy(annotation=base.annotation.copy(timeoutSeconds=900,requestPolicy=AnnotationRequestPolicy("glm-max-reasoning:responseTokens65536",65536,io.circe.Json.obj("chat_template_kwargs"->io.circe.Json.obj("reasoning_effort"->io.circe.Json.fromString("max"))))),indexing=IndexingCapacity(2,2,3)) }
   /** A case's configuration, catalog and archive, and the change of an owner's target profile. */
   protected def withArchive(f: (Config,IndexProfileCatalog,SessionArchive & PassageReader,(String,String) => Unit) => Unit): Unit =
     adapter.store(suiteConfig())(store => f(store.config,store.catalog,store.archive,store.retarget))
