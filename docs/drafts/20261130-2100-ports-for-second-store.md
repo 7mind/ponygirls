@@ -3628,7 +3628,9 @@ decided them: Q354 ("every `503` for a failure of the store carries `Retry-After
 a recovering finish answers `503` with it when the store failed"), Q355 ("open before answering"), and, on what
 the slice found while it built them, Q371 (one line of an existing case) and Q373 (one rule for the account plane,
 and the admission at a recovering finish). This slice builds them and nothing else: no ClickHouse code, no port's
-signature, nothing under `shared/`. On PostgreSQL the units of work and their statements are as they were (16.5).
+signature, nothing under `shared/`. On PostgreSQL the units of work and their statements are as they were (16.5),
+but for one flow since 16.10: a document navigation that its first authorisation refuses `password-required` takes
+one unit of work where it took two (16.11).
 Evidence: `.local/storage-ports/evidence/manure-store-replies/`, with `verification.txt` as its index. A second
 round after the two reviews (slice M-R1-2, 2026-12-04, by a second author) built two more decisions, Q378 and Q379,
 and five corrections: 16.9, and the sentences of 16.3, 16.4 and 16.7 that it changed.
@@ -3963,8 +3965,9 @@ is seen, "runtime role is least privilege …" (which differs between the base's
 revalidates stale idle page …", which made one poll in the seven traces of the day before and two in this trace and
 in the control of the first round's code; a later trace of the round made one again, so its count is the run's and
 no code's. Twenty cases are only in the slice. No unit of an
-existing case changed: of the round's changes of main code only the fallbacks' (item 2) can change which units a
-request takes, and only for a request that is refused after its first unit, which no earlier case makes.
+existing case changed up to that commit: of these changes of main code only the fallbacks' (item 2) can change
+which units a request takes, and only for a request that is refused after its first unit, which no earlier case
+makes. The change of 16.10 does change the units of one existing case (16.11).
 
 **Found, and not changed.**
 
@@ -3992,8 +3995,9 @@ session to exchange (a bearer), and after `password-required`. A later authorisa
 internal artifact made external between the two was answered the unlock page (`200` at the root, `404` at a file's
 path). `Http.content` now takes what the navigation's authorisation found (`First`): nothing asked (the content's
 own authorisation is the request's first, with its fallback, as before); authorised; refused `password-required`
-(the unlock page's policy answers by that refusal, and the content is not asked again: the ordinary locked landing
-page, in one unit of work where it took two); refused with nothing leading on (every authorisation of the content
+(at a path that is not under `/__manure/` the unlock page's policy answers by that refusal, and the content is not
+asked again: the ordinary locked landing page, in one unit of work where it took two, also in the existing case
+of 16.11; the viewer's path authorises once more with an offered password); refused with nothing leading on (every authorisation of the content
 is a later unit, whose refusal is `401` with its code). Looked at for other re-entries of an authorisation in the
 route, and found none: the viewer's branch and `serveFile` (their refusals were raised already), the exchange's own
 units (`createGrant`, `redeem`: raised), the content's commands and `/__manure/password` (each its request's first
@@ -4023,3 +4027,30 @@ that returns at once is the guard of the second case.
 Beside them, one sentence of the first round made true (an advisory of the other family): after `state-conflict`
 for a recovery that failed with a file error the artifact is `publishing`, or `ready` where the file error came
 after the recovery's unit had committed (16.3; the Scaladoc of `Artifacts.finish`).
+
+### 16.11 After the review of `57b470b5e` (slice M-R1-2, 2026-12-04)
+
+**An owner that is ended before its first step** (one family's required change). The owner's cleanup, the answer
+`unavailable` to the request that waits for the open and the owner's leaving of the registry, was the owner's own
+guarantee, and a fiber that is ended before its first step runs nothing of itself. A request ended while its owner
+was still queued left the owner counted until the service ended; the end of the service over a queued owner left a
+request waiting for its open until its own time. `HeldContent.open` now has one effect for each open that ends it
+from outside: the owner is ended, the request is answered, the owner is forgotten, and each part does nothing when
+it was done. The request's end, an answer that fails and the end of the service run it, the last through the
+registry, which holds that effect for each owner; the owner's own guarantee stays for its own ends. An owner ended
+before its first step opens nothing. Two cases of `HeldContentSuite` on `Stepwise`, each asserting first what the
+runtime's record shows of where it stands (only the case, the request and the other side of a pair have taken a
+turn; nothing opened; one owner counted): ended by the pair, the request leaves no owner counted; ended by the
+service, its request is answered `unavailable`. On the main code of `57b470b5e` both fail (the owner stays counted;
+the request waits for ever), and so they do under the two mutations that end the owner alone.
+
+**The statement trace after 16.10** (the other family's advisory: the record denied a difference). One trace of
+`8d6d0b1e5`, the last commit that changes a source, against the trace of `ceae6c3a2`: 275 cases, 270 identical and
+3 in another order as in the controls; two differ, and the new case of 16.10 is only in the later one. The first is
+the change of 16.10 in an existing case: "locked external document navigation retains packaged and builtin password
+pages and missing-path controls" has 43 units where it had 53 (291 statements for 351), one transaction fewer for
+each of its ten navigations that the first authorisation refuses `password-required`; what it is answered is as it
+was. The second is the deletion beside readers, which differs by run (16.5). Nothing else differs.
+
+**Not built in this round**, by the governor's ruling, and on the follow-up list: the two mutations of 16.9 that
+move a fallback back behind the open name texts that 16.10 rewrote; given the new texts they are to be run again.
