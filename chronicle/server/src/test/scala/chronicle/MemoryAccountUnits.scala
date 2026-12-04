@@ -1,7 +1,9 @@
 package chronicle
 
+import chronicle.api.{GroupsResult,ReindexStatusResult,Result,RetryFailedPlan,RetryFailedResult}
 import java.nio.file.Files
 import java.time.Clock
+import java.util.UUID
 import scala.collection.mutable
 import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGrant,AccountIssued,AccountLogin,AccountOrigin,AccountReads,AccountSession,AccountSessions,AccountStore,AccountToken,AccountUser,
   DeclaredDirectory,Derived,IdentityHistory,ImperativeAccounts,ImperativePolicy,ImperativeSettings,IndexingPolicy,IndexingPreferences,IndexingService,LifecycleRecord,ManagedToken,MemoryAccountRows,
@@ -46,8 +48,23 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   *
   * Strict: it answers nothing it does not keep. The owners' indexing preferences are the archive's own
   * (`indexingChoices`, which its claims and reads judge by), not the library's rows: the store of a unit refuses
-  * them. The archive keeps no key of a second factor: the diagnostic that counts by one is refused. */
-final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock) extends AccountUnits {
+  * them. The archive keeps no key of a second factor: the diagnostic that counts by one is refused.
+  *
+  * '''The owner's mutations''' ([[OwnerMutations]]) are units of the same kind, over the same rows and under the
+  * same lock, so this class is the archive's side of both ports: a unit of an owner's mutations is an account unit
+  * with the owner's part (`Owning`), run by the one `unit` that runs every unit that may write, refused inside an
+  * open unit and refused after its end as any other. How that port's guarantees are kept here. One unit at a time:
+  * two units of one owner never overlap, and the mutex has nothing to take. Such a unit keeps, beside what every
+  * account unit keeps, everything else it may change (`Archive.keptWhole`: the receipts, groups and invitations,
+  * and the archive's sources and jobs with what hangs on them), and puts all of it back when its work throws, with
+  * the library's rows. A step that the work attempts keeps the same at its own start, and the library's rows by a
+  * unit of the rows inside the unit's: for a refusal that the work named both are put back, and the unit goes on
+  * with what it held before the step. The receipts, the groups and the invitations are the archive's rows
+  * (MemoryOwnerRows), the operations on an owner's jobs and sources the archive's own. The units that only read
+  * are units too: one state for all that one of them reads, as under the lock there is no other. Of the profile
+  * switch the archive has no model (no registered embedding spaces to compare, no jobs of another profile to end):
+  * its plan and its apply are refused ([[MemoryAccountUnits.noProfileSwitch]]) and answer nothing. */
+final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock) extends AccountUnits with OwnerMutations {
   import MemoryAccountUnits.*
   private val rows=new MemoryAccountRows(clock)
   private def users: mutable.LinkedHashMap[String,User] = archive.users
@@ -80,7 +97,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def login(user: String): Option[String] = { live(); users.get(user).filter(_.enabled).map(_.login) }
     def credential(user: String): Option[String] = { live(); users.get(user).filter(_.enabled).map(_.credential) }
   }
-  private final class Writing extends Reading with AccountUnit {
+  private class Writing extends Reading with AccountUnit {
     /** Whether an activation of this unit was refused: such a refusal ends the unit, whatever its work then does. */
     var refused=false
     // A serving unit installs nothing: its library's store tells of the sessions it removes alone.
@@ -100,16 +117,65 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def updated(user: String,credential: String,enabled: Boolean): Boolean = { live(); users.get(user).fold(false) { known => changed(user,known.copy(credential=credential,enabled=enabled)); true } }
     def retained(name: String): Boolean = { live(); users.exists((id,row) => ImperativePolicy.fold(id)==name || ImperativePolicy.fold(row.login)==name) }
   }
-  def write[A](work: AccountUnit => A): A = alone {
-    val before=archive.kept()
-    val unit=new Writing
+  /** The unit of one owner's mutations ([[OwnerUnit]]): the account unit with the owner's part, over the archive's
+    * rows of receipts, groups and invitations and its operations on the owner's jobs and sources. Every member asks
+    * first whether the unit has ended, as the account unit's do. */
+  private final class Owning(owner: String) extends Writing with OwnerUnit {
+    private def owned: MemoryOwnerRows = { live(); archive.owned }
+    def receipted(request: UUID,digest: String,token: Option[UUID])(execute: => Result): Receipted = owned.receipt(owner,request) match {
+      case Some(stored) => OwnerMutations.bound(stored.digest,digest); Receipted(stored.answered,true,stored.token)
+      case None =>
+        val response=execute
+        owned.record(owner,request,digest,response,token)
+        Receipted(response,false,token)
+    }
+    /** What the step may change is kept at its start: the archive's own state, and the library's rows by a unit of
+      * the rows inside the unit's, which undoes them when the step throws. For a refusal that the work named the
+      * archive's state is put back too, and the unit goes on; any other failure passes, to the unit's own end. */
+    def attempt[A](step: => A)(refusal: PartialFunction[Throwable,A]): A = {
+      live()
+      val before=archive.keptWhole()
+      try rows.unit(step) catch { case failure: Throwable if refusal.isDefinedAt(failure) => before(); refusal(failure) }
+    }
+    def memberships(user: String): Int = owned.memberships(user)
+    def created(group: UUID,name: String): Unit = owned.create(group,owner,name)
+    // One unit at a time: a group and an invitation that a unit takes have nothing to take.
+    def held(group: UUID): Boolean = owns(group)
+    def owns(group: UUID): Boolean = owned.owner(group).contains(owner)
+    def members(group: UUID): Int = owned.membersOf(group)
+    def invitations(group: UUID): Int = owned.invitationsTo(group)
+    def invited(invitation: UUID,group: UUID,target: String): Unit = owned.invite(invitation,group,target)
+    def invitation(invitation: UUID): Option[UUID] = owned.invitation(invitation,owner)
+    def accepted(invitation: UUID,group: UUID): Unit = owned.accept(invitation,group,owner)
+    def removed(group: UUID,user: String): Unit = owned.remove(group,user)
+    def deleted(group: UUID): Unit = owned.delete(group)
+    def retryJob(job: UUID): Unit = { live(); archive.retryJob(owner,job) }
+    def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult = { live(); archive.retryFailed(owner,request,targetProfile,selectionHash,confirm) }
+    def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = { live(); archive.reindex(owner,request,targetProfile,selectionHash,confirm) }
+    def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = { live(); throw new UnsupportedOperationException(noProfileSwitch) }
+    def purge(source: UUID): Boolean = { live(); archive.purge(owner,source) }
+  }
+  /** One unit that may write, with `view` as its view: `before` puts back what the unit may change of the archive's
+    * own state, the library's rows undo themselves, when its work throws or an activation of it was refused. */
+  private def unit[U <: Writing,A](before: () => Unit,view: U)(work: U => A): A =
     // Work that returns after an activation of it was refused: its answer is the unit's, and nothing of it is kept.
-    try rows.unit { val answer=work(unit); if(unit.refused) throw new Unkept(answer) else answer } catch {
+    try rows.unit { val answer=work(view); if(view.refused) throw new Unkept(answer) else answer } catch {
       case unkept: Unkept => before(); unkept.answer.asInstanceOf[A]
       case failure: Throwable => before(); throw failure
-    } finally unit.end()
-  }
+    } finally view.end()
+  def write[A](work: AccountUnit => A): A = alone(unit(archive.kept(),new Writing)(work))
   def read[A](work: AccountReading => A): A = alone { val view=new Reading; try work(view) finally view.end() }
+
+  // OwnerMutations: a unit of an owner's mutations, and the units that only read beside them.
+  def mutate[A](owner: String)(work: OwnerUnit => A): A = alone(unit(archive.keptWhole(),new Owning(owner)) { view => view.mutex(owner); work(view) })
+  /** A unit that only reads in which the caller's credential is judged first, by the unit's reading of the accounts. */
+  private def judging[A](judged: AccountReading => Unit)(read: => A): A = alone { val view=new Reading; try { judged(view); read } finally view.end() }
+  def groups(user: String): GroupsResult = alone(archive.owned.listed(user))
+  def receipt(owner: String,request: UUID): Result = alone(archive.owned.receipt(owner,request).fold(throw OwnerMutations.noReceipt)(_.answered))
+  def retryFailedPlan(owner: String): RetryFailedPlan = alone(archive.retryFailedPlan(owner))
+  def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = judging(judged)(archive.reindexPlan(owner))
+  def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = throw new UnsupportedOperationException(noProfileSwitch)
+  def reindexStatus(owner: String,request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = judging(judged)(archive.reindexStatus(owner,request))
 
   /** The accounts' part of a start's first phase, inside the phase and under the archive's lock: `phase` as one
     * unit, with the library's rows as it found them when it throws. The archive puts back what is its own. A start
@@ -155,6 +221,8 @@ object MemoryAccountUnits {
   val ended = "the in-memory archive's account unit has ended: a view of it is usable until its unit ends"
   /** The refusal of a unit that the work of an open unit begins. */
   val nested = "the in-memory archive runs one account unit at a time: a unit inside a unit"
+  /** The refusal of the profile switch, its plan and its apply. */
+  val noProfileSwitch = "the in-memory archive has no model of an owner's profile switch (no registered embedding spaces to compare, no jobs of another profile to end): its plan and its apply are not answered here"
   /** A row of the projection (`ch_users`): what the last start declared, what earlier starts left, disabled, and the
     * imperative accounts that have been active. */
   final case class User(login: String,enabled: Boolean,credential: String)
@@ -169,6 +237,24 @@ object MemoryAccountUnits {
     def targeted(owner: String): Unit
     /** What a unit may change of the archive's own state, kept: the answer puts it back. */
     def kept(): () => Unit
+
+    // ---- for the owner's mutations (OwnerMutations) ----
+
+    /** Everything a unit of an owner's mutations may change of the archive's own state, kept: what `kept` keeps,
+      * the receipts, groups and invitations, and the sources and jobs with what hangs on them. The answer puts it
+      * back. */
+    def keptWhole(): () => Unit
+    /** The archive's rows of receipts, groups and invitations. */
+    def owned: MemoryOwnerRows
+    /** The archive's operations on an owner's jobs and sources, each as [[OwnerUnit]] and [[OwnerMutations]] state
+      * the member of the same name. */
+    def retryJob(owner: String,job: UUID): Unit
+    def retryFailedPlan(owner: String): RetryFailedPlan
+    def retryFailed(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult
+    def reindexPlan(owner: String): OwnerReindexPreview
+    def reindex(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome
+    def reindexStatus(owner: String,request: UUID): ReindexStatusResult
+    def purge(owner: String,source: UUID): Boolean
   }
   /** Settings for a read of the merged directory by a start, which is given the switch and no settings: the directory
     * asks of them only that they are there (the library reads it by the switch alone inside an installation only).

@@ -392,7 +392,7 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
   def disable(user: String): Unit = value.setEnabled(user,false)
   def accounts: AccountUnits = value.accounts
-  def auth(declared: Config): Auth = Auth.over(value.accounts,MemoryStore.noMutations,declared,new JobBudget(JobLimits.production,clock),clock)
+  def auth(declared: Config): Auth = Auth.over(value.accounts,value.accounts,declared,new JobBudget(JobLimits.production,clock),clock)
   /** The directory of a unit as `auth` reads it. */
   private def directory(auth: Auth,unit: AccountUnit): Vector[ponygirls.auth.AccountUser] = unit.accounts.directory(auth.accounts.map(_.settings),auth.declared)
   def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult = value.accounts.write { unit =>
@@ -461,18 +461,6 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def evidence(job: UUID): WorkerEvidence = value.workerEvidence(job)
 }
 object MemoryStore {
-  /** The owner's mutations of an in-memory store while its archive keeps no receipt, group or invitation: none. Every
-    * member is refused, as an `Auth` over account units alone refused an owner's mutation. */
-  private[chronicle] val noMutations: OwnerMutations = new OwnerMutations {
-    private def none: Nothing = throw new UnsupportedOperationException("the in-memory archive keeps no receipt, group or invitation: an owner's mutation, and a read of an owner's groups, receipts and plans, are not offered")
-    def mutate[A](owner: String)(work: OwnerUnit => A): A = none
-    def groups(user: String): GroupsResult = none
-    def receipt(owner: String,request: UUID): Result = none
-    def retryFailedPlan(owner: String): RetryFailedPlan = none
-    def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = none
-    def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = none
-    def reindexStatus(owner: String,request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = none
-  }
   /** Where an in-memory store's clock starts: an instant of its own, so that no case reads it as this process's time, and
     * one after every time the suites plant as a past one (since when a job waits), as PostgreSQL's clock is. */
   val start: Instant = Instant.parse("2030-01-01T00:00:00Z")
