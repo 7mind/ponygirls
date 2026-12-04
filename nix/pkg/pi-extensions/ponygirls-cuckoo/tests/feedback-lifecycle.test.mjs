@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { CONFIG_DIR_NAME, SessionManager } from '@earendil-works/pi-coding-agent';
 import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
+import { eventBus } from './fixtures/event-bus.mjs';
 import { checkpoints, historyText } from '../src/report.ts';
 import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, COMMENTS_TYPE, savedComments, undeliveredComments } from '../src/comments.ts';
 import { INQUIRY, INQUIRY_TYPE, RESUME_TYPE, STATE_TYPE, stateOnBranch } from '../src/state.ts';
@@ -31,7 +32,7 @@ function fixtureWith(t, builtIn) {
   const preferences = { path: 'memory:cuckoo', read: () => ({ enabled: false, policy: { kind: 'relative', value: 15 } }), write() { assert.fail('preference write not expected'); } };
   const questionStore = { place: 'memory:questions', read: () => { if (questionFault !== null) throw questionFault; return { questions, enabled: switches }; }, write: value => { questions = [...value.questions]; switches = { ...value.enabled }; } };
   const pi = {
-    registerTool() {}, getActiveTools: () => [], setActiveTools() {}, registerShortcut() {},
+    registerTool() {}, getActiveTools: () => [], setActiveTools() {}, registerShortcut() {}, events: eventBus(),
     on: (name, fn) => handlers.set(name, fn), registerCommand: (name, command) => commands.set(name, command),
     appendEntry: (type, data) => manager.appendCustomEntry(type, structuredClone(data)),
     // Like Pi: an idle session appends a message sent without triggerTurn at once; a triggered one starts a run.
