@@ -9,11 +9,12 @@ import { MAX_PENDING_EVENTS, type Evidence, type SourceCursor } from './model.ts
 import { randomUUID } from 'node:crypto';
 import type { PreferenceStore } from './preferences.ts';
 import type { ScopedConfiguration } from './project-config.ts';
-import type { ScopedSettingsScope } from '@ponygirls/pi-settings';
+import { journalOf, type ScopedSettingsScope } from '@ponygirls/pi-settings';
 import type { HistorianSettingsSnapshot } from './scoped-values.ts';
 import { ProjectSettings, type ConfirmDisclosure, type ProjectApplyResult } from './project-settings.ts';
 import { ConfigurationFence, type ConfigurationObservation } from './configuration-fence.ts';
 import { acquireSessionLock, JournalStore } from './store.ts';
+import { JournalEntries } from './journal-entries.ts';
 import { HistorianWorker, OBJECTIVE_VERSION } from './worker.ts';
 import { WorkerFailure, type AttemptFinish, type AttemptSummary } from './attempt.ts';
 import { ChroniclePreferences, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
@@ -73,6 +74,7 @@ export class HistorianController {
   private activeConfiguration: string | null = null;
   private readonly configurationFence = new ConfigurationFence();
   private readonly projectSettings: ProjectSettings;
+  private readonly journalEntries = new JournalEntries();
   private readonly chroniclePreferences: ChroniclePreferences;
   private uploading: Promise<void> | null = null;
   private uploadRequest: AbortController | null = null;
@@ -189,7 +191,7 @@ export class HistorianController {
     const capacity = MAX_PENDING_EVENTS - store.pending(this.owner);
     if (capacity < 0) throw new Error('Historian pending capacity invariant violated');
     const evidence: Evidence[] = []; const gaps: string[] = [];
-    const main = this.ctx.sessionManager.getEntries();
+    const main = this.journalEntries.read(journalOf(this.ctx.sessionManager));
     const start = baseline ? main.length : (cursors.get('main') ?? 0);
     if (start > main.length) throw new Error('Main history shrank; refusing to reset capture cursor');
     const end = Math.min(main.length, start + Math.min(PAGE_RECORDS, capacity));
