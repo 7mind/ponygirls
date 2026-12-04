@@ -5,7 +5,7 @@ import { parseScopedToggleCommand, parseToggleCommand, resolveScopedSetting, ses
 import { BORDER_ORDER, CustomViewToggle, FactsView, borderBadge, borderBadgeCompact, formatCompact, formatCount, homeRelative, type BorderBadge, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions } from "@ponygirls/pi-ui";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
-import { defineTool, estimateTokens, getAgentDir, type BoundaryState, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
+import { defineTool, estimateTokens, getAgentDir, type BoundaryState, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX_LIST_ITEMS, MAX_READ_CHARS, RECALL_TOOL, ArchiveLedger, planArchiveWith, recallArchiveWith, restoreArchiveWith, restoreRequestWith, type RecallRequest } from "./src/archive.ts";
 import { FileArchiveProjectStore, FilePreferenceStore, validateThresholds, type ArchiveDefaults, type ArchiveThresholds, type PreferenceStore } from "./src/preferences.ts";
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE } from "./src/session-settings.ts";
@@ -163,6 +163,10 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
     }), { placement: "borderBottomLeft", order: BORDER_ORDER.archive });
   }
   function refresh(ctx: ExtensionContext, reconcileTools: boolean): boolean {
+    return refreshOn(ctx, ctx.sessionManager.getBranch(), reconcileTools);
+  }
+  /** `branch` is the session's current branch: a handler that needs it anyway reads it once. */
+  function refreshOn(ctx: ExtensionContext, branch: SessionEntry[], reconcileTools: boolean): boolean {
     try {
       const snapshot = configuration.read(ctx);
       const defaults = { enabled: resolveScopedSetting(snapshot, 'enabled', 'global').value, ...resolveScopedSetting(snapshot, 'thresholds', 'global').value };
@@ -173,7 +177,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
       mode = { kind: "fault", message: String(error) };
       warn(ctx, `${mode.message}; automatic archival stopped. Check global defaults at ${preferences.path} and session setting records.`);
     }
-    const hasArchives = ctx.sessionManager.getBranch().some((e) => e.type === "custom" && e.customType === ARCHIVE_TYPE);
+    const hasArchives = branch.some((e) => e.type === "custom" && e.customType === ARCHIVE_TYPE);
     const wanted = (mode.kind === "ready" && mode.effective.enabled) || hasArchives;
     const changed = visible !== wanted;
     if (changed) {
@@ -196,9 +200,9 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   }
   function boundary(event: BoundaryState, ctx: ExtensionContext): { entries: SessionBoundaryDraft[] } | undefined {
     try {
-      const enabled = refresh(ctx, false);
-      if (event.outcome !== "completed" || (ctx.signal !== undefined && ctx.signal.aborted)) return;
       const branch = ctx.sessionManager.getBranch();
+      const enabled = refreshOn(ctx, branch, false);
+      if (event.outcome !== "completed" || (ctx.signal !== undefined && ctx.signal.aborted)) return;
       // Preview includes earlier extensions' drafts; never compete for their targets.
       const competing = new Set(event.entries.filter((e) => e.type === "context_edit").map((e) => e.targetId));
       let additions: SessionBoundaryDraft[];
@@ -322,8 +326,8 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   pi.on("session_tree", (_event, ctx) => { settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });
   pi.on("context", (event, ctx) => {
     try {
-      const enabled = refresh(ctx, false);
       const branch = ctx.sessionManager.getBranch();
+      const enabled = refreshOn(ctx, branch, false);
       if (!enabled) return { messages: restoreRequestWith(ledger, branch, event.messages) };
       recallArchiveWith(ledger, branch, { action: "list", offset: 0, limit: 1 });
     } catch (error) { return fail(ctx, error); }

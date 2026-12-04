@@ -19,6 +19,10 @@ function instance(manager) {
     getContextUsage: () => ({ tokens: 79000, contextWindow: 80000 }), abort() {}, ui: { notify() {}, setWidget() {} } };
   registerContextArchive(pi, new MemoryPreferences());
   handlers.get("session_start")({}, ctx);
+  // Pi walks from the leaf to the root for every branch it is asked for.
+  let branchReads = 0;
+  const getBranch = manager.getBranch.bind(manager);
+  ctx.sessionManager = Object.create(manager, { getBranch: { value: (...args) => { branchReads++; return getBranch(...args); } } });
   const boundary = (name) => handlers.get(name)({ entries: [], outcome: "completed", context: { contextEntries: manager.buildSessionProjection().entries } }, ctx);
   return {
     context: () => handlers.get("context")({ messages: structuredClone(manager.buildSessionProjection().messages) }, ctx),
@@ -26,6 +30,7 @@ function instance(manager) {
     command: (args) => commands.get("context-archive").handler(args, ctx),
     recall: async (params) => (await tools.get(RECALL_TOOL).execute("call", params, undefined, undefined, ctx)).details,
     shutdown: () => handlers.get("session_shutdown")({}, ctx),
+    branchReadsIn: (event) => { const before = branchReads; event(); return branchReads - before; },
   };
 }
 /** A session whose old results and large commands were archived at boundaries by an earlier extension instance. */
@@ -79,6 +84,12 @@ test("whatever hands an original out hashes it at that moment, every time", asyn
   assert.deepEqual([restoration.hashes, restoration.value.entries.length], [archived, archived], "a native restoration of each");
   apply(manager, restoration.value.entries);
   assert.deepEqual([extension.context, extension.turnEnd, extension.context].map((event) => hashesIn(event).hashes), [0, 0, 0], "nothing left to restore");
+});
+
+test("an event asks pi for the branch once", () => {
+  const { manager } = archivedSession();
+  const extension = instance(manager);
+  assert.deepEqual([extension.context, extension.turnEnd, extension.beforeSettle].map(extension.branchReadsIn), [1, 1, 1]);
 });
 
 test("what an extension instance verified is released when its session shuts down", () => {
