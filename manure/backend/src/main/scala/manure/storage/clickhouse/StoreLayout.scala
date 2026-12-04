@@ -1,6 +1,7 @@
 package manure.storage.clickhouse
 
-import ponygirls.clickhouse.{Row,WriteView}
+import cats.effect.IO
+import ponygirls.clickhouse.{ClickHouseEngine,Row,WriteView}
 
 /** The two rows that make a database of the engine's tables a store of Manure's: the layout's number and the number
   * the store has for itself. `migrate` writes both once, in one unit, so a store has both or neither; every unit
@@ -8,6 +9,24 @@ import ponygirls.clickhouse.{Row,WriteView}
   */
 private[clickhouse] object StoreLayout:
   import ManureKinds.*
+  /** What every operation of the two root ports begins with: which of the engine's tables the database holds
+    * (`engine.laidOut`: one statement, which makes none). It answers whether the log, the table `control`, is there
+    * for a unit to read; there are four states.
+    *
+    *  - Neither table: no. No row of a store exists; an observation is empty, a view is `migration-required`, a
+    *    unit that may write fails by the engine, and `migrate` makes the tables.
+    *  - `incarnation` alone, which a first start leaves that failed between the two tables: no, and all as with
+    *    neither; `migrate` makes what is missing.
+    *  - Both: yes.
+    *  - `control` without `incarnation`: refused, by every operation, `migrate` too, which would otherwise complete
+    *    the tables over rows that nothing has judged. No statement of the engine leaves a database so, and the log
+    *    may hold a binding and a receipt: nothing answers that the store is empty, and nothing is made.
+    * @throws StoreRefusal `store-partly-there` for `control` without `incarnation` */
+  def readable(engine: ClickHouseEngine): IO[Boolean] = engine.laidOut.map { tables =>
+    if tables.control && !tables.incarnation then throw StoreRefusal(StoreRefusal.Reason.PartlyThere)
+    tables.control
+  }
+
   private val random = new java.security.SecureRandom
   /** A number of 63 bits that is not 0, drawn at random, as the in-memory store draws its own: two stores laid out
     * apart from each other differ in it, and a copy of a store carries it. */

@@ -9,9 +9,12 @@ package manure.storage.clickhouse
   * refused: the unit commits nothing, and nothing of it exists. It has no class of `ponygirls.storage.StorageFailure`;
   * a caller that goes by the classes takes it for an unknown outcome, which is less than is known and safe.
   *
+  * One reason is told before any unit, by the question every operation of the two ports begins with
+  * ([[StoreLayout.readable]]): a store that is partly there. Nothing is written or made then either.
+  *
   * The other failures of this store are the engine's and pass through the storage as they are: the four classes
   * (`ponygirls.storage.StorageFailure`), the engine's own (`ponygirls.clickhouse.ClickHouseFailure`: a database
-  * without the engine's tables fails a unit `store-unavailable`) and those of its queue and its readers' admission.
+  * without the engine's log fails a unit `store-unavailable`) and those of its queue and its readers' admission.
   *
   * The message is the reason's code and holds nothing of a row.
   */
@@ -45,3 +48,11 @@ object StoreRefusal:
       * itself. They stay the same for as long as the store exists"; a store that cannot name itself fails as the
       * store. */
     case IdentityInvalid extends Reason("store-identity-invalid")
+    /** The database holds the engine's log, the table `control`, and not the engine's other table, `incarnation`: a
+      * state that no statement of the engine or of this storage leaves (a table was dropped, or restored apart from
+      * the other). The log may hold a binding and a receipt that no unit of the engine can read, so no operation of
+      * the two ports answers for such a store, least of all that it is empty, and none makes the missing table: an
+      * operator repairs it. `RootBindingStore.observe` is "valid on a store that has no schema yet", which this is
+      * not; `RootBindingStore.migrate`: "After a call that was refused every reader finds what it found before";
+      * `RootMigrationStore`: "A failure of the store itself is raised as the store's own failure." */
+    case PartlyThere extends Reason("store-partly-there")

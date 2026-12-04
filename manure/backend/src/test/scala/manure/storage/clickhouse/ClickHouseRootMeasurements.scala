@@ -33,7 +33,7 @@ object ClickHouseRootMeasurements:
   /** A statement by what it is for the engine. */
   private def named(call: WireCall): String =
     val text = call.parameter("query").getOrElse(call.text)
-    List("SELECT count() AS present FROM system.tables" -> "laidOut","CREATE TABLE IF NOT EXISTS incarnation" -> "create incarnation",
+    List("SELECT countIf(name = 'control') AS control" -> "laidOut","CREATE TABLE IF NOT EXISTS incarnation" -> "create incarnation",
       "CREATE TABLE IF NOT EXISTS control" -> "create control","SELECT groupArray(name) AS names" -> "definitions","INSERT INTO incarnation" -> "register",
       "SELECT ifNull((SELECT seq FROM control" -> "head and clock","SELECT weight, arrayMap(r -> r.1, kept) AS kinds" -> "the unit's reads (getAll)",
       "INSERT INTO control" -> "block","SELECT groupArray(commit_id) AS holders FROM control" -> "read-back",

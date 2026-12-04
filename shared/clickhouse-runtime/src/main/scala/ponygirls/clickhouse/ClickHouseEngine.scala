@@ -188,23 +188,24 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     Floor.check(Floor.read(client), config.units)
   }
 
-  /** Whether the engine's two tables, `control` and `incarnation`, are both in the endpoint's database: one statement
-    * over `system.tables`, which shows a service's user the tables of its own database. It makes nothing and writes
-    * nothing. For an adapter whose port states what a store answers that was never laid out, where no unit can be
-    * asked: on a database without the tables a unit of an engine whose `createTables` was not called fails
-    * `store-unavailable`, and `createTables` would make them.
+  /** Which of the engine's two tables, `control` and `incarnation`, are in the endpoint's database: neither, both,
+    * or one, and which ([[EngineTables]]). One statement over `system.tables`, which shows a service's user the
+    * tables of its own database. It makes nothing and writes nothing. For an adapter whose port states what a store
+    * answers that was never laid out, where no unit can be asked: on a database without the tables a unit of an
+    * engine whose `createTables` was not called fails `store-unavailable`, and `createTables` would make them.
     *
     * It answers by the tables' names alone and verifies nothing: a table of one of the two names that is not the
-    * engine's is counted here, and refused where an engine starts on it or runs its first unit (`store-layout`,
-    * [[TableCheck]]). Where one of the two is there and the other is not, the answer is no: `createTables` makes
-    * the one that is missing and leaves the other. The answer is of the instant of the statement; another
-    * process's start may make the tables after it.
+    * engine's is told as there, and refused where an engine starts on it or runs its first unit (`store-layout`,
+    * [[TableCheck]]). Where one of the two is there and the other is not, the answer says which: with either
+    * missing a unit fails `store-unavailable`, and `createTables` would make the one that is missing and leave the
+    * other; whether that is right for a `control` that has lost its `incarnation` is the adapter's to say. The
+    * answer is of the instant of the statement; another process's start may make the tables after it.
     *
     * Fails `store-unavailable` when the server did not answer the statement or refused it (with the server's
     * exception code: 81 where the database does not exist). */
-  def laidOut: IO[Boolean] = IO.blocking {
-    client.bounded(TableCheck.present, Statements.OneRowAnswer)(_.whole("present")) match {
-      case Answer.Done(Vector(present)) => present == 2
+  def laidOut: IO[EngineTables] = IO.blocking {
+    client.bounded(TableCheck.present, Statements.OneRowAnswer)(row => EngineTables(row.whole("control") != 0, row.whole("incarnation") != 0)) match {
+      case Answer.Done(Vector(present)) => present
       case other => throw Statements.unavailable(other)
     }
   }

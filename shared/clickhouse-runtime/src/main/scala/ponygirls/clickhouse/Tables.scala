@@ -319,6 +319,19 @@ private[clickhouse] final class TableCheck(client: ClickHouseClient, database: S
     }
   }
 }
+/** Which of the engine's two tables a database holds, by their names alone: the answer of
+  * [[ClickHouseEngine.laidOut]]. `control` is the log, in which every row of a store is; `incarnation` holds the
+  * writers' registrations and no row of a store. Both: what a start leaves. Neither: a database that no start of an
+  * engine has touched.
+  *
+  * The engine makes `incarnation` before `control` and removes neither. So a start that failed between the two
+  * leaves `incarnation` alone, over which nothing was ever stored. `control` without `incarnation` is left by no
+  * statement of the engine, and the server refuses to drop `incarnation` from under a `control` whose constraint
+  * names it (its code 630; observed on 26.10.4.207) unless the statement switches that check off
+  * (`check_table_dependencies = 0`): the table was dropped so, or `control` was restored apart from it, and the log
+  * may hold a store. */
+final case class EngineTables(control: Boolean, incarnation: Boolean)
+
 private[clickhouse] object TableCheck {
   /** The most tables one statement asks for: each is a field of its request. */
   private val TablesPerStatement = 256
@@ -363,10 +376,11 @@ private[clickhouse] object TableCheck {
     * makes: the same text before the settings, and the same settings with the same values. */
   def same(held: String, made: String): Boolean = parts(held).exists(parts(made).contains)
 
-  /** How many of the engine's two tables the statement's database holds, by their names: one row of one number,
-    * whatever is there ([[ClickHouseEngine.laidOut]]). It reads no table of the engine's. */
+  /** Which of the engine's two tables the statement's database holds, by their names: one row of two numbers, each
+    * 0 or 1, whatever is there ([[ClickHouseEngine.laidOut]]). It reads no table of the engine's. */
   val present: Statement = Statement(
-    "SELECT count() AS present FROM system.tables WHERE database = currentDatabase() AND name IN ('control', 'incarnation') FORMAT JSONEachRow",
+    "SELECT countIf(name = 'control') AS control, countIf(name = 'incarnation') AS incarnation FROM system.tables " +
+      "WHERE database = currentDatabase() AND name IN ('control', 'incarnation') FORMAT JSONEachRow",
     Nil, List("max_threads" -> "1"), Payload.Alone)
 
   /** The definitions of the tables of `names` in the statement's database, as the server holds them: one row of two
