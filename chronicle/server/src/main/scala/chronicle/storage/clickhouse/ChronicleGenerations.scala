@@ -137,7 +137,29 @@ private[clickhouse] object Generations {
     }
   }
 
+  /** The tags of the pieces at the ordinals from `from` to below `until` of what the version holds, by one statement
+    * that answers nothing else of a piece: what the pieces a version's part adds replace of its parent's counts. */
+  def tags(view: ReadView, held: Held, from: Long, until: Long): Map[Long, List[String]] =
+    ordinals(view, held, from, until, "JSONExtract(r.value, 'tags', 'Array(String)') AS tags", None)(_.texts("tags").toList).toMap
+  /** The runs of pieces that the version `version` of `lineage` holds, in the order of their ordinals: each recorded
+    * part of pieces cut by the segment that holds it, the join by which every read of a generation finds its rows
+    * ([[Held]]), here over the whole of the version and in the unit that publishes it, whose own rows the statement
+    * reads with the committed ones. Bounded as a switch's segments are: more than `most` runs are refused
+    * `unit-too-large` before the unit has put the row that would name them. */
+  def runs(view: ReadView, lineage: UUID, version: Int, most: Int): Vector[PieceRun] = {
+    val kind = Kind.Piece.sql
+    val found = view.select(SnapshotQuery("SELECT p.s1 AS stage, p.s2 AS vectors, greatest(toInt64(p.a1[2]), toInt64(s.a1[2])) AS lo, least(toInt64(p.a1[4]), toInt64(s.a1[4])) AS hi " +
+      "FROM segs AS s ALL INNER JOIN parts AS p ON p.a2[1] = s.s1 WHERE s.n1 <= {version:Int64} AND s.n2 > {version:Int64} AND toInt64(p.a1[2]) < toInt64(s.a1[4]) AND toInt64(p.a1[4]) > toInt64(s.a1[2]) " +
+      "ORDER BY lo ASC LIMIT {most:UInt64}", List(SnapshotTable("segs", ChronicleKinds.LSeg.name, ChronicleKinds.LSeg.prefix(lineage, kind)), SnapshotTable("parts", ChronicleKinds.Batch.name, ChronicleKinds.Batch.prefix(lineage, kind))),
+      List("version" -> Parameter.Whole(version.toLong), "most" -> Parameter.Whole(most.toLong + 1L))))(record => PieceRun(record.text("stage"), record.text("vectors"), record.whole("lo"), record.whole("hi")))
+    if (found.size > most) throw chronicle.StorageFailure(chronicle.StorageFailureClass.UnitTooLarge, Some("published-runs"), new IllegalStateException(s"a published generation would hold more than $most runs of pieces"))
+    found
+  }
+
   // The rows a part stages.
+  /** A piece's words under the lexical rule `words` ([[chronicle.SearchWords]]), joined by single spaces: what the
+    * column `words` of `ch_pieces` holds and its text index splits again into the same words. */
+  def words(chunk: Chunk): String = chronicle.SearchWords.of(chronicle.SearchWords.document(chunk)).mkString(" ")
   private def text(value: String): StagedValue = StagedValue.Text(value)
   def passageRow(passage: ProblemPassages.Passage): StagedRow =
     StagedRow(passage.ordinal.toLong, List(text(passage.id.toString), text(Wire.encode(PassageInfo.codecJson, PassageStorage.info(passage)).noSpaces)))
@@ -147,7 +169,7 @@ private[clickhouse] object Generations {
     Json.obj("messageId" -> Json.fromString(span.messageId), "messagePosition" -> Json.fromInt(span.messagePosition), "start" -> Json.fromInt(span.start), "end" -> Json.fromInt(span.end)).noSpaces)))
   def pieceRow(piece: ProblemRows.Piece): StagedRow = {
     val encoded = Wire.encode(Chunk.codecJson, piece.chunk)
-    StagedRow(piece.ordinal.toLong, List(text(encoded.noSpaces), text(chronicle.TextFold.fold(s"${piece.chunk.text} ${piece.chunk.summary} ${piece.chunk.tags.mkString(" ")}")),
+    StagedRow(piece.ordinal.toLong, List(text(encoded.noSpaces), text(words(piece.chunk)),
       text(chronicle.ReadBudget.bytes(Json.obj("value" -> encoded)).toString), text(s"${piece.passageOrdinal} ${piece.source.messagePosition}")))
   }
   def vectorRow(piece: ProblemRows.Piece): StagedRow = StagedRow(piece.ordinal.toLong, List(StagedValue.Vector(piece.vector.iterator.map(_.toFloat).toVector)))
