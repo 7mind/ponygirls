@@ -68,7 +68,10 @@
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> -v expect_plan=<token> -f …
 -- Prints `DOWN035.<key>|<value>` lines, which carry counts and never a row, an id, an owner, a name or a digest; the last
 -- line is `DOWN035.result|<outcome>`. `absent`: under the name ch_tokens is nothing or an ordinary table (the move has
--- not run here, or the earlier release's table is there), nothing to do. `refused-another-relation`: under the name
+-- not run here, or the earlier release's table is there), nothing to do, exit 0. The same answer where a dry run or an
+-- apply finds an ordinary table there only once it has its lock (and a preflight a table or nothing at its
+-- snapshot): another transaction took the view away and put the table under the name while the script waited, as a
+-- way back that was taken meanwhile does; nothing is changed. `refused-another-relation`: under the name
 -- is a relation that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
 -- composite type, an index); the line `DOWN035.relation|<kind>` before it carries its kind as the catalog names it
 -- (pg_class.relkind), and nothing is read from it. The same two lines where another transaction put such a relation
@@ -259,7 +262,11 @@ FROM public.ponygirls_account_tokens t;
 BEGIN TRANSACTION READ ONLY ISOLATION LEVEL REPEATABLE READ;
 \endif
 -- The same checks again, in the transaction that changes: what is under the name now, which nothing replaces while this
--- transaction holds it. (In the preflight: at its snapshot.)
+-- transaction holds it. (In the preflight: at its snapshot.) They answer as the first checks do, an ordinary table
+-- among the answers: where another transaction took the view away and put a table under the name while this script
+-- waited for its lock, the lock that it was given is on that table, there is no move to take back, and the script
+-- says so as its first check would have, `absent`, and exits 0. (Nothing under the name is answered the same way; in
+-- a dry run and an apply that cannot be, since the first lock holds what the name has.)
 SELECT coalesce((SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass('public.ch_tokens')), '') AS d_kind \gset
 SELECT :'d_kind' NOT IN ('', 'r', 'v') AS d_other \gset
 \if :d_other
@@ -267,6 +274,13 @@ ROLLBACK;
 \echo DOWN035.relation|:d_kind
 \echo DOWN035.result|refused-another-relation
 DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: what is under the name ch_tokens is neither the view that migration 035 leaves nor a table'; END $$;
+\endif
+SELECT :'d_kind' = 'v' AS d_present \gset
+\if :d_present
+\else
+ROLLBACK;
+\echo DOWN035.result|absent
+\quit
 \endif
 SELECT coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclass('public.ch_tokens')), false)
   AND coalesce((SELECT array_agg(a.attname::text || ' ' || format_type(a.atttypid, a.atttypmod) ORDER BY a.attnum) FROM pg_attribute a

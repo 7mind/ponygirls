@@ -876,6 +876,35 @@ FOR EACH ROW WHEN (
     } finally let(writer)
   }}}
 
+  // A table under the name is the state before the move, and the script answers it so wherever it finds it: at its
+  // first check, and again once it has its lock. Found only there, the table was put under the name while the script
+  // waited: the view dropped and the earlier release's table made, as a way back that is taken meanwhile does it. The
+  // lock that the script is given is then on that table, there is no move to take back, and it says `absent` and
+  // exits 0 as its first check would have, where it refused before with the text of a view that is not the
+  // migration's. Shown by that replacement behind the lock (the barrier of the cases above).
+  test("down-035 answers a table that it finds under the name once it has its lock as it answers one at its first check: where the view is dropped and the earlier release's table is put under the name while the apply or the dry run waits for its lock, DOWN035.result|absent, exit 0, no other line and no error, and nothing changes") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    assert(mint(auth,session(auth,"a"),"kept").secret.nonEmpty)
+    val database=OwnedDatabase.name(config)
+    def apply(preflight: List[String])=List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN035.plan"))
+    /** The preflight of a database that migration 035 left: its lines. */
+    def preflight(): List[String] = {
+      val (exit,lines)=down(config)
+      assertEquals((exit,lines.last,db.transaction(under)),(0,"DOWN035.result|preflight-complete",(Some("v"),Some(view))),lines.mkString("\n"))
+      lines
+    }
+    /** What is under the name, the ledger row, and the names of the library's tokens. */
+    def state()=db.transaction(c => (kindUnder(c),ledger(c),held(c).map(_.name)))
+    List(false,true).foreach { dryRun =>
+      val plan=preflight()
+      val ran=behindItsLock(config,db,("VERBOSITY"->"sqlstate")::(if(dryRun) List("mode"->"dry-run") else apply(plan)))(holder => exec(holder,("DROP VIEW ch_tokens"::earlierTokens)*))
+      assertEquals(((ran.exit,ran.out.linesIterator.toList,states(ran)),state()),((0,List(s"DOWN035.database|$database","DOWN035.result|absent"),Nil),(Some("r"),true,List("kept"))),s"a table under the name behind the lock, dry run $dryRun")
+      // The table is empty and the tokens are in the library's table still: the migration's view again.
+      db.transaction { c => exec(c,"DROP TABLE ch_tokens"); migrate(c) }
+    }
+  }}}
+
   // The rows that the way back judges, copies and deletes are those of the table that its third lock holds: its view
   // of the rows is made inside the transaction that changes, after the locks. A view keeps the table it was made on,
   // whatever name that table has later: made before the locks, it would read the earlier table where another
