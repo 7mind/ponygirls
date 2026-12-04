@@ -19,8 +19,8 @@
 -- `DOWN034.result|<outcome>`. `absent`: under the name ch_sessions is nothing or an ordinary table (the move has not run
 -- here, or the earlier release's table is there), nothing to do, exit 0. The same answer where a dry run or an apply
 -- finds an ordinary table there only once it has its lock (and a preflight a table or nothing at its snapshot):
--- another transaction took the view away and put the table under the name while the script waited, as a way back
--- that was taken meanwhile does; nothing is changed. `refused-another-relation`: under the name is a
+-- another transaction took the view away and put the table under the name while the script waited for its lock;
+-- nothing is changed. `refused-another-relation`: under the name is a
 -- relation that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
 -- composite type, an index); the line `DOWN034.relation|<kind>` before it carries its kind as the catalog names it
 -- (pg_class.relkind), and nothing is read from it. The same two lines where another transaction put such a relation
@@ -42,6 +42,13 @@
 -- again. Two ends of a dry run or an apply are no refusals of the script's and print no `DOWN034.result` line: one
 -- of its locks is not granted within 5 s (lock_timeout), or the name holds nothing when its lock is taken.
 -- PostgreSQL's own error then ends the script (SQLSTATE 55P03, 42P01), exit 3, nothing changed.
+-- A third such end, in every mode, the preflight among them: a run that is started while another run of this script
+-- holds the name, inside its transaction that changes, waits at its first check, where the comparison of the view's
+-- definition asks for the view shared. Where the other run then commits, having taken the move back, the view that
+-- was waited for is gone and PostgreSQL's own error ends the run (SQLSTATE XX000, "could not open relation with OID
+-- ..."), exit 3, with the `DOWN034.database` line alone and nothing changed: run the preflight again. Where the
+-- other run rolls back (a dry run, a refusal) the waiting run goes on; where the name is held for more than the 5 s,
+-- the wait ends as above, 55P03.
 -- The transaction that changes states its isolation level, READ COMMITTED: the default of the caller's connection
 -- (default_transaction_isolation) does not matter. The preflight reads in one snapshot (READ ONLY, REPEATABLE READ).
 -- Tested by chronicle/server/src/test/scala/chronicle/SharedSessionsMigrationTest.scala.
