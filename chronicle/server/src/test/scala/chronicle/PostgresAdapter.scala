@@ -49,24 +49,36 @@ object PostgresAdapter extends StoreAdapter {
     try {
       db.initialize(); empty(db,config)
       val store=new PostgresStore(config,catalog,db)
-      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); store.accountsAsked.foreach(imperative => restore(db,config,imperative)); db.transaction(unchosen) }
+      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); store.accountsHeld.foreach(held => restore(db,config,held)); db.transaction(unchosen) }
     } finally db.close()
   }
+  /** The tables in which a unit of the account units writes a row that [[empty]] leaves, each with the key of its
+    * rows: the projection of the directory with the owners' targets (before the users they refer to), and the shared
+    * account library's fingerprints, imperative accounts, invitations and indexing preferences. The library's
+    * sessions and tokens are emptied; the security epoch only grows. */
+  private val accountTables=List("ch_owner_targets" -> "owner","ch_users" -> "id","ponygirls_account_users" -> "id","ponygirls_imperative_enrollments" -> "id",
+    "ponygirls_imperative_users" -> "id","ponygirls_indexing_preferences" -> "service||' '||owner_key")
+  /** The rows the database held in [[accountTables]] at one moment, by their keys: a JSON array for each table. */
+  final class AccountsHeld private[PostgresAdapter] (private[PostgresAdapter] val keys: List[String])
+  /** What the database holds in [[accountTables]] now: read once for a case, when it first asks its store for the
+    * account units or for an `Auth`. */
+  private[chronicle] def accountsHeld(db: Database): AccountsHeld =
+    new AccountsHeld(db.transaction(c => accountTables.map((table,key) => Sql.one(c,s"SELECT coalesce(jsonb_agg($key),'[]'::jsonb)::text FROM $table")(_.getString(1)).get)))
   /** Takes back what a case that asked for the account units or for an `Auth` (ContractStore.accounts, auth) may have
     * left, so that the next case and the next suite in the database, whatever its fixture, find what a case without
-    * accounts leaves: the store's own declaration started again (its users as its configuration has them, whatever
-    * the case wrote of them or a start of it declared, and no configured token), then the store emptied (the
-    * sessions, the tokens and the receipts the case made) and, when an `Auth` had the master switch on (`imperative`),
-    * every imperative account deleted with its projection row and its target, and every pending enrollment. A case
-    * that asked for neither is sent none of these statements. */
-  private def restore(db: Database,config: Config,imperative: Boolean): Unit = {
+    * accounts leaves. Everything the case made through the account units is deleted, whichever `Auth` it made it
+    * through (the store's own, or one the case built over the units) and also what it made by the units' own
+    * members: every row of [[accountTables]] that was not there when the case first asked (`held`), so an imperative
+    * account with its projection row and its target, an invitation, a projection row a unit activated, a
+    * fingerprint, an indexing preference. The store is emptied first (the sessions, the tokens and the receipts the
+    * case made, and every row that refers to a user), and its own declaration is started again afterwards (its users
+    * as its configuration has them, whatever the case wrote of them or a start of it declared), when no row of the
+    * case is left to collide with it; then emptied again, so that no configured token is left either. A case that
+    * asked for neither is sent none of these statements. */
+  private def restore(db: Database,config: Config,held: AccountsHeld): Unit = {
+    empty(db,config)
+    db.transaction(c => accountTables.zip(held.keys).foreach { case ((table,key),keys) => Sql.exec(c,s"DELETE FROM $table WHERE $key NOT IN(SELECT jsonb_array_elements_text(?::jsonb))",keys) })
     db.initialize(); empty(db,config)
-    if(imperative) db.transaction { c =>
-      Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner IN(SELECT id FROM ponygirls_imperative_users)")
-      Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
-      Sql.exec(c,"DELETE FROM ponygirls_imperative_enrollments")
-      Sql.exec(c,"DELETE FROM ponygirls_imperative_users"); ()
-    }
   }
   /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration): the store emptied again,
     * then each such user deleted with its target, so that the next case and the next suite find the users of their own
@@ -164,15 +176,17 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   def revokeSharing(owner: String,reader: String): Unit = db.transaction { c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group(owner,reader),reader); () }
   def disable(user: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",user); () }
-  /** Whether the case asked for the account units or for an `Auth`, and then whether an `Auth` it asked for had the
-    * master switch of the imperative accounts on: such a case leaves sessions and tokens and users' rows as it wrote
-    * them, may have started other declarations and may have made accounts, all of which the fixture then takes back
-    * (PostgresAdapter.restore). */
-  private var asked=Option.empty[Boolean]
-  def accountsAsked: Option[Boolean] = synchronized(asked)
+  /** What the database held of the accounts when the case first asked for the account units or for an `Auth`
+    * (PostgresAdapter.accountsHeld); none while it asked for neither. A case that asked leaves sessions and tokens
+    * and users' rows as it wrote them, may have started other declarations and may have made accounts, invitations
+    * and projection rows, through the store's `Auth`, through one it built over the units or through a unit itself:
+    * all of which the fixture then takes back (PostgresAdapter.restore). */
+  private var held=Option.empty[PostgresAdapter.AccountsHeld]
+  def accountsHeld: Option[PostgresAdapter.AccountsHeld] = synchronized(held)
+  private def asked(): Unit = synchronized { if(held.isEmpty) held=Some(PostgresAdapter.accountsHeld(db)) }
   private val units=new PostgresAccountUnits(db)
-  def accounts: AccountUnits = { synchronized { asked=Some(asked.contains(true)) }; units }
-  def auth(declared: Config): Auth = { synchronized { asked=Some(asked.contains(true) || declared.accountsEnabled) }; new Auth(db,declared) }
+  def accounts: AccountUnits = { asked(); units }
+  def auth(declared: Config): Auth = { asked(); new Auth(db,declared) }
   def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult =
     auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,scopes))) match {
       case Result.Token(minted) => minted
