@@ -301,6 +301,8 @@ const PACKAGED: readonly (readonly [string, string])[] = [
 /** The entry of pi-search-hub, a package of its own. */
 const SEARCH_HUB_TITLE = "Web search";
 
+// Seventeen listeners on one channel of pi's bus: Node logs its listener-leak warning once here, which pi's
+// command-line program would silence (see the README's limits).
 test("the packaged overview loads in pi beside packaged extensions and lists what each reports", { timeout: 30_000 }, async (t) => {
   const root = process.env.PI_PONY_EXTENSIONS;
   assert.ok(root, "PI_PONY_EXTENSIONS must name the packaged extension tree; this test may not be skipped");

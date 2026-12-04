@@ -1,6 +1,6 @@
 /**
- * The window over a list of blocks of unequal height: which lines of the whole
- * body to show so that the selected block is on screen.
+ * The window over a list of blocks of unequal height: which block to show first so that the selected one is on
+ * screen. A window starts at a block's first line, so a list never opens with the tail of an entry.
  */
 
 /** Lines `start` up to, not including, `end` of the whole body. */
@@ -10,16 +10,17 @@ export interface BlockRange {
 }
 
 /**
- * The first line to show of `total` lines in a viewport of `visible`, moving as
- * little as possible from `top`: a block above the window comes to its first
- * line, one below it to its last, and one taller than the viewport is shown
- * from its first line. Without a selected block the window only stays in range.
+ * The index of the first block to show in a viewport of `visible` lines, moving as little as possible from
+ * `first`: a selected block above the window becomes its first block; one that ends below it moves the window
+ * down by whole blocks until it fits; a window that would end past the list takes in earlier blocks while
+ * they fit. A selected block taller than the viewport is shown from its first line. Zero for an empty list.
  */
-export function windowTop(selected: BlockRange | null, total: number, visible: number, top: number): number {
-  const last = Math.max(0, total - visible);
-  const kept = Math.min(Math.max(0, top), last);
-  if (selected === null) return kept;
-  if (selected.start < kept) return Math.min(selected.start, last);
-  if (selected.end > kept + visible) return Math.min(selected.start, selected.end - visible, last);
-  return kept;
+export function firstShown(blocks: readonly BlockRange[], selected: number, visible: number, first: number): number {
+  const last = blocks.length - 1;
+  if (last < 0) return 0;
+  const chosen = Math.min(Math.max(0, selected), last);
+  let start = Math.min(Math.max(0, first), chosen);
+  while (start < chosen && blocks[chosen]!.end - blocks[start]!.start > visible) start += 1;
+  while (start > 0 && blocks[last]!.end - blocks[start - 1]!.start <= visible) start -= 1;
+  return start;
 }

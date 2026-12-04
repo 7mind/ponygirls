@@ -10,7 +10,7 @@ import {
   type InlinePane, type KeyHint, type PanelParts, type PonyAction, type PonyEntry, type Span, type UiState, type UiTheme,
 } from "@ponygirls/pi-ui";
 import { EMPTY_TEXT, readRows, stateCounts, type OverviewRow } from "./overview.ts";
-import { windowTop, type BlockRange } from "./window.ts";
+import { firstShown, type BlockRange } from "./window.ts";
 
 /** How often an open pane reads the summaries again. */
 export const REFRESH_MS = 1000;
@@ -74,7 +74,8 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
   private position = 0;
   private expandAll = false;
   private notice: Notice | null = null;
-  private top = 0;
+  /** The first entry of the window over a list longer than its viewport. */
+  private first = 0;
   private geometry: Geometry | null = null;
   private timer: ReturnType<typeof setInterval> | null;
 
@@ -91,6 +92,11 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
   dispose(): void {
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
+  }
+
+  /** The window over the list depends on the height: the frame after an allocation is drawn for the new one. */
+  protected override viewportChanged(): void {
+    this.deps.requestRender();
   }
 
   // ---- state ---------------------------------------------------------------------
@@ -126,6 +132,14 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
     this.expandAll = !this.expandAll;
   }
 
+  /** A page of entries: those whole on screen but one, so that the entry a page ends with begins the next. */
+  private page(): number {
+    const drawn = this.geometry;
+    if (drawn === null) return 1;
+    const end = drawn.top + drawn.bodyRows;
+    return Math.max(1, drawn.blocks.filter((block) => block.start >= drawn.top && block.end <= end).length - 1);
+  }
+
   // ---- input ---------------------------------------------------------------------
 
   handleInput(data: string): void {
@@ -134,7 +148,7 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
       return;
     }
     this.notice = null;
-    const page = Math.max(1, this.bodyRows() - 1);
+    const page = this.page();
     const row = this.current();
     if (matchesKey(data, Key.up)) this.select(this.position - 1);
     else if (matchesKey(data, Key.down)) this.select(this.position + 1);
@@ -192,14 +206,17 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
     return Math.max(1, this.bodyHeight(this.deps.rows() - CHROME_ROWS));
   }
 
-  private titleLine(width: number): string {
+  /** `shown` is the range of entries whose rows are on screen when the list is longer than its viewport, else null. */
+  private titleLine(width: number, shown: { first: number; last: number } | null): string {
     const th = this.deps.theme;
     const count = this.rows.length;
     if (count === 0) return frameTitle(th, width, { title: TITLE }, "none").line;
     const counts = stateCounts(this.rows);
     const right = counts.length === 0 ? th.fg("muted", ALL_QUIET)
       : counts.map((count) => th.fg(stateColor(count.state), count.text)).join(th.fg("dim", " · "));
-    return frameTitle(th, width, { title: TITLE, meta: `${count} ${count === 1 ? "extension" : "extensions"}`, right }, "none").line;
+    const extensions = `${count} ${count === 1 ? "extension" : "extensions"}`;
+    const meta = shown === null ? extensions : `${shown.first + 1}–${shown.last + 1} of ${extensions}`;
+    return frameTitle(th, width, { title: TITLE, meta, right }, "none").line;
   }
 
   private hints(): Hint[] {
@@ -262,14 +279,19 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
     const footer = [frameRule(th, w), ...notice, ...drawn.lines];
     const { lines, blocks } = this.body(w);
     const visible = this.bodyRows();
-    const selected = blocks[this.position];
-    const top = windowTop(selected === undefined ? null : selected, lines.length, visible, this.top);
-    const body = lines.slice(top, top + visible);
+    const windowed = lines.length > visible;
+    const first = firstShown(blocks, this.position, visible, this.first);
+    const start = blocks[first];
+    const top = start === undefined ? 0 : start.start;
+    const shown = lines.slice(top, top + visible);
+    // A list longer than its viewport fills it wherever its window ends: the pane keeps its height as the selection moves.
+    const body = windowed ? [...shown, ...Array.from({ length: visible - shown.length }, () => "")] : shown;
+    const last = blocks.findLastIndex((block) => block.start < top + visible);
     // Measuring draws at the natural height: neither the window nor the pointer's map follow it.
     if (!this.isMeasuring) {
-      this.top = top;
+      this.first = first;
       this.geometry = { top, blocks, bodyRows: body.length, footerRows: footer.length, hintRow: 1 + notice.length, hintSpans: drawn.spans, hints };
     }
-    return { header: [this.titleLine(w)], body, footer };
+    return { header: [this.titleLine(w, windowed ? { first, last } : null)], body, footer };
   }
 }

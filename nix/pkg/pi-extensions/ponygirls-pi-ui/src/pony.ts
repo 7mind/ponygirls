@@ -15,6 +15,10 @@
  *   failed and leaves the entry's actions usable.
  * - An action is one of the extension's own slash commands. The overview sends
  *   it as typed input, so it runs with pi's command context, also during a turn.
+ * - Every entry is one listener on one channel of pi's bus, a Node EventEmitter.
+ *   From the eleventh on Node issues its listener-leak warning once. pi's
+ *   command-line program silences process warnings; a program that embeds the
+ *   SDK with more than ten such extensions sees that one line.
  */
 import type { Fact, FactGroup, FactSegment, FactsState } from "./facts-view.ts";
 import type { UiState } from "./theme.ts";

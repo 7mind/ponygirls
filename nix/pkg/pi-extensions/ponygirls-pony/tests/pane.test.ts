@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 import { PLAIN_THEME, PONY_ORDER, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
 import { EMPTY_TEXT, FAILED_STATE } from "../src/overview.ts";
 import { REFRESH_MS } from "../src/pane.ts";
@@ -10,6 +11,7 @@ import { DEFAULTS, DOWN, ENTER, ENTRIES, ESC, TAB, UP, entry, screen, type Scree
 const WIDTH = 80;
 const RULE = "─".repeat(WIDTH);
 const PAGE_DOWN = "\x1b[6~";
+const PAGE_UP = "\x1b[5~";
 const END = "\x1b[F";
 const HOME = "\x1b[H";
 
@@ -89,7 +91,9 @@ test("down and up move the selection, its facts and the hints of its actions", (
   s.press(DOWN, HOME);
   assert.equal(s.draw(WIDTH)[1], "▌ 👥 Agents           2 running · 1 asks you");
   s.press(PAGE_DOWN);
-  assert.equal(s.draw(WIDTH).at(-3), "▌ ⚡ Fast mode        off · global", "a page is more than these five entries");
+  assert.equal(s.draw(WIDTH).at(-3), "▌ ⚡ Fast mode        off · global", "a page is the five entries on screen but one");
+  s.press(PAGE_UP);
+  assert.equal(s.draw(WIDTH)[1], "▌ 👥 Agents           2 running · 1 asks you");
 });
 
 test("tab shows every entry's facts, and tab again only the selected one's", (t) => {
@@ -242,9 +246,10 @@ test("every line fits the pane at every width, with one widget or all of them; a
   assert.equal(s.draw(120)[6], "  🐦 Cuckoo           on · 3 objectives · the last checkpoint was interrupted by a reload and is not retried");
 });
 
-test("a viewport shorter than the list keeps the selected entry and its facts on screen", (t) => {
+test("a viewport shorter than the list shows whole entries around the selected one, and the title says which", (t) => {
   // Nine rows of chrome leave six lines to the list.
   const s = screen(t, { ...DEFAULTS, rows: 15 });
+  assert.equal(s.draw(WIDTH)[0], `── Ponygirls · 1–3 of 5 extensions ${"─".repeat(30)} 1 needs you ──`);
   assert.deepEqual(s.draw(WIDTH).slice(1, -2), [
     "▌ 👥 Agents           2 running · 1 asks you",
     "     Running   builder 12m · reviewer-2 3m",
@@ -262,10 +267,70 @@ test("a viewport shorter than the list keeps the selected entry and its facts on
     "",
     "▌ ⚡ Fast mode        off · global",
   ]);
+  assert.equal(s.draw(WIDTH)[0], `── Ponygirls · 2–5 of 5 extensions ${"─".repeat(30)} 1 needs you ──`);
   s.press(UP);
   assert.equal(s.draw(WIDTH)[4], "▌ 🗃️ Context archive  on · global default", "moving inside the window does not scroll it");
+  assert.equal(s.draw(WIDTH)[0], `── Ponygirls · 2–4 of 5 extensions ${"─".repeat(30)} 1 needs you ──`, "its facts take the line the last entry had");
   s.press(HOME);
   assert.equal(s.draw(WIDTH)[1], "▌ 👥 Agents           2 running · 1 asks you");
+  // Agents with its facts, Inbox and Cuckoo are whole on screen: a page is two entries.
+  s.press(PAGE_DOWN);
+  assert.equal(s.draw(WIDTH).find((line) => line.startsWith("▌")), "▌ 🐦 Cuckoo           on · 3 objectives");
+});
+
+test("a window starts with an entry's row, never with the facts of the entry above, and keeps the viewport's height", (t) => {
+  // Seven lines for a list of twelve with every entry's facts shown.
+  const s = screen(t, { ...DEFAULTS, rows: 16 });
+  s.press(TAB, DOWN, DOWN);
+  assert.deepEqual(s.draw(WIDTH), [
+    `── Ponygirls · 2–4 of 5 extensions ${"─".repeat(30)} 1 needs you ──`,
+    "  📥 Inbox            nothing pending",
+    "     Automation  on · global default",
+    "",
+    "▌ 🐦 Cuckoo           on · 3 objectives",
+    "     Record  3 objectives · 2 rules",
+    "  🗃️ Context archive  on · global default",
+    "     State  on (global default) · nothing archived on this branch yet",
+    RULE,
+    "↑↓ select  ⏎ reports  s settings  h history  ? questions",
+    "tab selected widget only  esc close",
+  ]);
+  s.press(END);
+  // Cuckoo, the archive and Fast mode take six lines: the seventh stays empty rather than show half of Inbox.
+  assert.deepEqual(s.draw(WIDTH).slice(0, 8), [
+    `── Ponygirls · 3–5 of 5 extensions ${"─".repeat(30)} 1 needs you ──`,
+    "  🐦 Cuckoo           on · 3 objectives",
+    "     Record  3 objectives · 2 rules",
+    "  🗃️ Context archive  on · global default",
+    "     State  on (global default) · nothing archived on this branch yet",
+    "",
+    "▌ ⚡ Fast mode        off · global",
+    "",
+  ]);
+});
+
+// In fullscreen mode pi lays the pane out: it measures the height the pane asks for, gives it a height, and draws
+// the frame from parts that were made for the height of the frame before.
+test("laid out by pi, a pane that grew asks for the frame of its new height, and that frame shows the whole list", (t) => {
+  const s = screen(t, DEFAULTS);
+  const lay = (height: number): string[] => renderLayoutFrame(s.pane, WIDTH, height, () => {}).lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd());
+  lay(12);
+  assert.deepEqual(lay(12), s.draw(WIDTH), "at the height it asks for, the laid-out pane is the pane");
+  s.press(TAB);
+  const whole = s.draw(WIDTH);
+  assert.equal(whole.length, 15);
+  const asked = s.renders();
+  const stale = lay(15);
+  assert.deepEqual(stale.slice(10, 13), ["", "", ""], "the first frame at the new height still holds the nine lines of the old one");
+  assert.equal(s.renders(), asked + 1, "so the pane asks for another frame");
+  assert.deepEqual(lay(15), whole);
+  assert.equal(s.renders(), asked + 1, "a frame at an unchanged height asks for nothing");
+  // A terminal that leaves the pane less than it asks for: the list is a window that holds the selection.
+  s.press(END);
+  const last = s.draw(WIDTH);
+  lay(9);
+  assert.deepEqual(lay(9), [`── Ponygirls · 3–5 of 5 extensions ${"─".repeat(30)} 1 needs you ──`, ...last.slice(7, 13), ...last.slice(13)]);
+  assert.equal(lay(9)[6], "▌ ⚡ Fast mode        off · global");
 });
 
 test("the pointer: a click on a row selects it, a click on a hint does what the hint says, the wheel moves the selection", (t) => {
