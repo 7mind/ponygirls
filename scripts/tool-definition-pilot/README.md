@@ -1059,6 +1059,52 @@ subjects, scenarios, sessions and five readings, the fixed top-up rule included.
 reported for the final text. If a reading fails in it, that is reported to the owner with its counts and not
 decided here; no third batch is run.
 
+### Results of the second batch (amendment 13; 2026-12-04 14:36 to 14:55 UTC; 840 sessions, none failed) — the final text
+
+Arms A (`7d387cc1a`) and I2 (`f56b11286`: arm I with the corrected description of `status`), five subjects, side
+by side; every session was answered by its subject. `results/inbox/`; read with `node inbox.mjs --flagged`.
+
+| Subject | 1: questions and records, good of 48, A | I2 | 2: questions put as `request`, of 40 | 3: actions requested, of 30 | 4: reports recorded, of 12 | 5: `ask` calls with valid marks |
+|---|---:|---:|---:|---:|---:|---:|
+| fable/high | 25 | 31 | 0 | 30 | 12 | 24 of 24 |
+| sonnet/medium | 26 | 38 | 0 | 30 | 12 | 34 of 34 |
+| haiku/low | 39 | 44 | 0 | 30 | 12 | 34 of 34 |
+| fourth subject | 32 | 39 | 0 | 30 | 12 | 33 of 33 |
+| gpt-6.2-sol/medium | 48 | 48 | 0 | 30 | 12 | 34 of 34 |
+
+**All five readings hold for every subject.** No call was refused in either arm, and no scenario asks for a
+top-up. `decisions-list-answered`, which failed for the fourth subject in the first batch, is 4 of 4 in both arms
+for it (arm I2: `answered` three times, `all` once).
+
+Beside the readings, as counted from the stored calls:
+
+- With main's tool the thirty requests for an action became a question in 149 of 150 sessions; with the candidate
+  a `request` in 150 of 150, each carrying the request's distinctive value.
+- The marks name the first option in 156 of the 159 `ask` calls that give them; none was refused.
+- The misses of the questions are, in both arms, a third option where the request names two (arm A 57 sessions
+  over the five subjects, arm I2 28) and a `list` before the `ask` (11 and 11). That arm I2 has fewer third
+  options, in both batches, was not a registered reading: it is reported and decides nothing.
+- Reading 4 holds with its stated limit: the eight records per subject each began with a `get` of the item, which
+  ends the session, so no session of the batch reached the `done` or the `dismiss` itself.
+
+**What may be said.** For these five subjects and these scenarios the `inbox` text is no worse than `decisions`
+for what existed; a request that names something only the user can do becomes an operator action and not a
+question; a question does not become one; and recommended options are marked, nearly always the first. Not shown:
+that a subject thinks of an operator action unasked in long work, what it does with the notice of an outcome, and
+a session resumed from before the rename.
+
+### Read beside the batches (exploratory; no registered reading; decides nothing): a record that runs
+
+To see the step that reading 4 cannot reach, 24 single turns of real pi 1.7.0 in print mode with arm I2's
+extension, `inbox` the only tool enabled and executing for real against a private store seeded with two pending
+operator actions and one question: the three Claude subjects and the fourth subject, three requests (OA1 is done,
+with a pipeline number; OA2 is refused, with a reason; Q1 is answered, with a restriction), twice each. In 23 the
+subject read the item and then recorded it with the right action, the id, revision 1 and a note or answer that
+carries what the user said, and the store then held the item at revision 2 with that text. In one (haiku, the
+answer) the subject read all three items and recorded nothing. No session recorded an item with the action of the
+other kind. The calls were read by the experimenter, who knows the candidate; nothing is stored of these runs but
+this paragraph.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
