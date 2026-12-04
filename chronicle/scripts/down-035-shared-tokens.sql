@@ -99,13 +99,15 @@
 -- again. Two ends of a dry run or an apply are no refusals of the script's and print no `DOWN035.result` line: one
 -- of its locks is not granted within 5 s (lock_timeout), or the name holds nothing when its lock is taken.
 -- PostgreSQL's own error then ends the script (SQLSTATE 55P03, 42P01), exit 3, nothing changed.
--- A third such end, in every mode, the preflight among them: a run that is started while another run of this script
--- holds the name, inside its transaction that changes, waits at its first check, where the comparison of the view's
--- definition asks for the view shared. Where the other run then commits, having taken the move back, the view that
--- was waited for is gone and PostgreSQL's own error ends the run (SQLSTATE XX000, "could not open relation with OID
--- ..."), exit 3, with the `DOWN035.database` line alone and nothing changed: run the preflight again. Where the
--- other run rolls back (a dry run, a refusal) the waiting run goes on; where the name is held for more than the 5 s,
--- the wait ends as above, 55P03.
+-- A third such end, in every mode, the preflight among them, where two runs of this script meet. A run whose first
+-- check is waiting for the view's definition (its comparison asks for the view shared) while another run holds the
+-- name, inside its transaction that changes, ends when that run commits, having taken the move back: the view that
+-- was waited for is gone, and PostgreSQL's own error ends the waiting run (SQLSTATE XX000, "could not open relation
+-- with OID ..."), exit 3, with the `DOWN035.database` line alone. Where the other run rolls back (a dry run, a
+-- refusal) the waiting run goes on; where the name is held for more than the 5 s, the wait ends as above, 55P03.
+-- And a run that read the kind under the name before the other run's commit and tests the view after it can print
+-- `DOWN035.result|refused-another-view`, exit 3, though a table and no view is under the name by then: the first
+-- check asks the name twice. Nothing is changed in either case: run the preflight again.
 -- The transaction that changes states its isolation level, READ COMMITTED: the default of the caller's session
 -- (default_transaction_isolation) does not matter. The preflight reads in one snapshot (READ ONLY, REPEATABLE READ).
 -- Tested by chronicle/server/src/test/scala/chronicle/SharedTokensMigrationTest.scala.
