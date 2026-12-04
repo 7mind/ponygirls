@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# The tests: standard library only, no network. Arguments go to unittest (for example -v).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PYTHONPATH="lib:vendor" exec python3 -m unittest discover -s t "$@"

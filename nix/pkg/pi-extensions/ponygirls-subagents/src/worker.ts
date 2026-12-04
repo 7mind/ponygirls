@@ -1594,6 +1594,16 @@ async function resolveModel(sdk: SdkModules, init: InitializePayload, agentDir: 
   return { modelRuntime, model, parentProvider };
 }
 
+/**
+ * What this worker registers for one native child tool, less its executor. The file and shell tools are described
+ * as the supervisor runs them for this agent, which the worker knows only from `isolation` in its initialize
+ * payload; omitted is as "none" (see InitializePayload).
+ */
+export function nativeToolDefinition<S>(T: TypeBuilder<S>, init: Pick<InitializePayload, "isolation">, name: string): { name: string; label: string; description: string; promptGuidelines: string[]; parameters: S; executionMode: "sequential" } {
+  const spec = childToolSpec(T, name, init.isolation ?? "none");
+  return { name, label: name, description: spec.description, promptGuidelines: childToolGuidelines(name), parameters: spec.parameters, executionMode: "sequential" };
+}
+
 async function handleInitialize(env: IpcEnvelope): Promise<void> {
   const checked = validateInitializePayload(env.payload);
   if (!checked.ok) {
@@ -1684,8 +1694,7 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
           execute: makeProxyExecute(name),
         });
       }
-      const spec = childToolSpec(Type, name);
-      return sdk.defineTool({ name, label: name, description: spec.description, promptGuidelines: childToolGuidelines(name), parameters: spec.parameters, executionMode: "sequential", execute: makeProxyExecute(name) });
+      return sdk.defineTool({ ...nativeToolDefinition(Type, init, name), execute: makeProxyExecute(name) });
     });
     const resolved = await resolveModel(sdk, init, agentDir);
     const { modelRuntime, model } = resolved;

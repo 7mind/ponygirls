@@ -66,6 +66,10 @@ assert haystackDisabled.config.home.packages == [ ];
 assert !(chronicleDisabled.config.programs.mcp.servers ? chronicle);
 assert !(haystackDisabled.config.programs.mcp.servers ? haystack);
 assert lib.all (module: module.config.programs.mcp.servers.unrelated.command == "/bin/false") [ chronicle haystack chronicleDisabled haystackDisabled ];
+# This composition declares of Pi's module the overrides alone (not the subagents' grant): the registry entries are
+# what they were before the clients contributed anything to Pi.
+assert haystack.config.programs.mcp.servers.haystack == { url = "https://haystack.example.test/mcp"; headers.Authorization = "Bearer \${HAYSTACK_TOKEN}"; };
+assert chronicle.config.programs.mcp.servers.chronicle == { url = "https://chronicle.example.test/mcp"; headers.Authorization = "Bearer \${CHRONICLE_TOKEN}"; };
 pkgs.runCommand "service-cli-hm-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
   mkdir "$out"
   export CHRONICLE_CLI=${chronicleCLI}/bin/chronicle

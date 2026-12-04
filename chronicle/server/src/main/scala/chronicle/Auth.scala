@@ -1,12 +1,12 @@
 package chronicle
 import chronicle.api.*
 import java.util.UUID
-import java.time.Instant
 import java.sql.{Connection,SQLException}
 import java.nio.file.Path
 import cats.effect.{IO,Resource}
 import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountSessions,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,FailurePath,IdentityHistory,IndexingAccountTransactions,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordDerivations,PasswordHasher,SignedIn,TotpVault}
 import ponygirls.auth.{AccountEffects,AccountInstallation,AccountRules,AccountSql,AccountSqlOperations,BearerForm,OwnerTokens,SharedAccountSessions,TokenIds}
+import ponygirls.auth.boundary.ConfiguredTokens
 
 /** Outcome of a password login. A rejection of an imperative account is a value: the transaction that counted
   * the failed attempt commits before the caller answers or raises it. */
@@ -63,20 +63,46 @@ object DeclaredUsers {
     configured.collect { case (user,_) if user.admin => user.id }.toSet)
 }
 
-/** Chronicle on the shared account library (ponygirls.auth), whose table `ponygirls_account_sessions` holds Chronicle's
-  * browser sessions since migration 034 (docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md).
+/** Chronicle on the shared account library (ponygirls.auth), whose tables hold Chronicle's browser sessions since
+  * migration 034 (`ponygirls_account_sessions`) and its tokens, issued and configured, since migration 035
+  * (`ponygirls_account_tokens`; docs/drafts/20261201-1843-chronicle-accounts-on-shared-library.md).
   *
   * '''The rules.''' An installation sweeps (AccountInstallation.Sweeping): a start ends every stored session that is not
   * live under the directory it installs, the sessions of imperative accounts while the master switch is off among them.
-  * The three rules of tokens are stated for the tokens' own move, until which no token is a row of the library: nothing
-  * revokes a token for its owner's state (Gated: the installation reads and changes no token), an issued token's id is a
-  * UUID, and no list of scopes is admitted, so that nothing issues a token there before Chronicle states its scopes.
+  * Of tokens: nothing revokes a token for its owner's state (OwnerTokens.Gated): a token is refused exactly while its
+  * owner is not enabled, and works again once the owner is; the library judges that by the directory of the process
+  * that checks, and Chronicle, beside it, by the owner's projection row, which a start writes for every process
+  * ([[Projection]]). An issued token's id is a random UUID in its canonical text (TokenIds.Uuid), as a configured
+  * token's is the UUID its configuration gives. A presented value is looked up as a bearer's secret when it has the form
+  * of the secrets the server makes or the characters and the lengths of a token file's secret (StaticTokens.form).
+  *
+  * '''The scopes''' of a token are texts to the library, which compares none. A token's row keeps Chronicle's typed
+  * scopes in the order given and, after them, the text of the job-operation right when the token has it
+  * (JobOperations.scope): [[stored]]. Chronicle admits for a token it issues exactly such a list of a request that
+  * JobOperations.scopes takes (distinct known scopes, Raw and the job-operation right each only with Read): [[rules]].
+  * What a stored list grants is read by [[granted]].
   *
   * '''The effects''' of a unit that serves a request are none: on PostgreSQL the triggers of migration 034 advance the
-  * security epoch in the transaction of every removal of a session, whoever removes it. A start's installation writes
-  * the projection in `installing` (PostgresLifecycle). */
+  * security epoch in the transaction of every removal of a session, whoever removes it, and no change of a token
+  * advances an epoch. A start's installation writes the projection in `installing` (PostgresLifecycle). */
 private[chronicle] object ChronicleAccounts {
-  val rules: AccountRules = AccountRules(_ => false,TokenIds.Uuid,OwnerTokens.Gated,BearerForm.Canonical,AccountInstallation.Sweeping)
+  /** A token's scopes as its row keeps them: the typed scopes in their order, then the job-operation right. */
+  def stored(scopes: List[Scope],operateJobs: Boolean): Vector[String] = (scopes.map(_.toString)++Option.when(operateJobs)(JobOperations.scope)).toVector
+  /** Whether a list is one that Chronicle writes for a token it issues. */
+  private def admitted(scopes: Vector[String]): Boolean = JobOperations.scopes(scopes).exists((typed,operateJobs) => stored(typed,operateJobs)==scopes)
+  /** A stored row that Chronicle's typed values cannot carry: a scope that is none of Chronicle's, an id that is no
+    * UUID. No row that the server wrote is one. Before the tokens moved, such a row failed the typed decode of its
+    * `info` with this refusal, at its resolution and in its owner's list; it still does, at the same two places. */
+  private def unreadable: DomainError = DomainError("invalid","invalid payload")
+  /** What a stored list grants: its typed scopes in their order, each text read as the typed decode read it, and
+    * whether it holds the job-operation right, which is that text exactly and no typed scope. */
+  def granted(scopes: Vector[String]): (List[Scope],Boolean) =
+    (scopes.filterNot(_==JobOperations.scope).map(text => Scope.parse(text.trim).getOrElse(throw unreadable)).toList,scopes.contains(JobOperations.scope))
+  /** A token's id as Chronicle's protocol and receipts name it. */
+  def tokenId(id: String): UUID = scala.util.Try(UUID.fromString(id)).getOrElse(throw unreadable)
+  /** A token of the library's list in Chronicle's typed form, with the typed scopes of its list (`granted`). */
+  def typed(token: AccountToken,scopes: List[Scope]): TokenInfo = TokenInfo(tokenId(token.id),token.name,scopes,token.createdAt.getOrElse(throw unreadable),token.revoked)
+  val rules: AccountRules = AccountRules(admitted,TokenIds.Uuid,OwnerTokens.Gated,BearerForm.Also(StaticTokens.form),AccountInstallation.Sweeping)
   /** The library's operations on the connection of a unit that serves a request. */
   val serving: AccountSqlOperations = AccountSql.under(rules)
   /** The same operations for a unit that installs: `effects` is told `installing`. */
@@ -180,6 +206,9 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
   /** A browser session as the library names it: by its owner, its id and the digest of its secret. An identity that no
     * resolution made has no session id and is live nowhere. */
   private def credential(i: Identity): AccountCredential = AccountCredential(i.user.id,"human",i.session.getOrElse(""),i.credentialHash,true)
+  /** A bearer's token as the library names it: by its owner, its id in the canonical text and the digest of its
+    * secret. */
+  private def tokenCredential(i: Identity): Option[AccountCredential] = i.token.map(token => AccountCredential(i.user.id,"human",token.id.toString,i.credentialHash,false))
   /** The identity of a session that the library answered live, when the user's projection row is enabled too. */
   private def identity(c: Connection,session: AccountCredential): Option[Identity] =
     Projection.login(c,session.userId).map(login => Identity(UserInfo(session.userId,login,allScopes),true,session.digest,None,Some(session.tokenId)))
@@ -295,10 +324,15 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     identity.requireBrowser()
     Some(credential(identity)).filter(library.live(c,directory(c),_)).flatMap(this.identity(c,_)).getOrElse(throw revoked)
   }
+  /** The identity of a presented bearer secret: the library's answer for it under this unit's directory (the token of
+    * that secret, issued or configured, not revoked, its owner enabled in the directory; the owner's fingerprint is not
+    * asked for a token), and the owner's enabled projection row. A value that has not the form of a secret is not
+    * looked up, and is answered as a secret that no token has. */
   def bearer(secret: String): Identity = db.transaction { c =>
-    Sql.one(c,"SELECT u.id,u.login,t.info,t.id,t.operate_jobs FROM ch_tokens t JOIN ch_users u ON u.id=t.owner WHERE t.hash=? AND NOT t.revoked AND u.enabled",Wire.hash(secret)) { r =>
-      val t = Wire.decode(TokenInfo.codecJson,Sql.json(r,"info")); Identity(UserInfo(r.getString(1),r.getString(2),t.scopes),false,Wire.hash(secret),Some(TokenAuthority(r.getObject(4,classOf[UUID]),r.getBoolean(5))))
-    }.getOrElse(throw DomainError("unauthorized","invalid agent credential"))
+    library.grant(c,directory(c),secret).flatMap(grant => Projection.login(c,grant.credential.userId).map { login =>
+      val (scopes,operateJobs)=ChronicleAccounts.granted(grant.scopes)
+      Identity(UserInfo(grant.credential.userId,login,scopes),false,grant.credential.digest,Some(TokenAuthority(ChronicleAccounts.tokenId(grant.credential.tokenId),operateJobs)))
+    }).getOrElse(throw DomainError("unauthorized","invalid agent credential"))
   }
   /** A sign-out by the session's credential: the user's projection row shared, then the library's `endSession`, which
     * takes the session's row, judges the session under it and removes it. It takes neither the owner's mutation mutex
@@ -314,9 +348,14 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     // then the session is not removed.
     AccountJson.requireActor(actors,i.user.id)
   }
-  /** Each token with whether it has OperateJobs, which its typed `TokenInfo` never carries. */
+  /** The owner's tokens as Chronicle lists them: the library's list, ordered and cut here (those that are not revoked
+    * first, then the configured ones, then by id; at most TokenPolicy.maximumPerOwner). Each token with whether it has
+    * OperateJobs, which its typed `TokenInfo` never carries. */
   private def ownedTokens(c: Connection,owner: String): List[(ListedToken,Boolean)] =
-    Sql.rows(c,s"SELECT info,revoked,static_config,operate_jobs FROM ch_tokens WHERE owner=? ORDER BY revoked,static_config DESC,id LIMIT ${TokenPolicy.maximumPerOwner}",owner)(r => (ListedToken(Wire.decode(TokenInfo.codecJson,Sql.json(r,"info")).copy(revoked=r.getBoolean("revoked")),if(r.getBoolean("static_config")) TokenSource.StaticConfig else TokenSource.Issued),r.getBoolean("operate_jobs")))
+    library.tokens(c,owner).sortBy(token => (token.revoked,token.source!=ConfiguredTokens.Source,token.id)).take(TokenPolicy.maximumPerOwner).toList.map { token =>
+      val (scopes,operateJobs)=ChronicleAccounts.granted(token.scopes)
+      (ListedToken(ChronicleAccounts.typed(token,scopes),if(token.source==ConfiguredTokens.Source) TokenSource.StaticConfig else TokenSource.Issued),operateJobs)
+    }
   private def listedTokens(c: Connection,owner: String): List[ListedToken] = ownedTokens(c,owner).map(_._1)
   def tokens(i: Identity): TokensResult = { i.requireBrowser(); db.transaction { c => currentBrowser(c,i); TokensResult(listedTokens(c,i.user.id)) } }
   private def accountUser(c: Connection,i: Identity): AccountUser = {
@@ -335,10 +374,13 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     currentBrowser(c,i)
     (user,tokens)
   }
+  /** Whether the user's projection row is enabled, shared until the commit: a unit that acts for a credential holds it
+    * against a disabling. */
+  private def userShared(c: Connection,id: String): Boolean = Sql.one(c,"SELECT id FROM ch_users WHERE id=? AND enabled FOR SHARE",id)(_.getString(1)).nonEmpty
   /** The user's projection row, shared until the commit: a unit that acts for a session holds it against a disabling. */
   private def shareUser(c: Connection,i: Identity): Unit = {
     i.requireBrowser()
-    Check(Sql.one(c,"SELECT id FROM ch_users WHERE id=? AND enabled FOR SHARE",i.user.id)(_.getString(1)).nonEmpty,"unauthorized","session revoked")
+    Check(userShared(c,i.user.id),"unauthorized","session revoked")
   }
   /** The caller's session and user, held until the commit: the projection row shared, then the library's `pin`, which
     * takes the session's row and judges the session under it. No other unit ends the session or disables the user
@@ -347,37 +389,63 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     shareUser(c,i)
     if(!library.pin(c,directory(c),credential(i))) throw revoked
   }
-  private def mintToken(c: Connection,i: Identity,name: String,scopes: List[Scope],operateJobs: Boolean): TokenResult = {
-    lockBrowser(c,i)
-    Check.text(name,128); Check(scopes.nonEmpty && scopes.distinct.size==scopes.size && (!scopes.contains(Scope.Raw)||scopes.contains(Scope.Read)) && (!operateJobs||scopes.contains(Scope.Read)),"invalid","invalid scopes")
-    Sql.exec(c,"LOCK TABLE ch_tokens IN ROW EXCLUSIVE MODE")
-    Check(Sql.one(c,"SELECT count(*) FROM ch_tokens WHERE owner=? AND NOT revoked",i.user.id)(_.getInt(1)).get < TokenPolicy.maximumPerOwner,"invalid","token limit")
-    val secret=Wire.secret(); val token=TokenInfo(UUID.randomUUID(),name,scopes,Instant.now().toString,false)
-    Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,operate_jobs) VALUES(?,?,?,?::jsonb,?)",token.id,i.user.id,Wire.hash(secret),Wire.encode(TokenInfo.codecJson,token).noSpaces,operateJobs)
-    TokenResult(token,Some(secret))
+  /** What a mint and a revocation hold, in the order of every unit (the caller holds the owner's mutation mutex): the
+    * library's exclusion of the owner, which its `issue` and `revoke` take and which a unit that will call one of them
+    * takes before it takes a row; the projection row, shared; the session's row, by the library's `pin`, which judges
+    * the session under it. The directory of the unit, read once, for the library's operation that follows. The
+    * exclusion orders a mint and a revocation with a start's installation of the owner's configured tokens, as the
+    * table locks on `ch_tokens` did before the tokens moved. */
+  private def holdBrowser(c: Connection,i: Identity): Vector[AccountUser] = {
+    i.requireBrowser()
+    if(declared.contains(i.user.id)) library.lockOwners(c,Vector(i.user.id),Vector.empty) else library.lockOwners(c,Vector.empty,Vector(i.user.id))
+    shareUser(c,i)
+    val users=directory(c)
+    if(!library.pin(c,users,credential(i))) throw revoked
+    users
   }
-  private def revokeToken(c: Connection,i: Identity,id: UUID): Unit = {
-    lockBrowser(c,i)
-    Sql.exec(c,"LOCK TABLE ch_tokens IN ROW EXCLUSIVE MODE")
-    Sql.one(c,"SELECT static_config FROM ch_tokens WHERE id=? AND owner=? FOR UPDATE",id,i.user.id)(_.getBoolean(1)).foreach(managed => Check(!managed,"forbidden","configuration-managed token is immutable"))
-    Check(Sql.exec(c,"UPDATE ch_tokens SET revoked=true WHERE id=? AND owner=?",id,i.user.id)==1,"not-found","token not found")
+  /** A mint, by the library's `issue` under what `holdBrowser` holds. Chronicle judges the name and the scopes itself
+    * first, each with its own refusal (the name's length, then its characters: a control character is refused since the
+    * tokens moved; then the scopes), so that the one `invalid` the library answers after them is the limit's: an owner
+    * holds at most TokenPolicy.maximumPerOwner tokens that are not revoked, issued and configured together. */
+  private def issueHeld(c: Connection,users: Vector[AccountUser],i: Identity,name: String,scopes: List[Scope],operateJobs: Boolean): TokenResult = {
+    Check.text(name,128); Check(!name.exists(_.isControl),"invalid","invalid token name")
+    val stored=ChronicleAccounts.stored(scopes,operateJobs)
+    Check(scopes.nonEmpty && scopes.distinct.size==scopes.size && (!scopes.contains(Scope.Raw)||scopes.contains(Scope.Read)) && (!operateJobs||scopes.contains(Scope.Read)) && ChronicleAccounts.rules.scopes(stored),"invalid","invalid scopes")
+    val issued=try library.issue(c,users,credential(i),name,stored) catch {
+      case AccountFailure("invalid") => throw DomainError("invalid","token limit")
+      case AccountFailure("unauthorized") => throw revoked
+    }
+    TokenResult(ChronicleAccounts.typed(issued.token,scopes),Some(issued.secret))
   }
+  private def mintToken(c: Connection,i: Identity,name: String,scopes: List[Scope],operateJobs: Boolean): TokenResult =
+    issueHeld(c,holdBrowser(c,i),i,name,scopes,operateJobs)
+  /** A revocation, by the library's `revoke` under what `holdBrowser` holds, of the token whose id is `id`'s canonical
+    * text: another owner's and an unknown one are `not-found`, a configured one is `forbidden` and stays as it is. */
+  private def revokeHeld(c: Connection,users: Vector[AccountUser],i: Identity,id: UUID): Unit =
+    try library.revoke(c,users,credential(i),id.toString) catch {
+      case AccountFailure("forbidden") => throw DomainError("forbidden","configuration-managed token is immutable")
+      case AccountFailure("not-found") => throw DomainError("not-found","token not found")
+      case AccountFailure("unauthorized") => throw revoked
+    }
+  private def revokeToken(c: Connection,i: Identity,id: UUID): Unit = revokeHeld(c,holdBrowser(c,i),i,id)
   /** OperateJobs can be requested only by a request that opted into every account scope (`all`). */
   def issueAccountToken(i: Identity,name: String,scopes: Vector[String],actors: Vector[String],all: Boolean): AccountIssued = db.transaction { c =>
     Sql.lock(c,s"mutation:${i.user.id}")
-    lockBrowser(c,i)
+    val users=holdBrowser(c,i)
     AccountJson.requireActor(actors,i.user.id)
     Check(all || !scopes.contains(JobOperations.scope),"invalid","invalid scopes")
     val (parsed,operateJobs)=JobOperations.scopes(scopes).getOrElse(throw DomainError("invalid","invalid scopes"))
-    val issued=mintToken(c,i,name,parsed,operateJobs)
+    val issued=issueHeld(c,users,i,name,parsed,operateJobs)
     AccountIssued(accountToken(ListedToken(issued.token,TokenSource.Issued),operateJobs,all),issued.secret.get)
   }
+  /** The path's id is read as a UUID, and the token is named to the library by that UUID's canonical text: an id in
+    * another case names the same token, and a text that is no UUID names none. */
   def revokeAccountToken(i: Identity,id: String,actors: Vector[String]): Unit = db.transaction { c =>
     Sql.lock(c,s"mutation:${i.user.id}")
-    lockBrowser(c,i)
+    val users=holdBrowser(c,i)
     AccountJson.requireActor(actors,i.user.id)
     val parsed=scala.util.Try(UUID.fromString(id)).getOrElse(throw DomainError("not-found","token not found"))
-    revokeToken(c,i,parsed)
+    revokeHeld(c,users,i,parsed)
   }
   def groups(i: Identity): GroupsResult = { i.requireBrowser(); db.transaction { c =>
     val gs = Sql.rows(c,"SELECT g.* FROM ch_groups g JOIN ch_members m ON m.group_id=g.id WHERE m.user_id=? ORDER BY g.id LIMIT 100",i.user.id) { r => val id = r.getObject("id",classOf[UUID]); GroupInfo(id,r.getString("name"),r.getString("owner"),Sql.rows(c,"SELECT user_id FROM ch_members WHERE group_id=? ORDER BY user_id LIMIT 100",id)(_.getString(1))) }
@@ -447,11 +515,15 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
       mutationResult(c,i,e)
     }
   }}
-  /** After the owner mutation mutex: the token is still unrevoked, with OperateJobs and an enabled owner, and stays so
-    * until commit (revocation takes the same mutex, disabling waits for the row locks). */
+  /** After the owner mutation mutex: the token is still the owner's under its id, unrevoked, with OperateJobs and an
+    * enabled owner, and stays so until commit. The owner's projection row is shared, then the token's row is taken by
+    * the library's `pin`, which judges the token under it (shared: every revocation, rewrite and removal of the row
+    * waits for it; a revocation by the owner takes the same mutex first), and the token's grant is read again under
+    * the pin for the right the unit acts by. A disabling waits for the projection row. */
   private def currentToken(c: Connection,i: Identity): Unit = {
-    val current=Sql.one(c,"SELECT t.id FROM ch_tokens t JOIN ch_users u ON u.id=t.owner WHERE t.hash=? AND t.owner=? AND NOT t.revoked AND t.operate_jobs AND u.enabled FOR SHARE OF t,u",i.credentialHash,i.user.id)(_.getObject(1,classOf[UUID]))
-    Check(current.nonEmpty && current==i.token.map(_.id),"unauthorized","invalid agent credential")
+    val users=tokenCredential(i).filter(_ => userShared(c,i.user.id)).map(token => (token,directory(c)))
+    val held=users.exists((token,all) => library.pin(c,all,token) && library.grant(c,all,token).exists(_.scopes.contains(JobOperations.scope)))
+    Check(held,"unauthorized","invalid agent credential")
   }
   /** The caller has the owner mutation mutex: a request ID cannot be rebound by a different transport. `token`, the
     * executing token, is recorded by the first execution only. */

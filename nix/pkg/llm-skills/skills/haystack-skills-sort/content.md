@@ -20,9 +20,11 @@ decision table for the user: **draft | promote or forget | why**.
 2. Search the activity namespace named in your Haystack context (the project
    where skill drafts live) with both `type:skill-draft` and `tag:skill-draft`
    (a draft may carry only one of them). Follow `cursor` until it is absent and
-   take the union by key. Keep the default page size or take the cursor from
-   the structured result: text-only output can be truncated before its
-   `cursor:` line, and a truncation marker means the page is incomplete.
+   take the union by key. Take the cursor from the structured result: the text
+   of a `search` result has no cursor line and is cut at 8,000 characters
+   without a mark, so the text alone cannot show that a page is complete or
+   the last one. Where only the text is visible, list with the CLI, which
+   follows the pages itself (`haystack search QUERY --project NAMESPACE --all`).
 3. Archived drafts are hidden by default and are not up for decision unless
    the user asks. Still search them (`status:archived`) for "Judge each draft"
    below: an earlier

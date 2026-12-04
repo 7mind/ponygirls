@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The waymark command; run it from the repository root.
+here=$(cd "$(dirname "$0")/.." && pwd)
+PYTHONPATH="$here/lib:$here/vendor" exec python3 -m waymark "$@"
