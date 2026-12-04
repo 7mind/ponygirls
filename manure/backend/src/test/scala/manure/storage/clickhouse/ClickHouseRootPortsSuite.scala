@@ -499,6 +499,56 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
     }}
   }
 
+  // The first review's finding `foreign-typed-columns`: only the body of a row was judged, so a row with something in
+  // a typed column that its kind does not use passed for this storage's own.
+  test("a row with the body this storage writes and a field in a typed column that its kind does not use is refused as the row is whose body is another's: the layout's row by migrate, which then writes no number, by the unit of the binding and by every unit of the root commands; the number's by migrate and by those units; the binding's and the receipt's by an observation as well") {
+    (deployment,deployment).tupled.use { case ((files,store),(elsewhereFiles,elsewhere)) => ports(store,files).use { (root,commands) =>
+      val unknown = StoreRefusal(Reason.OtherLayout)
+      val unbinding = DomainError("root-binding-invalid")
+      def units3: IO[List[Throwable]] = List(commands.snapshot(identity),commands.read(identity),commands.exclusive(_.view)).traverse(failed)
+      def all: IO[List[Throwable]] = List(root.observe(),store.observe,commands.snapshot(identity),commands.read(identity),commands.exclusive(_.view)).traverse(failed)
+      for
+        // The review's example: the engine's tables, and a layout row of this build's number with a text in `s1`.
+        _ <- elsewhere.own.createTables(Nil) *> plant(elsewhere,"manure.layout","version","1",Columns.empty.copy(s1 = "x"))
+        laying <- binding(elsewhere,elsewhereFiles).use(fresh => failed(fresh.migrate()))
+        unlaid <- IO.blocking((units(elsewhere),versions(elsewhere,"manure.store","identity")))
+        own <- bound(store,files)
+        first <- commands.snapshot(view => plan(view.database,own,"first plan"))
+        _ <- commands.exclusive(_.begin(first))
+        whole <- commands.snapshot(identity)
+        written = ManureRows.receipt(first,StoredRootMigration.Pending)
+        number = whole.database.oid.toString
+        before <- IO.blocking(units(store))
+        // The review's other example: the receipt as it is stored, and a number in a column that a receipt does not use.
+        _ <- plant(store,"manure.root","receipt",written.body,written.columns.copy(n1 = 1L))
+        receipt <- all
+        _ <- plant(store,"manure.root","receipt",written.body,written.columns)
+        _ <- plant(store,"manure.root","binding",hex(own.bytes),Columns.empty.copy(a1 = Vector("")))
+        bindings <- all
+        adopting <- failed(root.initialize(_ => fail("the work of a unit ran over a binding's row that is not this storage's")))
+        _ <- plant(store,"manure.root","binding",hex(own.bytes))
+        _ <- plant(store,"manure.store","identity",number,Columns.empty.copy(t1 = 1L))
+        migrating <- failed(root.migrate())
+        numbers <- units3
+        _ <- plant(store,"manure.store","identity",number)
+        restored <- commands.snapshot(identity)
+        _ <- plant(store,"manure.layout","version","1",Columns.empty.copy(s2 = "x"))
+        layouts <- List(root.migrate(),root.initialize(_ => fail("the work of a unit ran over a layout's row that is not this storage's"))).traverse(failed)
+        views <- units3
+        observed <- root.observe()
+        after <- IO.blocking((units(store),versions(store,"manure.store","identity")))
+      yield
+        assertEquals((laying,unlaid),(unknown,(1L,Vector.empty)),"the row the case planted, and no number")
+        assertEquals(receipt,List.fill(5)(DomainError("migration-receipt-invalid")))
+        assertEquals((bindings,adopting),(List.fill(5)(unbinding),unbinding))
+        assertEquals(migrating :: numbers,List.fill(4)(StoreRefusal(Reason.IdentityInvalid)))
+        assertEquals(restored,whole,"each row as this storage writes it is read again")
+        assertEquals(layouts ++ views,List.fill(5)(unknown))
+        assertEquals(observed,empty.copy(binding=Some(own),migration=Some(StoredRootMigration(first,StoredRootMigration.Pending))),"an observation reads no layout")
+        assertEquals(after,(before + 7,Vector.fill(3)(Option(number))),"the seven rows the case planted, and nothing of a refused call")
+    }}.unsafeRunSync()
+  }
+
   test("a store that is laid out and has no number for itself, or a row that holds none, fails every view as the store itself; migrate refuses a row that holds none and writes nothing, and draws a number where the row is absent") {
     deployed { (files,store) => ports(store,files).use { (root,commands) =>
       val invalid = StoreRefusal(Reason.IdentityInvalid)
@@ -603,6 +653,27 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
     assertEquals(List("","00","ff10").map(bytes),List(Right(Vector.empty[Byte]),Right(Vector[Byte](0)),Right(Vector[Byte](-1,16))))
     List("0","FF","0g","00 ","0x00","zz").foreach(body => assertEquals(bytes(body),Left(DomainError("root-binding-invalid")),body))
     assertEquals(bytes(ManureRows.binding(other.bytes).body),Right(other.bytes.toVector))
+  }
+
+  test("a row that holds anything in a typed column its kind does not use is not this storage's, whatever its body: each of the seven columns of the layout's row, of the number's, of the binding's and of the destination's, and each of the five that a receipt does not use, is refused as the row's body is") {
+    val foreign: List[(String,Columns => Columns)] = List("s1" -> (_.copy(s1 = "x")),"s2" -> (_.copy(s2 = "x")),"n1" -> (_.copy(n1 = 1L)),"n2" -> (_.copy(n2 = -1L)),
+      "t1" -> (_.copy(t1 = 1L)),"a1" -> (_.copy(a1 = Vector(""))),"a2" -> (_.copy(a2 = Vector("x"))))
+    val first = plan(RootMigrationDatabase("http://127.0.0.1:8123","manure","manure",7L),other,"first plan")
+    val record = Row("manure.root","destination","""{"id":"a","root":"/r","source":"","writesStarted":false}""",Columns.empty)
+    val receipt = ManureRows.receipt(first,StoredRootMigration.Applied)
+    def refusal[A](read: => A): Option[Throwable] = scala.util.Try(read).failed.toOption
+    // Each row as this storage writes it is read.
+    assertEquals((ManureRows.current(ManureRows.layout),ManureRows.identity(ManureRows.identity(7L)),ManureRows.binding(ManureRows.binding(other.bytes)).toVector),(true,7L,other.bytes.toVector))
+    assertEquals((ManureRows.destination(record),ManureRows.receipt(receipt)),(ImportedDestination("a","/r","",false),StoredRootMigration(first,"applied")))
+    foreign.foreach { (column,change) =>
+      def holding(row: Row): Row = row.copy(columns = change(row.columns))
+      assertEquals(ManureRows.current(holding(ManureRows.layout)),false,column)
+      assertEquals(refusal(ManureRows.identity(holding(ManureRows.identity(7L)))),Some(StoreRefusal(Reason.IdentityInvalid)),column)
+      assertEquals(refusal(ManureRows.binding(holding(ManureRows.binding(other.bytes)))),Some(DomainError("root-binding-invalid")),column)
+      assertEquals(refusal(ManureRows.destination(holding(record))),Some(required),column)
+      // `s1` and `s2` are a receipt's own: the case of the receipt's row holds what they may be.
+      if !Set("s1","s2")(column) then assertEquals(refusal(ManureRows.receipt(holding(receipt))),Some(DomainError("migration-receipt-invalid")),column)
+    }
   }
 
   test("every reason of the storage's own refusal has its code, which is its whole message") {
