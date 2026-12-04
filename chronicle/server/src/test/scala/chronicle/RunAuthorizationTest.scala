@@ -1,6 +1,6 @@
 package chronicle
 
-import cats.effect.{IO,Ref}
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import scala.concurrent.duration.*
@@ -84,38 +84,41 @@ abstract class RunAuthorizationContract extends munit.FunSuite {
   }}
 }
 
+/** The in-memory leg: the contract's cases on the in-memory store (MemoryStore) with its own run authority
+  * (MemoryRunAuthorization), arranged as PostgreSQL's leg arranges them, by the store's ports and hooks: the reader's
+  * session is made by a sign-in of a process's `Auth` over the store and ended by its sign-out; sharing is the store's.
+  * Two changes are arranged otherwise than on PostgreSQL, each by a hook of the store: a sharing emptied whole
+  * (MemoryStore.revokeAllSharing; PostgreSQL's leg truncates its table of members), and the purge of the source
+  * (ContractStore.purge; PostgreSQL's leg makes the owner's mutation, which has no port in memory until slice C3c). */
 final class DummyRunAuthorizationTest extends RunAuthorizationContract {
-  private final case class State(valid: Boolean,revision: Long)
   def withFixture(f: RunAuthorizationFixture => IO[Unit]): Unit = {
-    val reader=Identity(UserInfo("b","b",List(Scope.Read)),true,Wire.hash(Wire.secret()))
-    val program=for {
-      state <- Ref.of[IO,State](State(true,0L))
-      guard=new RunAuthorization {
-        def capture(i: Identity): IO[RunAuthority] = IO {
-          i.requireBrowser(); i.requireScope(Scope.Read)
-        } *> state.get.flatMap { current => IO {
-          Check(current.valid && i.credentialHash==reader.credentialHash && i.user.id==reader.user.id,"unauthorized","session revoked")
-          RunAuthority(reader,current.revision)
-        }}
-        def verify(authority: RunAuthority): IO[Identity] = capture(authority.identity).map { current =>
-          Check(current.revision==authority.revision,"authorization-changed","access changed")
-          current.identity
-        }
+    val store=new MemoryStore(Fixtures.config())
+    val auth=store.auth(store.config)
+    val archive=store.archive
+    val original=Fixtures.snapshot()
+    val source=archive.ingest("a",original)
+    assert(archive.publish(archive.claim(archive.knownProfiles,ClaimScope.Owner("a"),300).get,Nil))
+    store.share("a","b")
+    val reader=auth.browser(Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2)
+    assertEquals(archive.session("b",source.sessionId).ownerId,"a")
+    val authority=store.authorization(auth)
+    val fixture=new RunAuthorizationFixture {
+      def authorization: RunAuthorization = authority
+      def identity: Identity = reader
+      def revokeSession(): IO[Unit] = IO.blocking(auth.logout(reader))
+      def revokeSharing(): IO[Unit] = IO.blocking(store.revokeSharing("a","b"))
+      def restoreSharing(): IO[Unit] = IO.blocking(store.share("a","b"))
+      // Every membership at once, by the store's hook: no port removes them so.
+      def truncateSharing(): IO[Unit] = IO.blocking(store.revokeAllSharing())
+      def disableReader(): IO[Unit] = IO.blocking(store.disable("b"))
+      // By the store's hook: an `Auth` over the in-memory units refuses an owner's mutation until the mutations have
+      // their port. Slice C3c moves this purge to `Auth.mutate`, as PostgreSQL's leg makes it.
+      def purgeSource(): IO[Unit] = IO.blocking(store.purge(source.sessionId))
+      def updateSource(): IO[Unit] = IO.blocking {
+        archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=original.metadata.copy(title="new synthetic head"))); ()
       }
-      fixture=new RunAuthorizationFixture {
-        def authorization: RunAuthorization = guard
-        def identity: Identity = reader
-        def revokeSession(): IO[Unit] = state.update(_.copy(valid=false))
-        def revokeSharing(): IO[Unit] = state.update(s => s.copy(revision=s.revision+1))
-        def restoreSharing(): IO[Unit] = state.update(s => s.copy(revision=s.revision+1))
-        def truncateSharing(): IO[Unit] = state.update(s => s.copy(revision=s.revision+1))
-        def disableReader(): IO[Unit] = state.update(_.copy(valid=false))
-        def purgeSource(): IO[Unit] = state.update(s => s.copy(revision=s.revision+1))
-        def updateSource(): IO[Unit] = IO.unit
-      }
-      _ <- f(fixture)
-    } yield ()
-    program.unsafeRunSync()
+    }
+    f(fixture).unsafeRunSync()
   }
 }
 
