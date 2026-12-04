@@ -1,0 +1,15 @@
+name: code-quality-review
+description: >-
+  Review a codebase or directory through separate lenses and report only
+  tested proposals. The structural lens pack covers duplication, reinvention
+  of code the repository or a locked library already has, missing or unearned
+  abstractions, under-generalization, hand-built wiring where dependency
+  injection belongs, dead weight and duplicated test support. Every proposal
+  is a falsifiable hypothesis: an independent agent checks it by reading, a
+  throwaway spike settles behaviour and measures the change in code tokens,
+  and only measured survivors enter the working set. TRIGGER when asked for a
+  codebase- or directory-wide quality review, a cleanup or simplification
+  plan, an audit for copy-paste or bad abstractions, or to shrink code
+  safely. SKIP for reviewing one diff or merge request, a single-file
+  tidy-up, or hunting one known defect. Reports first; grants no authority to
+  apply, merge or push changes.
