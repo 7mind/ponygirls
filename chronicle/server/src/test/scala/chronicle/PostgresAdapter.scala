@@ -49,8 +49,20 @@ object PostgresAdapter extends StoreAdapter {
     try {
       db.initialize(); empty(db,config)
       val store=new PostgresStore(config,catalog,db)
-      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); db.transaction(unchosen) }
+      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); if(store.imperativeAsked) forgetImperative(db,config); db.transaction(unchosen) }
     } finally db.close()
+  }
+  /** Takes back the imperative accounts of a case that asked for an `Auth` with the master switch on
+    * (ContractStore.auth): the store emptied again, then every imperative account deleted with its projection row and
+    * its target, and every pending enrollment, so that the next case and the next suite find none. */
+  private def forgetImperative(db: Database,config: Config): Unit = {
+    empty(db,config)
+    db.transaction { c =>
+      Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner IN(SELECT id FROM ponygirls_imperative_users)")
+      Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
+      Sql.exec(c,"DELETE FROM ponygirls_imperative_enrollments")
+      Sql.exec(c,"DELETE FROM ponygirls_imperative_users"); ()
+    }
   }
   /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration): the store emptied again,
     * then each such user deleted with its target, so that the next case and the next suite find the users of their own
@@ -148,6 +160,18 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   def revokeSharing(owner: String,reader: String): Unit = db.transaction { c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group(owner,reader),reader); () }
   def disable(user: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",user); () }
+  val accounts: AccountUnits = new PostgresAccountUnits(db)
+  /** Whether a case asked for an `Auth` with the master switch of the imperative accounts on: such a case may have
+    * made accounts, which the fixture then takes back. */
+  private var imperative=false
+  def imperativeAsked: Boolean = synchronized(imperative)
+  def auth(declared: Config): Auth = { synchronized { imperative ||= declared.accountsEnabled }; new Auth(db,declared) }
+  def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult =
+    auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,scopes))) match {
+      case Result.Token(minted) => minted
+      case other => throw DomainError("test",s"a mint was to answer its token: ${other.getClass.getSimpleName}")
+    }
+  def revoke(auth: Auth,session: Identity,token: UUID): Unit = { auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(token))); () }
   def now: Instant = db.transaction(c => Sql.one(c,"SELECT clock_timestamp()")(_.getTimestamp(1).toInstant).get)
   /** The database's clock runs on by itself: every stored end of a lease or a hold moves back instead, and with them
     * the lease ends of the Open upload attempts and the times at which the ended ones ended. */
