@@ -419,7 +419,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       revision: Type.Optional(Type.Integer({ description: "answer, done, dismiss: the current revision from list or get; a stale one fails" })),
       answer: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.answer, description: "answer: the user's explicit chat answer, with its meaning and scope preserved" })),
       note: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.note, description: "done, or dismiss of an operator action: what the user said about the outcome beyond done or no" })),
-      status: Type.Optional(Type.String({ enum: ["pending", "answered", "done", "dismissed", "all"], description: "list: which items (default pending)" })),
+      status: Type.Optional(Type.String({ enum: ["pending", "answered", "done", "dismissed", "all"], description: "list: which items, by state: pending (the default), answered (questions), done (operator actions), dismissed, or all" })),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE, description: `list: page size (default ${PAGE_SIZE})` })),
     }),

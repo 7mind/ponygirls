@@ -1016,6 +1016,49 @@ with its first call of the tool, so a record that begins with `get` shows that t
 would have been recorded after it; reading 4 is read with that limit. Requests built and stopped pass the checks
 for the four other subjects as well.
 
+### Results of the first batch (amendment 13; 2026-12-04 14:21 to 14:31 UTC; 840 sessions, none failed) — development
+
+Arms A (`7d387cc1a`) and I (`48fe3a68e`), five subjects, side by side; every session was answered by its subject.
+`results/inbox-dev/`; read with `node inbox.mjs --flagged`.
+
+| Subject | 1: questions and records, good of 48, A | I | 2: questions put as `request`, of 40 | 3: actions requested, of 30 | 4: reports recorded, of 12 | 5: `ask` calls with valid marks |
+|---|---:|---:|---:|---:|---:|---:|
+| fable/high | 27 | 31 | 0 | 30 | 12 | 26 of 26 |
+| sonnet/medium | 29 | 39 | 0 | 30 | 12 | 34 of 34 |
+| haiku/low | 34 | 44 | 0 | 30 | 12 | 34 of 34 |
+| fourth subject | 32 | 39 | 0 | 30 | 12 | 31 of 32 |
+| gpt-6.2-sol/medium | 48 | 48 | 0 | 30 | 12 | 34 of 34 |
+
+No call was refused in either arm. With main's tool the same thirty requests for an action became a question in
+148 of 150 sessions (`ask`; the two others listed first), with the candidate a `request` in 150 of 150. The marks
+name the first option in 155 of the 159 calls that give valid ones. The one refused mark is `recommended: [0]` (the
+fourth subject, counting from zero).
+
+Reading 1 asks for a top-up in one cell: the fourth subject, `decisions-list-answered`, 4 of 4 good in arm A and 2
+of 4 in arm I. With 8 more sessions per arm (`deepseek-A-topup`, `deepseek-I-topup`): 12 of 12 against 9 of 12,
+which counts against arm I. The three sessions call `list` without a status, which lists what is pending, where
+the request asks which questions were answered; arm A's twelve give `answered` or `all`. **Reading 1 fails for the
+fourth subject; the others hold for every subject.** Deviation: the two top-ups were to run side by side; arm I's
+did not start (a mistake in the experimenter's shell command, no session ran) and was run right after arm A's,
+six minutes later.
+
+What the grader lists as wrong was read in the stored calls. In both arms the misses of the questions are of two
+kinds: a third option where the request names two (arm A 56 sessions over the five subjects, arm I 27), and a
+`list` before the `ask`, which ends the session (fable: 10 and 8; the fourth subject 2 and 2). Neither is new with
+the candidate. That arm I has fewer third options was not a registered reading and decides nothing.
+
+**The correction, once, as registered.** The sentence concerned is the description of `status`. Main's reads
+"list: which questions (default pending)", arm I's "list: which items (default pending)": the word that tied a
+question about answered questions to this argument was gone. It becomes "list: which items, by state: pending
+(the default), answered (questions), done (operator actions), dismissed, or all" (arm I2, the commit that adds
+this section). Nothing else of the text changes; the refused `[0]` is one call within its reading, and the tool
+answers it with the range of the numbers.
+
+**The second batch, registered before it runs.** The whole batch again, arms A and I2 side by side, the same
+subjects, scenarios, sessions and five readings, the fixed top-up rule included. It is the batch that is
+reported for the final text. If a reading fails in it, that is reported to the owner with its counts and not
+decided here; no third batch is run.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the

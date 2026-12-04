@@ -27,7 +27,7 @@ const [label, arm, extensionsArgument, searchHubArgument, outputArgument, repsAr
 if ([label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgument, PROVIDER, MODEL, thinking].includes(undefined) || process.env.PI_SDK_ROOT === undefined) {
   throw new Error('Usage: PI_SDK_ROOT=... [PROVIDER_EXTENSION=...] [AUTH_PATH=...] node pilot.mjs LABEL ARM EXTENSIONS_DIR SEARCH_HUB_DIR OUTPUT_DIR REPS PROVIDER MODEL THINKING');
 }
-if (!['A', 'A2', 'B', 'BC', 'C', 'C1', 'C2', 'C3', 'C4', 'F', 'I', 'S'].includes(arm)) throw new Error('ARM is A, A2, B, BC, C, C1 to C4, F (the final text), I (the inbox of amendment 13) or S (the shorter spawn_agent)');
+if (!['A', 'A2', 'B', 'BC', 'C', 'C1', 'C2', 'C3', 'C4', 'F', 'I', 'I2', 'S'].includes(arm)) throw new Error('ARM is A, A2, B, BC, C, C1 to C4, F (the final text), I or I2 (the inbox of amendment 13, as first run and as corrected) or S (the shorter spawn_agent)');
 const reps = Number(repsArgument); if (!Number.isSafeInteger(reps) || reps < 1) throw new Error('REPS must be a positive integer');
 const DRY = process.env.DRY === '1';
 // SCENARIO_SET=ask: the inbox questions of batch 4 instead of the registered scenarios.
