@@ -237,6 +237,8 @@ async function run(scenario, rep) {
       const usage = answered[0].usage;
       // Of the first request: what the prompt with its tool definitions was counted as.
       result.usage = usage === undefined ? null : { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite };
+      // Of every request of a two-turn scenario: what was read from the prompt cache, before and after a tool is declared late.
+      if (prelude !== undefined) result.usages = answered.map(reply => reply.usage === undefined ? null : { ...turnOf(reply), input: reply.usage.input, cacheRead: reply.usage.cacheRead, cacheWrite: reply.usage.cacheWrite });
       // The gateway may let another model answer; Pi then records it on the reply.
       const responding = [...new Set(answered.map(reply => reply.responseModel === undefined ? reply.model : reply.responseModel))];
       result.respondingModel = responding.length === 1 ? responding[0] : responding.join(',');
