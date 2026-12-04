@@ -13,7 +13,7 @@ object ChroniclePlugin extends PluginDef {
   make[ArchiveLifecycle].from { (db: Database,config: Config) => new PostgresLifecycle(db,config) }
   make[ArchiveDeclaration].from { (config: Config,catalog: IndexProfileCatalog) => ArchiveDeclaration.of(config,catalog) }
   make[JobBudget].from { (clock: java.time.Clock) => new JobBudget(JobLimits.production,clock) }
-  make[Auth]
+  make[Auth].from { (db: Database,config: Config,jobs: JobBudget,clock: java.time.Clock) => new Auth(db,config,jobs,clock) }
   make[RevisionLayoutPolicy].fromValue(RevisionLayoutPolicy.production)
   make[PostgresArchive]
   make[SessionArchive].from[PostgresArchive]
