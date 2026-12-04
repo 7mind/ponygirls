@@ -128,6 +128,6 @@ it. Session files are append-only; all 71 cuts end at a line end and add up to t
 bytes. The amended instrument is run on the snapshot (third run), and the check of amendment 1 is applied to
 that run, together with the number of entries per file. The exploratory numbers are reported from the third run.
 
-Batches. First run: live files, read 20:03 to 20:10 UTC; it decides the three classes. Second run: live files,
+Batches. First run: live files, read from 20:03 UTC; it decides the three classes. Second run: live files,
 read from 20:18 UTC; kept, labelled as hit by corpus drift, and reported only for what differs. Third run:
 snapshot of the first run's content.
