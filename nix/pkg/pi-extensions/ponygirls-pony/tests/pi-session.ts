@@ -63,6 +63,18 @@ export async function startPiSession(t: TestContext, options: PiSessionOptions):
   for (const name of options.promptTemplates) writeFileSync(join(templates, `${name}.md`), `Template ${name}: summarise the session.\n`);
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
+  // One hook, registered before anything below can fail: the session, once there is one, is shut down
+  // before its directory goes and the variable is put back.
+  let shutdown: (() => Promise<void>) | null = null;
+  t.after(async () => {
+    try {
+      if (shutdown !== null) await shutdown();
+    } finally {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   let api: ExtensionAPI | null = null;
   const loader = new DefaultResourceLoader({
@@ -121,16 +133,13 @@ export async function startPiSession(t: TestContext, options: PiSessionOptions):
     state.holding = false;
     for (const finish of state.pending.splice(0)) finish();
   };
-  t.after(async () => {
+  shutdown = async (): Promise<void> => {
     release();
     // As pi does when it quits: extensions stop their timers and background work on this event.
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     await session.abort();
     session.dispose();
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-    rmSync(dir, { recursive: true, force: true });
-  });
+  };
   assert.ok(api, "the first extension was loaded");
   const shortcuts = new Map<string, Shortcut>();
   for (const extension of loader.getExtensions().extensions) for (const [key, shortcut] of extension.shortcuts) shortcuts.set(key, shortcut);

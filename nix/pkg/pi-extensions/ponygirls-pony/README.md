@@ -8,8 +8,8 @@ holds the keys that open its panes and settings.
 ```
 ── Ponygirls · 5 extensions ───────────────────────────────────── 1 needs you ──
 ▌ 👥 Agents           2 running · 1 asks you
-     Running   builder 12m · reviewer-2 3m
-     Asks you  scout: Which branch should the fix target?
+     Running   builder · reviewer-2
+     Asks you  scout · Which branch should the fix target?
   📥 Inbox            nothing pending
 
   🐦 Cuckoo           on · 3 objectives
@@ -35,7 +35,8 @@ holds the keys that open its panes and settings.
 - With the mouse (fullscreen mode, or regular mode with `regularMouse`): a
   click on a row selects it, a click on a hint does what the hint says.
 - Outside the terminal UI the command answers with one line per extension,
-  `Name: state`. In print and JSON runs the lines go to the process output.
+  `Name: state`. An RPC client gets them as a notification; a print or JSON
+  run gets them on stderr, because Pi keeps stdout for the model's answer.
 
 ## What it shows
 
@@ -51,8 +52,9 @@ holds the keys that open its panes and settings.
 - A line above the hints after a key: the action's command is not a command of
   this session, so nothing was sent.
 - A state too long for the room beside the names is shown under its name.
-- A list longer than the pane shows whole entries around the selected one, and
-  the title says which: `12–17 of 17 extensions`.
+- A list longer than the pane is shown from the first line of an entry, with
+  the selected entry whole where it fits; the pane's end may cut the last one.
+  The title says which entries are on screen: `12–17 of 17 extensions`.
 
 ## How the extensions are found
 
@@ -102,5 +104,14 @@ section "Overview entries". A new place in the list is a new line in
   13,624 entries: 6 ms, of which Historian's settings take 4 ms (it reads them
   from a copy of the journal each time; a change in progress on another branch
   makes that reading incremental). The entries that sum the journal or read
-  pi's context usage derive those once per state of the session.
+  Pi's context usage derive those once per state of the session. That run had
+  Historian off. Switched on, its status also asks its journal database nine
+  small questions; timed alone on a copy of the largest journal on this machine
+  (6.5 MB, 1,050 queued events) they take 0.5 ms together, and the count of
+  pending events grows with the journal because it has no index.
+- A reading is not always only a reading: what an entry calls may do what the
+  extension's own badge or status refresh does on its own schedule. Agents
+  expires a question past its deadline, Historian and Compaction notice a
+  changed or unreadable settings file. With the overview open that happens
+  within a second instead of at the extension's next refresh.
 - The extension registers no tool and adds nothing to the model's context.

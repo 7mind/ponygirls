@@ -128,10 +128,31 @@ test("enter runs the selected entry's main action and a key its other actions; k
   assert.deepEqual(s.ran.map((action) => action.command), ["agents", "cuckoo settings", "cuckoo history", "cuckoo questions", "cuckoo"]);
 });
 
-test("a letter that arrives as a kitty key sequence runs its action", (t) => {
+// A terminal that reports every key as an escape sequence sends letters and `?` that way too: kitty's protocol
+// (CSI code u), or xterm's modifyOtherKeys (CSI 27;modifier;code ~), which pi switches on where kitty's is missing.
+test("an action's key runs it in every form a terminal sends it; the same key with ctrl or alt does not", (t) => {
   const s = screen(t, DEFAULTS);
-  s.press(DOWN, "\x1b[115u");
-  assert.deepEqual(s.ran.map((action) => action.command), ["inbox settings"]);
+  s.press(DOWN);
+  /** The commands that the keys ran since the last call. */
+  const ran = (...data: string[]): string[] => {
+    s.ran.length = 0;
+    s.press(...data);
+    return s.ran.map((action) => action.command);
+  };
+  const forms: [string, string][] = [
+    ["s", "the character"], ["\x1b[115u", "kitty"], ["\x1b[115;1:1u", "kitty with its press event"], ["\x1b[27;1;115~", "modifyOtherKeys"],
+  ];
+  for (const [data, form] of forms) assert.deepEqual(ran(data), ["inbox settings"], form);
+  assert.deepEqual(ran("\x1b[115;5u", "\x1b[115;3u", "\x1b[27;5;115~", "S", "\x1b[115:83;2u"), [], "ctrl+s, alt+s and a capital S are other keys");
+
+  // `?` is typed with shift: the terminal names the key it is on (`/`) or the character, with the modifier.
+  s.press(DOWN);
+  const question: [string, string][] = [
+    ["?", "the character"], ["\x1b[47:63;2u", "kitty, the key and its shifted character"], ["\x1b[63;2u", "kitty, the character alone"],
+    ["\x1b[63u", "kitty without a modifier"], ["\x1b[27;2;63~", "modifyOtherKeys"],
+  ];
+  for (const [data, form] of question) assert.deepEqual(ran(data), ["cuckoo questions"], form);
+  assert.deepEqual(ran("/", "\x1b[47u"), [], "the unshifted key is not `?`");
 });
 
 test("an action that was not sent says why above the hints, until the next key", (t) => {
@@ -246,7 +267,7 @@ test("every line fits the pane at every width, with one widget or all of them; a
   assert.equal(s.draw(120)[6], "  🐦 Cuckoo           on · 3 objectives · the last checkpoint was interrupted by a reload and is not retried");
 });
 
-test("a viewport shorter than the list shows whole entries around the selected one, and the title says which", (t) => {
+test("a viewport shorter than the list keeps the selected entry and its facts on screen, and the title says which entries are", (t) => {
   // Nine rows of chrome leave six lines to the list.
   const s = screen(t, { ...DEFAULTS, rows: 15 });
   assert.equal(s.draw(WIDTH)[0], `── Ponygirls · 1–3 of 5 extensions ${"─".repeat(30)} 1 needs you ──`);

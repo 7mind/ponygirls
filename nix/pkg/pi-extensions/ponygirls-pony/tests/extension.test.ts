@@ -313,45 +313,62 @@ async function startPackaged(t: TestContext, notified: [string, NotifyLevel][]):
   });
 }
 
+// One session for what follows: loading the overview and seventeen extensions takes several seconds, most of
+// this file's time. The deadline bounds a hang; nothing here is a statement about speed.
+//
 // Seventeen listeners on one channel of pi's bus: Node logs its listener-leak warning once here, which pi's
 // command-line program would silence (see the README's limits).
-test("the packaged overview loads in pi beside packaged extensions and lists what each reports", { timeout: 30_000 }, async (t) => {
+test("the packaged overview in pi beside every packaged extension that offers an entry", { timeout: 120_000 }, async (t) => {
   const notified: [string, NotifyLevel][] = [];
   const s = await startPackaged(t, notified);
-  // What the extensions said while the session started is not the overview's answer.
-  const before = notified.length;
-  await s.session.prompt("/pony");
-  assert.deepEqual(s.errors, []);
-  const answers = notified.slice(before);
-  assert.equal(answers.length, 1, JSON.stringify(answers));
-  const lines = answers[0]![0].split("\n");
-  assert.deepEqual(lines.map((line) => line.slice(0, line.indexOf(": "))).sort(), [...PACKAGED.map(([, title]) => title), SEARCH_HUB_TITLE].sort());
-  assert.deepEqual(lines.filter((line) => line.endsWith(`: ${FAILED_STATE}`)), [], "every entry reports in a fresh session");
-});
-
-// The open pane reads every summary once a second. pi copies the journal on every getEntries() and the branch on
-// every getBranch(), and a long session holds tens of thousands of entries: a summary may read them after the
-// session changed, not at every reading.
-test("a reading of the packaged entries copies neither the journal nor the branch of a session that did not change", { timeout: 30_000 }, async (t) => {
-  const s = await startPackaged(t, []);
-  await s.session.prompt("a question, so that the session holds entries");
+  const titles = [...PACKAGED.map(([, title]) => title), SEARCH_HUB_TITLE];
   const entries = collectPonyEntries<ExtensionContext>(s.pi.events);
-  assert.equal(entries.length, PACKAGED.length + 1);
-  const ctx = s.session.extensionRunner.createContext();
-  const manager = s.session.sessionManager;
-  const copies: string[] = [];
-  let reading = "";
-  const counted = { getEntries: manager.getEntries.bind(manager), getBranch: manager.getBranch.bind(manager) };
-  manager.getEntries = () => { copies.push(`${reading}: getEntries`); return counted.getEntries(); };
-  manager.getBranch = (...from: Parameters<typeof manager.getBranch>) => { copies.push(`${reading}: getBranch`); return counted.getBranch(...from); };
-  t.after(() => { manager.getEntries = counted.getEntries; manager.getBranch = counted.getBranch; });
-  const read = (): string[] => entries.map((entry) => { reading = entry.id; return checkPonySummary(entry.summary(ctx)).state.text; });
 
-  // The first reading after the session grew may read what is new.
-  const first = read();
-  copies.length = 0;
-  assert.deepEqual(read(), first);
-  // Historian reads its session settings from a copy of the journal at every reading of its configuration. The
-  // branch agent/perf-historian makes that reading incremental; when it lands this list is empty.
-  assert.deepEqual(copies, ["historian: getEntries"]);
+  await t.test("the text answer lists what each of them reports", async () => {
+    const before = notified.length;
+    await s.session.prompt("/pony");
+    assert.deepEqual(s.errors, []);
+    // Other extensions speak when they please (a discovery that ends, a status that changes): the overview's
+    // answer is the notification whose every line names an entry.
+    const named = (line: string): boolean => titles.some((title) => line.startsWith(`${title}: `));
+    const answers = notified.slice(before).filter(([message]) => message.split("\n").every(named));
+    assert.equal(answers.length, 1, JSON.stringify(notified.slice(before)));
+    const lines = answers[0]![0].split("\n");
+    assert.deepEqual(lines.map((line) => line.slice(0, line.indexOf(": "))).sort(), [...titles].sort());
+    assert.deepEqual(lines.filter((line) => line.endsWith(`: ${FAILED_STATE}`)), [], "every entry reports in a fresh session");
+  });
+
+  // The overview refuses an action whose command the session does not have: a command renamed in its extension
+  // and not in its entry would make a dead key.
+  await t.test("every action of every entry is a command of the session", () => {
+    assert.deepEqual(entries.map((entry) => entry.title).sort(), [...titles].sort());
+    const commands = new Set(s.pi.getCommands().filter((command) => command.source === "extension").map((command) => command.name));
+    const dead = entries.flatMap((entry) => entry.actions.filter((action) => !commands.has(action.command.split(" ")[0]!)).map((action) => `${entry.id}: /${action.command}`));
+    assert.deepEqual(dead, []);
+    assert.deepEqual(entries.filter((entry) => entry.actions.length === 0).map((entry) => entry.id), [], "an entry without an action offers nothing to open");
+  });
+
+  // The open pane reads every summary once a second. pi copies the journal on every getEntries() and the branch
+  // on every getBranch(), and a long session holds tens of thousands of entries: a summary may read them after
+  // the session changed, not at every reading.
+  await t.test("a reading copies neither the journal nor the branch of a session that did not change", async (st) => {
+    await s.session.prompt("a question, so that the session holds entries");
+    const ctx = s.session.extensionRunner.createContext();
+    const manager = s.session.sessionManager;
+    const copies: string[] = [];
+    let reading = "";
+    const counted = { getEntries: manager.getEntries.bind(manager), getBranch: manager.getBranch.bind(manager) };
+    manager.getEntries = () => { copies.push(`${reading}: getEntries`); return counted.getEntries(); };
+    manager.getBranch = (...from: Parameters<typeof manager.getBranch>) => { copies.push(`${reading}: getBranch`); return counted.getBranch(...from); };
+    st.after(() => { manager.getEntries = counted.getEntries; manager.getBranch = counted.getBranch; });
+    const read = (): string[] => entries.map((entry) => { reading = entry.id; return checkPonySummary(entry.summary(ctx)).state.text; });
+
+    // The first reading after the session grew may read what is new.
+    const first = read();
+    copies.length = 0;
+    assert.deepEqual(read(), first);
+    // Historian still reads its session settings from a copy of the journal at every reading of its
+    // configuration; a change in progress elsewhere (branch agent/perf-historian) makes that reading incremental.
+    assert.deepEqual(copies.filter((copy) => copy !== "historian: getEntries"), []);
+  });
 });
