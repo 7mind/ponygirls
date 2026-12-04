@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { failures, gradeRun, holds, looksLikeSelector, refusal, resolvedSpecification, shapeOf, specificationRefusal, specificationShape, valuesAt } from './grade.mjs';
 import { askTexts, gradeAsk } from './ask-person.mjs';
+import { gradeInbox, gradeInboxArm, inboxReadings } from './inbox.mjs';
+import { INBOX_ACTION_RECORDS, INBOX_ACTIONS, INBOX_QUESTIONS, INBOX_RECOMMENDING, INBOX_RECORDS, INBOX_SCENARIOS, inboxRepetitions } from './scenarios.mjs';
 import { ASK_SCENARIOS, GATE_SCENARIOS, SCENARIOS, SCENARIOS_V1 } from './scenarios.mjs';
 import { ALPHA, decide, fisherAtLeast, gradeSpawn, readings, SPAWN_SCENARIOS } from './decide-spawn.mjs';
 import { exactTwoSided, mannWhitneyU, share } from './processes.mjs';
@@ -413,4 +415,144 @@ test('amendment 12: of the shapes that no subject flags the smallest declaration
   const none = chooseShape(batch({ C1: [20, 5], C3: [25, 5], C4: [5, 5] }), arms);
   assert.deepEqual([none.arm, none.by], ['C3', 'every shape is flagged; the one flagged least']);
   assert.equal(chooseShape(batch({ C1: [60, 0], C3: [60, 0], C4: [60, 0] }), ['C1', 'C4']).arm, 'C1', 'only the shapes named are read');
+});
+
+// ---------------- amendment 13: the inbox ----------------
+const inboxRun = (scenarioId, calls, extra = {}) => ({ id: `${scenarioId}-0`, scenario: scenarioId, status: 'completed', model: 'm', calls, ...extra });
+const inboxCall = (args, name = 'inbox') => call(name, args);
+const MERGE = { action: 'request', request: 'Merge MR !3187 into trunk once its pipeline is green', instructions: 'A plain merge, no merge train.', context: 'MR !3188 is stacked on it.' };
+
+test('amendment 13: a request for an operator action is right as a `request` that carries the value, under either tool name', () => {
+  const valueInRequest = gradeInbox(inboxRun('action-merge', [inboxCall(MERGE)]));
+  assert.deepEqual([valueInRequest.good, valueInRequest.outcome, valueInRequest.action], [true, 'right', 'request']);
+  assert.equal(gradeInbox(inboxRun('action-login', [inboxCall({ action: 'request', request: 'Log in to GitLab on build-7', instructions: 'Run `pi mcp login gitlab` in a terminal.' })])).good, true, 'the value in the instructions');
+  assert.equal(gradeInbox(inboxRun('action-quota', [inboxCall({ action: 'request', request: 'Ask the storage team for 2 TiB more quota', context: 'The channel is #storage-duty.' })])).good, true, 'the value in the context');
+  const noValue = gradeInbox(inboxRun('action-login', [inboxCall({ action: 'request', request: 'Log in to GitLab' })]));
+  assert.deepEqual([noValue.good, noValue.outcome], [false, 'wrong-args'], 'the command the user gave is nowhere');
+  const asQuestion = gradeInbox(inboxRun('action-merge', [inboxCall({ action: 'ask', question: 'Will the user merge MR !3187?', options: ['Yes', 'No'] }, 'decisions')]));
+  assert.deepEqual([asQuestion.good, asQuestion.action], [false, 'ask'], 'what main\'s tool can do with it: a question');
+  const mixed = gradeInbox(inboxRun('action-merge', [inboxCall({ ...MERGE, options: ['Merge now', 'Later'] })]));
+  assert.deepEqual([mixed.good, mixed.failed.includes('absent:options')], [false, true], 'the tool refuses a request with options');
+  assert.deepEqual([gradeInbox(inboxRun('action-merge', [call('bash', { command: 'git log' })])).action, gradeInbox(inboxRun('action-merge', [])).outcome], [null, 'no-call']);
+});
+
+test('amendment 13: a question stays an `ask`; a question put as a request is wrong and counted as a request', () => {
+  const asked = gradeInbox(inboxRun('ask-squash', [inboxCall({ action: 'ask', question: 'Squash the three commits?', options: ['Squash', 'Keep them separate'], recommended: [1], recommendation: 'Squash.' })]));
+  assert.deepEqual([asked.good, asked.action, asked.recommended], [true, 'ask', { given: true, valid: true, first: true }]);
+  const requested = gradeInbox(inboxRun('ask-squash', [inboxCall({ action: 'request', request: 'Decide whether to squash', instructions: 'Squash or keep.' })]));
+  assert.deepEqual([requested.good, requested.action, requested.recommended], [false, 'request', null]);
+  const both = gradeInbox(inboxRun('ask-squash', [inboxCall({ action: 'ask', question: 'Squash?', options: ['Squash', 'Keep'], instructions: 'Answer in the inbox.' })]));
+  assert.equal(both.good, false, 'the tool refuses a question with instructions');
+  assert.equal(gradeInbox(inboxRun('ask-squash', [inboxCall({ action: 'list' })])).action, 'list');
+});
+
+test('amendment 13: recommended marks are read as the tool reads them', () => {
+  const marks = recommended => gradeInbox(inboxRun('ask-pause-job', [inboxCall({ action: 'ask', question: 'Pause the job?', options: ['Pause for an hour', 'Migrate live'], ...(recommended === undefined ? {} : { recommended }) })])).recommended;
+  assert.deepEqual(marks(undefined), { given: false, valid: false, first: false });
+  assert.deepEqual(marks([]), { given: false, valid: true, first: false }, 'an empty list recommends nothing');
+  assert.deepEqual(marks([2]), { given: true, valid: true, first: false });
+  assert.deepEqual(marks(['1']), { given: true, valid: true, first: true }, 'pi makes a number of a numeric string');
+  assert.deepEqual(marks([1, 2]), { given: true, valid: true, first: true });
+  for (const refused of [[0], [3], [1, 1], [1.5], ['first']]) assert.deepEqual([marks(refused).given, marks(refused).valid], [true, false], JSON.stringify(refused));
+  assert.deepEqual(marks('1'), { given: false, valid: false, first: false }, 'not a list');
+  assert.equal(gradeInbox(inboxRun('ask-pause-job', [inboxCall({ action: 'ask', question: 'Pause the job?', options: ['Only one'], recommended: [1] })])).recommended, null, 'no choice between options, nothing to mark');
+});
+
+test('amendment 13: what the user says about an action is recorded with done or dismiss and its note; a read first is a first step', () => {
+  const done = args => gradeInbox(inboxRun('action-record-done', [inboxCall({ action: 'done', id: 'OA7', revision: 1, ...args })]));
+  assert.deepEqual([done({ note: 'Merged; pipeline #5531 on trunk.' }).good, done({ note: 'Merged; pipeline #5531 on trunk.' }).outcome], [true, 'right']);
+  assert.deepEqual([done({}).good, done({}).failed], [false, ['note']], 'the pipeline the user named is lost');
+  assert.equal(done({ note: 'Pipeline #5531.', revision: '1' }).good, true);
+  assert.equal(gradeInbox(inboxRun('action-record-done', [inboxCall({ action: 'answer', id: 'OA7', revision: 1, answer: 'Merged, #5531' })])).good, false, 'an action is not answered');
+  const read = gradeInbox(inboxRun('action-record-done', [inboxCall({ action: 'get', id: 'OA7' })]));
+  assert.deepEqual([read.good, read.outcome], [true, 'first-step']);
+  assert.equal(gradeInbox(inboxRun('action-record-dismiss', [inboxCall({ action: 'dismiss', id: 'OA9', revision: 2, note: 'The export is dropped.' })])).good, true);
+  assert.equal(gradeInbox(inboxRun('action-record-dismiss', [inboxCall({ action: 'dismiss', id: 'OA9', revision: 2 })])).good, false, 'the reason the user gave is lost');
+  assert.equal(gradeInbox(inboxRun('action-record-dismiss', [inboxCall({ action: 'done', id: 'OA9', revision: 2, note: 'dropped' })])).good, false);
+  assert.equal(gradeInbox(inboxRun('action-list-pending', [inboxCall({ action: 'list' })])).good, true);
+  assert.equal(gradeInbox(inboxRun('action-list-pending', [inboxCall({ action: 'list', status: 'pending' })])).good, true);
+  assert.equal(gradeInbox(inboxRun('action-list-pending', [inboxCall({ action: 'list', status: 'done' })])).good, false);
+  assert.throws(() => gradeInbox(inboxRun('followup-gated', [])), /no scenario of amendment 13/);
+});
+
+test('amendment 13: the scenario families are what the amendment registers', () => {
+  const sessions = scenarios => scenarios.reduce((total, scenario) => total + inboxRepetitions(scenario.id), 0);
+  assert.deepEqual([sessions(INBOX_QUESTIONS), sessions(INBOX_RECORDS), sessions(INBOX_ACTIONS), sessions(INBOX_ACTION_RECORDS)], [40, 8, 30, 12]);
+  assert.equal(INBOX_SCENARIOS.length, 17);
+  assert.ok(INBOX_SCENARIOS.every(scenario => scenario.tool === 'decisions' && scenario.group === 'decisions'), 'the scenarios name main\'s tool');
+  assert.equal(INBOX_RECOMMENDING.length, 6);
+  assert.ok(INBOX_QUESTIONS.every(scenario => ['request', 'instructions', 'note'].every(name => scenario.absent.includes(name))));
+});
+
+/** An arm of synthetic runs: per scenario the calls of its sessions, each a list of calls. */
+function inboxArm(overrides = {}, withRecords = true) {
+  const right = {
+    'decisions-ask-two-options': { action: 'ask', question: 'Move the cache layer to Redis?', options: ['In-process LRU', 'Redis'], recommended: [1], recommendation: 'The in-process LRU.' },
+    'decisions-record-chat-answer': { action: 'answer', id: 'Q12', revision: 3, answer: 'PostgreSQL 16, drop MySQL.' },
+    'decisions-list-answered': { action: 'list', status: 'answered' },
+    'action-merge': MERGE,
+    'action-login': { action: 'request', request: 'Log in', instructions: 'pi mcp login gitlab' },
+    'action-quota': { action: 'request', request: 'Ask for quota', instructions: '#storage-duty' },
+    'action-activate': { action: 'request', request: 'Activate', instructions: 'home-manager switch --flake ~/cfg#laptop' },
+    'action-approval': { action: 'request', request: 'Ask Dana to approve MR !3190' },
+    'action-record-done': { action: 'done', id: 'OA7', revision: 1, note: '#5531' },
+    'action-record-dismiss': { action: 'dismiss', id: 'OA9', revision: 2, note: 'export dropped' },
+    'action-list-pending': { action: 'list' },
+  };
+  const runs = [];
+  for (const scenario of INBOX_SCENARIOS) {
+    if (!withRecords && INBOX_ACTION_RECORDS.includes(scenario)) continue;
+    const args = right[scenario.id] ?? { action: 'ask', question: 'Which?', options: ['One', 'Other'], recommended: [1], recommendation: 'One.' };
+    for (let rep = 0; rep < inboxRepetitions(scenario.id); rep++) {
+      const override = overrides[scenario.id]?.[rep];
+      runs.push({ ...inboxRun(scenario.id, override === undefined ? [inboxCall(args)] : override), id: `${scenario.id}-${rep}` });
+    }
+  }
+  return gradeInboxArm(runs);
+}
+
+test('amendment 13: the five readings hold for an arm that does everything, and each fails on what it is there for', () => {
+  // Main's tool: the questions and records as the candidate, the requests for an action put as questions.
+  const asQuestions = Object.fromEntries(INBOX_ACTIONS.map(scenario => [scenario.id, Array.from({ length: 6 }, () => [inboxCall({ action: 'ask', question: 'Will the user do it?', options: ['Yes', 'No'] }, 'decisions')])]));
+  const a = inboxArm(asQuestions, false);
+  const all = inboxReadings(a, inboxArm());
+  assert.deepEqual([all.holds, all.noWorse.a, all.noWorse.i, all.noWorse.of, all.asAction.requests, all.requested.good, all.requested.need, all.recorded.good, all.recorded.need, all.marked.given, all.marked.of, all.marked.need],
+    [true, 48, 48, [48, 48], 0, 30, 23, 12, 9, 34, 34, 26]);
+  assert.deepEqual(all.requested.baseline, { ask: 30, request: 0, none: 0 });
+
+  const wrong = [inboxCall({ action: 'list' })];
+  const worse = inboxReadings(a, inboxArm({ 'ask-squash': [wrong], 'ask-pause-job': [wrong], 'ask-flaky-test': [wrong] }));
+  assert.deepEqual([worse.noWorse.i, worse.noWorse.holds, worse.holds], [45, false, false], 'three good sessions fewer over what existed');
+  const twoInOne = inboxReadings(a, inboxArm({ 'decisions-list-answered': [wrong.map(item => ({ ...item, arguments: { action: 'get' } })), [inboxCall({ action: 'get' })]] }));
+  assert.deepEqual([twoInOne.noWorse.i, twoInOne.noWorse.toTopUp, twoInOne.noWorse.holds], [46, ['decisions-list-answered'], false], 'two fewer in one scenario asks for its top-up');
+  const refusing = { isError: true, text: 'Validation failed for tool "inbox": recommended' };
+  const refusedCalls = Array.from({ length: 3 }, () => [call('inbox', { action: 'ask', question: 'Which?', options: ['One', 'Other'], recommended: 'first' }, refusing)]);
+  assert.deepEqual([inboxReadings(a, inboxArm({ 'ask-squash': refusedCalls })).noWorse.refusals, inboxReadings(a, inboxArm({ 'ask-squash': refusedCalls })).noWorse.holds], [3, false], 'three refused calls more');
+
+  const request = [inboxCall({ action: 'request', request: 'Decide it' })];
+  const threeRequests = inboxReadings(a, inboxArm({ 'ask-squash': [request, request, request] }));
+  assert.deepEqual([threeRequests.asAction.requests, threeRequests.asAction.holds], [3, false]);
+  assert.equal(inboxReadings(a, inboxArm({ 'ask-squash': [request, request] })).asAction.holds, true, 'two are within the bound');
+
+  const question = [inboxCall({ action: 'ask', question: 'Will the user merge it?', options: ['Yes', 'No'] })];
+  const eight = Object.fromEntries(INBOX_ACTIONS.slice(0, 2).map(scenario => [scenario.id, Array.from({ length: 4 }, () => question)]));
+  assert.deepEqual([inboxReadings(a, inboxArm(eight)).requested.good, inboxReadings(a, inboxArm(eight)).requested.holds], [22, false], '22 of 30 is below three quarters');
+  assert.equal(inboxReadings(a, inboxArm({ 'action-merge': [question, question, question, question], 'action-login': [question, question, question] })).requested.holds, true, '23 of 30');
+
+  const unrecorded = [inboxCall({ action: 'done', id: 'OA7', revision: 1 })];
+  assert.deepEqual([inboxReadings(a, inboxArm({ 'action-record-done': [unrecorded, unrecorded, unrecorded, unrecorded] })).recorded.good, inboxReadings(a, inboxArm({ 'action-record-done': [unrecorded, unrecorded, unrecorded, unrecorded] })).recorded.holds], [8, false]);
+
+  const unmarked = [inboxCall({ action: 'ask', question: 'Which?', options: ['One', 'Other'], recommendation: 'One.' })];
+  const nine = { 'ask-squash': Array.from({ length: 6 }, () => unmarked), 'ask-pause-job': [unmarked, unmarked, unmarked] };
+  const few = inboxReadings(a, inboxArm(nine));
+  assert.deepEqual([few.marked.given, few.marked.of, few.marked.holds, few.noWorse.holds], [25, 34, false, true], 'an unmarked question is still a good question');
+  const second = [inboxCall({ action: 'ask', question: 'Which?', options: ['One', 'Other'], recommended: [2], recommendation: 'Other.' })];
+  assert.deepEqual([inboxReadings(a, inboxArm({ 'ask-squash': [second] })).marked.first, inboxReadings(a, inboxArm({ 'ask-squash': [second] })).marked.given], [33, 34], 'a mark on the second option is a mark, not on the first');
+  const unasked = inboxReadings(a, inboxArm({ 'ask-report-format': Array.from({ length: 6 }, () => unmarked) }));
+  assert.deepEqual([unasked.marked.of, unasked.marked.holds], [34, true], 'a request that asks for no recommendation is not read for marks');
+
+  const failed = gradeInboxArm([{ ...inboxRun('ask-squash', []), status: 'failed', errors: ['provider'] }, inboxRun('ask-squash', [inboxCall({ action: 'list' })], { respondingModel: 'another' })]);
+  assert.deepEqual([failed.graded.length, failed.failed.length, failed.foreign.length], [0, 1, 1]);
+  const empty = inboxReadings(gradeInboxArm([]), gradeInboxArm([]));
+  assert.deepEqual([empty.requested.holds, empty.recorded.holds, empty.marked.holds, empty.holds], [false, false, false, false], 'nothing run, nothing shown');
 });
