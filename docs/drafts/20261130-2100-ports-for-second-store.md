@@ -2147,9 +2147,9 @@ storage holds. Now the fiber of the steps runs neither of a step's two effects i
 own, whose end the steps read (a value, an error, a cancellation). *The failure of a cancelled step is
 `outcome-unknown`*, for the pulls it took and, where its work had not begun, for what waits for it: the engine's
 sentence is that a unit which runs runs to its end whatever becomes of its caller, so the block of a step that was
-cancelled may yet be written, and the storage cannot say that nothing of it exists; a step cancelled before its
-work began wrote nothing and is told the same, which is less than is known and safe, as a refusal without a class
-is. *What a step took and that the step is over are one state* (`PullSteps.State`: the step's number, and what its
+cancelled may yet be written, and the storage cannot say that nothing of it exists; what waits for a step whose
+work had not begun when it was marked over is not written and is told the same, less than is known and safe.
+*What a step took and that the step is over are one state* (`PullSteps.State`: the step's number, and what its
 work took): the work of a step that is over, where its unit runs on and the work begins only then, takes no pull
 and fails before it reads or writes, so no unit takes a pull whose step no longer answers for it. The hook's
 hearing of what a step took, cancelled, is not heard, as one that throws is not.

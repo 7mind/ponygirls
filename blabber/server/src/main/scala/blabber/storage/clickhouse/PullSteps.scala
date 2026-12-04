@@ -104,9 +104,9 @@ object StepHook {
   * hook does that; nothing of a serving process does). The engine lets a unit that runs run to its end whatever
   * becomes of its caller, so of such a step the storage does not know whether its block is written: every pull the
   * step took fails `outcome-unknown`, at once, and the unit may take effect after that, as that class says of a
-  * read made right after the failure. A step that is cancelled before its work began is over from that instant: its
-  * unit, where it runs on, takes no pull and writes nothing, and what waits for the step is taken in the work's
-  * place and fails in the same way, as with a step that cannot begin.
+  * read made right after the failure. Such a step is over when the steps mark it over, not at the cancellation
+  * (`over`): work that begins before the mark takes and writes what waits; work that begins after takes nothing;
+  * where none had begun, what waits is taken in its place, as with a step that cannot begin.
   *
   * '''Who runs the steps.''' The first pull that waits starts them, and they go on, in a fiber of their own, until
   * nothing waits: no pull's caller runs a step, so none is delayed by a step that took others' pulls after its own was
@@ -160,8 +160,8 @@ private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int,
     *    it threw, a cancellation) each pull is answered as the unit recorded it.
     *  - The unit failed: every pull the step took fails with that failure.
     *  - The unit's effect was cancelled: every pull the step took fails `outcome-unknown`.
-    * A step whose work never began has taken nothing when its unit's effect ends: it takes then what waits, as far
-    * as a step reaches, and fails those pulls in the same way. */
+    * A step whose work has not begun when it is marked over (`over`) takes then what waits, as far as a step
+    * reaches, in the work's place, and fails those pulls. */
   private def step: IO[Unit] = IO(state.get.step).flatMap { number =>
     ended(hook.unit(store.transaction[Vector[Outcome]]) { unit => val own = store.running; written(unit, own, begun(number)) }).flatMap { unit =>
       IO(over(number)).flatMap { took =>
@@ -171,8 +171,8 @@ private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int,
           case (Some(Right(_)), Left(_)) => fail(new IllegalStateException("store invariant: a step's unit ended without its work"))
           case (Some(Left(error)), _) => fail(error)
           // The engine lets a unit that runs run to its end whatever becomes of its caller, so the block of a step
-          // that was cancelled may yet be written: the storage does not know its outcome, and says so. A step
-          // cancelled before its work began wrote nothing and is told the same, which is less than is known, and safe.
+          // that was cancelled may yet be written: the storage does not know its outcome, and says so. What `over`
+          // took in the work's place is not written and is told the same: less than is known, and safe.
           case (None, _) => fail(StorageFailure(StorageFailureClass.OutcomeUnknown, None))
         }
       }
@@ -180,8 +180,8 @@ private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int,
   }
   /** The work of the step `number` begins, on the engine's thread of the units that may write: it takes what waits,
     * in the order in which it came, as far as a step reaches; what came while its unit waited for its turn is in it.
-    * A step that is over takes nothing: where its unit runs on after its effect was cancelled and its work begins
-    * only then, the work fails here, before it reads or writes. */
+    * A step marked over (`over`) takes nothing: work that begins after that mark fails here, before it reads or
+    * writes; until the mark it takes, also where its unit's effect was cancelled. */
   private def begun(number: Long): Vector[Waiting] = {
     var took = Option.empty[Vector[Waiting]]
     state.updateAndGet { now =>
@@ -191,8 +191,8 @@ private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int,
     took.getOrElse(throw new PullSteps.Over)
   }
   /** The step `number` is over, and from this instant its work takes nothing: that, and what the step took, are
-    * decided together. What its work took (right); or, where its work never began, what waits at this instant, as
-    * far as a step reaches, taken in the work's place (left). */
+    * decided together. What its work took (right); or, where it has not begun, what waits at this instant, as far
+    * as a step reaches, taken in the work's place (left). */
   private def over(number: Long): Either[Vector[Waiting], Vector[Waiting]] = {
     var took: Either[Vector[Waiting], Vector[Waiting]] = Left(Vector.empty)
     state.updateAndGet { now =>
