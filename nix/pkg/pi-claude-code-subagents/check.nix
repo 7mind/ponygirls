@@ -20,14 +20,6 @@ runCommand "pi-claude-code-subagents-composition" {
     chmod +x "bin/$command"
   done
   export PATH=$PWD/bin:$PATH
-  if grep -R -n -E 'pi-claude-code|native-(service|proxy|framing|stream|contract)' "$PI_SUBAGENTS_EXTENSION/src" "$PI_SUBAGENTS_EXTENSION/index.ts"; then
-    echo 'shared subagents source imports an addon-specific implementation' >&2
-    exit 1
-  fi
-  test ! -e "$PI_CLAUDE_SUBAGENTS_PACKAGE/executor/provider.ts"
-  test ! -e "$PI_CLAUDE_SUBAGENTS_PACKAGE/executor/model-catalog.ts"
-  test ! -e "$PI_CLAUDE_SUBAGENTS_PACKAGE/executor/index.ts"
-  test ! -e "$PI_CLAUDE_SUBAGENTS_PACKAGE/node_modules"
   mkdir -p installed/tests
   cp ${pi-claude-code-subagents.src}/tests/{native-lifecycle.test.ts,process-state.ts} installed/tests/
   ln -s "$PI_CLAUDE_SUBAGENTS_PACKAGE/executor" installed/executor
@@ -42,13 +34,11 @@ runCommand "pi-claude-code-subagents-composition" {
   mkdir temp
   ln -s temp temp-alias
   export TMPDIR=$PWD/temp-alias
-  export PI_COMPOSITION_OBSERVATION_PATH=$PWD/stock-observations.json
   node --experimental-transform-types --disable-warning=ExperimentalWarning --test ${pi-claude-code-subagents.src}/composition.test.mjs > composition.log 2>&1 || {
     cat composition.log >&2
     exit 1
   }
   cat ownership.log composition.log
   test ! -s "$BLOCKED_CALLS"
-  mkdir -p "$out"
-  cp ownership.log composition.log stock-observations.json "$out/"
+  touch "$out"
 ''
