@@ -31,11 +31,12 @@
 #   end, and each of them must end with status 0;
 #   another group's run (its server did not start, or the fixture's bound has passed for its command): the lane has
 #   failed. No suite of that group moves to another server. This script ends the runs that are left, as below.
-# SIGTERM, SIGINT, SIGHUP and SIGQUIT to this script end the runs the same way; one that comes while the runs are
-# being started is acted on once every run that was started is recorded, and no run is started after it: a start is
-# decided in the forked child, by what was recorded when the shell forked it (a signal recorded only after the fork finds the
-# run started, and it is recorded and ended with the others). A run that ends while the others are still being started
-# ends the lane like any other: the runs are asked of, not waited for in the order of their ends.
+# SIGTERM, SIGINT, SIGHUP and SIGQUIT to this script end the runs the same way. While the runs are being started a
+# signal is recorded, and acted on once every run that was started is recorded. No run is started once the signal is
+# recorded: a start is decided in the forked child, by what was recorded when the shell forked it. A signal recorded
+# after the fork, also one that came just before it, finds the run started, and it is ended with the others. A run
+# that ends while the others are still being started ends the lane like any other: the runs are asked of, not waited
+# for in the order of their ends.
 #
 # How the runs that are left are ended. A run of the fixture must not be signalled while it creates its server (it could
 # end without removing what was just created), so:
@@ -140,14 +141,14 @@ runs_on() {
 }
 # Waits until that child of this shell has ended. Bash ends a `wait` early for a signal that it has taken, also one
 # that is ignored by now (two signals that came together): so the wait is made again while the child still runs.
-reap() { while wait "$1" 2> /dev/null; runs_on "$1"; do sleep 0.2; done; }
+reap() { while wait "$1" 2> /dev/null; runs_on "$1"; do sleep 0.2 || true; done; }
 # Ends the runs that are left and waits for them (the head says why in this way): the run of group 0 by SIGTERM once
 # its command has started, the others by the end of their pipe alone.
 end_runs() {
   local group
   trap '' TERM INT HUP QUIT
   if [[ -v 'runs[0]' ]]; then
-    until [[ -e $CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS/0 ]] || ! runs_on "${runs[0]}"; do sleep 0.2; done
+    until [[ -e $CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS/0 ]] || ! runs_on "${runs[0]}"; do sleep 0.2 || true; done
     if runs_on "${runs[0]}"; then kill -TERM "${runs[0]}" 2>/dev/null || true; fi
     reap "${runs[0]}"
     unset 'runs[0]'
@@ -205,7 +206,8 @@ if (( ${#runs[@]} == 0 )); then echo 'test-clickhouse.sh: no run of the fixture 
 status=0 first=0 which=''
 until [[ -n $which ]]; do
   for group in "${!runs[@]}"; do if ! runs_on "${runs[group]}"; then which=$group; break; fi; done
-  if [[ -z $which ]]; then sleep 0.5; fi
+  # A sleep that a signal to the whole process group ends is one more turn of the loop: the signal's trap ends the lane.
+  if [[ -z $which ]]; then sleep 0.5 || true; fi
 done
 wait "${runs[which]}" || first=$?
 if [[ $which == 0 ]]; then
