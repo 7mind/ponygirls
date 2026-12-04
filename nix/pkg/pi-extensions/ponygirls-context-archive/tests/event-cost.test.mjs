@@ -25,6 +25,7 @@ function instance(manager) {
     turnEnd: () => boundary("turn_end"), beforeSettle: () => boundary("agent_before_settle"),
     command: (args) => commands.get("context-archive").handler(args, ctx),
     recall: async (params) => (await tools.get(RECALL_TOOL).execute("call", params, undefined, undefined, ctx)).details,
+    shutdown: () => handlers.get("session_shutdown")({}, ctx),
   };
 }
 /** A session whose old results and large commands were archived at boundaries by an earlier extension instance. */
@@ -78,4 +79,12 @@ test("whatever hands an original out hashes it at that moment, every time", asyn
   assert.deepEqual([restoration.hashes, restoration.value.entries.length], [archived, archived], "a native restoration of each");
   apply(manager, restoration.value.entries);
   assert.deepEqual([extension.context, extension.turnEnd, extension.context].map((event) => hashesIn(event).hashes), [0, 0, 0], "nothing left to restore");
+});
+
+test("what an extension instance verified is released when its session shuts down", () => {
+  const { manager, archived } = archivedSession();
+  const extension = instance(manager);
+  assert.deepEqual([hashesIn(extension.context).hashes, hashesIn(extension.context).hashes], [archived, 0]);
+  extension.shutdown();
+  assert.equal(hashesIn(extension.context).hashes, archived, "nothing is held any more, so everything would be verified again");
 });

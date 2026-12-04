@@ -87,6 +87,44 @@ test("a ledger serialises and copies for an archive only when its manifest or th
   assert.deepEqual(work(), { hashes: 0, serialisations: 0, copies: 0 });
 });
 
+test("a ledger reads only the entries a branch has gained since it read it", () => {
+  const manager = SessionManager.inMemory();
+  const turn = (name) => { toolGroup(manager, name, 0); manager.appendMessage(assistant([{ type: "text", text: "a turn" }])); apply(manager, planned(manager)); };
+  // An entry counts as read when its type is looked at; the same entry is always watched through the same object.
+  const read = new Set(); const watchers = new WeakMap();
+  const watched = (entry) => {
+    if (!watchers.has(entry)) watchers.set(entry, new Proxy(entry, { get(target, key, receiver) { if (key === "type") read.add(target); return Reflect.get(target, key, receiver); } }));
+    return watchers.get(entry);
+  };
+  const ledger = new ArchiveLedger();
+  const entriesRead = (branch) => {
+    read.clear();
+    const result = outcome(() => recallArchiveWith(ledger, branch.map(watched), { action: "list", offset: 0, limit: 20 }));
+    assert.deepEqual(result, outcome(() => recallArchive(branch, { action: "list", offset: 0, limit: 20 })));
+    return read.size;
+  };
+  manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+  turn("first"); turn("second");
+  const fork = manager.getLeafId();
+  assert.deepEqual([entriesRead(manager.getBranch()), entriesRead(manager.getBranch())], [manager.getBranch().length, 0]);
+  manager.appendMessage(assistant([{ type: "text", text: "a turn" }]));
+  assert.equal(entriesRead(manager.getBranch()), 1, "a new entry");
+  turn("third");
+  assert.equal(entriesRead(manager.getBranch()), 5, "a call, its result, a turn, a manifest and an edit");
+  const long = manager.getBranch();
+
+  // A manifest that is refused is not read into the ledger: it is tried, and refused, again.
+  const refused = [...long, { ...manifests(long)[0] }];
+  assert.deepEqual([entriesRead(refused), entriesRead(refused), entriesRead(long)], [1, 1, 0]);
+
+  // The ledger follows one branch: whatever does not begin with all the entries it read is read from its root.
+  assert.equal(entriesRead(long.slice(0, -1)), long.length - 1, "an ancestor");
+  manager.branch(fork);
+  turn("sibling");
+  const sibling = manager.getBranch();
+  assert.deepEqual([entriesRead(sibling), entriesRead(long), entriesRead(long)], [sibling.length, long.length, 0]);
+});
+
 /** A linear session whose prefixes are its earlier states: archived, partly restored, edited by another party, compacted. */
 function eventfulBranch() {
   const manager = SessionManager.inMemory();
