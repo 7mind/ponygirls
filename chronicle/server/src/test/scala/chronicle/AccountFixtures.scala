@@ -88,6 +88,13 @@ object AccountFixtures {
     /** An administrator's disabling or enabling of an imperative account, by the administrator's session. */
     def setEnabled(administrator: String,session: String,name: String,enabled: Boolean): Unit =
       { done("an administrator's change",request("POST",s"/admin/users/$name/enabled",Some(Json.obj("enabled"->Json.fromBoolean(enabled))),Some(session),Some(administrator))); () }
+    /** An account's own switch of its second factor to required: the core ends every other session of the account
+      * and writes no user's row. By a code of the step after the current one: the sign-up spent the current step's,
+      * and the core takes a code of the step before, of the current one and of the next, each once. */
+    def requireTotp(name: String,session: String): Unit = {
+      val code=Totp.code(Totp.decodeSecret(totpSecret).get,Totp.stepAt(auth.clock.instant())+1)
+      done("a second factor made required",request("POST","/profile/totp-required",Some(Json.obj("required"->Json.True,"totp"->Json.fromString(code))),Some(session),Some(name))); ()
+    }
     /** An account's change of its own password: the secret of the session the change answers with. */
     def changePassword(name: String,session: String,current: String,replacement: String): String =
       established("a password change",request("POST","/profile/password",Some(Json.obj("currentPassword"->Json.fromString(current),"newPassword"->Json.fromString(replacement))),Some(session),Some(name)))
