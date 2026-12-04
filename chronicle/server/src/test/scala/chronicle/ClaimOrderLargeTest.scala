@@ -211,11 +211,11 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   on(StorePart.Content,StorePart.Jobs)("T11 (25 Nov restart), flag off: today's claims take the 700 lower-id heads before either lease-ended head, with or without the permit".tag(RestartFlagOff)) { store(adapter,Fixtures.config()) { s =>
     val a=s.archive
     val (small,big,lower,_)=restartQueue(s)
-    val claims=(0 until 700).map(i => a.claim(a.knownProfiles,ClaimScope.AllOwners,300,if(i%4==0) LargeJobs.Admitted else LargeJobs.Skipped).get.jobId)
+    val claims=(0 until 700).map(i => a.claim(a.knownProfiles,ClaimScope.AllOwners,adapter.caseLease(300,restartFlagOffBound),if(i%4==0) LargeJobs.Admitted else LargeJobs.Skipped).get.jobId)
     assertEquals(claims.toSet,lower.toSet)
-    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Skipped).map(_.jobId),Some(small))
-    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Skipped).map(_.jobId),None,"without the permit the 150-window one is passed")
-    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Admitted).map(_.jobId),Some(big))
+    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,adapter.caseLease(300,restartFlagOffBound),LargeJobs.Skipped).map(_.jobId),Some(small))
+    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,adapter.caseLease(300,restartFlagOffBound),LargeJobs.Skipped).map(_.jobId),None,"without the permit the 150-window one is passed")
+    assertEquals(a.claim(a.knownProfiles,ClaimScope.AllOwners,adapter.caseLease(300,restartFlagOffBound),LargeJobs.Admitted).map(_.jobId),Some(big))
   }}
 }
 final class ClaimOrderLargeDummyTest extends ClaimOrderLargeContract(MemoryAdapter)
@@ -233,22 +233,28 @@ final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chroni
     * start and 48 to 58 during the run, where the suite's 5 minutes failed the case. Those 411.5 s were inflated by a
     * defect of this storage, which the suite's bound had hidden: a claim read every Running job of the asked owners,
     * so each of the case's 700 claims read more than the one before, and under the 20 minutes the case ran to its
-    * end in 465 s and failed, its claims having outlasted the leases it gives (corrected in commit a6210ceca; what a
+    * end in 465 s and failed, its claims having outlasted its leases of 300 s (corrected in commit a6210ceca; what a
     * claim reads is ClickHouseJobsTest's since). After the correction the case passes: 224.4 s at a load of 50 at its
     * start and 31 to 54 during the run (mean 43). It ingests 702 sources from 8 threads, plants 702 jobs and makes
     * 700 claims: about 19,000 statements on this store, where an ingest is 11 to 12 statements, a plant of the
-    * fixture 4 and a claim that takes a job 11. Nothing of the case is changed; the in-memory and the PostgreSQL leg
-    * keep the suite's bound.
+    * fixture 4 and a claim that takes a job 11. Nothing of the case was changed for the bound; the in-memory and the
+    * PostgreSQL leg keep the suite's bound.
     *
-    * This bound is not what limits the case on this leg: the case fails by its own leases, not by the bound. Each of
-    * its 700 claims gives a lease of 300 s; once the 700 claims together take longer than those 300 s the first
-    * job's lease has ended, the rule rightly takes that job again, and the case's first assertion (the 700 claimed
-    * jobs are the 700 lower-id heads) fails, whatever bound is declared. Measured, the case alone at b91aad6c8 with a
-    * print that is not committed: the 700 claims took 151.7 s (217 ms a claim, each a poll of all owners over a queue
-    * of 702 jobs) of the case's 237 s, the queue before them 80.8 s, at a 1-minute load of 35 to 61 during the claims
-    * (24 at the case's start; mean 44 over the run). That is half of what the leases last: where that assertion
-    * fails on a host under more load, the 700 claims have taken more than 300 s, and it is the load, which no bound
-    * covers. */
+    * Until the owner's decision Q387 this bound was not what limited the case on this leg: the case failed by its
+    * own leases, not by the bound. Each of its 700 claims gave a lease of 300 s, on every leg; once the 700 claims
+    * together took longer than those 300 s the first job's lease had ended, the rule rightly took that job again, and
+    * the case's first assertion (the 700 claimed jobs are the 700 lower-id heads) failed, whatever bound was declared.
+    * Measured, the case alone at b91aad6c8 with a print that is not committed: the 700 claims took 151.7 s (217 ms a
+    * claim, each a poll of all owners over a queue of 702 jobs) of the case's 237 s, the queue before them 80.8 s, at
+    * a 1-minute load of 35 to 61 during the claims (24 at the case's start; mean 44 over the run): half of what those
+    * leases lasted.
+    *
+    * Since Q387 ("The lease is a value of the leg: 300 s in memory and on PostgreSQL as today; on the ClickHouse leg
+    * the case's own bound there (20 minutes).") the case asks its adapter for the lease of its claims
+    * (`StoreAdapter.caseLease`), with the bound its leg declares for it: on this leg each claim gives this bound, in
+    * seconds, on the two other legs 300 s as before. A lease begins with its claim, after the case has begun, so
+    * none ends before the bound has passed: claims that outlast a lease have outlasted the bound, and it is the
+    * bound that fails the case. */
   private val restartFlagOffOnClickHouse: FiniteDuration=20.minutes
   override protected def restartFlagOffBound: Option[FiniteDuration] = Some(restartFlagOffOnClickHouse)
   /** The bound of "T11 (25 Nov restart), flag on…" on this leg: 15 minutes, by the owner's standing rule for a contract

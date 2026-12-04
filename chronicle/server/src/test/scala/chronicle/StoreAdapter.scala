@@ -319,6 +319,13 @@ trait StoreAdapter {
     * `munitTimeout` from here. The suite's own, unless the backend says otherwise: the in-memory and the PostgreSQL
     * backend give it as it is, and no backend gives a shorter one. */
   def caseBound(own: scala.concurrent.duration.Duration): scala.concurrent.duration.Duration = own
+  /** The lease, in seconds, that a contract case gives with its claims on this backend, given the case's own and the
+    * bound that the case's leg declares for it (None: the leg declares none). The lease is a value of the leg (owner
+    * decision Q387), as the bound is: the case's own, unless the backend says otherwise, and the in-memory and the
+    * PostgreSQL backend give it as it is. A backend that says otherwise guarantees this: on a leg that declares a bound
+    * for the case, a lease the case gives is not shorter than that bound, so that no lease can end before the case's
+    * bound does. */
+  def caseLease(own: Int,declared: Option[FiniteDuration]): Int = own
   /** Whether a publication on this backend has a last phase, which makes the staged pieces searchable part by part
     * and whose stopping part a job's resume hint names (SessionArchive, ''Publications''). A store that makes a piece
     * searchable as it stages it has none: the cases of that phase (a fault of StoreOperation.SearchEntries, the

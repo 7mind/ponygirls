@@ -319,10 +319,37 @@ lazy val chronicleTestGroupingSettings: Seq[Setting[?]] = chronicleTestGrouping.
     Global / concurrentRestrictions := Seq(Tags.limitAll(EvaluateTask.SystemProcessors), Tags.limit(Tags.ForkedTestGroup, grouping.databases.size), Tags.exclusiveGroup(Tags.Clean))
   )
 }
+// Suites of ClickHouseSuites that run while no other group runs, after the other groups have ended: a case of theirs races real time against the leases it
+// gives, and what the other groups take of the host is taken from it. The owner decides which suites: none is added without his word.
+lazy val chronicleClickHouseSerialSuites = Seq(
+  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "700 claims that raced the leases of 300 s which the case gave on this leg until the owner's decision Q387 (\"T11 (25 Nov restart), flag off\"): 157 to 201 s beside five other groups, 147 to 155 s in the exclusive group; the suite 742 to 772 s. Since Q387 the case gives its own bound there (20 minutes); the suite keeps this group until it has been measured beside the others without that race")
+)
+// Suites of ClickHouseSuites that get a group (and server) of their own: slow ones bound the grouped wall time. Beside the exclusive suite there is none: with
+// six groups the five that run side by side share 2,379 s of suites (the longest group 751 s), and a group for one of the longest (PublicationClickHouseTest
+// 297 s, ClaimOrderLargeContinuationClickHouseTest 243 s, ClickHousePublicationTest 241 s) would leave fewer for the rest; it pays from about ten groups on.
+lazy val chronicleClickHouseIsolatedSuites = chronicleClickHouseSerialSuites
+// Set by chronicle/scripts/test-clickhouse.sh: CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS names a directory that holds one file a group, 0 to n-1: the
+// variables of the group's owned ClickHouse server as its run of the fixture gave them, a line NAME=value each. Unset (plain sbt ClickHouseSuites/testFull or
+// testOnly inside one run of the fixture): sbt's single forked group on the server of its environment.
+lazy val chronicleClickHouseGroupServers: Option[Seq[Map[String, String]]] = sys.env.get("CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS").map { directory =>
+  val servers = IO.listFiles(file(directory)).toSeq.sortBy(_.getName.toInt).map(group => IO.readLines(group).map(_.split("=", 2)).map(line => line(0) -> line(1)).toMap)
+  // A group's JVM inherits sbt's environment, which names the server of group 0 (sbt is the command of that run of the fixture): a name that a group's file
+  // lacked would be that server's in the group's JVM.
+  val named = Set("CLICKHOUSE_TEST_URL", "CLICKHOUSE_TEST_USER", "CLICKHOUSE_TEST_CONTROL", "PONYGIRLS_OWNED_CLICKHOUSE_ROOT")
+  require(servers.nonEmpty && servers.forall(server => named.subsetOf(server.keySet) && server.keySet == servers.head.keySet), "every test group needs the variables of an owned ClickHouse server, the same names in each")
+  require(servers.map(_("CLICKHOUSE_TEST_URL")).distinct.size == servers.size, "test groups need distinct ClickHouse servers")
+  servers
+}
+// The grouping of the PostgreSQL lanes (TestGroupSettings) on owned ClickHouse servers: groups run concurrently, suites inside one forked group stay serial
+// (one suite at a time per server), and the group of a suite of chronicleClickHouseSerialSuites runs while no other group runs.
+lazy val chronicleClickHouseGroupingSettings: Seq[Setting[?]] = chronicleClickHouseGroupServers.toSeq.flatMap { servers =>
+  TestGroupSettings.of(ClickHouseSuites, onClickHouse, servers, sys.env.get("CHRONICLE_TEST_GROUP_SEED").fold(0L)(_.toLong), "chronicle-clickhouse", chronicleClickHouseIsolatedSuites, chronicleClickHouseSerialSuites)
+}
 // Chronicle's storage on ClickHouse (chronicle.storage.clickhouse) is built on the engine; its suites take the engine's owned-server fixtures by a
 // test-to-test dependency. They are the classes of the server's test sources whose names hold "ClickHouse": the ClickHouse legs of the contract suites, beside
 // their Dummy and Postgres legs, and what only that store has. They need a ClickHouse server the runner owns and run in ClickHouseSuites
-// (chronicle/scripts/test-clickhouse.sh: chronicleServer/ClickHouseSuites/testFull); every other suite runs in Test, as before (test-postgres.sh, test-fast.sh).
+// (chronicle/scripts/test-clickhouse.sh: chronicleServer/ClickHouseSuites/testFull), in groups as the suites of Test do on PostgreSQL: one forked JVM and one
+// owned server a group, the groups side by side (chronicleClickHouseGroupingSettings). Every other suite runs in Test, as before (test-postgres.sh, test-fast.sh).
 lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test").configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
   Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
@@ -342,4 +369,4 @@ lazy val chronicleServer = project.in(file("chronicle")).dependsOn(contracts, se
   assembly / mainClass := Some("chronicle.Main"),
   assembly / assemblyJarName := "chronicle-server.jar",
   assembly / assemblyMergeStrategy := { case PathList("META-INF", "services", _*) => MergeStrategy.concat; case PathList("META-INF", "native-image", _*) => MergeStrategy.first; case PathList("META-INF", _*) => MergeStrategy.discard; case path if path.startsWith("baboon/runtime/") => MergeStrategy.deduplicate; case _ => MergeStrategy.first }
-).settings(chronicleTestGroupingSettings)
+).settings(chronicleTestGroupingSettings).settings(chronicleClickHouseGroupingSettings)
