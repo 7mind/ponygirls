@@ -420,7 +420,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     val confirmed=unconfirmed.copy(operation=Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true))
     assertEquals((auth.mutate(a,confirmed),s.receipts("a")),(Result.OwnerReindexed(OwnerReindexResult(confirmed.requestId,plan.targetProfile,1L,1L,0L,0L)),1))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a request id that began a rebuild answers that rebuild's outcome again and changes nothing, whatever the owner's indexing is by then: asked again in a unit of its own while the indexing is off it is answered as at first, and for another selection it is refused conflict; a request under an id that began none is refused forbidden then, and so is a plan") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a request id that began a rebuild answers that rebuild's outcome again and changes nothing, whatever the owner's indexing is by then: asked again in a unit of its own while the indexing is off it is answered as at first, and for another selection it is refused conflict; a request under an id that began none is refused forbidden then, and so is a plan; an owner that is not enabled is refused unauthorized before its request id is looked up, the repeat and a plan") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a")
     val head=ingested(s,"a")
@@ -438,6 +438,13 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(refusal(rebuilt(request,"0"*64)),Some(DomainError("conflict","rebuild request ID bound to another selection")))
     assertEquals((refusal(rebuilt(UUID.randomUUID(),plan.selectionHash)),refusal(auth.previewOwnerReindex(a))),(off,off))
     assertEquals(state(),before)
+    // The owner's enabling is judged before its request id is looked up: while the owner is not enabled, the repeat
+    // is refused, and so is a plan, each by the store's own judgement (a unit and a plan that judge no credential).
+    s.disable("a")
+    val disabled=Some(DomainError("unauthorized","owner disabled"))
+    assertEquals((refusal(rebuilt(request,plan.selectionHash)),refusal(s.mutations.reindexPlan("a")(_ => ()))),(disabled,disabled))
+    s.enable("a")
+    assertEquals(rebuilt(request,plan.selectionHash),outcome,"enabled again, the owner's repeat is answered as before")
   }}
   on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("the plan of a rebuild is bound to the owner's indexing epoch: the apply of a plan that was made before the owner's indexing was turned off and on again is refused, the refusal recorded and answered again, and the owner's target and jobs are as they were; the plan made afterwards names another selection, and is applied") { store { s =>
     val auth=s.auth(s.config)
