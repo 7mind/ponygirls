@@ -20,6 +20,10 @@ runCommand "pi-claude-code-subagents-composition" {
     chmod +x "bin/$command"
   done
   export PATH=$PWD/bin:$PATH
+  if grep -R -n -E 'pi-claude-code|native-(service|proxy|framing|stream|contract)' "$PI_SUBAGENTS_EXTENSION/src" "$PI_SUBAGENTS_EXTENSION/index.ts"; then
+    echo 'shared subagents source imports an addon-specific implementation' >&2
+    exit 1
+  fi
   mkdir -p installed/tests
   cp ${pi-claude-code-subagents.src}/tests/{native-lifecycle.test.ts,process-state.ts} installed/tests/
   ln -s "$PI_CLAUDE_SUBAGENTS_PACKAGE/executor" installed/executor
