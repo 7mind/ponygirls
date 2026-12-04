@@ -49,15 +49,19 @@ object PostgresAdapter extends StoreAdapter {
     try {
       db.initialize(); empty(db,config)
       val store=new PostgresStore(config,catalog,db)
-      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); if(store.imperativeAsked) forgetImperative(db,config); db.transaction(unchosen) }
+      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); store.accountsAsked.foreach(imperative => restore(db,config,imperative)); db.transaction(unchosen) }
     } finally db.close()
   }
-  /** Takes back the imperative accounts of a case that asked for an `Auth` with the master switch on
-    * (ContractStore.auth): the store emptied again, then every imperative account deleted with its projection row and
-    * its target, and every pending enrollment, so that the next case and the next suite find none. */
-  private def forgetImperative(db: Database,config: Config): Unit = {
-    empty(db,config)
-    db.transaction { c =>
+  /** Takes back what a case that asked for the account units or for an `Auth` (ContractStore.accounts, auth) may have
+    * left, so that the next case and the next suite in the database, whatever its fixture, find what a case without
+    * accounts leaves: the store's own declaration started again (its users as its configuration has them, whatever
+    * the case wrote of them or a start of it declared, and no configured token), then the store emptied (the
+    * sessions, the tokens and the receipts the case made) and, when an `Auth` had the master switch on (`imperative`),
+    * every imperative account deleted with its projection row and its target, and every pending enrollment. A case
+    * that asked for neither is sent none of these statements. */
+  private def restore(db: Database,config: Config,imperative: Boolean): Unit = {
+    db.initialize(); empty(db,config)
+    if(imperative) db.transaction { c =>
       Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner IN(SELECT id FROM ponygirls_imperative_users)")
       Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
       Sql.exec(c,"DELETE FROM ponygirls_imperative_enrollments")
@@ -160,12 +164,15 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   def revokeSharing(owner: String,reader: String): Unit = db.transaction { c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group(owner,reader),reader); () }
   def disable(user: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",user); () }
-  val accounts: AccountUnits = new PostgresAccountUnits(db)
-  /** Whether a case asked for an `Auth` with the master switch of the imperative accounts on: such a case may have
-    * made accounts, which the fixture then takes back. */
-  private var imperative=false
-  def imperativeAsked: Boolean = synchronized(imperative)
-  def auth(declared: Config): Auth = { synchronized { imperative ||= declared.accountsEnabled }; new Auth(db,declared) }
+  /** Whether the case asked for the account units or for an `Auth`, and then whether an `Auth` it asked for had the
+    * master switch of the imperative accounts on: such a case leaves sessions and tokens and users' rows as it wrote
+    * them, may have started other declarations and may have made accounts, all of which the fixture then takes back
+    * (PostgresAdapter.restore). */
+  private var asked=Option.empty[Boolean]
+  def accountsAsked: Option[Boolean] = synchronized(asked)
+  private val units=new PostgresAccountUnits(db)
+  def accounts: AccountUnits = { synchronized { asked=Some(asked.contains(true)) }; units }
+  def auth(declared: Config): Auth = { synchronized { asked=Some(asked.contains(true) || declared.accountsEnabled) }; new Auth(db,declared) }
   def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult =
     auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,scopes))) match {
       case Result.Token(minted) => minted

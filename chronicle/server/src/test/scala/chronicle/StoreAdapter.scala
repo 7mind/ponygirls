@@ -200,15 +200,17 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def revokeSharing(owner: String,reader: String): Unit
   def disable(user: String): Unit
   /** The account units of this store ([[AccountUnits]]): PostgreSQL's adapter on the store's database; in memory the
-    * archive's own, over the state every other port of the archive answers from. */
+    * archive's own, over the state every other port of the archive answers from. What a case writes through them
+    * the store takes back when the case ends, as for [[auth]]. */
   def accounts: AccountUnits
   /** The `Auth` of a process that declares `declared` over this store, as a server configured with `declared` has
     * it: its declared users, its master switch of the imperative accounts with their settings, its credentials over
     * the store's account units. It starts nothing: what the store holds is what its starts left
     * (`lifecycle.start(declaration(declared))` is a start of that process). PostgreSQL: `new Auth` on the store's
     * database. In memory: an `Auth` over the archive's account units on the store's clock, which answers everything
-    * the credentials answer and refuses what is PostgreSQL's own until it has its port (an owner's mutation). A case
-    * that makes imperative accounts through it leaves none behind: they are forgotten when the case ends. */
+    * the credentials answer and refuses what is PostgreSQL's own until it has its port (an owner's mutation). What
+    * a case leaves through it, the store takes back when the case ends: its sessions and tokens, the declarations
+    * it started, the imperative accounts it made. */
   def auth(declared: Config): Auth
   /** An issued token, arranged for the cases of slice C3a alone: minted by the browser session `session` of `auth`
     * with these scopes and without the job-operation right. PostgreSQL: `Auth`'s mutation (Auth.mutate,
