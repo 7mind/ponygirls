@@ -1049,8 +1049,9 @@ in
             # instructions (same-session continuation, three model tools,
             # atomic session sidecar). See nix/pkg/pi-extensions/ponygirls-codex-goals.
             "${piExtensions}/ponygirls-codex-goals"
-            # Persistent project questions, asynchronous answers, and a clickable inbox badge.
-            "${piExtensions}/ponygirls-decisions"
+            # The user's inbox per project: questions an agent needs decided and actions only the user
+            # can take, answered asynchronously; a clickable badge.
+            "${piExtensions}/ponygirls-inbox"
             # Chat between agent sessions (pilot): /blabber enable <room> opts one session into one room;
             # inert without ~/.pi/agent/blabber.json (or BLABBER_URL and a token) and until enabled.
             "${piExtensions}/ponygirls-blabber"
