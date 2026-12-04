@@ -54,6 +54,8 @@ The word "state" is not used: an artifact already has a state (`uploading`, `pub
 2. **The viewer's design** for an editable Markdown document: the mockup linked from the inbox
    question. Nothing of the viewer's interface is built before it is confirmed.
 
+Both are asked in Q410.
+
 ## 3. Values and edits
 
 - Key: 1 to 128 Unicode scalars, no control characters. Value: any JSON value (string, number,
