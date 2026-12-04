@@ -53,7 +53,7 @@ def _tool_defs() -> list[dict[str, Any]]:
                          "properties": {"artifact_id": {"type": "string"}},
                          "required": ["artifact_id"], "additionalProperties": False},
          "annotations": dict(ro)},
-        {"name": "upload_artifact", "description": "Upload a file or directory (chunk-resumed, atomic publish). Browser content URLs provide local viewers for Markdown, images/SVG, PDF, Mermaid (.mmd/.mermaid) and Graphviz (.dot/.gv) when enabled; upload source files directly. Downloads/fetch preserve original bytes; directories remain static sites.",
+        {"name": "upload_artifact", "description": "Upload a file or directory (chunk-resumed, atomic publish). Browser content URLs provide local viewers for Markdown, images/SVG, PDF, Mermaid (.mmd/.mermaid) and Graphviz (.dot/.gv) when enabled; upload source files directly. Downloads/fetch preserve original bytes; directories remain static sites. editable: true opens the artifact for editing: everyone who can read it can save values (Markdown: HTML form controls with a name and task-list items; HTML pages: the script __manure/editable.js), which get_values returns.",
          "inputSchema": {"type": "object",
                          "properties": {"local_path": {"type": "string"},
                                         "access": {"type": "string", "enum": ["internal", "external", "public"]},
@@ -61,7 +61,8 @@ def _tool_defs() -> list[dict[str, Any]]:
                                         "name": {"type": "string"},
                                         "tags": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}, "maxItems": 32, "uniqueItems": True},
                                         "hostname": {"type": ["string", "null"], "minLength": 1, "maxLength": 253},
-                                        "project_path": {"type": ["string", "null"], "minLength": 1, "maxLength": 4096}},
+                                        "project_path": {"type": ["string", "null"], "minLength": 1, "maxLength": 4096},
+                                        "editable": {"type": "boolean"}},
                          "required": ["local_path", "access"], "additionalProperties": False},
          "annotations": dict(rw)},
         {"name": "fetch_artifact", "description": "Fetch an artifact to a directory (resumed, verified).",
@@ -80,6 +81,28 @@ def _tool_defs() -> list[dict[str, Any]]:
          "inputSchema": {"type": "object",
                          "properties": {"artifact_id": {"type": "string"}},
                          "required": ["artifact_id"], "additionalProperties": False},
+         "annotations": dict(rw)},
+        {"name": "get_values",
+         "description": "Read what readers entered into an editable artifact: values (key to JSON value), revision (number of edits so far), updated_at and editable. A key exists once somebody changed that input; a missing key means it was left as the document declares it. edits: also return that many of the latest edits (revision, created_at, author, set, remove), newest first.",
+         "inputSchema": {"type": "object",
+                         "properties": {"artifact_id": {"type": "string"},
+                                        "edits": {"type": "integer", "minimum": 1}},
+                         "required": ["artifact_id"], "additionalProperties": False},
+         "annotations": dict(ro)},
+        {"name": "set_values",
+         "description": "Write values of an editable artifact as one edit: every key of set gets its JSON value, every key of remove is removed, together; the later edit of a key holds. Fails with not-editable while the artifact is closed. A number is stored as an integer or a double; the CLI (manure set-values) stores any JSON text exactly.",
+         "inputSchema": {"type": "object",
+                         "properties": {"artifact_id": {"type": "string"},
+                                        "set": {"type": "object"},
+                                        "remove": {"type": "array", "items": {"type": "string"}}},
+                         "required": ["artifact_id"], "additionalProperties": False},
+         "annotations": dict(rw)},
+        {"name": "set_editable",
+         "description": "Open an artifact for editing by everyone who can read it, or close it (editable: false). Closing keeps the values and refuses further edits.",
+         "inputSchema": {"type": "object",
+                         "properties": {"artifact_id": {"type": "string"},
+                                        "editable": {"type": "boolean"}},
+                         "required": ["artifact_id", "editable"], "additionalProperties": False},
          "annotations": dict(rw)},
     ]
 
@@ -151,6 +174,8 @@ def _validate_call_args(name: str, args: Any) -> str | None:
             return f"{k} must be a string array"
         if t == "boolean" and not isinstance(v, bool):
             return f"{k} must be boolean"
+        if t == "object" and not isinstance(v, dict):
+            return f"{k} must be an object"
         if "minimum" in spec and isinstance(v, int) and not isinstance(v, bool):
             if v < int(spec["minimum"]):
                 return f"{k} below minimum"
@@ -167,7 +192,7 @@ def _validate_call_args(name: str, args: Any) -> str | None:
 
 def handle_tools_call(name: str, arguments: dict[str, Any], client_module: Any | None = None) -> dict[str, Any]:
     """Execute one tool call; domain faults -> isError envelope (never raise)."""
-    from manure.client import ManureError
+    from manure.client import ManureError, dumps_json
     try:
         client = _client_from_env(client_module)
     except ManureError as e:
@@ -192,7 +217,8 @@ def handle_tools_call(name: str, arguments: dict[str, Any], client_module: Any |
             res = client.upload_path(arguments["local_path"], access=arguments["access"],
                                      name=arguments.get("name"),
                                      expires_in_s=arguments.get("expires_in_s"), tags=arguments.get("tags"),
-                                     hostname=arguments.get("hostname"), project_path=arguments.get("project_path"))
+                                     hostname=arguments.get("hostname"), project_path=arguments.get("project_path"),
+                                     editable=bool(arguments.get("editable", False)))
         elif name == "fetch_artifact":
             res = client.fetch_to_dest(arguments["artifact_id"], arguments["dest_dir"],
                                        password=arguments.get("password"))
@@ -200,6 +226,14 @@ def handle_tools_call(name: str, arguments: dict[str, Any], client_module: Any |
             res = client.delete(arguments["artifact_id"])
         elif name == "rotate_external_password":
             res = client.rotate_password(arguments["artifact_id"])
+        elif name == "get_values":
+            res = client.get_values(arguments["artifact_id"])
+            if arguments.get("edits") is not None:
+                res["edits"] = client.list_edits(arguments["artifact_id"], limit=arguments["edits"])["edits"]
+        elif name == "set_values":
+            res = client.set_values(arguments["artifact_id"], arguments.get("set"), arguments.get("remove"))
+        elif name == "set_editable":
+            res = client.set_editable(arguments["artifact_id"], arguments["editable"])
         else:
             return {"content": [{"type": "text", "text": json.dumps({"code": "bad-envelope", "message": "unknown tool"})}],
                     "isError": True}
@@ -210,7 +244,8 @@ def handle_tools_call(name: str, arguments: dict[str, Any], client_module: Any |
         # Sanitized: never echo arguments (may contain password/paths).
         return {"content": [{"type": "text", "text": json.dumps({"code": "internal", "message": "tool failed"})}],
                 "isError": True}
-    return {"content": [{"type": "text", "text": json.dumps(res, sort_keys=True)}]}
+    # Stored values are written as they are stored (`JsonText`), not as Python would write them anew.
+    return {"content": [{"type": "text", "text": dumps_json(res, sort_keys=True)}]}
 
 
 def _search(client: Any, arguments: dict[str, Any]) -> dict[str, Any]:

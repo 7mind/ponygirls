@@ -33,6 +33,7 @@ export var ErrorCode;
     ErrorCode["UnsupportedVersion"] = "UnsupportedVersion";
     ErrorCode["SearchUnavailable"] = "SearchUnavailable";
     ErrorCode["SearchNotReady"] = "SearchNotReady";
+    ErrorCode["NotEditable"] = "NotEditable";
 })(ErrorCode || (ErrorCode = {}));
 export const ErrorCode_values = [
     ErrorCode.BadEnvelope,
@@ -66,7 +67,8 @@ export const ErrorCode_values = [
     ErrorCode.Unavailable,
     ErrorCode.UnsupportedVersion,
     ErrorCode.SearchUnavailable,
-    ErrorCode.SearchNotReady
+    ErrorCode.SearchNotReady,
+    ErrorCode.NotEditable
 ];
 export function ErrorCode_parse(s) {
     const found = ErrorCode_values.find(v => v === s);
