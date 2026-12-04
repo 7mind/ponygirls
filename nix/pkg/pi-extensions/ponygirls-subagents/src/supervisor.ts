@@ -2721,6 +2721,8 @@ export class Supervisor implements GateHost {
     return {
       taskText,
       profile: rt.record.profile,
+      // What the broker decides host or sandboxed execution by (sandboxOf); the worker words its tools by it.
+      isolation: rt.record.grants.isolation,
       instructionHash: rt.record.instructionHash,
       instructions: rt.record.instructions,
       model: rt.record.model,
