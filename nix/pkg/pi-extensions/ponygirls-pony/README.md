@@ -107,10 +107,13 @@ section "Overview entries". A new place in the list is a new line in
   10 ms, most of it Pi's own context usage, which each of them asks for once;
   Usage 3 ms); 95 ms for the very first reading in a session of that size.
   What an entry shows of the session it derives once per state of the session.
-  That run had Historian off. Switched on, its status also asks its journal
-  database nine small questions; timed alone on a copy of the largest journal
-  on this machine (6.5 MB, 1,050 queued events) they take 0.5 ms together, and
-  the count of pending events grows with the journal because it has no index.
+  That run had no Historian journal open. With one open (Historian on, or off
+  in a project that has a journal), its status also asks the journal database
+  nine small questions; timed alone on a copy of the largest journal on this
+  machine (6.5 MB, 1,050 queued events) they take 0.5 ms together, and the
+  count of pending events grows with the journal because it has no index. The
+  sessions of a project share that database: a question can wait, on the
+  terminal's thread, for another session's commit, as `/historian` can.
 - A reading is not always only a reading: what an entry calls may do what the
   extension's own badge or status refresh does on its own schedule. Agents
   expires a question past its deadline, Historian and Compaction notice a
