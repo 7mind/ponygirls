@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { chmodSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { join } from "node:path";
-import { BORDER_ORDER } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, PONY_ENTER, PONY_ORDER, collectPonyEntries, type PonyEmittingBus, type PonySummary } from "@ponygirls/pi-ui";
 import { advanceStatusEpisode, type StatusEpisode } from "../index.ts";
 import { SIDECAR_SUFFIX, STATUS_CUSTOM_TYPE } from "../src/protocol.ts";
-import { defer, eventually, tempDir } from "./fixtures.ts";
+import { defer, eventBus, eventually, tempDir } from "./fixtures.ts";
 import { supervisorPid } from "./processes.ts";
 
 interface BadgeTheme { fg(color: string, text: string): string; bg(color: string, text: string): string; bold(text: string): string }
@@ -43,6 +43,7 @@ test("border badge shows running tasks and clears when none remain", async (t) =
     registerMessageRenderer: () => {},
     on: (event: string, handler: (...args: never[]) => Promise<unknown>) => { handlers.set(event, handler); },
     sendMessage: () => {},
+    events: eventBus(),
   };
   const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
   mod.default(pi);
@@ -168,6 +169,7 @@ test("a status-backend outage keeps the badge and reports once per episode", asy
     registerMessageRenderer: () => {},
     on: (event: string, handler: (...args: never[]) => Promise<unknown>) => { handlers.set(event, handler); },
     sendMessage: (message: unknown) => { sent.push(message as { content: string }); },
+    events: eventBus(),
   };
   const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
   mod.default(pi);
@@ -210,6 +212,10 @@ interface SentNotice {
 interface FakeSession {
   sent: SentNotice[];
   statuses: StatusEntry[];
+  /** Names of the commands the extension registered. */
+  commands: Set<string>;
+  /** The bus the extension answers the /pony overview on. */
+  bus: PonyEmittingBus;
   tool(name: string): { execute: (...args: never[]) => Promise<{ details: unknown }> };
   fire(event: string, payload?: object): Promise<unknown>;
 }
@@ -218,14 +224,17 @@ interface FakeSession {
 async function startSession(t: TestContext, sessionId: string, sessionFile: string | null): Promise<FakeSession> {
   const sent: SentNotice[] = [];
   const statuses: StatusEntry[] = [];
+  const commands = new Set<string>();
+  const bus = eventBus();
   const tools = new Map<string, { execute: (...args: never[]) => Promise<{ details: unknown }> }>();
   const handlers = new Map<string, (...args: never[]) => Promise<unknown>>();
   const pi = {
     registerTool: (tool: { name: string }) => { tools.set(tool.name, tool as never as { execute: (...args: never[]) => Promise<{ details: unknown }> }); },
-    registerCommand: () => {},
+    registerCommand: (name: string) => { commands.add(name); },
     registerMessageRenderer: () => {},
     on: (event: string, handler: (...args: never[]) => Promise<unknown>) => { handlers.set(event, handler); },
     sendMessage: (message: SentNotice["message"], options: SentNotice["options"]) => { sent.push({ message, options }); },
+    events: bus,
   };
   const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
   mod.default(pi);
@@ -242,7 +251,7 @@ async function startSession(t: TestContext, sessionId: string, sessionFile: stri
   };
   await handlers.get("session_start")!({} as never, ctx as never);
   defer(t, () => handlers.get("session_shutdown")!({ reason: "quit" } as never));
-  return { sent, statuses, tool: (name) => tools.get(name)!, fire: (event, payload = {}) => handlers.get(event)!(payload as never, ctx as never) };
+  return { sent, statuses, commands, bus, tool: (name) => tools.get(name)!, fire: (event, payload = {}) => handlers.get(event)!(payload as never, ctx as never) };
 }
 
 const statusNotices = (session: FakeSession) => session.sent.filter((entry) => entry.message.customType === STATUS_CUSTOM_TYPE);
@@ -303,4 +312,59 @@ test("an outage while a task is known to be running asks for a turn, and so does
     return statusNotices(session).find((entry) => entry.message.details.status === "recovered");
   }, "the recovery notice");
   assert.deepEqual(recovery.options, { deliverAs: "followUp", triggerTurn: true });
+});
+
+test("the /pony overview is offered one entry: the tasks the badge counts, an outage while it lasts, and the inspector by this extension's command", async (t) => {
+  const dir = tempDir(t, "bg-status-overview-");
+  const sessionFile = join(dir, "session.jsonl");
+  const session = await startSession(t, "bg-status-overview", sessionFile);
+  const entries = collectPonyEntries<undefined>(session.bus);
+  assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
+    id: "tasks", title: "Tasks", glyph: "🛠️", order: PONY_ORDER.tasks, actions: [{ key: PONY_ENTER, label: "tasks", command: "bg" }],
+  }]);
+  const entry = entries[0]!;
+  for (const action of entry.actions) assert.ok(session.commands.has(action.command.split(" ")[0]!), `${action.command} is a registered command`);
+  /** The summary once the session's asynchronous status refresh has made it `wanted`. */
+  const summaryWhen = (wanted: (summary: PonySummary) => boolean, what: string): Promise<PonySummary> => eventually(async () => {
+    await session.fire("turn_end");
+    const summary = entry.summary(undefined);
+    return wanted(summary) ? summary : null;
+  }, what);
+
+  assert.deepEqual(entry.summary(undefined), {
+    state: { text: "no tasks", state: "settled" },
+    facts: [[{ label: "State", value: [{ text: "no tasks" }, { text: "the model starts them with bg_task" }] }]],
+  });
+
+  await session.tool("bg_task").execute("spawn-1" as never, { action: "spawn", label: "sleepy", command: "sleep 30", cwd: dir, notify: false } as never, undefined as never);
+  const running = await summaryWhen((summary) => summary.state.state === "running", "the running task");
+  assert.deepEqual(running.state, { text: "1 running", state: "running" });
+  assert.deepEqual(running.facts.map((group) => group.map((fact) => fact.label)), [["Running"]]);
+  assert.match(running.facts[0]![0]!.value[0]!.text, /^sleepy \d+s$/);
+
+  // The supervisor dies and its successor cannot start: the last known task stays, under the reason.
+  const sidecar = `${sessionFile}${SIDECAR_SUFFIX}`;
+  chmodSync(sidecar, 0o000);
+  defer(t, () => chmodSync(sidecar, 0o700));
+  process.kill(supervisorPid(sidecar), "SIGKILL");
+  const outage = await summaryWhen((summary) => summary.state.state === "attention", "the outage");
+  assert.deepEqual(outage.state, { text: "status unavailable", state: "attention" });
+  assert.deepEqual(outage.facts.map((group) => group.map((fact) => fact.label)), [["State", "Running"]]);
+  assert.deepEqual(outage.facts[0]![0]!.value[0], { text: "status unavailable", state: "attention" });
+
+  // The successor records the task it finds unsupervised as dead: finished, and not a failure.
+  chmodSync(sidecar, 0o700);
+  const recovered = await summaryWhen((summary) => summary.state.state === "settled", "the recovery");
+  assert.deepEqual(recovered, { state: { text: "1 finished", state: "settled" }, facts: [[{ label: "Finished", value: [{ text: "1 finished" }] }]] });
+
+  await session.fire("session_shutdown", { reason: "quit" });
+  assert.throws(() => entry.summary(undefined), /^BgTaskError: ACTIVATION_DISPOSED: no active session owns background tasks$/);
+});
+
+test("the /pony overview shows background tasks as off in a session without a file", async (t) => {
+  const session = await startSession(t, "bg-status-overview-no-session", null);
+  assert.deepEqual(collectPonyEntries<undefined>(session.bus)[0]!.summary(undefined), {
+    state: { text: "off · session not saved", state: "settled" },
+    facts: [[{ label: "State", value: [{ text: "off" }, { text: "this session is not saved (--no-session)" }] }]],
+  });
 });
