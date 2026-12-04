@@ -5,14 +5,17 @@ import chronicle.*
 import chronicle.PublicationFixtures.{Scripted, Vectors, dense, request}
 import chronicle.api.*
 import java.util.UUID
-import ponygirls.clickhouse.WriteView
+import ponygirls.clickhouse.{Engines, WriteView}
 import scala.collection.mutable.ListBuffer
+import scala.jdk.CollectionConverters.*
 
 /** What the search of the storage on ClickHouse keeps and answers that the contract suites cannot arrange (slice
   * A4b-1): the lexical rule of the store against the port's reference of it over generated texts; the tag counts of
   * a lineage after a repeated part, after discarded embedding parts and after a version, each against the pieces the
-  * published generation holds; a switch that fails, which leaves nothing for a search; and the bound of a scope,
-  * whose contract case waits for the account plane and the archive index. */
+  * published generation holds; a switch that fails, which leaves nothing for a search; the counts of a lineage that
+  * a root replaced, which the retirement removes as production runs it (the contracts' publication hook removes
+  * them itself); a generation of more tags than a block of the engine takes, which is refused at its switch; and
+  * the bound of a scope, whose contract case waits for the account plane and the archive index. */
 final class ClickHouseSearchTest extends munit.FunSuite {
   override val munitTimeout = ClickHouseAdapter.LegBound
   private val none = SearchFilter(None, None, None, None, Nil)
@@ -158,6 +161,80 @@ final class ClickHouseSearchTest extends munit.FunSuite {
     assertEquals(held, (1, 1, 4, 0))
     assertEquals(storage.search("a", lexical(""), None).hits.map(_.session.id), List(taken.sessionId))
     assertEquals(storage.tags("a", TagSearchQuery("piece", none, None, 10, SessionScope.none)), List(Facet("piece-0", 1), Facet("piece-1", 1), Facet("piece-2", 1)))
+  }}
+
+  test("a root that replaces a lineage leaves the replaced lineage's tag counts to its retirement, which removes them in units of at most the bound: `retire` of the claim, as the worker calls it after its switch, and the maintenance's `retire` for a retirement that was left; the counts of what is published and what a search answers stay") { ClickHouseFixture { fixture =>
+    val config = Fixtures.config()
+    val counted = new CountedUnits(Set(Units.Retire))
+    val storage = fixture.storage(fixture.engine(), config, fixture.limits.copy(maintenanceRows = 2), counted)
+    val s = new ClickHouseStore(config, storage, () => storage)
+    storage.start(s.declaration(config), _ => ())
+    def lineage(id: UUID): UUID = storage.reading(view => view.get(SrcRow.kind.name, SrcRow.kind.key(id)).map(SrcRow.value).flatMap(_.published)).getOrElse(fail("the source has published nothing")).lineage
+    def counts(lineage: UUID): Map[String, Long] = storage.reading(view => TagCounts.all(view, ChronicleKinds.LTag, lineage).map((_, tag, count) => tag -> count).toMap)
+    // A source published as a root of three pieces; then its next revision, of other messages, which continues
+    // nothing: a root of two pieces that replaces the first one's lineage. The second claim and the two lineages.
+    def replaced(owner: String): (Claim, UUID, UUID) = {
+      val (first, rows) = staged(s, owner, 3, index => List("kept", s"old-$index"))
+      assert(storage.publishProblems(first, rows))
+      val old = lineage(first.sessionId)
+      val messages = List.tabulate(2)(index => Message(s"r$index", None, "user", s"other $index", None, index))
+      s.archive.ingest(owner, request(messages, Some(s.headSnapshot(owner, first.sessionId).source), 1))
+      val second = claim(s, owner)
+      assertEquals((second.sessionId, second.revision), (first.sessionId, 2))
+      val pieces = messages.zipWithIndex.map((message, index) => Fragments.split(List(message)).head.copy(sessionId = second.sessionId, summary = "synthetic summary", tags = List("kept", s"new-$index")))
+      assert(storage.publishProblems(second, ProblemsPublication.rows(TestPublications.from(second, pieces.map(IndexedChunk(_, east))))))
+      (second, old, lineage(first.sessionId))
+    }
+    val ((worker, old, next), (_, left, other)) = (replaced("a"), replaced("b"))
+    val (before, after) = (Map("kept" -> 3L, "old-0" -> 1L, "old-1" -> 1L, "old-2" -> 1L), Map("kept" -> 2L, "new-0" -> 1L, "new-1" -> 1L))
+    assert(old != next && left != other)
+    // A switch removes nothing of the lineage it replaces: its counts stand beside the new lineage's, and an entry names it.
+    assertEquals((counts(old), counts(next), counts(left), counts(other), s.retirements), (before, after, before, after, 2))
+    def answered(owner: String): (Int, List[Facet], List[Facet]) =
+      (storage.search(owner, lexical(""), None).total, storage.tags(owner, TagSearchQuery("", none, None, 10, SessionScope.none)), storage.facets(owner, none).tags)
+    val answers = (answered("a"), answered("b"))
+    assertEquals(answers._1._2, List(Facet("kept", 1), Facet("new-0", 1), Facet("new-1", 1), Facet("synthetic", 1)), "a search reads the tags' row of what is published, not a lineage's counts")
+    // `retire` of the claim: its source's entry alone. A unit changes at most two rows and, the last one, the entry:
+    // the name of the vectors' stage of the lineage's one part of pieces and a count, two counts, a count and the entry.
+    counted.changes.clear()
+    storage.retire(worker)
+    assertEquals(counted.changes.asScala.toList, List(Units.Retire -> 2, Units.Retire -> 2, Units.Retire -> 2))
+    assertEquals((counts(old), counts(next), counts(left), counts(other), s.retirements), (Map.empty[String, Long], after, before, after, 1))
+    // The maintenance's `retire`: what a worker that stopped after its switch left.
+    counted.changes.clear()
+    storage.maintenance.retire.unsafeRunSync()
+    assertEquals(counted.changes.asScala.toList, List(Units.Retire -> 2, Units.Retire -> 2, Units.Retire -> 2))
+    assertEquals((counts(old), counts(next), counts(left), counts(other), s.retirements), (Map.empty[String, Long], after, Map.empty[String, Long], after, 0))
+    assertEquals((answered("a"), answered("b")), answers)
+    assertEquals(storage.reading(view => view.range(ChronicleKinds.LTag.page()(None, 100)).size), 6, "the counts the store keeps are those of the two published lineages")
+  }}
+
+  test("a generation's tags are bounded by a block of the engine, at its switch: the record of a part of pieces holds a row version for each tag the part changes, the switch two for each tag of the generation and the tags' row; a switch whose block the engine does not take is refused with the store's unit-too-large and publishes nothing, and the same rows are published by a writer whose block holds them") { ClickHouseFixture { fixture =>
+    val config = Fixtures.config()
+    val storage = fixture.storage(fixture.engine(), config)
+    val s = new ClickHouseStore(config, storage, () => storage)
+    storage.start(s.declaration(config), _ => ())
+    // 20 pieces of 16 tags each, the most a passage has: 320 distinct tags of nine or ten bytes.
+    val (taken, rows) = staged(s, "a", 20, index => List.tabulate(16)(tag => s"tag-$index-$tag"))
+    def held: (Int, Int, Int, Int) = storage.reading(view => (view.range(ChronicleKinds.Pub.page()(None, 10)).size, view.range(ChronicleKinds.PubTag.page()(None, 10)).size,
+      view.range(ChronicleKinds.LTag.page()(None, 1000)).size, view.range(ChronicleKinds.GCount.page()(None, 1000)).size))
+    // A second writer whose blocks hold 300,000 bytes by the engine's measure, which is 512 bytes and its text for a
+    // row version (production's hold 256 MiB): the record of the part of pieces, 320 changes of some 630 bytes, fits
+    // it; the switch, which deletes the 320 changes and puts 320 counts and the tags' row, some 430,000 bytes, does not.
+    val small = fixture.storage(fixture.engine(Engines.Units.copy(bytes = 300000L)), config)
+    small.start(s.declaration(config), _ => ())
+    val refused = try { small.publishProblems(taken, rows); fail("the switch was not refused") } catch { case error: Throwable if StorageFailure.classOf(error).nonEmpty => error }
+    assertEquals((StorageFailure.classOf(refused), StorageFailure.state(refused).orElse(StorageFailure.code(refused))), (Some(StorageFailureClass.UnitTooLarge), Some("unit-too-large")))
+    assertEquals(held, (0, 0, 0, 320), "the part of pieces is recorded with its changes of the counts; nothing of the switch exists")
+    assertEquals((storage.search("a", lexical(""), None).total, storage.facets("a", none), storage.tags("a", TagSearchQuery("", none, None, 10, SessionScope.none))), (0, FacetsResult(Nil, Nil, Nil), Nil))
+    // Made again by the same writer it is refused again, and changes nothing.
+    assertEquals(StorageFailure.classOf(intercept[Throwable](small.publishProblems(taken, rows))), Some(StorageFailureClass.UnitTooLarge))
+    assertEquals(held, (0, 0, 0, 320))
+    // The writer whose block holds the switch publishes the same rows from the parts that are recorded.
+    assert(storage.publishProblems(taken, rows))
+    assertEquals(held, (1, 1, 320, 0))
+    assertEquals(storage.search("a", lexical(""), None).hits.map(_.session.id), List(taken.sessionId))
+    assertEquals(storage.tags("a", TagSearchQuery("tag-19-1", none, None, 100, SessionScope.none)), List("tag-19-1", "tag-19-10", "tag-19-11", "tag-19-12", "tag-19-13", "tag-19-14", "tag-19-15").map(Facet(_, 1)))
   }}
 
   test("a scope names at most 1,000 sessions of the reader, both lists together: at the bound every read is answered, one over it is refused `invalid` in every read, in the port's words, and nothing is charged; never cut") { store { s =>

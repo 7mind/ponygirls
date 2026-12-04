@@ -846,20 +846,46 @@ second together, 16 units a second in all, where the queue carried 25 renewals a
 workload the design assumes (its 4.2: 5 units of a publication a job, 0.2 to 0.8 jobs a second) is 1 to 4 units a
 second of publications.
 
-**No unit of a publication is near a bound of the engine** (a unit: 60 s, 1 048 448 rows, 256 MiB; a row 512 MiB as
-it travels). The start's block is the staged generation, the security epoch and, for each other staged generation
-of the job, three rows; it reads at most 64 of them and fails beyond. A part's record is at most 5 rows: three recorded parts, the
-generation's row and the staged generation. Of these only two grow: the generation's row holds the cut, and the
+**No unit of a publication is near a bound of the engine, but the switch of a generation of very many tags** (a
+unit: 60 s, 1 048 448 rows, 256 MiB by the engine's measure, which is 512 bytes and its text for a row version; a
+row 512 MiB as it travels). The start's block is the staged generation, the security epoch and, for each other staged generation
+of the job, three rows; it reads at most 64 of them and fails beyond. A part's record is at most 5 rows (three recorded parts, the
+generation's row and the staged generation) and, for a part of pieces, a row version for each tag whose count the
+part changes: at most 16 tags a piece and 500 pieces a part, so 8 000 row versions of 630 to 890 bytes, 7 MB at
+the most. Of the five only two grow: the generation's row holds the cut, and the
 staged generation the windows before the parent's cut that it wrote again, each some 9 bytes for a window that the
 open passage spans (a megabyte at 100 000 such windows, where a session's 2 000 000 messages are 31 250 windows of
-64). A root's switch is 12 rows whatever it publishes (the largest generation above: 12). A version's switch is 8
-rows, its own ranges (one for each window it wrote again that no other adjoins, and four more), and for each open
+64). A root's switch is 14 rows, the scope row and the tags' row of the search among them, and two row versions
+for each distinct tag of its generation: the tag's count of the lineage put and its staged change deleted (the
+largest generation above: 30 rows, with eight tags). The scope row holds the generation's runs of pieces, at most
+16 384 (`StorageLimits.lineageSegments` again: a switch of more is refused `unit-too-large`, state
+`published-runs`, before it puts the row). A version's switch is 10
+rows, two for each tag whose count its parts changed, its own ranges (one for each window it wrote again that no other adjoins, and four more), and for each open
 segment of its lineage that they meet the segment closed and at most two parts of it put again: bounded at 16 384
 segments (`StorageLimits.lineageSegments`), so some 50 000 rows of about 700 bytes by the engine's measure beside
 its own ranges, a sixth of a block's bytes and a twentieth of its rows; a switch that would meet more is refused
 `unit-too-large` before it has put a row (`ClickHousePublicationCostsTest`, under a bound of 3). The staged rows of
 a part are outside every unit: at most 500 rows or 8 MiB a part by the port's measure, which counts 24 bytes for
 each number of a piece's vector.
+
+**A generation's tags have no bound of this store's own** (the integrator's ruling 4 for slice A4b-1; nothing is
+built for it). What bounds them before they reach the store: a passage has at most 16 tags, each of 1 to 64 scalar
+values, so at most 256 bytes (`ProblemPassages.maximumTags` and `tagScalars`: the form a model's annotation is
+held to, `ProblemPassages.scala:479-484`, and the publication's validation of each passage that closes,
+`ProblemsPublication.scala:122-123`), and a revision's metadata at most 32 tags of 128 UTF-16 units
+(`UploadValidation.scala:44`). How many passages a generation has is bounded by nothing but its revision's size, so
+neither is the number of its distinct tags. The first bound of the engine that they meet is the bytes of the block
+of the switch: a tag of b bytes costs that block 1 274 + 3b bytes by the engine's measure (622 for its staged change
+deleted, 620 + b for its count put, 2b + 32 for the tag and its fold in the tags' row), so a root's switch takes
+some 206 000 distinct tags of 8 bytes and 131 000 of 256: a generation of 8 200 to 12 900 passages whose tags are
+all different. The block's rows would take 524 000 tags, and the tags' row as it travels far more; the parts'
+records stay small (above), and the reads of a search unfold the tags' row on the server and answer a page. A
+switch beyond the bound fails with the engine's `unit-too-large` (Chronicle's class `UnitTooLarge`) where its block
+is measured, before anything of it is sent: nothing of the switch exists, the parts stay recorded with their
+changes of the counts, and made again it fails again; `SessionArchive`'s Scaladoc names "the generation's tags"
+among what a store that bounds a unit has to keep within its bounds (`Core.scala:404-406`), and this store does
+not yet. `ClickHouseSearchTest` holds the failure and what it leaves, with 320 tags and a writer whose block holds
+300 000 bytes, and that the same rows are then published by a writer whose block holds them.
 
 Of the statements above, the opening read, the block, its read-back, the one statement of several reads, and a
 key or a range read by itself are the engine's own: a change of the engine's protocol (a statement more in every
