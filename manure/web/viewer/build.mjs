@@ -6,6 +6,7 @@ await rm('dist', {recursive:true, force:true});
 await mkdir('dist');
 await build({entryPoints: {
   viewer: 'src/viewer.js',
+  editable: 'src/editable.js',
   'graphviz-worker': 'src/graphviz-worker.js',
   'markdown-pdf-worker': 'src/markdown-pdf-worker.js',
   'asciinema-player': fileURLToPath(playerModule),
