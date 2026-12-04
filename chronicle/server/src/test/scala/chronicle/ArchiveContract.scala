@@ -16,6 +16,9 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
   def stoppedRange: Option[Int] = stopped.get
   override def toString: String = "MemoryAttempt"
 }
+/** The in-memory archive's pin of a raw file ([[RawStore.Pin]]): the files of the pinned revision as the pin's call
+  * found them, and the archive that answered it. */
+private final class MemoryRawPin(val archive: DummyArchive,val id: UUID,val revision: Int,val file: RawFileInfo,val windowBytes: Int,val files: List[RawFile]) extends RawStore.Pin
 /** The in-memory archive: one object and one lock for every port of the archive, as the PostgreSQL adapters share one
   * database. `clock` is the store's clock: leases and holds are judged by it alone, as PostgreSQL judges them by the
   * database's. It stands as the first start of `config` with `catalog` left it: the users `config` declares, each with
@@ -713,10 +716,54 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     Check(view.generationId.isEmpty || eligibility(h.owner)._1,"indexed-view-disabled","indexing is off for this session")
     view
   }
+  // The raw files (RawStore): a revision's files are those of its request, whole; each call is one hold of the monitor.
+  private def rawFiles(id: UUID,revision: Int): List[RawFile] = revisions.getOrElse((id,revision),throw DomainError("not-found","content view not found")).files
+  private def rawBytes(file: RawFile): Array[Byte] = file.content.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+  private def described(files: List[RawFile]): List[RawFileInfo] = files.zipWithIndex.map((file,index) => RawFileInfo(index,file.path,file.sha256,rawBytes(file).length.toLong))
   def raw(reader: String,id: UUID,revision: Option[Int]): RawResult = synchronized {
     val h=head(reader,id); val selected=revision.getOrElse(h.revision)
     Check(selected>0,"invalid","content revision must be positive")
-    RawResult(revisions.getOrElse((id,selected),throw DomainError("not-found","content view not found")).files,selected)
+    val files=rawFiles(id,selected)
+    val size=files.map(file => rawBytes(file).length.toLong).sum
+    Check(size<=config.maxRawReadBytes,"too-large",s"raw revision of $size bytes exceeds the raw read bound of ${config.maxRawReadBytes} bytes")
+    RawResult(files,selected)
+  }
+  /** One call of a browser session: the judgement first, in a unit of the archive's account units that only reads,
+    * and the read inside that unit. The unit holds the monitor for the whole call, and refuses a judgement that
+    * begins a unit of its own (MemoryAccountUnits, ''No unit inside a unit''). */
+  private def judging[A](judged: AccountReading => Unit)(read: => A): A = accounts.read { unit => judged(unit); read }
+  /** The raw files in windows of `windowBytes` ([[RawStore]]), over this archive's state: the same sources, revisions,
+    * users and sharing that every other port of the archive answers from. `raw` is the archive's own. Strict: it
+    * refuses a window that is not within its file, a window larger than its pin's size, and a pin that this archive
+    * did not answer. */
+  def raws(windowBytes: Int): RawStore = {
+    require(windowBytes>=1,"a window holds at least one byte")
+    new RawStore {
+      def raw(reader: String,id: UUID,revision: Option[Int]): RawResult = DummyArchive.this.raw(reader,id,revision)
+      def manifest(reader: String,judged: AccountReading => Unit,id: UUID,revision: Option[Int]): RawManifest = judging(judged) {
+        val h=head(reader,id); val selected=revision.getOrElse(h.revision)
+        RawManifest(id,selected,described(rawFiles(id,selected)))
+      }
+      def pin(reader: String,judged: AccountReading => Unit,id: UUID,revision: Int,file: Int): RawStore.Pin = judging(judged) {
+        head(reader,id)
+        val files=rawFiles(id,revision)
+        val found=described(files).find(_.index==file).getOrElse(throw DomainError("not-found","raw file not found"))
+        new MemoryRawPin(DummyArchive.this,id,revision,found,windowBytes,files)
+      }
+      def window(reader: String,judged: AccountReading => Unit,pin: RawStore.Pin,from: Long,until: Long): Array[Byte] = {
+        val pinned=pin match {
+          case own: MemoryRawPin if own.archive eq DummyArchive.this => own
+          case _ => throw new IllegalArgumentException("a raw window of a pin that this store did not answer")
+        }
+        judging(judged) {
+          head(reader,pinned.id)
+          Check(revisions.get((pinned.id,pinned.revision)).exists(_.files==pinned.files),"not-found","content view not found")
+          val bytes=rawBytes(pinned.files(pinned.file.index))
+          Check(0<=from && from<until && until<=bytes.length && until-from<=pinned.windowBytes,"internal","raw window out of range")
+          java.util.Arrays.copyOfRange(bytes,from.toInt,until.toInt)
+        }
+      }
+    }
   }
   // What the session reads (MemorySessionReads) take of this archive's state.
   protected def visibleSource(reader: String,id: UUID): MemorySource = { val h=head(reader,id); MemorySource(h.owner,h.revision,indexedRevision(h)) }
