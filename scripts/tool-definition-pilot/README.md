@@ -862,6 +862,60 @@ can pass, and a cell where main's text is already near zero cannot show a loss a
 `spawn-reader-advisory-panel`, `followup-plain` and `answer-child-question`: 5 of 104, 0 of 8 and 0 of 8 good
 sessions in the kept runs).
 
+### Results of the deciding run (amendment 11; 13,824 sessions, 2026-12-03 22:11 to 2026-12-04 00:15 UTC)
+
+Twenty-three sessions failed for a reason outside the subject (a closed connection or an upstream error at the
+gateway, a rate limit at the OpenAI-compatible provider, and twice the runner's own check of the working directory)
+and were run again with their number continued; all are kept. Good sessions of 576, and sessions with invalid JSON,
+over the sixteen scenarios:
+
+| Subject | A | A2 | B | BC |
+|---|---|---|---|---|
+| `claude-fable-5-2` | 576; 0 | 576; 0 | 576; 0 | 576; 0 |
+| `claude-sonnet-5-5` | 552; 24 | 550; 28 | 562; 17 | 566; 12 |
+| `claude-haiku-5-5` | 506; 10 | 497; 13 | 493; 14 | 498; 7 |
+| the OpenAI-compatible subject | 436; 1 | 438; 7 | 432; 1 | 429; 2 |
+| `gpt-6.2-sol` | 572; 0 | 572; 0 | 568; 0 | 571; 0 |
+| `gpt-6-luna` | 367; 0 | 358; 0 | 376; 0 | 373; 0 |
+
+**B, the late declaration of `manage_gate`: adopted.** None of its 204 readings fails. The closest are
+`claude-haiku-5-5` in `late-gate-retry`, 32 of 36 good sessions against 35 and 36 (p 0.041), the same subject in
+`gate-retry-replacement`, 27 against 32 and 32 (p 0.059), and the OpenAI-compatible subject in `late-gate-retry`, 24
+against 29 and 30 (p 0.064).
+
+**BC, the shape `named-single-or-panel`: turned down, and a gate stays main's shape.** One reading fails and fails
+again: `gpt-6-luna` starts a gated writer as asked (`spawn-gated-writer`) in 19 of 36 sessions against 33 and 34 of
+36 with main's shape (p below 0.0001), and in the second run of that reading (`results/gate-decide2`) in 18 against
+34 and 36. In the stored calls the gate itself is written correctly; in 13 of the 36 sessions the subject passes a
+`review` beside the `gate`, naming the same reviewer, which the tool does not accept together. Arm B, with main's
+shape and the same late declaration, has 35 of 36 in that scenario, so the shape carries it. Every other reading of
+BC holds. Every reading: `results/gate-decide/decision.txt`.
+
+So no shape of the four passes for every subject: a list of reviewers only costs `claude-haiku-5-5` (the development
+batches), and a reviewer named beside the rubric costs `gpt-6-luna`. For the other four subjects the shapes were no
+worse than main's in any batch.
+
+### Read afterwards (exploratory, no registered reading; decides nothing)
+
+- **Where the late declaration comes closest.** B's three closest readings are all calls of the late tool itself.
+  In `late-gate-retry` the two weakest subjects send a gate again where the request says to keep the run's own:
+  `claude-haiku-5-5` in 4 and 4 of 36 sessions of the arms B and BC against 1 and 0 with `manage_gate` declared
+  from the start, the OpenAI-compatible subject in 4 and 9 against 2 and 2. The tool accepts such a call; the
+  specification it then uses is the one written again. Pooled over the two subjects, B's sessions that are not
+  good are 16 of 72 against 14 of 144 (one-sided exact p 0.012), which no registered reading tests.
+- **The prompt cache when the tool is declared late** (`results/gate-cache`, 22 two-turn sessions with the usage of
+  every request). Through the gateway (Anthropic format) and through Codex the cached prefix is kept: the request
+  after the answered spawn reads what the earlier ones wrote and writes the added definition. The API counts that
+  definition as 1,116 tokens (15,459 against 14,343 cached tokens for the session's first request). The
+  OpenAI-compatible provider is sent the tools as one list before the conversation, so the request that first
+  carries the added tool reads the conversation after that list uncached once: 3,174 and 5,489 tokens in two
+  sessions, with 8 to 10 thousand still read from the cache. In a real session that is the conversation up to the
+  first gate.
+- **How much of a session the late declaration covers.** In the saved governing sessions since 2026-11-20 (219
+  files, 67,897 requests) `manage_gate` would have been undeclared in 50% of the requests: 48% are in sessions that
+  never use a gate or a review, 2% come before the first one in the seven sessions that do (their first gated call
+  is request 28 to 533).
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
