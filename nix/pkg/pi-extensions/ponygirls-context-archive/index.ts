@@ -6,7 +6,7 @@ import { BORDER_ORDER, CustomViewToggle, FactsView, borderBadge, borderBadgeComp
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { defineTool, estimateTokens, getAgentDir, type BoundaryState, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
-import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX_LIST_ITEMS, MAX_READ_CHARS, RECALL_TOOL, planArchive, recallArchive, restoreArchive, restoreRequest, type RecallRequest } from "./src/archive.ts";
+import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX_LIST_ITEMS, MAX_READ_CHARS, RECALL_TOOL, ArchiveLedger, planArchiveWith, recallArchiveWith, restoreArchiveWith, restoreRequestWith, type RecallRequest } from "./src/archive.ts";
 import { FileArchiveProjectStore, FilePreferenceStore, validateThresholds, type ArchiveDefaults, type ArchiveThresholds, type PreferenceStore } from "./src/preferences.ts";
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE } from "./src/session-settings.ts";
 import { ArchiveSettings, createArchiveSettingsController, newArchiveSettingsView, type ArchiveSettingsSnapshot } from "./src/settings.ts";
@@ -86,6 +86,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   let statusView = new CustomViewToggle();
   let settingsView = newArchiveSettingsView();
   const configuration = new ArchiveSettings(pi, preferences, path => new FileArchiveProjectStore(path));
+  const ledger = new ArchiveLedger();
   let mode: Mode = { kind: "fault", message: "settings not loaded" };
   let lastReason = "no boundary evaluated";
   let lastWarning: string | null = null;
@@ -132,7 +133,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
       return args as Static<typeof parameters>;
     },
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      const result = recallArchive(ctx.sessionManager.getBranch(), requestOf(params));
+      const result = recallArchiveWith(ledger, ctx.sessionManager.getBranch(), requestOf(params));
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
     },
   });
@@ -202,7 +203,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
       const competing = new Set(event.entries.filter((e) => e.type === "context_edit").map((e) => e.targetId));
       let additions: SessionBoundaryDraft[];
       if (!enabled || mode.kind === "fault") {
-        additions = restoreArchive(branch, event.context.contextEntries).filter((e) => e.type !== "context_edit" || !competing.has(e.targetId));
+        additions = restoreArchiveWith(ledger, branch, event.context.contextEntries).filter((e) => e.type !== "context_edit" || !competing.has(e.targetId));
       } else {
         const usage = ctx.getContextUsage();
         const contextWindow = usage === undefined ? ctx.model === undefined ? 0 : ctx.model.contextWindow : usage.contextWindow;
@@ -217,7 +218,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
           ? n + estimateTokens({ role: "custom", customType: e.customType, content: e.content, display: e.display, timestamp: 0 }) : n, 0);
         const contextTokens = usage === undefined || usage.tokens === null || invalidatesUsage ? null : usage.tokens + addedTokens;
         const policy = { ...DEFAULT_POLICY, highWatermark: mode.effective.highWatermark, lowWatermark: mode.effective.lowWatermark };
-        const planned = planArchive(branch, event.context.contextEntries, contextWindow, policy, { tokens: contextTokens, protectedTargets: competing });
+        const planned = planArchiveWith(ledger, branch, event.context.contextEntries, contextWindow, policy, { tokens: contextTokens, protectedTargets: competing });
         additions = planned.entries;
         lastReason = planned.reason;
       }
@@ -229,7 +230,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
 
   /** What both status presentations read from the session: branch archive count and Pi's context usage. */
   function observe(ctx: ExtensionContext): { archived: number; tokens: number | null; contextWindow: number } {
-    const catalog = recallArchive(ctx.sessionManager.getBranch(), { action: "list", offset: 0, limit: 1 });
+    const catalog = recallArchiveWith(ledger, ctx.sessionManager.getBranch(), { action: "list", offset: 0, limit: 1 });
     if (!("total" in catalog)) throw new Error("Archive catalog invariant violated");
     const usage = ctx.getContextUsage();
     const contextWindow = usage === undefined ? ctx.model === undefined ? 0 : ctx.model.contextWindow : usage.contextWindow;
@@ -323,8 +324,8 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
     try {
       const enabled = refresh(ctx, false);
       const branch = ctx.sessionManager.getBranch();
-      if (!enabled) return { messages: restoreRequest(branch, event.messages) };
-      recallArchive(branch, { action: "list", offset: 0, limit: 1 });
+      if (!enabled) return { messages: restoreRequestWith(ledger, branch, event.messages) };
+      recallArchiveWith(ledger, branch, { action: "list", offset: 0, limit: 1 });
     } catch (error) { return fail(ctx, error); }
   });
   pi.on("turn_end", boundary);

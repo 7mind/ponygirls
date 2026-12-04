@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { ArchiveLedger, DEFAULT_POLICY, planArchive, planArchiveWith, recallArchive, recallArchiveWith, restoreArchive, restoreArchiveWith, restoreRequest, restoreRequestWith } from "../src/archive.ts";
+import { apply, assistant, LARGE_PAYLOAD_CHARS, manifests, toolGroup } from "./fixtures.mjs";
+import { hashesIn } from "./hash-count.mjs";
+
+const policy = { ...DEFAULT_POLICY, keepRecentTurns: 1, keepRecentTokens: 0, minPayloadChars: 1000, minBatchTokens: 1 };
+const planned = (manager) => planArchive(manager.getBranch(), manager.buildSessionProjection().entries, 4000, policy, { tokens: null, protectedTargets: new Set() }).entries;
+function outcome(run) {
+  try { return { value: run() }; } catch (error) { return { error: error.message }; }
+}
+/** What a session manager projects from a branch without compaction: an edited entry shows its latest replacement, an omitted one nothing. */
+function projectionOf(branch) {
+  const edits = new Map(branch.filter((entry) => entry.type === "context_edit").map((entry) => [entry.targetId, entry.replacement]));
+  return branch.filter((entry) => entry.type === "message" && edits.get(entry.id) !== null).map((entry) => {
+    const replacement = edits.get(entry.id);
+    return { sourceEntry: entry, messages: [replacement === undefined ? entry.message : { ...entry.message, content: replacement.content }] };
+  });
+}
+/** Every public operation over `branch` must return or throw the same through `ledger` as a scan without one. */
+function assertSame(ledger, branch, label) {
+  const projection = projectionOf(branch);
+  const request = projection.map((projected) => projected.messages[0]);
+  const operations = {
+    list: [recallArchive, recallArchiveWith, [branch, { action: "list", offset: 0, limit: 20 }]],
+    find: [recallArchive, recallArchiveWith, [branch, { action: "find", query: "said", offset: 0, limit: 8 }]],
+    request: [restoreRequest, restoreRequestWith, [branch, request]],
+    restoration: [restoreArchive, restoreArchiveWith, [branch, projection]],
+    plan: [planArchive, planArchiveWith, [branch, projection, 4000, policy, { tokens: null, protectedTargets: new Set() }]],
+  };
+  const scanned = {};
+  for (const [name, [scan, withLedger, args]] of Object.entries(operations)) {
+    scanned[name] = outcome(() => scan(...args));
+    assert.deepEqual(outcome(() => withLedger(ledger, ...args)), scanned[name], `${label}: ${name}`);
+  }
+  for (const item of "value" in scanned.list ? scanned.list.value.items : []) {
+    const read = { action: "read", entryId: item.entryId, sha256: item.sha256, offset: 0, limit: 12000 };
+    assert.deepEqual(outcome(() => recallArchiveWith(ledger, branch, read)), outcome(() => recallArchive(branch, read)), `${label}: read ${item.entryId}`);
+  }
+  return { ...scanned, given: request };
+}
+
+test("another object with the same content is hashed again; what two branches share is hashed once", () => {
+  const manager = SessionManager.inMemory();
+  const turn = (name) => { toolGroup(manager, name, 0); manager.appendMessage(assistant([{ type: "text", text: "a turn" }])); apply(manager, planned(manager)); };
+  manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+  for (let i = 0; i < 4; i++) turn(`shared-${i}`);
+  const fork = manager.getLeafId();
+  const list = { action: "list", offset: 0, limit: 20 };
+  const ledger = new ArchiveLedger();
+  assert.equal(hashesIn(() => recallArchiveWith(ledger, manager.getBranch(), list)).hashes, 4);
+  turn("left");
+  const left = manager.getBranch();
+  manager.branch(fork);
+  turn("right");
+  const right = manager.getBranch();
+  assert.deepEqual([left, right, left, right].map((branch) => hashesIn(() => recallArchiveWith(ledger, branch, list)).hashes), [1, 1, 0, 0]);
+  const reloaded = structuredClone(right);
+  assert.deepEqual([reloaded, reloaded, right].map((branch) => hashesIn(() => recallArchiveWith(ledger, branch, list)).hashes), [5, 0, 0], "new objects, as after a reload");
+});
+
+/** A linear session whose prefixes are its earlier states: archived, partly restored, edited by another party, compacted. */
+function eventfulBranch() {
+  const manager = SessionManager.inMemory();
+  const plan = () => planned(manager);
+  manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+  const first = toolGroup(manager, "first", LARGE_PAYLOAD_CHARS);
+  const second = toolGroup(manager, "second", 0);
+  manager.appendMessage(assistant([{ type: "text", text: "a turn" }]));
+  apply(manager, plan());
+  const third = toolGroup(manager, "third", LARGE_PAYLOAD_CHARS);
+  manager.appendMessage(assistant([{ type: "text", text: "another turn" }]));
+  apply(manager, plan());
+  manager.appendContextEdit(second.output, { content: [{ type: "text", text: "another party's replacement" }] });
+  manager.appendContextEdit(third.output, null);
+  apply(manager, restoreArchive(manager.getBranch(), manager.buildSessionProjection().entries).slice(0, 1));
+  manager.appendLabelChange(first.input, "kept");
+  toolGroup(manager, "fourth", 0);
+  manager.appendMessage(assistant([{ type: "text", text: "a last turn" }]));
+  apply(manager, plan());
+  manager.appendCompaction("a summary", manager.getLeafId(), 1000);
+  return { manager, first, second, third };
+}
+
+test("a ledger returns or throws what a scan without one does, over a branch that grows entry by entry", () => {
+  const branch = eventfulBranch().manager.getBranch();
+  assert.equal(manifests(branch).length, 6);
+  const ledger = new ArchiveLedger();
+  const reached = { stubs: 0, matches: 0, originalsInRequest: 0, restorations: 0, plans: 0 };
+  for (let length = 0; length <= branch.length; length++) {
+    const { list, find, request, restoration, plan, given } = assertSame(ledger, branch.slice(0, length), `prefix of ${length}`);
+    reached.stubs += list.value.items.filter((item) => item.active).length;
+    reached.matches += find.value.matches.length;
+    reached.originalsInRequest += request.value.filter((message, index) => message !== given[index]).length;
+    reached.restorations += restoration.value.length;
+    reached.plans += plan.value.entries.length;
+  }
+  for (const [what, count] of Object.entries(reached)) assert.ok(count > 0, `the prefixes reach ${what}`);
+});
+
+test("a ledger that verified a branch returns or throws what a scan does on every variant of it", () => {
+  const { manager, first, second } = eventfulBranch();
+  const good = manager.getBranch();
+  const at = (id) => good.find((entry) => entry.id === id);
+  const manifestOf = (id) => manifests(good).find((entry) => entry.data.entryId === id);
+  const other = { ...at(first.output), message: { ...at(first.output).message, content: [{ type: "text", text: "other content" }] } };
+  const variants = {
+    "a second message under the id of an original, after its manifest": [...good, { ...at(first.output), message: at(second.output).message }],
+    "a second message under the id of an original, before it": [{ ...at(first.output), message: at(second.output).message }, ...good],
+    "an original that is missing": good.filter((entry) => entry.id !== first.output),
+    "an original after its manifest": [...good.filter((entry) => entry.id !== first.output), at(first.output)],
+    "another object with other content under the id of an original": good.map((entry) => entry.id === first.output ? other : entry),
+    "an original whose message is no object": good.map((entry) => entry.id === first.output ? { ...entry, message: null } : entry),
+    "the same content under new objects": structuredClone(good),
+    "the same message under a new entry object": good.map((entry) => entry.id === first.output ? { ...entry } : entry),
+    "a stub whose manifest is gone": good.filter((entry) => entry !== manifestOf(first.output)),
+    "a manifest twice": [...good, manifestOf(first.output)],
+    "a malformed manifest": [...good, { ...manifestOf(first.output), data: { version: 999 } }],
+    "a manifest with another digest": good.map((entry) => entry === manifestOf(first.output) ? { ...entry, data: { ...entry.data, sha256: "0".repeat(64) } } : entry),
+    "manifests in another order": [...good.filter((entry) => !manifests(good).includes(entry)), ...manifests(good).reverse()],
+    "no entries": [],
+  };
+  const failures = [];
+  const ledger = new ArchiveLedger();
+  assertSame(ledger, good, "the branch itself");
+  for (const [name, variant] of Object.entries(variants)) {
+    if ("error" in assertSame(ledger, variant, name).list) failures.push(name);
+    assertSame(ledger, variant, `${name}, again`);
+    assertSame(ledger, good, `the branch itself after ${name}`);
+  }
+  assert.deepEqual(failures, [
+    "a second message under the id of an original, after its manifest", "a second message under the id of an original, before it",
+    "an original that is missing", "an original after its manifest", "another object with other content under the id of an original",
+    "an original whose message is no object", "a stub whose manifest is gone", "a manifest twice", "a malformed manifest", "a manifest with another digest",
+  ]);
+});
+
+test("a ledger returns or throws what a scan does while two branches that share a prefix grow in turn", () => {
+  const manager = SessionManager.inMemory();
+  const plan = () => apply(manager, planned(manager));
+  manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+  toolGroup(manager, "shared", 0);
+  manager.appendMessage(assistant([{ type: "text", text: "a turn" }]));
+  plan();
+  const leaves = { left: manager.getLeafId(), right: manager.getLeafId() };
+  const ledger = new ArchiveLedger();
+  for (let round = 0; round < 3; round++) {
+    for (const side of ["left", "right"]) {
+      manager.branch(leaves[side]);
+      toolGroup(manager, `${side}-${round}`, round === 1 ? LARGE_PAYLOAD_CHARS : 0);
+      manager.appendMessage(assistant([{ type: "text", text: `a ${side} turn` }]));
+      assertSame(ledger, manager.getBranch(), `${side} ${round} before its archive`);
+      plan();
+      leaves[side] = manager.getLeafId();
+      const { list } = assertSame(ledger, manager.getBranch(), `${side} ${round}`);
+      assert.equal(list.value.total, 2 + round + (round >= 1 ? 1 : 0), "only this side's archives and the shared one");
+    }
+  }
+});
+
+// The one accepted difference from a scan without a ledger. Pi documents session entries as never modified; if other
+// code in the process changes a hashed message in place all the same, a ledger keeps sending its stub, and every use
+// of the original fails.
+test("a message changed in place after it was hashed is refused whenever its original is used, not in advance", () => {
+  const list = { action: "list", offset: 0, limit: 20 };
+  const changed = () => {
+    const { manager, third } = eventfulBranch();
+    const branch = manager.getBranch();
+    const ledger = new ArchiveLedger();
+    const catalog = recallArchiveWith(ledger, branch, list);
+    const item = catalog.items.find((candidate) => candidate.entryId === third.input);
+    assert.equal(item.active, true);
+    manager.getEntry(third.input).message.content[0].arguments.command += " changed";
+    assert.throws(() => recallArchive(branch, list), /changed/, "a scan without a ledger refuses at once");
+    assert.deepEqual(recallArchiveWith(ledger, branch, list), catalog, "the ledger still lists it");
+    return { ledger, branch, item, projection: projectionOf(branch) };
+  };
+  const uses = {
+    read: ({ ledger, branch, item }) => recallArchiveWith(ledger, branch, { action: "read", entryId: item.entryId, sha256: item.sha256, offset: 0, limit: 100 }),
+    find: ({ ledger, branch }) => recallArchiveWith(ledger, branch, { action: "find", query: "said", offset: 0, limit: 8 }),
+    "restore in a request": ({ ledger, branch, projection }) => restoreRequestWith(ledger, branch, projection.map((projected) => projected.messages[0])),
+    "restore at a boundary": ({ ledger, branch, projection }) => restoreArchiveWith(ledger, branch, projection),
+  };
+  for (const [name, use] of Object.entries(uses)) {
+    const fixture = changed();
+    assert.throws(() => use(fixture), /changed/, name);
+    assert.deepEqual(outcome(() => recallArchiveWith(fixture.ledger, fixture.branch, list)), outcome(() => recallArchive(fixture.branch, list)),
+      `after a refused ${name} the ledger has forgotten what it verified`);
+  }
+});
