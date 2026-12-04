@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
+import { eventBus } from './fixtures/event-bus.mjs';
 import auditMemoryMigrationNotice from '../audit-memory.ts';
 import { readMemory } from '../src/memory-core.ts';
 import { DEFAULT_FEATURES } from '../src/features.ts';
@@ -16,7 +17,7 @@ function fixture(enabled) {
     setActiveTools(names) { active.clear(); for (const name of names) active.add(name); },
     on(name, handler) { handlers.set(name, handler); },
     registerCommand(name, command) { commands.set(name, command); },
-    registerShortcut() {}, sendMessage() {},
+    registerShortcut() {}, sendMessage() {}, events: eventBus(),
     appendEntry(type, data) { manager.appendCustomEntry(type, data); },
   };
   let saved = { enabled, policy: { kind: 'window', value: 15 }, features: { ...DEFAULT_FEATURES, evidence: true, corrections: true, verifiers: true, reader: true } };

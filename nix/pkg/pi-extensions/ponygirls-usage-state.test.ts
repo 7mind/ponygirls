@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test from "node:test";
 
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { PLAIN_THEME, type UiTheme } from "@ponygirls/pi-ui";
 
 import {
@@ -12,6 +13,7 @@ import {
 	renderInputDistTable,
 	renderUsagePane,
 	renderUsageTable,
+	usageOverview,
 	usageTotalsRow,
 	type UsagePaneState,
 	type UsageTableMode,
@@ -746,4 +748,68 @@ test("the distribution counts messages with thousands separators", () => {
 	// The pane prints the same total under the chart.
 	const pane = renderUsagePane(PLAIN_THEME, 120, timeFilteredStats({ inputSizes: sizes }), paneState({ view: "dist" }));
 	assert.ok(pane.lines.some((line) => line.trimEnd() === "1,235 messages"));
+});
+
+/** What Pi records for one request: its cost in dollars and its tokens. */
+function reported(cost: number, input: number, output: number, cacheRead: number, cacheWrite: number) {
+	return { input, output, cacheRead, cacheWrite, totalTokens: input + output + cacheRead + cacheWrite, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost } };
+}
+
+type Reported = ReturnType<typeof reported>;
+
+const ENTRY = { id: "entry", parentId: null, timestamp: "2026-06-15T12:00:00.000Z" };
+const QUESTION: SessionEntry = { ...ENTRY, type: "message", message: { role: "user", content: "question", timestamp: 0 } };
+
+function response(usage: Reported): SessionEntry {
+	return { ...ENTRY, type: "message", message: { role: "assistant", content: [], api: "anthropic-messages", provider: "anthropic", model: "claude-opus-5-5", usage, stopReason: "stop", timestamp: 0 } };
+}
+
+/** A tool's result; `usage` is what the tool's own requests cost, as a subagent reports it. */
+function toolResult(usage: Reported | undefined): SessionEntry {
+	return { ...ENTRY, type: "message", message: { role: "toolResult", toolCallId: "call", toolName: "subagent", content: [], isError: false, timestamp: 0, ...(usage === undefined ? {} : { usage }) } };
+}
+
+function compaction(usage: Reported | undefined): SessionEntry {
+	return { ...ENTRY, type: "compaction", summary: "summary", firstKeptEntryId: "entry", tokensBefore: 1000, ...(usage === undefined ? {} : { usage }) };
+}
+
+test("the /pony overview shows what the session cost: every response, tool, summary and usage entry Pi holds for it", () => {
+	const entries: SessionEntry[] = [
+		QUESTION,
+		// Cache reads are not tokens in, as in the table's ↑In; what was written to the cache is.
+		response(reported(1.25, 1000, 20_000, 5_000_000, 1_499_000)),
+		toolResult(reported(0.5, 300_000, 2000, 0, 0)),
+		response(reported(1, 500_000, 8000, 900_000, 0)),
+		compaction(reported(0.2, 90_000, 900, 0, 0)),
+		{ ...ENTRY, type: "branch_summary", fromId: "entry", summary: "summary", usage: reported(0.1, 9000, 100, 0, 0) },
+		{ ...ENTRY, type: "usage", kind: "cache_warm", provider: "anthropic", model: "claude-opus-5-5", usage: reported(0.05, 0, 0, 100_000, 1000) },
+	];
+	assert.deepEqual(usageOverview(entries), {
+		state: { text: "$3.10 this session", state: "settled" },
+		facts: [[{ label: "Session", value: [{ text: "$3.10" }, { text: "2.4M tokens in" }, { text: "31k out" }] }]],
+	});
+});
+
+test("the /pony overview sizes a session of models without a price by its tokens", () => {
+	assert.deepEqual(usageOverview([QUESTION, response(reported(0, 12_000, 500, 40_000, 300)), response(reported(0, 0, 300, 52_300, 0))]), {
+		state: { text: "13.1k tokens this session", state: "settled" },
+		facts: [[{ label: "Session", value: [{ text: "12.3k tokens in" }, { text: "800 out" }] }]],
+	});
+});
+
+test("the /pony overview of a session without usage says where usage is shown", () => {
+	const nothing = {
+		state: { text: "no usage this session", state: "settled" },
+		facts: [[{ label: "Session", value: [{ text: "no usage yet" }, { text: "/usage shows all sessions" }] }]],
+	};
+	assert.deepEqual(usageOverview([]), nothing);
+	// Entries that report nothing: a question, a tool and a compaction without requests of their own, a setting, a response that was cut off before any token.
+	const quiet: SessionEntry[] = [
+		QUESTION,
+		toolResult(undefined),
+		compaction(undefined),
+		{ ...ENTRY, type: "thinking_level_change", thinkingLevel: "high" },
+		response(reported(0, 0, 0, 0, 0)),
+	];
+	assert.deepEqual(usageOverview(quiet), nothing);
 });

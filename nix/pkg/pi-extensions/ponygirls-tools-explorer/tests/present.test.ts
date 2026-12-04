@@ -3,7 +3,7 @@ import test from "node:test";
 import { buildCatalog, findEntry, type Reach, type ToolEntry } from "../src/catalog.ts";
 import {
   activationNotice, basisLine, basisText, budgetText, costFacts, hintFacts, shareText, sourceFacts, sourceFactsOf, stateFacts, stateLabel, stateTone,
-  tabCount, tabLabel, tokenText,
+  tabCount, tabLabel, tokenText, toolsOverview,
 } from "../src/present.ts";
 import { summarize, type SourceSummary } from "../src/query.ts";
 import type { PromptLines, RegisteredTool, RegistrySnapshot, SessionModel } from "../src/registry.ts";
@@ -208,4 +208,41 @@ test("the budget is the charged estimate and its share of the window, when there
   const withModel = summary(OTHER);
   assert.deepEqual(budgetText(withModel, OTHER), { tokens: `${tokenText(withModel.chargedTokens)} tok active`, share: shareText(withModel.windowShare!, OTHER) });
   assert.deepEqual(budgetText(summary(null), null), { tokens: `${tokenText(summary(null).chargedTokens)} tok active`, share: null });
+});
+
+test("the /pony overview counts pi's tool list: the tools declared to the model and the deferred ones", () => {
+  const direct = Array.from({ length: 41 }, (_unused, index) => tool(`direct_${index}`, {}));
+  const deferred = Array.from({ length: 46 }, (_unused, index) => mcpTool("linear", `tool_${index}`, {}));
+  assert.deepEqual(toolsOverview([...direct, ...deferred], direct.map((registered) => registered.name)), {
+    state: { text: "41 declared · 46 deferred", state: "settled" },
+    facts: [[{ label: "Registered", value: [{ text: "87 tools" }, { text: "41 declared to the model" }, { text: "46 deferred" }] }]],
+  });
+});
+
+test("the overview's row lists every state that occurs; its widget adds the undeclared ones up", () => {
+  const tools = [
+    tool("read", {}), tool("grep", {}), tool("ask", { exposure: "model-only" }),
+    mcpTool("linear", "save_issue", {}), mcpTool("linear", "get_issue", {}), mcpTool("docs", "lookup", { exposure: "codemode" }),
+    tool("recall", { exposure: "hidden" }),
+  ];
+  // A deferred tool that was loaded is declared; an active name without a registration is no tool.
+  assert.deepEqual(toolsOverview(tools, ["read", "mcp__linear__save_issue", "gone"]), {
+    state: { text: "2 declared · 1 deferred · 1 codemode · 2 off · 1 hidden", state: "settled" },
+    facts: [[{ label: "Registered", value: [{ text: "7 tools" }, { text: "2 declared to the model" }, { text: "5 not declared" }] }]],
+  });
+});
+
+test("the overview with every tool declared, with none declared, and without any tool", () => {
+  assert.deepEqual(toolsOverview([tool("read", {})], ["read"]), {
+    state: { text: "1 declared", state: "settled" },
+    facts: [[{ label: "Registered", value: [{ text: "1 tool" }, { text: "1 declared to the model" }] }]],
+  });
+  assert.deepEqual(toolsOverview([tool("read", {}), tool("grep", {})], []), {
+    state: { text: "none declared · 2 off", state: "settled" },
+    facts: [[{ label: "Registered", value: [{ text: "2 tools" }, { text: "none declared to the model" }, { text: "2 off" }] }]],
+  });
+  assert.deepEqual(toolsOverview([], []), {
+    state: { text: "no tools", state: "settled" },
+    facts: [[{ label: "Registered", value: [{ text: "no tools" }, { text: "pi, extensions and MCP servers register them" }] }]],
+  });
 });

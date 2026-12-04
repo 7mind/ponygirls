@@ -80,12 +80,22 @@ final case class Limits(
   grantTtl: Long = 86400,
   oneTimeGrantTtl: Long = 60,
   cleanupEntries: Int = 650001,
-  sweepBatch: Int = 1000
+  sweepBatch: Int = 1000,
+  /** The values of one artifact ([[EditRules]]): its keys, the JSON text of one value, and all keys and values
+    * together, in bytes of UTF-8. */
+  maxValueKeys: Int = 256,
+  maxValueBytes: Int = 65536,
+  maxValuesBytes: Int = 1048576,
+  /** The history of one artifact's values: its edits, and their stored changes together in bytes. An artifact that
+    * reached either refuses further edits; no edit is dropped to make room. */
+  maxEdits: Int = 20000,
+  maxEditHistoryBytes: Long = 16777216L
 ):
   Require(storageQuotaBytes > 0 && chunkBytes >= 262144 && chunkBytes <= 4194304 &&
     maxFileBytes > 0 && maxArtifactBytes > 0 && maxFilesPerArtifact > 0 && maxRequestBodyBytes > 0 &&
     maxListLimit > 0 && maxSessionsPerUser > 0 && maxSessionsGlobal > 0 && maxGrantsPerArtifact > 0 &&
-    incompleteSessionTtl > 0 && grantTtl > 0 && oneTimeGrantTtl > 0 && cleanupEntries > 0 && sweepBatch > 0, "bad-envelope")
+    incompleteSessionTtl > 0 && grantTtl > 0 && oneTimeGrantTtl > 0 && cleanupEntries > 0 && sweepBatch > 0 &&
+    maxValueKeys > 0 && maxValueBytes > 0 && maxValuesBytes > 0 && maxEdits > 0 && maxEditHistoryBytes > 0, "bad-envelope")
   /** The receipts one artifact can have: one for each chunk of its bytes, and one more for each of its files. */
   def receiptsPerArtifact: Long = maxArtifactBytes / chunkBytes + maxFilesPerArtifact
   /** The check at a start on a store that names a bound on what one unit of work changes ([[UnitBound]]): `config`

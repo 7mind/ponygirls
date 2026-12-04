@@ -1,0 +1,1300 @@
+# Chronicle word search: specification (2026-12-04)
+
+Status: specification of the campaign "Chronicle word search" (owner decision Q70). No production code and no test code
+was written for it. Base: `main` at `bcf3ffee97015166169f94634a376da2dd00509b`. Reviewed by two independent readers in two rounds (section 14).
+
+The implementing units follow this document. Each requirement `R<n>` names the test or command that shows whether it
+holds. Section 1 lists the choices and who decided each. The last section lists what changed after the first review.
+
+Labels: **[O]** observed in this unit's experiments (owned local PostgreSQL 18.7, evidence files named), **[C]** read in
+the code on `main`, **[P]** a production fact of the campaign brief (not measured again), **[F1]** to **[F7]** facts the
+coordinator read on production after the first review (`…/review-spec/CORRECTIONS-1.md`; outputs
+`…/out/74-probe-production.txt`, `…/out/75-spec-facts.txt`, both under the debug directory named below), **[I]**
+inferred.
+
+Evidence: `/home/pavel/work/flakes/debug/20261204-161500-chronicle-search-timeout/campaign/spec-evidence/` (below:
+`E/`), index in `E/README.md`. Its timings were taken on a host loaded by other builds: orders of magnitude.
+
+## 0. Summary
+
+- A **word** is a longest run of letters and digits of the folded text. A **part** is a word of the text after a space
+  was put at each change of case. Both are one pure function, `chronicle.WordRule`, as `TextFold` is for the fold.
+- PostgreSQL computes the same cuts in SQL functions that migration 036 creates. A test holds them equal to the pure
+  function on every scalar value. The character classes are PostgreSQL's own tables (`COLLATE "pg_unicode_fast"`),
+  not the host's libc.
+- A passage's **word list** is one `tsvector`: for each of text, summary and tags, the words and then the parts, stemmed
+  by PostgreSQL's `english` configuration, with a gap of 1,024 positions between every two runs.
+- The lists live in a new table `ch_search_words`, one row a search row, written by a trigger of the database whenever a
+  search row is inserted and removed with it by a foreign key. `ch_search_chunks` is never updated.
+- Existing passages are rebuilt by an operator's script beside the serving release. The new release fills by itself
+  only a database of at most 10,000 search rows and otherwise refuses with `migration-required`.
+- In hybrid mode a text operand's lexical part becomes: a published piece of the source holds the operand's words or
+  parts as a phrase, or a metadata value of the head does. `mode:lexical` and `mode:semantic` do not change.
+- The MCP search moves to the same lists in a later unit; its query text is rewritten term by term.
+
+## 1. Choices: one decided by the owner, four by the coordinator, one a gate
+
+After the first review (2026-12-04): O1 is decided by the owner (decision Q73 of the project's inbox). O2 (a), O3 (a),
+O4 (a) and O5 (a) are decided by the coordinator as recommended; each can be changed later without a rebuild, and the
+owner keeps them (decision Q75). O6 is a gate, not a question.
+
+**O1. Stop words (decided by the owner: (a)).** PostgreSQL's `english` configuration drops about 130 common words
+(`to`, `for`, `each`, `is`, `not`, `the`) from the lists and from what is typed. The owner, decision Q73, 2026-12-04:
+"Standard setting, as approved: common words are ignored. Fast in every case; names that contain a common
+word are matched loosely, and names made only of common words are found by meaning or with mode:lexical."
+- (a) *Decided:* `english` with its stop list, for the lists and for what is typed. Its consequences:
+  1. `for_each` finds nothing by words; `to_string` and `is_valid` are matched as `string` and `valid` and so find
+     more than asked **[O `E/04-forms.txt`]**.
+  2. By R8, a camel-case name with a stop-word part (`fromJson`, `getById`, `onClick`) is asked as the compound only.
+     Typed `fromJson` finds `fromJson` and `FROMJSON` and does not find `from_json`; typed `from_json` is asked as
+     `json` and finds `fromJson` and every other `json` **[O `E/13-float-words.txt`, last table; `FROMJSON` is not in that
+     table: it follows from the fold, I]**.
+  3. In the MCP search, from U4 on, a hyphenated or dotted term whose words are all stop words (`for-each`, `it.each`,
+     `if-then`, `do-while`, `or-a`) matches nothing. Today it matches: the present parser keeps such a compound as
+     one lexeme, which is no stop word **[O `E/14-stop-compounds.txt`]**. This is a loss against today's MCP search.
+- Rejected by the owner: (b) the same stemmer without the stop list, stored and asked (exact for such names, lists
+  19 % larger, and a phrase of words that most passages hold can run into the `deadline`: `E/06-rate.txt`,
+  `E/08-plan.txt`).
+- Rejected by the owner: (c) store every word and ask as `english` (the matching of (a) with the list size of (b)).
+
+O2 to O5 were decided by the campaign's coordinator, as was R64's rule that words joined in one MCP term by an operator
+character or a colon are a phrase. The owner keeps all five (decision Q75, 2026-12-04): "Keep all five. Further detail
+choices of this kind are the assistant's: it records each in the specification's change list and files in the inbox
+only what is costly to reverse (anything built into stored data, the API model, or another campaign's contract)." The
+change list is section 14.
+
+**O2. How a word match is shown as evidence (decided: (a)).** The API model has two kinds of evidence, `Literal` and
+`Semantic`.
+- (a) No model change. A word match is evidence of kind `Literal`: the published view, and the bytes of the typed
+  words where they stand in the piece as typed, else the whole piece (section 9). The hint of a hit reads "Text match
+  for …".
+- (b) A third kind `Word` in the model (a new model version, codecs of the web UI and the CLI).
+
+**O3. Whether the archive's word rule is the store's own (decided: (a)).** Owner decision Q254 leaves "ranking and the
+lexical query language" to each store and was applied to `SearchIndex`. The archive's text operands were on the fixed
+side so far (the stored-fragment rule). Section 10 words the port so that the hybrid word rule is the store's own, as
+Q254 reads when applied to the archive: PostgreSQL stems, ClickHouse's `words-v1` does not.
+- (a) Store-defined, with the cut (`WordRule`) offered to every store as backend-neutral code.
+- (b) The port fixes cut and stemming for every store. That needs a stemmer in the JVM, which the build does not have,
+  and a change of `words-v1` in `shared/`, which this campaign must not assume.
+
+**O4. Mixed-case terms in the MCP search (decided: (a)).** Its query language has no grouping, so "the compound or its
+parts" cannot be written for one term among others (`E/05-websearch.txt`: `a1 (b1 or c1)` is read as `a1 & b1 | c1`).
+- (a) A typed term is cut only at characters that are not letters or digits. `ArchiveIndex` then finds the compound in
+  any case and not `PostgresArchiveIndex`; `archive index` finds both. What is lost against today's MCP search is
+  consequence 3 of O1 (a): terms made only of stop words joined by a hyphen or a dot. No other loss is known.
+- (b) Expand each mixed-case term into both alternatives (the query doubles with each such term; a bound and a rule
+  for queries beyond it are needed).
+
+**O5. A text operand without a word** (`->`, `!=`) **in hybrid mode (decided: (a)).**
+- (a) It has no lexical part and selects by its semantic window alone; `mode:lexical` finds it literally.
+- (b) Refuse it as `invalid` in hybrid mode. (c) Search it by today's substring rule (unbounded again for such input).
+
+**O6. When the old index goes (a gate).** The last unit (section 12, U5) drops `ch_search_fts` (3.3 GB) and stops
+writing the old `document` columns. After it, no release older than U4's can serve. U5 does not start before the owner
+has run U4's release in production.
+
+The coordinator's defaults that the owner may strike are built as stated in the campaign brief: metadata values are
+matched by words (section 8); `mode:lexical` stays the complete substring search; the lists are shared with the MCP
+search; existing passages are rebuilt once.
+
+## 2. The word rule
+
+One pure object, `chronicle.WordRule`, in `chronicle/server/src/main/scala/chronicle/WordRule.scala`. It uses
+`TextFold.fold` and `java.lang.Character` and nothing else.
+
+**Decision.** A *word character* is a code point with the Unicode property Alphabetic or of General_Category Nd
+(`Character.isAlphabetic(cp) || Character.getType(cp)==Character.DECIMAL_DIGIT_NUMBER`).
+
+*Why, and what is rejected.* The coordinator's hypothesis was categories L and N, as `words-v1` has it. PostgreSQL's
+regular expressions have no category classes. Their class `[[:alnum:]]` under `pg_unicode_fast` is exactly Alphabetic
+or Nd: 0 of 1,112,063 scalar values differ from the JDK's tables, in both clusters **[O `E/01-compare.txt`]**. L and N
+differs from it in 2,410 scalar values: 915 of category No (superscripts, fractions, circled digits) are words only
+under L and N; 927 of Mn, 438 of Mc and 130 of So (dependent vowel signs of Indic and other scripts, circled letters)
+only under Alphabetic. L and N would need those 2,410 exceptions spelled out in every SQL expression, and it cuts a
+Hindi word at each vowel sign. The letters and decimal digits of ASCII, Latin, Cyrillic, Greek and CJK are words under
+both. The
+ClickHouse campaign's `words-v1` is not changed; the difference is reported to it (section 10).
+
+**R1.** `WordRule.wordCharacter(codePoint: Int): Boolean` is as decided above.
+
+**R2.** `WordRule.words(text: String): List[String]` is the longest runs of word characters of `TextFold.fold(text)`,
+in order. Everything else separates words and is part of none. So `deploy/team-services/gateway_deploy.py` gives
+`deploy team services gateway deploy py`; `sha256`, `k8s`, `e907de146`, `v2` are one word each (a change between
+letters and digits does not cut); a combining mark that is not Alphabetic separates (`cafe` U+0301 `s` gives `cafe`,
+`s`), as the fold does not normalize. A word is the rule's unit; PostgreSQL may read one word as two tokens (R13).
+
+**R3.** `WordRule.spaced(text: String): String` is `text` with one U+0020 put between two adjacent code points `a`,
+`b` when
+1. `a` is Lowercase or Nd, and `b` is Uppercase (`archiveIndex`, `sha256Sum`); or
+2. `a` and `b` are Uppercase and the code point after `b` is Lowercase (`HTTPServer` gives `HTTP Server`).
+
+Lowercase and Uppercase are `Character.isLowerCase` and `Character.isUpperCase` (the Unicode properties). A titlecase
+letter is neither and cuts nowhere. The two conditions never hold at overlapping places, so the order of applying
+them does not matter **[I, and O: R10's test]**.
+
+**R4.** `WordRule.parts(text: String): List[String]` is `words(spaced(text))`. So `ArchiveIndex` gives `archive`,
+`index`; `HTTPServer` gives `http`, `server`; `UTF8String` gives `utf8`, `string`; `K8S` gives `k8`, `s` (a capital
+after a digit cuts; the compound `k8s` is kept by R2 wherever both are stored or asked, R6 and R7); `archiveindex`,
+`ARCHIVEINDEX` and `sha256` give themselves.
+
+*"The compound is kept as well"* means exactly: of every stored field both `words` and `parts` are in its list (R6),
+and of a typed operand both are asked (R7). Nothing else joins or splits words.
+
+**R5.** The fold is applied before the cut, to the whole text (`words`) or to the whole spaced text (`parts`). The word
+class is closed under the fold except for U+0130, whose fold is `i` and U+0307: `İstanbul` gives `i`, `stanbul`
+**[O `E/02-closure.txt`: 1 word character leaves the class, no separator enters it]**. This is stated, not corrected:
+text and operand are cut alike.
+
+**R6. A stored field matches** by the list of R12: its `words`, a gap, its `parts`, each stemmed by the store.
+
+**R7. A typed operand asks** for its `words` as a phrase or, when `parts(operand) != words(operand)`, for its `parts`
+as a phrase (R8 restricts the second). A *phrase* is: the words stand in this order, adjacent, in one run of one
+field. So against the stored text `chronicle.ArchiveIndex` **[O `E/04-forms.txt`, table "A. matches"; run with the
+stemmer without its stop list; none of these words is a stop word, so `english` gives the same lexemes **I**]**:
+
+| Typed | Asked | Matches by |
+|---|---|---|
+| `ArchiveIndex` | `archiveindex`, or `archive index` | both |
+| `archiveindex` | `archiveindex` | the words |
+| `Archive Index` | `archive index` | the parts |
+| `chronicle.ArchiveIndex` | `chronicle archiveindex`, or `chronicle archive index` | both |
+| `chronicle.archiveindex` | `chronicle archiveindex` | the words |
+
+In the same table: typed `ArchiveIndex` matches stored `PostgresArchiveIndex`, `ArchiveIndex.scala`, `archive_index`,
+`archiveindex` and `ARCHIVEINDEX`, and not `the archive of an index` or `index archive`; `chive` matches none. Typed
+`gateway_deploy.py` matches stored `deploy/team-services/gateway_deploy.py` and `gateway deploy py` and does not match
+`gateway deploy notes py`, `py gateway deploy` or `mygateway`. A match of `gateway deploy py` is no accident of the
+construction: under a word rule the separators `_`, `.`, `/` and the space are the same thing.
+
+**R8. The stop-word guard.** The parts of an operand are asked only when the store drops none
+of them: typed `toString` asks for `tostring` alone, because the store would reduce `to string` to `string`. The store
+decides it by comparing itself with itself: the parts read with `english` and read without a stop list (`simple`) have
+the same number of query nodes (R41) **[O `E/13-float-words.txt`, part 3]**. The words of an operand are asked as the
+store reads them (`to_string` is asked as
+`string`): what the user wrote is searched the way PostgreSQL searches any English text; what the rule inferred from
+case must not widen it.
+
+**R9. No word.** An operand with `words(operand)` empty has no lexical part in hybrid mode (O5). A field without a word
+has an empty list and matches nothing. A word longer than 2,047 bytes is in no list and in no query: PostgreSQL ignores
+it on both sides with a notice **[O `E/05-websearch.txt`, "words too long"]**; an archive operand has at most 512
+bytes **[C `ExpressionSyntax.scala:37`]**.
+
+*Tests.* `WordRuleTest` (pure, in `chronicle/scripts/fast-suites.txt`): the examples of R2 to R5 and R7's table as
+fixed values of `words`, `parts` and `spaced`; a digest of `wordCharacter`, `isUpperCase` and `isLowerCase` over every
+code point (as `TextFoldTest` pins the fold: another Unicode version in the JDK fails here); 143,519 word characters
+**[O]**. R6 is a property of the lists: `WordRulePostgresTest` (section 3). R7 to R9 as matches are properties of the
+statement that asks: `ArchiveWordSearchTest` (section 7).
+
+*Rejected for the whole rule.* Lucene's analysis chain, ParadeDB `pg_search` and a custom PostgreSQL parser: the
+design note's section 0c gives the reasons; nothing here changes them.
+
+## 3. PostgreSQL's form of the rule
+
+**Decision.** The cut of *stored* text is SQL, in functions of the database, so that the rebuild is pure SQL. The cut
+of *typed* text is `WordRule` in the server, and the result is bound as plain text to `phraseto_tsquery`. A test holds
+the two equal (R10).
+
+*Why not SQL on both sides,* as the coordinator proposed: the server needs the pure function anyway. The MCP search
+must hand its query to the shared ranking code as text for `websearch_to_tsquery('english', ?)`
+**[C `shared/retrieval-core/.../CandidateSql.scala`, `rerankCtes`]**; the archive statement must know before it is
+built whether an operand has a word (R9) and whether it has parts of its own (R7); evidence is located in a piece's
+text by the same cut (section 9). One definition in Scala, one in SQL, one test between them is the arrangement
+`TextFold` already has.
+
+**R10.** Migration 036 creates (exact text; `E/10-objects.sql` ran it):
+
+```sql
+CREATE OR REPLACE FUNCTION ch_words_plain(value text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE
+  RETURN regexp_replace(lower(value COLLATE "pg_unicode_fast"), '[^[:alnum:]]+', ' ', 'g');
+CREATE OR REPLACE FUNCTION ch_words_cased(value text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE
+  RETURN ch_words_plain(regexp_replace(regexp_replace(value COLLATE "pg_unicode_fast",
+    '([[:lower:][:digit:]])([[:upper:]])', '\1 \2', 'g'), '([[:upper:]])([[:upper:]][[:lower:]])', '\1 \2', 'g'));
+```
+
+For every text `t` that PostgreSQL holds: `btrim(ch_words_plain(t), ' ')` is `WordRule.words(t).mkString(" ")` and
+`btrim(ch_words_cased(t), ' ')` is `WordRule.parts(t).mkString(" ")`.
+*Observed:* 0 of 12,532,693 inputs differ (every scalar value but U+0000 alone and in ten contexts of letters,
+capitals, digits and sigmas; 300,000 generated texts), in both clusters, for the inline expressions
+(`E/02-equal.txt`) and for these functions (`E/10-objects-c.txt`, `E/10-objects-cutf8.txt`).
+
+**R11. No dependence on the host's libc in the cut.** The classes are taken under `COLLATE "pg_unicode_fast"`, written
+in the function bodies. *Observed* (`E/01-compare.txt`): under that collation `[[:alnum:]]`, `[[:digit:]]`,
+`[[:upper:]]` and `[[:lower:]]` equal Alphabetic-or-Nd, Nd, `isUpperCase` and `isLowerCase` for every scalar value, in
+the cluster of locale `C` and in the cluster of libc `C.UTF-8` alike. Under the database's default collation they do
+not: in the `C` cluster only ASCII is classified (143,457 scalar values differ from Alphabetic-or-Nd), and in the
+`C.UTF-8` cluster this
+host's libc classifies 4,672 code points as letters that Unicode 16.0 has not assigned. The expression measured on
+production (`sql/67-cut-rule-recovery.sql`) used the default collation; its ASCII results stand, its form is not kept.
+
+| Asked by the brief | Example | `[[:alnum:]]` under `pg_unicode_fast` | `WordRule` |
+|---|---|---|---|
+| Cyrillic | `АрхивИндекс` | all letters; cut at the capital `И` | the same: `архив`, `индекс` |
+| Greek | `ΑρχείοΕυρετήριο`, final sigma | all letters; folded by `TextFold`'s rule | the same |
+| CJK | U+4E2D, U+65E5 | letters (no case, no cut inside a run) | the same |
+| Combining marks | U+0301; U+093F (Devanagari vowel sign) | U+0301 separator; U+093F word character | the same |
+| Digits of other scripts | U+0660, U+0966, U+1D7CE | digits | the same |
+| Supplementary-plane letters | U+10400 (capital), U+10428 (small) | letters, Uppercase and Lowercase | the same |
+
+Each row is a line of `E/01-classes-*.txt` against `E/01-classes-java.txt`; all are covered by R10's count.
+
+**R12. The list of a field, of a passage and of a head's metadata** (migration 036, exact text):
+
+```sql
+CREATE OR REPLACE FUNCTION ch_word_list(value text) RETURNS tsvector LANGUAGE sql IMMUTABLE PARALLEL SAFE
+  RETURN ts_delete(to_tsvector('english'::regconfig, ch_words_plain(value)) || '''-'':1024'::tsvector
+    || to_tsvector('english'::regconfig, ch_words_cased(value)), '-');
+CREATE OR REPLACE FUNCTION ch_passage_words(value jsonb) RETURNS tsvector LANGUAGE sql IMMUTABLE PARALLEL SAFE
+  RETURN ts_delete(ch_word_list(value->>'text') || '''-'':1024'::tsvector || ch_word_list(value->>'summary')
+    || '''-'':1024'::tsvector
+    || ch_word_list(array_to_string(ARRAY(SELECT jsonb_array_elements_text(value->'tags')), ' ')), '-');
+CREATE OR REPLACE FUNCTION ch_metadata_words(metadata jsonb, source jsonb) RETURNS tsvector[]
+  LANGUAGE sql IMMUTABLE PARALLEL SAFE
+  RETURN ARRAY(SELECT ch_word_list(field.value) FROM unnest(ARRAY[metadata->>'title', metadata->>'producer',
+      source->>'format', source->>'producerSessionId', metadata->>'project', metadata->>'workdir',
+      metadata->>'gitRemote', metadata->>'gitBranch', metadata->>'gitCommit', metadata->>'model']
+      || ARRAY(SELECT jsonb_array_elements_text(metadata->'tags'))) WITH ORDINALITY field(value, place)
+    WHERE field.value IS NOT NULL ORDER BY field.place);
+```
+
+`'''-'':1024'::tsvector` is a filler: one lexeme `-`, which no cut text can yield, at position 1,024. Concatenation
+moves what follows behind it, and `ts_delete` removes the filler, so 1,024 empty positions lie between two runs.
+
+**R13. The parser splits some words, alike on both sides, and loses none.** For cut text (word characters and single
+spaces) the tokens of PostgreSQL's parser, joined, are the text's words, joined: the parser only splits. It splits a
+word that begins with digits, `e`, digits and then goes on: `5e907de146` is the tokens `5e907` and `de146`, `1e4a5b6c`
+is `1e4` and `a5b6c`, because the beginning is read as a number in exponent form **[F5; O
+`E/13-float-words.txt`]**. `1e5`, `e907de146`, `a1e5b`, `123abc`, `0x1f` and `7e` are one token each; no other split
+was observed. A vector has one position for each token, in the text's order (under `english` a stop word keeps its
+position and has no lexeme). Stored text and typed text pass the same parser, so a text asked as a phrase matches its
+own vector; that is what matching needs. "One position a word" does not hold, and nothing may rely on it.
+
+*Observed* (`E/13-float-words.txt`, both clusters, equal digests): of 300,000 generated cut texts whose words mix
+digits, `e` and other letters (27,587 of 704,923 distinct words split, every one of the shape above, into two tokens)
+none has tokens that are not its words, none a vector whose lexemes in the order of their positions are not its tokens,
+27,431 have more positions than words and none fewer, and every one matches itself as a phrase under `simple` and
+under `english`. `E/03-parser.txt` (12,532,693 cut texts, whose contexts hold no `e` between digits) shows the same
+vectors in the cluster of locale `C` and in the cluster of libc `C.UTF-8`. The parser asks the database's locale which
+characters are letters, so that is a fact of the tested libc and locale, not of every libc: R14 is the guard.
+
+**R14. The probe.** One read-only statement gives a digest of the lists of every scalar value alone and between a small
+and a capital letter. With the functions:
+
+```sql
+SELECT md5(string_agg(ch_word_list(chr(cp))::text || '|' || ch_word_list('a'||chr(cp)||'B')::text, ',' ORDER BY cp))
+FROM generate_series(1,1114111) cp WHERE cp NOT BETWEEN 55296 AND 57343;
+```
+
+It is `67d02b745ee69cac686c8bf425812dfd` in both owned clusters (10 s; `E/10-objects-*.txt`; the same statement
+without any function: `E/12-probe.sql`, `E/12-probe.txt`) and in production's database `chronicle` (PostgreSQL 18.7,
+Unicode 16.0, ctype `C.UTF-8`, 5.6 s) **[F1]**. The operator's script runs it first and stops when the
+database gives another digest (R33). It is not run at a start: 10 s, for a property that changes only with the
+database host's libc or locale.
+
+**R15.** `ch_metadata_words(metadata, source)` lists the values of `ArchiveProjection.metadataValues` in its order: for
+generated metadata the texts handed to `ch_word_list` are that list **[C `ArchiveProjection.scala:65-66`; the JSON
+member names are an assumption of this document, the test settles them]**.
+
+**R68. The domain of the functions of R12** (ruling of the campaign: they are not made tolerant).
+- `ch_passage_words(value)` gives a list when `value->'text'` and `value->'summary'` are strings and `value->'tags'`
+  is an array; empty strings and an empty array are in the domain (an empty field has an empty run; all three empty:
+  the empty list). Outside it **[O `E/16-domain.txt`]**: a `text` or a `summary` that is missing or JSON `null` gives
+  SQL `NULL`, which the column `words NOT NULL` refuses (`not_null_violation`); a `tags` that is a scalar or an object
+  raises ("cannot extract elements from a scalar", for an object "… from an object"). A missing `tags` gives a list.
+- `ch_metadata_words(metadata, source)` gives an array for every pair of JSON values whose `metadata->'tags'` is
+  missing or an array; a value that is missing or `null` is left out. A `tags` that is a scalar or an object raises.
+- What guarantees the domain for what the server writes **[C]**: a chunk is stored as `Wire.encode(Chunk.codecJson,
+  chunk)` (`PassageStorage.scala:253`), and the model's `Chunk` has `text: str`, `summary: str`, `tags: lst[str]`,
+  none optional (`models/chronicle.baboon:69`); a revision's `metadata` and `source` are stored as
+  `Wire.encode(Metadata.codecJson, …)` and `Wire.encode(SourceIdentity.codecJson, …)` (`ArchiveProjection.scala:101`),
+  and `Metadata` has `tags: lst[str]` (`models/chronicle.baboon:16`). The generated codecs were not read here; on
+  production all 56,569 rows of `ch_revision_info` have objects with `tags` an array of strings **[F3]**, and all 1,632
+  sampled chunk values have `text` and `summary` strings and `tags` an array **[F4]**: a sample, which does not show
+  that all 5.8 million are so.
+- A value outside the domain fails the statement that would store its list: inside the trigger of R20 the insert of
+  the search rows, by whichever release runs it; inside the trigger of R53 the insert of the revision; inside the
+  script the batch (R34). This is intended: a chunk without its text is a broken row, and a search that silently
+  skips it would hide that.
+
+*Tests.* `WordRulePostgresTest` (PostgreSQL), written after `TextFoldPostgresTest`:
+- "specified: PostgreSQL cuts every scalar value as the definition does": every scalar value but U+0000, alone and in
+  the ten contexts of `E/WordRuleProto.java`, through `ch_words_plain` and `ch_words_cased`; no difference; the count
+  of inputs asserted (R10, R11).
+- "specified: PostgreSQL agrees with the definition on generated texts" (R10). The generator's alphabet holds digits
+  and `e`, so that words of the exponent shape of R13 occur; the case asserts that some did.
+- "specified: a list is the vector of the words, a gap, the vector of the parts": generated texts as above;
+  `ch_word_list(t)` has the positions of `to_tsvector('english', W)`, and position p of `to_tsvector('english', P)`
+  stands at h + 1,024 + p, h the highest position of `to_tsvector('english', W)`, 0 when it has none, with `W` and `P` the output of `WordRule.words` and `WordRule.parts`
+  joined by spaces and bound as text. No count of words enters the assertion (R12, R13).
+- "specified: the parser only splits, and a text matches itself": for the same texts the tokens of `ts_parse`, joined,
+  are the words, joined; each text with a lexeme matches its own list when asked as a phrase; the fixed values of R13
+  (`5e907de146` two tokens, `e907de146` one) (R13).
+- "specified: the probe of this database is the script's": the digest of R14 equals the constant in
+  `chronicle/scripts/build-036-search-words.sql` (R14).
+- "specified: a database of the production locale gives the same lists": the first three cases and the probe in a
+  database of the case's own made with `CREATE DATABASE … TEMPLATE template0 LOCALE_PROVIDER libc LOCALE 'C.UTF-8'`
+  (`OwnedDatabase` gives the pattern; if the suite's cluster refuses that locale the case fails, it does not skip)
+  (R11, R13).
+- "specified: the values of a head's metadata are the projection's": R15.
+- "specified: the stored JSON that gives a list, and the one that fails": R68.
+
+The matches of R7, R8 and R9 are asked through the statement that U3 writes: `ArchiveWordSearchTest` (section 7).
+This suite builds no query of an operand.
+
+## 4. The stored word list of a passage
+
+**Decision.** One `tsvector` a passage, `ch_passage_words(value)` of the stored chunk JSON (R12): for each of text,
+summary and tags, the words, a gap, the parts; a gap between the fields.
+
+**Forms tried** (`E/04-forms.txt`):
+
+| Form | Result |
+|---|---|
+| A. words, gap, parts in one vector (chosen) | all rows of R7's table hold; a phrase that continues after a compound holds (`archiveindex.scala` against `ArchiveIndex.scala`); the last word of one run and the first of the next are no phrase |
+| B. shared positions (the compound at the position of its first or of its last part) | a phrase that continues after the compound fails one way, a phrase that leads into it the other way (`chronicle.archiveindex` true and `archiveindex.scala` false, or the reverse) |
+| C. parts and compounds in one stream | `chronicle Archive Index` false, `archiveindex.scala` false, and the accident `archiveindex archive` true |
+| The parts of mixed-case words only, beside the plain words | not run **[I]**: a typed phrase across a part and its neighbour (`Index.scala`) would have no run to stand in |
+
+**R16. Which parts of a passage go in:** text, summary and tags, as today's `document` **[C
+`PassageStorage.scala:251-253`]**.
+The production figures of the brief include them, and the MCP search shares the list. Consequence, stated: a piece
+whose summary holds the word matches although its own text does not (every piece of a passage carries the passage's
+summary and tags); the evidence then is the whole piece (R59).
+
+**R17. Gaps.** Between the words and the parts of a field, and between text, summary and tags, lie 1,024 empty
+positions. No query can bridge them: an archive operand of at most 512 bytes asks for a distance of at most 255; an
+MCP query of at most 2,048 characters for at most 1,023 (two words and 1,022 one-letter stop words between them need
+2,047 characters); the distance across a gap is 1,025 or more. The tags of a passage are one field: a phrase can run
+from one tag into the next, as it can today.
+
+**R18. Bounds of a vector.** A piece's text has at most 2,048 bytes, its summary at most 1,000 code points, its at most
+16 tags at most 64 each **[C `ProblemPassages.scala:19-26`]**. A field of `n` characters has at most `n/2+1` positions
+in its words' run (a word that R13 splits has at least two characters a token) and at most `n` in its parts' run, so
+the highest position is at most 1.5 · 4,087 + 3 + 5 · 1,024 = 11,254, below PostgreSQL's 16,383
+**[O `E/04-forms.txt`: positions beyond 16,383 are set to 16,383; `E/10b-trigger.txt`: 7,191 at one bound case]**.
+
+A lexeme keeps at most 255 positions in one run and at most 256 in the whole vector, counted over all six runs in
+their order (text words, text parts, summary words, summary parts, tags words, tags parts) **[O
+`E/19-positions.txt`]**. So a word that stands 128 times or more in a piece's text has no position left in the summary
+and the tags, and only its first 256 − n in the text's parts when it stands n times; from 256 times on, its later
+occurrences in the text have none either. Not found then: a phrase through an occurrence that lost its position (a
+phrase with that word in the summary or the tags; a phrase that only the parts carry, through a later occurrence).
+The single word is always found, and so is every phrase without it.
+
+**R19. Size.** On 60,720 synthetic passages of the production averages (the repository's own text; text 1,446
+characters, summary 385) **[O `E/06-rate.txt`]**: today's `document` has 101 lexemes and 1,730 stored bytes; the list
+108 distinct lexemes and 2,130 stored bytes under `english` (1.23 times), 127 and 2,526 without stop words. The gaps
+between
+fields change nothing in size. The GIN index over the lists was 21 MB where the index over today's documents was
+35 MB: the cut text has fewer distinct lexemes than whole paths and URLs. For production **[I from P]**: 2,054 bytes
+today, so about 2.5 KB a list; 5.8 million rows about 15 to 16 GB with row overhead; the index about 2 GB; the primary
+key about 0.3 GB.
+
+*Tests.* `WordRulePostgresTest` holds R17 (two runs of one field; two fields of one passage; the last tag and the
+first word of the text's parts) and R18 (the bound case built from `ProblemPassages`' constants has a highest position
+below 16,383). R16 and R19: `SearchWordsStorageTest` (section 5) compares stored lists with `ch_passage_words` of the
+stored chunk.
+
+## 5. Where the word lists live
+
+**Constraint [P, C].** `ch_search_chunks` carries an HNSW index and a GIN index; an `UPDATE` of a row makes a new row
+version with new entries in every index. So nothing of this campaign updates `ch_search_chunks`.
+
+**Decision.** A table of their own, insert-only, one row a search row:
+
+```sql
+CREATE TABLE ch_search_words(
+  id uuid PRIMARY KEY REFERENCES ch_search_chunks(id) ON DELETE CASCADE,
+  generation uuid NOT NULL, session_id uuid NOT NULL, revision integer NOT NULL, profile text NOT NULL,
+  ordinal integer NOT NULL, words tsvector NOT NULL);
+ALTER TABLE ch_search_words ALTER COLUMN words SET STATISTICS 0;
+-- built by the script or by a small start, not by the migration file:
+CREATE INDEX ch_search_words_fts ON ch_search_words USING gin(words);
+```
+
+`generation`, `session_id`, `revision` and `profile` are the search row's; `ordinal` is the chunk's
+(`ch_chunks.ordinal`, never null; a search row of a release before migration 028 has none). They are repeated so that
+the lexical part reads one narrow row a matching piece and never the search row. No statement of the server changes
+them for a chunk; one down-script does, and R70 closes that.
+
+**R20. Written with the search row, by the database.**
+
+```sql
+CREATE OR REPLACE FUNCTION ch_write_search_words() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO ch_search_words(id,generation,session_id,revision,profile,ordinal,words)
+  SELECT added.id,added.generation,added.session_id,added.revision,added.profile,ch.ordinal,ch_passage_words(ch.value)
+  FROM added JOIN ch_chunks ch ON ch.id=added.id;
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER ch_search_words_written AFTER INSERT ON ch_search_chunks
+  REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION ch_write_search_words();
+```
+
+Every statement that inserts search rows inserts their lists in the same statement, whoever runs it: this release,
+the previous release serving beside the rebuild, a down-script. A row that `ON CONFLICT DO NOTHING` did not insert is
+not in `added` **[O `E/10b-trigger.txt`: 60,720 search rows in two statements, 60,720 lists, none missing]**.
+
+*Rejected:* a second `INSERT` in `PassageStorage.writeSearchRows`, the coordinator's hypothesis. It would hold only
+for the new release. Chunk ids are random, so the rows that the old release writes between the rebuild and the
+upgrade could be found again only by comparing 5.8 million ids at the start. The repository has triggers for
+invariants that must hold across releases **[C migrations 017, 034]**.
+
+**R21. Removed with the search row.** The foreign key removes a list when its search row goes: by every delete of a
+search row, direct or through the foreign keys above it (`ch_chunks`, `ch_generations`). The deletes that exist
+**[C]**: a superseded range (`PassageStorage.retireRangeStep`, `:368`), a retired generation (`retireStep`, `:388`,
+search rows or chunks), an abandoned staged generation (`deleteAbandonedStep`, `:210` and `:215`), a purged session
+(`Auth.scala:526`), a staged generation's chunks written again (`Database.scala:775`), and the down-scripts
+(`down-024-epoch-layout.sql:266`, `down-026-staged-generations.sql:97-107`, `down-028-generation-lineage.sql:170-176`).
+Held rows of earlier origins of a lineage keep their search rows and so their lists; the statements choose the
+published pieces by `GenerationRows.piece`, as the semantic part does (R42).
+
+**R22. No statistics of `words`, no index on `session_id`.** With statistics the planner estimates how many rows a word
+matches and, for a word that most passages hold, reads the whole table and every vector: 282 to 333 ms for 60,720 rows
+where the index needs 7 to 8 ms **[O `E/07-table.txt`, `E/08-plan.txt`]**; at 5.8 million rows that plan is a
+`deadline`. Without statistics it has one fixed estimate and takes the index. An index on `session_id` would offer the
+planner the other bad plan (every list of every session of the corpus); the MCP search's scope does not need it for a
+lexical leg, which starts from the word index.
+
+**R23. Cost of the trigger and of the foreign key.** The trigger computes the list where the search row is inserted:
+the two statements that inserted 60,720 search rows took 28.8 s and 24.3 s with it, 0.8 to 0.95 ms a row **[O
+`E/10b-trigger.txt`]**. The server writes search rows 500 a statement, each statement committed **[F6;
+`Database.scala:132`, `:812-818`]**: such a statement takes about 0.4 to 0.6 s longer, and the search-row phase of a
+root publication of N pieces about N ms longer. The serving previous release pays this from the moment the script has
+run the migration file, before any upgrade. The foreign key at insert: 3.2 s against 2.9 s for 60,720 rows **[O
+`E/07-table.txt`]**. Each insert locks its search row `FOR KEY SHARE`: during the rebuild the 3.9 GB heap of
+`ch_search_chunks` is written once (row headers); no row version and no index entry is made **[I]**.
+
+**R24. The old `document` columns and `ch_search_fts`.** Until U5 they are written and kept as today: the previous
+release and, until U4, the MCP search read them. U5 drops the index `ch_search_fts`, makes `ch_chunks.document` and
+`ch_search_chunks.document` nullable and stops writing them. The columns themselves stay: dropping them frees no space
+without rewriting 47 GB and 128 GB tables (section 13).
+
+**R70. The copied columns stay true.** A statement that changes `generation`, `session_id`, `revision` or `profile` of
+a search row, or `value` or `ordinal` of a chunk that has a search row, would leave a stale list row. Read for such
+statements in the server, `chronicle/scripts` and the migrations **[C]**: there is one,
+`chronicle/scripts/down-028-generation-lineage.sql:153-157` (it relabels the held chunks and search rows to the
+published generation and its revision), and its preflight does not refuse while later objects exist. U2 changes that
+preflight: while `ch_search_words` exists (in the schema the script works in), `down-028` refuses before its first
+change, as its other refusals do (exit 3), and names `chronicle/scripts/down-036-search-words.sql`. That is the order
+the operations text already asks of every rollback (the later migration's down-script first). `ch_revision_info`'s
+`metadata` and `source` are changed by no statement of the server, the scripts or the migrations; suites change them
+(`ArchiveSearchTest.scala:63`, `ArchiveLiteralWitnessTest.scala:95`, `StartTimeDomainCheckTest.scala:66`,
+`PostgresAdapter.scala:119`) and the chunk's `value` (`ArchiveSearchTest.scala:67`): a case that then asks for a word
+of the changed value sets the list in the same statement (section 12, "Fixtures").
+
+*Tests.* `GenerationLineageTest`, the down-028 case (`:226-290`): "specified: down-028 refuses while the word lists
+exist" (exit 3, the script named, nothing changed), then `down-036` and the case as it stands (U2).
+
+*Tests.* `SearchWordsStorageTest` (PostgreSQL):
+- "specified: every search row has its word list, and it is the list of its stored chunk": after a root publication,
+  an incremental publication and a resumed search-row phase, `ch_search_chunks` and `ch_search_words` have the same
+  ids, and each row's columns and `words` equal the search row's, the chunk's ordinal and `ch_passage_words(value)`
+  (R16, R20).
+- "specified: a list goes with its search row": after `retire` of a replaced generation, of a superseded range and of
+  an abandoned staged generation no list is without a search row (R21).
+- "specified: the planner has no statistics of the lists": after `ANALYZE`, `pg_stats` has no row for
+  `ch_search_words.words` (R22). The plan that this setting protects is asserted on the statement that reads the
+  lists, in U3 (`ArchiveWordSearchTest`, section 7).
+- "specified: a search row whose chunk is outside the domain fails its insert": R68.
+
+## 6. The rebuild of existing passages and the upgrade path
+
+Precedent **[C]**: `Database.candidateIndex` and `docs/operations.md`, "Upgrading to the epoch layout": the operator
+builds beside the serving release; a start builds by itself only below a size bound and otherwise refuses with
+`migration-required` and the operator's commands.
+
+**Number.** `main` ends at migration 034; other branches already hold `035_shared_tokens.sql`
+(`agent/chronicle-tokens-on-library` and branches that include it). This document writes 036. If 036 is taken on
+`main` when U2 starts, U2 takes the next free number for the file, the ledger row and both scripts.
+
+**R25. Migration `036_search_words.sql`** holds, each written to run again and to take no lock when its object exists
+(the catalog is asked first, in the schema where the start makes its relations, `current_schema()`, as
+`034_shared_sessions.sql:33` does): the five functions of R10 and R12, the table and its setting of section 5 without
+the GIN index, the function and trigger of R20, the column and trigger of R53. It writes no ledger row and builds no
+index. Its locks: R72.
+
+**R26. The ledger row 36** means: every search row has its list, every head has its metadata lists, and
+`ch_search_words_fts` exists and is valid. It is written by the operator's script after its final check (R35) or by a
+start that did the work itself (R28).
+
+**R27. The start** (`PostgresLifecycle.start`, first phase). The check stands after `034_shared_sessions.sql` and after
+every migration of a lower number that has landed by then: before `002.sql` neither the ledger nor `ch_search_chunks`
+exists **[C `PostgresLifecycle.scala:86`]**. It reads the ledger and counts the tables of the start's schema. In this
+order:
+1. Row 36 present: the index `ch_search_words_fts` must be valid, else `migration-required` with the psql commands of
+   R36 (as `requireCandidateIndex` treats an invalid index). Then the migration file.
+2. Row 36 absent, and `ch_search_chunks` has at most `Database.startupWordRows` = 10,000 rows and `ch_sources` at most
+   `Database.startupWordHeads` = 50,000 (each counted with `LIMIT` bound + 1): the migration file, then R28.
+3. Otherwise `migration-required`: "ch_search_chunks has more than 10000 rows and the word lists of this release are
+   not built; before starting this release run chronicle/scripts/build-036-search-words.sql (docs/operations.md,
+   "Word lists")".
+
+**R28. A small start fills by itself,** in the start's transaction: the lists of the search rows that have none
+(`INSERT … SELECT … WHERE NOT EXISTS`, the expression of R20), the metadata lists of the heads that have none (R54),
+`CREATE INDEX IF NOT EXISTS ch_search_words_fts`, the ledger row. 10,000 lists are about 9 to 12 s at the measured 0.9
+to 1.2 ms a passage **[O `E/10b-trigger.txt`, `E/06-rate.txt`]**, 50,000 heads about 7 s at 0.14 ms **[O
+`E/09-metadata.txt`]**, each one statement under the service's 30 s. A new database and every test database take this
+branch with nothing to fill. Beside a serving process the fill can fail as a batch of the script can (R34: a selected
+search row retired meanwhile, `foreign_key_violation`; a chunk outside the domain, R68). The start then fails as it
+fails on any statement, leaves nothing, and is started again; nothing is repeated inside a start.
+
+**R29. No catch-up.** From the moment the migration file has run (by the script or by a start) every new search row and
+every new head has its lists by trigger, whichever release writes it. So nothing is "published in between": the start
+never compares the two tables of a large archive.
+
+**R30. The previous release beside the new objects** runs unchanged **[C]**: its inserts into `ch_search_chunks` and
+`ch_revision_info` name their columns; its deletes cascade; it reads neither the table nor the column. It can be
+started again after the new release without any script; the lists stay complete (R29).
+
+**The operator's script** `chronicle/scripts/build-036-search-words.sql` (psql, autocommit, as the tables' owner (R71),
+with `statement_timeout=0`; pure SQL and PL/pgSQL):
+
+**R31.** It can run beside the serving release and be interrupted and run again at any point. It only inserts into
+`ch_search_words`, updates the `words` of head rows of `ch_revision_info` that have none, and creates objects. What
+the serving release does meanwhile stops it in no case but the ones it names: a retirement is met by R34's
+repetition, a lock by R72, a chunk outside the domain by R34's report.
+
+**R32. Steps.** (1) Preflight, read-only, before any object: the role (R71), server version 18, `unicode_version()`
+16.0, counts of search rows, lists and heads, the probe. (2) `\ir ../migrations/036_search_words.sql` under
+`lock_timeout` 5 s: the same file the start
+runs, so there is one definition of every object. (3) The lists, in batches. (4) The heads' metadata lists (R54).
+(5) The index. (6) The final check and the ledger row.
+
+**R33. The probe decides.** The script holds the digest of R14 as a constant and stops before step 2 when the database
+gives another one, printing both: the database's parser or tables differ from the tested ones, and the lists would
+not be what the tests hold. What then: section 13.
+
+**R34. Batches.** A `DO` block that commits after each batch: the next 2,000 search rows by `id` after the last one
+(`WHERE s.id > last AND s.id < until AND NOT EXISTS(list) ORDER BY s.id LIMIT 2000`), inserted with the expression of
+R20 and `ON CONFLICT DO NOTHING`. `-v from=… -v until=…` confine a run to a range of ids, so that several sessions
+can share the work; without them it is all ids. A run that starts again skips what exists.
+
+*A batch beside a retirement.* The batch chooses search row X by its snapshot; the serving release deletes X
+(`PassageStorage.scala:368`, `:388`) and commits before the batch's statement ends; the foreign key's check then finds
+no X and fails the statement **[O `E/15-race.txt`, first part]**. A batch that fails `foreign_key_violation` is run
+again, at most 5 times in a row (a named constant of the script); its next snapshot no longer holds X **[O the same
+file, second part: one repetition, 299 search rows, 299 lists]**. After the fifth failure the script stops with the
+error. The batch takes no row lock of its own: the foreign key's check locks each search row it found until the batch
+commits, so a retirement that comes after the check waits for that commit and then removes the row and its list **[O
+third part]**. *Rejected:* `FOR KEY SHARE OF s` in the batch's select; it makes the service's retirement wait for the
+whole batch and can deadlock with a retirement statement that has deleted some rows of the batch and waits for others.
+
+*A batch with a chunk outside the domain (R68).* When a batch fails for any other reason, the script prints the ids,
+and only the ids, of the search rows of that batch whose chunk is outside the domain (`text` or `summary` is missing or no
+string, or `tags` is present and no array: outside R68's domain; a chunk without `tags` is inside it), then the error, and stops. Every earlier batch is committed; no
+ledger row is written **[O `E/16-domain.txt`, last part: 20 lists committed, the one id named, no ledger row]**. What
+is done with such rows is the owner's decision (section 13).
+
+**R35. The end.** `CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_search_words_fts …`; then the check: no search row
+without a list, no head without metadata lists, the index valid. Only then `INSERT INTO ch_schema_migrations
+VALUES(36) ON CONFLICT DO NOTHING`. A failed check prints the three counts and writes nothing.
+
+**R36. An interrupted index build** leaves an invalid index: `DROP INDEX CONCURRENTLY ch_search_words_fts;` and the
+script again. The start names these commands (R27).
+
+**R37. One expression.** The script and the start run the same migration file, and the script's batches and the start's
+fill call `ch_passage_words` and `ch_metadata_words`: there is no second expression to hold equal. The test compares
+the outcomes.
+
+**R38. Back-out.** Starting the previous release needs nothing (R30). `chronicle/scripts/down-036-search-words.sql`
+(read-only preflight with the role check of R71, then `mode=apply` with the confirmation it names, as the other
+down-scripts) removes the objects when they are no longer wanted: the two triggers, the table, the column
+`ch_revision_info.words`, the seven
+functions, ledger row 36. `down-036` prints `DOWN036.plan` and `DOWN036.result|…` and takes the variables of the other
+down-scripts. After U5 see R24.
+
+**R39. Estimate for production [I from P and O].** Lists: 5.8 million passages at 0.9 to 1.2 ms each is 1.4 to 1.9
+hours of one session's CPU on this (loaded) host; several sessions over ranges of ids divide it while cores are free.
+Reading 5.8 million chunk values out of the 128 GB `ch_chunks` in id order is random reading; its time on production
+was not measured. Index: 33 to 41 µs a row here, so 3 to 4 minutes serial. Disk: about 18 GB (R19), and write-ahead
+log of the same order while it runs. Metadata lists: 12,094 heads, about 2 s, 9 MB.
+
+**R71. The script runs as the tables' owner, and checks it.** Before any object the preflight compares `current_user`
+with the owner of `ch_search_chunks` and of `ch_revision_info` (`pg_class.relowner`). When it is another role the
+script stops, prints both names and how to become the owner: `psql -X -v ON_ERROR_STOP=1 -c 'SET ROLE <owner>' -f
+chronicle/scripts/build-036-search-words.sql` in the admin session, or a session of that role. On production the
+tables are owned by `chronicle` and the operator's admin session is `postgres`, a superuser **[F2]**. Without the
+check the superuser would own `ch_search_words` and the functions: the trigger then runs the service's insert into a
+table that the service's role may not write, so every publication of the serving release fails ("permission denied for
+table ch_search_words"), and the next start's `CREATE OR REPLACE FUNCTION` fails ("must be owner of function") **[O
+`E/18-owner.txt`]**. The operations text says the same.
+
+**R72. The locks of the migration file beside a serving release.** The script runs the file under `lock_timeout` 5 s.
+
+| Statement | Lock | It waits for | While it waits, at most 5 s |
+|---|---|---|---|
+| `ALTER TABLE ch_revision_info ADD COLUMN words tsvector[]` | `ACCESS EXCLUSIVE` on `ch_revision_info` | every open transaction that has read or written the table | every statement of the service that needs the table queues behind it: every archive read and session read, every ingest |
+| `CREATE TRIGGER ch_revision_words_written` | `SHARE ROW EXCLUSIVE` on `ch_revision_info` | open transactions that wrote the table (ingests) | new writes of the table queue; reads go on |
+| `CREATE TABLE ch_search_words … REFERENCES ch_search_chunks` | `SHARE ROW EXCLUSIVE` on `ch_search_chunks` | open transactions that inserted or deleted search rows (the search-row writers, retirements) | new inserts and deletes of search rows queue; searches go on |
+| `CREATE TRIGGER ch_search_words_written` | the same | the same | the same |
+| the seven functions, the setting of the new table | no lock on a table of the service | | |
+
+`SHARE ROW EXCLUSIVE` also waits for a `VACUUM`, an `ANALYZE` or an index build on the table; the outcome is the same, a
+timeout, and the file is run again. (An automatic vacuum that blocks the statement is cancelled by PostgreSQL after
+`deadlock_timeout`, unless it prevents wraparound **[I, not run]**.)
+
+The lock modes were read from `pg_locks` on tables of the same shape **[O `E/17-locks.txt`]**. Once granted, each
+statement is a change of the catalog (a nullable column without a default, a trigger, an empty table: no scan and no
+rewrite **I**) and, in autocommit, releases its lock at once. A statement that waited longer than `lock_timeout` fails
+("canceling statement due to lock timeout") and has changed nothing; a reader that asked while it waited was answered
+when it gave up **[O the same file]**. So a statement of the service waits at most 5 s longer than it would have; the
+service's own lock timeout is 35 s and its statement deadline 30 s, so only a statement that needed more than 25 s by
+itself can fail from it **[I]**. The script stops at the statement that timed out; the file is run again, and its
+guards pass over what exists.
+
+A start that runs the file itself (R27 (2): a database on which the script has not run) holds the same locks until its
+transaction commits. As for migrations 033 and 034 that first application is an offline step: the previous release
+does not serve beside it. On a database on which the script has run, a start's guards find every object and take
+no lock.
+
+*Tests.* `SearchWordsMigrationTest` (PostgreSQL, databases of its own through `OwnedDatabase`, the script run by
+`psql` as `SharedSessionsMigrationTest` and `EpochDownScriptTest` run theirs):
+- "specified: the script builds what a start builds": the same archive (published sessions, a lineage with held rows,
+  an unpublished head) once started by this release below the bounds and once given the script before the start; both
+  have the same lists, metadata lists, objects (`pg_get_functiondef`, columns, triggers, index) and ledger (R25 to
+  R28, R32, R37).
+- "specified: the script can be interrupted and run again, and beside inserts": a run confined to half the ids, search
+  rows published in between, the script again; every search row has its list; row 36 only after the last run (R29,
+  R31, R34, R35).
+- "specified: a retirement while a batch runs does not stop the script": a second connection deletes a search row
+  that the running batch has selected and commits before the batch's statement ends (the case holds the batch open
+  as `E/15-race.sh` does, or by a lock it releases); the script ends with every search row listed, no list without
+  its search row, and row 36 (R31, R34).
+- "specified: a chunk outside the domain stops the script with its id": one search row whose chunk value is `{}`
+  (planted with the trigger disabled); the script exits with an error, its output names that id and no other, the
+  batches before it are committed, row 36 is absent (R34, R68).
+- "specified: the script refuses another role than the tables' owner": a second role of the cluster owns the tables
+  of a database of the case's own; run as the fixture's superuser the script stops before any object
+  (`ch_search_words` does not exist afterwards) and names the owner; run with `SET ROLE` it builds (R71).
+- "specified: a lock that is not granted in time leaves nothing": a transaction of the case holds `ch_revision_info`;
+  the script (its `lock_timeout` given as a short value through a psql variable, the default asserted separately)
+  stops with the timeout, the column does not exist; after the transaction ends the script again builds (R72).
+- "specified: a large archive refuses the start until the lists are built": the bounds injected as constructor
+  parameters (as `startupCandidateIndexBytes` is), `migration-required` with the script's name; after the script the
+  start succeeds. `TimingDefaultsTest`'s way of asserting a production default is used for the two bounds (R27).
+- "specified: an invalid word index refuses the start": R27 (1), R36.
+- "specified: the previous release's statements keep the lists complete": the statements of `writeSearchRows`,
+  `retireRangeStep` and `ArchiveProjection.info` as the release before this campaign has them (their SQL repeated in
+  the test) against a migrated database (R30).
+- "specified: the down-script leaves the schema as it was before migration 036": R38.
+`NativeResourcesTest` and `META-INF/native-image/chronicle/native-image.properties` take the new migration file as they
+took 034.
+
+## 7. The archive statement
+
+`PostgresArchiveIndex.compile`, used by `browse` and `sourceSearch` **[C `ArchiveIndex.scala:313-388`]**.
+
+**R40. Modes.** `mode:lexical`: unchanged, statement and result (the `g`, `e` and `l` parts, the fragment tables, the
+literal positions). `mode:semantic`: unchanged. Hybrid (the default): the semantic part unchanged; the lexical part is
+R41 to R45 and names neither `ch_archive_fragments` nor `ch_epoch_fragments`.
+
+**R41. The query of an operand.** With `W = WordRule.words(operand).mkString(" ")` and `P =
+WordRule.parts(operand).mkString(" ")`, bound as text:
+- no word: no lexical part (R9);
+- `P == W`: `Q = phraseto_tsquery('english', W)`;
+- else `Q = CASE WHEN numnode(phraseto_tsquery('english', P)) = numnode(phraseto_tsquery('simple', P)) THEN
+  phraseto_tsquery('english', W) || phraseto_tsquery('english', P) ELSE phraseto_tsquery('english', W) END` (R8). Both
+  sides of the comparison pass the same parser, and `simple` drops nothing: the counts are equal exactly when
+  `english` dropped no part. No count of words enters it, so a word that the parser splits (R13) does not disturb
+  it: for `archive index 5e907de146` both are 7, for `to string` 1 and 3, for `get by id` 3 and 5 **[F5; O
+  `E/13-float-words.txt`, part 3]**.
+
+**R42. The pieces part,** for text operand `i` that has a word, with the corpus as today plus the head's metadata
+lists (`i.words AS metadata_words`; only in such a statement, R69):
+
+```sql
+w<i> AS MATERIALIZED(SELECT w.session_id, min(w.ordinal) AS ordinal
+  FROM ch_search_words w JOIN corpus c ON c.id=w.session_id
+  WHERE w.words @@ <Q> AND c.indexing_allowed
+    AND <GenerationRows.piece("c.published","c.lineage","c.lineage_version","w")>
+  GROUP BY w.session_id)
+```
+
+*Which pieces count:* those of the published generation of a session of the corpus whose owner's indexing is on: the
+predicate `published` of the semantic part **[C `ArchiveIndex.scala:299`]** with the list row in the search row's
+place. A staged generation, a replaced one and a superseded range are not counted, also while their rows wait for
+retirement.
+
+*Profile:* none is asked. A list needs no vector; the requirement of a compatible embedding space stays where it is,
+on the read as a whole (`IndexProfiles.semantic`) and on the semantic part.
+
+*The required field conjuncts* (`candidateFilter`) are not applied inside this part: they bound a window, and the
+lexical part has none; the expression applies every field afterwards, as it does to today's lexical part.
+
+**R43. The metadata part:** `v<i> AS MATERIALIZED(SELECT c.id FROM corpus c WHERE c.indexing_allowed AND EXISTS(SELECT 1
+FROM unnest(c.metadata_words) value(list) WHERE value.list @@ <Q>))` (section 8).
+
+**R44. Membership** of operand `i` in hybrid: `EXISTS(w<i>) OR EXISTS(v<i>) OR EXISTS(a<i>)`. `NOT` excludes what the
+operand selected, as today.
+
+**R45. `matchedView`** of a row that a text operand that is not negated selected: the published view when a piece
+selected it (`w<i>` or `a<i>`); else the head's view (a metadata value in hybrid; in `mode:lexical` the literal match,
+as today). The evidence of a hybrid row lives in the published view.
+
+**R46. The total and its scope** keep their meaning: `total` counts every row the expression selects;
+`textScope` is `BoundedCandidateSets` with `annChunkLimitPerOperand` in hybrid and semantic, `ExactLexical` in
+`mode:lexical` and without a text operand. The word part is complete: no window, no limit.
+
+**R47. Order under relevance.** As today: each text operand that is not negated adds 1/61 when the lexical part
+selected the row (`w<i>` or `v<i>`; in `mode:lexical` `l<i>`) and 1/(60+rank) for the semantic part; then last
+timestamp, then id.
+
+**R48. The ranking gets a name.** `PostgresArchiveIndex.ranking = ArchiveRanking.named("postgres-words-1", <the
+present score form>)`. A score now says something else than under the release before, so its relevance cursors
+(version 3, no name) are refused `invalid` once after the upgrade, in every mode, `mode:lexical` included: the check
+stands on the order of the page, not on its mode **[C `ArchiveIndex.scala:163-165`]**, and R40's "unchanged" speaks of a
+request's statement and result, not of a cursor that the release before issued. Column-ordered cursors are not
+affected. `ArchiveRanking.unnamed` stays: `ArchiveIndexContract` forges a foreign cursor with it **[C
+`ArchiveIndexContract.scala:547`]**.
+
+**R49. One state, authorization, deadline, budget:** unchanged. The parts are CTEs of the page statement and read its
+snapshot; they join the corpus, which holds only what the reader may read.
+
+**R50. The cost, stated honestly.** The lexical part of one operand reads the index entries of the operand's lexemes
+and one row of `ch_search_words` for each piece that holds all of them; for a phrase (an operand of several words,
+or one with parts) it also reads the list of each such piece to check adjacency. It is not bounded by a constant: it
+grows with the number of those pieces, up to every published piece.
+- **[P]** With the present index and wider rows: 395,612 pieces in 553 ms (1.4 µs a piece); a phrase rechecked 30,983
+  rows in 428 ms (14 µs a row).
+- **[O]** Here: 47,138 rows in 7 to 8 ms; phrases 5 to 8 µs a rechecked row (`E/08-plan.txt`, `E/07-table.txt`).
+- **[I]** A word in every one of 5.8 million pieces is then about 8 s, and a phrase whose words all stand in two
+  million pieces about 28 s: such a search can fail `deadline`. It fails; it is not cut and not replaced.
+- The metadata part reads the lists of every head of the corpus: 18 ms for 12,000 heads **[O `E/09-metadata.txt`]**.
+- Not in the default statement any more: the candidate fragments of the whole archive (0.4 to 9.9 s an operand **[P]**).
+
+**R51. Indexing off, unpublished, newer than published.** A session whose owner's indexing is off is selected by no text
+part, as today. A session without a published generation is found in hybrid only by its metadata values and by
+fields; text newer than the publication only after it is published. `mode:lexical` finds both. This is the stated
+change of membership **[P: of 150 sampled lost conversations a word, 0 to 24 have the word in no published piece]**.
+
+**R52. `ArchiveSearchPolicy.configureLexical`** is called as today (hybrid and lexical): at least 16 MB a plan node
+keeps
+the bitmap of a frequent word exact.
+
+**R69. Statements without a hybrid text operand keep their text.** The corpus is one text for every statement today
+**[C `ArchiveIndex.scala:292`]**. It carries `i.words AS metadata_words` only when the statement has a text operand in
+hybrid mode that has a word. Every other statement reads neither the metadata lists nor `ch_search_words` and has the
+text it has without this campaign: the list page of the Archive view (no text operand; every open tab polls it), a
+statement of fields only, `mode:lexical`, `mode:semantic`, and the count of the visible pieces (`visibleCount`). A
+hybrid statement whose text operands have no word reads neither list as well, but its text changes: such an operand
+has no lexical part at all (R9, R41, O5 (a)), so the statement names no fragment table either (R40).
+
+*Tests.*
+- `ArchiveWordSearchTest` (PostgreSQL): R7's table and R8's examples through `browse` in hybrid mode with a vector that
+  selects nothing else (the corpus holds more than `candidatesPerLeg` pieces nearer to the operand's vector than the
+  session under test; `SemanticLegBudgetTest` and `IndexedSearchTest` show how such a corpus is arranged; where a
+  case needs no membership, the word part is observed by its evidence and by its 1/61 in the score) (R41 to R44);
+  a staged, a replaced and a superseded piece are not found, a held piece of an earlier origin is (R42); an
+  unpublished head is found by a word of its title and not by a word of its text, and by both in `mode:lexical` (R43,
+  R51); `matchedView` of each (R45); an operand without a word (R9, R41).
+- `ArchiveWordSearchTest`, "specified: the hybrid statement reads no fragment table": the text of
+  `PostgresArchiveIndex.statement` for hybrid names no `ch_archive_fragments` and no `ch_epoch_fragments` (R40).
+- `ArchiveWordSearchTest`, "specified: a statement without a hybrid word operand reads no word list": the texts of
+  `PostgresArchiveIndex.statement` for the empty expression, for fields only, for `mode:lexical` and `mode:semantic`
+  with a text operand, and for a hybrid operand without a word name neither `ch_search_words` nor `metadata_words`
+  nor `i.words`; the text for a hybrid operand with a word names all of them (R69).
+- `ArchiveWordSearchTest`, the guard: `ArchiveIndex 5e907de146` is found by its parts in `PostgresArchiveIndex
+  5e907de146`; `toString` does not find `to string` and finds `toString`; `fromJson` does not find `from_json`, and
+  `from_json` finds `fromJson` (R8, R41, O1).
+- `ArchiveWordSearchTest`, "regression: a word in every passage is read through the index": 5,000 synthetic search
+  rows inserted by SQL; `EXPLAIN` of the hybrid page statement for a word that every one holds shows `Bitmap Index
+  Scan on ch_search_words_fts` and no `Seq Scan on ch_search_words`; the lexical part of the same statement over a
+  copy of the table that has statistics shows the `Seq Scan` (the reproduction: `E/07-table.txt`; the unit sets the
+  row count where the copy shows it) (R22, R42).
+- `ArchiveRelevanceTest`: the present cases with the lexical term coming from words and metadata (R47);
+  `ArchiveIndexContract`, "a relevance cursor names its rule": the PostgreSQL rule's name and the refusal of the
+  unnamed cursor (R48).
+- `ArchiveIndexContract` (both stores), changed cases: section 10.
+
+## 8. Metadata values
+
+**Decision.** `ch_revision_info` gets a nullable column `words tsvector[]`: one list (R12) for each value of
+`ArchiveProjection.metadataValues`, no index. The archive statement evaluates it for the heads of the corpus (R43).
+
+*Why an array:* a phrase must not run from one value into the next, and up to 42 values with gaps of 1,024 do not fit
+the positions of one vector. *Why stored:* computed at the read it costs 260 ms an operand for 12,000 heads, stored
+18 ms; 747 bytes a head **[O `E/09-metadata.txt`]**.
+
+**R53. Written at ingest, by the database:**
+
+```sql
+CREATE OR REPLACE FUNCTION ch_write_revision_words() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.words := ch_metadata_words(NEW.metadata, NEW.source);
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER ch_revision_words_written BEFORE INSERT ON ch_revision_info
+  FOR EACH ROW EXECUTE FUNCTION ch_write_revision_words();
+```
+
+So every revision stored after the migration file ran has its lists, whichever release stored it (R29, R30). The
+domain of the function, and what happens outside it: R68.
+
+**R54. Rebuilt once, for heads only:** `UPDATE ch_revision_info i SET words = ch_metadata_words(i.metadata, i.source)
+FROM ch_sources s WHERE i.session_id=s.id AND i.revision=s.revision AND i.words IS NULL` (script step 4; a small start,
+R28). A head only ever moves to a newer row, which the trigger filled, so after this statement every head has its
+lists for good. Older revisions keep `NULL`: nothing reads them.
+
+**R55.** A source's generated tags are not metadata values; they are in the lists of its pieces (R16). The tags of the
+metadata are values.
+
+**R56.** A head whose `words` is `NULL` is selected by no metadata part. After a start none exists (R26, R54):
+`SearchWordsMigrationTest` asserts it for both ways of building.
+
+*Tests.* `WordRulePostgresTest` (R15); `SearchWordsStorageTest`, "specified: every stored revision has its metadata
+lists" (an ingest of each layout: epoch, legacy, backfill) (R53); `ArchiveWordSearchTest` (R43: title, project, branch,
+a tag; a phrase inside one value is found and across two values is not).
+
+## 9. Evidence for a word match
+
+`ArchiveSearchWitnesses.read`, `Search.tsx` **[C]**. Under O2 (a) the API model is unchanged.
+
+**R57. What the page statement keeps.** For each row of the page and each text operand that is not negated, in the
+operands' order: the lowest ordinal of a matching piece (`w<i>.ordinal`, R42). At most
+`ArchiveSearchPolicy.maximumMatches` of them are read.
+
+**R58. The piece** is read through the row's published view by its ordinal (`GenerationRows.chunks(generation, ordinal,
+1)`), charged and validated as a semantic witness is (same session, one span, the view's generation).
+
+**R59. The place.** `WordRule.place(text: String, operand: String): Option[TextFold.Occurrence]`, pure. A *place* of a
+list of words is where they stand as adjacent `words(text)` or adjacent `parts(text)`, compared as folded words
+without stemming; its span runs from the first byte of the code point whose fold holds the first character of the
+first word to the last byte of the code point whose fold holds the last character of the last word, in UTF-8 bytes of
+`text`. The result is the place of `words(operand)` that starts first, of those the longest; only when
+`words(operand)` stand nowhere, the place of `parts(operand)` chosen the same way. So for typed `toString`, whose
+parts R8 does not ask, a `toString` in the text is marked and an earlier `to string` is not. (Left: a piece that
+matched by stem or in its summary, and whose text holds `to string` and no `toString`, gets that place; the pure
+function does not know the store's stop words.) An operand without a word has no place (R9); an unpaired surrogate,
+which no store holds, counts three bytes, as in `TextFold.occurrence`. The evidence is
+`ArchiveSourceMatch(published view, span, Literal, operand, None)` with
+- the place in the piece's text, moved by the piece's span start (a piece's text is the bytes of its span **[C
+  `ProblemPassages.scala:63`]**; a text whose byte length is not the span's fails the read `projection`), or
+- the piece's whole span when there is no such place: the match was by stem (`gateways` for `gateway`), or in the
+  summary or tags.
+
+**R60. Order and number.** The word places first, by operand; then the semantic pieces as today, a piece already shown
+as a word place left out; at most `maximumMatches` in all. A row selected only by a metadata value has no evidence,
+as a head that holds an operand only in its metadata has none today. In `mode:lexical` and `mode:semantic` the
+evidence is today's.
+
+**R61. Web.** `Search.tsx`'s hint of a hit of kind `Literal` reads "Text match for <operand>" (section 10). The link of
+a hit lands on the span, as today.
+
+*Tests.* `WordRuleTest`: `place` on fixed values (the typed forms of R7 in a path, a camel-case name and a sentence;
+U+0130; a capital sigma; a stem-only match gives none; `toString` in `to string … toString` gives the second, and in
+`to string` alone the first). `ArchiveSearchTest` and `ArchiveLiteralWitnessTest`: hybrid
+evidence of a word in a piece's text (the exact bytes), by stem (the piece), in a summary only (the piece), with a
+semantic piece (order, no piece twice), metadata only (none); budget charges as for a semantic witness (R57 to R60).
+`ArchiveIndexContract`: section 10.
+
+## 10. The contract texts that change
+
+Paragraphs are named by their first words: other branches edit the same files and line numbers move.
+
+**`chronicle/CONTRACT.md`**
+
+1. "Archive is all authorized live raw HEADs …": the sentence "Text membership is exact normalized HEAD literal
+   matching in Lexical, bounded published ANN membership in Semantic, and the UNBOUNDED exact lexical union with
+   bounded ANN in Hybrid." becomes:
+   > Text membership is exact normalized HEAD literal matching in Lexical and bounded published ANN membership in
+   > Semantic. In Hybrid it is that ANN membership or a word match: a piece of the published generation, or a metadata
+   > value of the HEAD, holds the operand's words as a phrase under the store's word rule. The word match has no
+   > candidate bound. On PostgreSQL the rule cuts at every character that is not a letter or a digit, also at a change
+   > of case while keeping the compound, and stems with the `english` configuration (`WordRule`,
+   > `docs/drafts/20261204-2000-chronicle-word-search-spec.md`). A HEAD that is not published, and text newer than its
+   > publication, match in Hybrid only by metadata; Lexical finds them.
+2. "Boolean membership, HEAD substring fragments, …": "For every distinct positive text operand, Lexical/Hybrid literal
+   membership contributes `1/61`." becomes "… Lexical literal membership and Hybrid word membership contribute `1/61`."
+   The last sentence, "Literal HEAD membership stays unbounded, including stale or unindexed heads beyond the ANN chunk
+   limit.", becomes "Lexical literal membership stays unbounded, including stale or unindexed heads; Hybrid word
+   membership is unbounded over published pieces and HEAD metadata."
+3. "Literal evidence is binary …": the last sentence becomes "Dashboard Lexical substring retrieval remains distinct
+   from MCP's published-passage websearch/RRF algorithm; Dashboard Hybrid and MCP read the same word lists."
+   The clause after the semicolon holds only when U4 is on `main` too: U3 writes the sentence without it (section 12).
+4. "Each `ArchiveSourceMatch{view,span,kind,operand,summary}` …": "Literal evidence selects actual HEAD messages using
+   PostgreSQL whole-field `lower`/`strpos`, never metadata fragments or a fabricated first chunk." becomes "In
+   Lexical, literal evidence selects actual HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never metadata
+   fragments or a fabricated first chunk." After "… fails rather than returning an unrelated preview." add: "In
+   Hybrid, `Literal` evidence is a word match: the published view and the bytes where the
+   operand's words stand in the lowest matching piece's text as typed, else that piece's whole span (a match by stem,
+   or in the piece's summary or tags)."
+5. "Semantic evidence comes only from …": "when both kinds exist, one literal span and one semantic span; otherwise up
+   to two literals, or the first real spans from at most two selected candidate chunks" becomes "word or literal
+   places first (in Hybrid one a positive operand, in the operands' order), then semantic chunks not already shown, two
+   in all".
+6. "`ArchiveSearchPolicy` bounds page size …": "to reduce lossy trigram bitmap rechecks" becomes "to reduce lossy
+   bitmap rechecks".
+7. (U4) The line "`SearchResult{hits,total,countScope:…` … Lexical search uses an indexable `document @@
+   websearch_to_tsquery` GIN predicate" becomes "… an indexable `words @@ websearch_to_tsquery` GIN predicate over the
+   pieces' word lists; each typed term and phrase is cut into words first (`gateway_deploy.py` is the phrase `gateway
+   deploy py`)"; and "MCP `search_sessions` retains its existing structured filters and PostgreSQL websearch query
+   contract" gets ", applied to the word-cut terms".
+8. (U4) "Exact ties (equal cover density, …": "A candidate receives lexical RRF credit only when its document satisfies
+   the full `@@ websearch_to_tsquery('english', query)` predicate" becomes "… only when its word list satisfies the
+   full `@@ websearch_to_tsquery('english', …)` predicate of the word-cut query".
+
+**`chronicle/web/README.md`** (U3), "The small Search syntax popover explains …": "Hybrid's unbounded exact lexical
+union" becomes "Hybrid's whole-word matching in published passages and metadata".
+
+**`chronicle/README.md`** (U4): in "Current semantic/hybrid queries require …", after "Current lexical queries use the
+GIN `@@` predicate and report exact matching-session totals." add: "They read the pieces' word lists (text, summary and
+tags cut at every character that is not a letter or a digit and at changes of case, stemmed); a typed term is cut the
+same way, without the case cut." The README says nothing of archive text operands today and gets nothing for them.
+
+**`ArchiveIndex` trait documentation** (`ArchiveIndex.scala`), "The expression": "in `Hybrid` both." becomes:
+> in `Hybrid` the sessions of that window and the sessions that the operand's words select: those with a piece of the
+> published generation, or with a metadata value of the head, that matches the operand in the backend's language of
+> words (which words a text has and how they are compared is the backend's, owner decisions Q254 and Q70; the cut
+> `WordRule` is there for every backend), among the universe's sessions whose owner's indexing is on. This part has
+> no window: it is complete.
+
+"`matchedView`": becomes "of a row: the published view when a text operand that is not negated selected it through a
+piece (its words in `Hybrid`, its window); else the head's view when one selected it literally (`Lexical`) or by a
+metadata value (`Hybrid`); none when none did." In "Literal evidence (not in `Semantic` mode)": "(`Lexical` mode)", and
+a new item: "''Word'' evidence (`Hybrid` mode): for each text operand that is not negated, in their order, the piece
+of the lowest ordinal that matches it: the published view and the bytes where the operand stands in the piece's text
+([[WordRule.place]]), else the piece's span; its kind is `Literal`." "When both kinds exist, …" becomes "Word or
+literal places first, then semantic pieces not already shown, up to the bound."
+`PostgresArchiveIndex.ranking`'s comment names the rule and says "a literal match (`Lexical`) or a word match
+(`Hybrid`)".
+
+**`ArchiveIndexContract`** (both stores). A hybrid case asserts only what holds under any store's word rule: operands
+are single words in small letters that no stemmer changes and no stop list holds, stored between spaces.
+- The case that ends with `hybrid.matchedView` (`ArchiveIndexContract.scala:231-234`): the hybrid search for the word of
+  the unpublished head revision selects the row through its window, so `matchedView` is the published view and the
+  message read through it is the published one; a new line asserts the head's view for `mode:lexical successor`.
+- The loops over `List("lexical","semantic","hybrid")` (`:242`, `:523`) and the indexing case (`:570`) keep their
+  assertions where the hybrid row is published; where a loop relies on hybrid finding text of a head that is not
+  published, the hybrid leg expects what R51 says.
+- New cases: "specified: hybrid finds a word of a published piece and of a head's metadata, and not a part of a word";
+  "specified: hybrid does not find text that is not published; lexical does"; "specified: hybrid evidence of a word is
+  a place in a published piece".
+`MemorySearch` (the in-memory store) gets the hybrid word part in its own language of words, over the published
+pieces' documents and the head's metadata values, and says so under "What a backend defines".
+
+**Web UI.**
+
+| Place | Today | New |
+|---|---|---|
+| `ExpressionEditor.tsx:30` | "… Semantic uses bounded published-chunk candidates; Hybrid also includes exact lexical HEAD matches." | "… Semantic uses bounded published-chunk candidates; Hybrid also matches whole words, stemmed, in published passages and in metadata such as title, project and branch: a word inside a path, a file name or a camel-case name counts, a part of a word does not." |
+| `Search.tsx:124` | "Up to N published chunks per text operand, not a row cap. Hybrid also includes exact lexical HEAD matches. " | "Up to N published chunks per text operand, not a row cap. Hybrid also includes whole-word matches in published passages and metadata. " |
+| `Search.tsx:91` | chip "exact text only · not indexed", hint "Not indexed yet: matched by exact text only" | chip "not indexed", hint "Not indexed yet: found by its metadata, or by exact text with mode:lexical" |
+| `Search.tsx:44` | "Literal match for …" | "Text match for …" |
+| `Search.tsx:182` | "Plain words find passages by meaning and by exact text." | "Plain words find passages by meaning and by whole words." |
+| `Archive.tsx:183` | "… Its total is exact under those bounded candidate sets." | "… Its total is exact under those bounded candidate sets. Text also matches whole words in published passages and metadata." |
+
+`web/tests-browser/search-serp.mjs:197` asserts the second string and changes with it.
+
+**For the ClickHouse campaign** (its files are not edited; this is a report to it). Under the new wording its
+`ArchiveIndex` adapter implements for hybrid: the window as designed; the word part over the pieces by its own
+`words-v1` (the text index over `words` that its design 5.3 already has for `SearchIndex`), and over the head's
+metadata values by the same rule (their words computed in the adapter or stored); `mode:lexical` stays the port's
+literal rule. So its question Q-C8 (the literal scan at an archive's size) no longer concerns the default mode, only
+`mode:lexical` and Find. Whether Q254 covers this is O3: as worded it does ("ranking and the lexical query language
+are backend-defined"), but it was decided for `SearchIndex` while the archive's operands were port-fixed; the
+coordinator decided O3 (a), and the owner keeps it (Q75). Two differences of the stores to tell that campaign:
+PostgreSQL stems and cuts at case, `words-v1` does
+neither; `WordRule`'s word class differs from `words-v1`'s in 2,410 scalar values (section 2). No contradiction with
+that campaign's decisions was found.
+
+## 11. The MCP search
+
+`PostgresSearch.statement` **[C `Search.scala:316-345`]**: `websearch_to_tsquery('english', ?)` over
+`ch_search_chunks.document`, and the shared `CandidateSql.rerankCtes`, which names a column `document` and binds the
+query text to `websearch_to_tsquery('english', ?)` twice.
+
+**Decision.** A later unit than the archive default (U4, parallel to U3). Until it lands, the MCP search reads
+`document` and `ch_search_fts` by today's rule while the web default reads the lists; both are written. From U4 on it
+reads `ch_search_words`: the list as the candidates' `document`, the rewritten query text wherever the query text is
+bound. `shared/` is not changed.
+
+**R62. The rewrite,** `WordRule.websearch(text: String): String`, pure. The text is read left to right as items: a
+quoted phrase (from a `"` to the next `"` or the end), or a run of characters that are neither whitespace nor `"`.
+- A run that is `or` in any ASCII case is emitted as `or`.
+- Of any other run the leading `-` characters are emitted as they are; then, when something follows them, `"`, the
+  `words` of the rest joined by single spaces, `"`.
+- A phrase is emitted as `"`, its `words` joined by single spaces, `"`.
+- The items are joined by single spaces.
+- *Whitespace* in this requirement is exactly six characters, U+0009 to U+000D and U+0020: the ones that separate
+  items in PostgreSQL's parser. Every other character, a no-break or an ideographic space included, belongs to its run
+  or its phrase and is cut by `words`, as PostgreSQL reads such a run as one item today **[O
+  `…/out/76-websearch-spaces.txt`, `77-websearch-ascii-spaces.txt`, `79-websearch-more.txt`: the six and 23 other space
+  and control characters, on production's server, own strings; that no further character separates is inferred, I]**.
+
+So `gateway_deploy.py` becomes `"gateway deploy py"`, `-flake.lock terraform` becomes `-"flake lock" "terraform"`,
+`statement_timeout OR lock_timeout` becomes `"statement timeout" or "lock timeout"`, and an item without a word
+becomes `""`, which PostgreSQL drops as it drops a stop word; a run of dashes alone has nothing after its dashes and
+stays as it is (`-`, `--`). No case cut on this side (O4).
+
+**R63. The syntax survives where there is nothing to cut.** For a text made of words of small ASCII letters and
+digits, `or`, dashes, quotes and spaces in any arrangement *in which no dash stands directly after a letter or a
+digit*, `websearch_to_tsquery('english', websearch(text))` equals `websearch_to_tsquery('english', text)`.
+*Observed:* 0 of the 138,868 generated texts of that kind differ (5,822 with OR, 25,070 with NOT, 3,679 with a
+phrase; `E/11-rewrite.txt`, second table). A dash directly after a letter or a digit is a hyphen inside a term, and
+there the rewrite changes the query on purpose: the hyphen is a separator, as on the stored side, so `a-x1` becomes
+`"a x1"`; of all 200,024 generated texts, 23,685 hold such a hyphen and differ (the same file, first table).
+Precedence on PostgreSQL 18 **[O `E/05-websearch.txt`]**: AND binds tighter than `or` (`a1 b1 or
+c1 d1` is `a1 & b1 | c1 & d1`); a leading `-` negates the next term or phrase, also across a space; there is no
+grouping; `or` inside quotes is a stop word of the phrase.
+
+**R64. What changes for a caller.** A term with punctuation is a phrase of its words instead of one token
+(`gateway_deploy.py`, `flake.lock`, `kubectl-get-pods`), matched against lists that are cut the same way: a lexical
+search finds the word in paths, file names, dotted names and URLs, where today it returns 4 of the 746 conversations
+that the whole-word rule lost for `terraform` and 3 of 1,051 for `gateway` **[F7, `…/out/72-mcp-lexical-totals.txt`]**.
+The parts of a camel-case name in a passage are found when typed as words. Scores change (a list holds each word
+twice); scores are the store's (Q254). A run that is exactly `or`, between whitespace or quotes and in any
+ASCII case, is the operator, as today (`"a"or"b"`); `or.`, which PostgreSQL reads as the operator today when a term
+follows, is an operand, and its word a stop word **[O `…/out/79-websearch-more.txt`]**.
+
+Words joined inside one run by `!`, `&`, `|`, `(`, `)` or `:` are a phrase. PostgreSQL's parser ends an item at each
+of these characters, so today `fn(arg)`, `alpha|beta` and `key:value` are two terms joined by AND; rewritten they are
+`"fn arg"`, `"alpha beta"` and `"key value"`, and a leading dash negates the whole run (`-fn(arg) xray`: today
+`!fn & arg & xray`, rewritten `!(fn <-> arg) & xray`) **[O `…/out/78-websearch-operator-characters.txt`,
+`80-websearch-closing-parenthesis.txt`: each of the six between two words that are no stop words]**. It is the
+hyphen's case again (R63): the run is cut as stored text is. The generator of R63 has none of these characters. A
+passage that holds the two words apart is found today and not afterwards. (Ruling of the campaign's coordinator,
+2026-12-04, kept by the owner (decision Q75); the alternative was to end a run at these characters as PostgreSQL does.)
+
+*What is lost against today.* A hyphenated or dotted term whose words are all stop words: stored `use for-each here`
+holds today the lexeme `for-each`, which typed `for-each` matches; the rewrite gives `"for each"`, an empty query, no
+row. The same for `it.each`, `if-then`, `do-while`, `or-a` **[O `E/14-stop-compounds.txt`]**. It follows from O1 (a).
+A term with one word that is no stop word still matches (`read-only` is asked as `read`, `flake.lock` as `flake lock`).
+
+**R65. Statements.** Lexical mode reads `ch_search_words` alone (it has every column the authorization and the order
+need). Hybrid: the nearest pieces as today, joined to their lists by id; the lexical leg takes its best
+`candidatesPerLeg` pieces from `ch_search_words` (profile compatible, list matches, authorized, scope) and joins
+`ch_search_chunks` for the vectors of those. The empty query lists the sessions with a piece, as today (every search
+row has a list, R20). It is the typed text being empty, tested where today's code tests it **[C `Search.scala:322`]**;
+every other typed text is bound rewritten. A text without a lexeme (`->`, `!=`, blanks only) is no empty query: it
+matches nothing in lexical mode, today and rewritten alike; the rewrites are `-""`, `""` and the empty text **[O
+`…/out/81-empty-tsquery.txt`, `82-rewritten-arrow.txt`: production's server, own strings]**. The scope's predicate
+stands on the list row's `session_id`. Today's lexical leg tests the vector's dimension before its limit **[C
+`Search.scala:339`]**; the list row has no vector, so the leg selects without that test and keeps it where it joins
+`ch_search_chunks`. This move changes the candidates only where a piece of a compatible profile holds a vector of
+another dimension **[I]**.
+
+**R66.** `PostgresSearch.searchLegacy` (the suites' oracle) computes `ch_passage_words(ch.value)` in its statement and
+takes the same rewritten text, so that it stays the oracle of the same rule.
+
+**R67.** The tool description of `search_sessions` (`Mcp.scala`, `queryField`) gets one sentence: "Each term and phrase
+is cut into words at every character that is not a letter or a digit (gateway_deploy.py is the phrase gateway deploy
+py); passages are indexed by the same cut and by the parts of camel-case names."
+
+*Tests.* `WordRuleTest`: `websearch` on fixed values (R62). `WordRulePostgresTest`, "specified: the rewritten query
+keeps the query's operators": the property of R63 over generated texts, and the precedence cases as fixed values.
+`SearchRulesPostgresTest` and `IndexedSearchTest`: their lexical cases with the new rule; new cases "specified: a
+lexical search finds a word inside a path, a file name and a camel-case name", "regression: a term with a word that
+is no stop word still matches" (plain words, phrases, OR, minus, hyphenated and dotted terms such as `read-only` and
+`flake.lock`, on the same published corpus through `search` before and after the rewrite; the before side is today's
+statement kept in the test) and "specified: a hyphenated or dotted term made only of stop words matched before and
+matches nothing now" (`for-each`, `it.each`: the before side finds the session, the after side has no hit; O1) (R64,
+R65); and "specified: words joined by an operator character or a colon in one run were joined by AND and are a
+phrase now" (`fn(arg)`, `key:value`: a session that holds the two words apart is found before and not after, one that
+holds them adjacent both times; R64).
+The property case of R63 generates its texts without a dash directly after a letter or digit and asserts, as a
+fixed value, that `a-x1` is rewritten to `"a x1"`. `SearchIndexContract`: unchanged
+assertions must pass (they assert nothing a store defines). `McpSearchGuidanceTest`: R67.
+
+## 12. The unit plan
+
+Landing order U1, U2, then U3 and U4 in either order, U5 last. Each unit works in its own worktree from `main` as it
+stands when it starts, commits on its own branch and pushes nothing. The inner loop is `nix develop .#chronicle
+--command chronicle/scripts/test.sh <part>`.
+
+*Who verifies (ruling of the campaign).* A unit runs the inner-loop parts it touched and reports their counts. The
+coordinator runs `scripts/verify chronicle` on the tree that lands: the unit's commits cherry-picked onto the current
+`main`. That is the final tree the repository's rule names; a unit's tip differs from it whenever `main` moved.
+
+*The gate (O6).* U5 does not start before the owner has run U4's release in production.
+
+| Unit | Purpose | Supported inputs | Owns | Must not edit | Offers the next unit | Tests (kind) | The unit runs |
+|---|---|---|---|---|---|---|---|
+| U1 word rule | `WordRule`: `wordCharacter`, `words`, `spaced`, `parts`, `place`, `websearch` | this document, sections 2, 9 (R59), 11 (R62) | `server/src/main/scala/chronicle/WordRule.scala`; tests `WordRuleTest.scala`; one line in `scripts/fast-suites.txt` | every other file | the six functions with these signatures | `WordRuleTest` (pure) | `test.sh fast` |
+| U2 storage and rebuild | migration 036, the start, both scripts, the operations section | sections 3 to 6, 8 (R53, R54); U1 on `main` | `migrations/036_search_words.sql`; `PostgresLifecycle.scala` (start only), `Database.scala` (the two bounds); `native-image.properties` (the resource); `scripts/build-036-search-words.sql`, `scripts/down-036-search-words.sql`; `scripts/down-028-generation-lineage.sql` (its preflight, R70); `scripts/ann-budget.py:297` (below); `scripts/upload-bounds.py:1745-1751` (below); `nix/pkg/chronicle/source.nix` (the two new scripts in the list of scripts that the suites may read under `scripts/verify`); `docs/operations.md` (new section "Word lists (migration 036)", with R71 and R72); tests `WordRulePostgresTest`, `SearchWordsStorageTest`, `SearchWordsMigrationTest`, `NativeResourcesTest`, `GenerationLineageTest` (the down-028 case only) | `ArchiveIndex.scala`, `Search.scala`, `PassageStorage.scala`, `ArchiveProjection.scala`, `CONTRACT.md`, the web | the table, the column, the functions, a database whose every search row and head has its lists | the three suites and the down-028 case (PostgreSQL). None of them builds a query of an operand or reads a statement of `ArchiveIndex.scala` | `test.sh backend` (it runs the scripts against owned databases through `SearchWordsMigrationTest`) |
+| U3 archive default | hybrid by words, evidence, the port's wording, the web texts | sections 7, 9, 10; U1, U2 on `main` | `ArchiveIndex.scala`, `ArchiveSearch.scala`; `CONTRACT.md` items 1 to 6; `web/README.md` (one phrase); `web/src/Search.tsx`, `Archive.tsx`, `ExpressionEditor.tsx` (the strings of section 10), `web/tests-browser/search-serp.mjs`; tests `ArchiveWordSearchTest` (new: the matches of R7 to R9, the guard, the statement texts of R40 and R69, the plan case of R22), `ArchiveIndexContract`, `MemorySearch`, `MemorySearchRulesTest`, `ArchiveIndexTest`, `ArchiveSearchTest`, `ArchiveRelevanceTest`, `ArchiveLiteralWitnessTest` | `Search.scala`, `Mcp.scala`, migrations, `shared/`, the API model | hybrid on the lists; the named ranking | as listed (PostgreSQL; contract on both stores; browser) | `test.sh backend web browser` |
+| U4 MCP search | the MCP search on the lists | section 11; U1, U2 on `main` | `Search.scala`, `Mcp.scala` (one description); `CONTRACT.md` items 7 and 8, `README.md` (one sentence); `scripts/ann-budget.py:271`, `scripts/upload-bounds.py` (the oracle, below); tests `SearchRulesPostgresTest`, `IndexedSearchTest`, `SearchIndexTest` (PostgreSQL cases), `McpSearchGuidanceTest`, `WordRulePostgresTest` (the R63 case), `GenerationLineageTest` (the `hidden` fixture and the search assertions of the visibility case) | `ArchiveIndex.scala`, `ArchiveSearch.scala`, the web, `shared/` | nothing reads `document` or `ch_search_fts` any more | as listed | `test.sh backend`; `test-ann-budget.sh` on demand (below) |
+| U5 clean-up | R24 | U3, U4 on `main`; the gate O6 | a migration of the next free number (drop `ch_search_fts`, the two columns nullable); `PassageStorage.scala` (`writePieces`, `writeSearchRows`: no `document`); `scripts/upload-bounds.py` (`PIECE_FIELDS`, below); `docs/operations.md` | everything else | — | `SearchWordsStorageTest` (no `document` written; the index gone); a start on a database of U4's release | `test.sh backend` |
+
+**Fixtures and harness scripts that write rows by SQL [C, read, not run].** From U2 on the trigger gives every inserted
+search row the list of its chunk JSON, and fails the insert when that JSON is outside the domain (R68). From U3
+(archive) and U4 (MCP) on, the words a search finds are those of the JSON's `text`, `summary` and `tags`, not those of
+`document`. Positional inserts into `ch_revision_info` and `ch_search_chunks` keep working: the new column is the last
+one and nullable, and the search table gets none. "Verify" below: `scripts/verify chronicle` runs it.
+
+| File | Runs in | What it does today | Unit | Change |
+|---|---|---|---|---|
+| `scripts/ann-budget.py:297-301` | on demand (`test-ann-budget.sh`; `chronicle/README.md:92-95`) | stores the invisible chunks as `'{}'::jsonb`, then their search rows | U2 | the chunk value becomes a complete chunk JSON whose `text` is `topicalpha`: with `{}` the trigger fails the insert |
+| `scripts/ann-budget.py:271` | the same | puts `topic…` into `document` only | U4 | the same word goes into the cloned chunk JSON's `text` (`jsonb_set`), so that the hybrid leg's lexical side finds what it finds today |
+| `scripts/upload-bounds.py:2410-2455` | on demand (`test-upload-bounds.sh`, phase H: 60 GiB, hours) | the oracle of the product's hybrid leg: `document @@ websearch_to_tsquery('english', query)` on `ch_search_chunks`, also in `answer_chunk` | U4 | the oracle reads `ch_search_words.words` by id and binds the query as R62 rewrites it (the harness's own lines; `E/11-rewrite.py` has them); its queries include a chunk's text, so the typed text cannot stay |
+| `scripts/upload-bounds.py:2345-2347` | the same | compares `chunk.document` and `search.document` between publications | U5 | the two fields leave `PIECE_FIELDS` when the columns are no longer written |
+| `scripts/upload-bounds.py:1745-1751` | on demand (`test-upload-bounds.sh`, phase A, stage `l5`) | runs the down-scripts from 031 to 025 and asserts each applies | U2 | `down-036` goes first in `downs` (gone: `to_regclass('public.ch_search_words') IS NULL`); reported as not run |
+| `GenerationLineageTest.scala:226-290` | verify (backend) | runs `down-028` on a started database | U2 | R70: the refusal asserted, then `down-036` first |
+| `GenerationLineageTest.scala:336-408` (`hidden`, the visibility case's searches) | verify (backend) | the hidden word is only in `document` (`:381`, `:387`); `:398-408` search it through `PostgresSearch` | U4 | the hidden rows' chunk JSON gets the word in its `text` before the rows are inserted again; `:387` asks the lists |
+| `GenerationLineageTest.scala:409-417` (the visibility case's archive expressions) | verify (backend) | hybrid `goal` over rows whose summaries hold it | U3 | none expected: the hidden rows' lists hold `goal` too and R42's predicate must leave them out. U3 runs it and reports |
+| `MemorySearchRulesTest.scala:66` | verify (fast and backend) | "literal and window are two legs: 2, 2, 1" for `mode:hybrid needle` | U3 | the values stay (all three sessions are published); the words of the assertion and of `MemorySearch`'s ranking say "words and window" |
+| `IndexedSearchTest.scala:90` | verify (backend) | `targetterm` and `commonterm` only in `document` | U4 | the words go into the chunk JSON's `text` |
+| `ArchiveIndexTest.scala:80-81`, `:88-96` | verify (backend) | `needlealpha` in `document` and in the fragments; hybrid over 1,105 unpublished heads | U3 | already U3's suite: hybrid expects R51 |
+| `IndexedSearchSnapshotTest.scala:71`, `VersionedSearchTest.scala:28` | verify (backend) | `document` given apart from the chunk JSON; the searches are semantic, or lexical for `archive` | none | the chunk JSON's text is "synthetic PostgreSQL archive" (`Fixtures.scala:100`), which holds both searched words |
+| `GenerationLineageTest.scala:79`, `:362`, `TestPublications.scala:17` | verify (backend) | `document` from a parameter or from the chunk | none | the chunk JSON is complete; the lists come from it |
+| `ArchiveSearchTest.scala:63`, `:67`, `ArchiveLiteralWitnessTest.scala:95` | verify (backend) | change `metadata` or a chunk's `value` after the insert (R70) | U3 | a case that then asks for a word of the changed value sets `words` in the same statement |
+
+A unit that changes what an on-demand check guards runs it and reports (the repository's rule). U2 and U4 run
+`test-ann-budget.sh` (it needs the native server of the tree, about 5 minutes and 12 GB). Phase H of
+`test-upload-bounds.sh` is not asked of U4: its README entry names uploads and their storage as its occasion; U4
+reports the edit of the oracle as not run.
+
+**Parallel.** U3 and U4 share no source file except `CONTRACT.md` (different paragraphs) and `WordRulePostgresTest`
+(U4 adds one case). `GenerationLineageTest` is touched by U2 (the down-028 case) and by U4 (the `hidden` fixture and
+the searches); U3 only runs it. U3 and U4 can run at the same time, and the second to land rebases. Inside U3 the web
+strings and the
+browser test can be a second agent's work on the same branch; they land with the server change, never before it.
+U1 is small enough to precede everything in one short session; U2 is the largest (three suites and two scripts).
+
+**Rulings for U3 and U4** (2026-12-04, before either was built; section 14). The clause "; Dashboard Hybrid and MCP
+read the same word lists" of `CONTRACT.md`'s item 3 holds only when both units are on `main`: neither writes it, the
+coordinator adds it then. "`SearchIndexTest` (PostgreSQL cases)" in U4's row means what the PostgreSQL leg of
+`SearchIndexContract` needs to store its corpus (a searched word stands in the chunk JSON's `text`); the contract's
+assertions are not edited. Test fixtures that both units need are extended beside what is there; the second unit to
+land rebases. `ArchiveIndexContract` and the port's wording change only as sections 7 and 10 state: what would bind
+another store beyond that goes to the owner first (Q75).
+
+**Files of the plan that other branches changed in the last two days** (`git log --all --since="2 days ago"`, commits
+not on `main` at the base; read 2026-12-04 20:25 UTC):
+
+| File | Branches |
+|---|---|
+| `ArchiveIndex.scala`, `ArchiveIndexContract.scala` | `agent/engine-combined` |
+| `Search.scala`, `MemorySearch.scala`, `SearchIndexTest.scala` | `agent/chronicle-clickhouse-search`, `agent/engine-combined` |
+| `Mcp.scala`, `web/src/Archive.tsx` | `agent/chronicle-refresh-pacing-operation-record`, `agent/engine-combined` (`Mcp.scala`) |
+| `PostgresLifecycle.scala`, `CONTRACT.md`, `README.md`, `docs/operations.md`, `migrations/` (035), `scripts/fast-suites.txt` | the ClickHouse branches (`agent/chronicle-clickhouse-*`), `agent/chronicle-tokens-on-library`, `agent/chronicle-credentials-object`, `agent/chronicle-owner-mutations`, `agent/chronicle-raw-store` and branches that include them |
+| `ArchiveSearchTest.scala`, `ArchiveRelevanceTest.scala` | `agent/storage-ports-2`, `agent/publication-case-bound` and branches that include them |
+| `PassageStorage.scala`, `ArchiveSearch.scala`, `ArchiveProjection.scala`, `web/src/Search.tsx`, `ArchiveIndexTest.scala` | none |
+
+The trigger design keeps this campaign out of `PassageStorage.scala` and `ArchiveProjection.scala` until U5.
+
+## 13. What is not covered
+
+- **Production.** No rebuild and no deployment; both need the owner's request. Production's probe gives R14's digest
+  **[F1]**: for the tested code points its parser and tables are the tested ones. Should a later database host give
+  another digest, the script stops (R33), and what to do then is a decision of its own.
+- **Chunks outside the domain of R68.** The sample of production found none **[F4]**; it is a sample. If the rebuild
+  meets one, the script names it and stops (R34); what is done with such a row is the owner's decision.
+- **Stop words (O1).** Names made only of common words (`for_each`) are not found by words; names with a common word
+  are matched loosely (`to_string` as `string`); a camel-case name with a common part is asked as the compound only;
+  the MCP search loses hyphenated and dotted terms made only of common words (R64).
+- **Text outside the published pieces:** Context slices, conversations not indexed yet, text newer than the
+  publication. Hybrid finds them by metadata only; `mode:lexical` finds them **[P: 0 to 15 % of the sampled lost
+  conversations]**.
+- **Parts of words** (`kube` for `kubectl`, a name ending in the word after one letter): not found by words, by design.
+- **`mode:lexical`** stays unbounded: its statement, cost and the 30 s deadline are as on 2026-12-04. So does Find.
+- **The stemmer's oddities** (`lens` becomes `len` and does not find `lenses`).
+- **A typed phrase that needs the compound for one word and the parts for another** (stored `archiveindex HTTPServer`,
+  typed `ArchiveIndex http server`): not found; each run is searched as a whole.
+- **Scripts written without spaces** (CJK): a run of letters is one word; a run above 2,047 bytes is in no list.
+- **Normalization:** a decomposed letter is cut at its combining mark; `İ` gives `i` and a cut (R5).
+- **A capital sigma at the end of a word.** The fold reads the whole text: in stored `ΟΔΟΣ.Name` the sigma is followed,
+  across the dot, by a letter and is folded as the non-final one, while typed `ΟΔΟΣ` ends there and is folded as the
+  final one. The two words differ; the typed one does not find the stored one.
+- **A word that fills a vector's positions** (R18): from 128 occurrences in one piece's text, phrases with that word in
+  the piece's summary and tags, and some that only the parts carry, are not found.
+- **The space of the old `document` columns** (about 12 GB in `ch_search_chunks`, more in `ch_chunks`) is not
+  reclaimed; that needs a rewrite of both tables.
+- **ClickHouse:** nothing of its storage is built or changed here; `words-v1` is as it was.
+- **Haystack, Manure, `shared/`, the API model:** not changed.
+- **Ranking quality** of the word part (a constant per operand, as today) and of the MCP search's new scores: not
+  evaluated; the repository's relevance evaluation was not run.
+- **A bound on the cost of a frequent word or phrase** (R50): none is specified; the search fails `deadline` rather
+  than answer in part.
+- **Not verified by this unit:** that the existing suites pass with the two triggers in place (section 12,
+  "Fixtures": read, not run); the trigger of R53 (written here, not run; the trigger of R20 and all five functions
+  were run); every statement of section 7 against the real schema (the experiments used tables of the same shape, not
+  a migrated Chronicle database); the JSON member names in `ch_metadata_words` (R15); the generated codecs behind R68
+  (the model and F3, F4 were read, not the codecs); that the suite's cluster accepts a database of locale `C.UTF-8`
+  inside the Nix sandbox (it does on this host outside it); times on production's disks; the plan of R42 at 5.8
+  million rows; the script itself (its batch loop, its repetition and its report were run as prototypes on tables of
+  the same shape: `E/15-race-retry.sql`, `E/16-domain.sql`).
+
+## 14. Changes after the first review
+
+Commit `0c1ac4cb3` was read by two independent readers and the coordinator
+(`…/campaign/review-spec/CORRECTIONS-1.md`). Requirement numbers kept their meaning; R68 to R72 are new. One line an
+item: what changed and where; the evidence file where an experiment was run.
+
+| Item | Change | Where | Evidence |
+|---|---|---|---|
+| B1 | The guard compares `english` with `simple` and counts no words; R13 says what holds (the parser only splits, alike on both sides) and names the split of exponent-shaped words; the generators hold such words | R8, R13, R41, R18 (wording), tests of section 3 | `E/13-float-words.txt` |
+| B2 | The property is stated for texts without a dash directly after a letter or digit; such a dash is a separator | R63, tests of section 11 | `E/11-rewrite.txt` (both tables) |
+| B3 | The loss of hyphenated and dotted terms made only of stop words is stated; the claim that nothing is lost is gone; R8's consequence for camel-case names with a stop-word part is stated; U4's regression case says what it asserts | O1, O4, R64, tests of section 11, section 13 | `E/14-stop-compounds.txt`, `E/13-float-words.txt` |
+| B4 | A batch that fails `foreign_key_violation` is run again, at most 5 times, and takes no row lock; a small start fails and is started again; a test with a concurrent retirement | R28, R31, R34, tests of section 6 | `E/15-race.txt` |
+| B5 | The cases that need U3's statement moved from U2's suites to `ArchiveWordSearchTest` | tests of sections 2, 3, 5 and 7; section 12 | — |
+| B6 | Both harness scripts and the named suites: where each runs, which unit owns which change, whose cases in a shared file | section 12, "Fixtures and harness scripts" and the unit table | — (read, not run) |
+| B7 | The domain of the functions as a requirement, what guarantees it, what fails outside it; the script names the rows of a failed batch | R68 (new), R28, R34, R53, tests of sections 3, 5 and 6, section 13 | `E/16-domain.txt` |
+| B8 | "None of them ever changes" is gone; `down-028` refuses while `ch_search_words` exists; the statements that change what a list is made from are listed | section 5, R70 (new), section 12 | — (read) |
+| B9 | Statements without a hybrid word operand read no word list and keep their text | R69 (new), R42, tests of section 7 | — |
+| B10 | The lock of each statement of the migration file, who waits and how long, what a timeout leaves | R72 (new), R25, tests of section 6 | `E/17-locks.txt` |
+| B11 | The script checks that it runs as the tables' owner before any object | R71 (new), R32, R38, tests of section 6 | `E/18-owner.txt` |
+| T1 | The trigger's cost a statement of 500 rows and a root publication; paid by the previous release from the migration file on | R23 | `E/10b-trigger.txt` |
+| T2 | "Every delete", with the deletes that exist | R21 | — |
+| T3 | The start's check stands after migration 034 and reads the start's schema | R25, R27 | — |
+| T4 | Three more sentences that become untrue | section 10 (`CONTRACT.md` items 4 and 8, `web/README.md`) | — |
+| T5 | The positions of a lexeme are shared by all runs: from how many occurrences what is lost | R18, section 13 | `E/19-positions.txt` |
+| T6 | `place` takes the operand's words first, its parts only when the words stand nowhere | R59 and its test | — |
+| T7 | A capital sigma at the end of a typed word | section 13 | — |
+| T8 | 143,457, the count against Alphabetic-or-Nd | R11 | `E/01-compare.txt` |
+| T9 | Production's probe digest is known and equal | R14, section 13 | F1 |
+| N6 | A unit runs the parts it touched; the coordinator verifies the landed tree | section 12 | — |
+| N7 | O1 decided by the owner (Q73); O2 to O5 decided by the coordinator; O6 a gate | section 1 | — |
+
+**Second check (2026-12-04, commit `c6179125d`).** The same readers checked the corrections against their own findings
+(`…/campaign/review-spec/CHECK-2.md`). Reader B passed. Reader A blocked on one missing row of section 12 and settled it
+by text. The coordinator applied the texts below; they were not reviewed again.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| C2-A | The on-demand harness `upload-bounds.py` runs `down-028` in its phase A: U2 puts `down-036` first; `down-036` prints and takes variables as the other down-scripts | section 12 (fixtures table, U2's row), R38 | reader A, blocking; its three texts applied verbatim |
+| C2-B | `nix/pkg/chronicle/source.nix` names the two new scripts, and U2 owns that | section 12 (U2's row) | reader A, not blocking; the coordinator's wording |
+| C2-C | `SHARE ROW EXCLUSIVE` also waits for a vacuum, an analyze or an index build | R72 | reader A, not blocking; the sentence on automatic vacuum is the coordinator's |
+| C2-D | The gap's arithmetic in the list test (h + 1,024 + p) | tests of section 3 | reader B, not blocking; its text |
+| C2-E | The report predicate of a failed batch agrees with R68 (a chunk without `tags` is inside the domain) | R34 | reader B, not blocking; the coordinator's wording |
+| C2-F | `FROMJSON` is inferred, not in the cited table; the error text for a `tags` that is an object | O1, R68 | reader B, not blocking; the coordinator's wording |
+
+**While U1 was built and reviewed (2026-12-04).** U1's author listed the behaviour that R59 and R62 left open. An
+independent reader traced the code against R1 to R5, R9, R59 and R62 and found nothing that blocks; the unit's tests
+killed all 24 mutations of a list that was fixed before the code existed (`…/campaign/review-u1/`). The texts below are
+the coordinator's.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U1-A | The six characters that separate items | R62 | the author's open choice (Java's whitespace and space characters), ruled otherwise on measurements of PostgreSQL's parser |
+| U1-B | A run of dashes alone stays as it is | R62 | the author's choice, as the prototype; accepted |
+| U1-C | An operand without a word has no place; an unpaired surrogate counts three bytes | R59 | the author's choices, as `TextFold.occurrence`; accepted |
+| U1-D | Words joined in one run by an operator character of a tsquery or by a colon were joined by AND and are a phrase; U4's case for it | R64, tests of section 11 | found by the coordinator while checking U1-A; measured; R62 itself is unchanged |
+| U1-E | Which `or` is the operator | R64 | U1's reader, not blocking; measured |
+
+U1's reader checked the author's correction and these texts (`…/campaign/review-u1/REVIEW-2.md`). The correction passed.
+Of the texts one sentence of R64 blocked: its example `a|b` holds a stop word, and the closing parenthesis had been
+measured only at the end of a run. Both are corrected here, the second by a further measurement
+(`…/out/80-websearch-closing-parenthesis.txt`); the sentence on `or.` and the word "whitespace" in R62 were made
+exact as the reader noted. These last corrections were not reviewed again.
+
+**Before U3 and U4 were built (2026-12-04).** A drafting agent wrote their briefs and review material from this document
+and reported where it leaves behaviour open or disagrees with itself. The rulings below are the coordinator's (decision
+Q75).
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| Q75 | The owner keeps O2 to O5 and R64's phrase rule, and says who decides further detail choices | section 1, R64 | decision Q75 |
+| P-A | A hybrid statement whose text operands have no word names no fragment table and reads no list: its text changes | R69 | R69's list against R9, R40, R41 and O5 (a); the drafting agent's report |
+| P-B | An unnamed relevance cursor is refused once in `mode:lexical` too | R48 | R40 against R48; read in the code |
+| P-C | "The empty query" is the typed text; a text without a lexeme matches nothing, today and rewritten | R65 | the drafting agent's report; measured |
+| P-D | The dimension test of the lexical leg stays at its join | R65 | the drafting agent's report; the coordinator's ruling |
+| P-E | Who writes item 3's clause on MCP; what U4's row means by `SearchIndexTest`; shared fixtures; the port's wording | section 12 | the drafting agent's report; the coordinator's rulings |
+
+An independent reader checked these texts before they landed (`…/campaign/review-spec/CHECK-3.md`). It blocked one
+sentence of R65: the measurement cited for the rewrite of `->` had bound `-`, and the rewrite is `-""`. That was
+measured since (`…/out/82-rewritten-arrow.txt`) and the sentence corrected. Its notes were applied: the lines cited in
+R48, R69's heading, two sentences that still said the owner may strike a choice, a pointer at item 3 of section 10,
+and the wording of R65's inference. These corrections were not reviewed again.

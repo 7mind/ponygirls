@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { PONY_ENTER, PONY_ORDER, collectPonyEntries } from '@ponygirls/pi-ui';
 import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
+import { eventBus } from './fixtures/event-bus.mjs';
 import { REPORT_TYPE, checkpoint, checkpoints } from '../src/report.ts';
 import { currentSet } from '../src/current.ts';
 import { STATE_TYPE, INQUIRY_TYPE, RESUME_TYPE, stateOnBranch } from '../src/state.ts';
@@ -14,7 +16,7 @@ function fixture() {
   let defaults = { enabled: false, policy: { kind: 'relative', value: 15 } }; let tokens = 20000;
   const preferences = { path: 'memory:cuckoo', read: () => ({ ...defaults }), write: value => { defaults = { ...value }; } };
   const sent = []; const activeTools = new Set();
-  const pi = { registerTool(tool) { if (tool.defaultActive !== false) activeTools.add(tool.name); }, getActiveTools: () => [...activeTools], setActiveTools(names) { activeTools.clear(); for (const name of names) activeTools.add(name); }, sendMessage: (...args) => sent.push(args), on: (name, fn) => handlers.set(name, fn), registerCommand: (name, command) => commands.set(name, command), registerShortcut: (key, value) => shortcuts.set(key, value), appendEntry: (type, data) => manager.appendCustomEntry(type, data) };
+  const pi = { registerTool(tool) { if (tool.defaultActive !== false) activeTools.add(tool.name); }, getActiveTools: () => [...activeTools], setActiveTools(names) { activeTools.clear(); for (const name of names) activeTools.add(name); }, sendMessage: (...args) => sent.push(args), on: (name, fn) => handlers.set(name, fn), registerCommand: (name, command) => commands.set(name, command), registerShortcut: (key, value) => shortcuts.set(key, value), appendEntry: (type, data) => manager.appendCustomEntry(type, data), events: eventBus() };
   const ctx = { cwd: '/fixture', isProjectTrusted: () => false, sessionManager: manager, isIdle: () => true, mode: 'rpc', model: { provider: 'fixture', id: 'fixture' }, getContextUsage: () => tokens === null ? { tokens: null, contextWindow: 200000, percent: null } : { tokens, contextWindow: 200000, percent: tokens / 2000 }, ui: { notify: (...args) => notifications.push(args), setWidget: (...args) => widgets.push(args) } };
   registerCuckoo(pi, preferences, { place: 'memory:questions', read: () => ({ questions: [], enabled: {} }), write() { assert.fail('standing questions write not expected'); } }, [], inertNetworkServices()); handlers.get('session_start')({}, ctx);
   function boundary(message = assistant('ordinary work'), overrides = {}) {
@@ -27,7 +29,7 @@ function fixture() {
     }
     return result;
   }
-  return { manager, ctx, handlers, sent, shortcuts, notifications, widgets, preferences, boundary, completions: prefix => commands.get('cuckoo').getArgumentCompletions(prefix), tokens: value => { tokens = value; }, command: value => commands.get('cuckoo').handler(value, ctx) };
+  return { manager, ctx, handlers, commands, events: pi.events, sent, shortcuts, notifications, widgets, preferences, boundary, completions: prefix => commands.get('cuckoo').getArgumentCompletions(prefix), tokens: value => { tokens = value; }, command: value => commands.get('cuckoo').handler(value, ctx) };
 }
 
 // Specified Behavioral-Active / Blackbox-Group through public extension events and real session projection.
@@ -403,6 +405,60 @@ test('the badge, the shortcut and the status text show the current set as edits 
   assert.match(f.notifications.at(-1)[0], /AO1\. Ship the parser/);
   await f.command('policy tokens 10000');
   assert.match(f.notifications.at(-1)[0], /Growth policy: 10000 additional tokens/); assert.match(f.notifications.at(-1)[0], /^Current set · 1 active objective/m, 'and so does the status after a settings change');
+});
+
+test('the /pony overview is offered one entry: the state behind the badge, and the panes by this extension\'s command', async () => {
+  const f = fixture();
+  const entries = collectPonyEntries(f.events);
+  assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
+    id: 'cuckoo', title: 'Cuckoo', glyph: '🐦', order: PONY_ORDER.cuckoo,
+    actions: [{ key: PONY_ENTER, label: 'reports', command: 'cuckoo' }, { key: 's', label: 'settings', command: 'cuckoo settings' },
+      { key: 'h', label: 'history', command: 'cuckoo history' }, { key: '?', label: 'questions', command: 'cuckoo questions' }],
+  }]);
+  for (const action of entries[0].actions) assert.ok(f.commands.has(action.command.split(' ')[0]), `${action.command} is a registered command`);
+  const summary = () => entries[0].summary(f.ctx);
+  const noReports = { label: 'Record', value: [{ text: 'no reports on this branch yet' }, { text: '/cuckoo inquire now requests a checkpoint' }] };
+
+  assert.deepEqual(summary(), { state: { text: 'off', state: 'settled' }, facts: [[
+    { label: 'Checkpoints', value: [{ text: 'off (global)', state: 'settled' }, { text: '15% relative token growth' }] }, noReports]] });
+  await f.command('on');
+  assert.deepEqual(summary(), { state: { text: 'on', state: 'ok' }, facts: [[
+    { label: 'Checkpoints', value: [{ text: 'on (session)', state: 'ok' }, { text: '15% relative token growth' }] }, noReports]] });
+
+  // A checkpoint is reported once the run that captured it has settled, as on the badge.
+  const reply = assistant('{"objectives":[{"id":null,"objective":"Ship Cuckoo","progress":"Testing","issues":["Serial validation"],"eta":"Unknown: tests pending"}],"rules":[{"id":null,"rule":"Ask before pushing","source":"user","scope":"This repository"}]}');
+  f.boundary(); f.tokens(23000); f.boundary(); f.boundary(reply);
+  f.handlers.get('agent_settled')({ aborted: false }, f.ctx);
+  const checkpointsNow = { label: 'Checkpoints', value: [{ text: 'on (session)', state: 'ok' }, { text: '15% relative token growth' }, { text: 'last just now' }] };
+  const record = { label: 'Record', value: [{ text: '1 objective' }, { text: '1 rule' }] };
+  assert.deepEqual(summary(), { state: { text: 'on · 1 objective', state: 'ok' }, facts: [[checkpointsNow, record]] });
+  assert.equal(badgeText(f), ' 🐦 1 ');
+
+  // A user prompt supersedes the next checkpoint: the badge warns and the overview says why.
+  f.tokens(26450); f.boundary();
+  f.handlers.get('before_agent_start')({ messageType: 'user', systemPromptOptions: { sections: {} } }, f.ctx);
+  f.handlers.get('turn_start')({}, f.ctx);
+  const invalid = { label: 'Invalid report', value: [{ text: 'Checkpoint superseded by a new user prompt', state: 'attention' }] };
+  assert.deepEqual(summary(), { state: { text: 'attention · last checkpoint invalid', state: 'attention' }, facts: [[checkpointsNow, invalid, record]] });
+  assert.equal(badgeText(f), ' 🐦 1 ! ');
+
+  // A record that cannot be read is a fault: inquiries stop, and the saved reports stay readable.
+  f.manager.appendCustomEntry('cuckoo.edit', { version: 1, edit: { action: 'unknown' } });
+  f.handlers.get('turn_start')({}, f.ctx);
+  const faulty = summary();
+  assert.deepEqual(faulty.state, { text: 'attention · inquiries stopped', state: 'attention' });
+  assert.deepEqual(faulty.facts[0].map(fact => fact.label), ['Error', 'Checkpoints', 'Invalid report', 'Record']);
+  assert.match(faulty.facts[0][0].value[0].text, /^Error: Invalid saved Cuckoo edit at entry /);
+  assert.equal(faulty.facts[0][0].value[0].state, 'error');
+});
+
+test('before its session starts the entry of the /pony overview fails with the reason', () => {
+  const events = eventBus();
+  registerCuckoo({ registerTool() {}, getActiveTools: () => [], setActiveTools() {}, on() {}, registerCommand() {}, registerShortcut() {}, events },
+    { path: 'memory:cuckoo', read: () => ({}), write() { assert.fail('preference write not expected'); } },
+    { place: 'memory:questions', read: () => ({ questions: [], enabled: {} }), write() { assert.fail('standing questions write not expected'); } }, [], inertNetworkServices());
+  const [entry] = collectPonyEntries(events);
+  assert.throws(() => entry.summary({}), { message: 'Cuckoo is unavailable for this session' });
 });
 
 test('a checkpoint reply on one branch is numbered after the entries of every other branch', async () => {

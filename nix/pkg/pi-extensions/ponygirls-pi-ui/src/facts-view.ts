@@ -100,7 +100,8 @@ function wrapValue(theme: UiTheme, value: readonly FactSegment[], width: number)
   return lines;
 }
 
-function renderFacts(theme: UiTheme, width: number, groups: readonly FactGroup[]): string[] {
+/** The facts as lines of at most `width` columns, as `FactsView` draws them: for panes that show facts beside other content. */
+export function factLines(theme: UiTheme, width: number, groups: readonly FactGroup[]): string[] {
   const shown = groups.filter((group) => group.length > 0);
   const labelWidth = Math.max(0, ...shown.flatMap((group) => group.map((fact) => visibleWidth(fact.label))));
   const valueColumn = MARKER_WIDTH + labelWidth + LABEL_GAP;
@@ -155,7 +156,7 @@ export class FactsView extends ReadOnlyBodyPager<FactsViewOptions> {
       }
       return content.details;
     }
-    if (content.facts === null) content.facts = renderFacts(theme, width, facts(width));
+    if (content.facts === null) content.facts = factLines(theme, width, facts(width));
     return content.facts;
   }
 

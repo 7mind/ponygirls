@@ -8,15 +8,16 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BORDER_ORDER, CustomViewToggle, ScopedSettingsView, borderBadge, borderBadgeCompact, type BorderBadge } from "@ponygirls/pi-ui";
+import { SessionMemo, journalOf } from "@ponygirls/pi-settings";
+import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, ScopedSettingsView, borderBadge, borderBadgeCompact, providePonyEntry, type BorderBadge } from "@ponygirls/pi-ui";
 import { USAGE, completeCompactionArguments, parseCompactionCommand } from "./src/complete.ts";
 import { ATTEMPT_TYPE, branchStatistics, cutErrorText, lastAutomaticFailure, newestCompactionEntry, summarySizes, usageFacts,
-  type AttemptRecord, type ModelRecord, type SettingsRecord, type Trigger } from "./src/records.ts";
+  type AttemptRecord, type BranchStatistics, type ModelRecord, type SettingsRecord, type Trigger } from "./src/records.ts";
 import { resolveCompaction, settingsOverride, type BaseSettings, type ModelFacts, type Resolution, type SettingsOverride } from "./src/resolve.ts";
 import { CompactionSettings, createCompactionSettingsController, projectSettingsPath, type CompactionStores } from "./src/settings.ts";
 import { DEFAULTS_FILENAME, FileDefaultsStore, FileOverrideStore, GLOBAL_FILENAME } from "./src/stores.ts";
 import type { CompactionKey, ThinkingLevel } from "./src/values.ts";
-import { compactionFacts, compactionStatusView, compactionText, type CompactionStatus } from "./src/view.ts";
+import { compactionFacts, compactionOverview, compactionStatusView, compactionText, type CompactionStatus } from "./src/view.ts";
 
 export const BADGE_KEY = "compaction";
 const BADGE_GLYPH = "🗜️";
@@ -58,6 +59,12 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
   let resumeAtTokens: number | null = null;
   let badge: Badge | null = null;
   let lastWarning: string | null = null;
+  /**
+   * What a status shows of the session itself. Pi's context usage and the statistics each walk a copy of the
+   * branch, and the /pony overview reads the status every second: they are derived once per state of the session
+   * and model.
+   */
+  const sessionFacts = new SessionMemo<{ tokens: number | null; statistics: BranchStatistics }>();
 
   function warn(ctx: ExtensionContext, message: string): void {
     if (lastWarning !== message) ctx.ui.notify(`Compaction: ${message}`, "error");
@@ -111,11 +118,14 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
   function status(ctx: ExtensionContext): CompactionStatus {
     const base = ctx.getCompactionSettings();
     const resolution = resolve(ctx, base, modelFacts(ctx));
-    const usage = ctx.getContextUsage();
+    const session = sessionFacts.read(journalOf(ctx.sessionManager), ctx.model, () => {
+      const usage = ctx.getContextUsage();
+      return { tokens: usage === undefined ? null : usage.tokens, statistics: branchStatistics(ctx.sessionManager.getBranch()) };
+    });
     return {
-      fault, enabled: base.enabled, tokens: usage === undefined ? null : usage.tokens,
+      fault, enabled: base.enabled, tokens: session.tokens,
       model: ctx.model === undefined ? null : { id: ctx.model.id, contextWindow: ctx.model.contextWindow, maxTokens: ctx.model.maxTokens },
-      resolution, sessionLevel: pi.getThinkingLevel(), statistics: branchStatistics(ctx.sessionManager.getBranch()), resumeAtTokens,
+      resolution, sessionLevel: pi.getThinkingLevel(), statistics: session.statistics, resumeAtTokens,
       now: clock(), timeZone: options.timeZone, home: options.home, cwd: ctx.cwd, globalPath: stores.global.path,
       projectPath: projectSettingsPath(ctx.cwd), defaultsPath: stores.defaults.path, projectTrusted: ctx.isProjectTrusted() === true,
     };
@@ -187,6 +197,13 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
       const fact = compactionFacts(status(ctx)).groups.flat().find((item) => item.label === label);
       if (fact !== undefined) ctx.ui.notify(`${label}: ${fact.value.map((segment) => segment.text).join(" · ")}`, "info");
     },
+  });
+
+  // The /pony overview, when it is loaded, lists this entry; the commands are the ones registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "compaction", title: "Compaction", glyph: BADGE_GLYPH, order: PONY_ORDER.compaction,
+    actions: [{ key: PONY_ENTER, label: "status", command: "compaction" }, { key: "s", label: "settings", command: "compaction settings" }],
+    summary: (ctx) => compactionOverview(status(ctx)),
   });
 
   pi.on("session_start", (_event, ctx) => {

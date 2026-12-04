@@ -5,18 +5,19 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { collectPonyEntries } from "@ponygirls/pi-ui";
 import { ARCHIVE_TYPE, RECALL_TOOL, recallArchive } from "../src/archive.ts";
 import { SESSION_SETTING_TYPE, sessionOverrides } from "../src/session-settings.ts";
 import { productionHistory, usage } from "./fixtures.mjs";
 
 const extensionPath = resolve(import.meta.dirname, "../index.ts");
-async function fixture(t, contextWindow) {
+async function fixture(t, contextWindow, beside = []) {
   const dir = mkdtempSync(join(tmpdir(), "context-archive-host-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const loader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager: settings,
-    additionalExtensionPaths: [extensionPath], noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
+    additionalExtensionPaths: [extensionPath], extensionFactories: beside, noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
   await loader.reload(); assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await sdk.ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
   const contexts = []; const replies = []; const usages = [];
@@ -227,6 +228,24 @@ test("real Pi: explicit ON repairs an independently deactivated recovery tool", 
   await f.session.prompt("/context-archive on");
   assert.ok(f.session.getActiveToolNames().includes(RECALL_TOOL), "explicit ON must repair deactivation");
   assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: an overview extension loaded beside it collects the entry; its actions are commands of the session", { timeout: 15000 }, async (t) => {
+  const seen = [];
+  const overview = (pi) => {
+    pi.registerCommand("overview", { description: "Collect the entries", handler: async (_args, ctx) => {
+      const commands = new Set(pi.getCommands().filter((command) => command.source === "extension").map((command) => command.name));
+      for (const entry of collectPonyEntries(pi.events)) {
+        seen.push({ id: entry.id, unregistered: entry.actions.filter((action) => !commands.has(action.command.split(" ")[0])), summary: entry.summary(ctx) });
+      }
+    } });
+  };
+  const f = await fixture(t, 80000, [overview]);
+  await f.session.prompt("/overview");
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(seen.map(({ id, unregistered }) => ({ id, unregistered })), [{ id: "context-archive", unregistered: [] }]);
+  assert.deepEqual(seen[0].summary.state, { text: "on · global default", state: "ok" });
+  assert.deepEqual(seen[0].summary.facts.map((group) => group.map((fact) => fact.label)), [["State", "Context", "Thresholds"]]);
 });
 
 test("real Pi: abort cannot archive an otherwise eligible history or restart the run", { timeout: 15000 }, async (t) => {

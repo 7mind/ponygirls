@@ -4,12 +4,12 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { BORDER_ORDER, borderBadge, borderBadgeCompact, CustomViewToggle } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, borderBadge, borderBadgeCompact, CustomViewToggle, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
 import { Value } from "typebox/value";
 import { Activation, readRuntimeConfig } from "./src/activation.ts";
 import { NoticeDispatcher, SessionFileReceipts, connectBackend, systemTimers, type ReceiptSource } from "./src/delivery.ts";
 import { BgTaskError, COMPLETION_CUSTOM_TYPE, CompletionDetailsSchema, MAX_LIST_ITEMS, SIGNAL_NAMES, STATUS_CUSTOM_TYPE, type SessionId, type SignalName, type TaskRecord } from "./src/protocol.ts";
-import { BG_STATUS_KEY, bgBadge, countRunning } from "./src/status.ts";
+import { BADGE_GLYPH, BG_STATUS_KEY, bgBadge, bgOverview, countRunning } from "./src/status.ts";
 import type { TaskBackend } from "./src/backend.ts";
 import { createBgTaskTool, taskLine } from "./src/tool.ts";
 import { OneLine, RECOVERED_TEXT, bgTaskRenderers, completionLine, isNoSessionNotice, statusLine, unavailableText, type StatusNoticeKind } from "./src/transcript.ts";
@@ -297,6 +297,16 @@ export default function bgTasks(pi: ExtensionAPI): void {
   pi.registerCommand("bg", {
     description: "Background tasks: output, terminate, signal",
     handler: (_args, ctx) => openBgInspector(ctx, current(), "open"),
+  });
+
+  // The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "tasks", title: "Tasks", glyph: BADGE_GLYPH, order: PONY_ORDER.tasks,
+    actions: [{ key: PONY_ENTER, label: "tasks", command: "bg" }],
+    summary: () => {
+      const b = current();
+      return bgOverview({ tasks: [...b.tasks.values()], statusError: b.statusError, sessionSaved: b.activation.sidecar !== null }, Date.now());
+    },
   });
 
   pi.on("agent_start", (_event, ctx) => {

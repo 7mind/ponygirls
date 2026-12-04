@@ -7,7 +7,7 @@ import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import extension from "../index.ts";
 import { ENV_PROVIDER_KEYS } from "../src/discovery.ts";
-import { TAG_THEME, untag } from "./scripted-http.ts";
+import { TAG_THEME, eventBus, untag } from "./scripted-http.ts";
 
 type Badge = Component & { dispose?(): void };
 type Factory = (tui: { requestRender(): void; terminal: { rows: number } }, theme: typeof TAG_THEME) => Badge;
@@ -68,7 +68,7 @@ async function fixture(t: TestContext, provider: "anthropic" | "claude-code" = "
       },
     },
   };
-  extension({ registerTool() {}, registerCommand() {}, on: (name: string, handler: (event: object, ctx: unknown) => void) => handlers.set(name, handler) } as unknown as ExtensionAPI);
+  extension({ registerTool() {}, registerCommand() {}, on: (name: string, handler: (event: object, ctx: unknown) => void) => handlers.set(name, handler), events: eventBus() } as unknown as ExtensionAPI);
   const flush = () => new Promise<void>(resolve => setImmediate(resolve));
   t.after(() => {
     handlers.get("session_shutdown")!({}, ctx);

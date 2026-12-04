@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from collections.abc import Callable
@@ -114,6 +113,31 @@ class _ArgumentParser(argparse.ArgumentParser):
         raise SystemExit(2)
 
 
+def _json_pair(operand: str) -> tuple[str, object]:
+    """KEY=JSON: the JSON text is sent as it is written. A failure is reported by the parser without the operand."""
+    key, separator, text = operand.partition('=')
+    if not separator or key == '' or not _client_mod.is_json_text(text):
+        raise ValueError('expected KEY=JSON')
+    return key, _client_mod.JsonText(text)
+
+
+def _text_pair(operand: str) -> tuple[str, str]:
+    """KEY=TEXT: the value is the text itself."""
+    key, separator, text = operand.partition('=')
+    if not separator or key == '':
+        raise ValueError('expected KEY=TEXT')
+    return key, text
+
+
+def _value_operands(pairs: list[tuple[str, object]], texts: list[tuple[str, str]]) -> dict[str, object]:
+    values: dict[str, object] = {}
+    for key, value in [*pairs, *texts]:
+        if key in values:
+            raise ManureError('bad-envelope', 'a key is given more than once')
+        values[key] = value
+    return values
+
+
 def _resolve_api_base() -> str | None:
     direct = os.environ.get("MANURE_URL")
     fpath = os.environ.get("MANURE_URL_FILE")
@@ -179,7 +203,7 @@ def _resolve_cache_dir(flag: str | None) -> Path:
 
 def _print_result[T](obj: T, as_json: bool, human: Callable[[T], str],
                      presentation: cli_output.Presentation) -> None:
-    print(json.dumps(obj, sort_keys=True, indent=2) if as_json else presentation.human(human(obj)))
+    print(_client_mod.dumps_json(obj, sort_keys=True, indent=2) if as_json else presentation.human(human(obj)))
 
 
 def _exit_for_error(e: ManureError) -> int:
@@ -268,6 +292,9 @@ def build_parser(stdout_presentation: cli_output.Presentation,
         help="TTL: seconds or 30m/2h/7d; range 60..31536000 seconds (default: no expiry)")
     p_up.add_argument("--resume", default=None, metavar='ID', help="resume this cached upload session")
     p_up.add_argument("--fresh", action="store_true", help="start a new artifact instead of auto-resuming")
+    p_up.add_argument("--editable", action="store_true",
+        help="open the artifact for editing: its readers can save values (Markdown form controls, "
+             "HTML pages through __manure/editable.js); read them with the values command")
     p_fetch = sub.add_parser("fetch", parents=[output_options], help="download and verify an artifact",
         description='Download into a destination directory and verify file hashes.',
         epilog='Public content URL fetch needs no token. External content URL fetch needs a password; '
@@ -282,6 +309,31 @@ def build_parser(stdout_presentation: cli_output.Presentation,
     p_rot = sub.add_parser("rotate-password", parents=[output_options], help="replace an external password")
     p_rot.add_argument("id")
     sub.add_parser("whoami", parents=[output_options], help="show the authenticated identity")
+    p_values = sub.add_parser("values", parents=[output_options], help="show what readers entered into an editable artifact",
+        description='Show the values of an artifact: every key with its JSON value, the revision of the last edit '
+                    'and whether the artifact is open for editing.',
+        epilog='A key exists once somebody changed that input; a missing key means the input was left as the '
+               'document declares it. The history is the edits command.')
+    p_values.add_argument("id")
+    p_edits = sub.add_parser("edits", parents=[output_options], help="show the history of an artifact's values",
+        description='List the edits of an artifact, the newest first: revision, time, author and what was set or removed.')
+    p_edits.add_argument("id")
+    p_edits.add_argument("--limit", type=int, default=20, help="maximum edits returned (default: 20; server cap applies)")
+    p_edits.add_argument("--before", type=int, default=None, metavar='REVISION', help="continue below this revision")
+    p_set = sub.add_parser("set-values", parents=[output_options], help="write values of an editable artifact",
+        description='Write values as one edit: every key given is set, every --remove key is removed, together. '
+                    'The later edit of a key holds.',
+        epilog="A value is JSON, stored as it is written: count=3 done=true note='\"text\"'; --text note=text "
+               'sets a string without JSON quoting. The artifact must be open for editing (the editable command).')
+    p_set.add_argument("id")
+    p_set.add_argument("values", nargs='*', type=_json_pair, help="KEY=JSON pairs to set")
+    p_set.add_argument("--text", action="append", default=None, type=_text_pair, metavar='KEY=TEXT',
+        help="set a key to this text (repeatable)")
+    p_set.add_argument("--remove", action="append", default=None, metavar='KEY', help="remove a key (repeatable)")
+    p_editable = sub.add_parser("editable", parents=[output_options], help="open or close an artifact for editing",
+        description='Open an artifact for editing by everyone who can read it, or close it. Closing keeps the values.')
+    p_editable.add_argument("id")
+    p_editable.add_argument("state", choices=['on', 'off'], help="on opens, off closes")
     return ap
 
 
@@ -410,8 +462,25 @@ def main(argv: list[str] | None = None) -> int:
             res = client.upload_path(args.path, access=args.access, name=args.name,
                                      expires_in_s=exp, resume_id=args.resume,
                                      fresh=bool(args.fresh), tags=args.tag,
-                                     hostname=args.hostname, project_path=args.project_path)
+                                     hostname=args.hostname, project_path=args.project_path,
+                                     editable=bool(args.editable))
             _print_result(res, as_json, cli_output.uploaded, stdout_presentation)
+            return 0
+        if cmd == "values":
+            res = client.get_values(args.id)
+            _print_result(res, as_json, cli_output.values, stdout_presentation)
+            return 0
+        if cmd == "edits":
+            res = client.list_edits(args.id, limit=args.limit, before=args.before)
+            _print_result(res, as_json, cli_output.edits, stdout_presentation)
+            return 0
+        if cmd == "set-values":
+            res = client.set_values(args.id, _value_operands(args.values, args.text or []), args.remove or [])
+            _print_result(res, as_json, cli_output.values_saved, stdout_presentation)
+            return 0
+        if cmd == "editable":
+            res = client.set_editable(args.id, args.state == 'on')
+            _print_result(res, as_json, cli_output.editable, stdout_presentation)
             return 0
     except ManureError as e:
         # Sanitized: codes/messages never carry secret material (B7).

@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, unlinkSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { collectPonyEntries } from "@ponygirls/pi-ui";
 
 const root = process.env.PI_GOALS_SDK_ROOT;
 assert.ok(root, "Set PI_GOALS_SDK_ROOT to the installed pi-monorepo directory; real-host checks must not silently skip.");
@@ -24,7 +25,7 @@ async function fixture(t, replies, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), "goals-host-"));
   const settingsManager = sdk.SettingsManager.inMemory({ compaction: { enabled: false, ...(options.compaction ?? {}) }, retry: { enabled: false } });
   const loader = new sdk.DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager,
-    additionalExtensionPaths: [extensionPath], noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
+    additionalExtensionPaths: [extensionPath], extensionFactories: options.beside ?? [], noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
   await loader.reload();
   assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await sdk.ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
@@ -270,6 +271,30 @@ test("host: a clear is one transcript line; built expanded both of its entries s
   const full = buildTranscript(transcriptHost, f.session, true).lines(400).join("\n");
   assert.ok(full.includes(`[codex-goal-commit] ${JSON.stringify(tombstone.data)}`));
   assert.ok(full.includes("Goal cleared. Transcript entries retained."));
+});
+
+test("host: an overview extension loaded beside it collects the entry; its action is a command of the session", async (t) => {
+  const seen = [];
+  const overview = (pi) => {
+    pi.registerCommand("overview", { description: "Collect the entries", handler: async (_args, ctx) => {
+      const commands = new Set(pi.getCommands().filter((command) => command.source === "extension").map((command) => command.name));
+      for (const entry of collectPonyEntries(pi.events)) {
+        seen.push({ id: entry.id, unregistered: entry.actions.filter((action) => !commands.has(action.command.split(" ")[0])), summary: entry.summary(ctx) });
+      }
+    } });
+  };
+  const f = await fixture(t, [], { beside: [overview] });
+  await f.session.prompt("/overview");
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(seen.map(({ id, unregistered }) => ({ id, unregistered })), [{ id: "goal", unregistered: [] }]);
+  assert.deepEqual(seen[0].summary, { state: { text: "no goal", state: "settled" }, facts: [[{ label: "State", value: [{ text: "no goal" }, { text: "/goal <objective> sets one" }] }]] });
+  await f.session.prompt("/goal generic objective");
+  seen.length = 0; await f.session.prompt("/overview");
+  assert.deepEqual(seen[0].summary, { state: { text: "active", state: "running" }, facts: [[{ label: "Objective", value: [{ text: "generic objective" }] }]] });
+  await f.session.prompt("/goal pause");
+  seen.length = 0; await f.session.prompt("/overview");
+  assert.deepEqual(seen[0].summary.state, { text: "paused", state: "attention" });
+  assert.deepEqual(f.errors, []);
 });
 
 test("host: lifecycle notices render their actual text", async (t) => {

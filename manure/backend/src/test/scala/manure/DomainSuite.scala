@@ -55,7 +55,7 @@ final class DomainSuite extends FunSuite:
       assertEquals(intercept[DomainError](MetadataRules.validate(tags,hostname,projectPath)).code,"bad-envelope")
     }
   }
-  test("current Baboon fixtures roundtrip all 76 Scala/TS/Python golden vectors") {
+  test("current Baboon fixtures roundtrip all 85 Scala/TS/Python golden vectors") {
     val fixtures = BackendFixture.source.resolve("manure/models/fixtures")
     var count = 0
     def check[A](file: String,codec: baboon.runtime.shared.BaboonJsonCodec[A]): Unit =
@@ -66,7 +66,7 @@ final class DomainSuite extends FunSuite:
       }
     check("commands.json",wire.ClientEnvelope.codecJson); check("results.json",wire.ServerEnvelope.codecJson)
     check("content.json",wire.ContentEnvelope.codecJson); check("chunks.json",wire.ChunkReceipt.codecJson)
-    assertEquals(count,76)
+    assertEquals(count,85)
   }
   test("duplicate keys, unknown fields, versions and non-string i64 rejected closed") {
     intercept[DomainError](CurrentWire.parse("{\"x\":1,\"x\":2}"))

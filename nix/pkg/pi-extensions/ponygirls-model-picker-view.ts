@@ -2,10 +2,10 @@
  * Rendering for the model/effort pickers and the border indicator's compact
  * form. Only the shared kit is imported, so the tests run under plain node.
  */
-import { MARKER_WIDTH, fit, frameTitle, keyHints, listRow, type KeyHint, type RenderedTitle, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
+import { MARKER_WIDTH, cutText, fit, frameTitle, keyHints, listRow, type KeyHint, type PonySummary, type RenderedTitle, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
 
 import { METER_STEPS, MIN_ANSWER_TOKENS, type EffortModel, type EffortRow, type ThinkingApi, type ThinkingLevelName, type ThinkingWire } from "./ponygirls-model-picker-effort.ts";
-import type { Hit } from "./ponygirls-model-picker-state.ts";
+import { modelKey, type Hit, type ModelRef } from "./ponygirls-model-picker-state.ts";
 
 const THINKING_COLOR: Readonly<Record<ThinkingLevelName, UiFg>> = {
 	off: "thinkingOff",
@@ -254,5 +254,36 @@ function composeCompact(
 			{ line: 0, start: 0, end: modelEnd, action: "model" },
 			{ line: 0, start: effortStart, end, action: "thinking" },
 		],
+	};
+}
+
+/** A session's model as the /pony overview reads it: its identity, and the API that tells Pi's stand-in from a model. */
+export interface SessionModel extends ModelRef {
+	api: string;
+}
+
+/** Until a model is selected, a Pi session holds a stand-in whose provider, id and API all read this (pi-agent-core's default model). */
+const UNSELECTED = "unknown";
+const MODEL_FACT = "Model";
+/** Longest model name the /pony overview shows; a longer one is cut. */
+const OVERVIEW_NAME_LIMIT = 80;
+
+/**
+ * The /pony overview's line for the pickers: the model and the effort in force, the two values of the border
+ * indicator. A session without a model cannot answer, which is for the user to settle.
+ */
+export function modelOverview(model: SessionModel | undefined, level: ThinkingLevelName): PonySummary {
+	if (model === undefined || (model.provider === UNSELECTED && model.id === UNSELECTED && model.api === UNSELECTED)) {
+		return {
+			state: { text: "no model", state: "attention" },
+			facts: [[{ label: MODEL_FACT, value: [{ text: "none selected", state: "attention" }, { text: "/pick-model selects one" }] }]],
+		};
+	}
+	return {
+		state: { text: `${cutText(model.id, OVERVIEW_NAME_LIMIT)} · ${level}`, state: "settled" },
+		facts: [[
+			{ label: MODEL_FACT, value: [{ text: cutText(modelKey(model), OVERVIEW_NAME_LIMIT) }] },
+			{ label: EFFORT_TITLE, value: [{ text: level }] },
+		]],
 	};
 }

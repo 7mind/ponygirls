@@ -1,11 +1,12 @@
 import { join } from "node:path";
-import { getAgentDir, CONFIG_DIR_NAME, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { completeArgument, ScopedSettingsView, type ArgumentChoice } from "@ponygirls/pi-ui";
-import { readJsonPreferences, writeJsonPreferences, validateToggleOverrides, FileProjectTogglePreferenceStore, SharedScopedToggleConfiguration, ScopedSettingsController, scopedBooleanField, parseScopedToggleCommand, type ToggleOverrideStore, type ToggleOverrides, type ToggleDefaults } from "@ponygirls/pi-settings";
+import { getAgentDir, CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { completeArgument, cutText, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type ArgumentChoice, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
+import { readJsonPreferences, writeJsonPreferences, validateToggleOverrides, FileProjectTogglePreferenceStore, SharedScopedToggleConfiguration, ScopedSettingsController, scopedBooleanField, parseScopedToggleCommand, type ScopedToggleSource, type ToggleOverrideStore, type ToggleOverrides, type ToggleDefaults } from "@ponygirls/pi-settings";
 
 export const PREFERENCE_FILENAME = "openai-fast.json";
 export const SESSION_SETTING_TYPE = "ponygirls.openai-fast.setting";
 const DEFAULT_ENABLED = true;
+const FAST_GLYPH = "⚡";
 type ServiceTier = "priority" | "default";
 export interface FastPreferenceStore extends ToggleOverrideStore { read(): boolean; write(enabled: boolean): void }
 
@@ -39,6 +40,16 @@ interface RequestObservation {
   reportedTier: string | undefined;
   httpStatus: number | undefined;
 }
+/** The selected model, as far as the service tier depends on it. */
+interface SelectedModel { provider: string; id: string }
+/** What `/fast status` reports, as the /pony overview reads it. */
+export interface FastStatus {
+  enabled: boolean;
+  /** The scope the setting comes from. */
+  source: ScopedToggleSource;
+  model: SelectedModel | undefined;
+  lastRequest: RequestObservation | undefined;
+}
 const FAST_ACTIONS: readonly ArgumentChoice[] = [
   { token: "on", label: "on", description: "request priority processing for OpenAI models (saved globally)", continues: false },
   { token: "off", label: "off", description: "use the default tier (saved globally)", continues: false },
@@ -49,11 +60,39 @@ const FAST_ACTIONS: readonly ArgumentChoice[] = [
 function isOpenAI(provider: string): boolean { return provider === "openai" || provider === "openai-codex"; }
 /** OpenAI's `default` tier reads `standard`, so it is not taken for the setting's source `default`; other tiers as reported. */
 function tierName(tier: string): string { return tier === "default" ? "standard" : tier; }
+/** `/fast status`, line 1: the tier the next request asks for, or why it asks for none. */
+function nextRequestTier(enabled: boolean, model: SelectedModel | undefined): string {
+  return !model ? "no model selected" : isOpenAI(model.provider) ? tierName(enabled ? "priority" : "default") : "not an OpenAI model";
+}
 /** `/fast status`, line 2: what the provider said about the last request this session sent. */
 function reportedTier(request: RequestObservation | undefined): string {
   if (!request) return "Provider-reported tier: not observed yet in this session";
   const http = request.httpStatus === undefined ? "no HTTP status yet" : `HTTP ${request.httpStatus}`;
   return `Provider-reported tier: ${request.reportedTier === undefined ? "not reported" : tierName(request.reportedTier)} (${request.provider}/${request.model}, asked for ${tierName(request.requestedTier)}, ${http})`;
+}
+/** Longest model or tier name the /pony overview shows; a longer one is cut. */
+const OVERVIEW_NAME_LIMIT = 80;
+/**
+ * The /pony overview's line for Fast mode, in the words of `/fast status`. On is healthy with a model it applies to;
+ * with another model, or none, the row is quiet and says which.
+ */
+export function fastOverview(status: FastStatus): PonySummary {
+  const { enabled, source, model, lastRequest } = status;
+  const setting = enabled ? "on" : "off";
+  const next = nextRequestTier(enabled, model);
+  const applies = enabled && model !== undefined && isOpenAI(model.provider);
+  const state: UiState = applies ? "ok" : "settled";
+  const facts: Fact[] = [
+    { label: "State", value: [{ text: `${setting} (${source})`, state }] },
+    { label: "Next request", value: model ? [{ text: next }, { text: cutText(`${model.provider}/${model.id}`, OVERVIEW_NAME_LIMIT) }] : [{ text: next }] },
+  ];
+  if (lastRequest && lastRequest.reportedTier !== undefined) {
+    facts.push({ label: "Reported", value: [
+      { text: cutText(tierName(lastRequest.reportedTier), OVERVIEW_NAME_LIMIT) }, { text: cutText(`${lastRequest.provider}/${lastRequest.model}`, OVERVIEW_NAME_LIMIT) },
+      { text: `asked for ${tierName(lastRequest.requestedTier)}` },
+    ] });
+  }
+  return { state: { text: enabled && !applies ? `on · ${next}` : `${setting} · ${source}`, state }, facts: [facts] };
 }
 
 export function registerFastMode(pi: ExtensionAPI, preferences: FastPreferenceStore): void {
@@ -98,10 +137,19 @@ export function registerFastMode(pi: ExtensionAPI, preferences: FastPreferenceSt
       const snapshot = configuration.read(ctx);
       const enabled = snapshot.values.enabled;
       const model = ctx.model;
-      const nextRequest = !model ? "no model selected"
-        : isOpenAI(model.provider) ? `${tierName(enabled ? "priority" : "default")} (${model.provider}/${model.id})`
-        : `not an OpenAI model (${model.provider}/${model.id})`;
+      const nextRequest = `${nextRequestTier(enabled, model)}${model ? ` (${model.provider}/${model.id})` : ""}`;
       ctx.ui.notify(`Fast mode ${enabled ? "on" : "off"} (${snapshot.sources.enabled}) · next request: ${nextRequest}\n${reportedTier(lastRequest)}`, "info");
+    },
+  });
+  // The /pony overview, when it is loaded, lists this entry; the command is the one registered above. The settings
+  // are this extension's one pane: `/fast` alone prints a notice, which the overview covers and whose content the
+  // entry's facts already are.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "fast", title: "Fast mode", glyph: FAST_GLYPH, order: PONY_ORDER.fast,
+    actions: [{ key: PONY_ENTER, label: "settings", command: "fast settings" }],
+    summary: (ctx) => {
+      const snapshot = configuration.read(ctx);
+      return fastOverview({ enabled: snapshot.values.enabled, source: snapshot.sources.enabled, model: ctx.model, lastRequest });
     },
   });
   pi.on("session_start", () => { settings.dispose(); settings = new ScopedSettingsView(); });

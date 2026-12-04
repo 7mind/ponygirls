@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { zstdDecompressSync } from "node:zlib";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
-  type AgentSession, type CustomMessageEntry, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+  type AgentSession, type CustomMessageEntry, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { collectPonyEntries, homeRelative, type PonyAction, type PonySummary } from "@ponygirls/pi-ui";
 import codegraph from "./index.ts";
 import { isolateAgentConfig } from "./test-fixtures.ts";
 
@@ -71,7 +72,7 @@ function assertPrefix(previous: Request, next: Request): void {
   assert.deepEqual(nextInput.slice(0, input.length), input);
 }
 
-async function fixture(t: TestContext, replies: readonly Reply[]) {
+async function fixture(t: TestContext, replies: readonly Reply[], beside: readonly ((pi: ExtensionAPI) => void)[] = []) {
   const dir = await mkdtemp(join(tmpdir(), "pi-codegraph-inventory-"));
   const originalBinary = process.env.PONYGIRLS_CODEGRAPH_BIN;
   const originalDisabled = process.env.SMIND_CODEGRAPH_DISABLED;
@@ -152,7 +153,7 @@ async function fixture(t: TestContext, replies: readonly Reply[]) {
   const settingsManager = SettingsManager.inMemory({ transport: "sse", cacheWarming: "off",
     compaction: { enabled: true, keepRecentTokens: 800, reserveTokens: 8192 }, retry: { enabled: false } });
   const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true,
-    extensionFactories: [observer, codegraph], noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    extensionFactories: [observer, codegraph, ...beside], noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
     systemPrompt: SYSTEM_PROMPT });
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
@@ -351,5 +352,37 @@ test("automatic overflow compaction restores inventory before the same-run retry
   assert.deepEqual(persisted(), afterRetry);
   inventoryOnWire(wire[5], [original.content as string]);
   assertPrefix(wire[4], wire[5]);
+  checkRequests();
+});
+
+test("an overview extension loaded beside it collects the entry; its actions are commands of the session", async (t) => {
+  const seen: { id: string; unregistered: PonyAction[]; summary: PonySummary }[] = [];
+  const overview = (pi: ExtensionAPI) => {
+    pi.registerCommand("overview", { description: "Collect the entries", handler: async (_args, ctx) => {
+      const commands = new Set(pi.getCommands().filter((command) => command.source === "extension").map((command) => command.name));
+      for (const entry of collectPonyEntries<ExtensionContext>(pi.events)) {
+        seen.push({ id: entry.id, unregistered: entry.actions.filter((action) => !commands.has(action.command.split(" ")[0]!)), summary: entry.summary(ctx) });
+      }
+    } });
+  };
+  const { session, paths: [a], checkRequests } = await fixture(t, [], [overview]);
+  const collect = async (): Promise<PonySummary> => {
+    seen.length = 0;
+    await session.prompt("/overview");
+    assert.deepEqual(seen.map(({ id, unregistered }) => ({ id, unregistered })), [{ id: "codegraph", unregistered: [] }]);
+    return seen[0]!.summary;
+  };
+  await session.prompt("/cg discover");
+  assert.deepEqual(await collect(), { state: { text: "idle · 2 projects", state: "settled" },
+    facts: [[{ label: "Projects", value: [{ text: "2 listed" }, { text: "no default" }, { text: "/cg use PATH selects one" }] }]] });
+  await session.prompt(`/cg use ${a}`);
+  const selected = await collect();
+  assert.deepEqual(selected.state, { text: "idle", state: "settled" });
+  assert.deepEqual(selected.facts.map((group) => group.map((fact) => [fact.label, fact.value[1]])), [[["Project", { text: "idle", state: "settled" }]]]);
+  // A scratch directory can be deeper than a fact shows: the path is the checkout's, whole or cut.
+  const shown = selected.facts[0]![0]!.value[0]!.text;
+  assert.ok(homeRelative(a, homedir()).startsWith(shown.replace(/…$/, "")), shown);
+  await session.prompt("/cg session off");
+  assert.deepEqual((await collect()).state, { text: "off · session", state: "settled" });
   checkRequests();
 });

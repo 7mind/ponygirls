@@ -4,9 +4,11 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { once } from "node:events";
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, type AssistantMessage, type Message } from "@earendil-works/pi-ai";
+import { collectPonyEntries, type PonyAction, type PonySummary } from "@ponygirls/pi-ui";
 import { FALLBACK_ENV_MAP } from "../extensions/credentials.js";
+import { NATIVE_PROVIDERS } from "../extensions/native.js";
 import type { EngineSnapshot } from "../extensions/search-monitor.js";
 
 interface PanelStats { web: { statistics: EngineSnapshot[] }; papers: { statistics: EngineSnapshot[]; engines: { name: string }[] } }
@@ -89,6 +91,55 @@ it("loads the extension in real Pi and executes scholarly search with structured
     const reset = JSON.parse(notices.at(-1)!) as PanelStats;
     expect(reset.papers.statistics).toEqual([]); expect(reset.web.statistics).toEqual([]);
     expect(turn).toBe(2); expect(requests).toHaveLength(1);
+  } finally {
+    if (session !== undefined) { await session.abort(); session.dispose(); }
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    vi.unstubAllEnvs(); rmSync(dir, { recursive: true });
+  }
+}, 20_000);
+
+// Behavioral-Active-Effectual-GoodCommunication: real SDK loader, session and event bus + owned HTTP server; the overview is a stand-in.
+it("real Pi: an overview extension loaded beside it collects the entry; its action is a command of the session", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overview-host-"));
+  vi.stubEnv("HOME", dir); vi.stubEnv("PI_CODING_AGENT_DIR", dir);
+  let requests = 0;
+  const server = createServer((_req, res) => { requests++; res.writeHead(500); res.end(); });
+  const seen: { id: string; unregistered: PonyAction[]; summary: PonySummary }[] = [];
+  const overview = (pi: ExtensionAPI) => {
+    pi.registerCommand("overview", { description: "Collect the entries", handler: async (_args, ctx) => {
+      const commands = new Set(pi.getCommands().filter(command => command.source === "extension").map(command => command.name));
+      for (const entry of collectPonyEntries<ExtensionContext>(pi.events)) {
+        seen.push({ id: entry.id, unregistered: entry.actions.filter(action => !commands.has(action.command.split(" ")[0])), summary: entry.summary(ctx) });
+      }
+    } });
+  };
+  let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+  try {
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const address = server.address(); if (address === null || typeof address === "string") throw new Error("No fixture port");
+    mkdirSync(join(dir, ".pi"));
+    // Neither a key nor a provider login of the environment adds an engine.
+    writeFileSync(join(dir, ".pi/search.json"), JSON.stringify({ backends: {
+      ...Object.fromEntries(Object.keys(FALLBACK_ENV_MAP).map(name => [name, { enabled: false }])),
+      searxng: { enabled: true, instanceUrl: `http://127.0.0.1:${address.port}` },
+    }, sources: Object.fromEntries(NATIVE_PROVIDERS.map(id => [`native:${id}`, { enabled: false }])) }));
+    const settings = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+    const loader = new DefaultResourceLoader({ cwd: dir, agentDir: dir, settingsManager: settings,
+      additionalExtensionPaths: [process.env.PI_SEARCH_HUB_EXTENSION === undefined ? resolve(import.meta.dirname, "../extensions/search-hub.ts") : process.env.PI_SEARCH_HUB_EXTENSION],
+      extensionFactories: [overview], noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
+    await loader.reload(); expect(loader.getExtensions().errors).toEqual([]);
+    const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
+    ({ session } = await createAgentSession({ cwd: dir, agentDir: dir, modelRuntime: runtime, thinkingLevel: "off", settingsManager: settings,
+      resourceLoader: loader, sessionManager: SessionManager.inMemory() }));
+    const errors: unknown[] = [];
+    await session.bindExtensions({ mode: "rpc", onError: error => errors.push(error) });
+    await session.prompt("/overview");
+    expect(errors).toEqual([]);
+    expect(seen).toEqual([{ id: "search", unregistered: [], summary: { state: { text: "1 engine · 5 fetchers", state: "settled" }, facts: [[
+      { label: "Engines", value: [{ text: "searxng" }] },
+      { label: "Fetchers", value: [{ text: "jina" }, { text: "sofya" }, { text: "firecrawl" }, { text: "2 more" }] },
+    ]] } }]);
+    expect(requests).toBe(0);
   } finally {
     if (session !== undefined) { await session.abort(); session.dispose(); }
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

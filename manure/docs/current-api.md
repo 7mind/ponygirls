@@ -30,12 +30,12 @@ revoking bearer tokens or requiring the account actor header.
   inside an explicit scope (README “Connections”), repeats a request that lost its
   kept connection before any response byte only when a second copy changes nothing:
   raw `GET`, chunk `PUT`, Version, GetCapabilities, Whoami, ListArtifacts,
-  GetArtifact, GetManifest (management and content), GetUploadStatus, Search and
-  FinishUpload. Every other command is sent at most once.
+  GetArtifact, GetManifest (management and content), GetUploadStatus, Search,
+  GetValues, ListEdits and FinishUpload. Every other command is sent at most once.
 * Content control: `POST /__manure/current`, or
   `POST /view/<artifactId>/__manure/current` in path mode. Generated
   `ContentEnvelope` has the same correlation/version fields and a narrower
-  `ContentCommand` (Unlock, RedeemGrant, Logout, GetManifest). Return
+  `ContentCommand` (Unlock, RedeemGrant, Logout, GetManifest, GetValues, PutValues). Return
   `ServerEnvelope`. Artifact identity comes exclusively from validated routing,
   never from a body field or an untrusted Host-derived absolute URL.
 * ADTs use the generator's one-key wrappers, e.g.
@@ -82,6 +82,10 @@ revoking bearer tokens or requiring the account actor header.
 | FinishUpload(artifactId) | UploadFinished | owner; ready retry idempotent; publishing=409 until recovery |
 | CreateGrant(artifactId) | GrantCreated | internal + ready, authenticated, single-use handoff |
 | Search(query) | SearchResults | authenticated only; ready/unexpired only |
+| GetValues(artifactId) | ValuesInfo | any authenticated user; unexpired; no activity refresh |
+| PutValues(artifactId,change) | ValuesInfo | any authenticated user; ready and open for editing, else NotEditable; one edit |
+| SetEditable(artifactId,editable) | ValuesInfo | owner while incomplete; everyone when ready; closing keeps values and edits |
+| ListEdits(artifactId,before,limit) | EditHistory | any authenticated user; newest first; pages by revision |
 
 ### Recoverable external passwords (Q38)
 
@@ -126,6 +130,22 @@ public anonymously or after a valid grant. Content expiry remains masked 404.
 explicit ADT `Keep {}`, `Clear {}`, or `Set {seconds}`. An empty name is never
 "keep". File manifests are immutable; Directory variants cannot carry sizes
 or hashes. Keep manifest entry ordering and every empty directory.
+
+### Values and edits (editable artifacts)
+
+Normative text: [`editable-artifacts.md`](editable-artifacts.md). The additive
+sole-current 1.0.0 types `ValueEntry {key, json}`, `ValueChange {set, remove}`,
+`ArtifactValues {artifactId, editable, revision, updatedAt, entries}`,
+`Edit {revision, createdAt, author, change}` and `EditPage {edits, nextBefore}`
+carry a value as JSON **text** in `json` (the model has no type for arbitrary
+JSON); clients parse it. The content commands `GetValues {}` and
+`PutValues {change}` return `ValuesInfo` to whoever may read the artifact's
+content; `PutValues` requires the exact content Origin and is limited per
+artifact and client. `NotEditable` is HTTP 409. Values and edits live in the
+three tables of migration 6 (`006_artifact_values.sql`, mirrored in the two
+schema files), referencing the artifact with `ON DELETE CASCADE`; they are not
+part of `Artifact`, manifests, catalogue or the search corpus, so the search
+version of an artifact does not change when it is opened or edited.
 
 ## Artifact tags and provenance
 

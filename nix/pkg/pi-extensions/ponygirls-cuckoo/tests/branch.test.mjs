@@ -7,7 +7,7 @@ import { COMMENT_TYPE, COMMENTS_TYPE, commentDelivery, savedComments, undelivere
 import { EDIT_TYPE, currentSet, editRecord, knownIds, nextNumbers } from '../src/current.ts';
 import { ENABLED_TYPE, FEATURE_TYPE_PREFIX, POLICY_TYPE, PREFERENCES_TYPE, SessionPreferenceReader, sessionPreferences } from '../src/preferences.ts';
 import { QUESTIONS_TYPE, SessionQuestionStore } from '../src/questions.ts';
-import { REPORT_TYPE, capturedCheckpoint, checkpoint, checkpointRequestIds, checkpoints, closedCheckpoints } from '../src/report.ts';
+import { REPORT_TYPE, capturedCheckpoint, checkpoint, checkpointRequestIds, checkpoints, closedCheckpoints, lastCheckpointTime } from '../src/report.ts';
 import { INQUIRY_TYPE, RESUME_TYPE, STATE_TYPE, stateOnBranch } from '../src/state.ts';
 import { counting } from './fixtures/counting-session.mjs';
 
@@ -32,6 +32,7 @@ const DERIVED = {
   // A Map compares without its order: the order of the closed checkpoints is compared as well.
   closed: { fold: manager => [...closedCheckpoints(manager.getBranch())], kept: (readers, manager) => [...readers.branch.closedCheckpoints(manager)] },
   requestIds: { fold: manager => [...checkpointRequestIds(manager.getBranch())], kept: (readers, manager) => [...readers.branch.checkpointRequestIds(manager)] },
+  lastCheckpointTime: { fold: manager => lastCheckpointTime(manager.getBranch()), kept: (readers, manager) => readers.branch.lastCheckpointTime(manager) },
   currentSet: { fold: manager => currentSet(manager.getBranch()), kept: (readers, manager) => readers.branch.currentSet(manager) },
   savedComments: { fold: manager => savedComments(manager.getBranch()), kept: (readers, manager) => readers.branch.savedComments(manager) },
   undelivered: { fold: manager => undeliveredComments(manager.getBranch()), kept: (readers, manager) => readers.branch.undeliveredComments(manager) },

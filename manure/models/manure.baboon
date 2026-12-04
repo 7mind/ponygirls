@@ -43,12 +43,19 @@ data SearchEvidence { field: EvidenceField path: opt[str] text: str score: f64 }
 data SearchHit { artifact: Artifact sourceVersion: str generationId: str policyId: str embeddingProfile: opt[str] embeddingSpace: opt[str] evidence: lst[SearchEvidence] score: f64 }
 data SearchPage { hits: lst[SearchHit] total: i64 countScope: SearchCountScope rankingLimit: opt[i32] nextCursor: opt[str] pending: i64 }
 
+data ValueEntry { key: str json: str }
+data ValueChange { set: lst[ValueEntry] remove: lst[str] }
+data ArtifactValues { artifactId: str editable: bit revision: i64 updatedAt: opt[str] entries: lst[ValueEntry] }
+data Edit { revision: i64 createdAt: str author: opt[str] change: ValueChange }
+data EditPage { edits: lst[Edit] nextBefore: opt[i64] }
+
 enum ErrorCode {
   BadEnvelope InvalidPath InvalidManifest InvalidRange InvalidTtl InvalidVisibility
   BadHost AmbiguousCredentials Unauthorized PasswordRequired PasswordInvalid GrantRequired
   GrantInvalid GrantExpired SessionNotOwned Forbidden TlsRequired NotFound DashboardDisabled
   ChunkConflict StateConflict HashMismatch IncompleteUpload Expired TooLarge QuotaExceeded
   SessionLimit RateLimited Unavailable UnsupportedVersion SearchUnavailable SearchNotReady
+  NotEditable
 }
 data Failure { code: ErrorCode message: str retryAfterSeconds: opt[i32] }
 
@@ -70,6 +77,10 @@ root adt Command {
   data FinishUpload { artifactId: str }
   data CreateGrant { artifactId: str }
   data Search { query: SearchQuery }
+  data GetValues { artifactId: str }
+  data PutValues { artifactId: str change: ValueChange }
+  data SetEditable { artifactId: str editable: bit }
+  data ListEdits { artifactId: str before: opt[i64] limit: i32 }
 }
 
 root adt Result {
@@ -88,6 +99,8 @@ root adt Result {
   data UploadFinished { artifactId: str state: ArtifactState contentUrl: str }
   data GrantCreated { grant: str expiresInSeconds: i32 }
   data SearchResults { page: SearchPage }
+  data ValuesInfo { values: ArtifactValues }
+  data EditHistory { page: EditPage }
   data Error { failure: Failure }
 }
 
@@ -99,5 +112,7 @@ root adt ContentCommand {
   data RedeemGrant { grant: str }
   data Logout {}
   data GetManifest {}
+  data GetValues {}
+  data PutValues { change: ValueChange }
 }
 root data ContentEnvelope { requestId: uid apiVersion: str command: ContentCommand }

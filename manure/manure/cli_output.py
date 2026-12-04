@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, NotRequired, TypedDict, cast
+import struct
+from typing import Literal, NotRequired, Protocol, TypedDict, cast
 
 
 ColorMode = Literal['auto', 'always', 'never']
@@ -32,7 +33,8 @@ class Presentation:
             if line.startswith('ID ') or line == 'Metadata search results (not file contents)':
                 lines.append(self._paint(line, HEADING))
             elif line.startswith(('Uploaded artifact ', 'Fetched artifact ',
-                                  'Deleted artifact ', 'Rotated password for artifact ')):
+                                  'Deleted artifact ', 'Rotated password for artifact ',
+                                  'Saved values of artifact ', 'Opened artifact ', 'Closed artifact ')):
                 lines.append(self._paint(line, SUCCESS))
             else:
                 label, separator, value = line.partition(': ')
@@ -123,6 +125,33 @@ class UploadReceipt(Metadata):
     expires_at: str | None
     external_password: NotRequired[str | None]
     password_note: NotRequired[str]
+    editable: NotRequired[bool]
+
+
+class StoredJson(Protocol):
+    """A stored value: its JSON text (the client's `JsonText`)."""
+    text: str
+
+
+class Values(TypedDict):
+    artifact_id: str
+    editable: bool
+    revision: int
+    updated_at: str | None
+    values: dict[str, StoredJson]
+
+
+class EditRecord(TypedDict):
+    revision: int
+    created_at: str
+    author: str | None
+    set: dict[str, StoredJson]
+    remove: list[str]
+
+
+class EditHistory(TypedDict):
+    edits: list[EditRecord]
+    next_before: int | None
 
 
 class FetchReceipt(TypedDict):
@@ -257,6 +286,9 @@ def uploaded(result: UploadReceipt) -> str:
         'Expires: ' + terminal_text(result['expires_at'] if result['expires_at'] is not None else 'never'),
         *metadata_lines(result),
     ]
+    if result.get('editable'):
+        lines.append('Editable: yes (readers can save values; read them with: manure values '
+                     + terminal_text(result['artifact_id']) + ')')
     if result['access'] == 'external':
         password = result['external_password']
         if password is not None:
@@ -282,3 +314,51 @@ def password_rotated(artifact_id: str, result: PasswordReceipt) -> str:
     return '\n'.join(['Rotated password for artifact ' + terminal_text(artifact_id),
                       'External password: ' + terminal_text(result['external_password']),
                       'Previous password and grants have been revoked.'])
+
+
+def value_text(value: StoredJson) -> str:
+    """A stored value as one line of JSON of the same value, inert for a terminal: the stored text, in which a line
+    break or tab between tokens is a space, and a character that is not printable is its `\\u` escape. JSON has such
+    a character inside strings only, where the escape means the same; what the text escapes itself stays as it is."""
+    def inert(char: str) -> str:
+        if char in '\n\r\t':
+            return ' '
+        if char.isprintable():
+            return char
+        return ''.join(f'\\u{unit:04x}' for (unit,) in struct.iter_unpack('>H', char.encode('utf-16-be', 'surrogatepass')))
+    return ''.join(inert(char) for char in value.text)
+
+
+def _value_lines(result: Values) -> list[str]:
+    lines = [f"Revision: {result['revision']}",
+             'Last edit: ' + terminal_text(result['updated_at'] if result['updated_at'] is not None else 'never')]
+    if not result['values']:
+        return lines + ['Values: none']
+    return lines + ['Values:'] + ['  ' + terminal_text(key) + ': ' + value_text(value)
+                                 for key, value in result['values'].items()]
+
+
+def values(result: Values) -> str:
+    return '\n'.join(['Artifact: ' + terminal_text(result['artifact_id']),
+                      'Editable: ' + ('yes' if result['editable'] else 'no'), *_value_lines(result)])
+
+
+def values_saved(result: Values) -> str:
+    return '\n'.join(['Saved values of artifact ' + terminal_text(result['artifact_id']), *_value_lines(result)])
+
+
+def editable(result: Values) -> str:
+    return '\n'.join([('Opened artifact ' if result['editable'] else 'Closed artifact ')
+                      + terminal_text(result['artifact_id']) + ' for editing', *_value_lines(result)])
+
+
+def edits(result: EditHistory) -> str:
+    lines = [] if result['edits'] else ['No edits.']
+    for edit in result['edits']:
+        author = terminal_text(edit['author']) if edit['author'] is not None else 'a reader'
+        lines.append(f"Revision {edit['revision']}: " + terminal_text(edit['created_at']) + ' by ' + author)
+        lines += ['  set ' + terminal_text(key) + ': ' + value_text(value) for key, value in edit['set'].items()]
+        lines += ['  removed ' + terminal_text(key) for key in edit['remove']]
+    if result['next_before'] is not None:
+        lines += ['', f"Older edits: pass --before {result['next_before']}"]
+    return '\n'.join(lines)
