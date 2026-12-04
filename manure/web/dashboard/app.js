@@ -8,25 +8,25 @@ import { createOverlays } from "./overlays.js";
 import { createDetail } from "./detail.js";
 import { createUpload } from "./upload.js";
 import { createAccountClient, ACCOUNT_REQUEST_TIMEOUT_MS } from "./account-client.js";
-import { parseExpression, serializeExpression, completeExpression, acceptCompletion } from "./current-protocol.js";
+import { parseExpression, serializeExpression, completeExpression, acceptCompletion, preselectedCompletion } from "./current-protocol.js";
 
 "use strict";
 
 function expressionInput(input, list, change, compositionChange) {
   const document = input.ownerDocument;
-  let composing = false, hints = [], choice = 0, dismissed = null;
+  // `choice` is the hint Enter inserts; with none chosen (null) Enter is the form's.
+  let composing = false, hints = [], choice = null, dismissed = null;
   const stamp = () => JSON.stringify([input.value,input.selectionStart,input.selectionEnd]);
   function close() {
-    hints = []; list.replaceChildren(); list.hidden = true;
+    hints = []; choice = null; list.replaceChildren(); list.hidden = true;
     input.setAttribute('aria-expanded','false'); input.removeAttribute('aria-activedescendant');
   }
   function select(index) {
     choice = index;
     [...list.children].forEach((node,i)=>node.setAttribute('aria-selected',String(i === choice)));
-    if (hints.length) {
-      input.setAttribute('aria-activedescendant',list.id+'-'+choice);
-      list.children[choice].scrollIntoView({block:'nearest'});
-    }
+    if (choice === null) { input.removeAttribute('aria-activedescendant'); return; }
+    input.setAttribute('aria-activedescendant',list.id+'-'+choice);
+    list.children[choice].scrollIntoView({block:'nearest'});
   }
   function refresh() {
     close();
@@ -42,7 +42,7 @@ function expressionInput(input, list, change, compositionChange) {
       option.addEventListener('pointermove',()=>select(index));
       list.append(option);
     }
-    if (hints.length) { list.hidden = false; input.setAttribute('aria-expanded','true'); select(0); }
+    if (hints.length) { list.hidden = false; input.setAttribute('aria-expanded','true'); select(preselectedCompletion(input.selectionStart,hints)); }
   }
   function accept(index) {
     if (composing || !hints[index]) return;
@@ -67,8 +67,13 @@ function expressionInput(input, list, change, compositionChange) {
       else reset();
     } else if (event.key === 'Tab') { dismissed = stamp(); close(); }
     else if (hints.length && ['ArrowDown','ArrowUp'].includes(event.key)) {
-      event.preventDefault(); select((choice+(event.key === 'ArrowDown' ? 1 : hints.length-1))%hints.length);
-    } else if (event.key === 'Enter' && hints.length) { event.preventDefault(); accept(choice); }
+      event.preventDefault();
+      const down = event.key === 'ArrowDown';
+      // From no hint, down enters the list at its top and up at its bottom.
+      select(choice === null ? (down ? 0 : hints.length-1) : (choice+(down ? 1 : hints.length-1))%hints.length);
+    } else if (event.key === 'Enter' && choice !== null) { event.preventDefault(); accept(choice); }
+    // Enter with no hint chosen is the form's: it applies the expression as typed. The hints close.
+    else if (event.key === 'Enter') { dismissed = stamp(); close(); }
   });
   function reset() {
     if (composing) return;
@@ -1032,7 +1037,7 @@ function expressionInput(input, list, change, compositionChange) {
         ["text:\"exact: text\"", "literal search text with colons, JSON escapes or retrieval syntax; not combined with bare terms"]
       ] },
       "Lexical uses English words/stems, quoted phrases, OR and -negation; semantic and hybrid call the model only on Search or Refresh. Field names ignore case; closed values are lowercase; metadata values keep their exact case and whitespace.",
-      "↑↓ select · Enter insert · Escape closes suggestions, then clears the draft · Ctrl/⌘ K focuses the search field."
+      "↑↓ select a suggestion · Enter inserts the selected one, or applies the draft when none is selected · Escape closes suggestions, then clears the draft · Ctrl/⌘ K focuses the search field."
     ], true);
   }
   $("syntax-button").addEventListener("click", openSyntax);
