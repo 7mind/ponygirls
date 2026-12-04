@@ -1432,15 +1432,44 @@ class ExpressionSearch:
         return pending_note(self.page.get("pending", 0))
 
 
+def _value_text(value: Any) -> str:
+    """A value as the JSON text the server stores for it."""
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError):
+        raise ManureError("bad-envelope", "a value is not JSON") from None
+
+
+def _value_of(text: str) -> Any:
+    """The value of a stored JSON text. The server accepts only JSON, nested no deeper than a parser allows."""
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        raise ManureError("bad-envelope", "invalid current response") from None
+
+
+def _value_change(values: dict[str, Any] | None, remove: list[str] | None) -> cp.ValueChange:
+    """One edit: the keys to set, with their values, and the keys to remove."""
+    values = {} if values is None else values
+    remove = [] if remove is None else remove
+    if not isinstance(values, dict) or not isinstance(remove, list) or \
+            any(not isinstance(key, str) for key in [*values, *remove]):
+        raise ManureError("bad-envelope", "values must be an object and remove a list of keys")
+    if not values and not remove:
+        raise ManureError("bad-envelope", "nothing to set or remove")
+    return cp.ValueChange([cp.ValueEntry(key, _value_text(value)) for key, value in values.items()], list(remove))
+
+
 # ----------------------------------------------------------------- client
 
 # Management commands that may be sent a second time. All but the last only read (docs/current-api.md
 # "Command/result mapping"; CONTRACT §6.4: reads and status never advance activity); FinishUpload is idempotent
-# by CONTRACT §6.3. The request ID is correlation, not deduplication, so no other command is ever repeated.
+# by CONTRACT §6.3. The request ID is correlation, not deduplication, so no other command is ever repeated:
+# PutValues and SetEditable in particular, whose second copy would undo what another writer did in between.
 _REPLAYABLE_COMMANDS = (
     cp.Command_Version, cp.Command_GetCapabilities, cp.Command_Whoami, cp.Command_ListArtifacts,
     cp.Command_GetArtifact, cp.Command_GetManifest, cp.Command_GetUploadStatus, cp.Command_Search,
-    cp.Command_FinishUpload)
+    cp.Command_GetValues, cp.Command_ListEdits, cp.Command_FinishUpload)
 
 
 def _keeps_connections[**P, T](
@@ -1826,6 +1855,41 @@ class ManureClient:
         self._require_token(); self._check_id(artifact_id)
         return cp.local(self._current(cp.Command_CreateGrant(artifact_id), cp.Result_GrantCreated))
 
+    # ------------------------------------------------- values and edits
+    @staticmethod
+    def _values_result(values: cp.ArtifactValues) -> dict[str, Any]:
+        return {"artifact_id": values.artifactId, "editable": values.editable, "revision": values.revision,
+                "updated_at": values.updatedAt,
+                "values": {entry.key: _value_of(entry.json) for entry in values.entries}}
+
+    def get_values(self, artifact_id: str) -> dict[str, Any]:
+        """What readers entered: every key with its JSON value, the revision and whether the artifact is editable."""
+        self._require_token(); self._check_id(artifact_id)
+        return self._values_result(self._current(cp.Command_GetValues(artifact_id), cp.Result_ValuesInfo).values)
+
+    def set_values(self, artifact_id: str, values: dict[str, Any] | None = None,
+                   remove: list[str] | None = None) -> dict[str, Any]:
+        """One edit of an editable artifact: `values` are set, `remove` are removed, together. Sent at most once."""
+        self._require_token(); self._check_id(artifact_id)
+        change = _value_change(values, remove)
+        return self._values_result(self._current(cp.Command_PutValues(artifact_id, change), cp.Result_ValuesInfo).values)
+
+    def set_editable(self, artifact_id: str, editable: bool) -> dict[str, Any]:
+        """Open the artifact for editing by its readers, or close it; closing keeps the values."""
+        self._require_token(); self._check_id(artifact_id)
+        if type(editable) is not bool:
+            raise ManureError("bad-envelope", "editable must be a boolean")
+        return self._values_result(self._current(cp.Command_SetEditable(artifact_id, editable), cp.Result_ValuesInfo).values)
+
+    def list_edits(self, artifact_id: str, limit: int = 50, before: int | None = None) -> dict[str, Any]:
+        """The history of the values, newest first; continue with `before=next_before` while it is not None."""
+        self._require_token(); self._check_id(artifact_id)
+        page = self._current(cp.Command_ListEdits(artifact_id, before, limit), cp.Result_EditHistory).page
+        return {"edits": [{"revision": edit.revision, "created_at": edit.createdAt, "author": edit.author,
+                           "set": {entry.key: _value_of(entry.json) for entry in edit.change.set},
+                           "remove": list(edit.change.remove)} for edit in page.edits],
+                "next_before": page.nextBefore}
+
     def search(self, query: str, mode: str = "lexical", *, limit: int = 50,
                cursor: str | None = None, visibility: str | None = None,
                kind: str | None = None, created_by_user: str | None = None,
@@ -1952,8 +2016,29 @@ class ManureClient:
                     name: str | None = None, expires_in_s: str | int | None = None,
                     resume_id: str | None = None, fresh: bool = False, *,
                     tags: list[str] | None = None, hostname: str | None = None,
-                    project_path: str | None = None) -> dict[str, Any]:
+                    project_path: str | None = None, editable: bool = False) -> dict[str, Any]:
+        """Upload and publish. With `editable` the artifact is also opened for editing by its readers
+        (`set_editable`), and the result says so; without it the flag is left as it is."""
+        if type(editable) is not bool:
+            raise ManureError("bad-envelope", "editable must be a boolean")
+        result = self._upload_session(local_path, access, name, expires_in_s, resume_id, fresh, tags=tags,
+                                      hostname=hostname, project_path=project_path, editable=editable)
+        if editable:
+            result["editable"] = True
+        return result
+
+    def _upload_session(self, local_path: str | os.PathLike, access: str,
+                        name: str | None, expires_in_s: str | int | None,
+                        resume_id: str | None, fresh: bool, *,
+                        tags: list[str] | None, hostname: str | None,
+                        project_path: str | None, editable: bool) -> dict[str, Any]:
         tags = _checked_metadata(tags, hostname, project_path)
+
+        def opened(session_id: str) -> None:
+            # Opened as soon as the session is known and before any chunk: a refusal leaves a resumable session
+            # and no published artifact that is closed. Without `editable` the flag is left as it is.
+            if editable:
+                self.set_editable(session_id, True)
         if access not in ("internal", "external", "public"):
             raise ManureError("invalid-visibility", "--access must be internal|external|public")
         exp: int | None = None
@@ -1997,6 +2082,7 @@ class ManureClient:
                 generated_pw = init.get("external_password")
                 self._write_cache(artifact_id, norm_local, msha, access, tags, hostname, project_path)
                 status = None
+                opened(artifact_id)
             elif resume_id is not None:
                 rec = self._read_cache(resume_id)
                 if rec is None:
@@ -2020,6 +2106,7 @@ class ManureClient:
                     raise ManureError("invalid-visibility", "resume visibility mismatch")
                 # B5: validate server manifest before any mutation/success.
                 self._validate_resume_manifest(artifact_id, entries, str(rec.get("manifest_sha256")))
+                opened(artifact_id)
                 # B5: handle terminal states without invalid chunk PUTs.
                 state = str(status.get("state", ""))
                 if state == "ready":
@@ -2057,6 +2144,7 @@ class ManureClient:
                     if actual_vis and actual_vis != access:
                         raise ManureError("invalid-visibility", "resume visibility mismatch")
                     self._validate_resume_manifest(cand, entries, str(matches[0].get("manifest_sha256")))
+                    opened(cand)
                     state = str(st.get("state", ""))
                     if state == "ready":
                         result = self._checked_result(info, None, True)
@@ -2095,6 +2183,7 @@ class ManureClient:
                     self._write_cache(artifact_id, norm_local, msha, access, tags, hostname, project_path)
                     status = None
                     server_info = None
+                    opened(artifact_id)
             # build received map
             received: dict[str, list[list[int]]] = {}
             if status is not None:
