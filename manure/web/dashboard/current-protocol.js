@@ -417,8 +417,8 @@ export function completeExpression(expression, caret) {
   const offers = scope => mode === null ? ![...used].some(field=>FIELDS[field]?.scope && FIELDS[field].scope !== scope) :
     (scope === 'catalogue') === (mode === 'catalogue');
   const hints = [];
-  const add = (label,detail,from,to,insertText) => {
-    const hint = {label,detail,start:from,end:to,insertText,caret:insertText.length};
+  const add = (kind,label,detail,from,to,insertText) => {
+    const hint = {kind,label,detail,start:from,end:to,insertText,caret:insertText.length};
     try { acceptCompletion(expression,hint); hints.push(hint); } catch (_) { /* Omit edits that exceed the query boundary. */ }
   };
   if (colon >= 0 && caret > start+colon) {
@@ -427,14 +427,24 @@ export function completeExpression(expression, caret) {
     if (!spec || !spec.values || prefix.includes('"') || used.has(field)) return [];
     for (const value of spec.values) if (value.startsWith(prefix) && raw.slice(colon+1) !== value) {
       const separator = end === expression.length ? ' ' : '';
-      add(value,spec.detail,start+colon+1,end,value+separator);
+      add('value',value,spec.detail,start+colon+1,end,value+separator);
     }
   } else {
     const prefix = expression.slice(start,caret).toLowerCase();
     for (const [field,spec] of Object.entries(FIELDS)) {
       if (!field.startsWith(prefix) || used.has(field) && !spec.repeatable || spec.scope && !offers(spec.scope)) continue;
-      add(field+':',spec.detail,start,colon >= 0 ? start+colon+1 : end,field+':');
+      add('field',field+':',spec.detail,start,colon >= 0 ? start+colon+1 : end,field+':');
     }
   }
   return hints.slice(0,12);
+}
+// The hint of completeExpression(expression, caret) that Enter inserts when the reader has chosen none, or null. A hint is
+// preselected only when it continues the term as it is typed up to the caret: a value of the field before it, or a field
+// of whose name a beginning is typed. None is when nothing of a field name is typed (after whitespace), or when the term
+// goes on after the caret (a hint replaces all of it, or the field name up to its colon): Enter then applies the
+// expression as typed. A value that is complete as typed has no hints: no closed value begins another.
+export function preselectedCompletion(caret, hints) {
+  if (hints.length === 0) return null;
+  const first = hints[0];
+  return caret === first.end && (first.kind === 'value' || caret > first.start) ? 0 : null;
 }
