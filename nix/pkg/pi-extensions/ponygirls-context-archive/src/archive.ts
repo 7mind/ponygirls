@@ -77,9 +77,44 @@ function payloadDigest(payload: string): string {
 function digest(message: AgentMessage): string {
   return payloadDigest(json(message));
 }
-function verifiedPayload({ record, source }: Archive): string {
+/** Where the digest of an original comes from, and what is told when an original handed out no longer has it. */
+export interface Verifier {
+  digest(message: AgentMessage): string;
+  forget(): void;
+}
+/** Nothing remembered: an original is serialised and hashed whenever its digest is asked for. */
+const SCAN: Verifier = { digest, forget() {} };
+/**
+ * What one extension instance has verified of the session entries it was shown.
+ *
+ * An original is serialised and hashed once per message object. Pi keeps a session's message objects for the life
+ * of the process and documents entries as never modified; a reload, a resume or another session brings new objects,
+ * which are hashed again. Nothing is remembered under an id, a position or a length. What a ledger does not notice
+ * is a message changed in place after it was hashed: whatever hands an original out (read, find, restore) therefore
+ * hashes it at that moment, and a difference found there makes the ledger forget everything.
+ */
+export class ArchiveLedger implements Verifier {
+  private digests = new WeakMap<AgentMessage, string>();
+  digest(message: AgentMessage): string {
+    // A malformed journal can hold a message that is no object: it cannot be a key, and is hashed each time.
+    if (typeof message !== "object" || message === null) return digest(message);
+    let known = this.digests.get(message);
+    if (known === undefined) {
+      known = digest(message);
+      this.digests.set(message, known);
+    }
+    return known;
+  }
+  forget(): void {
+    this.digests = new WeakMap();
+  }
+}
+function verifiedPayload({ record, source }: Archive, verifier: Verifier): string {
   const payload = json(source.message);
-  if (payloadDigest(payload) !== record.sha256) throw new Error(`Context archive original changed: ${record.entryId}`);
+  if (payloadDigest(payload) !== record.sha256) {
+    verifier.forget();
+    throw new Error(`Context archive original changed: ${record.entryId}`);
+  }
   return payload;
 }
 function object(value: unknown): value is Record<string, unknown> {
@@ -135,7 +170,7 @@ function hasArchiveStub(content: ContextEditableContent, entryId: string): boole
   });
 }
 
-function archivesOnBranch(branch: SessionEntry[]): Archive[] {
+function archivesOnBranch(branch: SessionEntry[], verifier: Verifier): Archive[] {
   // An ambiguous ID cannot identify a hash-verified original (including a duplicate
   // appended after its manifest). Leave unrelated, unmanifested entries alone.
   const sources = new Map<string, SessionMessageEntry | null>();
@@ -147,7 +182,7 @@ function archivesOnBranch(branch: SessionEntry[]): Archive[] {
     if (entry.type !== "custom" || entry.customType !== ARCHIVE_TYPE) continue;
     const record = parseRecord(entry.data);
     const source = sources.get(record.entryId);
-    if (!source || digest(source.message) !== record.sha256 || records.has(record.entryId)) {
+    if (!source || verifier.digest(source.message) !== record.sha256 || records.has(record.entryId)) {
       throw new Error(`Context archive original missing, changed, or duplicated: ${record.entryId}`);
     }
     records.set(record.entryId, record);
@@ -200,13 +235,13 @@ function jsonStringStart(root: unknown, path: (string | number)[]): number {
   return json(prefix(root, 0)).length - path.length - 1;
 }
 
-function findArchive(archives: Archive[], query: string, offset: number, limit: number) {
+function findArchive(archives: Archive[], verifier: Verifier, query: string, offset: number, limit: number) {
   const matches: ArchiveMatch[] = [];
   let skip = offset;
   for (const archive of archives) {
     // In-memory tool objects may implement toJSON(). Match the bytes read will return,
     // including field order and values, not a transient pre-serialization object.
-    const payload = verifiedPayload(archive);
+    const payload = verifiedPayload(archive, verifier);
     const source: ArchivedSource = { ...archive.source, message: JSON.parse(payload) };
     replacementFor(archive.record, source); // Validate the selected fields on the serialized form as on reload.
     for (const { text, path } of selectedText(archive.record, source)) {
@@ -234,7 +269,21 @@ function findArchive(archives: Archive[], query: string, offset: number, limit: 
   return { warning: HISTORY_WARNING, matches, nextOffset: null };
 }
 
+// Without a ledger every original is hashed at each call. A ledger must return or throw the same.
 export function recallArchive(branch: SessionEntry[], request: RecallRequest): RecallResponse {
+  return recallArchiveWith(SCAN, branch, request);
+}
+export function restoreArchive(branch: SessionEntry[], projection: ProjectedSessionEntry[]): SessionBoundaryDraft[] {
+  return restoreArchiveWith(SCAN, branch, projection);
+}
+export function restoreRequest(branch: SessionEntry[], messages: AgentMessage[]): AgentMessage[] {
+  return restoreRequestWith(SCAN, branch, messages);
+}
+export function planArchive(branch: SessionEntry[], projection: ProjectedSessionEntry[], contextWindow: number, policy: Readonly<ArchivePolicy>, context: ArchiveContext): { entries: SessionBoundaryDraft[]; reason: string } {
+  return planArchiveWith(SCAN, branch, projection, contextWindow, policy, context);
+}
+
+export function recallArchiveWith(verifier: Verifier, branch: SessionEntry[], request: RecallRequest): RecallResponse {
   const maximum = request.action === "list" ? MAX_LIST_ITEMS : request.action === "find" ? MAX_FIND_ITEMS : MAX_READ_CHARS;
   if (!Number.isSafeInteger(request.offset) || request.offset < 0 || !Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > maximum) {
     throw new Error(`Invalid context archive range (limit 1..${maximum})`);
@@ -242,8 +291,8 @@ export function recallArchive(branch: SessionEntry[], request: RecallRequest): R
   if (request.action === "find" && (typeof request.query !== "string" || request.query.length > MAX_FIND_QUERY_CHARS || !request.query.trim())) {
     throw new Error(`Expected a nonblank context archive query of at most ${MAX_FIND_QUERY_CHARS} UTF-16 code units`);
   }
-  const archives = archivesOnBranch(branch);
-  if (request.action === "find") return findArchive(archives, request.query, request.offset, request.limit);
+  const archives = archivesOnBranch(branch, verifier);
+  if (request.action === "find") return findArchive(archives, verifier, request.query, request.offset, request.limit);
   if (request.action === "list") {
     if (request.offset > archives.length) throw new Error("Context archive catalog offset out of range");
     const items = archives.slice(request.offset, request.offset + request.limit).map(({ record, source, active }) => ({
@@ -255,38 +304,41 @@ export function recallArchive(branch: SessionEntry[], request: RecallRequest): R
   const archive = archives.find((a) => a.record.entryId === request.entryId);
   if (!archive) throw new Error(`No context archive on this branch: ${request.entryId}`);
   if (archive.record.sha256 !== request.sha256) throw new Error("Context archive SHA-256 mismatch");
-  const payload = verifiedPayload(archive);
+  const payload = verifiedPayload(archive, verifier);
   if (request.offset >= payload.length) throw new Error("Context archive payload offset out of range");
   const end = Math.min(payload.length, request.offset + request.limit);
   return { warning: HISTORY_WARNING, entryId: request.entryId, sha256: request.sha256,
     payload: payload.slice(request.offset, end), totalChars: payload.length, nextOffset: end < payload.length ? end : null };
 }
 
-export function restoreArchive(branch: SessionEntry[], projection: ProjectedSessionEntry[]): SessionBoundaryDraft[] {
+export function restoreArchiveWith(verifier: Verifier, branch: SessionEntry[], projection: ProjectedSessionEntry[]): SessionBoundaryDraft[] {
   const visible = new Map(projection.map((p) => [p.sourceEntry.id, p]));
-  return archivesOnBranch(branch).flatMap((archive) => {
+  return archivesOnBranch(branch, verifier).flatMap((archive) => {
     const current = visible.get(archive.source.id);
     if (!archive.active || !current || current.messages.length !== 1 ||
         json(current.messages[0]) !== json({ ...archive.source.message, content: archive.replacement })) return [];
+    verifiedPayload(archive, verifier);
     return [{ type: "context_edit" as const, targetId: archive.source.id, replacement: { content: structuredClone(archive.source.message.content) } }];
   });
 }
 
-export function restoreRequest(branch: SessionEntry[], messages: AgentMessage[]): AgentMessage[] {
-  const originals = new Map(archivesOnBranch(branch).filter((a) => a.active).map((a) => {
+export function restoreRequestWith(verifier: Verifier, branch: SessionEntry[], messages: AgentMessage[]): AgentMessage[] {
+  const stubbed = new Map(archivesOnBranch(branch, verifier).filter((a) => a.active).map((a) => {
     const projected = { ...a.source.message, content: a.replacement };
-    return [json(projected), a.source.message.content] as const;
+    return [json(projected), a] as const;
   }));
   return messages.map((message) => {
-    const original = originals.get(json(message));
-    return original === undefined ? message : { ...message, content: structuredClone(original) } as AgentMessage;
+    const archive = stubbed.get(json(message));
+    if (archive === undefined) return message;
+    verifiedPayload(archive, verifier);
+    return { ...message, content: structuredClone(archive.source.message.content) } as AgentMessage;
   });
 }
 
-export function planArchive(branch: SessionEntry[], projection: ProjectedSessionEntry[], contextWindow: number, policy: Readonly<ArchivePolicy>, context: ArchiveContext): { entries: SessionBoundaryDraft[]; reason: string } {
+export function planArchiveWith(verifier: Verifier, branch: SessionEntry[], projection: ProjectedSessionEntry[], contextWindow: number, policy: Readonly<ArchivePolicy>, context: ArchiveContext): { entries: SessionBoundaryDraft[]; reason: string } {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) throw new Error("Context archive requires a positive model context window");
   if (context.tokens !== null && (!Number.isFinite(context.tokens) || context.tokens < 0)) throw new Error("Context archive requires non-negative context usage or null");
-  const archives = archivesOnBranch(branch);
+  const archives = archivesOnBranch(branch, verifier);
   const estimate = context.tokens === null
     ? projection.reduce((total, p) => total + p.messages.reduce((n, m) => n + estimateTokens(m), 0), 0)
     : context.tokens;
@@ -361,7 +413,7 @@ export function planArchive(branch: SessionEntry[], projection: ProjectedSession
   let targets = 0;
   for (const candidate of candidates) {
     if (targets >= policy.maxTargets || (savedTokens >= policy.minBatchTokens && estimate - savedTokens <= contextWindow * policy.lowWatermark)) break;
-    const record: ArchiveRecord = { version: 1, entryId: candidate.source.id, sha256: digest(candidate.source.message), selection: candidate.selection };
+    const record: ArchiveRecord = { version: 1, entryId: candidate.source.id, sha256: verifier.digest(candidate.source.message), selection: candidate.selection };
     const content = replacementFor(record, candidate.source);
     const saving = estimateTokens(candidate.source.message) - estimateTokens({ ...candidate.source.message, content } as AgentMessage);
     if (saving <= 0) continue;

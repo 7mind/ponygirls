@@ -185,6 +185,16 @@ Missing/changed/malformed archive evidence aborts the affected operation visibly
 before sending unverifiable stubs; it is not replaced by an invented summary or a
 fresh file read. Enablement and threshold commands change **settings only**, not
 corrupt archive evidence.
+
+A running extension instance serialises and hashes an original once per message
+object, when it first sees the manifest on a branch, not again at every request
+and boundary. Whatever hands an original's content out (`read`, `find`, and
+restoration while OFF) hashes it at that moment, every time. A changed session
+file, a reload, a resume or a fork brings new objects and is verified in full.
+One case is no longer refused in advance: Pi documents session entries as never
+modified, but if other code in the same process changes an already hashed
+message in place, its stub keeps being sent until the original is next used,
+and that use fails visibly; from then on every request is refused as before.
 For session corruption, retain the file, investigate, or navigate to an intact
 branch; do not hand-delete manifests/edits as an automatic recovery policy.
 
