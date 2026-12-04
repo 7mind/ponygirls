@@ -190,6 +190,26 @@ abstract class RawStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
     intercept[Judged](raws.window("a",refusing,pin,0,window)); intercept[Judged](raws.manifest("c",refusing,nothing,None))
   }}
 
+  on(StorePart.Accounts,StorePart.Raw)("the judgement of a manifest, a pin and a window is given a view that cannot write: the view is no unit that may write and its reads of the library are no store, whatever the judgement tests them for, and the session's re-check accepts on it") { store { s =>
+    val raws=s.raws(window); val auth=s.auth(s.config)
+    val id=lines(s); val (_,identity)=session(auth,"a")
+    var judged=0
+    val probing: AccountReading => Unit = view => {
+      // What a judgement could reach by testing what it is given.
+      view match {
+        case unit: AccountUnit => fail(s"the judgement's view is a unit that may write: ${unit.getClass.getName}")
+        case _ => ()
+      }
+      view.accounts match {
+        case store: ponygirls.auth.AccountStore => fail(s"the library's reads of the judgement's view are a store that writes: ${store.getClass.getName}")
+        case _ => ()
+      }
+      auth.currentBrowser(view,identity); judged+=1
+    }
+    val pin=raws.pin("a",probing,id,3,0)
+    assertEquals((raws.manifest("a",probing,id,None).revision,raws.window("a",probing,pin,0,window).toList,judged),(3,utf8(third.raw).take(window).toList,3))
+  }}
+
   on(StorePart.Accounts,StorePart.Raw)("raw judges the visibility alone, then the revision: a reader that may not read the source and an id that names none are one answer, before the revision is looked at; a revision below 1 is invalid, one the source does not have is not found; a manifest and a pin refuse a revision and a file that are not there") { store { s =>
     val raws=s.raws(window); val auth=s.auth(s.config)
     val id=lines(s); val nothing=UUID.randomUUID()
