@@ -272,7 +272,9 @@ abstract class RawStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
     List(reader.pin(one,3,0) -> utf8(third.raw),reader.pin(many,1,1) -> utf8(several(1).content)).foreach { (pin,bytes) =>
       val total=bytes.length.toLong
       assertEquals(pin.file.bytes,total)
-      List((-1L,3L),(3L,3L),(5L,2L),(total-2,total+1),(total,total+1),(total+5,total+6),(0L,-1L)).foreach { (from,until) =>
+      // The last three lie beyond what a store's cut can take as a position: refused as the others are, by no failure of the store.
+      val far=Int.MaxValue.toLong
+      List((-1L,3L),(3L,3L),(5L,2L),(total-2,total+1),(total,total+1),(total+5,total+6),(0L,-1L),(far-1,far),(far,far+1),(Long.MaxValue-1,Long.MaxValue)).foreach { (from,until) =>
         assertEquals(refusal(reader.window(pin,from,until)).map(_.code),Some("internal"),s"bytes $from until $until of $total")
       }
       assertEquals(reader.window(pin,total-1,total).toList,bytes.takeRight(1).toList,"the last byte")
