@@ -47,10 +47,14 @@ pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
   Items originating in the active session carry a `[this session]` marker in
   both tabs and in detail. They appear first in both tabs, in non-TUI summaries,
   and in ID completions, oldest by creation time first. Items of other sessions
-  follow in creation order; within a kind, ties follow the ascending number. Rows
+  follow: each kind in the order of its numbers, which is the order in which its
+  items were created, and a question and an action placed by their creation times
+  (a clock set back between two items of one kind does not reorder them). Rows
   show creation and last-modification ages (for example, `2h 30m ago`). Long titles
   are ellipsized to reserve room for both ages; narrow rows place ages below the
-  title instead. Ages refresh while the inbox is open.
+  title instead, and below about 55 columns the id, status and session marker leave
+  the title little or no room (the preview below the list shows it). Ages refresh
+  while the inbox is open, when one of the shown ages changes.
 - The preview below the list and the detail view show the item: for a question its
   text, context, options and recommendation; for an operator action its request,
   instructions and context. Both ages with UTC timestamps at minute precision, the
@@ -58,16 +62,23 @@ pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
   Recommended options carry a ★ and the accent colour.
 - An option of a question is chosen where it stands, in the list and in the detail
   view: **1–9** chooses that option (**o** the first), **↑/↓** and the digits move
-  the choice, and the question, its context and the recommendation stay in view.
-  **^S** saves the chosen option as the answer, **e** edits its text first, **esc**
-  discards the choice.
+  the choice, and the question, its context and the recommendation stay on the
+  screen. Where the pane is too small for all of it, the chosen option is what is
+  kept in view: the preview scrolls to it, and the list gives up lines for it, down
+  to the row of the question being answered. **^S** saves the chosen option as the
+  answer, **e** edits its text first, **esc** discards the choice. A choice made on
+  a question that is then changed elsewhere (answered, dismissed or reopened by
+  another session) is dropped with a notice; nothing was typed, so nothing is lost.
 - Free text (an answer, or the note of an operator action) is written in a
   multiline editor below the item it belongs to; **PgUp/PgDn** scroll the item
   while the editor is open. Nothing is saved by moving the selection or by Enter.
   Press Escape twice in a row to leave modified text. Opening the same editor for
   the same item at the same revision restores the draft, even after closing the
-  inbox. Drafts are kept in memory for the current Pi session only; saving clears
-  the draft for that item.
+  inbox. One draft is kept per item and outcome: an answer; for an operator action
+  a note for done and a reason for a dismissal, side by side. **e** on a chosen
+  option starts from that option's text, not from a kept draft (**a** resumes the
+  draft). Drafts are kept in memory for the current Pi session only; saving clears
+  the drafts of that item.
 - Saving the final pending item as answered or done automatically closes the pane.
   Editing history or dismissing an item keeps it open.
 - **↑/↓** selects; **⏎** expands detail; **PgUp/PgDn** scrolls; **tab** toggles
@@ -172,9 +183,15 @@ An operator action:
 ```
 
 `request` says in one sentence what the user is asked to do, `instructions` gives
-the exact steps or commands, and `context` says why and what waits on it. An
-argument of the other kind (`options` on a request, `instructions` on a question)
-is refused, not dropped.
+the exact steps or commands, and `context` says why and what waits on it.
+
+Every action takes its own arguments only: `ask` the question, context, options,
+recommended and recommendation; `request` the request, instructions and context;
+`list` status, offset and limit; `get` the id; `answer` the id, revision and
+answer; `done` and `dismiss` the id, revision and note. A call with any other
+declared argument (`options` on a request, `answer` on a request, `options` on a
+report) is refused with the actions that argument belongs to, and stores nothing:
+no argument is dropped silently. An argument given as `null` counts as left out.
 
 Call `inbox` with `action: "list"` to read summaries of both kinds. `status` may be
 `pending`, `answered`, `done`, `dismissed`, or `all`; `offset` and `limit` paginate
@@ -339,7 +356,11 @@ items nor the session journal. The store reports a generation (SQLite's
 `data_version` for other connections' commits, a counter for its own), and the
 project's items are read again only after it moved. The journal is read
 whole once per session, then only its new entries. The badge is repainted when
-its counts change, and the list draws only the rows it shows.
+its counts change. The list draws at most the eight rows it can show, whatever the
+tab holds. With the inbox open, a poll asks for a frame only when a stored item,
+a failure to load, or one of the ages on the screen changed, and a key bound to
+nothing asks for none. A list of both kinds is read inside one read transaction,
+so it is a state that existed.
 
 The database and its immediate directory are private to the Unix user. Questions,
 requests, context, answers and notes remain plaintext local data and appear in

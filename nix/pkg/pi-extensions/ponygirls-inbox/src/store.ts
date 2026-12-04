@@ -232,8 +232,9 @@ function checkRevision(item: InboxItem, revision: number): void {
 }
 
 /**
- * Both kinds in one list, oldest first. Each kind keeps its ascending numbers whatever its timestamps say;
- * of a question and an action created at the same instant the question comes first.
+ * Both kinds in one list, oldest first. Each kind keeps its ascending numbers, which are the order of its
+ * creation, whatever its timestamps say (a clock set back does not reorder a kind); a question and an action are
+ * placed by their creation times, and of two created at the same instant the question comes first.
  */
 function interleave(questions: readonly Question[], actions: readonly OperatorAction[]): InboxItem[] {
 	const items: InboxItem[] = [];
@@ -536,9 +537,16 @@ export class SqliteInboxStore implements InboxStore {
 	list(project: string): InboxItem[] {
 		this.ensureOpen();
 		validateProject(project);
-		const questions = this.database.prepare(`SELECT ${QUESTION_COLUMNS} FROM decisions WHERE project = ? ORDER BY number`).all(project).map(questionFromRow);
-		const actions = this.database.prepare(`SELECT ${ACTION_COLUMNS} FROM operator_actions WHERE project = ? ORDER BY number`).all(project).map(actionFromRow);
-		return interleave(questions, actions);
+		// Two tables, one state: inside a read transaction no other connection commits between the two reads.
+		// It is not a change, so it does not go through transaction() and leaves the generation alone.
+		this.database.exec("BEGIN");
+		try {
+			const questions = this.database.prepare(`SELECT ${QUESTION_COLUMNS} FROM decisions WHERE project = ? ORDER BY number`).all(project).map(questionFromRow);
+			const actions = this.database.prepare(`SELECT ${ACTION_COLUMNS} FROM operator_actions WHERE project = ? ORDER BY number`).all(project).map(actionFromRow);
+			return interleave(questions, actions);
+		} finally {
+			this.database.exec("COMMIT");
+		}
 	}
 
 	get(project: string, id: string): InboxItem {

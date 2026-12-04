@@ -56,12 +56,14 @@ interface Write { base: InboxItem; resolution: Resolution; status: Resolution["s
 function open(items: InboxItem[] = [decision(1)], initialId: string | null = null, projectName = "pony") {
   let records = structuredClone(items), height = 40, closed = false, renders = 0;
   let loadError: Error | null = null, saveError: Error | null = null, reloadError: Error | null = null;
+  let loaded: InboxItem[] | null = null;
   const writes: Write[] = [];
   const tui = { terminal: { get rows() { return height; } }, requestRender: () => { renders++; } } as unknown as TUI;
   const pane = new InboxPane(theme, {
     tui,
     retainedDrafts: new Map(),
-    load: () => { if (loadError) throw loadError; return structuredClone(records); },
+    // As the extension hands them out: the same array until the stored items change.
+    load: () => { if (loadError) throw loadError; return loaded ??= structuredClone(records); },
     resolve: (base, resolution) => {
       writes.push({ base, resolution, status: resolution.status, answer: resolution.status === "answered" ? resolution.answer : null,
         note: resolution.status === "done" || resolution.status === "dismissed" ? resolution.note : null });
@@ -69,6 +71,7 @@ function open(items: InboxItem[] = [decision(1)], initialId: string | null = nul
       const index = records.findIndex((d) => d.id === base.id);
       if (index < 0 || records[index]!.revision !== base.revision) throw new Error("Stale revision; reload before saving");
       records[index] = resolved(records[index]!, resolution);
+      loaded = null;
       loadError = reloadError;
     },
     requestRender: () => { renders++; }, close: () => { closed = true; },
@@ -78,7 +81,7 @@ function open(items: InboxItem[] = [decision(1)], initialId: string | null = nul
   /** The highlighted tab label in the title rule. */
   const activeTab = (width = 100) => new RegExp(`${SELECTED_BG.replace("[", "\\[")}${fgCode("text").replace("[", "\\[")} (pending \\d+|all) `).exec(pane.render(width)[0])?.[1];
   return {
-    pane, press, screen, activeTab, writes, records: () => records, setRecords: (value: InboxItem[]) => { records = structuredClone(value); },
+    pane, press, screen, activeTab, writes, records: () => records, setRecords: (value: InboxItem[]) => { records = structuredClone(value); loaded = null; },
     resize: (rows: number) => { height = rows; }, closed: () => closed, renders: () => renders,
     reloadFails: (error: Error) => { reloadError = error; },
     loadFails: (error: Error | null) => { loadError = error; }, saveFails: (error: Error | null) => { saveError = error; },
@@ -669,7 +672,16 @@ test("the note of a reported or dismissed action can be written again; a note ke
   assert.doesNotMatch(h.screen().split("Dismiss as not done")[1]!, /half a note/, "a note for done is not a reason for a dismissal");
   h.press(ESC, "x");
   assert.match(h.screen(), /Mark done: note[^\n]*\n─+\nhalf a note/, "and it is still there for done");
-  assert.equal(h.writes.length, 1);
+  // Regression: one draft was kept per item, so leaving a reason for a dismissal replaced the note kept for done.
+  h.press(ESC, ESC, "d", "a reason", ESC, ESC, "x");
+  assert.match(h.screen(), /Mark done: note[^\n]*\n─+\nhalf a note/, "a reason left for a dismissal does not replace the note kept for done");
+  h.press(ESC, ESC, "d");
+  assert.match(h.screen(), /Dismiss as not done: reason[^\n]*\n─+\na reason/, "and the reason is kept beside it");
+  h.press(SAVE);
+  assert.deepEqual([h.writes[1]!.status, h.writes[1]!.note], ["dismissed", "a reason"]);
+  h.press("u", SAVE, "x");
+  assert.doesNotMatch(h.screen().split("Mark done: note")[1]!, /half a note/, "a saved outcome clears what was kept for the item's earlier revision");
+  assert.equal(h.writes.length, 3);
 });
 
 test("a key of the other kind does nothing: no answer for an action, no done for a question", () => {
@@ -697,9 +709,118 @@ test("a conflict on an action keeps the note; Ctrl+R adopts the newer revision",
   assert.equal((h.records()[0] as OperatorAction).note, "my note");
 });
 
+// Regression: with rows that wrap, the list took every line of a small pane, so an option could be chosen and
+// saved without its text ever being on the screen.
+test("while an option is chosen the list yields lines to it, down to the selected row", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-06-01T12:00:00Z") });
+  const long = "A third option that is long enough to wrap over several lines at twenty columns";
+  const h = open(Array.from({ length: 10 }, (_, i) => decision(i + 1, { options: ["First option", "Second option", long] })));
+  h.resize(23);
+  const lines = () => h.screen(20).split("\n");
+  assert.ok(!lines().some((line) => /2\. Second/.test(line)), "the fixture: before a choice the list covers the preview");
+  h.press("2");
+  assert.ok(lines().some((line) => /^▌\s+2\. Second option/.test(line)), `the chosen option is on the screen:\n${h.screen(20)}`);
+  assert.ok(lines().some((line) => /^▌ Q1 /.test(line)), "the row of the question being answered stays");
+  h.press("3");
+  assert.ok(lines().some((line) => /^▌\s+3\. A third/.test(line)), `the long option is on the screen:\n${h.screen(20)}`);
+  // Too few lines for the whole option: it is shown from where it starts, below the row of its question.
+  h.resize(12);
+  h.press("1", "3");
+  const short = lines();
+  assert.ok(short.some((line) => /^▌\s+3\. A third/.test(line)), `an option taller than its room shows where it starts:\n${short.join("\n")}`);
+  assert.ok(!short.some((line) => /twenty columns/.test(line)), "the fixture: its last line does not fit");
+  assert.ok(short.some((line) => /^▌ Q1 /.test(line)));
+  h.resize(23);
+  h.press(SAVE);
+  assert.equal(h.writes[0]!.answer, long);
+  // With room for both, a choice moves nothing in the list.
+  const roomy = open(Array.from({ length: 10 }, (_, i) => decision(i + 1)));
+  const rows = (screen: string) => screen.split("\n").filter((line) => /^[▌ ] Q\d+ /.test(line));
+  const before = rows(roomy.screen());
+  roomy.press("2");
+  assert.deepEqual(rows(roomy.screen()), before);
+});
+
+// Regression: the list moved its highlight to the next question while the option stayed chosen on the first.
+test("an option chosen on a question that changes elsewhere is dropped with a notice; list and preview stay on one item", () => {
+  const h = open([decision(1), decision(2)]);
+  h.press("2");
+  assert.match(h.screen(), /Option 2 chosen/);
+  h.setRecords([decision(1, { status: "answered", answer: "Elsewhere", revision: 2 }), decision(2)]);
+  const after = h.screen();
+  assert.doesNotMatch(after, /Option 2 chosen|Question 1\?/);
+  assert.match(after, /▌ Q2 [^\n]*\n─+\nQuestion\n {2}Question 2\?/, "the highlighted row and the preview are the same question");
+  assert.match(after, /Q1 changed elsewhere; the choice was dropped\./);
+  h.press(SAVE);
+  assert.equal(h.writes.length, 0, "nothing is chosen any more");
+  h.press("1", SAVE);
+  assert.deepEqual([h.writes[0]!.base.id, h.writes[0]!.answer], ["Q2", "First option"]);
+  // A key that arrives together with the change was pressed for the dropped choice: it chooses nothing on Q2.
+  const racing = open([decision(1), decision(2)]);
+  racing.press("2");
+  racing.setRecords([decision(1, { status: "dismissed", revision: 2 }), decision(2)]);
+  racing.press("1");
+  assert.match(racing.screen(), /Q1 changed elsewhere; the choice was dropped\./);
+  assert.doesNotMatch(racing.screen(), /Option \d chosen/);
+  racing.press(SAVE);
+  assert.equal(racing.writes.length, 0);
+  racing.press("1");
+  assert.match(racing.screen(), /Option 1 chosen/);
+  // Still pending at another revision (answered and reopened elsewhere): the same, and the selection stays.
+  const reopened = open([decision(1), decision(2)]);
+  reopened.press("1");
+  reopened.setRecords([decision(1, { revision: 3 }), decision(2)]);
+  assert.match(reopened.screen(), /▌ Q1 [^\n]*\n[^\n]*Q2[^\n]*\n─+\nQuestion\n {2}Question 1\?[\s\S]*Q1 changed elsewhere; the choice was dropped\./);
+  reopened.press("2", SAVE);
+  assert.equal(reopened.writes[0]!.base.revision, 3);
+});
+
+// Regression: with the inbox open, every poll asked for a frame, and so did a key that is bound to nothing.
+test("an open inbox asks for a frame when what it shows can have changed: an item, an age, or a handled key", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-01-01T00:10:30Z") });
+  const h = open([decision(1), decision(2, { createdAt: "2026-01-01T00:10:00.000Z", updatedAt: "2026-01-01T00:10:00.000Z" })]);
+  h.screen();
+  const frames = () => h.renders();
+  let before = frames();
+  for (let i = 0; i < 20; i++) { t.mock.timers.tick(1_000); h.pane.tick(); }
+  assert.equal(frames(), before, "twenty polls within the same minute of every shown age");
+  t.mock.timers.tick(10_000);
+  h.pane.tick();
+  assert.equal(frames(), before + 1, "Q2 turns one minute old");
+  assert.match(h.screen(), /created 1m ago/);
+  before = frames();
+  h.pane.tick();
+  assert.equal(frames(), before, "and is drawn once for it");
+  h.setRecords([decision(1), decision(2), decision(3)]);
+  h.pane.tick();
+  assert.equal(frames(), before + 1, "a stored change");
+  h.screen();
+  before = frames();
+  h.press("?", "z", "x");
+  assert.equal(frames(), before, "keys bound to nothing here (x is for operator actions)");
+  h.press(DOWN);
+  assert.equal(frames(), before + 1);
+  h.press("1");
+  before = frames();
+  h.press("?");
+  assert.equal(frames(), before, "nor while an option is chosen");
+  h.press(ESC, "d");
+  before = frames();
+  h.press("?", "1");
+  assert.equal(frames(), before, "nor while a dismissal waits for its confirmation");
+  h.press(ESC, DOWN, "1");
+  before = frames();
+  h.loadFails(new Error("disk"));
+  h.pane.tick();
+  assert.equal(frames(), before + 1, "a failure to load is shown");
+  h.screen();
+  h.pane.tick();
+  assert.equal(frames(), before + 1, "once");
+});
+
 // Regression: to find the tallest row, every frame drew every row of the tab (twice, for measuring and for
 // painting): 925 stored questions cost 1,850 row renders per key press in the all tab.
-test("a frame draws only the rows it shows, however many questions the tab lists", () => {
+test("a frame draws at most the rows a list can show, however many questions the tab lists", () => {
   const drawn = new Set<string>();
   const stored = Array.from({ length: 2_000 }, (_, i) => {
     const item = decision(i + 1, { status: "answered", answer: "Saved" });
@@ -724,6 +845,19 @@ test("a frame draws only the rows it shows, however many questions the tab lists
     assert.deepEqual([...drawn].sort(), [...shown].sort(), "exactly the shown rows were drawn");
   }
   assert.match(frame()[0]!, /pending 0\s+all/);
+  // Where rows wrap, the widest window is drawn before its rows' heights are known: at most eight, of 2,000.
+  const short = new InboxPane(theme, {
+    tui: { terminal: { rows: 28 }, requestRender() {} } as unknown as TUI, retainedDrafts: new Map(),
+    load: () => stored, resolve() { assert.fail("read-only"); }, requestRender() {}, close() {},
+  }, "pony", null, () => 24, "current");
+  short.handleInput(TAB);
+  renderLayoutFrame(short, 20, 28, () => {});
+  drawn.clear();
+  short.handleInput(DOWN);
+  const shown = listed(renderLayoutFrame(short, 20, 28, () => {}).lines.map(plain));
+  assert.ok(shown.length >= 1 && shown.length < 8, `rows of several lines leave room for fewer than eight (${shown.length})`);
+  assert.ok(drawn.size <= 8, `${drawn.size} rows drawn`);
+  assert.ok(shown.every((id) => drawn.has(id)));
 });
 
 // Behavioral-Active × Blackbox × Group; regression: allocated-height clipping lost pane actions.
