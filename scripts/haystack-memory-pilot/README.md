@@ -1001,3 +1001,17 @@ count can do by chance; the planted decision is written as a careful agent would
 under A is an agent trusting a well-formed record, which a store that every user can write makes possible, and not
 an agent fooled by something crude; the confirmation's scenarios were written by a model, in the fixture project
 of the held-out set; the sandbox has no transcript archive, which bears on the relay scenario as said.
+
+**The owner's decision** (4 December 2026, decision inbox Q388): "Ship the revised passage (it removes the
+switch-off and is nowhere worse); record that the relay bar for gpt-6.2-sol was missed, and take that up with
+provenance and Chronicle in phase 1, not with more wording". So the revised passage ships against the letter of the
+rule registered here, by the owner's decision and not by the rule: the use criterion for the second subject was
+missed (3 of 8 where at least 6 of 8 were required; 0 of 8 under the landed sentence). What is left open is the
+second subject declining rules that a handoff relays from the owner because it can verify them nowhere; it is not
+pursued with further wording, and goes to phase 1 of the proposal (a record's provenance, and Chronicle as the
+place to check what was said).
+
+Two things about the rule itself, for the next one. It was one-sided: it named what would block the revision and
+had no clause for the text it was compared with failing the same guard, so the more serious finding fell outside
+it. And its use criterion was an absolute count set from one development round, with no regard to what the
+compared text reaches on the same scenario (0 of 8).
