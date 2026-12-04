@@ -405,6 +405,10 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   // A membership added or removed, and a user row that changes, advance the security epoch; one that is as it was does not.
   def share(owner: String,reader: String): Unit = synchronized { if(sharing.add((owner,reader))) secured() }
   def revokeSharing(owner: String,reader: String): Unit = synchronized { if(sharing.remove((owner,reader))) secured() }
+  /** Every membership removed at once. Each one removed advances the security epoch, as its revocation does; where
+    * there is none, nothing advances. (PostgreSQL's leg of the run authority empties its table of members by one
+    * TRUNCATE, whose trigger advances the epoch once for the statement, whatever the table held.) */
+  def revokeAllSharing(): Unit = synchronized { val held=sharing.size; sharing.clear(); secured(held) }
   def setEnabled(owner: String,value: Boolean): Unit = synchronized { users.get(owner).filter(_.enabled!=value).foreach { user => users(owner)=user.copy(enabled=value); secured() } }
   /** What a purge leaves for the maintenance: the stored content of the purged sources' revisions, by source, as the
     * number of epochs that held it (`ch_epochs` and their rows; none for a revision outside the epoch layout). */

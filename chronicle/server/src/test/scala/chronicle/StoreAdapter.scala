@@ -390,9 +390,17 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
+  /** Ends every sharing the store holds, at once: each membership is removed as [[revokeSharing]] removes it and
+    * advances the security epoch. This store's alone, and no member of [[ContractStore]]: for the run authority's
+    * case of a sharing that is emptied whole, which PostgreSQL's leg arranges by a statement of its own
+    * (RunAuthorizationTest). */
+  def revokeAllSharing(): Unit = value.revokeAllSharing()
   def disable(user: String): Unit = value.setEnabled(user,false)
   def accounts: AccountUnits = value.accounts
   def auth(declared: Config): Auth = Auth.over(value.accounts,declared,new JobBudget(JobLimits.production,clock),clock)
+  /** The run authority of a process on this store ([[MemoryRunAuthorization]]): `auth` is that process's `Auth`
+    * over this store ([[auth]]). This store's alone: PostgreSQL's is production's (PostgresRunAuthorization). */
+  def authorization(auth: Auth): RunAuthorization = new MemoryRunAuthorization(value,auth,value)
   /** The directory of a unit as `auth` reads it. */
   private def directory(auth: Auth,unit: AccountUnit): Vector[ponygirls.auth.AccountUser] = unit.accounts.directory(auth.accounts.map(_.settings),auth.declared)
   def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult = value.accounts.write { unit =>
