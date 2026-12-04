@@ -86,10 +86,11 @@ abstract class RunAuthorizationContract extends munit.FunSuite {
 
 /** The in-memory leg: the contract's cases on the in-memory store (MemoryStore) with its own run authority
   * (MemoryRunAuthorization), arranged as PostgreSQL's leg arranges them, by the store's ports and hooks: the reader's
-  * session is made by a sign-in of a process's `Auth` over the store and ended by its sign-out; sharing is the store's.
-  * Two changes are arranged otherwise than on PostgreSQL, each by a hook of the store: a sharing emptied whole
-  * (MemoryStore.revokeAllSharing; PostgreSQL's leg truncates its table of members), and the purge of the source
-  * (ContractStore.purge; PostgreSQL's leg makes the owner's mutation, which has no port in memory until slice C3c).
+  * session is made by a sign-in of a process's `Auth` over the store and ended by its sign-out; sharing is the store's;
+  * the purge of the source is the owner's mutation, made through that `Auth` by a session of the owner's
+  * (Auth.mutate, Operation.Purge; [[OwnerMutations]]). One change is arranged otherwise than on PostgreSQL, by a hook
+  * of the store: a sharing emptied whole (MemoryStore.revokeAllSharing; PostgreSQL's leg truncates its table of
+  * members).
   *
   * Three cases are this leg's alone, for what the contract's nine cannot tell on this store.
   *
@@ -119,6 +120,7 @@ final class DummyRunAuthorizationTest extends RunAuthorizationContract {
     assert(archive.publish(archive.claim(archive.knownProfiles,ClaimScope.Owner("a"),300).get,Nil))
     store.share("a","b")
     val reader=auth.browser(Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2)
+    val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     assertEquals(archive.session("b",source.sessionId).ownerId,"a")
     val authority=store.authorization(auth)
     val fixture=new RunAuthorizationFixture {
@@ -130,9 +132,9 @@ final class DummyRunAuthorizationTest extends RunAuthorizationContract {
       // Every membership at once, by the store's hook: no port removes them so.
       def truncateSharing(): IO[Unit] = IO.blocking(store.revokeAllSharing())
       def disableReader(): IO[Unit] = IO.blocking(store.disable("b"))
-      // By the store's hook: an `Auth` over the in-memory units refuses an owner's mutation until the mutations have
-      // their port. Slice C3c moves this purge to `Auth.mutate`, as PostgreSQL's leg makes it.
-      def purgeSource(): IO[Unit] = IO.blocking(store.purge(source.sessionId))
+      def purgeSource(): IO[Unit] = IO.blocking {
+        auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(source.sessionId))); ()
+      }
       def updateSource(): IO[Unit] = IO.blocking {
         archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=original.metadata.copy(title="new synthetic head"))); ()
       }

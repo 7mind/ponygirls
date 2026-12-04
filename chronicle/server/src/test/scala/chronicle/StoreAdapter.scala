@@ -402,9 +402,9 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
   /** Ends every sharing the store holds, at once: each membership is removed as [[revokeSharing]] removes it and
-    * advances the security epoch. This store's alone, and no member of [[ContractStore]]: for the run authority's
-    * case of a sharing that is emptied whole, which PostgreSQL's leg arranges by a statement of its own
-    * (RunAuthorizationTest). */
+    * advances the security epoch, a member of a group of the owners' mutations as what [[share]] gave. This store's
+    * alone, and no member of [[ContractStore]]: for the run authority's case of a sharing that is emptied whole,
+    * which PostgreSQL's leg arranges by a statement of its own (RunAuthorizationTest). */
   def revokeAllSharing(): Unit = value.revokeAllSharing()
   def disable(user: String): Unit = value.setEnabled(user,false)
   def accounts: AccountUnits = value.accounts
