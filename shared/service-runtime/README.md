@@ -85,6 +85,18 @@ resets isolation, read-only, auto-commit and network timeout on return. A pooled
 least 3 min); failed logins are retried in the background with a back-off up to 5 s. The pool logs through SLF4J without
 a provider: nothing (a provider added later must silence `com.zaxxer.hikari`).
 
+**Isolation level.** The pool is told its isolation level, `TRANSACTION_READ_COMMITTED` (PostgreSQL's default), so that
+it does not depend on reading it. HikariCP 7.1.0 reads the level (`SHOW TRANSACTION ISOLATION LEVEL`, after an empty
+statement) only from the first connection a pool makes, under the validation bound V. Untold, a pool whose read was cut
+by that bound had no level and set up no connection again: every borrower failed `connection-unavailable` as long as the
+pool lived (Haystack's `serve` and `migrate`, run that way, ended at their start). Told, such a pool drops that first
+connection and serves on the next ones, each of which is sent `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION
+LEVEL READ COMMITTED` once, in its set-up. A pool that reads READ COMMITTED from its first connection sends what it sent
+before. Where `default_transaction_isolation` is another level (in the cluster's configuration or as the role's setting)
+every connection is sent that statement in its set-up, and after a callback that changed the level the pool restores
+READ COMMITTED, not the level it read; transactions run at that other level as before, because the reset's `DISCARD ALL`
+undoes the statement at each borrow.
+
 **Tightened timeouts.** `ServerTimeout.tightenSession(timeouts*)` and `ServerTimeout.tightenTransaction(timeouts*)` are
 the one SQL statement that bounds PostgreSQL's `statement_timeout`, `lock_timeout` and
 `idle_in_transaction_session_timeout` (`ServerTimeout.Statement`, `Lock`, `IdleInTransaction`) without loosening them:
