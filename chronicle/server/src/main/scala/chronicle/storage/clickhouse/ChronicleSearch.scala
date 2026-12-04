@@ -269,8 +269,10 @@ private[clickhouse] object SearchStatements {
   * the scores of [[SearchStatements.ranked]]; and a semantic leg that is exact, an ordered scan of the vectors of
   * the corpus's runs, under a scope too, so that no read fails for a leg that came short.
   *
-  * '''Bounds.''' Every statement of an admitted read is ended after `StorageLimits.admittedStatement` and the read
-  * fails `DeadlineExceeded`. The ranking evaluates on the server; what reaches the process is a page: at most 100
+  * '''Bounds.''' Every statement of the storage's own in an admitted read is ended after
+  * `StorageLimits.admittedStatement` and the read fails `DeadlineExceeded`; the reads by key (the reader's row, the
+  * rows of the page's sources, the revisions) are the engine's statements, under the engine's bound, and fail
+  * `Unavailable`. The ranking evaluates on the server; what reaches the process is a page: at most 100
   * hits, 300 facet values, 100 tags, or the 1,001 ids of a scope. */
 private[clickhouse] trait SearchPorts extends SearchIndex with StorageUnits {
   import ChronicleKinds.*

@@ -4541,7 +4541,7 @@ the 60 seconds of a unit).
 
 **Which production path removes a replaced lineage's tag counts.** The contracts' publication hook removes them
 itself: `ClickHouseAdapter.storePublication` deletes the `ch.ltag` rows of the lineage that the source had published
-(`ClickHouseAdapter.scala:534`), because it writes a publication's rows directly and leaves no entry for a
+(`ClickHouseAdapter.scala:542`), because it writes a publication's rows directly and leaves no entry for a
 retirement. So no contract case shows what production does. Production: a root's switch that replaces a lineage puts
 an entry `lineage` for it in its own unit (`ChroniclePublication.scala:276`); the worker calls `retire` of its claim
 after the switch (`Models.scala:576`; `PublicationPorts.retire`, `ChroniclePublication.scala:497`), and where a
@@ -4557,7 +4557,7 @@ answer of search, facets and the tag catalog stay. Mutation m16 (the step leaves
 the other path that must remove them, with the source's other rows: slice A5 (17.9).
 
 **How the fixture counts search rows; `document`; the query vector.**
-`ContractStore.searchRows` on this store (`ClickHouseAdapter.scala:572-575`): `entries` is the sum of the lengths of
+`ContractStore.searchRows` on this store (`ClickHouseAdapter.scala:580-583`): `entries` is the sum of the lengths of
 the runs of every scope row, which is the pieces that the published generations hold, because this store keeps no
 search entry beside a piece (its publication has no last phase); `tags` is the number of `ch.ltag` rows, of every
 lineage, a replaced one's until its retirement. Only `SearchMaintenanceContract` reads the count, and none of its
@@ -4641,5 +4641,44 @@ worker run" of `ClaimOrderLargeContract` waits for a worker's publication of a j
 this slice's rows make a publication slower (17.6: a root of 10,000 pieces is 356 statements where it was 322); its
 waits were two minutes each, of which the second took 84 to 108 s on this leg before the search's rows, and since
 slice H14-4 each is the case's bound on this leg, 10 minutes. `Test/compile`, the fast lane, the ClickHouse lane and
-the check `chronicle-clickhouse-jvm` are run on the commit that holds this section; the PostgreSQL lane was not run
-again after the merge. Their figures, and that case's time, are in the delivery report (`round-2/lanes/final/`).
+the check `chronicle-clickhouse-jvm` are run on the commit that holds this section; the PostgreSQL lane was run
+again on it too, for the README's tables (235 suites, 2,527 cases: three more than before the merge, the merge's own).
+Their figures, and that case's time, are in the delivery report (`round-2/lanes/final/` and `final-2/`).
+
+### 17.12 After the first review of `c0cd06fd0` (2026-12-04; the integrator's rulings 7 to 9)
+
+Built, each with a case that failed first on the unchanged source (`round-3/runs/fails-first.log`) and a mutation
+(`round-3/mutations/`):
+
+- **A page of the tag catalog after a tag under a lower bound of the start** (`9ec4a8f84`). The cursor and the
+  filter's bound were one parameter of the statement, `after`: the engine refused the second page ("duplicate
+  parameter"). The cursor is `after_tag`. Case: `ClickHouseSearchTest`, "the tag catalog pages under a filter's lower
+  bound of the start…"; mutation m17.
+- **A scope is bounded for an enabled reader whose indexing is off** (`25294c9c5`). `search`, `facets` and `tags`
+  answered a reader without a corpus before they resolved its scope, so 1,001 sessions under one producer's id were
+  answered nothing where the port, the in-memory reference and PostgreSQL refuse `invalid`. They resolve and bound
+  it now and then answer the empty corpus; 17.1's sentence of the scope holds of this store there too. Case:
+  `ClickHouseSearchTest`, "a scope is bounded for an enabled reader whose indexing is off…"; mutations m18, m19.
+- **"Publications in that queue"** (`b2f66e805`, text: ruling 7): every figure is of one named run with the rows of
+  the search (tree `56a0e7542`, the engine of the base, load 69 to 74).
+
+**Not built, and why** (ruling 8: its correction crosses a limit): *the archive's tag hints materialize every head*.
+It is true of the code: for `Tag` and `Tags` of the archive, as for every other field of the archive since slice
+A4a, `ClickHouseExpressionHints` reads the reader's every head and its revision's row into the process
+(`ChronicleHints.scala:62-68`, called at `:99`) and folds, filters and orders their tags there (`:123-130`); this
+slice bounded the published generations' tags alone, by a statement over rows that hold each tag's fold
+(`ch.pubtag`). To bound the heads' tags on the server the server needs their folds, which it cannot compute (the
+port's fold is `TextFold.fold`, not a function of the server: 17.3), so the heads' tags and folds would have to be
+stored under the owner, by the ingest that switches a head. That is a stored row more in an ingest's block or a
+wider `ch.srcby`: the existing cases that pin an ingest's block change their assertions
+(`ClickHouseIngestTest.scala:112` and `:359`), which ruling 8 excludes, and `ch.srcby` is the archive index's row
+(A4b-2). Until it is built the read's heap grows with the reader's sources for every field of the archive, the tag
+fields among them: it belongs with the archive index's head rows (A4b-2) or the hints' slice (A4c).
+
+Advisories taken as text: the reads by key of an admitted read are the engine's and are not ended after 5 seconds
+(README, `SearchPorts`' Scaladoc); the README's paragraph of the layout says what 6 changed; 17.8's two lines moved
+by the merge; 17.11 said that the PostgreSQL lane was not run after the merge, and it was. Left, and found true:
+the scope row keeps whether its generation was in a current format when the row was written (`PubRow.Current`), so
+after a release that no longer answers a stored format the rows written before it would still say current, where
+the session reads decide by the running release's formats; no release has changed that list and nothing selects
+this store, and a start of such a release would have to rewrite the flags (`PublishedRows.relabel`).
