@@ -11,7 +11,11 @@ export { CustomViewToggle, type CustomViewFactory, type CustomViewUI, type Inlin
 export { completeArgument, type ArgumentChoice, type CompletionItem } from "./complete.ts";
 
 export { StatusView, type StatusViewOptions } from "./status-view.ts";
-export { FactsView, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions } from "./facts-view.ts";
+export { FactsView, factLines, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions } from "./facts-view.ts";
+export {
+  PONY_CHANNEL, PONY_ENTER, PONY_GROUP_SPAN, PONY_ORDER, checkPonyEntry, checkPonySummary, collectPonyEntries, providePonyEntry,
+  type PonyAction, type PonyEmittingBus, type PonyEntry, type PonyListeningBus, type PonyRequest, type PonySummary,
+} from "./pony.ts";
 export { PanelLayout, type PanelParts } from "./panel-layout.ts";
 export { ReadOnlyBodyPager, type BodyPagerHost } from "./read-only-body-pager.ts";
 export { confirmOperatorAction, operatorDisplay, previewOperatorText, requireOperatorUI, type OperatorTextContext } from "./operator-text.ts";
