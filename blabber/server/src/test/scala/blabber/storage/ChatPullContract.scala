@@ -88,6 +88,33 @@ abstract class ChatPullContract(adapter: StoreAdapter) extends PullFixture {
     _ = assertEquals(owned.map(p => (p.head, p.messages.map(_.seq))), Some((7, Vector(1, 4))))
   } yield () }
 
+  check("a pull far behind its room, with a limit below what lies above its cursor: of forty messages it answers the newest up to its limit, oldest first, and counts every other one that its participant is to get and none that it is not: not its own, not those addressed to another, and for a session that accepts its own account alone none of another account") { store => for {
+    alice <- agent(store, "alice", "pi:a1", "api")
+    bob <- agent(store, "bob", "pi:b1", "reviewer")
+    carol <- agent(store, "carol", "pi:c1", "worker")
+    own <- agent(store, "alice", "pi:a2", "own", accept = Accept.Own)
+    // Five kinds in turn, eight times: alice to the room, alice to carol, bob to the room, carol to the room, alice to bob.
+    _ <- (1 to 40).toList.traverse_ { n => (n % 5) match {
+      case 1 => post(store, alice, s"to the room $n")
+      case 2 => post(store, alice, s"to carol $n", Vector(carol))
+      case 3 => post(store, bob, s"bob's own $n")
+      case 4 => post(store, carol, s"carol's own $n")
+      case _ => post(store, alice, s"to bob $n", Vector(bob))
+    } }
+    // For Bob: alice's and carol's to the room and alice's to him, 24 of the 40; above his cursor 23, of which the limit leaves 20 out.
+    reviewer <- pull(store, bob, after = 2, limit = 3)
+    // For Carol: alice's and bob's to the room and alice's to her; above her cursor 18, of which the limit leaves 13 out.
+    worker <- pull(store, carol, after = 10, limit = 5)
+    // For the session that accepts its own account alone: alice's to the room, eight, sent by her other session.
+    owned <- pull(store, own, after = 0, limit = 3)
+    // The same windows without a limit below them: every message counted is one that would be delivered.
+    whole <- (pull(store, bob, after = 2, limit = 40), pull(store, carol, after = 10, limit = 40), pull(store, own, after = 0, limit = 40)).tupled
+    _ = assertEquals((reviewer.map(p => (p.head, p.messages.map(_.seq), p.omitted)), worker.map(p => (p.head, p.messages.map(_.seq), p.omitted)), owned.map(p => (p.head, p.messages.map(_.seq), p.omitted))),
+      (Some((40, Vector(36, 39, 40), 20)), Some((40, Vector(32, 33, 36, 37, 38), 13)), Some((40, Vector(26, 31, 36), 5))))
+    _ = assertEquals((whole._1.map(p => (p.messages.size, p.omitted)), whole._2.map(p => (p.messages.size, p.omitted)), whole._3.map(p => (p.messages.size, p.omitted))),
+      (Some((23, 0)), Some((18, 0)), Some((8, 0))))
+  } yield () }
+
   check("a pull acknowledges the smaller of its cursor and the answer's head, never backwards, with its sight and the activity where it gives one; once it has answered, every unit of work reads that: the roster, the room list, the absence sweep, a returning session") { store =>
     def roster(id: Long): IO[Option[(Int, Option[Instant], Activity)]] =
       store.read(_.roster(MainRoom, Everything).flatMap(_._2.find(_.id == id)).map(p => (p.ackedSeq, p.lastSeenAt, p.activity)))
