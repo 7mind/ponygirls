@@ -173,8 +173,9 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
   }}
   on(StorePart.Accounts)("an imperative account that a sign-up made resolves by its session, with a projection row and a target of its own; a sign-up may not take the id or the login of a user that is no longer declared, whatever its case, nor a name that an account holds") { store { s =>
     val base=switchedOn(s.config)
-    // A user that an earlier start declared and this deployment no longer has: its row is kept, disabled.
-    val former=base.users.head.copy(id="former-user",login="former-login",admin=false)
+    // A user that an earlier start declared and this deployment no longer has: its row is kept, disabled. Its id and
+    // its login have upper-case letters and a sign-up's name has none: only a comparison without ASCII case finds them.
+    val former=base.users.head.copy(id="Former-User",login="Former-Login",admin=false)
     started(s,base.copy(users=base.users:+former))
     started(s,base)
     val auth=s.auth(base); val accounts=new Dispatcher(auth)
@@ -194,7 +195,10 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
       val reply=accounts.signUpReply(taken)
       assertEquals((reply.status,reply.body.hcursor.downField("error").get[String]("code").toOption),(409,Some("username-unavailable")),taken)
     }
-    assert(s.queue.owners.get("former-user").exists(!_.enabled),"the user that is no longer declared keeps its row, disabled")
+    // The projection's own answer for each name (AccountUnit.retained). At a sign-up the id is also answered by the
+    // library's history of fingerprints, the login by the projection alone.
+    assertEquals(s.accounts.write(unit => List("former-user","former-login",name,"former").map(unit.retained)),List(true,true,true,false))
+    assert(s.queue.owners.get("Former-User").exists(!_.enabled),"the user that is no longer declared keeps its row, disabled")
   }}
   on(StorePart.Accounts)("the projection row of a user is answered as it stands: its login and its credential while it is enabled, neither once it is disabled, and nothing of a user the store does not know") { store { s =>
     def row(id: String): (Boolean,Option[String],Boolean) = s.accounts.read(unit => (unit.enabled(id),unit.login(id),unit.credential(id).nonEmpty))
