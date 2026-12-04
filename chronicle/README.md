@@ -905,8 +905,9 @@ so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that
 as the lane, so the fixture's bound of an hour on a command bounds the lane, as it did the serial one. Every server
 is removed when the lane ends, whatever ends it: the suites, a server or sbt that does not start, a signal to the
 script (SIGTERM, SIGINT, SIGHUP, SIGQUIT), the fixture's bound. No run of the fixture is signalled while it creates
-its server, so a lane that is told to end while servers start ends when each start has succeeded or failed (the
-script's head says how, and what it cannot guarantee).
+its server, so a lane that is told to end while servers start ends when each start has succeeded or failed. A second
+run of the lane in the same worktree is refused while an earlier one can still write the reports (the script's head
+says how, and what it cannot guarantee).
 
 The contract suites take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
