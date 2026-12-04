@@ -246,8 +246,8 @@ abstract class RawStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
     }
   }
 
-  on(StorePart.Accounts,StorePart.Raw)("a window is exactly its bytes or fails: one that is not within its file is refused, of a file of lines and of one of several; a window larger than the pin's size is its bytes or is refused, and never other bytes; a pin that the store did not answer is a fault of its caller") { store { s =>
-    val raws=s.raws(window); val reader=new Reader(raws,s.auth(s.config),"a")
+  on(StorePart.Accounts,StorePart.Raw)("a window is exactly its bytes or fails: one that is not within its file is refused, of a file of lines and of one of several; a window larger than the pin's size is its bytes or is refused, and never other bytes; a pin that the store did not answer is a fault of its caller, refused before the judgement runs: a fabricated pin, and the pin of a second store over the same state") { store { s =>
+    val raws=s.raws(window); val auth=s.auth(s.config); val reader=new Reader(raws,auth,"a")
     val one=lines(s); val many=files(s)
     List(reader.pin(one,3,0) -> utf8(third.raw),reader.pin(many,1,1) -> utf8(several(1).content)).foreach { (pin,bytes) =>
       val total=bytes.length.toLong
@@ -263,7 +263,18 @@ abstract class RawStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
     val pin=reader.pin(one,3,0)
     val foreign=new RawStore.Pin { def id: UUID = pin.id; def revision: Int = pin.revision; def file: RawFileInfo = pin.file; def windowBytes: Int = pin.windowBytes }
     intercept[IllegalArgumentException](reader.window(foreign,0,1))
-    assertEquals(reader.window(pin,0,1).toList,utf8(third.raw).take(1).toList,"the store's own pin, after the refusal")
+    // A genuine pin of a second store over the same state, whose windows are of another size: each store refuses the
+    // other's pin before it opens a unit, so the judgement is not run.
+    val second=s.raws(window+3); val other=new Reader(second,auth,"a")
+    val theirs=other.pin(one,3,0)
+    assertEquals((theirs.file,theirs.windowBytes),(pin.file,window+3))
+    var judgements=0
+    val counting: AccountReading => Unit = _ => judgements+=1
+    intercept[IllegalArgumentException](raws.window("a",counting,theirs,0,1))
+    intercept[IllegalArgumentException](second.window("a",counting,pin,0,1))
+    assertEquals(judgements,0,"the judgement of a window whose pin another store answered")
+    assertEquals(other.window(theirs,0,window+3L).toList,utf8(third.raw).take(window+3).toList,"the second store's own pin")
+    assertEquals(reader.window(pin,0,1).toList,utf8(third.raw).take(1).toList,"the store's own pin, after the refusals")
   }}
 
   // ---- RawStream over the port: a raw download as the routes answer it, without the routes ----
