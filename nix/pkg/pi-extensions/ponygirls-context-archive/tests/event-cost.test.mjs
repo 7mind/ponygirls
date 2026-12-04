@@ -4,7 +4,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { registerContextArchive } from "../index.ts";
 import { RECALL_TOOL } from "../src/archive.ts";
 import { apply, LARGE_PAYLOAD_CHARS, manifests, MemoryPreferences, recentTurns, toolGroup } from "./fixtures.mjs";
-import { hashesDuring, hashesIn } from "./hash-count.mjs";
+import { hashesDuring, hashesIn } from "./work-count.mjs";
 
 /** One extension instance on a session manager, as pi binds it; context usage is far above the high watermark. */
 function instance(manager) {
