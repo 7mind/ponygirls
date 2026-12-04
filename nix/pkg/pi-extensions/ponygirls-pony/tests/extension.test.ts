@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import type { ExtensionContext, ExtensionFactory, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { PLAIN_THEME, PONY_CHANNEL, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
+import { PLAIN_THEME, PONY_CHANNEL, PONY_ENTER, PONY_ORDER, checkPonySummary, collectPonyEntries, providePonyEntry } from "@ponygirls/pi-ui";
 import { ponyOverview } from "../index.ts";
 import { EMPTY_TEXT, FAILED_STATE } from "../src/overview.ts";
 import { DOWN, ENTER, ESC } from "./fixtures.ts";
@@ -301,18 +301,23 @@ const PACKAGED: readonly (readonly [string, string])[] = [
 /** The entry of pi-search-hub, a package of its own. */
 const SEARCH_HUB_TITLE = "Web search";
 
-// Seventeen listeners on one channel of pi's bus: Node logs its listener-leak warning once here, which pi's
-// command-line program would silence (see the README's limits).
-test("the packaged overview loads in pi beside packaged extensions and lists what each reports", { timeout: 30_000 }, async (t) => {
+/** The packaged overview and every packaged extension that offers an entry, in one rpc session. */
+async function startPackaged(t: TestContext, notified: [string, NotifyLevel][]): Promise<PiSession> {
   const root = process.env.PI_PONY_EXTENSIONS;
   assert.ok(root, "PI_PONY_EXTENSIONS must name the packaged extension tree; this test may not be skipped");
   const searchHub = process.env.PI_PONY_SEARCH_HUB;
   assert.ok(searchHub, "PI_PONY_SEARCH_HUB must name the packaged pi-search-hub extension; this test may not be skipped");
-  const notified: [string, NotifyLevel][] = [];
-  const s = await startPiSession(t, {
+  return startPiSession(t, {
     extensions: [], extensionPaths: [`${root}/ponygirls-pony`, ...PACKAGED.map(([directory]) => `${root}/${directory}`), searchHub], promptTemplates: NO_TEMPLATES,
     ui: { mode: "rpc", notify: (message, level) => { notified.push([message, level]); } },
   });
+}
+
+// Seventeen listeners on one channel of pi's bus: Node logs its listener-leak warning once here, which pi's
+// command-line program would silence (see the README's limits).
+test("the packaged overview loads in pi beside packaged extensions and lists what each reports", { timeout: 30_000 }, async (t) => {
+  const notified: [string, NotifyLevel][] = [];
+  const s = await startPackaged(t, notified);
   // What the extensions said while the session started is not the overview's answer.
   const before = notified.length;
   await s.session.prompt("/pony");
@@ -322,4 +327,31 @@ test("the packaged overview loads in pi beside packaged extensions and lists wha
   const lines = answers[0]![0].split("\n");
   assert.deepEqual(lines.map((line) => line.slice(0, line.indexOf(": "))).sort(), [...PACKAGED.map(([, title]) => title), SEARCH_HUB_TITLE].sort());
   assert.deepEqual(lines.filter((line) => line.endsWith(`: ${FAILED_STATE}`)), [], "every entry reports in a fresh session");
+});
+
+// The open pane reads every summary once a second. pi copies the journal on every getEntries() and the branch on
+// every getBranch(), and a long session holds tens of thousands of entries: a summary may read them after the
+// session changed, not at every reading.
+test("a reading of the packaged entries copies neither the journal nor the branch of a session that did not change", { timeout: 30_000 }, async (t) => {
+  const s = await startPackaged(t, []);
+  await s.session.prompt("a question, so that the session holds entries");
+  const entries = collectPonyEntries<ExtensionContext>(s.pi.events);
+  assert.equal(entries.length, PACKAGED.length + 1);
+  const ctx = s.session.extensionRunner.createContext();
+  const manager = s.session.sessionManager;
+  const copies: string[] = [];
+  let reading = "";
+  const counted = { getEntries: manager.getEntries.bind(manager), getBranch: manager.getBranch.bind(manager) };
+  manager.getEntries = () => { copies.push(`${reading}: getEntries`); return counted.getEntries(); };
+  manager.getBranch = (...from: Parameters<typeof manager.getBranch>) => { copies.push(`${reading}: getBranch`); return counted.getBranch(...from); };
+  t.after(() => { manager.getEntries = counted.getEntries; manager.getBranch = counted.getBranch; });
+  const read = (): string[] => entries.map((entry) => { reading = entry.id; return checkPonySummary(entry.summary(ctx)).state.text; });
+
+  // The first reading after the session grew may read what is new.
+  const first = read();
+  copies.length = 0;
+  assert.deepEqual(read(), first);
+  // Historian reads its session settings from a copy of the journal at every reading of its configuration. The
+  // branch agent/perf-historian makes that reading incremental; when it lands this list is empty.
+  assert.deepEqual(copies, ["historian: getEntries"]);
 });

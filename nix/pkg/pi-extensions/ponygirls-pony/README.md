@@ -98,4 +98,9 @@ section "Overview entries". A new place in the list is a new line in
   listener-leak warning once (`MaxListenersExceededWarning`). Pi's
   command-line program silences process warnings, so nothing is shown there; a
   program that embeds the SDK, like this extension's own check, logs the line.
+- What a reading of every entry costs was measured on a copy of a session of
+  13,624 entries: 6 ms, of which Historian's settings take 4 ms (it reads them
+  from a copy of the journal each time; a change in progress on another branch
+  makes that reading incremental). The entries that sum the journal or read
+  pi's context usage derive those once per state of the session.
 - The extension registers no tool and adds nothing to the model's context.
