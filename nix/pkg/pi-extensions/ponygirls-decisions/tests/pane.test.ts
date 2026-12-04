@@ -455,6 +455,35 @@ test("framed inbox: tabs and repository name in the title rule, status glyphs, f
   assert.ok(notice.some((line) => line.startsWith(fgCode("warning") + "Refreshed.")), "notices keep the warning colour");
 });
 
+// Regression: to find the tallest row, every frame drew every row of the tab (twice, for measuring and for
+// painting): 925 stored questions cost 1,850 row renders per key press in the all tab.
+test("a frame draws only the rows it shows, however many questions the tab lists", () => {
+  const drawn = new Set<string>();
+  const stored = Array.from({ length: 2_000 }, (_, i) => {
+    const item = decision(i + 1, { status: "answered", answer: "Saved" });
+    const question = item.question;
+    return Object.defineProperty(item, "question", { enumerable: true, get() { drawn.add(item.id); return question; } });
+  });
+  const pane = new DecisionsPane(theme, {
+    tui: { terminal: { rows: 40 }, requestRender() {} } as unknown as TUI, retainedAnswers: new Map(),
+    load: () => stored, resolve() { assert.fail("read-only"); }, requestRender() {}, close() {},
+  }, "pony", null, () => 36, "current");
+  const frame = () => renderLayoutFrame(pane, 120, 40, () => {}).lines.map(plain);
+  const listed = (lines: string[]) => lines.filter((line) => /^[▌ ] Q\d+ /.test(line)).map((line) => /Q\d+/.exec(line)![0]);
+  pane.handleInput(TAB);
+  frame();
+  for (const [key, selected] of [[DOWN, "Q2"], [DOWN, "Q3"], [PGDOWN, "Q3"], [DOWN, "Q4"], [DOWN, "Q5"], [DOWN, "Q6"], [UP, "Q5"]] as const) {
+    drawn.clear();
+    pane.handleInput(key);
+    const lines = frame();
+    assert.ok(lines.some((line) => line.startsWith(`▌ ${selected} `)), `${selected} is selected`);
+    const shown = listed(lines);
+    assert.equal(shown.length, 8, "the list shows its eight rows");
+    assert.deepEqual([...drawn].sort(), [...shown].sort(), "exactly the shown rows were drawn");
+  }
+  assert.match(frame()[0]!, /pending 0\s+all/);
+});
+
 // Behavioral-Active × Blackbox × Group; regression: allocated-height clipping lost pane actions.
 test("allocated decisions layout retains close hints", () => {
   const h = open([decision(1, { context: "line\n".repeat(50) })]);

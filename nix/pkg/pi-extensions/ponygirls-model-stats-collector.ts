@@ -1,13 +1,21 @@
 /** Headless /perf collection shared by interactive sessions and isolated workers. */
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-	classifyOutcome, isUsableRecord, parseStatsLine, pruneRecords,
+	classifyOutcome, DAY_MS, isUsableRecord, parseStatsLine, pruneRecords,
 	serializeStatsRecord, WEEK_MS, type StatsRecord,
 } from "./ponygirls-model-stats-state.ts";
 
 const PRUNE_EVERY = 64;
+/**
+ * A prune reads and rewrites the whole file (hundreds of thousands of records after a busy week), so it waits
+ * until the oldest record is this far past retention. Readers apply their own periods, so the extra day in the
+ * file changes nothing they show.
+ */
+const PRUNE_SLACK_MS = DAY_MS;
+/** Bytes read from the head of the file to find its first record; a record is about 130 bytes. */
+const HEAD_BYTES = 4096;
 
 function writeRecords(path: string, records: readonly StatsRecord[]): void {
 	const temporary = `${path}.${process.pid}.tmp`;
@@ -44,6 +52,27 @@ export function readStatsRecords(path: string): StatsRecord[] {
 	return kept;
 }
 
+/**
+ * The timestamp of the file's first record, which is its oldest: records are appended as responses end, and a
+ * rewrite keeps their order. Undefined when the file has no first line that is a record.
+ */
+function oldestTimestamp(path: string): number | undefined {
+	let fd: number;
+	try {
+		fd = openSync(path, "r");
+	} catch {
+		return undefined;
+	}
+	try {
+		const head = Buffer.alloc(HEAD_BYTES);
+		const read = readSync(fd, head, 0, HEAD_BYTES, 0);
+		const end = head.subarray(0, read).indexOf(0x0a);
+		return end < 0 ? undefined : parseStatsLine(head.subarray(0, end).toString("utf-8"))?.ts;
+	} finally {
+		closeSync(fd);
+	}
+}
+
 export function registerStatsCollector(pi: ExtensionAPI, agentDir: string): void {
 	const path = join(agentDir, "model-stats.jsonl");
 	let attempt: { startedAt: number; firstTokenAt?: number } | undefined;
@@ -74,7 +103,10 @@ export function registerStatsCollector(pi: ExtensionAPI, agentDir: string): void
 			writesSincePrune += 1;
 			if (writesSincePrune >= PRUNE_EVERY) {
 				writesSincePrune = 0;
-				writeRecords(path, pruneRecords(readStatsRecords(path), Date.now() - WEEK_MS));
+				const cutoff = Date.now() - WEEK_MS;
+				const oldest = oldestTimestamp(path);
+				// A head that is no record is rewritten as before: reading drops the invalid lines.
+				if (oldest === undefined || oldest < cutoff - PRUNE_SLACK_MS) writeRecords(path, pruneRecords(readStatsRecords(path), cutoff));
 			}
 		} catch {
 			// Stats are best-effort; a storage failure must not disturb the turn.
