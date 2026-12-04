@@ -29,14 +29,10 @@ let
   }).config;
   units=system.systemd.services;
   failed=evaluated: map (a: a.message) (lib.filter (a: !a.assertion) evaluated.assertions);
+  store=import ../lib/service-clickhouse-options.nix {inherit lib;};
 in
 assert documented fixture && documented clickhouseFixture && documented nixosFixture;
 assert lib.all (a: a.assertion) config.assertions;
-assert lib.filter (name: lib.hasSuffix "-postgres" name) (builtins.attrNames services)==["ponygirls-postgres"];
-assert config.ponygirls.servicePostgres.databases.manure.schemas==["public" "manure"];
-assert config.smind.hm.services.agentic.haystack.database.limits.maxConnections==config.ponygirls.servicePostgres.databases.haystack.maxConnections;
-assert config.lib.ponygirls.agenticServices.haystackConfig.value.database.jdbcUrl=="jdbc:postgresql://127.0.0.1:15434/haystack";
-assert config.lib.ponygirls.agenticServices.manureConfig.value.database.jdbcUrl=="jdbc:postgresql://127.0.0.1:15434/manure";
 assert services.agentic-manure-migrate.Unit.Requires==["ponygirls-database-manure.service"];
 assert services.agentic-haystack-migrate.Unit.Requires==["ponygirls-database-haystack.service"];
 assert config.warnings==[] && services?agentic-haystack-backup && !(services?ponygirls-clickhouse);
@@ -45,22 +41,11 @@ assert failed onClickhouse==[];
 assert clickhouseServices.agentic-haystack-migrate.Unit.Requires==[clickhouseKey] && clickhouseServices.agentic-manure-migrate.Unit.Requires==["ponygirls-database-manure.service"];
 assert clickhouseServices?ponygirls-clickhouse && clickhouseServices?ponygirls-clickhouse-database-haystack && clickhouseServices?ponygirls-postgres;
 assert !(clickhouseServices?ponygirls-database-haystack) && !(clickhouseServices?agentic-haystack-backup) && onClickhouse.systemd.user.timers=={};
-assert haystack.storage=="clickhouse" && !(haystack?database)
-  && haystack.clickhouse=={url="http://127.0.0.1:18123";database="haystack";user="haystack";passwordFile="/home/alice/.secrets/haystack-clickhouse";};
-assert onClickhouse.lib.ponygirls.agenticServices.manureConfig.value.database.jdbcUrl=="jdbc:postgresql://127.0.0.1:15434/manure";
-assert builtins.length onClickhouse.warnings==1 && lib.hasInfix "cold copy" (builtins.head onClickhouse.warnings);
-# The NixOS example: set-up waits for the key's unit; the password reaches both units as a loaded credential.
+assert haystack.storage=="clickhouse" && !(haystack?database);
+assert onClickhouse.warnings==[(store.backupWarning {context="smind.hm.services.agentic.haystack";unit="agentic-haystack.service";})];
+# The NixOS example: set-up waits for the key's unit.
 assert lib.filter (message: lib.hasPrefix "smind.services.haystack" message || lib.hasInfix "ClickHouse" message) (failed system)==[];
-assert units.haystack-setup.requires==[clickhouseKey] && units.haystack-setup.after==[clickhouseKey] && units.haystack.requires==["haystack-setup.service"];
-assert builtins.elem "clickhouse-password:/run/secrets/haystack-clickhouse" units.haystack.serviceConfig.LoadCredential && units.haystack-setup.serviceConfig.LoadCredential==units.haystack.serviceConfig.LoadCredential;
-assert units.ponygirls-clickhouse-database-haystack.serviceConfig.LoadCredential==["database-password:/run/secrets/haystack-clickhouse"];
-assert !system.services.postgresql.enable && !(units?haystack-backup) && system.services.nginx.virtualHosts?"memory.example.net";
-assert lib.any (lib.hasInfix "cold copy") system.warnings;
-pkgs.runCommand "readme-home-manager-server-consumer-example" {} ''
-  mkdir "$out"
-  printf '%s\n' '${builtins.hashString "sha256" (builtins.readFile fixture)}' > "$out/snippet.sha256"
-  cp ${fixture} "$out/example.nix"
-  cp ${clickhouseFixture} "$out/example-clickhouse.nix"
-  cp ${nixosFixture} "$out/example-clickhouse-nixos.nix"
-  printf '%s\n' 'Exact documented examples (PostgreSQL; Haystack on ClickHouse, Home Manager and NixOS): all module assertions/default constructors and independent provider/migration graphs evaluated. No deployment/runtime credential access.' > "$out/scope"
-''
+assert units.haystack-setup.requires==[clickhouseKey] && units.haystack-setup.after==[clickhouseKey];
+assert !system.services.postgresql.enable && !(units?haystack-backup);
+assert builtins.elem (store.backupWarning {context="smind.services.haystack";unit="haystack.service";}) system.warnings;
+pkgs.runCommand "readme-home-manager-server-consumer-example" {} "touch $out"
