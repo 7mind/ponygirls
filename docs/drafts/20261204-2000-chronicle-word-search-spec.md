@@ -1,7 +1,7 @@
 # Chronicle word search: specification (2026-12-04)
 
 Status: specification of the campaign "Chronicle word search" (owner decision Q70). No production code and no test code
-was written for it. Base: `main` at `bcf3ffee97015166169f94634a376da2dd00509b`.
+was written for it. Base: `main` at `bcf3ffee97015166169f94634a376da2dd00509b`. Reviewed by two independent readers in two rounds (section 14).
 
 The implementing units follow this document. Each requirement `R<n>` names the test or command that shows whether it
 holds. Section 1 lists the choices and who decided each. The last section lists what changed after the first review.
@@ -47,7 +47,8 @@ word are matched loosely, and names made only of common words are found by meani
      more than asked **[O `E/04-forms.txt`]**.
   2. By R8, a camel-case name with a stop-word part (`fromJson`, `getById`, `onClick`) is asked as the compound only.
      Typed `fromJson` finds `fromJson` and `FROMJSON` and does not find `from_json`; typed `from_json` is asked as
-     `json` and finds `fromJson` and every other `json` **[O `E/13-float-words.txt`, last table]**.
+     `json` and finds `fromJson` and every other `json` **[O `E/13-float-words.txt`, last table; `FROMJSON` is not in that
+     table: it follows from the fold, I]**.
   3. In the MCP search, from U4 on, a hyphenated or dotted term whose words are all stop words (`for-each`, `it.each`,
      `if-then`, `do-while`, `or-a`) matches nothing. Today it matches: the present parser keeps such a compound as
      one lexeme, which is no stop word **[O `E/14-stop-compounds.txt`]**. This is a loss against today's MCP search.
@@ -293,7 +294,7 @@ member names are an assumption of this document, the test settles them]**.
   is an array; empty strings and an empty array are in the domain (an empty field has an empty run; all three empty:
   the empty list). Outside it **[O `E/16-domain.txt`]**: a `text` or a `summary` that is missing or JSON `null` gives
   SQL `NULL`, which the column `words NOT NULL` refuses (`not_null_violation`); a `tags` that is a scalar or an object
-  raises ("cannot extract elements from a scalar"). A missing `tags` gives a list.
+  raises ("cannot extract elements from a scalar", for an object "… from an object"). A missing `tags` gives a list.
 - `ch_metadata_words(metadata, source)` gives an array for every pair of JSON values whose `metadata->'tags'` is
   missing or an array; a value that is missing or `null` is left out. A `tags` that is a scalar or an object raises.
 - What guarantees the domain for what the server writes **[C]**: a chunk is stored as `Wire.encode(Chunk.codecJson,
@@ -316,8 +317,8 @@ member names are an assumption of this document, the test settles them]**.
 - "specified: PostgreSQL agrees with the definition on generated texts" (R10). The generator's alphabet holds digits
   and `e`, so that words of the exponent shape of R13 occur; the case asserts that some did.
 - "specified: a list is the vector of the words, a gap, the vector of the parts": generated texts as above;
-  `ch_word_list(t)` has the positions of `to_tsvector('english', W)` and, moved behind that vector's highest position
-  by 1,025, those of `to_tsvector('english', P)`, with `W` and `P` the output of `WordRule.words` and `WordRule.parts`
+  `ch_word_list(t)` has the positions of `to_tsvector('english', W)`, and position p of `to_tsvector('english', P)`
+  stands at h + 1,024 + p, h the highest position of `to_tsvector('english', W)`, 0 when it has none, with `W` and `P` the output of `WordRule.words` and `WordRule.parts`
   joined by spaces and bound as text. No count of words enters the assertion (R12, R13).
 - "specified: the parser only splits, and a text matches itself": for the same texts the tokens of `ts_parse`, joined,
   are the words, joined; each text with a lexeme matches its own list when asked as a phrase; the fixed values of R13
@@ -575,8 +576,8 @@ third part]**. *Rejected:* `FOR KEY SHARE OF s` in the batch's select; it makes 
 whole batch and can deadlock with a retirement statement that has deleted some rows of the batch and waits for others.
 
 *A batch with a chunk outside the domain (R68).* When a batch fails for any other reason, the script prints the ids,
-and only the ids, of the search rows of that batch whose chunk is outside the domain (`jsonb_typeof` of `text` and
-`summary` is not `string`, or of `tags` not `array`), then the error, and stops. Every earlier batch is committed; no
+and only the ids, of the search rows of that batch whose chunk is outside the domain (`text` or `summary` is missing or no
+string, or `tags` is present and no array: outside R68's domain; a chunk without `tags` is inside it), then the error, and stops. Every earlier batch is committed; no
 ledger row is written **[O `E/16-domain.txt`, last part: 20 lists committed, the one id named, no ledger row]**. What
 is done with such rows is the owner's decision (section 13).
 
@@ -595,7 +596,8 @@ the outcomes.
 (read-only preflight with the role check of R71, then `mode=apply` with the confirmation it names, as the other
 down-scripts) removes the objects when they are no longer wanted: the two triggers, the table, the column
 `ch_revision_info.words`, the seven
-functions, ledger row 36. After U5 see R24.
+functions, ledger row 36. `down-036` prints `DOWN036.plan` and `DOWN036.result|…` and takes the variables of the other
+down-scripts. After U5 see R24.
 
 **R39. Estimate for production [I from P and O].** Lists: 5.8 million passages at 0.9 to 1.2 ms each is 1.4 to 1.9
 hours of one session's CPU on this (loaded) host; several sessions over ranges of ids divide it while cores are free.
@@ -622,6 +624,10 @@ table ch_search_words"), and the next start's `CREATE OR REPLACE FUNCTION` fails
 | `CREATE TABLE ch_search_words … REFERENCES ch_search_chunks` | `SHARE ROW EXCLUSIVE` on `ch_search_chunks` | open transactions that inserted or deleted search rows (the search-row writers, retirements) | new inserts and deletes of search rows queue; searches go on |
 | `CREATE TRIGGER ch_search_words_written` | the same | the same | the same |
 | the seven functions, the setting of the new table | no lock on a table of the service | | |
+
+`SHARE ROW EXCLUSIVE` also waits for a `VACUUM`, an `ANALYZE` or an index build on the table; the outcome is the same, a
+timeout, and the file is run again. (An automatic vacuum that blocks the statement is cancelled by PostgreSQL after
+`deadlock_timeout`, unless it prevents wraparound **[I, not run]**.)
 
 The lock modes were read from `pg_locks` on tables of the same shape **[O `E/17-locks.txt`]**. Once granted, each
 statement is a change of the catalog (a nullable column without a default, a trigger, an empty table: no scan and no
@@ -1070,7 +1076,7 @@ coordinator runs `scripts/verify chronicle` on the tree that lands: the unit's c
 | Unit | Purpose | Supported inputs | Owns | Must not edit | Offers the next unit | Tests (kind) | The unit runs |
 |---|---|---|---|---|---|---|---|
 | U1 word rule | `WordRule`: `wordCharacter`, `words`, `spaced`, `parts`, `place`, `websearch` | this document, sections 2, 9 (R59), 11 (R62) | `server/src/main/scala/chronicle/WordRule.scala`; tests `WordRuleTest.scala`; one line in `scripts/fast-suites.txt` | every other file | the six functions with these signatures | `WordRuleTest` (pure) | `test.sh fast` |
-| U2 storage and rebuild | migration 036, the start, both scripts, the operations section | sections 3 to 6, 8 (R53, R54); U1 on `main` | `migrations/036_search_words.sql`; `PostgresLifecycle.scala` (start only), `Database.scala` (the two bounds); `native-image.properties` (the resource); `scripts/build-036-search-words.sql`, `scripts/down-036-search-words.sql`; `scripts/down-028-generation-lineage.sql` (its preflight, R70); `scripts/ann-budget.py:297` (below); `docs/operations.md` (new section "Word lists (migration 036)", with R71 and R72); tests `WordRulePostgresTest`, `SearchWordsStorageTest`, `SearchWordsMigrationTest`, `NativeResourcesTest`, `GenerationLineageTest` (the down-028 case only) | `ArchiveIndex.scala`, `Search.scala`, `PassageStorage.scala`, `ArchiveProjection.scala`, `CONTRACT.md`, the web | the table, the column, the functions, a database whose every search row and head has its lists | the three suites and the down-028 case (PostgreSQL). None of them builds a query of an operand or reads a statement of `ArchiveIndex.scala` | `test.sh backend` (it runs the scripts against owned databases through `SearchWordsMigrationTest`) |
+| U2 storage and rebuild | migration 036, the start, both scripts, the operations section | sections 3 to 6, 8 (R53, R54); U1 on `main` | `migrations/036_search_words.sql`; `PostgresLifecycle.scala` (start only), `Database.scala` (the two bounds); `native-image.properties` (the resource); `scripts/build-036-search-words.sql`, `scripts/down-036-search-words.sql`; `scripts/down-028-generation-lineage.sql` (its preflight, R70); `scripts/ann-budget.py:297` (below); `scripts/upload-bounds.py:1745-1751` (below); `nix/pkg/chronicle/source.nix` (the two new scripts in the list of scripts that the suites may read under `scripts/verify`); `docs/operations.md` (new section "Word lists (migration 036)", with R71 and R72); tests `WordRulePostgresTest`, `SearchWordsStorageTest`, `SearchWordsMigrationTest`, `NativeResourcesTest`, `GenerationLineageTest` (the down-028 case only) | `ArchiveIndex.scala`, `Search.scala`, `PassageStorage.scala`, `ArchiveProjection.scala`, `CONTRACT.md`, the web | the table, the column, the functions, a database whose every search row and head has its lists | the three suites and the down-028 case (PostgreSQL). None of them builds a query of an operand or reads a statement of `ArchiveIndex.scala` | `test.sh backend` (it runs the scripts against owned databases through `SearchWordsMigrationTest`) |
 | U3 archive default | hybrid by words, evidence, the port's wording, the web texts | sections 7, 9, 10; U1, U2 on `main` | `ArchiveIndex.scala`, `ArchiveSearch.scala`; `CONTRACT.md` items 1 to 6; `web/README.md` (one phrase); `web/src/Search.tsx`, `Archive.tsx`, `ExpressionEditor.tsx` (the strings of section 10), `web/tests-browser/search-serp.mjs`; tests `ArchiveWordSearchTest` (new: the matches of R7 to R9, the guard, the statement texts of R40 and R69, the plan case of R22), `ArchiveIndexContract`, `MemorySearch`, `MemorySearchRulesTest`, `ArchiveIndexTest`, `ArchiveSearchTest`, `ArchiveRelevanceTest`, `ArchiveLiteralWitnessTest` | `Search.scala`, `Mcp.scala`, migrations, `shared/`, the API model | hybrid on the lists; the named ranking | as listed (PostgreSQL; contract on both stores; browser) | `test.sh backend web browser` |
 | U4 MCP search | the MCP search on the lists | section 11; U1, U2 on `main` | `Search.scala`, `Mcp.scala` (one description); `CONTRACT.md` items 7 and 8, `README.md` (one sentence); `scripts/ann-budget.py:271`, `scripts/upload-bounds.py` (the oracle, below); tests `SearchRulesPostgresTest`, `IndexedSearchTest`, `SearchIndexTest` (PostgreSQL cases), `McpSearchGuidanceTest`, `WordRulePostgresTest` (the R63 case), `GenerationLineageTest` (the `hidden` fixture and the search assertions of the visibility case) | `ArchiveIndex.scala`, `ArchiveSearch.scala`, the web, `shared/` | nothing reads `document` or `ch_search_fts` any more | as listed | `test.sh backend`; `test-ann-budget.sh` on demand (below) |
 | U5 clean-up | R24 | U3, U4 on `main`; the gate O6 | a migration of the next free number (drop `ch_search_fts`, the two columns nullable); `PassageStorage.scala` (`writePieces`, `writeSearchRows`: no `document`); `scripts/upload-bounds.py` (`PIECE_FIELDS`, below); `docs/operations.md` | everything else | — | `SearchWordsStorageTest` (no `document` written; the index gone); a start on a database of U4's release | `test.sh backend` |
@@ -1087,6 +1093,7 @@ one and nullable, and the search table gets none. "Verify" below: `scripts/verif
 | `scripts/ann-budget.py:271` | the same | puts `topic…` into `document` only | U4 | the same word goes into the cloned chunk JSON's `text` (`jsonb_set`), so that the hybrid leg's lexical side finds what it finds today |
 | `scripts/upload-bounds.py:2410-2455` | on demand (`test-upload-bounds.sh`, phase H: 60 GiB, hours) | the oracle of the product's hybrid leg: `document @@ websearch_to_tsquery('english', query)` on `ch_search_chunks`, also in `answer_chunk` | U4 | the oracle reads `ch_search_words.words` by id and binds the query as R62 rewrites it (the harness's own lines; `E/11-rewrite.py` has them); its queries include a chunk's text, so the typed text cannot stay |
 | `scripts/upload-bounds.py:2345-2347` | the same | compares `chunk.document` and `search.document` between publications | U5 | the two fields leave `PIECE_FIELDS` when the columns are no longer written |
+| `scripts/upload-bounds.py:1745-1751` | on demand (`test-upload-bounds.sh`, phase A, stage `l5`) | runs the down-scripts from 031 to 025 and asserts each applies | U2 | `down-036` goes first in `downs` (gone: `to_regclass('public.ch_search_words') IS NULL`); reported as not run |
 | `GenerationLineageTest.scala:226-290` | verify (backend) | runs `down-028` on a started database | U2 | R70: the refusal asserted, then `down-036` first |
 | `GenerationLineageTest.scala:336-408` (`hidden`, the visibility case's searches) | verify (backend) | the hidden word is only in `document` (`:381`, `:387`); `:398-408` search it through `PostgresSearch` | U4 | the hidden rows' chunk JSON gets the word in its `text` before the rows are inserted again; `:387` asks the lists |
 | `GenerationLineageTest.scala:409-417` (the visibility case's archive expressions) | verify (backend) | hybrid `goal` over rows whose summaries hold it | U3 | none expected: the hidden rows' lists hold `goal` too and R42's predicate must leave them out. U3 runs it and reports |
@@ -1195,4 +1202,17 @@ item: what changed and where; the evidence file where an experiment was run.
 | T9 | Production's probe digest is known and equal | R14, section 13 | F1 |
 | N6 | A unit runs the parts it touched; the coordinator verifies the landed tree | section 12 | — |
 | N7 | O1 decided by the owner (Q73); O2 to O5 decided by the coordinator; O6 a gate | section 1 | — |
+
+**Second check (2026-12-04, commit `c6179125d`).** The same readers checked the corrections against their own findings
+(`…/campaign/review-spec/CHECK-2.md`). Reader B passed. Reader A blocked on one missing row of section 12 and settled it
+by text. The coordinator applied the texts below; they were not reviewed again.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| C2-A | The on-demand harness `upload-bounds.py` runs `down-028` in its phase A: U2 puts `down-036` first; `down-036` prints and takes variables as the other down-scripts | section 12 (fixtures table, U2's row), R38 | reader A, blocking; its three texts applied verbatim |
+| C2-B | `nix/pkg/chronicle/source.nix` names the two new scripts, and U2 owns that | section 12 (U2's row) | reader A, not blocking; the coordinator's wording |
+| C2-C | `SHARE ROW EXCLUSIVE` also waits for a vacuum, an analyze or an index build | R72 | reader A, not blocking; the sentence on automatic vacuum is the coordinator's |
+| C2-D | The gap's arithmetic in the list test (h + 1,024 + p) | tests of section 3 | reader B, not blocking; its text |
+| C2-E | The report predicate of a failed batch agrees with R68 (a chunk without `tags` is inside the domain) | R34 | reader B, not blocking; the coordinator's wording |
+| C2-F | `FROMJSON` is inferred, not in the cited table; the error text for a `tags` that is an object | O1, R68 | reader B, not blocking; the coordinator's wording |
 
