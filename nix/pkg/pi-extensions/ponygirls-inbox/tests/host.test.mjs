@@ -8,8 +8,8 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SqliteDecisionStore } from "../src/store.ts";
 
-const root = process.env.PI_DECISIONS_SDK_ROOT;
-assert.ok(root, "PI_DECISIONS_SDK_ROOT must point to pinned pi-monorepo; host tests may not silently skip");
+const root = process.env.PI_INBOX_SDK_ROOT;
+assert.ok(root, "PI_INBOX_SDK_ROOT must point to pinned pi-monorepo; host tests may not silently skip");
 const sdk = await import(pathToFileURL(join(root, "dist/index.js")));
 const { createAssistantMessageEventStream } = await import(pathToFileURL(join(root, "node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js")));
 const { Type } = await import(pathToFileURL(join(root, "node_modules/typebox/build/index.mjs")));
