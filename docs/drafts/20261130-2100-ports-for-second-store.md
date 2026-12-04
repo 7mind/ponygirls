@@ -3688,7 +3688,7 @@ README's bullet and `CONTRACT.md`'s amendment (2) say it, and one thing more tha
 a recovery that takes the artifact back to `uploading` (no tree of it was whole) leaves it `uploading` behind a
 lost answer likewise, and the finish made again is then the publish of an upload.
 
-### 16.4 A file's answer (Q355, Q379)
+### 16.4 A file's answer (Q355, Q379, Q383)
 
 **The routes.** Every route that answers the bytes of an artifact's file goes through `Http.serveFile`: the
 management download (with a credential after `downloadable`, without one after `contentInfo`), and under the
@@ -3715,16 +3715,16 @@ refusal's code (`password-required`, `grant-required`), no unlock page, no grant
 fallbacks stay for a refusal of the first unit." Both fallbacks now follow a refusal of the request's first unit and
 nothing that is raised after it.
 
-**The authorisation between the two (owner question Q383, pending when this was written).** Some requests have a
-unit between the first and the open: a request that offers `X-Manure-Password` beside its grant is authorised once
-more, with the password, before its file is opened (at a path that is not under `/__manure/`, and at a navigation
-of `/__manure/view/…`). It can refuse only after the same change between two units. Q379's words name the open and
-the first unit, not this one. At the base and at `dd38e828d` its refusal entered the fallbacks as the first unit's
-does: the unlock page for the root and `404` for a file's path, or, for `grant-required` at a navigation, the
-exchange of the session for a grant. **Built as option 1 of Q383**: a refusal of any unit after the first is the
-route's failure answer, `401` with its code, in the request's units so far and with nothing opened (a case of its
-own on the three legs, in a commit of its own, to be turned if the owner chooses option 2: only the open's refusal
-leaves the fallbacks, and this authorisation keeps them).
+**The authorisation between the two (Q383).** Some requests have a unit between the first and the open: a
+request that offers `X-Manure-Password` beside its grant is authorised once more, with the password, before its
+file is opened (at a path that is not under `/__manure/`, and at a navigation of `/__manure/view/…`). It can refuse
+only after the same change between two units. Q379's words name the open and the first unit, not this one, and the
+round put it to the owner with what was built. At the base and at `dd38e828d` its refusal entered the fallbacks as
+the first unit's does: the unlock page for the root and `404` for a file's path, or, for `grant-required` at a
+navigation, the exchange of the session for a grant. The owner: "The same as the open, as built: a refusal of any
+unit after the first is the route's failure answer (`401` with its code, no unlock page, no grant exchange, no
+further unit)." So the fallbacks belong to the request's first unit and to nothing after it, which is what the two
+places of the code say; a case of its own holds it on the three legs.
 
 **The owner of the open file.** An answer is a value: a server, a middleware, or the request's time in the same
 instant may drop it without running a line of its body. So the open file is never handed to the answer.
@@ -3862,8 +3862,8 @@ answers.
 ### 16.9 The second round (slice M-R1-2, 2026-12-04)
 
 By a second author, on the two reviews of `dd38e828d`: one family approved with three advisories, the other
-required five changes, of which two needed the owner (Q378, Q379; a third question that the round raised, Q383, was
-pending when this was written). It began with the merge of the integration head `66aa31bf1`, with which this
+required five changes, of which two needed the owner (Q378, Q379); a third question, which the round raised, he
+decided as it was built (Q383, 16.4). It began with the merge of the integration head `66aa31bf1`, with which this
 section became 16; nothing under `manure/`, `shared/` or the build came with that merge. Seven items. Evidence:
 `round-2/` of the evidence directory, with `round-2/verification.txt` as its index.
 
@@ -3897,7 +3897,8 @@ grant-required`, no `Location`, no cookie, two units; the store of these cases r
 and the case reads the store for them: none after the refused navigation, two after the exchange that still
 follows a refusal of the first unit); an external password rotated between the two units, at the root, at a
 navigation of the root and at the file's path (`401 password-required`, two units; after the rotation the first
-unit refuses and the unlock page answers as before); and the authorisation between the two (Q383). Run first on
+unit refuses and the unlock page answers as before); and the authorisation between the two (Q383: `401
+password-required` in two units of three, nothing opened). Run first on
 the main code of `dd38e828d`, the three fail on the three legs: `303` with a `Location` in five units; `200
 text/html`, the unlock page, twice.
 
@@ -3947,18 +3948,20 @@ rotation at its navigation, fail on the three legs); the unlock page's mapping f
 root and the authorisation between the two fail on the three legs); a second end that returns at once (its case
 fails).
 
-**PostgreSQL: the statement trace**, as in 16.5, of the round's code at `896ee33ef` (the commits after it add
-this subsection; the trace of the final commit is in the round's verification). Against the base's two traces: 255
-cases, 11,933 units before and after; every case of the base is identical or in another order as in the base's own
-control, but "files of text types are served …" with its one transaction more (16.5; Q355, Q371) and three cases
-that differ by run: the deletion beside readers (identical to the base's second trace, not to its first) and two
-cases of `PostgresAdmissionSuite` that poll `pg_stat_activity` until a wait is seen, "runtime role is least
-privilege …" (which differs between the base's own two traces) and "real PG sweep revalidates stale idle page …"
-(one poll more than in the base's traces). Twenty cases are only in the slice. Against the first round's final
-trace: 271 cases, of which two differ, by run: the deletion beside readers and the second of those polls; the
-round's four cases of `HttpPostgresSuite` are only in the round. No unit of an existing case changed: of the
-round's changes of main code only the fallbacks' (item 2) can change which units a request takes, and only for a
-request that is refused after its first unit, which no earlier case makes.
+**PostgreSQL: the statement trace**, as in 16.5, of the round's code at `896ee33ef` (the commits after it change
+comments and sentences; the trace of the final commit is in the round's verification) and, beside it, of the first
+round's delivery `dd38e828d` traced again on the same day and host. **Against that control every case of the first
+round is identical** (271 cases, 13,042 units before and after: 268 identical, 3 in another order as in the base's
+own control, none different), and the round's four cases of `HttpPostgresSuite` are only in the round. Against the
+base's two traces of the day before: 255 cases, 11,933 units before and after; every case of the base is identical
+or in another order as in the base's own control, but "files of text types are served …" with its one transaction
+more (16.5; Q355, Q371) and three cases that differ by run: the deletion beside readers (identical to the base's
+second trace, not to its first) and two cases of `PostgresAdmissionSuite` that poll `pg_stat_activity` until a wait
+is seen, "runtime role is least privilege …" (which differs between the base's own two traces) and "real PG sweep
+revalidates stale idle page …", which made one poll in the seven traces of the day before and two in every trace
+of this day, the control of the first round's code among them. Twenty cases are only in the slice. No unit of an
+existing case changed: of the round's changes of main code only the fallbacks' (item 2) can change which units a
+request takes, and only for a request that is refused after its first unit, which no earlier case makes.
 
 **Found, and not changed.**
 
