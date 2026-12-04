@@ -128,7 +128,11 @@ final class Mcp(app: Application,record: OperationRecord) {
           val args = params.downField("arguments").focus.getOrElse(Json.obj())
           val parsed = scala.util.Try(parse(name.getOrElse(""),args)).toEither
           parsed match {
-            case Left(_) => IO.pure(Some(rpcError(rid,-32602,"Invalid tool name or arguments")))
+            case Left(_) =>
+              // A refused call of a catalog tool is recorded under the catalog's name for it; a name that is none of them is not written.
+              name.flatMap(called => definitions.find(_.name==called)).traverse_ { tool =>
+                record(OperationRecord.Transport.Mcp,tool.name,i.user.id,Mcp.outcome)(IO.raiseError[Json](DomainError("invalid","invalid tool arguments"))).attempt
+              }.as(Some(rpcError(rid,-32602,"Invalid tool name or arguments")))
             case Right(selected) =>
               val access=selected.call match {
                 case OperationRead(_: Operation.ReadMessageContext) => contextAccess

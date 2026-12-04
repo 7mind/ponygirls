@@ -21,10 +21,16 @@ final class BrowserRpc(app: Application,runs: McpTestRuns,wire: McpTestWire) {
 
   def connection(id: UUID): Resource[IO,McpRunConnection] = runs.connection(id)
 
-  def isControl(operation: Operation): Boolean = operation match {
-    case _: Operation.McpTestTools | _: Operation.StartMcpTest | _: Operation.ReadMcpTest | _: Operation.CancelMcpTest | _: Operation.Logout | _: Operation.ExpressionHints | _: Operation.ModelUsage => true
+  /** The MCP-test operations: `execute` answers them with a handle that the socket's outgoing stream reads later
+    * (`materialize`), so how they end is not known when `execute` returns. */
+  def answersWithHandle(operation: Operation): Boolean = operation match {
+    case _: Operation.McpTestTools | _: Operation.StartMcpTest | _: Operation.ReadMcpTest | _: Operation.CancelMcpTest => true
     case _ => false
   }
+  def isControl(operation: Operation): Boolean = answersWithHandle(operation) || (operation match {
+    case _: Operation.Logout | _: Operation.ExpressionHints | _: Operation.ModelUsage => true
+    case _ => false
+  })
 
   def ordinary(identity: Identity,envelope: ClientEnvelope,version: String): IO[Result] = app.operationVersion(identity,envelope,version)
 
