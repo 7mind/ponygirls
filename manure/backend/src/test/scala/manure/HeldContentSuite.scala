@@ -80,15 +80,18 @@ final class HeldContentSuite extends munit.FunSuite:
       val first = (0 until ready.size).minBy(index => seen.get(ready.get(index)).intValue)
       ready.remove(first)
     }
+    /** Runs `body` to its end on this runtime, which is given up afterwards: one case, one runtime. */
     def run[A](body: IO[A]): A =
       var outcome = Option.empty[Either[Throwable,A]]
-      body.unsafeRunAsync(result => outcome = Some(result))(using runtime)
-      var taken = 0
-      while outcome.isEmpty do
-        if taken == Stepwise.Most then throw new IllegalStateException(s"more than ${Stepwise.Most} steps")
-        taken += 1
-        next().run()
-      outcome.get.fold(failed => throw failed,identity)
+      try
+        body.unsafeRunAsync(result => outcome = Some(result))(using runtime)
+        var taken = 0
+        while outcome.isEmpty do
+          if taken == Stepwise.Most then throw new IllegalStateException(s"more than ${Stepwise.Most} steps")
+          taken += 1
+          next().run()
+        outcome.get.fold(failed => throw failed,identity)
+      finally runtime.shutdown()
   private object Stepwise:
     val Most = 100000
 
