@@ -1718,6 +1718,10 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     * event its sentence names (the open, the first block read, the request) and asserts what the time does there:
     * not before it, and closed in the end. */
   private val RequestTime = 5.seconds
+  /** How long before the request's time has passed a case looks at a file that must still be open then: "not before
+    * the time" is that look, which finds the file open and has ended before the time. When a poll noticed the close
+    * says nothing of it. */
+  private val Before = 1.second
 
   test("every route that answers a file's bytes opens the file before it answers, in the last unit of work of its request: the answer holds one open file and no side of the gate, and the file is closed when the body was read; a range of it likewise; and a file that was opened is sent whole when its artifact is deleted before the body is read") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
     val content = Exact.utf8("0123456789")
@@ -1862,13 +1866,17 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       _ <- IO { routes.files.afterOpen = () => routes.files.openedAt = System.nanoTime().nanos }
       dropped <- routes.http.app.run(request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content"))
       opened <- IO(routes.files.opened)
+      // Not before the time: a second before it has passed since the open, the file is looked at and is open.
+      now <- IO.monotonic
+      _ <- IO.sleep(routes.files.openedAt + time - Before - now)
+      still <- IO(routes.files.stillOpen)
+      looked <- IO.monotonic
       _ <- eventually(IO(routes.files.stillOpen == 0))
-      closed <- IO.monotonic
       late <- dropped.body.compile.drain.attempt
       _ <- IO {
-        val kept = closed-routes.files.openedAt
         assertEquals((dropped.status.code,opened),(200,1))
-        assert(kept >= time,s"the file was closed ${kept.toMillis} ms after it was opened, before the request's time of ${time.toMillis} ms had passed")
+        assert(looked-routes.files.openedAt < time,s"the case looked at the file ${(looked-routes.files.openedAt).toMillis} ms after its open, when the request's time of ${time.toMillis} ms had passed: it has not shown the file open before that time")
+        assertEquals(still,1,s"the file was closed before the request's time of ${time.toMillis} ms had passed since its open")
         assertEquals(late.left.toOption,Option[Throwable](DomainError("unavailable")))
       }
     yield () }
@@ -1997,7 +2005,18 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val time = RequestTime
     fileRoutes(f,_.copy(requestTimeout=time)).flatMap { routes =>
       // The service's app; the server is given the answer of a file when the answer's owner has given the file up.
-      val app = org.http4s.HttpApp[IO](req => routes.http.app.run(req).flatTap(_ => eventually(IO(routes.files.stillOpen == 0))))
+      // Before that, a second before the request's time has passed since the open, the app looks at the file, which
+      // is open, while the server has not been given the answer; and it notes when it hands the answer on.
+      val seen = new java.util.concurrent.atomic.AtomicReference(Option.empty[(Int,FiniteDuration,FiniteDuration)])
+      val app = org.http4s.HttpApp[IO](req => routes.http.app.run(req).flatTap(_ => for
+        now <- IO.monotonic
+        _ <- IO.sleep(routes.files.openedAt + time - Before - now)
+        still <- IO(routes.files.stillOpen)
+        looked <- IO.monotonic
+        _ <- eventually(IO(routes.files.stillOpen == 0))
+        handed <- IO.monotonic
+        _ <- IO(seen.set(Some((still,looked-routes.files.openedAt,handed-routes.files.openedAt))))
+      yield ()))
       EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withShutdownTimeout(1.second).withHttpApp(app).build.use { server => for
         id <- served(f,Exact.utf8("0123456789"))
         // What is timed begins at the open, which the payloads tell the case; the request's units before it are not in it.
@@ -2008,11 +2027,12 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
           socket.getOutputStream.write(Exact.utf8(s"GET /api/current/artifacts/$id/files/a.txt/content HTTP/1.1\r\nHost: 127.0.0.1:47329\r\n\r\n")); socket.getOutputStream.flush()
           socket.getInputStream.readAllBytes().length
         }}(socket => IO.blocking(socket.close()))
-        ended <- IO.monotonic
         _ <- IO {
-          val kept = ended-routes.files.openedAt
+          val (still,looked,handed) = seen.get.getOrElse(fail("the app did not hand an answer to the server"))
           assertEquals((received,routes.files.opened,routes.files.stillOpen),(0,1,0))
-          assert(kept >= time,s"the connection ended ${kept.toMillis} ms after the file was opened, before the request's time of ${time.toMillis} ms had passed")
+          assert(looked < time,s"the app looked at the file ${looked.toMillis} ms after its open, when the request's time of ${time.toMillis} ms had passed: it has not shown the file open before that time")
+          assertEquals(still,1,s"the file was closed before the request's time of ${time.toMillis} ms had passed since its open")
+          assert(handed >= time,s"the server was given the answer ${handed.toMillis} ms after the file was opened, before the request's time of ${time.toMillis} ms had passed")
         }
       yield () }
     }
