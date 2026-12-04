@@ -37,6 +37,7 @@ import { fileURLToPath } from "node:url";
 
 /** Widget key of the border badge; its place on the border is BORDER_ORDER.agents. */
 const STATUS_KEY = "agents";
+const GATE_CONTROL_TOOL = "manage_gate";
 /** How often an open /agents screen re-reads state and transcripts. */
 const SCREEN_POLL_MS = 500;
 const STATUS_THROTTLE_MS = 250;
@@ -423,6 +424,16 @@ export default function (pi: ExtensionAPI): void {
 
   const caller: CallerId = "governor";
 
+  /**
+   * manage_gate acts on a gated or reviewed run and on nothing else, so it is declared to the model from the
+   * session's first such run on: by the call that starts one, and when a session whose store holds one is opened.
+   * Nothing withdraws it.
+   */
+  const declareGateControls = (): void => {
+    const active = pi.getActiveTools();
+    if (!active.includes(GATE_CONTROL_TOOL)) pi.setActiveTools([...active, GATE_CONTROL_TOOL]);
+  };
+
   pi.registerMessageRenderer(CUSTOM_NOTICE, renderNotice);
 
   pi.registerTool(
@@ -449,7 +460,7 @@ export default function (pi: ExtensionAPI): void {
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           const p = params as { task_name: string; message: string; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
-          return ok(await governing(ctx).supervisor.spawn(caller, {
+          const spawned = await governing(ctx).supervisor.spawn(caller, {
             taskName: p.task_name,
             message: p.message,
             profile: p.profile,
@@ -464,7 +475,9 @@ export default function (pi: ExtensionAPI): void {
             model: p.model ?? null,
             gate: p.gate ?? null,
             review: p.review ?? null,
-          }, `tool:${toolCallId}`));
+          }, `tool:${toolCallId}`);
+          if (p.gate || p.review) declareGateControls();
+          return ok(spawned);
         } catch (e) {
           return failed(e);
         }
@@ -491,7 +504,9 @@ export default function (pi: ExtensionAPI): void {
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           const p = params as { target: string; message: string; mode: "note" | "steer" | "task"; request_reply?: boolean; reply_to?: string; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput };
-          return ok(await governing(ctx).supervisor.sendMessage(caller, p.target, p.mode, p.message, { requestReply: p.request_reply, replyTo: p.reply_to, model: p.model, gate: p.gate }, `tool:${toolCallId}`));
+          const sent = await governing(ctx).supervisor.sendMessage(caller, p.target, p.mode, p.message, { requestReply: p.request_reply, replyTo: p.reply_to, model: p.model, gate: p.gate }, `tool:${toolCallId}`);
+          if (p.gate) declareGateControls();
+          return ok(sent);
         } catch (e) {
           return failed(e);
         }
@@ -602,8 +617,9 @@ export default function (pi: ExtensionAPI): void {
 
   pi.registerTool(
     defineTool({
-      name: "manage_gate",
+      name: GATE_CONTROL_TOOL,
       label: "Manage validation gate",
+      defaultActive: false,
       description: "Governor-only controls for gated tasks: resume_review (interrupted review, same run and counters; needs review_id), retry_review (terminal run: linked new run reviewing the same candidate; needs candidate_id; gate replaces the run's own specification when given), bypass (explicit acceptance without validation, recorded as gate_bypassed, never approval; needs candidate_id and reason), set_limits (agreement cap within root authority; max_rounds).",
       parameters: Type.Object({
         target: Type.String({ description: "Task-run id the action applies to" }),
@@ -796,7 +812,9 @@ export default function (pi: ExtensionAPI): void {
       const sessionId = ctx.sessionManager.getSessionId();
       const retiring = sessionId ? durableBindings.get(join(agentBaseDir(), "subagents", sessionId))?.retiring : null;
       if (retiring) await retiring;
-      bindingFor(ctx).model = currentModel(ctx);
+      const binding = bindingFor(ctx);
+      binding.model = currentModel(ctx);
+      if (binding.supervisor.gateController.hasTasks()) declareGateControls();
     } catch (e) {
       ctx.ui.notify(`subagents unavailable: ${(e as Error).message}`, "error");
     }
