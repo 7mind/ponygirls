@@ -4622,3 +4622,24 @@ floats of the query.
   paragraph on the bounds of a publication's units still said that a root's switch is 12 rows whatever it publishes;
   17.3 said that the block's rows bound the tags (17.8: its bytes do, at a third of that number); a printed label of
   the costs suite said "two words" of a text of one.
+
+### 17.11 The lists of cases against the base, and the merge with the integration branch (2026-12-04)
+
+Before the merge, on `3d8bda22b`: `Test/compile`; the fast lane, 81 suites and 953 cases; the PostgreSQL lane, 235
+suites and 2,524 cases, each begun on a quiet host and passed. **The lists of cases of the in-memory and the
+PostgreSQL legs are the base's**: the base's PostgreSQL lane, run once in a scratch worktree at `6081211b2`, has the
+same 235 suites and 2,524 cases, name for name (the two lists are one file); `SearchIndexContract` has 44 cases on
+each of the two legs and `SearchMaintenanceContract` 5, the three behind the last phase among them, at the base and
+now; the fast lane's list is the one the first author took before the rule moved. Nothing is to be named
+(`round-2/lists/`; neither lane clears `chronicle/target/test-reports`, so a lane's cases are cut from it by the
+window of the lane: `round-2/lists/README.txt`).
+
+Then the integration branch was merged once, at the integrator's word (`agent/storage-ports-2` at `a2be93dad`, the
+merge `5286c190c`), without a conflict; git merged `chronicle/README.md`, `StoreAdapter.scala` and
+`ClickHouseAdapter.scala`, which both sides had changed. The slice needs one thing of it: the contract case "T5
+worker run" of `ClaimOrderLargeContract` waits for a worker's publication of a job of more than 100 windows, and
+this slice's rows make a publication slower (17.6: a root of 10,000 pieces is 356 statements where it was 322); its
+waits were two minutes each, of which the second took 84 to 108 s on this leg before the search's rows, and since
+slice H14-4 each is the case's bound on this leg, 10 minutes. `Test/compile`, the fast lane, the ClickHouse lane and
+the check `chronicle-clickhouse-jvm` are run on the commit that holds this section; the PostgreSQL lane was not run
+again after the merge. Their figures, and that case's time, are in the delivery report (`round-2/lanes/final/`).
