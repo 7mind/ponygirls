@@ -64,9 +64,11 @@ pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
   view: **1–9** chooses that option (**o** the first), **↑/↓** and the digits move
   the choice, and the question, its context and the recommendation stay on the
   screen. Where the pane is too small for all of it, the chosen option is what is
-  brought into view when the choice moves and when the terminal is resized: the
-  preview scrolls to it, and the list gives up lines for it, down to the row of the
-  question being answered (**PgUp/PgDn** still scroll the preview away from it). **^S** saves the chosen option as the
+  brought into view when the choice moves and when a resize changes the room the
+  preview has: the preview scrolls to it, and the list gives up lines for it, down
+  to the row of the question being answered. **PgUp/PgDn** still scroll the preview
+  away from it, and it then stays where it was scrolled until the choice moves or
+  the preview's room changes. **^S** saves the chosen option as the
   answer, **e** edits its text first, **esc** discards the choice. A choice made on
   a question that is then changed elsewhere (answered, dismissed or reopened by
   another session) is dropped with a notice; nothing was typed, so nothing is lost.
@@ -361,8 +363,10 @@ project's items are read again only after it moved. The journal is read
 whole once per session, then only its new entries. The badge is repainted when
 its counts change. The list draws at most the eight rows it can show, whatever the
 tab holds. With the inbox open, a poll asks for a frame only when a stored item,
-a failure to load, or the text of an age on the screen changed, and a key bound to
-nothing asks for none. A frame reads the clock once, so the ages it shows are the
+a failure to load, or the text of an age changed that the last frame wrote: the
+ages of the listed rows and of the item shown, also while that part of the item is
+scrolled out of view (at most one frame a minute for it). A key bound to nothing
+asks for none. A frame reads the clock once, so the ages it shows are the
 ages the next poll compares with. After a resize the pane asks for one frame drawn
 for its new height (Pi draws the frame it asks for itself from the output of the
 frame before). A list of both kinds is read inside one read transaction, so it is
