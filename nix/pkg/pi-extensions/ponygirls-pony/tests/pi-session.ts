@@ -119,6 +119,21 @@ export async function startPiSession(t: TestContext, options: PiSessionOptions):
     cwd: dir, agentDir: dir, modelRuntime: runtime, model, thinkingLevel: "off", settingsManager, resourceLoader: loader,
     sessionManager: SessionManager.create(dir, dir), tools: [],
   });
+  const release = (): void => {
+    state.holding = false;
+    for (const finish of state.pending.splice(0)) finish();
+  };
+  // From here on there is a session to end, whatever fails below.
+  shutdown = async (): Promise<void> => {
+    release();
+    try {
+      // As pi does when it quits: extensions stop their timers and background work on this event.
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      await session.abort();
+    } finally {
+      session.dispose();
+    }
+  };
   const errors: ExtensionError[] = [];
   await session.bindExtensions({
     mode: ui.mode,
@@ -129,17 +144,6 @@ export async function startPiSession(t: TestContext, options: PiSessionOptions):
       ...(ui.mode === "tui" ? { custom: ui.custom } : {}),
     } }),
   });
-  const release = (): void => {
-    state.holding = false;
-    for (const finish of state.pending.splice(0)) finish();
-  };
-  shutdown = async (): Promise<void> => {
-    release();
-    // As pi does when it quits: extensions stop their timers and background work on this event.
-    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-    await session.abort();
-    session.dispose();
-  };
   assert.ok(api, "the first extension was loaded");
   const shortcuts = new Map<string, Shortcut>();
   for (const extension of loader.getExtensions().extensions) for (const [key, shortcut] of extension.shortcuts) shortcuts.set(key, shortcut);

@@ -97,8 +97,9 @@ overview lists what answers; neither side imports the other.
   request, arms no timer and reads no log or session file. The
   session in memory counts too: `getEntries()`, `getBranch()` and pi's
   `getContextUsage()` copy tens of thousands of entries in a long session. A
-  value derived from them is kept in a `SessionMemo` of `@ponygirls/pi-settings`
-  and derived again only after the session changed.
+  value derived from them is kept and derived again only after the session
+  changed: in a `SessionMemo` of `@ponygirls/pi-settings`, or by a reader that
+  folds only what was appended.
 - **`summary` has no effect of its own**: what it calls may do what the
   extension's badge or status refresh already does on its own schedule (expire
   what is past its deadline, notice a changed settings file), and nothing else.

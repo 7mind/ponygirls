@@ -318,21 +318,21 @@ async function startPackaged(t: TestContext, notified: [string, NotifyLevel][]):
 //
 // Seventeen listeners on one channel of pi's bus: Node logs its listener-leak warning once here, which pi's
 // command-line program would silence (see the README's limits).
-test("the packaged overview in pi beside every packaged extension that offers an entry", { timeout: 120_000 }, async (t) => {
+test("the packaged overview in pi beside every packaged extension that offers an entry", { timeout: 60_000 }, async (t) => {
   const notified: [string, NotifyLevel][] = [];
   const s = await startPackaged(t, notified);
   const titles = [...PACKAGED.map(([, title]) => title), SEARCH_HUB_TITLE];
   const entries = collectPonyEntries<ExtensionContext>(s.pi.events);
 
   await t.test("the text answer lists what each of them reports", async () => {
+    // What the extensions said while the session started is not the overview's answer. The command answers
+    // within the prompt, before any timer of another extension can speak: one notification, and no reading
+    // of a summary may add one.
     const before = notified.length;
     await s.session.prompt("/pony");
     assert.deepEqual(s.errors, []);
-    // Other extensions speak when they please (a discovery that ends, a status that changes): the overview's
-    // answer is the notification whose every line names an entry.
-    const named = (line: string): boolean => titles.some((title) => line.startsWith(`${title}: `));
-    const answers = notified.slice(before).filter(([message]) => message.split("\n").every(named));
-    assert.equal(answers.length, 1, JSON.stringify(notified.slice(before)));
+    const answers = notified.slice(before);
+    assert.equal(answers.length, 1, JSON.stringify(answers));
     const lines = answers[0]![0].split("\n");
     assert.deepEqual(lines.map((line) => line.slice(0, line.indexOf(": "))).sort(), [...titles].sort());
     assert.deepEqual(lines.filter((line) => line.endsWith(`: ${FAILED_STATE}`)), [], "every entry reports in a fresh session");
