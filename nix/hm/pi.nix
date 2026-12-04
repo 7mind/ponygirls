@@ -60,7 +60,7 @@ let
     loginModelWorkaround = cfg.pi.providers.claude-code.enable && cfg.pi.providers.claude-code.loginModelWorkaround;
   };
   piCatalogLib = import ../lib/pi-catalog.nix;
-  latestCodexSolModel = piCatalogLib.latestCodexSolModel;
+  latestCodexLunaModel = piCatalogLib.latestCodexLunaModel;
 
   # Models whose automatic compaction starts below settings.json's reserve
   # (programs.pi.compaction.compactAtTokens): every model of the pinned
@@ -505,10 +505,10 @@ in
           };
         };
       });
-      default = { provider = "openai-codex"; id = latestCodexSolModel; thinking = "medium"; };
-      example = { provider = "openai-codex"; id = latestCodexSolModel; thinking = "medium"; };
+      default = { provider = "openai-codex"; id = latestCodexLunaModel; thinking = "medium"; };
+      example = { provider = "openai-codex"; id = latestCodexLunaModel; thinking = "medium"; };
       description = ''
-        Managed fallback model for Historian, defaulting to the newest Sol
+        Managed fallback model for Historian, defaulting to the newest Luna
         model from Pi's pinned openai-codex catalog with medium effort via
         openai-codex. Null disables the managed model default.
         Written with journalRoot to historian-defaults.json, never to mutable

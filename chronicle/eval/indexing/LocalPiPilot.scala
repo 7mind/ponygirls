@@ -33,7 +33,7 @@ object LocalPiPilot extends IOApp {
   private val noFollow = LinkOption.NOFOLLOW_LINKS
   private val callContext = ModelCallContext("local-pi-pilot",ModelWorkload.IndexAnnotation)
   private def config(auth: Path): ModelConfig = ModelConfig(endpoint,"qwen3.8-27b-q4","local-pilot",auth.toString,
-    timeoutSeconds,maxResponseBytes,AnnotationRequestPolicy.StrictJsonSchema)
+    timeoutSeconds,maxResponseBytes,AnnotationRequestPolicy("strict-json-schema:responseTokens2048",2048,io.circe.Json.obj()))
 
   private def requirePilot(test: Boolean): Unit = Check(test,"pilot-invariant","local pilot precondition failed")
   private case class Query(messagePosition: Int,terms: Set[String])

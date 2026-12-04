@@ -16,7 +16,7 @@ object McpTestFixtures {
   val identity: Identity = Identity(UserInfo("a","a",List(Scope.Read)),true,"cookie-a")
   val otherCookie: Identity = identity.copy(credentialHash="another-cookie-a")
   val otherOwner: Identity = Identity(UserInfo("b","b",List(Scope.Read)),true,"cookie-b")
-  def config: ModelConfig = ModelConfig("http://127.0.0.1:1/chat","approved-model","pinned-revision","unused",900,4*1024*1024,AnnotationRequestPolicy.GlmMaxReasoning)
+  def config: ModelConfig = ModelConfig("http://127.0.0.1:1/chat","approved-model","pinned-revision","unused",900,4*1024*1024,AnnotationRequestPolicy("glm-max-reasoning:responseTokens65536",65536,io.circe.Json.obj("chat_template_kwargs"->io.circe.Json.obj("reasoning_effort"->io.circe.Json.fromString("max")))))
   def finalReply(text: String): Json = Json.obj("choices"->Json.arr(Json.obj("finish_reason"->Json.fromString("stop"),"message"->Json.obj("role"->Json.fromString("assistant"),"content"->Json.fromString(text)))))
   def toolReply(calls: List[(String,String,Json)],reasoning: Option[String]): Json = {
     val fields=List("role"->Json.fromString("assistant"),"content"->Json.Null,"tool_calls"->Json.arr(calls.map { case (id,name,args) => Json.obj("id"->Json.fromString(id),"type"->Json.fromString("function"),"function"->Json.obj("name"->Json.fromString(name),"arguments"->Json.fromString(args.noSpaces))) }*)) ++ reasoning.map(text => "reasoning_content"->Json.fromString(text))

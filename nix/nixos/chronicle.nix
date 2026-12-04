@@ -108,7 +108,11 @@ in
       providerBackoff = lib.mkOption { type = lib.types.bool; default = false; description = "Back off after model-provider failures (read at start): a job answered HTTP 429/503/529 is held with its attempt refunded, one answered 500/502/504/408 or failing by deadline or transport is held with its attempt charged (1, 2, 4, 8, then 15 minutes; the tenth failure in a row without progress fails it), and the lane that ran it pauses 1, 2, 4, 8, then 15 minutes before its next claim. Off, every provider failure is recorded as before."; };
     } // indexingPolicy.options;
     annotation = lib.mkOption { type = lib.types.submodule { options = endpointOptions // {
-      requestPolicy = lib.mkOption { type = lib.types.enum [ "strict-json-schema" "strict-json-schema-32k" "glm-max-reasoning" ]; description = "Strict structured-output policy. strict-json-schema-32k raises the output cap to 32768 without provider-specific overrides. glm-max-reasoning enables the GLM-specific template extension. Changes require an explicit owner rebuild."; };
+      requestPolicy = lib.mkOption { type = lib.types.submodule { options = {
+        identity = lib.mkOption { type = lib.types.str; description = "Annotation profile identity, folded into the index profile. Change it only with an explicit owner rebuild."; };
+        responseTokens = lib.mkOption { type = lib.types.int; description = "Completion-token cap of every annotation request."; };
+        body = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; description = "Extra top-level request fields merged into every annotation request. Chronicle-owned fields (model, messages, max_tokens, temperature, response_format, stream) are refused at configuration decode."; };
+      }; }; description = "Structured-output request policy: index identity, completion cap and extra request body."; };
     }; }; description = "Annotation model endpoint and explicit profile identity."; };
     embedding = lib.mkOption {
       type = lib.types.submodule {
