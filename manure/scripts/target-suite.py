@@ -40,6 +40,9 @@ NODE_UNIT = 'node:'
 ISOLATED_CLASSES = ('test_browser_viewers.ViewerBrowserTests',)  # ~134 s
 # The next heaviest open the round-robin over the remaining shards, so they land apart.
 SPREAD_CLASSES = ('test_browser_dashboard_ux.DashboardUXTests',  # ~77 s
+                  # Not in that run. Alone, JVM server, host load 60-100: 45 s, beside 30 s of the class above and 246 s
+                  # of the isolated one, so its place among these is an estimate.
+                  'test_browser_editable.EditableBrowserTests',
                   'test_target_durability.TargetDurabilityTests',  # ~57 s
                   'test_browser_access_modes.DashboardAccessModeTests',  # ~42 s
                   'test_target_search.TargetSearchTests',  # ~35 s

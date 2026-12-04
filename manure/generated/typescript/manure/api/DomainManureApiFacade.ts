@@ -7,6 +7,7 @@ import { Artifact, Artifact_JsonCodec } from './Artifact.js';
 import { ArtifactKind, ArtifactKind_JsonCodec } from './ArtifactKind.js';
 import { ArtifactPatch, ArtifactPatch_JsonCodec } from './ArtifactPatch.js';
 import { ArtifactState, ArtifactState_JsonCodec } from './ArtifactState.js';
+import { ArtifactValues, ArtifactValues_JsonCodec } from './ArtifactValues.js';
 import { ByteRange, ByteRange_JsonCodec } from './ByteRange.js';
 import { Capabilities, Capabilities_JsonCodec } from './Capabilities.js';
 import { CataloguePage, CataloguePage_JsonCodec } from './CataloguePage.js';
@@ -18,6 +19,8 @@ import { Command, Command_JsonCodec } from './Command.js';
 import { ContentCommand, ContentCommand_JsonCodec } from './ContentCommand.js';
 import { ContentEnvelope, ContentEnvelope_JsonCodec } from './ContentEnvelope.js';
 import { ContentMode, ContentMode_JsonCodec } from './ContentMode.js';
+import { Edit, Edit_JsonCodec } from './Edit.js';
+import { EditPage, EditPage_JsonCodec } from './EditPage.js';
 import { ErrorCode, ErrorCode_JsonCodec } from './ErrorCode.js';
 import { EvidenceField, EvidenceField_JsonCodec } from './EvidenceField.js';
 import { ExpiryChange, ExpiryChange_JsonCodec } from './ExpiryChange.js';
@@ -38,6 +41,8 @@ import { SearchQuery, SearchQuery_JsonCodec } from './SearchQuery.js';
 import { ServerEnvelope, ServerEnvelope_JsonCodec } from './ServerEnvelope.js';
 import { SortDirection, SortDirection_JsonCodec } from './SortDirection.js';
 import { UploadStatus, UploadStatus_JsonCodec } from './UploadStatus.js';
+import { ValueChange, ValueChange_JsonCodec } from './ValueChange.js';
+import { ValueEntry, ValueEntry_JsonCodec } from './ValueEntry.js';
 import { VersionInfo, VersionInfo_JsonCodec } from './VersionInfo.js';
 import { Visibility, Visibility_JsonCodec } from './Visibility.js';
 
@@ -48,6 +53,7 @@ class DomainManureApiV1_0_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(ArtifactKind_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ArtifactKind_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ArtifactPatch_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ArtifactPatch_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ArtifactState_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ArtifactState_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(ArtifactValues_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ArtifactValues_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ByteRange_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ByteRange_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Capabilities_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Capabilities_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(CataloguePage_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => CataloguePage_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -59,6 +65,8 @@ class DomainManureApiV1_0_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(ContentCommand_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ContentCommand_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ContentEnvelope_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ContentEnvelope_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ContentMode_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ContentMode_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(Edit_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Edit_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(EditPage_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => EditPage_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ErrorCode_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ErrorCode_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(EvidenceField_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => EvidenceField_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(ExpiryChange_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ExpiryChange_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -79,6 +87,8 @@ class DomainManureApiV1_0_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(ServerEnvelope_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ServerEnvelope_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(SortDirection_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => SortDirection_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(UploadStatus_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => UploadStatus_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(ValueChange_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ValueChange_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(ValueEntry_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => ValueEntry_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(VersionInfo_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => VersionInfo_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Visibility_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Visibility_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
     }
@@ -102,6 +112,7 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/:#ArtifactKind": ['1.0.0'],
         "manure.api/:#ArtifactPatch": ['1.0.0'],
         "manure.api/:#ArtifactState": ['1.0.0'],
+        "manure.api/:#ArtifactValues": ['1.0.0'],
         "manure.api/:#ByteRange": ['1.0.0'],
         "manure.api/:#Capabilities": ['1.0.0'],
         "manure.api/:#CataloguePage": ['1.0.0'],
@@ -113,6 +124,8 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/:#ContentCommand": ['1.0.0'],
         "manure.api/:#ContentEnvelope": ['1.0.0'],
         "manure.api/:#ContentMode": ['1.0.0'],
+        "manure.api/:#Edit": ['1.0.0'],
+        "manure.api/:#EditPage": ['1.0.0'],
         "manure.api/:#ErrorCode": ['1.0.0'],
         "manure.api/:#EvidenceField": ['1.0.0'],
         "manure.api/:#ExpiryChange": ['1.0.0'],
@@ -133,6 +146,8 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/:#ServerEnvelope": ['1.0.0'],
         "manure.api/:#SortDirection": ['1.0.0'],
         "manure.api/:#UploadStatus": ['1.0.0'],
+        "manure.api/:#ValueChange": ['1.0.0'],
+        "manure.api/:#ValueEntry": ['1.0.0'],
         "manure.api/:#VersionInfo": ['1.0.0'],
         "manure.api/:#Visibility": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#CreateGrant": ['1.0.0'],
@@ -143,17 +158,23 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/[manure.api/:#Command]#GetExternalPassword": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#GetManifest": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#GetUploadStatus": ['1.0.0'],
+        "manure.api/[manure.api/:#Command]#GetValues": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#InitUpload": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#ListArtifacts": ['1.0.0'],
+        "manure.api/[manure.api/:#Command]#ListEdits": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#Login": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#Logout": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#PatchArtifact": ['1.0.0'],
+        "manure.api/[manure.api/:#Command]#PutValues": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#RotateExternalPassword": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#Search": ['1.0.0'],
+        "manure.api/[manure.api/:#Command]#SetEditable": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#Version": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#Whoami": ['1.0.0'],
         "manure.api/[manure.api/:#ContentCommand]#GetManifest": ['1.0.0'],
+        "manure.api/[manure.api/:#ContentCommand]#GetValues": ['1.0.0'],
         "manure.api/[manure.api/:#ContentCommand]#Logout": ['1.0.0'],
+        "manure.api/[manure.api/:#ContentCommand]#PutValues": ['1.0.0'],
         "manure.api/[manure.api/:#ContentCommand]#RedeemGrant": ['1.0.0'],
         "manure.api/[manure.api/:#ContentCommand]#Unlock": ['1.0.0'],
         "manure.api/[manure.api/:#ExpiryChange]#Clear": ['1.0.0'],
@@ -166,6 +187,7 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/[manure.api/:#Result]#ArtifactPatched": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#CapabilityInfo": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#Catalogue": ['1.0.0'],
+        "manure.api/[manure.api/:#Result]#EditHistory": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#Error": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#ExternalPasswordRetrieved": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#GrantCreated": ['1.0.0'],
@@ -176,6 +198,7 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/[manure.api/:#Result]#UploadFinished": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#UploadInitialized": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#UploadProgress": ['1.0.0'],
+        "manure.api/[manure.api/:#Result]#ValuesInfo": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#Version": ['1.0.0'],
     };
     private static readonly FORWARD: { readonly [typeId: string]: { readonly [version: string]: string } } = {
@@ -183,6 +206,7 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/:#ArtifactKind": { '1.0.0': 'identical' },
         "manure.api/:#ArtifactPatch": { '1.0.0': 'identical' },
         "manure.api/:#ArtifactState": { '1.0.0': 'identical' },
+        "manure.api/:#ArtifactValues": { '1.0.0': 'identical' },
         "manure.api/:#ByteRange": { '1.0.0': 'identical' },
         "manure.api/:#Capabilities": { '1.0.0': 'identical' },
         "manure.api/:#CataloguePage": { '1.0.0': 'identical' },
@@ -194,6 +218,8 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/:#ContentCommand": { '1.0.0': 'identical' },
         "manure.api/:#ContentEnvelope": { '1.0.0': 'identical' },
         "manure.api/:#ContentMode": { '1.0.0': 'identical' },
+        "manure.api/:#Edit": { '1.0.0': 'identical' },
+        "manure.api/:#EditPage": { '1.0.0': 'identical' },
         "manure.api/:#ErrorCode": { '1.0.0': 'identical' },
         "manure.api/:#EvidenceField": { '1.0.0': 'identical' },
         "manure.api/:#ExpiryChange": { '1.0.0': 'identical' },
@@ -214,6 +240,8 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/:#ServerEnvelope": { '1.0.0': 'identical' },
         "manure.api/:#SortDirection": { '1.0.0': 'identical' },
         "manure.api/:#UploadStatus": { '1.0.0': 'identical' },
+        "manure.api/:#ValueChange": { '1.0.0': 'identical' },
+        "manure.api/:#ValueEntry": { '1.0.0': 'identical' },
         "manure.api/:#VersionInfo": { '1.0.0': 'identical' },
         "manure.api/:#Visibility": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#CreateGrant": { '1.0.0': 'identical' },
@@ -224,17 +252,23 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/[manure.api/:#Command]#GetExternalPassword": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#GetManifest": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#GetUploadStatus": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Command]#GetValues": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#InitUpload": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#ListArtifacts": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Command]#ListEdits": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#Login": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#Logout": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#PatchArtifact": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Command]#PutValues": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#RotateExternalPassword": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#Search": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Command]#SetEditable": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#Version": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#Whoami": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#ContentCommand]#GetManifest": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#ContentCommand]#GetValues": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#ContentCommand]#Logout": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#ContentCommand]#PutValues": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#ContentCommand]#RedeemGrant": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#ContentCommand]#Unlock": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#ExpiryChange]#Clear": { '1.0.0': 'identical' },
@@ -247,6 +281,7 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/[manure.api/:#Result]#ArtifactPatched": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#CapabilityInfo": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#Catalogue": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Result]#EditHistory": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#Error": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#ExternalPasswordRetrieved": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#GrantCreated": { '1.0.0': 'identical' },
@@ -257,6 +292,7 @@ class DomainManureApiV1_0_0Meta implements BaboonMeta {
         "manure.api/[manure.api/:#Result]#UploadFinished": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#UploadInitialized": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#UploadProgress": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Result]#ValuesInfo": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#Version": { '1.0.0': 'identical' },
     };
     public sameInVersions(typeId: string): string[] { return [...(DomainManureApiV1_0_0Meta.SAME_IN[typeId] ?? [])]; }

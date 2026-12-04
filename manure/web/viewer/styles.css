@@ -186,6 +186,36 @@
 .empty .btn { margin-top: var(--space-3); }
 .readme .viewer-doc { max-width: none; padding: 0; }
 
+/* ── The form of an editable document ────────────────────────────────────── */
+/* The editing toolbar is the meta line: chip, status, Discard and Save; the file's facts stay at the end. */
+.edit-bar { gap: var(--space-3); }
+.edit-bar .status { font-size: var(--text-xs); color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
+.edit-bar .status-warn, .edit-bar .status-danger { color: var(--text); font-weight: var(--weight-medium); }
+.edit-actions { display: inline-flex; gap: var(--space-2); flex: none; }
+.edit-actions[hidden] { display: none; }
+#markdown-preview > .notice { margin-bottom: var(--space-5); }
+/* Controls the document declares, in the look of the design system. */
+.prose .field-text { height: var(--control-h); max-width: 100%; padding: 0 var(--space-3); border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-surface); color: var(--text); font: inherit; font-size: var(--text-sm); }
+.prose input.field-text { width: 320px; }
+.prose textarea.field-text { display: block; width: 100%; height: auto; padding: var(--space-2) var(--space-3); line-height: var(--leading-normal); resize: vertical; }
+.prose select.field-text[multiple] { height: auto; padding: var(--space-1); }
+.prose .field-text::placeholder { color: var(--text-faint); }
+.prose .field-text:focus-visible { border-color: var(--focus); box-shadow: var(--ring); outline: none; }
+.prose .field-text:disabled { background: var(--bg-sunken); color: var(--text-muted); cursor: not-allowed; }
+.prose .field-choice { width: 16px; height: 16px; margin: 0; flex: none; border-radius: var(--radius-sm); accent-color: var(--accent-solid); }
+.prose input[type="radio"].field-choice { border-radius: 50%; }
+.prose .field-choice:disabled { cursor: not-allowed; }
+/* A label that holds a choice is a row of its own, so that options written one per line read as a list. */
+.prose label:has(> .field-choice) { display: flex; align-items: center; gap: var(--space-2); min-height: var(--control-h-sm); cursor: pointer; }
+.prose li:has(> input.field-choice) { list-style: none; margin-left: calc(-1 * var(--space-5)); display: flex; align-items: center; gap: var(--space-2); min-height: var(--control-h-sm); }
+.prose p:has(> .btn[data-manure-key]) { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+/* A control whose change is not saved yet; the toolbar says the same in words. The design system shows the
+ * keyboard's focus as a shadow ring of 4px, so the mark of a choice is an outline, which moves outside that ring
+ * while the choice has the focus: a focused unsaved choice shows both. */
+.prose .field-text[data-unsaved] { border-color: var(--warn-fg); }
+.prose .field-choice[data-unsaved] { outline: 2px solid var(--warn-fg); outline-offset: 2px; }
+.prose .field-choice[data-unsaved]:focus-visible { outline-offset: 4px; }
+
 @media (max-width: 720px) {
   .viewer-bar .segmented > button { padding: 0 var(--space-2); }
   #download-pdf .icon, #download-pdf .hide-sm { display: none; }
