@@ -469,7 +469,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
     *    such a unit from a wrong answer: the floor's check of its reads is.
     *
     * A horizon is no fence: beside the second item, the first leaves the time the server takes between judging a
-    * block and publishing its part, and the server's clock (the README's "What remains believed"). What the rule
+    * block and publishing its part (the README's "What remains believed"). What the rule
     * gives: no engine that the table admits is refused at its start for a horizon (`n2`) that a pass records
     * ([[TableCheck]] takes its unit duration in whole seconds; [[Floor.check]], which
     * [[ClickHouseEngine.createTables]] makes, compares the horizon with twice that duration in whole milliseconds). */

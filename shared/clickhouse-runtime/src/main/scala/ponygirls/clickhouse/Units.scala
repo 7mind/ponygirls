@@ -343,12 +343,11 @@ trait WriteView extends ReadView {
     * past a slot only after it was acknowledged and that slot read back empty: while the caller waits, only
     * where the slot is read empty once more beside no recorded floor above it, a token used up without a block;
     * after the caller was told `outcome-unknown` at its deadline, by the empty read-back alone, where the
-    * server's bound on a block's age and the slot's token keep it from being published past a slot that a pass
-    * emptied, and the engine does not.) The proviso fails by a block that the
+    * server's check of the head keeps it from being published past a slot that a pass emptied, and the engine
+    * does not.) The proviso fails by one thing, a block that the
     * server holds from its constraints until that token is forgotten, which happens when the window has passed
-    * it, whatever was collected, and when a pass has deleted the slot's part; and by a clock set back under a
-    * block on its way. No fence is built for it in this engine ([[Collector.remove]]; the README's "What remains
-    * believed"). A stage so refused
+    * it, whatever was collected, and when a pass has deleted the slot's part. No fence is built for it in this
+    * engine ([[Collector.remove]]; the README's "What remains believed"). A stage so refused
     * is spent, as
     * after an `INSERT` that was not acknowledged: it takes no more rows and no unit records it, its rows are
     * staged again under a new stage, and the unit can go on. The new stage is judged by the same two checks of

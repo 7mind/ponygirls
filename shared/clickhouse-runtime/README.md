@@ -580,7 +580,8 @@ the token is forgotten, which is the schedule left as believed; released under t
 head, the block is refused, also where the token is forgotten and the clock's bounds are lifted). A third case is the schedule that needs that unit where no floor moves: an empty log, a unit open at
 head 0 that names a young stage, a clock that steps forward (the pass is answered a stamp three hours ahead), and
 a pass that finds the stage old; its unit takes slot 1, and the open unit's block, which is for slot 1 too, is
-dropped; the pass's engine, which then reads the clock as it is, raises its fault. A fourth is what stays to be
+refused by the server's check of the head; the pass's engine, which then reads the clock as it is, raises its
+fault. A fourth is what stays to be
 seen end to end under the table's own constraints: a stage recorded in time, by a unit that opened at the pass's
 unit, is named by a block that lands after the pass has decided what nothing names, and its row is read.
 
@@ -1156,8 +1157,9 @@ belief, and what follows where it fails.
   - *The window has passed the token*: it has taken 100 000 later entries, blocks that landed and tokens used up
     without a block alike (200 s where entries come at the 500 a second that the window's relation allows for; 31
     to 44 min where they come at the rates of blocks that a chain of this engine's writers reached). Nothing
-    need have been collected and no horizon is waited for: the block is published beside the header of whatever
-    unit took its slot meanwhile.
+    need have been collected and no horizon is waited for: the block is published in its slot, beside the header
+    of whatever unit took that slot meanwhile, or alone where the slot's token had been used up without a block
+    and another unit committed beyond it with the same `prev`.
   - *The slot's part was deleted*: a pass's floor passed the slot, the pass removed its header and its rows, and
     the server dropped the emptied part with its token 35 to 40 s after the delete (measured on 26.10.4.207).
     Only this way needs the collector's horizon. The slot has to be taken by another unit and a later header to
@@ -1172,14 +1174,16 @@ belief, and what follows where it fails.
     is published in the slot that another unit held and a pass emptied; its writer reads it back and reports the
     unit committed, two units have committed from one head (I6), and a unit at or above the floor reads what
     that block put below it. The floor's check does not refuse that reader, whose head is not below the floor
-    ("What the check is not"). By the first way, beside the header that took the slot: two headers in one slot
-    (I2), on which a fresh writer's check of the chain fails `store-fault` (`FaultSuite` has that with a window
-    of three blocks).
+    ("What the check is not"). By the first way: beside the header that took the slot, two headers in one slot
+    (I2); alone in a slot that was passed over, a header below one that names the same `prev` (I3). On either a
+    fresh writer's check of the chain fails `store-fault` (`FaultSuite` has the first with a window of three
+    blocks).
   - *A committed row that names a stage whose rows a pass removed.* The held block names a stage; a pass found the
     stage unnamed and below its stage floor and removed its rows. By the first way no slot is collected: the
     block's slot is taken by the pass's own unit (a pass over staged tables alone, which empties no part) or by
-    another unit with the pass's unit after it, and the block is published beside that header when the window
-    has passed the token. By the second way the block's slot was taken by another unit and emptied by a pass.
+    another unit with the pass's unit after it, or was passed over with the pass's unit beyond it, and the block
+    is published in that slot when the window has passed the token. By the second way the block's slot was taken
+    by another unit and emptied by a pass.
     Either way the stage has to be old enough for the pass that takes it, which is that pass's rule and no wait
     of the block's own: opened before the stage floor that the pass goes by, which where no higher one is
     recorded is the pass's stamp less its staging horizon and the longer of that and the table's bound ("The
