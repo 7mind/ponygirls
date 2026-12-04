@@ -4,6 +4,7 @@ import { ExpressionHintTarget_Archive, ArchiveQuery, ArchiveSort, ArchiveTextSco
 import { read, type ChronicleConnection } from './client.ts';
 import { SettledChainCache, useSettledInfiniteResource } from './infinite.ts';
 import type { ArchiveReadLane } from './archive-requests.ts';
+import { archiveRefreshWait } from './archive-refresh.ts';
 import { incompleteExpression } from './expression.ts';
 import { useInfiniteSentinel } from './InfiniteTrigger.tsx';
 import { ScrollAnchor } from './ScrollAnchor.tsx';
@@ -16,7 +17,6 @@ import { RouteStateContext, formatRoute, routeSlot, sessionPlaceRoute, type Rout
 import type { ManagerStats } from './transport/types.ts';
 import './archive.css';
 const ARCHIVE_PAGE_SIZE = 50;
-const ARCHIVE_REFRESH_MS = 20_000;
 const ARCHIVE_DEBOUNCE_MS = 350;
 // Settled query chains kept per owner, so that Back to an earlier query shows its loaded rows (spec §5 rule 2).
 const ARCHIVE_CHAIN_LIMIT = 8;
@@ -119,12 +119,20 @@ export function Archive({ connection, requests, stats, user, draft, setDraft, ar
     timer.current = window.setTimeout(() => { timer.current = null; if (mounted.current && currentLive.current === liveStamp) submit(draft); }, ARCHIVE_DEBOUNCE_MS);
     return cancelTimer;
   }, [connection, requests, liveStamp, incomplete]);
-  useEffect(() => { const timer = window.setInterval(refreshArchive, ARCHIVE_REFRESH_MS); return () => window.clearInterval(timer); }, [requests, readScope]);
   const results = useSettledInfiniteResource<ArchiveRow, ArchiveResult, string>(chains, connection, stats, `${user.id}:${JSON.stringify([archive.submitted, archive.sort, archive.direction, archive.preferRelevance])}`, `${refresh}`, true, undefined, async cursor => {
     const query = new ArchiveQuery(archive.submitted, archive.sort, archive.direction, cursor, ARCHIVE_PAGE_SIZE, archive.preferRelevance);
     const result = await requests.request(readScope, () => mounted.current && currentQuery.current === queryStamp, () => read(connection, new Operation_Archive(query), value => value instanceof Result_Archive ? value.result : null));
     return { items: result.rows, next: result.nextCursor, previous: undefined, meta: result };
   }, row => row.head.id);
+  // The periodic refresh. Its wait starts when a read of the view (all its loaded pages) has settled, with rows or with a
+  // failure, and follows from the time that read took. A tick that starts no read (one is queued, or the connection is
+  // down) starts the wait again, so the refresh never ends.
+  const reading = results.loading || results.refreshing, lastReadMs = useRef(0), [ticks, setTicks] = useState(0);
+  useEffect(() => {
+    if (reading) { const started = performance.now(); return () => { lastReadMs.current = performance.now() - started; }; }
+    const timer = window.setTimeout(() => { refreshArchive(); setTicks(value => value + 1); }, archiveRefreshWait(lastReadMs.current));
+    return () => window.clearTimeout(timer);
+  }, [reading, ticks, requests, readScope]);
   const narrow = useNarrow(), wideTable = useStoredTableColumns(choices, archiveColumns, results.items.length, !narrow), narrowTable = useStoredTableColumns(narrowChoices, narrowArchiveColumns, results.items.length, narrow);
   const table = narrow ? narrowTable : wideTable, shownColumns = columns.filter(column => table.columns.some(item => item.spec.id === column.sort));
   useLayoutEffect(() => { const element = table.table.current; if (element !== null) element.style.setProperty('width', `${table.width}px`); });
