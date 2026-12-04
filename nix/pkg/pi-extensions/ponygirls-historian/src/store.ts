@@ -54,12 +54,6 @@ export function acquireSettingsLock(directory: string, key: string, scope: Setti
   return acquireLock(directory, key, SETTINGS_LOCK_TIMEOUT_MS, `Historian ${scope} settings`);
 }
 
-/** The capture state a capture stores over `previous`. */
-export function captureState(previous: CaptureState | null, enabled: boolean, cursors: SourceCursor[], gaps: string[]): CaptureState {
-  return { enabled, epoch: previous === null ? 1 : previous.epoch + (previous.enabled === enabled ? 0 : 1),
-    cursors, gaps: [...new Set([...(previous === null ? [] : previous.gaps), ...gaps])].slice(-100) };
-}
-
 export class JournalStore {
   private readonly db: DatabaseSync;
   private readonly path: string;
@@ -123,7 +117,8 @@ export class JournalStore {
     this.transaction(() => {
       const previous = this.state(owner);
       if (!enabled && evidence.length) throw new Error('Cannot capture disabled history');
-      const state = captureState(previous, enabled, cursors, gaps);
+      const state: CaptureState = { enabled, epoch: previous === null ? 1 : previous.epoch + (previous.enabled === enabled ? 0 : 1),
+        cursors, gaps: [...new Set([...(previous === null ? [] : previous.gaps), ...gaps])].slice(-100) };
       const pending = Number(this.db.prepare('SELECT count(*) AS n FROM queue WHERE owner=? AND processed=0').get(owner)!.n);
       let added = 0;
       for (const e of evidence) {
