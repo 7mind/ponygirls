@@ -49,7 +49,9 @@ object PostgresAdapter extends StoreAdapter {
     try {
       db.initialize(); empty(db,config)
       val store=new PostgresStore(config,catalog,db)
-      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); store.accountsHeld.foreach(held => restore(db,config,held)); db.transaction(unchosen) }
+      // A case of the accounts is taken back to what the database held before it ([[restore]]): not by [[forget]],
+      // which deletes a user the case declared whether or not the database had it before. Every other case as before.
+      try run(store) finally { store.close(); store.accountsHeld.fold(forget(db,config,store.declaredBeyond))(held => restore(db,config,held)); db.transaction(unchosen) }
     } finally db.close()
   }
   /** The tables in which a unit of the account units writes a row that [[empty]] leaves, each with the key of its
@@ -72,7 +74,9 @@ object PostgresAdapter extends StoreAdapter {
     * members, and what its own starts made before it asked: every row of [[accountTables]] that was not there
     * before the case did anything to the accounts (`held`), so an imperative account with its projection row and its
     * target, an invitation, a projection row a unit activated, a fingerprint (of a user the case declared, too: a
-    * retained name), an indexing preference. The store is emptied first (the sessions, the tokens and the receipts the
+    * retained name), an indexing preference. A row that was there stays, also the row, the target and the
+    * fingerprint of a user that the case declared again: an earlier fixture's own, which [[forget]] would delete (it
+    * is not run for such a case). The store is emptied first (the sessions, the tokens and the receipts the
     * case made, and every row that refers to a user), and its own declaration is started again afterwards (its users
     * as its configuration has them, whatever the case wrote of them or a start of it declared), when no row of the
     * case is left to collide with it; then emptied again, so that no configured token is left either. A case that
@@ -84,7 +88,8 @@ object PostgresAdapter extends StoreAdapter {
   }
   /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration): the store emptied again,
     * then each such user deleted with its target, so that the next case and the next suite find the users of their own
-    * configuration alone. */
+    * configuration alone. For a case that asked for neither the account units nor an `Auth`; one that did is taken
+    * back by [[restore]]. */
   private def forget(db: Database,config: Config,users: Set[String]): Unit = if(users.nonEmpty) {
     empty(db,config)
     db.transaction(c => users.foreach { user => Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner=?",user); Sql.exec(c,"DELETE FROM ch_users WHERE id=?",user) })
