@@ -895,6 +895,11 @@ So no shape of the four passes for every subject: a list of reviewers only costs
 batches), and a reviewer named beside the rubric costs `gpt-6-luna`. For the other four subjects the shapes were no
 worse than main's in any batch.
 
+The shapes are kept as patches against `32ff1fa7e`, each the whole difference of its arm from main:
+`arms/gate-model-level.patch` (arm C1), `arms/gate-flat.patch` (C2), `arms/gate-flat-model.patch` (C3) and
+`arms/gate-named-single-or-panel.patch` (C4). The commits named in amendments 11 and 12 for those arms were made
+beside the branch and are not in its history; arm B (`540f79c3c`) and arm BC (`bbaf53e35`) are.
+
 ### Read afterwards (exploratory, no registered reading; decides nothing)
 
 - **Where the late declaration comes closest.** B's three closest readings are all calls of the late tool itself.
