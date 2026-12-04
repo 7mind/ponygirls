@@ -22,7 +22,12 @@
 -- composite type, an index); the line `DOWN034.relation|<kind>` before it carries its kind as the catalog names it
 -- (pg_class.relkind), and nothing is read from it. The same two lines where another transaction put such a relation
 -- under the name while a dry run or an apply waited for its lock, whether LOCK TABLE takes the relation (a
--- partitioned table) or answers it with an error, which the script then catches (each of the others).
+-- partitioned table) or answers it with an error, which the script then catches (each of the others). There the kind
+-- is the one that LOCK TABLE refused, taken from its error and not from the name, which can hold another thing by
+-- then. PostgreSQL names the refused kind in the error's detail alone, in its English text ("This operation is not
+-- supported for materialized views.", and one such text for each other kind); the script knows the six texts, and
+-- where the server words the detail otherwise (another version's wording, a translated message) the line is
+-- `DOWN034.relation|?`, with the same result line and the same exit.
 -- `refused-another-view`: a view is there that migration 034 did not leave.
 -- The script takes back the view of 034 alone and knows it from the catalog: its one text column `moved`, and
 -- its definition, which must be the constant that 034 writes. It runs the query of no view under the name, known or
@@ -136,20 +141,34 @@ BEGIN TRANSACTION READ ONLY ISOLATION LEVEL REPEATABLE READ;
 -- which LOCK TABLE answers a relation of a kind it does not take (a materialized view, a foreign table, a sequence, a
 -- composite type, an index), as when another transaction put one under the name while this statement waited. The
 -- block records the outcome in settings of this transaction: that the lock was taken, or that it was not and the kind
--- that is under the name then. Without the record that the lock was taken the script goes no further, whatever the
--- name holds afterwards: it refuses below, with the lines of the first check. A lock taken in the block is held by
--- this transaction until it ends, as one taken by a statement of its own is: the block's subtransaction passes its
--- locks to the transaction when it ends without an error. Every other error of the statement is PostgreSQL's own and
--- ends the script here, nothing changed: a lock that is not granted within lock_timeout (55P03), a name that holds
--- nothing when the lock is taken (42P01).
+-- that LOCK TABLE refused. That kind is taken from the error itself, and the handler resolves no name: the refused
+-- relation is not held, and a statement later the name can hold another thing or nothing. The error carries the kind
+-- in its detail and nowhere else (no id of the relation, no kind), one English text of PostgreSQL's for each kind
+-- that LOCK TABLE refuses; the handler knows the six and records `?` for any other text (a server that words them
+-- otherwise, or in another language), and the refusal is the same. Without the record that the lock was taken the
+-- script goes no further, whatever the name holds afterwards: it refuses below, with the lines of the first check. A
+-- lock taken in the block is held by this transaction until it ends, as one taken by a statement of its own is: the
+-- block's subtransaction passes its locks to the transaction when it ends without an error. Every other error of the
+-- statement is PostgreSQL's own and ends the script here, nothing changed: a lock that is not granted within
+-- lock_timeout (55P03), a name that holds nothing when the lock is taken (42P01).
 BEGIN ISOLATION LEVEL READ COMMITTED;
 DO $$
+DECLARE
+  refused text;
 BEGIN
   LOCK TABLE public.ch_sessions IN ACCESS EXCLUSIVE MODE;
   PERFORM set_config('down034.lock', 'taken', true);
 EXCEPTION WHEN wrong_object_type THEN
+  GET STACKED DIAGNOSTICS refused = PG_EXCEPTION_DETAIL;
   PERFORM set_config('down034.lock', 'not taken', true),
-    set_config('down034.lock_kind', coalesce((SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass('public.ch_sessions')), ''), true);
+    set_config('down034.lock_kind', CASE refused
+      WHEN 'This operation is not supported for materialized views.' THEN 'm'
+      WHEN 'This operation is not supported for foreign tables.' THEN 'f'
+      WHEN 'This operation is not supported for sequences.' THEN 'S'
+      WHEN 'This operation is not supported for composite types.' THEN 'c'
+      WHEN 'This operation is not supported for indexes.' THEN 'i'
+      WHEN 'This operation is not supported for partitioned indexes.' THEN 'I'
+      ELSE '?' END, true);
 END $$;
 SELECT current_setting('down034.lock', true) IS DISTINCT FROM 'taken' AS d_unlocked, coalesce(current_setting('down034.lock_kind', true), '') AS d_lock_kind \gset
 \if :d_unlocked
