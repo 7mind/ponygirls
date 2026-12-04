@@ -24,7 +24,8 @@ import ponygirls.auth.{AccountFailure,AccountJson}
   * owner's indexing, turned off and on, made stale; the owner's purge.
   *
   * The in-memory leg has cases of its own (OwnerMutationsDummyTest): what that store refuses of a unit of the
-  * owner's mutations as of every unit of its own; the profile switch, of which it has no model; and its hook that
+  * owner's mutations as of every unit of its own; that a step which ends by a failure its work did not name ends
+  * the unit there, whatever the work then does; the profile switch, of which it has no model; and its hook that
   * empties the store's sharing whole, which removes the members of the owners' groups as well. Not here,
   * PostgreSQL's alone: the profile switch (OwnerProfileSwitchHttpTest); the rows a mutation holds, shown by a lock
   * that does not wait (JobOperationsHttpTest); the replies of the routes (JobOperationsHttpTest,
@@ -63,9 +64,9 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     (auth.bearer(issued.secret),UUID.fromString(issued.token.id))
   }
   /** A source of the owner's with one revision: its session and its job. */
-  private def ingested(s: ContractStore,owner: String): IngestReceipt = s.archive.ingest(owner,revision(source(),0,question))
+  protected def ingested(s: ContractStore,owner: String): IngestReceipt = s.archive.ingest(owner,revision(source(),0,question))
   /** A job of a new source of the owner's, Failed after its last attempt. */
-  private def failedJob(s: ContractStore,owner: String): UUID = {
+  protected def failedJob(s: ContractStore,owner: String): UUID = {
     val job=ingested(s,owner).jobId
     s.plant(job)(_.copy(state=JobState.Failed,attempts=Jobs.attemptLimit,until=None,error=Some("model-http")))
     job
@@ -573,12 +574,14 @@ object OwnerMutationsContract {
 }
 /** The in-memory leg, and what only the in-memory store has of the owner's mutations (MemoryAccountUnits): it refuses
   * a unit of them inside an open unit and a use of its view after its end, as it refuses both of every unit of its
-  * own; it has no model of the profile switch, whose plan and apply it refuses by name; and its hook that empties
+  * own; it keeps nothing of a unit one of whose steps ended by a failure that the work did not name, and raises
+  * that failure whatever the work returns; it has no model of the profile switch, whose plan and apply it refuses
+  * by name; and its hook that empties
   * the store's sharing whole (MemoryStore.revokeAllSharing) removes the members of the owners' groups as well. */
 final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter) {
   import AccountFixtures.{refusal,session}
   import ArchiveStateFixtures.{question,revision,source}
-  import OwnerMutationsContract.Abandoned
+  import OwnerMutationsContract.{Abandoned,Refused}
   private def memory(run: ContractStore => Unit): Unit = MemoryAdapter.store(Fixtures.config())(run)
   private def refused(message: String)(use: => Any)(using munit.Location): Unit = assertEquals(intercept[IllegalStateException](use).getMessage,message)
 
@@ -609,6 +612,43 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
         () => unit.enabled("a"),() => unit.mutex("a"),() => unit.accounts).foreach(use => refused(MemoryAccountUnits.ended)(use()))
     }
     assertEquals((s.epochs.security(),auth.groups(a),s.receipts("a")),before)
+  }}
+  test("in memory a step that ends by a failure its work did not name ends the unit, whatever the work then does: when the work catches the failure and returns, the unit's call raises that failure and nothing of the unit is kept, neither what it wrote before the step nor the step's group, token and retry, and a use of the unit's view after the step is refused; a failure that the step around a step named is that step's refusal, with which the unit goes on") { memory { s =>
+    val auth=s.auth(s.config)
+    val a=session(auth,"a")._2
+    val job=failedJob(s,"a")
+    val (earlier,inStep,inside)=(UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID())
+    def state()=(s.epochs.security(),s.epochs.indexing(),s.receipts("a"),auth.groups(a),auth.tokens(a).tokens,s.queueRow(job))
+    val before=state()
+    val failure=new Abandoned
+    var caught=Option.empty[Throwable]
+    val raised=intercept[Abandoned](s.mutations.mutate("a") { unit =>
+      val users=unit.accounts.directory(None,auth.declared)
+      unit.created(earlier,"before the step")
+      try unit.attempt[Unit] {
+        unit.created(inStep,"in the step")
+        unit.accounts.issue(users,Credentials.credential(a),"in the step",ChronicleAccounts.stored(List(Scope.Read),false))
+        unit.retryJob(job)
+        throw failure
+      } { case _: Refused => () } catch { case unnamed: Abandoned => caught=Some(unnamed) }
+      // The work goes on, which is outside the port's use: its unit has ended.
+      List[() => Any](() => unit.owns(earlier),() => unit.created(UUID.randomUUID(),"after the step"),() => unit.attempt(())(PartialFunction.empty),() => unit.enabled("a"),() => unit.accounts)
+        .foreach(use => refused(MemoryAccountUnits.ended)(use()))
+      "the work returned"
+    })
+    assert((raised eq failure) && caught.exists(_ eq failure),"the unit's call raises the failure by which the step ended")
+    assertEquals(state(),before,"nothing is kept of a unit whose step ended by a failure the work did not name")
+    // A failure that a step did not name passes to the step around it: named there, it is that step's refusal, both
+    // steps are undone and the unit goes on.
+    val answered=s.mutations.mutate("a") { unit =>
+      unit.created(earlier,"before the steps")
+      val answer=unit.attempt[String] {
+        unit.created(inStep,"in the step around")
+        unit.attempt[String] { unit.created(inside,"in the step inside"); throw new Refused } { case _: Abandoned => "the refusal of the step inside" }
+      } { case _: Refused => "the refusal of the step around" }
+      (answer,unit.owns(earlier),unit.owns(inStep),unit.owns(inside))
+    }
+    assertEquals((answered,auth.groups(a).groups.map(_.name)),(("the refusal of the step around",true,false,false),List("before the steps")))
   }}
   test("in memory the profile switch is refused by name, its plan and its apply, and leaves nothing: no receipt under the request's id, which stays free") { memory { s =>
     val auth=s.auth(s.config)
