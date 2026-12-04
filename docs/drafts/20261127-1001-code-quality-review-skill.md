@@ -7,6 +7,11 @@ embedded in the skill, byte for byte. It is not installed. Versions 0.3, 0.4
 and 0.5 were each run once on this repository (sections 10, 12 and 13); v0.6
 is a trim with the rules those runs called for and has not been run.
 
+Later, 4 Dec 2026: v0.6 was installed as
+`nix/pkg/llm-skills/skills/code-quality-review/`, and it had been run once
+in the meantime. The last entry of section 15 has the details; the paragraph
+above is the state of 27 Nov.
+
 Outcome of the review itself: there is little to remove. Confirmed changes
 were 0.2% to 1.2% of the production lines read in each run, about 1,000
 production tokens in all for about 267 USD as the harness reports cost. Of
@@ -1176,3 +1181,17 @@ scripts, and chronicle outside the five families.
   lenses are right, and the name and home of the skill.
 - **Scratch outside the repository,** not needed: `/tmp/cq-research`,
   `/tmp/cqr-xsvc-bb9e490a`.
+- **Promoted on 4 Dec 2026,** at the owner's request, which settles the home
+  of the skill; the name stays `code-quality-review`. v0.6 is installed as
+  `nix/pkg/llm-skills/skills/code-quality-review/`: `meta.yaml` is the
+  draft's frontmatter and `content.md` its body, byte for byte except the
+  closing status sentence. That sentence said that v0.6 had not been run. It
+  was run once after this note was concluded, on 28 Nov 2026, on a
+  repository outside this one, with the structure pack and three packs
+  written for that run (reuse, performance, UX); the installed sentence says
+  that it has been run once, on a second repository. Not folded into the
+  installed text: those three packs, the points where that run's brief
+  decided against the skill, and the deviations its report lists. The draft
+  beside this note stays as it is: it is the file whose SHA-256 the Haystack
+  record names. The first entry of this section describes the state before
+  the promotion.
