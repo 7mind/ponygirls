@@ -4313,6 +4313,8 @@ mark of a start; the two root ports, `RootBindingStore` and `RootMigrationStore`
 `BackendFixture.scala` are as they were. Of the existing tests three lines changed, the registrations of three
 cases of `RootBindingContract` (17.5). On PostgreSQL the units of work and their statements are as they were (17.6).
 Evidence: `.local/storage-ports/evidence/manure-clickhouse-skeleton/`, with `verification.txt` as its index.
+The slice's first review asked for six changes; 17.11 records the round after it (slice S2-M1-2), and the sentences
+of 17.1 to 17.8 that it changed are brought up to it and point there.
 
 ### 17.1 What the storage is
 
@@ -4323,14 +4325,17 @@ Evidence: `.local/storage-ports/evidence/manure-clickhouse-skeleton/`, with `ver
   hexadecimal), `receipt` (the plan's bytes in base64, their hash and the plan's two bindings as a JSON object; `s1`
   the status, `s2` the hash again) and `destination` (the record of an offline import as a JSON object; this build
   writes none). A row is read strictly: nothing absent is a default, and a body that is not what the storage writes
-  is refused (17.3 says with what). The mark's key does not collide with the identity's (the integrator's ruling 3).
+  is refused (17.3 says with what), and so is a row with anything in a typed column that its kind does not use
+  (17.11). The mark's key does not collide with the identity's (the integrator's ruling 3).
 - **`migrate`** is `engine.createTables(Nil)` and then one unit of the engine that writes the layout's row and the
-  store's number, each where it is absent (`StoreLayout.settle`). Made again it writes nothing and takes no slot.
+  store's number in a store that has neither (`StoreLayout.settle`); a store that has the layout's row and no number
+  is refused (17.11). Made again it writes nothing and takes no slot.
   The store counts as laid out by the layout's row and not by the tables: a call that failed after it had made the
   tables leaves a store that every unit treats as not laid out (the port's "the store counts as laid out as it
   was; a store may keep what the call had prepared").
-- **`observe`** asks `engine.laidOut` and answers the empty state on a database without the engine's tables; with
-  them it is one unit that only reads, whose four reads (the destination record, the binding, whether a row of
+- **`observe`** asks `engine.laidOut` and answers the empty state on a database without the engine's log (neither
+  table, or `incarnation` alone: 17.11); with both tables it is one unit that only reads, whose four reads (the
+  destination record, the binding, whether a row of
   `manure.artifact` exists, the receipt) are one statement at one state, made inside `root.run`.
 - **`initialize`** is one unit that may write: it reads the layout's row and the binding by one statement, runs
   `work` inside `root.run`, validates the root once more when `work` has returned, and always writes the mark of
@@ -4339,13 +4344,15 @@ Evidence: `.local/storage-ports/evidence/manure-clickhouse-skeleton/`, with `ver
   `Metadata` (S2-M2; ruling 5), and the backend depends on the engine alone.
 - **`RootMigrationStore`**: the view (the layout's row, the store's number, the binding, the destination record,
   the receipt) is one statement at the unit's head; `snapshot` and `read` are a unit that only reads, after
-  `engine.laidOut`; `exclusive` is a unit that may write. No lease, no sample of clients, no fence. The store's
+  `engine.laidOut`; `exclusive` is a unit that may write, which ends with a second read where it wrote nothing
+  (17.11). No lease, no sample of clients, no fence. The store's
   identity is the address, the account and the database of the engine's endpoint, as configured, and the store's
   number; nothing reads `Config`.
-- **`engine.laidOut: IO[Boolean]`** (`shared/clickhouse-runtime`; the design's M-5): whether `control` and
-  `incarnation` are both in the endpoint's database, by one statement over `system.tables`. It makes nothing and
-  verifies nothing: it goes by the two names. With one of the two missing it answers no, and the storage's
-  `migrate`, through `createTables`, makes the missing one (ruling 2). One case of `TablesSuite` holds it.
+- **`engine.laidOut: IO[EngineTables]`** (`shared/clickhouse-runtime`; the design's M-5, which names a Boolean:
+  17.11): which of `control` and `incarnation` are in the endpoint's database, by one statement over
+  `system.tables`. It makes nothing and verifies nothing: it goes by the two names. Every operation of the two
+  ports begins with it; what the storage answers in each of the four states is in 17.11. One case of `TablesSuite`
+  holds it.
 
 ### 17.2 What keeps each sentence of the two ports, and where the store cannot equal PostgreSQL
 
@@ -4356,13 +4363,13 @@ The Scaladoc of `ClickHouseRootBinding` and of `ClickHouseRootMigration` states 
 |---|---|
 | A store holds at most one binding; no operation of the start-up port replaces or removes one | one key; `adopt` puts only where the unit read none; nothing else of that port writes the key |
 | `observe` changes nothing and is valid on a store without a schema | `laidOut`, then a unit that only reads; no table is made |
-| `migrate` binds nothing and may be repeated; a refused call leaves every reader what it found | the layout's unit writes two rows of the store's own, once; a refusal is thrown before any put |
+| `migrate` binds nothing and may be repeated; a refused call leaves every reader what it found | the layout's unit writes two rows of the store's own, once; a refusal is thrown before any put, and a call that the storage refuses has made no table (17.11) |
 | Of `migrate` calls at once one takes effect; another takes effect after it or fails `conflict-with-writer` | both units read the same head; one block lands in the slot after it |
 | `initialize`: all of it takes effect together or not at all; a failure of `work` leaves nothing | one unit of the engine, one block |
 | Of two units that adopt at once at most one stores its binding | the slot; the other fails `conflict-with-writer`, and started again sees the stored binding |
 | `observe` and `initialize` run under the validated root lease | `root.run` around the observation's reads and around `work`; the root validated again after `work`, before the block is sent |
 | The view is what a unit's first reads found; `snapshot` sees one state | one statement at the unit's head, for `read` as well |
-| `exclusive`: no change another unit makes to the binding or the receipt takes effect between its first read and its end | the unit's block names the head it read and lands only in the slot after it |
+| `exclusive`: no change another unit makes to the binding or the receipt takes effect between its first read and its end | a unit that wrote: its block names the head it read and lands only in the slot after it; a unit that wrote nothing: a second read of the two rows at its end, compared with the first (17.11) |
 | One receipt for ever, `pending` then `applied` | the storage writes the key twice at the most (`begin`, `finish`) and has no other write of it |
 | `finish`: both changes in one unit, each a compare-and-set | the binding and the receipt as the unit read them are compared; both rows are in the unit's one block |
 
@@ -4390,14 +4397,16 @@ No failure of the JDBC runtime comes out of this storage. Where a port names a r
 is raised, as PostgreSQL's adapter raises it. Where a port says "the store's own failure", or PostgreSQL's adapter
 fails with a failure that is no `DomainError`, the failure is the engine's own or `StoreRefusal`: one final type of
 the storage's package, no `DomainError` and of no class, thrown inside the unit's `work` before anything of the
-refused call is written, whose reasons are one enumeration, each with the sentence of the port it serves, and whose
+refused call is written (one reason, a store that is partly there, is told before any unit: 17.11), whose reasons
+are one enumeration, each with the sentence of the port it serves, and whose
 message is the reason's code and nothing of a row. The wiring that selects the store (S2-M4) gives it its word
 beside the engine's failures, as `StorageWiring.failure` names `JdbcFailure` for PostgreSQL today; with that goes
 16.8's open item on `RuntimeFailure`.
 
 | Situation | PostgreSQL | In memory | This store |
 |---|---|---|---|
-| `observe` on a store without a schema | the empty state (each read skipped where its table is not there) | the empty state | the empty state (`engine.laidOut` answers no); no table is made |
+| `observe` on a store without a schema | the empty state (each read skipped where its table is not there) | the empty state | the empty state (`engine.laidOut` finds no `control`); no table is made |
+| any operation on a database that holds the engine's log and not `incarnation` (17.11) | cannot arise | cannot arise | `StoreRefusal` `store-partly-there`, before any unit; nothing made |
 | `initialize` on a store without a schema | `JdbcFailure` with the statement's SQLSTATE (the relation is not there) | `MemoryStoreFailure` | no tables: the engine's `ClickHouseFailure` `store-unavailable` with the server's code 60, nothing made; tables that `migrate` has not laid out: `StoreRefusal` `store-not-laid-out` |
 | `migrate` on a store whose history is not this build's | `RuntimeFailure` `migration-history-mismatch` (the ledger) | cannot arise | `StoreRefusal` `store-layout-unknown`, nothing written; tables that are not the engine's: the engine's `store-layout` |
 | `initialize`, and a unit of the commands, on a store of another layout | not judged: the units do not read the ledger | cannot arise | `StoreRefusal` `store-layout-unknown` |
@@ -4406,6 +4415,7 @@ beside the engine's failures, as `StorageWiring.failure` names `JdbcFailure` for
 | a unit of the commands on a store without a binding | `migration-required` | `migration-required` | `migration-required` |
 | another client is connected | `migration-active-clients` | `migration-active-clients` | not refused: the store shows none (Q301) |
 | the stored binding is no binding | `root-binding-invalid` | `root-binding-invalid` | `root-binding-invalid`, also for a row whose body is not the hexadecimal digits of whole bytes |
+| a row whose body is the storage's and that holds something in a typed column its kind does not use (17.11) | cannot arise | cannot arise | the refusal the row has for another body: `store-layout-unknown`, `store-identity-invalid`, `root-binding-invalid`, `migration-required`, `migration-receipt-invalid` |
 | the state of an offline import without exactly one record | `migration-required` | cannot arise | `migration-required` for a destination's row that is no record |
 | the receipt is not the plan it names, or its status is none, or its guard is gone | `migration-receipt-invalid` | cannot arise | `migration-receipt-invalid`, also for a row that is not of the form the storage writes; there is no guard (Q303) |
 | a stored plan that does not decode | the decoding's own failure | cannot arise | the same failure, by the same calls |
@@ -4414,8 +4424,8 @@ beside the engine's failures, as `StorageWiring.failure` names `JdbcFailure` for
 | `finish`, the stored binding is not the plan's legacy one | `migration-plan-stale` | `migration-plan-stale` | `migration-plan-stale` |
 | `finish` in a store that never had a receipt | `JdbcFailure`, SQLSTATE 42P01 (the table is not there) | `MemoryStoreFailure` | `StoreRefusal` `receipt-absent` |
 | `finish`, the receipt is not the pending one of this plan | `migration-receipt-invalid` | `migration-receipt-invalid` | `migration-receipt-invalid` |
-| a store that is laid out and has no number for itself | cannot arise (the database's OID) | cannot arise | `StoreRefusal` `store-identity-invalid`; `migrate` draws a number where the row is absent and refuses one that holds none |
-| two units at one state (two adoptions, two exclusive units, two calls of `migrate`) | the second waits (the key, the table's lock, the ledger's advisory lock) and then sees what the first committed; beyond the lock timeout `JdbcFailure` | one unit at a time | the one that lost its slot fails `conflict-with-writer` (`StorageFailure`) and wrote nothing |
+| a store that is laid out and has no number for itself | cannot arise (the database's OID) | cannot arise | `StoreRefusal` `store-identity-invalid`, from the views and from `migrate`, which draws no other number and refuses a row that holds none (17.11) |
+| two units at one state (two adoptions, two exclusive units, two calls of `migrate`) | the second waits (the key, the table's lock, the ledger's advisory lock) and then sees what the first committed; beyond the lock timeout `JdbcFailure` | one unit at a time | the one that lost its slot fails `conflict-with-writer` (`StorageFailure`) and wrote nothing; so does an exclusive unit that wrote nothing and whose binding or receipt another unit changed before its end (17.11) |
 | a unit's `work` outlasts the store's bound | the role's idle-in-transaction timeout ends the session: `JdbcFailure` | no bound | `unit-too-long` (`StorageFailure`), nothing written |
 | `work` throws | what it threw; nothing written | the same | the same |
 
@@ -4483,33 +4493,38 @@ a leg of today runs through.
 
 - **`work` inside the unit of `initialize`** (ruling 10; the design's N1 against the engine's "it must not block on
   anything but this view"). Built as the design says. The unit's bound then covers the root's validation: a `work`
-  that outlasts it fails the unit `unit-too-long`, and nothing is written (a case holds it, with a bound of 2 s
-  given through the engine's configuration and production's 60 s asserted). Accepted here because the unit is a
+  that outlasts it fails the unit `unit-too-long`, and nothing is written (a case holds it with production's bound on
+  the engine's controlled clock, and a test of its own asserts the 60 s: 17.11). Accepted here because the unit is a
   start's, made once, with no other unit of the process beside it. The engine's sentence is to be amended with the
   units of `Metadata` (S2-M2), and has to admit the validation inside the commands' units too (17.4).
 - **The design's 3.4, the rows of `observe`, `initialize`, `snapshot`, `read`, `exclusive` and `migrate`.** A unit's
   reads are one statement (`view.getAll`, which the design counted as a statement a read); `initialize` and every
   unit of the commands read the layout's row beside what the rows name, in that statement; `snapshot` and `read`
-  are `laidOut`, then a unit, as `observe` is; `migrate` writes no account layout yet.
+  are `laidOut`, then a unit, as `observe` is, and since the review round every operation begins with `laidOut` and
+  an exclusive unit that wrote nothing is followed by a unit that only reads (17.11); `migrate` writes no account
+  layout yet.
 - **The design's 3 ("one object over one `ClickHouseEngine` that implements the four ports").** The two root ports
   are two classes over an engine, as on PostgreSQL and in memory: the commands' store is made without a root lease.
 - **The design's section 17**, "no contract's file is edited for it": amended by ruling 1 (17.5).
 - **The design's 3.6**, "the unit fails as a store's own failure": that failure has a type here, `StoreRefusal`
   (17.3), which S2-M2 extends for a second receipt of a chunk and a second grant under one hash.
 - **`shared/clickhouse-runtime/README.md`** gained `engine.laidOut`; the design's 2.7 M-5 and its "new and small,
-  inside S2-M1" are built.
+  inside S2-M1" are built. M-5 names the answer `laidOut: IO[Boolean]`; by the ruling on the review it is
+  `IO[EngineTables]`, which of the two tables are there (17.11).
 
 ### 17.8 Cases of this store alone, mutations, and what a unit costs
 
-`ClickHouseRootPortsSuite`, 23 cases, each on a database and a payload root of its own. Of the design's row: every
+`ClickHouseRootPortsSuite`, 23 cases as first delivered and 30 after the review round (17.11), each on a database
+and a payload root of its own. Of the design's row: every
 unit of both ports on a database without the engine's tables; two units adopt at once; the two cases of the mark
 (17.2). Beyond it: a `migrate` that fails by the store after it made the tables; another layout; the layout and the
 store's number written once, and another number in a store laid out apart; two engines lay a store out at once; two
 exclusive units begin at once; the mark holds the stamp of its unit's opening read; the unit's bound around `work`
 (17.7); the root validated when `work` begins and once more when it has returned, with the root replaced under its
 path; the store's own refusals of a receipt by their reasons; the fixture's `unbind` and `imported`, each used; and
-rows the storage did not write, through the ports and as text. No case goes by a clock but the one of the unit's
-bound, which says so: two engines' steps are ordered by latches inside a unit's `work` and by the proxy.
+rows the storage did not write, through the ports and as text. No case is decided by real time (the one of the
+unit's bound was, until the review round: 17.11): two engines' steps are ordered by latches inside a unit's `work`
+and by the proxy.
 
 **Mutations** of the storage's main code, each applied to a clean clone of the tree, run through the lane and put
 back (`mutations/`): 21 of them, after a control run without one (35 cases, none failed). Every one fails at least one case and none survives; 11 fail a case of the
@@ -4524,11 +4539,13 @@ over a receipt, and of a plan of any length; the views do not ask `laidOut`; `ex
 lease; an observation outside the lease; `migrate` takes another layout; the store's number drawn at every
 `migrate`; an observation that reads no receipt, and one that always finds no artifact; `stored` that does not
 follow the unit's own adoption; a receipt's status not judged. `mutations/ee8904f0a/summary.txt` has each with the
-cases it failed; the main code has not changed since that commit.
+cases it failed. The review round changed the main code: 17.11 has the 21 again on the repaired code, with the
+mutations of the new guards.
 
 **What a unit costs** (`ClickHouseRootMeasurements`, run by hand; not pinned by any case): fifteen rounds, a
 database each, three engines a round as three processes have them; the time is the median, with the least
-and the most, at a 1-minute load of 52 to 57.
+and the most, at a 1-minute load of 52 to 57. The table is of the slice as first delivered (`ea63dbb05`); the review
+round added a statement to six of its rows and three to its last, and 17.11 has the table as it is now.
 
 | Unit | Statements | ms |
 |---|---|---|
@@ -4546,10 +4563,11 @@ and the most, at a 1-minute load of 52 to 57.
 | an exclusive unit that only reads its view | 2: the head and the clock, the unit's reads | 33 (27 to 46) |
 
 Every statement is the engine's: the storage sends none of its own text. What it asks of the engine is one read of
-several keys a unit (`view.getAll`) and `laidOut` before an observation and before a view; the rest is the engine's
-protocol, of which the first unit of an engine pays what a process pays once (the read of the tables' definitions,
-the writer's registration, its check of the chain). Slice X7 of the engine adds a field to a commit's request and no
-statement.
+several keys a unit (`view.getAll`) and `laidOut` before an observation and before a view (since the review round
+before every operation, and a second reading unit after an exclusive unit that wrote nothing); the rest is the
+engine's protocol, of which the first unit of an engine pays what a process pays once (the read of the tables'
+definitions, the writer's registration, its check of the chain). Slice X7 of the engine adds a field to a commit's
+request and no statement.
 
 ### 17.9 Left for S2-M2 and the later slices
 
@@ -4582,3 +4600,150 @@ statement.
   `manureJvmTests`, as the brief said.
 - The brief's line numbers of `ClickHouseEngine.scala` (125, 79) are of the engine before it was combined:
   `createTables` is at 178 and the sentence on `work` at 110 of the base.
+
+### 17.11 After the first review of `ea63dbb05` (slice S2-M1-2, 2026-12-04)
+
+One reviewer approved with four advisories and the other required six changes; the integrator ruled on each
+(`.local/storage-ports/rulings/s2-m1.md`, entries 4 to 14). Five are built in the ruled form and one is not built as
+it was asked. No sentence of a port changed, no case of a contract and no registration line; outside `manure/` the
+round changed the engine's `laidOut`, with its case and its README sentences, and this section. Evidence:
+`.local/storage-ports/evidence/manure-clickhouse-skeleton/round-2/`, with `verification.txt` as its index.
+
+**An exclusive unit that wrote nothing** (`exclusive-noop-race`, `exclusive-unit-that-writes-nothing`; entries 4 and
+13). The engine answers a unit that put nothing without a look at the head and gives it no slot. So a unit of
+`exclusive` that only read its view ended on that view although another engine's unit had changed the receipt or the
+binding under it, which the port's sentence does not allow. It is built in the adapter, and the sentence stands. What
+"its end" is on this store: for a unit that wrote (`begin`, `finish`), the commit of its block, which lands only in
+the slot after the head the unit read; for a unit that wrote nothing, a second read, by a unit of the engine that only
+reads, of the binding's row and the receipt's as they are then. Where either is not the row the first read found, the
+unit fails `conflict-with-writer`, the class the port names for the one of two such units that loses, and the result
+of its `work` is dropped. A commit that changed neither row, a start's mark, does not fail it, and a change made after
+that read is after the unit. The cost: the opening read and one statement more for every unit that writes nothing, and
+still no slot; it is what a command that is replayed over its own receipt runs. The case arranges the schedule by two
+latches inside the unit's `work`, without a sleep: another engine's `begin` is committed inside it; then the binding
+is replaced inside it; a start's mark committed inside it, and nothing committed, are the controls. On the main
+sources of `ea63dbb05` it failed at the first of these: the unit answered its stale view. The twelve cases of the
+contract pass on the leg with the check.
+
+**Typed columns** (`foreign-typed-columns`, `typed-columns-not-judged`; entries 5 and 14). A row was read strictly by
+its body and, a receipt, by `s1` and `s2`; the other typed columns were not looked at. Every reader of `ManureRows`
+now requires each typed column that the row's kind does not use to hold the engine's empty value, and refuses the row
+otherwise with the refusal the row already has: the layout's row is not this build's (`store-layout-unknown`), the
+number's is `store-identity-invalid`, the binding's `root-binding-invalid`, the destination's `migration-required`,
+the receipt's `migration-receipt-invalid`, judged with its form before its plan is decoded. A receipt uses `s1` and
+`s2`; no other row of these kinds uses a column. Two cases, each failing before the change: through the ports (the
+review's two examples, a layout row with a text in `s1`, after which `migrate` writes no number, and a receipt with a
+number in `n1`; the number's and the binding's rows; nothing written by a refused call), and as text (each of the
+seven columns for each of the five readers).
+
+**The store's number** (`identity-reissued`; entry 6). `migrate` wrote each of its two rows where it was absent, so a
+store that was laid out and had lost the row of its number was given another, and a plan made for that very store
+named a number the store no longer had. That was the first author's reading of the design's 3.4, whose row of
+`migrate` writes "layout and identity when absent"; the design's 5.3 has the number drawn "when `migrate` first lays
+the store out", and no sentence of it says that a store is given a second number. A number is now drawn only together
+with the layout's row. A store that has the layout's row and no number is refused by `migrate` as the views refuse it,
+`store-identity-invalid`, in the unit, which wrote nothing. The case of this slice that asserted the new number
+asserts the refusal, the same refusal of every view after it, the same observation, and a log without a further
+version or unit.
+
+**The four states of the engine's tables** (`refused-partial-migration-changes-observation`,
+`control-without-incarnation`; entry 11). `engine.laidOut` answered one Boolean, and the storage read every no as a
+database without tables. With `control` there and `incarnation` not, an observation answered the empty state over a
+log that could hold a binding, and a `migrate` that was then refused had made `incarnation` on its way, after which
+the same observation found the binding. `laidOut` now answers which of the two tables are there (`EngineTables`),
+still by one statement that makes nothing, and every operation of the two ports begins with it
+(`StoreLayout.readable`):
+
+| The database holds | `observe` | `snapshot`, `read` | `initialize`, `exclusive` | `migrate` |
+|---|---|---|---|---|
+| neither table | the empty state | `migration-required` | the engine's `store-unavailable` (60) | makes the tables and lays the store out |
+| `incarnation` alone, which a first start leaves that failed between the two | the empty state | `migration-required` | the engine's `store-unavailable` (60) | makes `control` and lays the store out |
+| both | a unit | a unit | a unit | a unit; no table is made |
+| `control` without `incarnation` | `store-partly-there` | `store-partly-there` | `store-partly-there` | `store-partly-there`; nothing is made |
+
+The last state is left by no statement of the engine or of the storage, and the server refuses of itself to drop
+`incarnation` while `control` exists, because a constraint of `control` names it (its code 630, on 26.10.4.207),
+unless the statement switches that check off (`check_table_dependencies = 0`): it is what such a drop, or a restore of
+`control` alone, leaves. Its log may hold a binding and a receipt, so nothing answers that the store is empty and
+nothing is made; the refusal is `StoreRefusal`'s one new reason, and it is told before any unit. **An operator repairs
+such a store; no call of the service does.** A `migrate` that the storage refuses has therefore made no table in any
+state, and every reader finds what it found before. The cost is one statement more before `initialize`, `exclusive`
+and `migrate`, which did not ask before. Two cases: `incarnation` alone (every answer of the table's second row, then
+`migrate` and an adoption); and the log without `incarnation`, once over a store of this layout with its binding and
+once over a binding under the row of another layout: the six operations and the fixture's observation each fail
+`store-partly-there` before a refused `migrate` and after it, with the tables and the rows of the log as they were.
+The engine's case of `laidOut` follows the new answer and gains the log alone.
+
+**`StoreRefusal`'s closed set as it now is**: `store-not-laid-out`, `store-layout-unknown`, `receipt-exists`,
+`receipt-too-large`, `receipt-absent`, `store-identity-invalid`, `store-partly-there`. A case holds the list.
+
+**The engine's admission** (`admission-failure-type`; entry 7): not built as it was asked. A refusal of the engine's
+admission stays the shared runtime's `RuntimeFailure` with its code (`admission-full`, `admission-timeout`,
+`runtime-closed`), the type and the codes that Manure is given on PostgreSQL and by which its callers know a refused
+admission (`Artifacts.scala:238` and `:478-482`); the root ports hand it on untranslated. One case pins the type and
+the code without a sleep or a wait: with the writers' queue full (one unit inside its `work`, a second arrived behind
+it) `initialize`, `migrate` and `exclusive` each fail `admission-full`, and with the readers full `observe`,
+`snapshot` and `read` do; no `work` ran and nothing was written.
+
+**No case by real time** (`elapsed-time-test`, `one-case-by-real-time`; entries 9 and 12). The case of the unit's
+bound gave its engine a bound of 2 s through the configuration and slept it out. The engine's controlled pace can be
+used from Manure's test sources without a change of the engine's main sources: `ManualPace` and `Engines.over(db,
+units, wire, pace)` are public members of the engine's test sources, and only the declared type of that parameter,
+`Pace`, is private to the engine's package, which the suite never names. So the case is rebuilt as entry 9 says: an
+engine with production's bound over that clock; a `work` inside which half the bound passes commits; a `work` inside
+which the whole bound passes, after it adopted, fails `unit-too-long`, with neither its binding nor a mark written. A
+test of its own asserts production's 60 s and that the suite's engines have it. The suite has no sleep and no deadline
+of its own, and its lane has 42 cases: the contract's twelve and 30 of the store alone.
+
+**Mutations** of the repaired code (`round-2/mutations/40057f940/`), each alone on a clean clone of the tree at
+`40057f940`, run through the lane and put back, after a control run without one (42 cases, none failed): the 21 of
+17.8 again, three of them with their text brought to the new code, and 15 of the new guards. Each of the 36 fails at
+least one case and none survives. The eleven of 17.8 that fail a case of the contract on the leg still do; each of the
+new ones fails a case of `ClickHouseRootPortsSuite` alone, the one that holds its guard. The new ones: the second read
+of an exclusive unit that wrote nothing removed, comparing the receipt alone, and comparing the binding alone (the
+case of that unit; the first text of the first of them did not compile and was replaced); a receipt's `n1` not judged,
+and the columns of the layout's row, of the number's and of the binding's (both cases of the typed columns); the
+columns of the destination's row, and `a2` judged in no row (the case of the rows as text); the number issued again
+for a store that is laid out (the case of the store without its number); `control` without `incarnation` answered as a
+database without tables, `migrate` completing such a store, `initialize` not asking and `exclusive` not asking (the
+case of the store that is partly there); `incarnation` alone refused as a store that is partly there (the case of
+`incarnation` alone). One mutation of the engine, by hand: `laidOut` answering each table for the other fails its case
+of `TablesSuite`. The storage's main code has not changed since `40057f940`.
+
+**What a unit costs now** (`ClickHouseRootMeasurements` on `40057f940`, fifteen rounds, the median with the least and
+the most, at a 1-minute load of 44 to 46; beside 17.8's table, `laidOut` before `migrate`, `initialize` and
+`exclusive`, and the second read of an exclusive unit that wrote nothing):
+
+| Unit | Statements | ms |
+|---|---|---|
+| A start: `observe` on a database without tables | 1: `laidOut` | 8 (6 to 28) |
+| `migrate`, the first | 10: `laidOut`, the two tables' statements, the read of their definitions, the recorded floor; the writer's registration, the head and the clock, the unit's reads, the block, its read-back | 123 (102 to 198) |
+| `observe` after it, on the same engine | 3: `laidOut`, the head and the clock, the unit's reads | 40 (33 to 61) |
+| `initialize` that adopts | 5: `laidOut`, the head and the clock, the unit's reads, the block, its read-back | 75 (56 to 142) |
+| A second start, another engine: `observe` | 4: `laidOut`, the definitions, the head and the clock, the unit's reads | 53 (42 to 127) |
+| `migrate` on a store that is laid out | 8: `laidOut`, the two tables' statements, the recorded floor, the registration, the head and the clock, a page of the chain, the unit's reads; no block | 69 (54 to 105) |
+| `initialize` on the stored binding: the mark alone | 5 | 73 (55 to 249) |
+| The commands, another engine: `snapshot` | 4: `laidOut`, the definitions, the head and the clock, the unit's reads | 48 (41 to 81) |
+| `read` | 3 | 37 (32 to 80) |
+| an exclusive unit that begins | 7: `laidOut`, the registration, the head and the clock, a page of the chain, the unit's reads, the block, its read-back | 93 (78 to 144) |
+| an exclusive unit that finishes | 5 | 86 (64 to 236) |
+| an exclusive unit that only reads its view | 5: `laidOut`, the head and the clock, the unit's reads; then the reading unit's head and clock and its read of the two rows | 83 (64 to 95) |
+
+**Design amendments** (for the integrator; this round edits neither the design nor the plan). The design's M-5 names
+`laidOut: IO[Boolean]`: it is `IO[EngineTables]`. Its 3.4 has `laidOut` before `observe` alone: every operation of the
+two ports begins with it. The row of `migrate` there writes "layout and identity when absent": both, in a store that
+has neither, and a store that has the layout's row and no number is refused (5.3 may say so). The row of `exclusive`
+is "1 write": a unit that writes nothing is followed by one that only reads.
+
+**Found, and not changed.**
+
+- A store that has a number and no layout's row is still given the layout's row by `migrate` and keeps its number. No
+  ruling names that state, no path of the code leaves it (the two rows are one block), and no case pins it.
+- A table named `incarnation` that is not the engine's, alone in a database (read from `createTables`, not exercised):
+  the engine makes the missing `control` before it verifies what was there, so after its refusal (`store-layout`) an
+  observation fails `store-layout` where it answered the empty state before the call. The order in which the engine
+  makes and verifies its tables is not this slice's.
+- `admission-timeout` and `runtime-closed` are not pinned by a case of the root ports: the first is a matter of
+  elapsed time, the second of a closed engine.
+- The advisory `start-mark-pre-opening-window` (a receipt that lands between a start's observation and the opening
+  read of `initialize`) is carried to the slice that builds a whole start on this store, S2-M3 (entry 10).

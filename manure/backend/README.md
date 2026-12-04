@@ -388,16 +388,21 @@ which is the two root ports. `ClickHouseRootBinding` and `ClickHouseRootMigratio
 root-identity migration and the record of an offline import as three rows of the engine's `control` table
 (`manure.root`), beside the layout's row and the number the store has for itself (`manure.layout`, `manure.store`);
 `ManureKinds` names every kind the store will have, `ManureRows` is the codec of the rows that are used, read
-strictly. Every unit of work is one unit of the engine, whose reads are one statement at one state; the storage sends
-no statement of its own. `observe` and the commands' views first ask the engine whether its tables are there
-(`engine.laidOut`), so a database that was never laid out is observed empty, is `migration-required` to the commands,
-and gets no table from either. `migrate` makes the engine's tables and writes the layout and the store's number in one
-unit, once. `initialize` runs the start's work inside the root lease, validates the root again when the work has
-returned, and always writes one row, the mark of the start: its unit takes the next slot of the log, so that a block
-which an earlier process had sent and the server had not yet taken cannot land after it, or landed first and fails the
-start `conflict-with-writer` (the design's 3.5; PostgreSQL has no such window). The Scaladoc of the two classes says
-what keeps each sentence of the ports and where the store cannot equal PostgreSQL. What an operator and the later
-slices go by:
+strictly: by their bodies, and by their typed columns, of which a row holds nothing in those its kind does not use.
+Every unit of work is one unit of the engine, whose reads are one statement at one state; the storage sends no
+statement of its own. Every operation of the two ports first asks the engine which of its two tables are there
+(`engine.laidOut`). A database without the log, `control` (neither table, or `incarnation` alone, which a first start
+leaves that failed between the two), was never laid out: it is observed empty, is `migration-required` to the
+commands' views, and gets no table from either. `migrate` makes the engine's tables and writes the layout and the
+store's number in one unit, once; a store that is laid out and has lost its number is refused and given no other.
+`initialize` runs the start's work inside the root lease, validates the root again when the work has returned, and
+always writes one row, the mark of the start: its unit takes the next slot of the log, so that a block which an
+earlier process had sent and the server had not yet taken cannot land after it, or landed first and fails the start
+`conflict-with-writer` (the design's 3.5; PostgreSQL has no such window). An exclusive unit of the commands that wrote
+is held to the head it read by the slot of its block; one that wrote nothing ends with a second read of the binding's
+row and the receipt's, and fails `conflict-with-writer` where either changed between its first read and that one. The
+Scaladoc of the two classes says what keeps each sentence of the ports and where the store cannot equal PostgreSQL.
+What an operator and the later slices go by:
 
 - **Stop every server of the store before a root command** (owner decision Q301). ClickHouse shows a service's user no
   connected client, so `plan-root-identity` and `migrate-root-identity` cannot refuse `migration-active-clients` on
@@ -411,16 +416,26 @@ slices go by:
   receipt is kept by the rules of the storage, which writes its key twice at the most and has no other write of it,
   and by the privileges of the service's user, which may not update a row in place. Every unit judges the row against
   the plan it holds (`migration-receipt-invalid`); a row replaced by another well-formed one is not noticed.
+- **A store that is partly there is an operator's to repair.** A database that holds the engine's log, `control`, and
+  not its table `incarnation` is refused by every operation of the two ports, `migrate` included
+  (`store-partly-there`), and nothing is made: the log may hold a binding and a receipt, so no call says that the
+  store is empty and none completes the tables over rows it has not judged. No statement of the engine leaves a
+  database so, and the server refuses to drop `incarnation` from under `control` unless the statement switches that
+  check off (`check_table_dependencies = 0`); such a drop, or a restore of `control` alone, leaves it. An operator
+  repairs such a store; no call of the service does.
 - **A unit's bound covers a start's work.** `initialize` commits within the engine's bound from its opening read (60 s
   in production): a start whose validation of the payload root takes longer fails `unit-too-long` and has written
   nothing, where PostgreSQL bounds such a pause by the role's idle-in-transaction timeout.
 - **The store's own failures** are the engine's (`ponygirls.storage.StorageFailure` of the four classes,
-  `ClickHouseFailure`, the failures of its queue and admission) and `StoreRefusal`, with which the storage refuses
-  where the ports say "the store's own failure" and PostgreSQL fails a statement or its ledger refuses: a store that
-  `migrate` has not laid out, another layout, a second receipt, a plan too large for a receipt, a `finish` without a
-  receipt, a store without its number. It is never a `DomainError`; where a port names a refusal by a code, that code
-  is raised (`root-binding-invalid`, `migration-receipt-invalid`, `migration-required`, `migration-plan-stale`). The
-  wiring that selects the store (slice S2-M4) says which of them are "the store's own" for a start's line.
+  `ClickHouseFailure`) and `StoreRefusal`, with which the storage refuses where the ports say "the store's own
+  failure" and PostgreSQL fails a statement or its ledger refuses: a store that `migrate` has not laid out, another
+  layout, a second receipt, a plan too large for a receipt, a `finish` without a receipt, a store without its number,
+  a store that is partly there. It is never a `DomainError`; where a port names a refusal by a code, that code is
+  raised (`root-binding-invalid`, `migration-receipt-invalid`, `migration-required`, `migration-plan-stale`). A
+  refusal of the engine's admission is none of these: it is the shared runtime's `RuntimeFailure` with its code
+  (`admission-full`, `admission-timeout`, `runtime-closed`), as on PostgreSQL, which the storage hands on untranslated
+  because the service's callers know a refused admission by that type and those codes. The wiring that selects the
+  store (slice S2-M4) says which of them are "the store's own" for a start's line.
 
 `Metadata`, the accounts, the search, the fence, the wiring's choice and the migration between the stores are the
 later slices' (`docs/drafts/20261202-0009-manure-clickhouse-design.md`, section 9).
@@ -485,11 +500,14 @@ two ports and a deployment's store and nothing else. The other three need the fi
 the service (S2-M3) and the sample of connected clients, which this store does not have: the fence's cases stand in
 its place. No bound of a case is declared for the leg: the slowest of the twelve took 1.4 s at a 1-minute load of 70,
 against munit's 30 s. `ClickHouseRootPortsSuite` (`src/test/scala/manure/storage/clickhouse`) holds what only this
-store has: a database that was never laid out, or not to its end; another layout; the store's number; rows the
-storage did not write; two engines at one head; the mark of a start against a block that an earlier engine left on its
-way, held inside the server by the engine's fault proxy; the unit's bound around a start's work; the root replaced
-under a unit. `ClickHouseRootMeasurements` beside it is no suite: run by hand, it prints the statements and the time
-of each unit. The suites whose names hold `ClickHouse` are no suites of `Test` and of no group of the PostgreSQL
+store has: a database that was never laid out, or not to its end, or that holds one of the engine's two tables;
+another layout; the store's number, and a store that lost it; rows the storage did not write, by their bodies and by
+their typed columns; two engines at one head; an exclusive unit that writes nothing beside another engine's commit;
+the mark of a start against a block that an earlier engine left on its way, held inside the server by the engine's
+fault proxy; the unit's bound around a start's work, on a clock the case moves (the engine's `ManualPace`), with
+production's bound in a test of its own; a refusal of the engine's admission; the root replaced under a unit. No case
+is decided by real time and none sleeps. `ClickHouseRootMeasurements` beside it is no suite: run by hand, it prints
+the statements and the time of each unit. The suites whose names hold `ClickHouse` are no suites of `Test` and of no group of the PostgreSQL
 lane: they run in the configuration `ClickHouseSuites`, by `manure/scripts/test-clickhouse.sh` (in the pinned shell,
 or with `--docker`), which owns a ClickHouse server for the run (`nix/tests/with-owned-clickhouse.py`); the check
 `manure-clickhouse-jvm`, a member of `verify-manure`, is that lane in the sandbox, and `manure/scripts/test.sh
