@@ -319,12 +319,14 @@ lazy val chronicleTestGroupingSettings: Seq[Setting[?]] = chronicleTestGrouping.
     Global / concurrentRestrictions := Seq(Tags.limitAll(EvaluateTask.SystemProcessors), Tags.limit(Tags.ForkedTestGroup, grouping.databases.size), Tags.exclusiveGroup(Tags.Clean))
   )
 }
-// Suites of ClickHouseSuites that run while no other group runs: a case of theirs races real time against a lease it gives, and what the other groups
-// take of the host is taken from it.
+// Suites of ClickHouseSuites that run while no other group runs, after the other groups have ended: a case of theirs races real time against the leases it
+// gives, and what the other groups take of the host is taken from it. The owner decides which suites: none is added without his word.
 lazy val chronicleClickHouseSerialSuites = Seq(
-  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "the 700 claims of \"T11 (25 Nov restart), flag off\" must all be made within the 300 s of the leases they give: beside five other groups they took 162 to 201 s, alone 152 to 168 s; the suite 252 s")
+  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "700 claims against the 300 s of the leases they give (\"T11 (25 Nov restart), flag off\"): 157 to 201 s beside five other groups, 147 to 155 s in the exclusive group; the suite 742 to 772 s")
 )
-// Suites of ClickHouseSuites that get a group (and server) of their own: slow ones bound the grouped wall time.
+// Suites of ClickHouseSuites that get a group (and server) of their own: slow ones bound the grouped wall time. Beside the exclusive suite there is none: with
+// six groups the five that run side by side share 2,379 s of suites (the longest group 751 s), and a group for one of the longest (PublicationClickHouseTest
+// 297 s, ClaimOrderLargeContinuationClickHouseTest 243 s, ClickHousePublicationTest 241 s) would leave fewer for the rest; it pays from about ten groups on.
 lazy val chronicleClickHouseIsolatedSuites = chronicleClickHouseSerialSuites
 // Set by chronicle/scripts/test-clickhouse.sh: CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS names a directory that holds one file a group, 0 to n-1: the
 // variables of the group's owned ClickHouse server as its run of the fixture gave them, a line NAME=value each. Unset (plain sbt ClickHouseSuites/testFull or

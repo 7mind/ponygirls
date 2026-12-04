@@ -886,10 +886,24 @@ does every earlier version of a job's rows). A start therefore keeps no token, d
 imperative account, and the indexing epoch never advances: nothing switches an owner's indexing here yet.
 
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-clickhouse.sh` (the part `clickhouse` of
-`scripts/test.sh`; the check `chronicle-clickhouse-jvm`, a member of `verify-chronicle`) owns a ClickHouse server
-(`nix/tests/with-owned-clickhouse.py`) and runs the suites whose names hold `ClickHouse` (sbt configuration
-`ClickHouseSuites`); they are in no other lane, and a case fails without the runner's server. The contract suites
-take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
+`scripts/test.sh`; the check `chronicle-clickhouse-jvm`, a member of `verify-chronicle`) runs the suites whose names
+hold `ClickHouse` (sbt configuration `ClickHouseSuites`) against ClickHouse servers it owns
+(`nix/tests/with-owned-clickhouse.py`); they are in no other lane, and a case fails without the runner's server.
+
+The lane runs in groups, as the PostgreSQL lane does: one run of the fixture, so one server, and one forked test JVM a
+group; the suites of a group run one after the other on its server, the groups side by side
+(`CHRONICLE_CLICKHOUSE_TEST_GROUPS`: by default as many groups as processors and at most 6; `1` is the serial lane).
+One group runs while no other does, after the others have ended: that of `ClaimOrderLargeClickHouseTest`
+(`chronicleClickHouseSerialSuites` in `build.sbt`), whose case "T11 (25 Nov restart), flag off" makes 700 claims
+that must all be made within the 300 s of the leases they give. The servers of the groups that have ended stay,
+idle, beside it (0.2 processor and 285 MiB each). Measured on the 46 suites at a host of 128 processors: 25 to 28
+minutes in 6 groups (1,529 s at a 1-minute load of 17 to 55 and 1,653 s at 22 to 222: the five groups side by side
+751 to 870 s, then that suite alone 763 to 772 s), against 54 minutes serially (3,259 s at a load of 34 to 62). Every
+run of the fixture lasts as long as the lane, so the fixture's bound of an hour on a command bounds the lane, as it
+did the serial one. Every server is removed when the lane ends, whatever ends it: the suites, a server or sbt that
+does not start, SIGTERM or SIGINT to the script, the fixture's bound (the script's head says how).
+
+The contract suites take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
 accounts, uploads, search, Find, the context of a message) and is a case of the backends that have them. This store
 has the content, the jobs, the publications, Find and the context of a message, so the contracts of the first table
