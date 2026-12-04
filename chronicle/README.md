@@ -1048,7 +1048,9 @@ claims of "T11 (25 Nov restart),
 flag off" had to be made within the 300 s of the leases they gave, and since the owner's decision Q387 that case
 gives its own bound on this leg (20 minutes) as the lease. The waits of "T5 worker run" for its worker, two minutes
 each in the case, are that case's bound on this leg (10 minutes) since slice H14-4: they took 56 to 67 s and 84 to
-108 s beside the other groups, 46 and 81 s in the exclusive group. The servers of the groups that have ended stay,
+108 s beside the other groups, 46 and 81 s in the exclusive group; with the rows of the search index (slice A4b-1),
+which make a publication a tenth longer in statements, 69 and 136 s in one run of the case alone at a load of 50 to
+149, and the case 167 s in the lane, in the exclusive group at a load of 32 to 137. The servers of the groups that have ended stay,
 idle, beside it (where the group runs first, the five others are fresh and as idle): by the lane's own samples the
 six servers together use 2.2 to 2.4 processors and 2.7 to 3.3 GiB
 then, of which that suite's server takes about 1.4 processors and 0.5 to 1.1 GiB (what it takes in the serial lane),
@@ -1057,7 +1059,9 @@ so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that
 1-minute load of 17 to 55 and 1,653 s at 22 to 222: the five groups side by side 751 to 870 s, then that suite alone
 763 to 772 s), against 48 minutes serially (2,890 s at a load of 21 to 354); with that suite beside the other groups
 16 to 19 minutes (986, 1,074 and 1,132 s at loads of 23 to 56, 20 to 84 and 41 to 109), where a lane with the group
-took 27 minutes in the same hours (1,603 s at 21 to 102). Every run of the fixture lasts as long
+took 27 minutes in the same hours (1,603 s at 21 to 102). With the three suites of the search index (slice A4b-1:
+49 suites and 496 cases) the lane took 31 minutes on a busy host (1,863 s at a load of 32 to 137: the five groups side
+by side 813 s, then that suite alone 1,048 s). Every run of the fixture lasts as long
 as the lane, so the fixture's bound of an hour on a command bounds the lane, as it did the serial one. Every server
 is removed when the lane ends, whatever ends it: the suites, a server or sbt that does not start, a signal to the
 script (SIGTERM, SIGINT, SIGHUP, SIGQUIT), the fixture's bound. A signal that the script inherited as ignored ends
@@ -1074,11 +1078,12 @@ says how, and what it cannot guarantee).
 The contract suites take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
 accounts, uploads, search, Find, the context of a message) and is a case of the backends that have them. This store
-has the content, the jobs, the publications, Find and the context of a message, so the contracts of the first table
+has the content, the jobs, the publications, the search index (since slice A4b-1), Find and the context of a message, so
+the contracts of the first table
 have a leg here, which runs their cases of those parts with the assertions of the other two legs. A registration
 that waits needs the account plane (A5: sharing, an owner's indexing choice, a purge, a retry, a rebuild), uploads
-(A6) or the search's rows of a published generation (A4b: one, the hints' union of a head's tags with its published
-generation's). A
+(A6) or the archive index (A4b-2, `StorePart.Archive`: one, `SearchIndexContract`'s case of a scope's bound, which waits
+for accounts as well; `ClickHouseSearchTest` holds the bound on this store until then). A
 row's numbers need not add up: a registration that is written over several values is several cases, and a PostgreSQL
 leg may have cases of its own. A number written as a sum is of a contract that has two legs on that store.
 
@@ -1100,7 +1105,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClaimOrderRerunContract` | 5 | 6 | 3 | 2: Accounts 2 |
 | `ClaimRuleContract` | 6 | 6 | 4 | 2: Accounts 2 |
 | `CollectorProgressContract` | 2 | 3 | 2 | none |
-| `ExpressionHintsContract` | 11 | 12 | 7 | 4: Accounts 3, Search 1 |
+| `ExpressionHintsContract` | 11 | 12 | 8 | 3: Accounts 3 |
 | `IndexCheckpointsContract` | 6 | 6 | 5 | 1: Accounts 1 |
 | `JobHoldsContract` | 34 | 34 | 31 | 3: Accounts 3 |
 | `MessageContextContract` | 15 | 16 | 13 | 2: Accounts 2 |
@@ -1108,6 +1113,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ProviderCoolDownContract` | 9 | 9 | 9 | none |
 | `ProviderHoldContract` | 52 | 57 | 46 | 5: Accounts 5 |
 | `PublicationContract` | 16 | 16 | 5 | 5: Accounts 5 |
+| `SearchIndexContract` | 44 | 44 | 26 | 12: Accounts 12, Archive 1 |
 | `SessionMessageSearchContract` | 15 | 20 | 12 | 3: Accounts 3 |
 | `SessionReadsBoundaryContract` | 2 | 2 | 2 | none |
 | `SessionReadsContract` | 33 | 34 | 22 | 11: Accounts 11 |
@@ -1128,13 +1134,15 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHouseKindsTest` | 12 |
 | `ClickHousePublicationCostsTest` | 5 |
 | `ClickHousePublicationTest` | 25 |
+| `ClickHouseSearchCostsTest` | 2 |
+| `ClickHouseSearchTest` | 7 |
 | `ClickHouseSessionReadsTest` | 13 |
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The ClickHouse lane: 46 suites, 460 cases: 33 legs of 31 contracts with 329 cases, and 13 suites of the storage alone with 131.
-The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications. Registrations that wait, by part (one that waits for two counts for each): Accounts 90, Search 1, Uploads 4.
-Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RebuildRetirementContract`, `SearchIndexContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
+The ClickHouse lane: 49 suites, 496 cases: 34 legs of 32 contracts with 356 cases, and 15 suites of the storage alone with 140.
+The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 102, Archive 1, Uploads 4.
+Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `IndexingReadPolicyContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
 over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
@@ -1146,7 +1154,10 @@ A case of a publication's last phase (a fault of its search entries, the resume 
 publication between its last part and its switch by such a fault, and the case of a claim that is no longer current,
 whose second half stops a publication so and which waits for accounts as well) is a case of the stores whose
 publications have that phase (`StoreAdapter.lastPhase`); this store has none, and holds what the two cases of a stop
-hold by a stop at the switch (`ClickHousePublicationTest`). A case's bound on this leg is 5 minutes; five cases have
+hold by a stop at the switch (`ClickHousePublicationTest`). Three of the five cases of `SearchMaintenanceContract` are
+registered so as well (they assert search entries of what is not published, or stop a publication in its search
+entries): the cases of a maintenance pass, of the worker's retirement after its switch and of a purge. That contract
+has no leg here yet: each of its cases reads the archive index (A4b-2). A case's bound on this leg is 5 minutes; five cases have
 a declared bound of their own there, each stated beside it with its measurement (owner decision Q328): the two cases
 of the restart's queue of `ClaimOrderLargeContract`, 20 and 15 minutes, its case "T5 worker run", 10, the case of
 `ClaimOrderLargeContinuationContract`, 15, and the case of `PublicationContract` of a repeat after a failed part of
@@ -1210,14 +1221,22 @@ What only this store has, by suite:
   reads, and the 5 seconds of a hint's own statements with the bound that every statement of a hint travels with; a
   registered profile that this deployment does not execute; the ranks of the claim-order reads in the store's own
   order of owners, against real claims; what the reads cost.
+- `ClickHouseSearchTest`: the store's lexical rule against the port's reference of it over generated texts, words
+  that the fold and a plain lower-casing cut differently among them; a lineage's tag counts after an uninterrupted
+  root, a repeated part, discarded embedding parts and a version, each against the pieces the published generation
+  holds; a switch that fails, which leaves nothing for a search; the retirement that removes a replaced lineage's
+  counts, by the worker's call and by the maintenance's, in bounded units; a generation of more tags than a block of
+  the engine takes, refused at its switch; the bound of a scope at 1,000 and 1,001 sessions.
+- `ClickHouseSearchCostsTest`: the statements of each read of the search index, pinned, and each read at two sizes
+  of an owner, with the rows the server read for it.
 
-Eight of them hold the rows of the cost table above, each pinning the statements of its rows in their order:
+Nine of them hold the rows of the cost table above, each pinning the statements of its rows in their order:
 `ClickHouseStartTest` (`security`, `indexing`, `start`), `ClickHouseIngestTest` (`ingest`),
 `ClickHouseSessionReadsTest` (the reads of a session and `statuses`), `ClickHouseFindTest`
 (`searchSessionMessages`, `readMessageContext`), `ClickHouseJobCostsTest` (a claim and the operations of a claimed
 job), `ClickHousePublicationCostsTest` (a publication, a version's switch, a retirement, a sweep and the reads of a
-generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`) and `ClickHouseActivityTest` (`ActivityIndex`,
-`ExpressionHintStore`).
+generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`), `ClickHouseActivityTest` (`ActivityIndex`,
+`ExpressionHintStore`) and `ClickHouseSearchCostsTest` (`SearchIndex`, and the hints' published tags).
 
 ## Durability and authorization
 
