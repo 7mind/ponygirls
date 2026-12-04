@@ -71,7 +71,8 @@
 -- not run here, or the earlier release's table is there), nothing to do, exit 0. The same answer where a dry run or an
 -- apply finds an ordinary table there only once it has its lock (and a preflight a table or nothing at its
 -- snapshot): another transaction took the view away and put the table under the name while the script waited for
--- its lock; nothing is changed. `refused-another-relation`: under the name
+-- its lock. The script gives that answer as soon as it has the lock, before it asks for either of its two other
+-- locks; nothing is changed. `refused-another-relation`: under the name
 -- is a relation that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
 -- composite type, an index); the line `DOWN035.relation|<kind>` before it carries its kind as the catalog names it
 -- (pg_class.relkind), and nothing is read from it. The same two lines where another transaction put such a relation
@@ -236,6 +237,40 @@ ROLLBACK;
 \echo DOWN035.result|refused-another-relation
 DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: what is under the name ch_tokens is neither the view that migration 035 leaves nor a table'; END $$;
 \endif
+-- What the first lock holds, asked before either of the two other locks: the checks of the start again, on what is
+-- under the name now, which nothing replaces while this transaction holds it. They answer as the first checks do,
+-- and no answer but one needs a further lock, so the script gives it here and does not wait for a lock that it would
+-- not use: a relation of another kind (a partitioned table, which LOCK TABLE takes) is refused with its two lines;
+-- an ordinary table is the state before the move, `absent`, exit 0 (another transaction took the view away and put
+-- a table under the name while this script waited for its lock: the lock that it was given is on that table, and
+-- there is no move to take back); a view that is not the migration's is refused. (Nothing under the name is answered
+-- as a table is; here that cannot be, since the first lock holds what the name has.) Only with the migration's view
+-- under the name does the script go on to its two other locks, in their order.
+SELECT coalesce((SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass('public.ch_tokens')), '') AS d_kind \gset
+SELECT :'d_kind' NOT IN ('', 'r', 'v') AS d_other \gset
+\if :d_other
+ROLLBACK;
+\echo DOWN035.relation|:d_kind
+\echo DOWN035.result|refused-another-relation
+DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: what is under the name ch_tokens is neither the view that migration 035 leaves nor a table'; END $$;
+\endif
+SELECT :'d_kind' = 'v' AS d_present \gset
+\if :d_present
+\else
+ROLLBACK;
+\echo DOWN035.result|absent
+\quit
+\endif
+SELECT coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclass('public.ch_tokens')), false)
+  AND coalesce((SELECT array_agg(a.attname::text || ' ' || format_type(a.atttypid, a.atttypmod) ORDER BY a.attnum) FROM pg_attribute a
+    WHERE a.attrelid = to_regclass('public.ch_tokens') AND a.attnum > 0 AND NOT a.attisdropped) = ARRAY['moved text'], false)
+  AND coalesce(pg_get_viewdef(to_regclass('public.ch_tokens')) = pg_get_viewdef('pg_temp.down035_the_view_of_035'::regclass), false) AS d_view \gset
+\if :d_view
+\else
+ROLLBACK;
+\echo DOWN035.result|refused-another-view
+DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: the view under the name ch_tokens is not the one that migration 035 leaves'; END $$;
+\endif
 LOCK TABLE public.ch_users IN SHARE MODE;
 LOCK TABLE public.ponygirls_account_tokens IN ACCESS EXCLUSIVE MODE;
 \endif
@@ -267,13 +302,9 @@ SELECT t.id, t.owner, t.digest AS hash,
 FROM public.ponygirls_account_tokens t;
 \if :d_preflight
 BEGIN TRANSACTION READ ONLY ISOLATION LEVEL REPEATABLE READ;
-\endif
--- The same checks again, in the transaction that changes: what is under the name now, which nothing replaces while this
--- transaction holds it. (In the preflight: at its snapshot.) They answer as the first checks do, an ordinary table
--- among the answers: where another transaction took the view away and put a table under the name while this script
--- waited for its lock, the lock that it was given is on that table, there is no move to take back, and the script
--- says so as its first check would have, `absent`, and exits 0. (Nothing under the name is answered the same way; in
--- a dry run and an apply that cannot be, since the first lock holds what the name has.)
+-- The same checks for a preflight, inside its transaction: what is under the name at its snapshot, where it holds no
+-- lock, answered as the first checks answer it (an ordinary table or nothing: `absent`). The statements are those of
+-- the transaction that changes, above, in their second place.
 SELECT coalesce((SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass('public.ch_tokens')), '') AS d_kind \gset
 SELECT :'d_kind' NOT IN ('', 'r', 'v') AS d_other \gset
 \if :d_other
@@ -298,6 +329,7 @@ SELECT coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclas
 ROLLBACK;
 \echo DOWN035.result|refused-another-view
 DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: the view under the name ch_tokens is not the one that migration 035 leaves'; END $$;
+\endif
 \endif
 -- Every held token, judged once: whether its id is a UUID in the canonical text (the text that the earlier release's
 -- uuid column prints, so that no two ids become one and a token keeps its id), whether its owner has a row, whether
