@@ -43,6 +43,11 @@ export interface BgOverviewSource {
   sessionSaved: boolean;
 }
 
+/**
+ * A status-backend outage on the overview's row, in the words of the notice the model gets. Not "status
+ * unavailable": the overview says that of an entry it could not read at all.
+ */
+const OUTAGE_TEXT = "backend unreachable";
 /** Unfinished tasks the overview's widget names; its row counts them all. */
 const OVERVIEW_RUNNING_TASKS = 3;
 /** Longest label or error text given to the overview; a longer one is cut and ends in `…`. */
@@ -65,7 +70,7 @@ export function bgOverview(source: BgOverviewSource, now: number): PonySummary {
   const failed = source.tasks.filter((task) => shownState(task) === "failed").length;
   const facts: Fact[] = [];
   if (source.statusError !== null) {
-    facts.push({ label: "State", value: [{ text: "status unavailable", state: "attention" }, { text: shorten(source.statusError, OVERVIEW_TEXT_CHARS) }] });
+    facts.push({ label: "State", value: [{ text: OUTAGE_TEXT, state: "attention" }, { text: shorten(source.statusError, OVERVIEW_TEXT_CHARS) }] });
   }
   if (unfinished.length > 0) {
     const named = unfinished.slice(0, OVERVIEW_RUNNING_TASKS);
@@ -77,7 +82,7 @@ export function bgOverview(source: BgOverviewSource, now: number): PonySummary {
     facts.push({ label: "Finished", value: failed > 0 ? [total, { text: `${formatCount(failed)} failed`, state: "error" }] : [total] });
   }
   if (facts.length === 0) facts.push({ label: "State", value: [{ text: "no tasks" }, { text: "the model starts them with bg_task" }] });
-  const state: FactsState = source.statusError !== null ? { text: "status unavailable", state: "attention" }
+  const state: FactsState = source.statusError !== null ? { text: OUTAGE_TEXT, state: "attention" }
     : unfinished.length > 0 ? { text: `${formatCount(unfinished.length)} running`, state: "running" }
     : finished > 0 ? { text: `${formatCount(finished)} finished`, state: "settled" }
     : { text: "no tasks", state: "settled" };

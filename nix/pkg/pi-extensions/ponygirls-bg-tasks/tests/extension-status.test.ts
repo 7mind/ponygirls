@@ -348,9 +348,9 @@ test("the /pony overview is offered one entry: the tasks the badge counts, an ou
   defer(t, () => chmodSync(sidecar, 0o700));
   process.kill(supervisorPid(sidecar), "SIGKILL");
   const outage = await summaryWhen((summary) => summary.state.state === "attention", "the outage");
-  assert.deepEqual(outage.state, { text: "status unavailable", state: "attention" });
+  assert.deepEqual(outage.state, { text: "backend unreachable", state: "attention" });
   assert.deepEqual(outage.facts.map((group) => group.map((fact) => fact.label)), [["State", "Running"]]);
-  assert.deepEqual(outage.facts[0]![0]!.value[0], { text: "status unavailable", state: "attention" });
+  assert.deepEqual(outage.facts[0]![0]!.value[0], { text: "backend unreachable", state: "attention" });
 
   // The successor records the task it finds unsupervised as dead: finished, and not a failure.
   chmodSync(sidecar, 0o700);

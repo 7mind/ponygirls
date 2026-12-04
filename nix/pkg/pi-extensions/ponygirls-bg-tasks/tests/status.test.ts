@@ -122,17 +122,17 @@ test("/pony overview: unfinished tasks are running; the widget names the newest 
 test("/pony overview: a status-backend outage asks for attention and says why, above the last known tasks", () => {
   const lost = { statusError: "SUPERVISOR_LOST: the task supervisor exited", sessionSaved: true };
   assert.deepEqual(bgOverview({ ...lost, tasks: [unfinished("sleepy", "2026-10-06T00:04:00.000Z"), task("completed")] }, NOW), {
-    state: { text: "status unavailable", state: "attention" },
+    state: { text: "backend unreachable", state: "attention" },
     facts: [[
-      { label: "State", value: [{ text: "status unavailable", state: "attention" }, { text: "SUPERVISOR_LOST: the task supervisor exited" }] },
+      { label: "State", value: [{ text: "backend unreachable", state: "attention" }, { text: "SUPERVISOR_LOST: the task supervisor exited" }] },
       { label: "Running", value: [{ text: "sleepy 12s" }] },
       { label: "Finished", value: [{ text: "1 this session" }] },
     ]],
   });
   // Nothing is known about tasks: the reason stands alone, without the hint of an empty list.
   assert.deepEqual(bgOverview({ statusError: `CONFIG_MISSING: ${"y".repeat(200)}`, sessionSaved: true, tasks: [] }, NOW), {
-    state: { text: "status unavailable", state: "attention" },
-    facts: [[{ label: "State", value: [{ text: "status unavailable", state: "attention" }, { text: `CONFIG_MISSING: ${"y".repeat(63)}…` }] }]],
+    state: { text: "backend unreachable", state: "attention" },
+    facts: [[{ label: "State", value: [{ text: "backend unreachable", state: "attention" }, { text: `CONFIG_MISSING: ${"y".repeat(63)}…` }] }]],
   });
 });
 
