@@ -280,6 +280,140 @@ package manure.api {
       override protected def LazyInstance: Lazy[BaboonJsonCodec[ContentCommand.GetManifest]] = cachedLazyInstance
       override def instance: BaboonJsonCodec[ContentCommand.GetManifest] = LazyInstance.value
     }
+    
+    
+    final case class GetValues(
+      
+    ) extends ContentCommand with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = ContentCommand.GetValues.baboonDomainVersion
+      override def baboonDomainIdentifier: String = ContentCommand.GetValues.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = ContentCommand.GetValues.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = ContentCommand.GetValues.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = ContentCommand.GetValues.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = ContentCommand.GetValues.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = ContentCommand.GetValues.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = ContentCommand.GetValues.baboonAdtType
+    }
+    
+    object GetValues {
+      def baboonDomainVersion: String = "1.0.0"
+      def baboonDomainIdentifier: String = "manure.api"
+      def baboonTypeIdentifier: String = "manure.api/[manure.api/:#ContentCommand]#GetValues"
+      private lazy val _baboonSameInVersions: List[String] = List("1.0.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("1.0.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.0.0", "prefix-compact" -> "1.0.0", "prefix-any-mode" -> "1.0.0", "identical" -> "1.0.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "manure.api/:#ContentCommand"
+      def baboonAdtType: _root_.java.lang.Class[?] = ContentCommand.getClass
+      def codecJson: BaboonJsonCodec[ContentCommand.GetValues] = ContentCommand.GetValues_JsonCodec.instance
+    }
+    
+    object GetValues_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[ContentCommand.GetValues, BaboonJsonCodec[ContentCommand.GetValues]] {
+      def encode(ctx: BaboonCodecContext, value: ContentCommand.GetValues): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, ContentCommand.GetValues] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(_) => Right(ContentCommand.GetValues())
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to GetValues: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = ContentCommand.GetValues.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = ContentCommand.GetValues.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = ContentCommand.GetValues.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = ContentCommand.GetValues.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = ContentCommand.GetValues.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ContentCommand.GetValues]] = Lazy(ContentCommand.GetValues_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[ContentCommand.GetValues]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[ContentCommand.GetValues] = LazyInstance.value
+    }
+    
+    
+    final case class PutValues(
+      change: ValueChange
+    ) extends ContentCommand with BaboonAdtMemberMeta with BaboonGeneratedLatest {
+      override def baboonDomainVersion: String = ContentCommand.PutValues.baboonDomainVersion
+      override def baboonDomainIdentifier: String = ContentCommand.PutValues.baboonDomainIdentifier
+      override def baboonTypeIdentifier: String = ContentCommand.PutValues.baboonTypeIdentifier
+      override def baboonSameInVersions: List[String] = ContentCommand.PutValues.baboonSameInVersions
+      override def baboonForwardReadable: Map[String, String] = ContentCommand.PutValues.baboonForwardReadable
+      override def baboonMinReaderVersions: Map[String, String] = ContentCommand.PutValues.baboonMinReaderVersions
+      override def baboonAdtTypeIdentifier: String = ContentCommand.PutValues.baboonAdtTypeIdentifier
+      override def baboonAdtType: _root_.java.lang.Class[?] = ContentCommand.PutValues.baboonAdtType
+    }
+    
+    object PutValues {
+      def baboonDomainVersion: String = "1.0.0"
+      def baboonDomainIdentifier: String = "manure.api"
+      def baboonTypeIdentifier: String = "manure.api/[manure.api/:#ContentCommand]#PutValues"
+      private lazy val _baboonSameInVersions: List[String] = List("1.0.0")
+      def baboonSameInVersions: List[String] = _baboonSameInVersions
+      private lazy val _baboonForwardReadable: Map[String, String] = Map("1.0.0" -> "identical")
+      def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+      private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "1.0.0", "prefix-compact" -> "1.0.0", "prefix-any-mode" -> "1.0.0", "identical" -> "1.0.0")
+      def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+      def baboonAdtTypeIdentifier: String = "manure.api/:#ContentCommand"
+      def baboonAdtType: _root_.java.lang.Class[?] = ContentCommand.getClass
+      def codecJson: BaboonJsonCodec[ContentCommand.PutValues] = ContentCommand.PutValues_JsonCodec.instance
+    }
+    
+    object PutValues_JsonCodec extends BaboonJsonCodec.BaseGeneratedAdt[ContentCommand.PutValues, BaboonJsonCodec[ContentCommand.PutValues]] {
+      def encode(ctx: BaboonCodecContext, value: ContentCommand.PutValues): Json = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.encode(ctx, value)
+        }
+        
+        Json.obj(
+          "change" -> ValueChange_JsonCodec.instance.encode(ctx, value.change)
+        )
+      }
+      
+      def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, ContentCommand.PutValues] = {
+        if (this ne LazyInstance.value) {
+          return LazyInstance.value.decode(ctx, wire)
+        }
+        
+        wire.asObject match {
+          case Some(jsonObject) => for {
+              change <- getField(jsonObject, "change").flatMap(v => ValueChange_JsonCodec.circeDecoder(v.hcursor))
+            } yield ContentCommand.PutValues(change)
+          case _ => Left(new IllegalArgumentException("Cannot decode $wire to PutValues: object expected"))
+        }
+      }
+    
+      def baboonDomainVersion: String = ContentCommand.PutValues.baboonDomainVersion
+      
+      def baboonDomainIdentifier: String = ContentCommand.PutValues.baboonDomainIdentifier
+      
+      def baboonTypeIdentifier: String = ContentCommand.PutValues.baboonTypeIdentifier
+      
+      def baboonAdtTypeIdentifier: String = ContentCommand.PutValues.baboonAdtTypeIdentifier
+      
+      def baboonAdtType: _root_.java.lang.Class[?] = ContentCommand.PutValues.baboonAdtType
+    
+      private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[ContentCommand.PutValues]] = Lazy(ContentCommand.PutValues_JsonCodec)
+      override protected def LazyInstance: Lazy[BaboonJsonCodec[ContentCommand.PutValues]] = cachedLazyInstance
+      override def instance: BaboonJsonCodec[ContentCommand.PutValues] = LazyInstance.value
+    }
     def baboonDomainVersion: String = "1.0.0"
     def baboonDomainIdentifier: String = "manure.api"
     def baboonTypeIdentifier: String = "manure.api/:#ContentCommand"
@@ -306,6 +440,10 @@ package manure.api {
         case logout: ContentCommand.Logout => Json.obj("Logout" -> ContentCommand.Logout_JsonCodec.instance.encode(ctx, logout))
         
         case getmanifest: ContentCommand.GetManifest => Json.obj("GetManifest" -> ContentCommand.GetManifest_JsonCodec.instance.encode(ctx, getmanifest))
+        
+        case getvalues: ContentCommand.GetValues => Json.obj("GetValues" -> ContentCommand.GetValues_JsonCodec.instance.encode(ctx, getvalues))
+        
+        case putvalues: ContentCommand.PutValues => Json.obj("PutValues" -> ContentCommand.PutValues_JsonCodec.instance.encode(ctx, putvalues))
       
         case _ => throw new IllegalArgumentException(s"Cannot encode $value: unexpected subclass")
       }
@@ -332,6 +470,12 @@ package manure.api {
                 
                 case "GetManifest" =>
                   ContentCommand.GetManifest_JsonCodec.instance.decode(ctx, json)
+                
+                case "GetValues" =>
+                  ContentCommand.GetValues_JsonCodec.instance.decode(ctx, json)
+                
+                case "PutValues" =>
+                  ContentCommand.PutValues_JsonCodec.instance.decode(ctx, json)
       
                 case _ => Left(new IllegalArgumentException(s"Cannot decode $wire to ContentCommand: no matching value"))
               }

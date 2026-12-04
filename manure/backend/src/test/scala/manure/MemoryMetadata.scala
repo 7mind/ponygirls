@@ -10,7 +10,8 @@ import ponygirls.retrieval.{CandidatePolicy,IndexingAllowance,MemoryRetrieval,Re
   * (`MemoryAccountRows`), which the store holds beside these and keeps or undoes with each unit. */
 private[manure] final case class MemoryData(artifacts: Map[String,Artifact],receipts: Map[(String,String,Long),Receipt],
   oneTime: Map[String,OneTimeGrant],content: Map[String,ContentGrant],passwords: Map[String,ExternalPasswordSecret],
-  snapshots: Map[(String,String),String])
+  snapshots: Map[(String,String),String],editing: Map[String,Editing],values: Map[(String,String),String],
+  edits: Map[(String,Long),Edit])
 
 /** What one unit of work changes of the data, and the accounts of the unit: the one [[StoreAuthTxn]], which PostgreSQL
   * has over the shared tables, here over the account library's in-memory rows, under the same owner keys. The store's
@@ -103,7 +104,7 @@ final class MemoryStore(choices: MemoryChoices):
       index(rows,view).read(retrieval => work(view,retrieval))
     }}
 object MemoryStore:
-  private val noData = MemoryData(Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty)
+  private val noData = MemoryData(Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty)
 
 /** Handwritten contract dummy, not a second database/isolation emulator. Exact PG
   * lock contention and uncertain commit cases live in real-adapter-only suites.
@@ -182,6 +183,12 @@ private[manure] sealed abstract class MemoryView(changes: MemoryChanges) extends
   def receipts(id: String,path: String): Vector[Receipt] = s.receipts.values.filter(r => r.artifactId == id && r.path == path).toVector.sortBy(_.offset)
   def oneTime(hash: String): Option[OneTimeGrant] = s.oneTime.get(hash)
   def content(hash: String): Option[ContentGrant] = s.content.get(hash)
+  def editing(id: String): Option[Editing] = s.editing.get(id)
+  def values(id: String): Vector[ValueEntry] = s.values.toVector.collect { case ((artifact,key),json) if artifact == id => ValueEntry(key,json) }
+    .sortWith((a,b) => Exact.compare(a.key,b.key) < 0)
+  def edits(id: String,before: Option[Long],limit: Int): Vector[Edit] =
+    Require(limit > 0, "bad-envelope")
+    s.edits.values.filter(edit => edit.artifactId == id && before.forall(edit.revision < _)).toVector.sortBy(-_.revision).take(limit)
 
 /** One unit of work that only reads, as both ports see it. */
 private[manure] final class MemoryReads(changes: MemoryChanges,val index: RetrievalReads) extends MemoryView(changes):
@@ -211,7 +218,8 @@ private[manure] final class MemoryTxn(changes: MemoryChanges,val index: Retrieva
     val snapshots = s.snapshots.keys.filter(_._1 == id).toVector.sortWith((a,b) => Exact.compare(a._2,b._2) < 0)
     if grants.toLong + snapshots.size <= part then
       projection.remove(this,id); revokeArtifact(id); clearReceipts(id)
-      s = s.copy(artifacts=s.artifacts-id,passwords=s.passwords-id,snapshots=s.snapshots.filterNot(_._1._1 == id))
+      s = s.copy(artifacts=s.artifacts-id,passwords=s.passwords-id,snapshots=s.snapshots.filterNot(_._1._1 == id),
+        editing=s.editing-id,values=s.values.filterNot(_._1._1 == id),edits=s.edits.filterNot(_._1._1 == id))
       false
     else if grants > 0 then { revokeArtifact(id); true }
     else
@@ -226,6 +234,15 @@ private[manure] final class MemoryTxn(changes: MemoryChanges,val index: Retrieva
   def putExternalPassword(id: String,password: Option[ExternalPasswordSecret]): Unit =
     if password.nonEmpty then Require(s.artifacts.contains(id), "not-found")
     s = s.copy(passwords=password.fold(s.passwords-id)(p => s.passwords.updated(id,p)))
+  def putEditing(e: Editing): Unit =
+    Require(s.artifacts.contains(e.artifactId), "not-found")
+    s = s.copy(editing=s.editing.updated(e.artifactId,e))
+  def putEdit(e: Edit): Unit =
+    Require(s.artifacts.contains(e.artifactId), "not-found")
+    Require(!s.edits.contains((e.artifactId,e.revision)), "unavailable")
+    val removed = e.change.remove.map(key => (e.artifactId,key))
+    s = s.copy(edits=s.edits.updated((e.artifactId,e.revision),e),
+      values=(s.values -- removed) ++ e.change.set.map(entry => (e.artifactId,entry.key) -> entry.json))
   def putReceipt(r: Receipt): Unit =
     Require(s.artifacts.contains(r.artifactId) && !s.receipts.contains((r.artifactId,r.path,r.offset)), "chunk-conflict")
     s = s.copy(receipts=s.receipts.updated((r.artifactId,r.path,r.offset),r))

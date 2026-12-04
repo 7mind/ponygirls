@@ -37,6 +37,7 @@ package manure.api {
     case object UnsupportedVersion extends ErrorCode
     case object SearchUnavailable extends ErrorCode
     case object SearchNotReady extends ErrorCode
+    case object NotEditable extends ErrorCode
     
     def parse(s: String): Option[ErrorCode] = {
       s match {
@@ -72,6 +73,7 @@ package manure.api {
         case "UnsupportedVersion" => Some(UnsupportedVersion)
         case "SearchUnavailable" => Some(SearchUnavailable)
         case "SearchNotReady" => Some(SearchNotReady)
+        case "NotEditable" => Some(NotEditable)
         case _ => None
       }
     }
@@ -108,7 +110,8 @@ package manure.api {
       Unavailable,
       UnsupportedVersion,
       SearchUnavailable,
-      SearchNotReady
+      SearchNotReady,
+      NotEditable
     ) 
   }
   

@@ -1,7 +1,8 @@
 import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
 import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {ValueChange, ValueChange_JsonCodec} from './ValueChange.js'
 
-export type ContentCommand = ContentCommand_Unlock | ContentCommand_RedeemGrant | ContentCommand_Logout | ContentCommand_GetManifest
+export type ContentCommand = ContentCommand_Unlock | ContentCommand_RedeemGrant | ContentCommand_Logout | ContentCommand_GetManifest | ContentCommand_GetValues | ContentCommand_PutValues
 
 export const ContentCommand = {
     BaboonDomainVersion: '1.0.0',
@@ -442,6 +443,219 @@ export class ContentCommand_GetManifest_JsonCodec {
     }
 }
 
+export class ContentCommand_GetValues implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'manure.api/[manure.api/:#ContentCommand]#GetValues' as const;
+
+    constructor() {
+        
+    }
+
+    
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            
+        };
+    }
+
+    public with(overrides: {}): ContentCommand_GetValues {
+        return new ContentCommand_GetValues(
+            
+        );
+    }
+
+    public static fromPlain(obj: {}): ContentCommand_GetValues {
+        return new ContentCommand_GetValues(
+            
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return ContentCommand_GetValues.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return ContentCommand_GetValues.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/[manure.api/:#ContentCommand]#GetValues'
+    public baboonTypeIdentifier() {
+        return ContentCommand_GetValues.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.0.0"]
+    public baboonSameInVersions() {
+        return ContentCommand_GetValues.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.0.0": "identical" }
+    public baboonForwardReadable() {
+        return ContentCommand_GetValues.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.0.0", "prefix-compact": "1.0.0", "prefix-any-mode": "1.0.0", "identical": "1.0.0" }
+    public baboonMinReaderVersions() {
+        return ContentCommand_GetValues.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#ContentCommand'
+    public baboonAdtTypeIdentifier() {
+        return ContentCommand_GetValues.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): ContentCommand_GetValues_JsonCodec {
+        return ContentCommand_GetValues_JsonCodec.instance
+    }
+}
+
+export class ContentCommand_GetValues_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: ContentCommand_GetValues): unknown {
+        if (this !== ContentCommand_GetValues_JsonCodec.lazyInstance.value) {
+          return ContentCommand_GetValues_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): ContentCommand_GetValues {
+        if (this !== ContentCommand_GetValues_JsonCodec .lazyInstance.value) {
+            return ContentCommand_GetValues_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new ContentCommand_GetValues (
+            
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return ContentCommand_GetValues_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return ContentCommand_GetValues_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/[manure.api/:#ContentCommand]#GetValues'
+    public baboonTypeIdentifier() {
+        return ContentCommand_GetValues_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#ContentCommand'
+    public baboonAdtTypeIdentifier() {
+        return ContentCommand_GetValues_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ContentCommand_GetValues_JsonCodec())
+    public static get instance(): ContentCommand_GetValues_JsonCodec {
+        return ContentCommand_GetValues_JsonCodec.lazyInstance.value
+    }
+}
+
+export class ContentCommand_PutValues implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'manure.api/[manure.api/:#ContentCommand]#PutValues' as const;
+    private readonly _change: ValueChange;
+
+    constructor(change: ValueChange) {
+        this._change = change
+    }
+
+    public get change(): ValueChange {
+        return this._change;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            change: this._change
+        };
+    }
+
+    public with(overrides: {change?: ValueChange}): ContentCommand_PutValues {
+        return new ContentCommand_PutValues(
+            'change' in overrides ? overrides.change! : this._change
+        );
+    }
+
+    public static fromPlain(obj: {change: ValueChange}): ContentCommand_PutValues {
+        return new ContentCommand_PutValues(
+            obj.change
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return ContentCommand_PutValues.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return ContentCommand_PutValues.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/[manure.api/:#ContentCommand]#PutValues'
+    public baboonTypeIdentifier() {
+        return ContentCommand_PutValues.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.0.0"]
+    public baboonSameInVersions() {
+        return ContentCommand_PutValues.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.0.0": "identical" }
+    public baboonForwardReadable() {
+        return ContentCommand_PutValues.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.0.0", "prefix-compact": "1.0.0", "prefix-any-mode": "1.0.0", "identical": "1.0.0" }
+    public baboonMinReaderVersions() {
+        return ContentCommand_PutValues.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#ContentCommand'
+    public baboonAdtTypeIdentifier() {
+        return ContentCommand_PutValues.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): ContentCommand_PutValues_JsonCodec {
+        return ContentCommand_PutValues_JsonCodec.instance
+    }
+}
+
+export class ContentCommand_PutValues_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: ContentCommand_PutValues): unknown {
+        if (this !== ContentCommand_PutValues_JsonCodec.lazyInstance.value) {
+          return ContentCommand_PutValues_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "change": ValueChange_JsonCodec.instance.encode(BaboonCodecContext.Default, value.change),
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): ContentCommand_PutValues {
+        if (this !== ContentCommand_PutValues_JsonCodec .lazyInstance.value) {
+            return ContentCommand_PutValues_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new ContentCommand_PutValues (
+            ValueChange_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["change"]),
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return ContentCommand_PutValues_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return ContentCommand_PutValues_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/[manure.api/:#ContentCommand]#PutValues'
+    public baboonTypeIdentifier() {
+        return ContentCommand_PutValues_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#ContentCommand'
+    public baboonAdtTypeIdentifier() {
+        return ContentCommand_PutValues_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new ContentCommand_PutValues_JsonCodec())
+    public static get instance(): ContentCommand_PutValues_JsonCodec {
+        return ContentCommand_PutValues_JsonCodec.lazyInstance.value
+    }
+}
+
 
 export class ContentCommand_JsonCodec {
     public encode(ctx: BaboonCodecContext, value: ContentCommand): unknown {
@@ -461,6 +675,12 @@ export class ContentCommand_JsonCodec {
             if (value instanceof ContentCommand_GetManifest) {
                 return { "GetManifest": ContentCommand_GetManifest_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
+            if (value instanceof ContentCommand_GetValues) {
+                return { "GetValues": ContentCommand_GetValues_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
+            if (value instanceof ContentCommand_PutValues) {
+                return { "PutValues": ContentCommand_PutValues_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
         throw new Error("Unhandled ADT branch: " + (value as {constructor?: {name?: string}}).constructor?.name);
     }
     public decode(ctx: BaboonCodecContext, json: unknown): ContentCommand {
@@ -475,6 +695,8 @@ export class ContentCommand_JsonCodec {
                 case "RedeemGrant": return ContentCommand_RedeemGrant_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Logout": return ContentCommand_Logout_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "GetManifest": return ContentCommand_GetManifest_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "GetValues": return ContentCommand_GetValues_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "PutValues": return ContentCommand_PutValues_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
             default: throw new Error("Unknown ADT branch: " + key);
         }
     }
