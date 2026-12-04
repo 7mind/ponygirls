@@ -74,8 +74,9 @@ lazy val losslessJson = project.in(file("shared/lossless-json")).settings(scala3
 lazy val manureTestGrouping: Option[TestGrouping] = sys.env.get("MANURE_TEST_GROUP_JDBC").map { databases =>
   TestGrouping(databases.split(' ').toSeq, sys.env.get("MANURE_TEST_GROUP_SEED").fold(0L)(_.toLong))
 }
+// The suites of ClickHouseSuites are no suites of Test (manureServer's filter): they take no place in a group either.
 def manureTestGroupingSettings(isolated: Seq[IsolatedSuite], serial: Seq[IsolatedSuite]): Seq[Setting[?]] =
-  manureTestGrouping.toSeq.flatMap(grouping => TestGroupSettings(grouping, "manure", isolated, serial, "MANURE_TEST_JDBC_URL"))
+  manureTestGrouping.toSeq.flatMap(grouping => TestGroupSettings.of(Test, suite => !onClickHouse(suite), grouping.databases.map(database => Map("MANURE_TEST_JDBC_URL" -> database)), grouping.seed, "manure", isolated, serial))
 lazy val manureStorage = project.in(file("manure/server")).settings(scala3LibrarySettings ++ manureTestChildSettings).settings(
   name := "manure-storage"
 ).settings(manureTestGroupingSettings(Nil, Nil))
@@ -198,7 +199,14 @@ lazy val manureIsolatedSuites = manureSerialSuites ++ Seq(
   IsolatedSuite("manure.PostgresCatalogueSuite", "33 cases, one PostgreSQL fixture each; 16 s"),
   IsolatedSuite("manure.RootMigrationPostgresSuite", "PostgreSQL and payload-root migration cases; 18 s")
 )
-lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings).settings(
+// Manure's storage on ClickHouse (manure.storage.clickhouse) is built on the engine alone; no configuration selects it. Its suites take the engine's owned-server
+// fixtures by a test-to-test dependency. They are the classes of the backend's test sources whose names hold "ClickHouse": the ClickHouse legs of the contract
+// suites, beside their in-memory and Postgres legs, and what only that store has. They need a ClickHouse server the runner owns and run in ClickHouseSuites
+// (manure/scripts/test-clickhouse.sh: manureServer/ClickHouseSuites/testFull); every other suite runs in Test, as before (manure/scripts/test-backend.sh), in
+// its groups. Each suite is in exactly one configuration; both write their JUnit XML to manure/backend/target/test-reports, which each runner moves aside first.
+lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test").configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
+  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
+  ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
   name := "manure-server",
   Compile / mainClass := Some("manure.Main"),
   assembly / mainClass := Some("manure.Main"),
