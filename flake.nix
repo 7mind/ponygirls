@@ -639,6 +639,30 @@
             node --test tests/*.test.ts
             touch $out
           '';
+          ponygirls-pony = pkgs.runCommand "ponygirls-pony-test" {
+            # git: extensions loaded beside the overview resolve the session's project with it.
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            # The packaged tree: the overview is loaded from it beside the extensions it lists.
+            PI_PONY_EXTENSIONS = "${self.packages.${system}.ponygirls-pi-extensions}";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-pony} ponygirls-pony
+            chmod -R u+w ponygirls-pony
+            cd ponygirls-pony
+            mkdir -p node_modules/@earendil-works node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts
+            touch $out
+          '';
           ponygirls-bg-tasks =
             let
               pi = self.packages.${system}.pi-coding-agent;
