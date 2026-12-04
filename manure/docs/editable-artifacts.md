@@ -139,9 +139,7 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
 
 - The key of a control is its `name` without surrounding whitespace. A name that is no key (§1; the empty name
   too) leaves the control out: it is disabled and says so.
-- The form itself sets whether its controls accept input, whatever the document declares (`disabled`): all of them
-  do while the artifact is editable, except the buttons while a save is on its way. A field that readers should
-  only read is `readonly`.
+- The form sets the `disabled` property of its controls itself: a control's own `disabled` attribute is not kept.
 - **A key exists only after a reader changed its control.** What the document declares (`checked`, `selected`,
   `value="…"`, `[x]`) is shown until then and is never written by itself. A missing key means "left as declared".
 - A change is **unsaved** until the reader saves: the Save button of the editing toolbar or Ctrl+S (⌘S). A save
@@ -154,9 +152,11 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
   entered meanwhile. Open pages do not follow each other otherwise.
 - The first control of a name decides its kind. Radios, checkboxes with a `value` and buttons share a name; any
   other second control of a name, and a control of another kind than its name's first, takes no part: it is
-  disabled and says so. Radios or checkboxes of one name with one `value`, and options of one select with one
-  value, are one choice shown more than once: which of them shows it is not specified.
-- Radios of one name of which none is chosen have no value: nothing is written for them.
+  disabled and says so.
+- **Different values.** The options of one select, and the radios or checkboxes of one name, have different
+  values, and a select that readers may leave unanswered has no option with an empty value. For a document that
+  breaks this the form's behaviour is not specified beyond the rules that keep an upload inert (below): to the form
+  a select is its value, and controls of one value are one choice.
 - A stored value that a control cannot show is not overwritten unless the reader chooses: a value that is no option
   of a select leaves it as declared, a value that is no `value` of the radios leaves them unchosen, and of a stored
   array a select of several options and checkboxes show the values they offer. A text field shows a stored value
@@ -191,8 +191,6 @@ that it works in both hosting modes: `./__manure/editable.js` from the artifact'
 one directory down. The script is served to whoever may read the artifact, and is absent where the operator
 disabled the viewers (`viewer_dir: null`).
 
-From the page's own code, any JSON:
-
 ```html
 <script type="module">
   import { load, save, ValuesError } from './__manure/editable.js';
@@ -202,55 +200,15 @@ From the page's own code, any JSON:
 </script>
 ```
 
-A value is stored as `JSON.stringify` writes it, with its rules inside a value (a number that is not finite and
-`undefined` in an array become `null`). `load` also answers `json`: the stored texts by key, where a number of more
-digits than a JavaScript number holds is exact. `save` rejects with a `ValuesError` whose `code` is the server's
-(`not-editable`, `too-large`, `quota-exceeded`, `rate-limited`, `password-required`, `grant-required`, `not-found`)
-or `unavailable` when no answer of this request arrived; what is no edit (nothing to set or remove, a value that
-`JSON.stringify` does not write: `undefined`, a function, a symbol, a BigInt, a cycle) is a `TypeError` before any
-request.
-
-Without code of the page's own, a form:
-
-```html
-<body data-manure-bind>
-  <input type="text" name="reviewer">
-  <label><input type="checkbox" name="approved"> Approved</label>
-  <button data-manure-save>Save</button> <span data-manure-status></span>
-  <script type="module" src="__manure/editable.js"></script>
-</body>
-```
-
-- Under the first element marked `data-manure-bind`, every control with a `name` that exists when the script runs
-  is bound by the table and the rules of §5 (task lists are Markdown's). Radios of one name are one choice within
-  one form of the page, as the browser groups them. A change is unsaved until an element marked `data-manure-save` is
-  clicked, Ctrl+S is pressed, or a form inside the bound element is submitted; such a form is never sent to its
-  address, while the values are still being read either. An element marked `data-manure-save` only saves: neither
-  its own `name` nor that of a button around it is a key.
-- What the page's HTML declares (`value`, `checked`, `selected`) is what a control shows until somebody changes it.
-  What a control shows beyond that when the values have been read (typed while the page loaded, set by a script of
-  the page, restored by the browser) is such a change: unsaved, and written by the next save. A page that computes
-  what its controls start with sets it as what it declares (`defaultValue`, `defaultChecked`, `defaultSelected`).
-- From the moment the script runs the page asks before it is left while a control shows what nobody saved: until
-  the values are read (`loading`) that is whatever the page does not declare.
-- The script itself sets `disabled` of the bound controls and of the save elements, whatever the page declares: the
-  bound controls are disabled while the artifact is closed, the bound buttons while a save is on its way, a save
-  element unless something is unsaved. A field that readers should only read is `readonly`. When the values cannot
-  be read, nothing of the page's controls is changed.
-- The page can style and follow the form: the bound element carries `data-manure-state` (`loading` until the
-  values are read, then `saved`, `unsaved`, `saving`, `failed` or `closed`; `unavailable` when the values could not
-  be read), `data-manure-revision` and, after a refusal, `data-manure-error`; an unsaved control carries
-  `data-unsaved`; a button whose value is stored has `aria-pressed="true"`; elements marked `data-manure-status`
-  receive the state in words; a `manure:state` event with the state as its detail (`phase`: `ready`, `saving`,
-  `failed` or `unavailable`) is dispatched on the bound element after every change.
-- **Not bound**: inputs of other types (`number`, `date`, `file`, …), a second control of a name that is no group,
-  a radio in another form than the first radio of its name, a control whose name is no key, and controls that the
-  page adds after the script ran. Those that exist when the script runs carry `data-manure-unbound` and a
-  console warning names them; they stay as the page made them (a page's control is disabled only by the page).
-  Their values are the page's to save with `save`.
-- `await bind(element)` binds another element of the page's own document, with the controls it has when `bind` is
-  called, and answers the form's session (`save()`, `discard()`, `act(key, value)`, `state`); it rejects with a
-  `ValuesError`, binding nothing, when the values cannot be read. An element is bound once.
+- A value is stored as `JSON.stringify` writes it, with its rules inside a value (a number that is not finite and
+  `undefined` in an array become `null`). `load` also answers `json`: the stored texts by key, where a number of
+  more digits than a JavaScript number holds is exact.
+- `save` rejects with a `ValuesError` whose `code` is the server's (`not-editable`, `too-large`, `quota-exceeded`,
+  `rate-limited`, `password-required`, `grant-required`, `not-found`) or `unavailable` when no answer of this
+  request arrived; what is no edit (nothing to set or remove, a value that `JSON.stringify` does not write:
+  `undefined`, a function, a symbol, a BigInt, a cycle) is a `TypeError` before any request.
+- The page's controls are the page's own: it reads them and calls `save`, and shows what `load` answers. The script
+  binds nothing.
 
 ## 7. Clients
 
@@ -307,4 +265,6 @@ manure editable <id> on|off                             # open or close; closing
 
 A view of values and history in the dashboard; live updates between open pages; restoring a revision; clearing or
 compacting a history; waiting for an edit; `editable` in the search dialect; inputs of other types in Markdown; a
-Markdown syntax of its own for inputs.
+Markdown syntax of its own for inputs; binding the controls of an HTML page without code of the page's own (a
+`data-manure-bind` attribute was built and taken out again after review: the last state that had it is commit
+`d24b09be7`, the open findings are in the design draft).

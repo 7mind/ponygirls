@@ -254,9 +254,10 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
 - Only `text`, `checkbox` and `radio` inputs exist in Markdown, and every
   input needs a `name`; `<form>`, scripts, styles and other input types are
   removed. Put each radio or checkbox inside its `<label>`; a blank line
-  separates HTML from Markdown. Give every radio of a group a different
-  `value`. Use `readonly`, not `disabled`, for a field the reader should only
-  read: the form enables its controls itself.
+  separates HTML from Markdown. Give the radios or checkboxes of one name, and
+  the options of one select, different values; a select that may stay
+  unanswered has no option with an empty value. The form enables and disables
+  its controls itself.
 - The reader's changes are saved when they press **Save** (or Ctrl+S), all
   together as one edit; a `<button name=… value=…>` saves at once with its own
   value, so give the form such a button when you need to know that the reader
@@ -266,27 +267,25 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
   values: a missing key means "left as you declared it".
 
 **HTML** (`.html` or a directory with `index.html`): the page brings its own
-design and loads Manure's script by a relative address
-(`../__manure/editable.js` from a page one directory down).
+design and its own code, and loads Manure's script by a relative address
+(`../__manure/editable.js` from a page one directory down). The script reads
+and writes JSON; it binds no controls, so the page does that itself:
 
 ```html
-<body data-manure-bind>
-  <input type="text" name="reviewer">
-  <label><input type="checkbox" name="approved"> Approved</label>
-  <button data-manure-save>Save</button> <span data-manure-status></span>
-  <script type="module" src="__manure/editable.js"></script>
-</body>
-```
-
-Named controls under `data-manure-bind` follow the rules above (other input
-types such as `number` or `date` are not bound). For anything else, save JSON
-from the page's code:
-
-```html
+<input id="reviewer"> <label><input id="approved" type="checkbox"> Approved</label>
+<button id="save">Save</button> <span id="state"></span>
 <script type="module">
   import { load, save } from './__manure/editable.js';
-  const { values, revision, editable } = await load();
-  await save({ board: { columns: ['todo', 'done'] } });   // one edit
+  const reviewer = document.querySelector('#reviewer'), approved = document.querySelector('#approved');
+  const { values, editable } = await load();          // values: { key: JSON value }
+  reviewer.value = values.reviewer ?? ''; approved.checked = values.approved === true;
+  document.querySelector('#save').disabled = !editable;
+  document.querySelector('#save').addEventListener('click', async () => {
+    try {
+      const saved = await save({ reviewer: reviewer.value, approved: approved.checked });   // one edit
+      document.querySelector('#state').textContent = `Saved, revision ${saved.revision}`;
+    } catch (error) { document.querySelector('#state').textContent = `Not saved: ${error.code}`; }
+  });
 </script>
 ```
 

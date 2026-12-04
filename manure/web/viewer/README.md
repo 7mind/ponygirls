@@ -177,13 +177,12 @@ control with a `name`, or a task-list item) asks once for the values of its arti
   surrounding whitespace (`controlKey`); a name that is no key leaves the control out, disabled.
 - `form.js` binds controls to a session: a change is unsaved until Save or Ctrl+S; a named button saves at once;
   while a save is on its way the buttons are disabled and the fields stay open; leaving with unsaved changes asks
-  first, also after the artifact was closed. `prepareForm` takes the controls before the values are known (a page
-  of an artifact has live controls while they are read) and `start` makes them a form; `bindForm` is both.
+  first, also after the artifact was closed. The controls are bound as they were just made: what they show then
+  is what the document declares.
 - The rules of the mapping are free of the DOM and tested as such: `fields.js` (keys, kinds, groups, what a control
   shows, which keys are unsaved, what was entered while a save was on its way), `session.js` (saving, refusals),
-  `status.js` (the words), `values.js` (the content protocol). `dom-fields.js` reads and writes real controls:
-  what a control shows as the document declares it, and what it shows of a value (a field of one line has no line
-  breaks). It changes nothing of a control until a value is shown in it; the form sets `disabled` itself.
+  `status.js` (the words), `values.js` (the content protocol). `dom-fields.js` reads and writes real controls by
+  their values, and says what a control shows of a value (a field of one line has no line breaks).
 - A value that is no string is shown in a text field as its stored JSON text, never as JavaScript would write the
   parsed number again.
 - Closed with values: the controls show the values, disabled. Not a form (not editable, no value): the document
@@ -196,13 +195,9 @@ control with a `name`, or a task-list item) asks once for the values of its arti
 ## The script for an artifact's pages
 
 `src/editable.js` is built as `dist/editable.js` and served by the backend at `<mount>/__manure/editable.js`
-(not under `/__manure/viewer/`), to whoever may read the artifact: `load()`, `save(values, {remove})`,
-`bind(element)` and the automatic binding of the first `[data-manure-bind]` element
-(`manure/docs/editable-artifacts.md` §6). It shares `values.js`, `fields.js`, `dom-fields.js`, `session.js`,
-`form.js` and `status.js` with the viewer and has no other dependency. The bound element may be a `form`, whose
-controls' names stand before its own members: everything called on it is taken from `Element.prototype` or
-`EventTarget.prototype` (`listen`, `elementsUnder`, `nearest` in `form.js`). It uses no syntax or API newer than
-the viewer's own.
+(not under `/__manure/viewer/`), to whoever may read the artifact: `load()` and `save(values, {remove})`
+(`manure/docs/editable-artifacts.md` §6). It is `values.js` with the address of the artifact's content commands and
+has no other dependency. It binds nothing of a page.
 
 ## Markdown PDF download
 

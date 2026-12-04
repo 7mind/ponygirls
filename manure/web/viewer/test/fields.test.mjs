@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import { controlKey, controlKind, groupControls, shownValue, FormState, TEXT, OPTION, OPTIONS, RADIO, FLAG, SET, ACTION } from '../src/fields.js';
 // Behavioral / Active / Blackbox / Atomic: how the controls of a document map to the values of its artifact.
 
-/** A form of fields held in memory: what `domFields` is over real controls. `spec`: key → [kind, choices, declared].
- * `shows`: what controls show when the form is made, where that is not what the document declares. */
-function memoryFields(spec, shows = {}, normal = (key, value) => value) {
-  const shown = new Map(Object.entries(spec).map(([key, [, , value]]) => [key, Object.hasOwn(shows, key) ? shows[key] : value]));
+/** A form of fields held in memory: what `domFields` is over real controls. `spec`: key → [kind, choices, what the
+ * document declares]. `normal`: what a control shows of a value. */
+function memoryFields(spec, normal = (key, value) => value) {
+  const shown = new Map(Object.entries(spec).map(([key, [, , value]]) => [key, value]));
   const calls = [];
-  const fields = { keys: Object.keys(spec), kind: key => spec[key][0], choices: key => spec[key][1], declared: key => spec[key][2],
+  const fields = { keys: Object.keys(spec), kind: key => spec[key][0], choices: key => spec[key][1],
     read: key => shown.get(key), show: (key, value) => { calls.push(key); shown.set(key, normal(key, value)); }, normal };
   return { fields, shown, calls, enter(key, value) { shown.set(key, value); } };
 }
@@ -29,14 +29,9 @@ test('the key of a control is its name without surrounding whitespace, and only 
   for (const name of ['', '   ', '𐐀'.repeat(129), 'a\u0000b', 'a\nb', 'a\u007fb', 'a\u0085b', 'a\u009fb', '\ud800', null, undefined, 5]) assert.equal(controlKey(name), null, String(name));
 });
 
-test('a control without a key takes no part; radios of one key are those of one form; controls of one key with one value all take part', () => {
-  const first = {}, second = {};
-  const { groups, unbound } = groupControls([
-    { key: null, kind: TEXT }, { key: 'r', kind: RADIO, scope: first }, { key: 'r', kind: RADIO, scope: first }, { key: 'r', kind: RADIO, scope: second },
-    { key: 'r', kind: RADIO, scope: null }, { key: 'c', kind: SET }, { key: 'c', kind: SET }, { key: 'free', kind: RADIO, scope: null }, { key: 'free', kind: RADIO, scope: null }]);
-  assert.deepEqual([...groups], [['r', { kind: RADIO, members: [1, 2] }], ['c', { kind: SET, members: [5, 6] }], ['free', { kind: RADIO, members: [7, 8] }]]);
-  assert.deepEqual(unbound, [0, 3, 4]);
-  // Very many controls of one key are grouped as they come.
+test('a control without a key takes no part; very many controls of one key are grouped as they come', () => {
+  const { groups, unbound } = groupControls([{ key: null, kind: TEXT }, { key: 'r', kind: RADIO }, { key: 'r', kind: RADIO }, { key: null, kind: RADIO }]);
+  assert.deepEqual([[...groups], unbound], [[['r', { kind: RADIO, members: [1, 2] }]], [0, 3]]);
   const many = groupControls(Array.from({ length: 30000 }, () => ({ key: 'c', kind: SET })));
   assert.deepEqual([many.groups.get('c').members.length, many.unbound.length], [30000, 0]);
 });
@@ -147,36 +142,10 @@ test('what a reader does to a key while its save is on the way is kept and unsav
   assert.deepEqual([form.unsaved(), form.pending()], [['note'], { note: 'again' }]);
 });
 
-test('what a control shows beyond what the document declares when the form is made is its reader\'s change: unsaved, kept over the stored value, and discarded to it', () => {
-  // Typed while the page or its values loaded, or restored by the browser.
-  const { fields, shown } = memoryFields({ note: [TEXT, [], ''], window: [RADIO, ['a', 'b'], 'a'], done: [FLAG, [], false] }, { note: 'typed early', window: 'b' });
-  const form = new FormState(fields);
-  assert.deepEqual(form.unsaved(), ['note', 'window']);
-  const stored = { note: 'stored', done: true };
-  form.apply(stored, texts(stored));
-  assert.deepEqual([[...shown], form.pending()], [[['note', 'typed early'], ['window', 'b'], ['done', true]], { note: 'typed early', window: 'b' }]);
-  form.discard();
-  assert.deepEqual([[...shown], form.unsaved()], [[['note', 'stored'], ['window', 'a'], ['done', true]], []]);
-});
-
-test('radios of which none is chosen have no value: nothing of them is unsaved, written or kept from what is stored', () => {
-  // None is chosen though the document declares one (a script of the page, or radios the page keeps in several forms).
-  const { fields, shown, enter } = memoryFields({ r: [RADIO, ['a', 'b'], 'a'], t: [TEXT, [], ''] }, { r: null });
-  const form = new FormState(fields);
-  assert.deepEqual([form.unsaved(), form.pending()], [[], {}]);
-  form.touch('r');
-  assert.deepEqual([form.unsaved(), form.pending()], [[], {}]);
-  form.apply({ r: 'b' }, { r: '"b"' });
-  assert.equal(shown.get('r'), 'b');
-  // A reader's choice is a change as ever.
-  enter('r', 'a'); form.touch('r');
-  assert.deepEqual(form.pending(), { r: 'a' });
-});
-
 test('a key is compared with its stored value as the control shows it: a field of one line that was touched and not changed is not unsaved', () => {
   // A field of one line shows no line breaks.
   const oneLine = (key, value) => key === 'line' ? value.replaceAll('\n', '') : value;
-  const { fields, shown, enter } = memoryFields({ line: [TEXT, [], ''], area: [TEXT, [], ''] }, {}, oneLine);
+  const { fields, shown, enter } = memoryFields({ line: [TEXT, [], ''], area: [TEXT, [], ''] }, oneLine);
   const form = new FormState(fields);
   const stored = { line: { n: 1 }, area: 'a\nb' };
   form.apply(stored, { line: '{\n"n":1\n}', area: '"a\\nb"' });

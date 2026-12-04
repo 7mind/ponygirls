@@ -25,6 +25,27 @@ its rationale. What was built differs from it in these points:
   edit may replace every key of a full artifact; while a save is on its way the form's buttons are
   disabled; an element marked `data-manure-save` only saves.
 
+- **The binding of an HTML page's named controls without code (`data-manure-bind`, `bind()`) was built and
+  taken out again.** A page reads and writes with `load()` and `save()` from its own code. The viewer's
+  reviewer still had five blocking findings in it after three correction steps, each with a reproduction
+  in Chromium, and the exit fixed before the last step was to split that part off, not to correct again.
+  The last state that had it is commit `d24b09be7` (`manure/web/viewer/src/editable.js`, `form.js`,
+  `dom-fields.js`, and the page cases of `manure/tests/browser/editable.mjs`). The open findings there:
+  1. Radios named `r` and ` r ` in one form have one key (names are trimmed) and are two groups of the
+     browser: a choice made while the values load is not seen, and two that are declared checked open
+     unsaved and save `r` without reader input.
+  2. Leaving the page after that early choice does not ask.
+  3. A checkbox inside an element marked `data-manure-save` cannot be ticked: the save handler cancels
+     the click.
+  4. A radio of the same name that the page adds after binding unchecks a bound radio natively; the
+     state still says "1 unsaved change" and Save sends nothing.
+  What these have in common: the browser groups radios by exact name and form and changes them without
+  events, while the binding groups controls by key, on a page whose own code keeps changing its DOM.
+  Whether to pursue it, and for which pages, is the owner's decision (asked in the inbox).
+- In a Markdown form, duplicate values (options of one select, radios or checkboxes of one name) and a
+  select with an empty-valued option that readers may leave unanswered are outside what the form
+  specifies; the form sets `disabled` of its controls itself.
+
 The assistant's own choices listed in Q410 (the words, who may write, the limits, the Markdown syntax,
 what is not in this version) were built as listed; the owner's answer chose the variant and struck none.
 
