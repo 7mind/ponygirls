@@ -138,11 +138,14 @@ trait OwnerUnit extends AccountUnit {
     * unit, and the work lets it: the failure passes out of the work as a failure of the work itself, and nothing of
     * the unit exists. A work that catches such a failure and goes on is outside the port's use: the port promises
     * nothing of what a store then keeps of the step or of the unit, nor that the unit's call answers what that
-    * work returned. `refusal` takes what the step's own judgement of the values it read raised; a failure of the
-    * store in the step is none, and is not to be taken. What a step took for the unit (a row it shared, a
-    * credential it pinned, a group it took by [[held]], an invitation it took by [[invitation]]) is held until
-    * the step is undone, and until the unit ends when it is not: a caller that needs such a hold until the unit's
-    * end takes it outside a step that can be undone. */
+    * work returned. A step inside a step is a step, and the step around it is part of the work that may name its
+    * failure: a failure that a step inside a step did not name passes to the step around it, whose `refusal` may
+    * take it; the step around is then undone whole, the step inside with it, and the unit goes on. `refusal`
+    * takes what the step's own judgement of the values it read raised; a failure of the store in the step is
+    * none, and is not to be taken. What a step took for the unit (a row it shared, a credential it pinned, a
+    * group it took by [[held]], an invitation it took by [[invitation]]) is held until the step is undone, and
+    * until the unit ends when it is not: a caller that needs such a hold until the unit's end takes it outside
+    * a step that can be undone. */
   def attempt[A](step: => A)(refusal: PartialFunction[Throwable,A]): A
 
   // ---- groups and invitations ----
