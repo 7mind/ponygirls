@@ -41,7 +41,8 @@ its rationale. What was built differs from it in these points:
      state still says "1 unsaved change" and Save sends nothing.
   What these have in common: the browser groups radios by exact name and form and changes them without
   events, while the binding groups controls by key, on a page whose own code keeps changing its DOM.
-  Whether to pursue it, and for which pages, is the owner's decision (Q415).
+  The owner decided to leave it out (Q415, verbatim: "Leave it out: HTML pages use load() and save() from
+  their own code; the Markdown form is the form without code").
 - In a Markdown form, duplicate values (options of one select, radios or checkboxes of one name) are
   outside what the form specifies; a select without a selection and one on its empty-valued option are
   the same to the form; the form sets `disabled` of its controls itself. These three answer the last

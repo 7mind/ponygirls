@@ -266,6 +266,9 @@ manure editable <id> on|off                             # open or close; closing
 
 A view of values and history in the dashboard; live updates between open pages; restoring a revision; clearing or
 compacting a history; waiting for an edit; `editable` in the search dialect; inputs of other types in Markdown; a
-Markdown syntax of its own for inputs; binding the controls of an HTML page without code of the page's own (a
-`data-manure-bind` attribute was built and taken out again after review: the last state that had it is commit
-`d24b09be7`, the open findings are in the design draft).
+Markdown syntax of its own for inputs.
+
+Left out by the owner's decision (Q415, 2026-12-04): binding the controls of an HTML page without code of the
+page's own. An HTML page uses `load()` and `save()` from its own code; the Markdown form is the form without code.
+A `data-manure-bind` attribute was built and taken out again after review; the last state that had it is commit
+`d24b09be7`, and the findings that were open in it are in the design draft.
