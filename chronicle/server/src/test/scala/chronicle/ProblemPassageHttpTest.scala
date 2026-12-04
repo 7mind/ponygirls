@@ -14,7 +14,7 @@ import ProblemPassageFixtures.*
 class ProblemPassageHttpTest extends ProblemPassageContract {
   private lazy val config = {
     val base=Fixtures.config()
-    base.copy(annotation=base.annotation.copy(model="synthetic-configured-model",timeoutSeconds=900,requestPolicy=AnnotationRequestPolicy.GlmMaxReasoning))
+    base.copy(annotation=base.annotation.copy(model="synthetic-configured-model",timeoutSeconds=900,requestPolicy=AnnotationRequestPolicy("glm-max-reasoning:responseTokens65536",65536,io.circe.Json.obj("chat_template_kwargs"->io.circe.Json.obj("reasoning_effort"->io.circe.Json.fromString("max")))))
   }
   private def inspect(payload: Json): Json = {
     assertEquals(payload.hcursor.get[String]("model").toOption,Some(config.annotation.model))
@@ -75,9 +75,8 @@ class ProblemPassageHttpTest extends ProblemPassageContract {
     assertEquals(point.downField("properties").downField("fragmentIndex").get[Int]("maximum").toOption,Some(value.fragments.size))
   }
   test("BA: strict 32K policy changes only the completion cap and index identity") {
-    val legacy=AnnotationRequestPolicy.StrictJsonSchema
-    import Config.given
-    val expanded=Wire.parse("\"strict-json-schema-32k\"").as[AnnotationRequestPolicy].toOption.get
+    val legacy=Wire.parse("""{"identity":"strict-json-schema","responseTokens":2048}""").as[AnnotationRequestPolicy].toOption.get
+    val expanded=Wire.parse("""{"identity":"strict-json-schema-32k","responseTokens":32768}""").as[AnnotationRequestPolicy].toOption.get
     val base=config.copy(annotation=config.annotation.copy(requestPolicy=legacy))
     val next=base.copy(annotation=base.annotation.copy(requestPolicy=expanded))
     val previous=Some(accept(State.start(sessionId,namespace),window,one(window,false,"goal",Nil)).state.carry.get)

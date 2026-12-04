@@ -60,7 +60,7 @@ in pkgs.testers.runNixOSTest {
       enable=true;package=adapter "base";publicUrl="https://chronicle.graph.test";
       database=connection "chronicle";
       proxy.enable=false;
-      annotation={endpoint="http://127.0.0.1:1/not-called";model="unused-graph-only";revision="graph-only";credentialFile="/etc/unit-graph/unused-model";requestPolicy="strict-json-schema";};
+      annotation={endpoint="http://127.0.0.1:1/not-called";model="unused-graph-only";revision="graph-only";credentialFile="/etc/unit-graph/unused-model";requestPolicy={ identity = "strict-json-schema:responseTokens2048"; responseTokens = 2048; body = { }; };};
       embedding={endpoint="http://127.0.0.1:1/not-called";model="unused-graph-only";revision="graph-only";credentialFile="/etc/unit-graph/unused-model";dimensions=3;queryPrefix="";documentPrefix="";};
       users.op={login="operator";passwordHashFile="/etc/unit-graph/unused-password-hash";};
     };

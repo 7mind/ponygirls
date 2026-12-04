@@ -66,7 +66,7 @@ object CoverageExperiment {
     val result=mode match {
       case Mode.Baseline => baseline
       case Mode.QwenNonthinking =>
-        Check(cfg.requestPolicy==AnnotationRequestPolicy.StrictJsonSchema,"config","Qwen nonthinking leg requires strict-json-schema")
+        Check(cfg.requestPolicy.body.isEmpty,"config","Qwen nonthinking leg requires strict-json-schema")
         baseline.mapObject(_.add("chat_template_kwargs",Json.obj("enable_thinking"->Json.False)))
       case Mode.Candidate =>
         val messages=baseline.hcursor.get[Vector[Json]]("messages").toOption.get
@@ -172,7 +172,7 @@ object CoverageExperiment {
   private def benchmarkMaxTokens(config: Json,policy: AnnotationRequestPolicy): Option[Int] = {
     val cap=config.hcursor.downField("benchmarkMaxTokens").focus.map(_.asNumber.flatMap(_.toInt)
       .getOrElse(throw DomainError("config","invalid benchmark token cap")))
-    Check(cap.forall(n => policy==AnnotationRequestPolicy.StrictJsonSchema && n>=policy.responseTokens && n<=maximumBenchmarkTokens),
+    Check(cap.forall(n => policy.body.isEmpty && n>=policy.responseTokens && n<=maximumBenchmarkTokens),
       "config","benchmark token cap must be within strict JSON schema budget")
     cap
   }
@@ -187,7 +187,7 @@ object CoverageExperiment {
     val credential=Path.of(cfg.credentialFile)
     Check(credential.isAbsolute && Files.isRegularFile(credential) && Files.isReadable(credential),"config","readable absolute credential file required")
     Check(cfg.model.nonEmpty && cfg.revision.nonEmpty && cfg.timeoutSeconds>0 && cfg.maxResponseBytes>0,"config","invalid model metadata or bounds")
-    Check(mode!=Mode.QwenNonthinking || cfg.requestPolicy==AnnotationRequestPolicy.StrictJsonSchema,"config","Qwen nonthinking leg requires strict-json-schema")
+    Check(mode!=Mode.QwenNonthinking || cfg.requestPolicy.body.isEmpty,"config","Qwen nonthinking leg requires strict-json-schema")
     RunConfig(cfg,benchmarkCapacity,JsonHttp.client(cfg.timeoutSeconds.seconds),benchmarkMaxTokens(input,cfg.requestPolicy))
   }
   private def run(config: => RunConfig,out: Path,modes: Vector[Mode],benchmark: Boolean): IO[Boolean] = for {
@@ -244,7 +244,7 @@ object CoverageExperiment {
     val correct=score(e,w,accept(initial,w,decision))
     assert(correct.scalars(1)==0 && correct.scalars(2)==0 && correct.bytes.sum>correct.scalars.sum)
     assert(score(e,w,accept(initial,w,Decision(Vector(Part.context(Point(0,0),w.terminal))))).scalars(1)>0)
-    val cfg=ModelConfig("https://synthetic.invalid","synthetic","v1","/unused",900,1024,AnnotationRequestPolicy.GlmMaxReasoning)
+    val cfg=ModelConfig("https://synthetic.invalid","synthetic","v1","/unused",900,1024,AnnotationRequestPolicy("glm-max-reasoning:responseTokens65536",65536,io.circe.Json.obj("chat_template_kwargs"->io.circe.Json.obj("reasoning_effort"->io.circe.Json.fromString("max")))))
     val baseline=request(cfg,w,None,Mode.Baseline,None); val candidate=request(cfg,w,None,Mode.Candidate,None)
     assert(baseline==ProblemPassageHttp.request(cfg,w,None))
     assert(baseline.hcursor.downField("messages").downN(0).focus==candidate.hcursor.downField("messages").downN(0).focus)
@@ -252,7 +252,7 @@ object CoverageExperiment {
     val c=Wire.parse(candidate.hcursor.downField("messages").downN(1).get[String]("content").toOption.get)
     assert(c.mapObject(_.remove("requiredTerminal").remove("coverageReminder"))==b)
     assert(baseline.mapObject(_.remove("messages"))==candidate.mapObject(_.remove("messages")))
-    val strict=cfg.copy(requestPolicy=AnnotationRequestPolicy.StrictJsonSchema)
+    val strict=cfg.copy(requestPolicy=AnnotationRequestPolicy("strict-json-schema:responseTokens2048",2048,io.circe.Json.obj()))
     fixtures.flatMap(_.windows).foreach { window =>
       val exact=ProblemPassageHttp.request(strict,window,None)
       val nonthinking=request(strict,window,None,Mode.QwenNonthinking,None)

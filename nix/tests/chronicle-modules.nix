@@ -68,7 +68,7 @@ let
       publicUrl = "https://chronicle.example.net";
       users.alice = { login = "alice"; passwordHashFile = "/run/secrets/alice-password-hash"; };
       database = { passwordFile = "/run/secrets/chronicle-database-password"; jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/chronicle"; readinessUnit = "ponygirls-database-chronicle.service"; };
-      annotation = { requestPolicy = "strict-json-schema"; endpoint = "http://127.0.0.1:8000/v1/chat/completions"; model = "annotation-model"; revision = "test-v1"; credentialFile = "/run/secrets/annotation-key"; };
+      annotation = { requestPolicy = { identity = "strict-json-schema:responseTokens2048"; responseTokens = 2048; body = { }; }; endpoint = "http://127.0.0.1:8000/v1/chat/completions"; model = "annotation-model"; revision = "test-v1"; credentialFile = "/run/secrets/annotation-key"; };
       embedding = { endpoint = "http://127.0.0.1:8001/v1/embeddings"; model = "embedding-model"; revision = "test-v1"; credentialFile = "/run/secrets/embedding-key"; dimensions = 768; queryPrefix = "query: "; documentPrefix = "document: "; };
     };
   };
@@ -82,8 +82,8 @@ let
   enabledServer = server serverConfig;
   shortSessionServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.limits.sessionTtlSeconds = 3600; });
   defaultPackageServer = server { smind.services.chronicle = builtins.removeAttrs serverConfig.smind.services.chronicle [ "package" ]; };
-  glmServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.annotation.requestPolicy = "glm-max-reasoning"; });
-  strict32kServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.annotation.requestPolicy = "strict-json-schema-32k"; });
+  glmServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.annotation.requestPolicy = { identity = "glm-max-reasoning:responseTokens65536"; responseTokens = 65536; body = { chat_template_kwargs = { reasoning_effort = "max"; }; }; }; });
+  strict32kServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.annotation.requestPolicy = { identity = "strict-json-schema:responseTokens32768"; responseTokens = 32768; body = { }; }; });
   capacityServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.indexing = { annotationSessions = 8; embeddingRequests = 12; embeddingBatchSize = 3; annotationContinuations = true; }; });
   defaultIndexingPolicy = { defaultEnabled = true; allowOptIn = false; allowOptOut = false; };
   # The claim order: the default is rendered as before (the explicit default renders the same file), waiting with its lanes.
@@ -225,9 +225,9 @@ assert !(builtins.elem 47330 enabledServer.networking.firewall.allowedTCPPorts);
 assert enabledServer.services.nginx.virtualHosts."chronicle.example.net".locations."/".proxyWebsockets;
 pkgs.runCommandLocal "chronicle-modules-test" { nativeBuildInputs = [ pkgs.jq ]; } ''
   test -n '${enabledServer.systemd.services.chronicle.serviceConfig.ExecStart}'
-  jq -e '.annotation.requestPolicy == "strict-json-schema" and (.embedding | has("requestPolicy") | not)' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
-  jq -e '.annotation.requestPolicy == "glm-max-reasoning"' ${lib.last (lib.splitString " " glmServer.systemd.services.chronicle.serviceConfig.ExecStart)}
-  jq -e '.annotation.requestPolicy == "strict-json-schema-32k"' ${lib.last (lib.splitString " " strict32kServer.systemd.services.chronicle.serviceConfig.ExecStart)}
+  jq -e '.annotation.requestPolicy.identity == "strict-json-schema:responseTokens2048" and (.embedding | has("requestPolicy") | not)' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
+  jq -e '.annotation.requestPolicy.identity == "glm-max-reasoning:responseTokens65536"' ${lib.last (lib.splitString " " glmServer.systemd.services.chronicle.serviceConfig.ExecStart)}
+  jq -e '.annotation.requestPolicy.identity == "strict-json-schema:responseTokens32768"' ${lib.last (lib.splitString " " strict32kServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.sessionTtlSeconds == 2592000' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.sessionTtlSeconds == 3600' ${lib.last (lib.splitString " " shortSessionServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.indexing == {annotationSessions:4,embeddingRequests:8,embeddingBatchSize:16}' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
