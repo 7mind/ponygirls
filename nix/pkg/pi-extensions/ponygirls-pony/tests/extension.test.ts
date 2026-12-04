@@ -367,8 +367,6 @@ test("the packaged overview in pi beside every packaged extension that offers an
     const first = read();
     copies.length = 0;
     assert.deepEqual(read(), first);
-    // Historian still reads its session settings from a copy of the journal at every reading of its
-    // configuration; a change in progress elsewhere (branch agent/perf-historian) makes that reading incremental.
-    assert.deepEqual(copies.filter((copy) => copy !== "historian: getEntries"), []);
+    assert.deepEqual(copies, []);
   });
 });

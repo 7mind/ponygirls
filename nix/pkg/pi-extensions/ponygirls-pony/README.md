@@ -100,15 +100,17 @@ section "Overview entries". A new place in the list is a new line in
   listener-leak warning once (`MaxListenersExceededWarning`). Pi's
   command-line program silences process warnings, so nothing is shown there; a
   program that embeds the SDK, like this extension's own check, logs the line.
-- What a reading of every entry costs was measured on a copy of a session of
-  13,624 entries: 6 ms, of which Historian's settings take 4 ms (it reads them
-  from a copy of the journal each time; a change in progress on another branch
-  makes that reading incremental). The entries that sum the journal or read
-  Pi's context usage derive those once per state of the session. That run had
-  Historian off. Switched on, its status also asks its journal database nine
-  small questions; timed alone on a copy of the largest journal on this machine
-  (6.5 MB, 1,050 queued events) they take 0.5 ms together, and the count of
-  pending events grows with the journal because it has no index.
+- What a reading of every entry costs, measured with all 17 entries on a copy
+  of a session of 13,624 entries: 0.4 ms while the session does not change;
+  29 ms for the first reading after an entry was appended, so at most that
+  once a second while the agent works (Compaction 13 ms and Context archive
+  10 ms, most of it Pi's own context usage, which each of them asks for once;
+  Usage 3 ms); 95 ms for the very first reading in a session of that size.
+  What an entry shows of the session it derives once per state of the session.
+  That run had Historian off. Switched on, its status also asks its journal
+  database nine small questions; timed alone on a copy of the largest journal
+  on this machine (6.5 MB, 1,050 queued events) they take 0.5 ms together, and
+  the count of pending events grows with the journal because it has no index.
 - A reading is not always only a reading: what an entry calls may do what the
   extension's own badge or status refresh does on its own schedule. Agents
   expires a question past its deadline, Historian and Compaction notice a
