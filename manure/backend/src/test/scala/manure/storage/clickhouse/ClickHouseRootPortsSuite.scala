@@ -98,7 +98,8 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
   }
 
   // The first review's advisory `control-without-incarnation`, its first half: the engine makes `incarnation` before
-  // `control`, so this is what a first start leaves that failed between the two.
+  // `control`, so this is what a first start leaves that failed between the two. The table is the engine's own; one
+  // that is not is the next case.
   test("on a database that holds the engine's table of writers alone, which a start leaves that failed between the two tables, every unit answers as on a database without tables and none makes the log: the observation is empty, the views are migration-required, and the two units that may write fail as the store, by the engine; migrate then makes the log and lays the store out") {
     deployed { (files,store) => ports(store,files).use { (root,commands) =>
       val own = RootBinding.physical(files.payload)
@@ -123,6 +124,29 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
         assertEquals(made,(Vector("control","incarnation"),Vector(Option("1")),1L))
         assertEquals(bound,(empty.copy(binding=Some(own)),own: RootBinding))
     }}
+  }
+
+  // The second review's finding `refused-migrate-changes-observation-on-foreign-incarnation`: a table named
+  // `incarnation` that is not the engine's, alone, was observed as a database without the log; `migrate` then made
+  // `control` beside it before the engine refused the table, and the same observation failed store-layout.
+  test("a database whose only table of the engine's names is an `incarnation` that is not the engine's is refused as the engine refuses a table of another layout, store-layout: by the observation, migrate, the unit of the binding and every unit of the root commands, the same before a refused migrate and after it, and no table is made; whether the table keeps its registrations over a restart or is no join at all") {
+    List("ENGINE = Join(ANY, LEFT, session) SETTINGS persistent = 1","ENGINE = Memory").foreach { engine => deployed { (files,store) => ports(store,files).use { (root,commands) =>
+      val foreign = ClickHouseFailure(ClickHouseFailure.Kind.Layout)
+      def all: IO[List[Throwable]] = List(root.observe(),store.observe,root.initialize(_ => fail("the work of a unit ran on a database of another layout")),
+        commands.snapshot(identity),commands.read(identity),commands.exclusive(_ => fail("the work of a unit ran on a database of another layout"))).traverse(failed)
+      for
+        // The engine's table of writers by its name and its columns, and not by what keeps it.
+        _ <- IO.blocking(store.database.command(s"CREATE TABLE incarnation(session String, ok UInt8) $engine"))
+        before <- IO.blocking(tables(store))
+        first <- all
+        migrating <- failed(root.migrate())
+        second <- all
+        after <- IO.blocking(tables(store))
+      yield
+        assertEquals((first,migrating,second),(List.fill(6)(foreign),foreign,List.fill(6)(foreign)),engine)
+        assertEquals((before,after),(Vector("incarnation"),before),s"a table was made beside the one that is not the engine's: $engine")
+        assertEquals((foreign.getMessage,foreign.exception),("store-layout",None))
+    }}}
   }
 
   // The first review's finding `refused-partial-migration-changes-observation`, with the other half of the advisory

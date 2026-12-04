@@ -194,18 +194,27 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * answers that was never laid out, where no unit can be asked: on a database without the tables a unit of an
     * engine whose `createTables` was not called fails `store-unavailable`, and `createTables` would make them.
     *
-    * It answers by the tables' names alone and verifies nothing: a table of one of the two names that is not the
-    * engine's is told as there, and refused where an engine starts on it or runs its first unit (`store-layout`,
-    * [[TableCheck]]). Where one of the two is there and the other is not, the answer says which: with either
-    * missing a unit fails `store-unavailable`, and `createTables` would make the one that is missing and leave the
-    * other; whether that is right for a `control` that has lost its `incarnation` is the adapter's to say. The
-    * answer is of the instant of the statement; another process's start may make the tables after it.
+    * It answers by the tables' names and, but for one state, verifies nothing: a table of one of the two names
+    * that is not the engine's is told as there, and refused where an engine starts on it or runs its first unit
+    * (`store-layout`, [[TableCheck]]). Where one of the two is there and the other is not, the answer says which:
+    * with either missing a unit fails `store-unavailable`, and `createTables` would make the one that is missing
+    * and leave the other; whether that is right for a `control` that has lost its `incarnation` is the adapter's to
+    * say. The answer is of the instant of the statement; another process's start may make the tables after it.
     *
-    * Fails `store-unavailable` when the server did not answer the statement or refused it (with the server's
-    * exception code: 81 where the database does not exist). */
+    * The one state: `incarnation` there and `control` not. There a start would make `control` first and refuse an
+    * `incarnation` that is not the engine's only then, so that a caller who was told of a database without the log
+    * would be told `store-layout` once that start had been refused. So the question judges this `incarnation`
+    * itself, by the comparison a start makes of the table and one statement more, the read of its definition, and
+    * fails `store-layout` where it is not the engine's own; nothing is made by that, and nothing counts as verified
+    * for a start.
+    *
+    * Fails `store-unavailable` when the server did not answer a statement or refused it (with the server's
+    * exception code: 81 where the database does not exist, 60 where `incarnation` went between the two statements). */
   def laidOut: IO[EngineTables] = IO.blocking {
     client.bounded(TableCheck.present, Statements.OneRowAnswer)(row => EngineTables(row.whole("control") != 0, row.whole("incarnation") != 0)) match {
-      case Answer.Done(Vector(present)) => present
+      case Answer.Done(Vector(present)) =>
+        if (present.incarnation && !present.control) tables.alone()
+        present
       case other => throw Statements.unavailable(other)
     }
   }

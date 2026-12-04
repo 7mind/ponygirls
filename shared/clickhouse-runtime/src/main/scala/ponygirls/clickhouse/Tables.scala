@@ -318,6 +318,31 @@ private[clickhouse] final class TableCheck(client: ClickHouseClient, database: S
       if (missing) throw ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, Some(TableCheck.UnknownTable))
     }
   }
+
+  /** Whether the table named `incarnation` is the engine's own, for the one state in which nothing else says so
+    * before a table is made beside it: `incarnation` there and `control` not ([[ClickHouseEngine.laidOut]]). The
+    * comparison is the one [[verify]] makes of that table, asked for it alone by one statement. Nothing is marked as
+    * verified: a start, and the first unit of an engine that was not started, read the definitions they read before.
+    * @throws ClickHouseFailure `store-layout` when the table is not what the engine creates; `store-unavailable`
+    *   when the server did not answer, and, with the server's code for a table it does not know, when the table is
+    *   not there any more: it is looked for again the next time */
+  def alone(): Unit = {
+    val expected = TableCheck.Expected("incarnation", "incarnation", TableCheck.same(_, ControlTable.incarnationHeld(database)), ControlTable.incarnationHeld(database))
+    client.bounded(TableCheck.definitions(List(expected.name)), TableCheck.allowance(List(expected))) { row =>
+      val (names, definitions) = (row.texts("names"), row.texts("definitions"))
+      if (names.size != definitions.size || names.distinct.size != names.size) throw new UnreadableAnswer("the tables' definitions do not match their names")
+      names.zip(definitions).toMap
+    } match {
+      case Answer.Done(Vector(held)) => held.get(expected.name) match {
+        case Some(definition) if expected.same(definition) => ()
+        case Some(_) => throw ClickHouseFailure(ClickHouseFailure.Kind.Layout)
+        case None => throw ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, Some(TableCheck.UnknownTable))
+      }
+      // Longer than the definition the engine makes of this table can be: another table.
+      case Answer.Beyond => throw ClickHouseFailure(ClickHouseFailure.Kind.Layout)
+      case other => throw Statements.unavailable(other)
+    }
+  }
 }
 /** Which of the engine's two tables a database holds, by their names alone: the answer of
   * [[ClickHouseEngine.laidOut]]. `control` is the log, in which every row of a store is; `incarnation` holds the
@@ -325,7 +350,8 @@ private[clickhouse] final class TableCheck(client: ClickHouseClient, database: S
   * engine has touched.
   *
   * The engine makes `incarnation` before `control` and removes neither. So a start that failed between the two
-  * leaves `incarnation` alone, over which nothing was ever stored. `control` without `incarnation` is left by no
+  * leaves `incarnation` alone, over which nothing was ever stored; an `incarnation` that is answered as standing
+  * alone was found to be the engine's own. `control` without `incarnation` is left by no
   * statement of the engine, and the server refuses to drop `incarnation` from under a `control` whose constraint
   * names it (its code 630; observed on 26.10.4.207) unless the statement switches that check off
   * (`check_table_dependencies = 0`): the table was dropped so, or `control` was restored apart from it, and the log

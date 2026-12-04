@@ -15,7 +15,9 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,WriteView}
   *    statement, which makes none; [[StoreLayout.readable]]). A database that holds the log, `control`, and not
   *    `incarnation` is a store that is partly there: it may hold a binding that no unit can read, so `observe`,
   *    `migrate` and `initialize` each fail `store-partly-there` ([[StoreRefusal]]) and make nothing; an operator
-  *    repairs such a store. No statement of the engine leaves a database so.
+  *    repairs such a store. No statement of the engine leaves a database so. And a table named `incarnation` that
+  *    stands alone and is not the engine's fails the question itself, with the engine's `store-layout`: the three
+  *    fail so before a refused `migrate` and after it, and `migrate` makes no `control` beside that table.
   *  - '''`observe`''' on a database without the log (neither table, or `incarnation` alone, which a first start
   *    leaves that failed between the two) answers the empty state, and no table is made: an observation is valid on
   *    a store that has no schema. With both tables it is one unit of the engine that only reads, whose four reads
@@ -29,10 +31,11 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,WriteView}
   *    a store that is laid out and has no number of its own (`store-identity-invalid`): none is drawn for it. A
   *    call that this storage refuses has made no table and written no row, so every reader finds what it found
   *    before: a store with such a row had both tables before the call, and a store that is partly there is refused
-  *    before anything is made. Tables that are not the engine's are refused by the engine before the unit
-  *    (`store-layout`). What a failed call had made of the tables stays, as the port allows: a table is made only
-  *    where there was no log, and so no row, before the call, and the store counts as laid out only by the
-  *    layout's row.
+  *    before anything is made. Tables that are not the engine's are refused by the engine (`store-layout`), and
+  *    that call has made no table either: where both tables are there the engine's verification makes none, and an
+  *    `incarnation` that stands alone is judged by the question, before `control` is made beside it. What a failed
+  *    call had made of the tables stays, as the port allows: a table is made only where there was no log, and so no
+  *    row, before the call, and the store counts as laid out only by the layout's row.
   *  - '''`initialize`''' is one unit of the engine that may write. It reads the layout's row and the binding by one
   *    statement, then runs `work` inside `root.run`, on the binding as the unit read it; the unit's own write
   *    answers `stored` after `adopt`. When `work` has returned the root is validated once more, and only then is
