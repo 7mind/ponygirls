@@ -156,6 +156,37 @@ access requires a secure browser context and permission. Download original remai
 available for byte-exact downloads, including files outside the text preview limit.
 Source/copy controls remain usable if Markdown rendering fails after loading.
 
+## Markdown forms (editable artifacts)
+
+Normative text: `manure/docs/editable-artifacts.md` §5. A Markdown document that declares a control (an HTML
+control with a `name`, or a task-list item) asks once for the values of its artifact (`GetValues` on
+`<mount>/__manure/current`). When the artifact is open for editing or holds values, the document is a form:
+
+- `renderMarkdown` marks what a document declares: a named `input`, `textarea`, `select` or `button` carries its
+  name as `data-manure-key`, the glyph of a task-list item its number as `data-manure-task` (under a nonce while
+  raw HTML is parsed, so an upload cannot forge either). The sanitizer keeps `text`, `checkbox` and `radio`
+  inputs for a form and removes every input otherwise; `form`, handlers, scripts and styles are removed always.
+- `markdown-form.js` turns task glyphs into checkboxes of the keys `task-1`, `task-2`, …, gives the controls the
+  design system's look, removes the document's `name`s and builds the editing toolbar in the meta line (chip,
+  status, Discard, Save). `form.js` binds controls to a session: a change is unsaved until Save or Ctrl+S; a named
+  button saves at once; leaving with unsaved changes asks first.
+- The rules of the mapping are free of the DOM and tested as such: `fields.js` (kinds, groups, what a control
+  shows, which keys are unsaved), `session.js` (saving, refusals), `status.js` (the words), `values.js` (the
+  content protocol).
+- Closed with values: the controls show the values, disabled. Not a form (not editable, no values): the document
+  renders as before. No answer from the service: the document renders as before under a notice.
+- A README under a directory listing shows its form read only and links to its own viewer page.
+- The exported PDF holds what the controls show (`☑`/`☐`, `◉`/`○`, the text of fields, chosen options, buttons in
+  brackets), each choice with its label on a line of its own.
+
+## The script for an artifact's pages
+
+`src/editable.js` is built as `dist/editable.js` and served by the backend at `<mount>/__manure/editable.js`
+(not under `/__manure/viewer/`), to whoever may read the artifact: `load()`, `save(values, {remove})`,
+`bind(element)` and the automatic binding of the first `[data-manure-bind]` element
+(`manure/docs/editable-artifacts.md` §6). It shares `values.js`, `fields.js`, `session.js`, `form.js` and
+`status.js` with the viewer and has no other dependency.
+
 ## Markdown PDF download
 
 **Download PDF** exports the formatted document from either **Rendered** or **Raw**
@@ -268,6 +299,7 @@ Allowlist exactly these outputs (no directory listing or arbitrary path serving)
 | `styles.css` | `text/css; charset=utf-8` |
 | `asciinema-player.js` | `application/javascript; charset=utf-8` |
 | `asciinema-player.css` | `text/css; charset=utf-8` |
+| `editable.js` | `application/javascript; charset=utf-8`, at `<mount>/__manure/editable.js` |
 
 `viewer.js` is approximately 6.1 MB; allow at least 8 MiB per bundled asset.
 Graphviz and asciinema embed their WASM in the bundled JavaScript; neither
@@ -322,7 +354,8 @@ output or an uploaded file, so uploaded site favicons and raw bytes are unchange
   failed diagrams do not silently fall back to raw source. The original download
   link stays available, regardless of renderer success.
 
-Focused Node tests cover safety contracts and the text-format modules (line model, diff
+Focused Node tests cover safety contracts, the mapping of a document's controls to values and
+the saving session (Blackbox/Atomic), and the text-format modules (line model, diff
 classification, JSON formatting, delimited records, ANSI sequences, grammar resolution;
 Blackbox/Atomic) and the production
 PDF page-operation closure (Whitebox/Atomic regression tests), all Behavioral/Active.

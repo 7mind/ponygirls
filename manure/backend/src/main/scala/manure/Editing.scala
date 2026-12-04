@@ -31,6 +31,9 @@ object EditRules:
   val MaxKeyScalars = 128
   /** Nesting of arrays and objects in one value. A reader's JSON parser meets nothing deeper. */
   val MaxValueDepth = 64
+  /** The keys and values of the changes one page of the history holds, in bytes: a page ends before the edit that
+    * would take it beyond, and holds at least one edit. The history of one artifact is many times this. */
+  val PageBytes = 1048576L
   /** A key: 1 to [[MaxKeyScalars]] Unicode scalars, none a control character. */
   def key(value: String): Unit =
     Require(value.nonEmpty && value.codePointCount(0,value.length) <= MaxKeyScalars && !value.exists(c => c < 32 || c == 127),"bad-envelope")
@@ -58,6 +61,12 @@ object EditRules:
     bytes.length.toLong
   /** What an entry counts against `limits.maxValuesBytes`: the bytes of its key and of its value. */
   def size(entry: ValueEntry): Long = Exact.utf8(entry.key).length.toLong + Exact.utf8(entry.json).length
+  /** The bytes of the keys and values a change names. */
+  def size(change: ValueChange): Long = change.set.map(size).sum + change.remove.map(key => Exact.utf8(key).length.toLong).sum
+  /** The leading edits that are one page: as many as stay within [[PageBytes]], and the first whatever its size. */
+  def page(edits: Vector[Edit]): Vector[Edit] =
+    val sizes = edits.map(edit => size(edit.change)).scanLeft(0L)(_ + _).tail
+    edits.take(math.max(1,sizes.takeWhile(_ <= PageBytes).size))
   /** The checks of a change that need no stored value: it sets or removes something, every key and value is well
     * formed, no key is named twice. More keys than an artifact can have are `too-large`. */
   def validate(change: ValueChange,limits: Limits): Unit =

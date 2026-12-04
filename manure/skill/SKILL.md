@@ -1,6 +1,6 @@
 ---
 name: manure
-description: Store, find and share files and directories on Manure (CLI or MCP). Use before producing a report, plan, mock-up or data bundle to find an earlier one; to publish deliverables; to keep evidence, logs and data too large for Haystack; to hand work to another session; to record terminal demos.
+description: Store, find and share files and directories on Manure (CLI or MCP). Use before producing a report, plan, mock-up or data bundle to find an earlier one; to publish deliverables; to keep evidence, logs and data too large for Haystack; to hand work to another session; to record terminal demos; to publish a form or page that a person fills in and read back what they entered.
 ---
 
 # manure skill
@@ -34,6 +34,8 @@ cannot follow Markdown hyperlinks.
 - Handing work to another session or agent.
 - A result too large for Haystack.
 - Demonstrating a CLI command or a terminal UI workflow with a replayable recording.
+- Needing a decision, a review or answers from a person: publish an editable
+  document and read what they entered ([Editable artifacts](#editable-artifacts-collect-answers)).
 - "upload this file/dir", "share a static site", "publish artifacts"
 - "fetch/download artifact <id>", "unlock external link"
 - "list/inspect/delete artifacts", "rotate external password", "whoami"
@@ -212,6 +214,91 @@ If it doesn't offer playback, the user can download the original and run
 `asciinema play demo.cast` locally with a compatible recorder (3.x for the
 example above).
 
+## Editable artifacts (collect answers)
+
+Upload with `--editable` (MCP `upload_artifact` with `editable: true`). The
+files never change; what readers enter is stored beside the artifact as
+**values** (key → JSON value) with every edit kept. Read them with
+`manure values <id>` (MCP `get_values`).
+
+Who can fill it in: whoever can read it. `public`: anyone with the link.
+`external`: whoever has the password. `internal`: signed-in users. Everything
+entered is as readable as the artifact, so do not ask for secrets in a public
+form. Close it when you have the answers: `manure editable <id> off` (the
+values stay readable).
+
+**Markdown** (`.md`): write HTML controls with a `name`, and task lists.
+
+```markdown
+## When
+
+<label><input type="radio" name="window" value="tonight"> Tonight</label>
+<label><input type="radio" name="window" value="weekend" checked> Saturday</label>
+
+- [x] Rebuild the lexical index
+- [ ] Rebuild the embedding index
+
+Reviewer: <input type="text" name="reviewer" placeholder="your name">
+
+<textarea name="notes" rows="4"></textarea>
+
+<button name="decision" value="approve">Approve</button>
+<button name="decision" value="reject">Send back</button>
+```
+
+- Keys and values: text input and textarea → string; `<select>` → the chosen
+  value (`multiple` → array); radios of one name → the chosen `value`;
+  checkbox → `true`/`false` (checkboxes of one name with `value`s → array);
+  `<button name value>` → its `value`; task items → `task-1`, `task-2`, … in
+  document order → `true`/`false`.
+- Only `text`, `checkbox` and `radio` inputs exist in Markdown; `<form>`,
+  scripts, styles and other input types are removed. Put each radio or
+  checkbox inside its `<label>`; a blank line separates HTML from Markdown.
+- The reader's changes are saved when they press **Save** (or Ctrl+S), all
+  together as one edit; a `<button name=… value=…>` saves at once with its own
+  value, so give the form such a button when you need to know that the reader
+  is done.
+- **A key exists only after the reader changed that control.** `checked`,
+  `selected`, `value="…"` and `[x]` are what is shown first, not stored
+  values: a missing key means "left as you declared it".
+
+**HTML** (`.html` or a directory with `index.html`): the page brings its own
+design and loads Manure's script by a relative address
+(`../__manure/editable.js` from a page one directory down).
+
+```html
+<body data-manure-bind>
+  <input type="text" name="reviewer">
+  <label><input type="checkbox" name="approved"> Approved</label>
+  <button data-manure-save>Save</button> <span data-manure-status></span>
+  <script type="module" src="__manure/editable.js"></script>
+</body>
+```
+
+Named controls under `data-manure-bind` follow the rules above (other input
+types such as `number` or `date` are not bound). For anything else, save JSON
+from the page's code:
+
+```html
+<script type="module">
+  import { load, save } from './__manure/editable.js';
+  const { values, revision, editable } = await load();
+  await save({ board: { columns: ['todo', 'done'] } });   // one edit
+</script>
+```
+
+**Reading**: `manure values <id> --json` returns `editable`, `revision` (the
+number of edits so far), `updated_at` and `values`. To wait for an answer,
+remember the revision and read again later; a named button's key (`decision`)
+tells you the reader finished. `manure edits <id>` lists every edit with its
+time and author (a signed-in user, or nobody for public and external links).
+`manure set-values <id> key=<json> … [--text key=text] [--remove key]` writes
+from your side. Limits: 256 keys, 64 KiB per value, 1 MiB of values, 20,000
+edits or 16 MiB of history per artifact, after which edits are refused.
+
+Two people editing the same input: the later save holds, the earlier one is in
+the history. Different inputs do not disturb each other.
+
 ## Visibility / access
 
 - `--access internal|external|public` is required on `upload` (and
@@ -261,10 +348,14 @@ manure whoami [--json]
 manure list [--limit N] [--cursor C] [--include-expired] [--visibility V] [--state S] [--json]
 manure search 'QUERY' [--limit N] [--cursor C] [--json]
 manure info <artifact-id> [--json]
-manure upload <path> --access internal|external|public [--name N] [--tag T ...] [--hostname H] [--project-path P] [--expires-in 7d] [--resume ID] [--fresh] [--json]
+manure upload <path> --access internal|external|public [--name N] [--tag T ...] [--hostname H] [--project-path P] [--expires-in 7d] [--resume ID] [--fresh] [--editable] [--json]
 manure fetch <artifact-id-or-content-url> <dest-dir> [--password P] [--password-file F] [--json]
 manure delete <artifact-id> [--json]
 manure rotate-password <artifact-id> [--json]
+manure values <artifact-id> [--json]
+manure edits <artifact-id> [--limit N] [--before REVISION] [--json]
+manure set-values <artifact-id> [KEY=JSON ...] [--text KEY=TEXT ...] [--remove KEY ...] [--json]
+manure editable <artifact-id> on|off [--json]
 manure --cache-dir <dir> <subcommand>...
 manure <subcommand>... --color auto|always|never
 ```
@@ -318,9 +409,14 @@ Generated external passwords appear on stdout in either format: do not log them.
   → `ping` / `tools/list` / `tools/call`.
 - Tools: `whoami`, `list_artifacts`, `search`, `get_artifact`, `get_manifest`,
   `upload_artifact`, `fetch_artifact`, `delete_artifact`,
-  `rotate_external_password`. Read tools are read-only+idempotent;
-  upload/fetch/delete/rotate are open-world. Auth comes from process env
+  `rotate_external_password`, `get_values`, `set_values`, `set_editable`.
+  Read tools are read-only+idempotent; upload/fetch/delete/rotate and the two
+  value writers are open-world. Auth comes from process env
   with the same precedence/ambiguity rules as the CLI.
+- `get_values {artifact_id, edits?}` returns `values` (key → JSON value),
+  `revision`, `updated_at`, `editable`, and with `edits: N` the latest N edits.
+  `set_values {artifact_id, set?, remove?}` writes one edit; `set_editable
+  {artifact_id, editable}` opens or closes.
 
 ### Search expressions
 

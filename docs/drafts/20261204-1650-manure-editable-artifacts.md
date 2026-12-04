@@ -1,7 +1,25 @@
 # Manure: editable artifacts
 
-Status: proposal, 2026-12-04. Nothing is implemented. Two decisions are the owner's (section 2);
-the rest is the assistant's choice, stated so that it can be struck.
+Status: implemented on 2026-12-04 on branch `agent/manure-editable-artifacts`, both parts of section 10.
+Owner's decision (Q410, verbatim): "A: a Save action; the viewer as in variant A of the mockup". The
+normative text is now `manure/docs/editable-artifacts.md`; this draft stays as the proposal it was, with
+its rationale. What was built differs from it in these points:
+
+- The flag can be set before publishing: the owner of an upload opens it (`SetEditable`), and
+  `upload --editable` does so before the first chunk, so that no interrupted command leaves a published
+  artifact that is closed. Section 6 said "after publishing".
+- An edit that leaves every value as it is adds no revision, so a repeated request changes nothing.
+- A page of the history is bounded by bytes as well (1 MiB of keys and values), not only by `limit`.
+- A README under a directory listing shows its form read only and links to the document's own page: the
+  editing toolbar is that page's.
+- In an HTML page, named controls that are not bound (other input types, a second control of a name)
+  are marked `data-manure-unbound` and named in a console warning.
+- In the viewer's toolbar the file's facts stand where the product's other toolbars have them (the
+  size and upload time in the middle, the section and line counts at the end), not as one sentence as
+  the mockup drew them.
+
+The assistant's own choices listed in Q410 (the words, who may write, the limits, the Markdown syntax,
+what is not in this version) were built as listed; the owner's answer chose the variant and struck none.
 
 Request (owner, verbatim): "editable artifacts. […] assume that we have some new HTML/MD artifact
 type - with an "editable" flag. Let's start with HTML first: assume that the user might fill some
