@@ -855,6 +855,50 @@ FOR EACH ROW WHEN (
     }
   }}}
 
+  // The rows that the way back judges, copies and deletes are those of the table that its third lock holds: its view
+  // of the rows is made inside the transaction that changes, after the locks. A view keeps the table it was made on,
+  // whatever name that table has later: made before the locks, it would read the earlier table where another
+  // transaction renamed the library's table and put a second one under its name while the script waited, and the lock
+  // and the DELETE, which go by the name, would be on the second: its tokens would be deleted and never copied, under
+  // a plan that the earlier table's tokens still match. Shown by that replacement behind the lock (the barrier of the
+  // cases above), twice: under the apply with the plan of the earlier table, then under the dry run.
+  test("down-035 judges, copies and deletes the rows of the table that its third lock holds: where the library's table is renamed and a table of other tokens is put under its name while the apply or the dry run waits for its lock, the script counts the tokens of the table under the name; the apply with the earlier plan is refused (DOWN035.result|refused-unconfirmed, exit 3) and no table loses a row; with a plan made then, the apply copies back the tokens of the table under the name and empties that table alone") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    assert(mint(auth,session(auth,"a"),"of the first table").secret.nonEmpty)
+    val database=OwnedDatabase.name(config)
+    def apply(preflight: List[String])=List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN035.plan"))
+    def names(c: Connection,table: String): List[String] = Sql.rows(c,s"SELECT name FROM $table ORDER BY 1")(_.getString(1))
+    /** The maintenance: the table under the library's name renamed to `kept`, and a table of the same form under the
+      * name, with `tokens`. */
+    def replace(kept: String,tokens: List[String])(c: Connection): Unit = {
+      exec(c,s"ALTER TABLE ponygirls_account_tokens RENAME TO $kept",s"CREATE TABLE ponygirls_account_tokens(LIKE $kept INCLUDING ALL)")
+      tokens.foreach(name => Sql.exec(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,'a',?,?,now(),'{Read}')",UUID.randomUUID().toString,Wire.hash(Wire.secret()),name))
+    }
+    /** What is under the name ch_tokens, the ledger row, and the tokens of each table by its name. */
+    def state(tables: String*)=db.transaction(c => (under(c),ledger(c),tables.toList.map(names(c,_))))
+    val (preflightExit,preflight)=down(config)
+    assertEquals((preflightExit,preflight.last,printed(preflight)("DOWN035.tokens.held"),state("ponygirls_account_tokens")),(0,"DOWN035.result|preflight-complete","1",((Some("v"),Some(view)),true,List(List("of the first table")))),preflight.mkString("\n"))
+    // The apply with the plan of the first table, the table replaced behind its lock: another plan now, nothing changed.
+    val second=List("of the second table, one","of the second table, two")
+    val refusedApply=behindItsLock(config,db,apply(preflight))(replace("shared_tokens_first",second))
+    val refusedLines=refusedApply.out.linesIterator.toList
+    assertEquals((refusedApply.exit,refusedLines.last,printed(refusedLines)("DOWN035.tokens.held"),state("ponygirls_account_tokens","shared_tokens_first")),
+      (3,"DOWN035.result|refused-unconfirmed","2",((Some("v"),Some(view)),true,List(second,List("of the first table")))),refusedLines.mkString("\n"))
+    // The dry run, the table replaced once more behind its lock: it counts the third table's token, nothing changed.
+    val third=List("of the third table")
+    val dryRun=behindItsLock(config,db,List("mode"->"dry-run"))(replace("shared_tokens_second",third))
+    val dryRunLines=dryRun.out.linesIterator.toList
+    val replaced=((Some("v"),Some(view)),true,List(third,second,List("of the first table")))
+    assertEquals((dryRun.exit,dryRunLines.last,printed(dryRunLines)("DOWN035.tokens.held"),printed(dryRunLines)("DOWN035.tokens.copied_back"),state("ponygirls_account_tokens","shared_tokens_second","shared_tokens_first")),
+      (0,"DOWN035.result|dry-run-complete","1","1",replaced),dryRunLines.mkString("\n"))
+    // A plan made now is of the table under the name: the apply copies its token back and empties it alone.
+    val copied=applied(script,"DOWN035",config)
+    assertEquals((copied("DOWN035.tokens.held"),copied("DOWN035.tokens.copied_back")),("1","1"))
+    assertEquals(db.transaction(c => (kindUnder(c),ledger(c),Sql.rows(c,"SELECT info->>'name' FROM ch_tokens ORDER BY 1")(_.getString(1)),List("ponygirls_account_tokens","shared_tokens_second","shared_tokens_first").map(names(c,_)))),
+      (Some("r"),false,third,List(Nil,second,List("of the first table"))))
+  }}}
+
   // The transaction that changes is at READ COMMITTED whatever isolation level its caller's session has by default: the
   // script states the level. Its first lock statement stands in a block, and a block takes a snapshot where LOCK TABLE
   // alone takes none: at REPEATABLE READ or SERIALIZABLE that would be the transaction's one snapshot, taken before
