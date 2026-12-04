@@ -1,13 +1,15 @@
 import type { ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { CURSOR_MARKER, Editor, matchesKey, Key, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Focusable, type TuiMouseEvent } from '@earendil-works/pi-tui';
-import { BORDER_ORDER, CustomViewToggle, HINT, KEY, borderBadge, borderBadgeCompact, fit, fitRight, frameRule, frameTitle, keyHints, PanelLayout, type BorderBadge, type FrameTitle, type KeyHint, type PanelParts, type UiTheme } from '@ponygirls/pi-ui';
+import { BORDER_ORDER, CustomViewToggle, HINT, KEY, borderBadge, borderBadgeCompact, cutText, fit, fitRight, formatAgo, formatCount, frameRule, frameTitle, keyHints, PanelLayout, type BorderBadge, type Fact, type FactsState, type FrameTitle, type KeyHint, type PanelParts, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
 import type { Checkpoint } from './report.ts';
 import { checkpoints as collectCheckpoints, REPORT_TYPE } from './report.ts';
 import { checkpointBlocks, currentBlocks, currentSummary, reportContent, historyContent, terminalText } from './presentation.ts';
 import { EMPTY_SET, type CurrentSet } from './current.ts';
 import { commentNodes, commentText, sameNode, type CommentDraft, type CommentNode, type SavedComment, type ShownComment } from './comments.ts';
+import { policyText } from './policy.ts';
+import type { EffectivePreferences } from './preferences.ts';
 
-const BADGE_GLYPH = '🐦';
+export const BADGE_GLYPH = '🐦';
 export const REPORTS_SHORTCUT = { key: 'ctrl+alt+c', label: '⌃⌥C' } as const;
 const PI_CHROME = 2;
 const NODE_GUTTER = 2;
@@ -114,6 +116,69 @@ const CURRENT_TITLE = 'Current set';
 /** What the comment keys say on the row of the current set: comments belong to the saved report they were made on. */
 const COMMENTS_ON_CHECKPOINTS = 'Comments are made on a saved checkpoint: select one in the list.';
 const activeObjectives = (set: CurrentSet): number => set.objectives.filter(item => item.status === 'active').length;
+
+interface RecordCounts { readonly objectives: number; readonly rules: number }
+/**
+ * What the badge counts, with the rules beside the objectives: the active entries of the current set; for a branch
+ * without one, the entries of the last valid report; null before the first one.
+ */
+function recordCounts(reports: readonly Checkpoint[], current: CurrentSet): RecordCounts | null {
+  if (current.events > 0) return { objectives: activeObjectives(current), rules: current.rules.filter(item => item.status === 'active').length };
+  const valid = reports.findLast(value => value.report !== null);
+  if (valid === undefined || valid.report === null) return null;
+  return { objectives: valid.report.objectives.length, rules: valid.report.rules === null ? 0 : valid.report.rules.length };
+}
+/** The last checkpoint when it has no valid report: what the badge warns about beside a fault. */
+function invalidLatest(reports: readonly Checkpoint[]): Checkpoint | null {
+  const latest = reports.at(-1);
+  return latest !== undefined && latest.report === null ? latest : null;
+}
+
+/** What the /pony overview reports: the state behind the badge, and what the last refresh read beside it. */
+export interface CuckooOverviewStatus {
+  readonly reports: readonly Checkpoint[];
+  readonly current: CurrentSet;
+  readonly enabled: boolean;
+  readonly fault: string | null;
+  /** Where the switch comes from and when a checkpoint is due; null when the settings could not be read, and the fault says why. */
+  readonly settings: Pick<EffectivePreferences, 'enabledSource' | 'policy'> | null;
+  /** The timestamp of the last checkpoint saved on the branch; null when it has none. */
+  readonly lastCheckpointAt: string | null;
+}
+/** Longest text of a fault or of a reason in a fact of the overview; the rest is cut. */
+const OVERVIEW_TEXT_LIMIT = 80;
+const counted = (count: number, noun: string): string => `${formatCount(count)} ${noun}${count === 1 ? '' : 's'}`;
+/** The age of a saved entry; a timestamp that is no date is shown as it is, like the panes do. */
+function ageText(timestamp: string, nowMs: number): string {
+  const instant = Date.parse(timestamp);
+  return Number.isFinite(instant) ? formatAgo(instant, nowMs) : timestamp;
+}
+const NO_REPORTS: Fact = { label: 'Record', value: [{ text: 'no reports on this branch yet' }, { text: '/cuckoo inquire now requests a checkpoint' }] };
+function recordFact(counts: RecordCounts): Fact {
+  const value = [...(counts.objectives === 0 ? [] : [{ text: counted(counts.objectives, 'objective') }]), ...(counts.rules === 0 ? [] : [{ text: counted(counts.rules, 'rule') }])];
+  return { label: 'Record', value: value.length === 0 ? [{ text: 'no active objectives or rules' }] : value };
+}
+
+/** The row and the widget of the /pony overview: the badge's classification, the settings behind it and the record. */
+export function cuckooOverview(status: CuckooOverviewStatus, nowMs: number): PonySummary {
+  const { reports, current, enabled, fault, settings, lastCheckpointAt } = status;
+  const counts = recordCounts(reports, current);
+  const invalid = invalidLatest(reports);
+  const switched = enabled ? 'on' : 'off';
+  const state: FactsState = fault !== null ? { text: 'attention · inquiries stopped', state: 'attention' }
+    : invalid !== null ? { text: 'attention · last checkpoint invalid', state: 'attention' }
+    : { text: counts === null ? switched : `${switched} · ${counts.objectives === 0 ? 'no objectives' : counted(counts.objectives, 'objective')}`, state: enabled ? 'ok' : 'settled' };
+  const facts: Fact[] = [];
+  if (fault !== null) facts.push({ label: 'Error', value: [{ text: cutText(fault, OVERVIEW_TEXT_LIMIT), state: 'error' }] });
+  if (settings !== null) facts.push({ label: 'Checkpoints', value: [
+    { text: `${switched} (${settings.enabledSource})`, state: enabled ? 'ok' : 'settled' }, { text: policyText(settings.policy) },
+    ...(lastCheckpointAt === null ? [] : [{ text: `last ${ageText(lastCheckpointAt, nowMs)}` }])] });
+  if (invalid !== null && invalid.error !== null) facts.push({ label: 'Invalid report', value: [{ text: cutText(invalid.error, OVERVIEW_TEXT_LIMIT), state: 'attention' }] });
+  if (counts !== null) facts.push(recordFact(counts));
+  // Under a fault an empty list may be one that could not be read.
+  else if (reports.length === 0 && fault === null) facts.push(NO_REPORTS);
+  return { state, facts: [facts] };
+}
 
 export class CuckooView {
   private readonly pane = new CustomViewToggle();
@@ -805,12 +870,9 @@ export class CuckooView {
     if (!this.active) return;
     const showBadge = enabled || reports.length > 0 || current.events > 0 || fault !== null;
     if (!showBadge && !repaint) { ctx.ui.setWidget('cuckoo', undefined); return; }
-    const latest = reports.at(-1);
-    const valid = reports.findLast(value => value.report !== null);
-    // The active objectives of the current set; for a branch without one, the objective count of the last valid report;
-    // nothing before the first one.
-    const count = current.events > 0 ? String(activeObjectives(current)) : valid === undefined || valid.report === null ? '' : String(valid.report.objectives.length);
-    const warning = fault !== null || (latest !== undefined && latest.report === null);
+    const counts = recordCounts(reports, current);
+    const count = counts === null ? '' : String(counts.objectives);
+    const warning = fault !== null || invalidLatest(reports) !== null;
     const compact = `${count}${warning ? '!' : ''}`;
     const badge: BorderBadge = {
       glyph: BADGE_GLYPH,
@@ -835,6 +897,11 @@ export class CuckooView {
       };
     }, { placement: 'borderBottomLeft', order: BORDER_ORDER.cuckoo });
     if (!showBadge) ctx.ui.setWidget('cuckoo', undefined);
+  }
+
+  /** The state behind the badge, as `publish` last received it. */
+  published(): Pick<CuckooOverviewStatus, 'reports' | 'current' | 'enabled' | 'fault'> {
+    return { reports: this.lastReports, current: this.lastCurrent, enabled: this.lastEnabled, fault: this.lastFault };
   }
 
   dispose(ctx: ExtensionContext): void { this.active = false; this.pane.dispose(); ctx.ui.setWidget('cuckoo', undefined); }

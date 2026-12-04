@@ -12,7 +12,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { defineTool, keyText, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { BORDER_ORDER, borderBadge, borderBadgeCompact, CustomViewToggle } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, borderBadge, borderBadgeCompact, CustomViewToggle, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
 
 import {
   blockRecord,
@@ -46,7 +46,7 @@ import {
   type SidecarEnvelope,
 } from "./src/store.ts";
 import { handleCreateGoal, handleGetGoal, handleUpdateGoal } from "./src/tools.ts";
-import { GOAL_STATUS_KEY, goalBadge } from "./src/status.ts";
+import { GOAL_GLYPH, GOAL_STATUS_KEY, goalBadge, goalOverview, UNSAVED_SESSION_OVERVIEW } from "./src/status.ts";
 import { renderGoalCall, renderGoalResult } from "./src/tool-lines.ts";
 import {
   BannerLine,
@@ -1000,6 +1000,18 @@ export default function (pi: ExtensionAPI): void {
         return;
       }
       await runGoalCommand(parsed.value, ctx);
+    },
+  });
+
+  // The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "goal", title: "Goal", glyph: GOAL_GLYPH, order: PONY_ORDER.goal,
+    actions: [{ key: PONY_ENTER, label: "goal", command: COMMAND_GOAL }],
+    summary: (ctx) => {
+      const binding = bindingFor(ctx);
+      if (binding) return goalOverview(paneSnapshot(binding.store));
+      if (ctx.sessionManager.getSessionFile()) throw new Error("Goal is not initialized for this session");
+      return UNSAVED_SESSION_OVERVIEW;
     },
   });
 

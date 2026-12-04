@@ -18,8 +18,8 @@ import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { BORDER_ORDER, borderBadge, CustomViewToggle, homeRelative } from "@ponygirls/pi-ui";
-import { blabberBadge, blabberBadgeCompact, type BadgeInput } from "./src/badge.ts";
+import { BORDER_ORDER, borderBadge, CustomViewToggle, homeRelative, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
+import { blabberBadge, blabberBadgeCompact, blabberOverview, type BadgeInput, type OverviewInput } from "./src/badge.ts";
 import { BlabberFailure, CLIENT_CODE, requireCoherentAttach, requireSupportedVersion, sessionKeyFor, type BlabberClient } from "./src/client.ts";
 import { COMMAND_DESCRIPTION, COMMAND_NAME, completeBlabberArguments, defaultNick, parseCommand, type Command } from "./src/commands.ts";
 import { drawMarker, frame, safeHandle, sanitizeNotice } from "./src/framing.ts";
@@ -44,7 +44,7 @@ import { ACCEPT_TEXT, failureText, statusText, WAKE_TEXT } from "./src/status.ts
 import { PRODUCTION_TIMING, systemScheduler, type Scheduler, type Timing } from "./src/timing.ts";
 import { offeredModes, SearchMemory, type ToolSearchMode } from "./src/search.ts";
 import { parseSearchMark, runTool, SEARCH_DROPPED, SEARCH_WITHHELD, toolParametersFor, type SearchMark, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_UNAVAILABLE, toolError } from "./src/tool.ts";
-import { parseBatchView, renderBatch, shownMessage, toolRenderers, type BatchView, type Held } from "./src/transcript.ts";
+import { GLYPH, parseBatchView, renderBatch, shownMessage, toolRenderers, type BatchView, type Held } from "./src/transcript.ts";
 
 const UNSUPPORTED_SDK = "UNSUPPORTED_SDK: Blabber needs the Pi of this flake, whose retained-ingress patch provides pi.enqueueMessage; this Pi cannot deliver messages between turns.";
 const STALE_CONTEXT = "This extension ctx is stale";
@@ -1416,6 +1416,27 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         return;
       }
       await execute(s, ctx, command);
+    },
+  });
+
+  /** What the /pony overview is told: what the badge shows, or why there is none, and why polling stopped. */
+  const overviewInput = (s: Session): OverviewInput => {
+    const badge = badgeInput(s);
+    // No badge: an enabled session has no connection settings, any other is in no room.
+    if (badge === null) return s.state.enabled && s.state.room !== null ? { kind: "unconfigured" } : { kind: "off" };
+    const link = paneLink(s);
+    return { kind: "room", badge, stopped: link.kind === "stopped" ? failureText(link.failure) : null };
+  };
+
+  // The /pony overview, when it is loaded, lists this entry; the command is the one registered above. The summary
+  // reads this runtime's state and nothing else: a session in no room stays without a request and without a timer.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "blabber", title: "Blabber", glyph: GLYPH, order: PONY_ORDER.blabber,
+    actions: [{ key: PONY_ENTER, label: "status", command: COMMAND_NAME }],
+    summary: (ctx) => {
+      const s = current(ctx);
+      if (s === null) throw new Error("Blabber is not initialized for this session; /reload and try again");
+      return blabberOverview(overviewInput(s));
     },
   });
 }

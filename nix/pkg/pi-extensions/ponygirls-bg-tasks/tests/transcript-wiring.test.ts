@@ -5,6 +5,7 @@ import { visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { COMPLETION_CUSTOM_TYPE, STATUS_CUSTOM_TYPE } from "../src/protocol.ts";
 import { expandedCall } from "../src/transcript.ts";
 import { renderCompletion } from "../src/ui.ts";
+import { eventBus } from "./fixtures.ts";
 
 type MessageRenderer = (message: { content: unknown; details: unknown }, options: { expanded: boolean; outputPad: number }, theme: unknown) => Component | undefined;
 interface RenderContext { args: unknown; expanded: boolean; isPartial: boolean; isError: boolean }
@@ -25,6 +26,7 @@ async function load(): Promise<{ renderers: Map<string, MessageRenderer>; tool: 
     registerMessageRenderer: (type: string, renderer: MessageRenderer) => { renderers.set(type, renderer); },
     on: () => {},
     sendMessage: () => {},
+    events: eventBus(),
   };
   const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
   mod.default(pi);

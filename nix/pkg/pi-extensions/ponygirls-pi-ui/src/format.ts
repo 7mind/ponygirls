@@ -85,6 +85,17 @@ export function homeRelative(path: string, home: string): string {
   return path.startsWith(`${root}/`) ? `~${path.slice(root.length)}` : path;
 }
 
+const ELLIPSIS = "…";
+
+/**
+ * Text of at most `limit` characters: a longer one is cut and ends in `…`. For text of unknown length shown
+ * in one fact or cell. Characters are code points, so a surrogate pair is never split.
+ */
+export function cutText(text: string, limit: number): string {
+  const characters = Array.from(text);
+  return characters.length > limit ? `${characters.slice(0, limit - 1).join("")}${ELLIPSIS}` : text;
+}
+
 const SHORT_ID_LENGTH = 8;
 
 /** The first eight characters of a long identifier, marked `…` when shortened. */

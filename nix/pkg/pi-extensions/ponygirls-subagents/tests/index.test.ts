@@ -9,11 +9,11 @@ import { spawnSync } from "node:child_process";
 import { Type, type TSchema } from "typebox";
 import { childToolSpec } from "../src/tools.ts";
 import { HISTORY_CHANNEL, type HistoryFeed } from "../src/history.ts";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { BORDER_ORDER } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 import { Supervisor } from "../src/supervisor.ts";
 import { GateController } from "../src/gate.ts";
 import { DEFAULT_LIMITS } from "../src/scheduler.ts";
@@ -165,6 +165,57 @@ test("the border badge shows for at least one agent, is styled by the theme at e
     rmSync(agentDir, { recursive: true, force: true });
   }
   assert.equal(published.at(-1)!.factory, undefined, "shutdown clears the badge");
+});
+
+test("the /pony overview is offered one entry: the session's agents as the badge classifies them, and the pane by this extension's command", async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), "subagents-pony-"));
+  const { tools, commands, handlers, ctx, events } = await loadExtension(agentDir);
+  const entries = collectPonyEntries<unknown>(events);
+  try {
+    assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
+      id: "agents", title: "Agents", glyph: "👥", order: PONY_ORDER.agents, actions: [{ key: PONY_ENTER, label: "agents", command: "agents" }],
+    }]);
+    const entry = entries[0]!;
+    for (const action of entry.actions) assert.ok(commands.has(action.command.split(" ")[0]!), `${action.command} is a registered command`);
+
+    // A session that is not bound cannot report, and reading its summary makes neither a store nor a supervisor.
+    assert.throws(() => entry.summary(ctx), { message: "Subagents are unavailable for this session" });
+    assert.equal(existsSync(join(agentDir, "subagents")), false);
+
+    await handlers.get("session_start")!({}, ctx);
+    assert.deepEqual(entry.summary(ctx), { state: { text: "none this session", state: "settled" }, facts: [[
+      { label: "State", value: [{ text: "none this session", state: "settled" }, { text: "the model starts them with spawn_agent" }] },
+    ]] });
+
+    // The fixture model is unavailable: the child ends failed.
+    await tools.get("spawn_agent")!("pony-child", { task_name: "pony-child", message: "unused", profile: "reader", isolation: "none" }, undefined, undefined, ctx);
+    const deadline = Date.now() + 10_000;
+    while (entry.summary(ctx).state.text !== "1 settled" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(entry.summary(ctx), { state: { text: "1 settled", state: "settled" }, facts: [[{ label: "Settled", value: [{ text: "1 failed", state: "error" }] }]] });
+  } finally {
+    await handlers.get("session_shutdown")!({}, ctx);
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+  assert.throws(() => entries[0]!.summary(ctx), { message: "Subagents are unavailable for this session" }, "a session that was shut down is not bound");
+});
+
+test("the /pony overview's entry reports a store that can no longer be written", async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), "subagents-pony-store-"));
+  const { tools, handlers, ctx, events } = await loadExtension(agentDir);
+  const journal = join(agentDir, "subagents", "sess-1", "journal.log");
+  try {
+    await handlers.get("session_start")!({}, ctx);
+    renameSync(journal, `${journal}.kept`);
+    symlinkSync("/dev/full", journal);
+    const refused = await tools.get("spawn_agent")!("pony-refused", { task_name: "pony-refused", message: "unused", profile: "reader", isolation: "none" }, undefined, undefined, ctx);
+    assert.match(refused.content[0]!.text, /STORE_FAILED.*ENOSPC/);
+    assert.deepEqual(collectPonyEntries<unknown>(events)[0]!.summary(ctx), { state: { text: "storage failed", state: "error" }, facts: [[
+      { label: "Error", value: [{ text: "journal unavailable after a failed durability barrier: ENOSPC: no space left on…", state: "error" }] },
+    ]] });
+  } finally {
+    await handlers.get("session_shutdown")!({}, ctx);
+    rmSync(agentDir, { recursive: true, force: true });
+  }
 });
 
 test("the open-agent cap written in the spawn_agent and close_agent descriptions is the scheduler's default", async () => {

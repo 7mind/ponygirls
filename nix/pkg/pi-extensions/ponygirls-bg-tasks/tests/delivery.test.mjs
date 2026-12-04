@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { collectPonyEntries } from "@ponygirls/pi-ui";
 import { contextLabels, createRuntime, customEntries, deferred, recordingUi, scriptedModel, sdk, tempDir, text, waitFor } from "./harness.mjs";
 import { supervisorPid } from "./processes.ts";
 
@@ -598,5 +599,33 @@ test("a session without a file shows one status notice, starts no model turn, an
   await f.rt.session.waitForIdle();
   assert.equal(customEntries(f.rt.session, STATUS_TYPE).length, 1, "a reload does not repeat the notice");
   assert.equal(f.model.requests.length, 1);
+  assert.deepEqual(f.rt.errors, []);
+});
+
+test("an overview extension loaded beside it collects the entry; its action is a command of the session", async (t) => {
+  const seen = [];
+  const overview = (pi) => {
+    pi.registerCommand("overview", { description: "Collect the entries", handler: async (_args, ctx) => {
+      const commands = new Set(pi.getCommands().filter((command) => command.source === "extension").map((command) => command.name));
+      for (const entry of collectPonyEntries(pi.events)) {
+        seen.push({ id: entry.id, unregistered: entry.actions.filter((action) => !commands.has(action.command.split(" ")[0])), summary: entry.summary(ctx) });
+      }
+    } });
+  };
+  const f = await setup(t, (r) => (r.index === 1 ? reply(spawnCall("s", "sleep 30", false, "sleepy")) : text("ok")), { extensionFactories: [overview] });
+  await f.rt.session.prompt("/overview");
+  assert.deepEqual(f.rt.errors, []);
+  assert.deepEqual(seen.map(({ id, unregistered }) => ({ id, unregistered })), [{ id: "tasks", unregistered: [] }]);
+  assert.deepEqual(seen[0].summary, { state: { text: "no tasks", state: "settled" }, facts: [[{ label: "State", value: [{ text: "no tasks" }, { text: "the model starts them with bg_task" }] }]] });
+  await f.rt.session.prompt("go");
+  // The list the badge is published from is refreshed after the supervisor reports the new task.
+  const running = await waitFor(async () => {
+    seen.length = 0;
+    await f.rt.session.prompt("/overview");
+    return seen[0].summary.state.state === "running" && seen[0].summary;
+  }, { message: "the running task in the overview" });
+  assert.deepEqual(running.state, { text: "1 running", state: "running" });
+  assert.deepEqual(running.facts.map((group) => group.map((fact) => fact.label)), [["Running"]]);
+  assert.match(running.facts[0][0].value[0].text, /^sleepy \d+s$/);
   assert.deepEqual(f.rt.errors, []);
 });

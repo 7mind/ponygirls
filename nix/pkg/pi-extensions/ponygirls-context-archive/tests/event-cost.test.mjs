@@ -3,7 +3,7 @@ import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { registerContextArchive } from "../index.ts";
 import { RECALL_TOOL } from "../src/archive.ts";
-import { apply, LARGE_PAYLOAD_CHARS, manifests, MemoryPreferences, recentTurns, toolGroup } from "./fixtures.mjs";
+import { apply, eventBus, LARGE_PAYLOAD_CHARS, manifests, MemoryPreferences, recentTurns, toolGroup } from "./fixtures.mjs";
 import { hashesDuring, hashesIn } from "./work-count.mjs";
 
 /** One extension instance on a session manager, as pi binds it; context usage is far above the high watermark. */
@@ -13,7 +13,7 @@ function instance(manager) {
   const pi = {
     on: (name, handler) => handlers.set(name, handler), registerCommand: (name, command) => commands.set(name, command),
     appendEntry: (type, data) => manager.appendCustomEntry(type, data),
-    registerTool: (tool) => tools.set(tool.name, tool), getActiveTools: () => active, setActiveTools: (names) => { active = names; },
+    registerTool: (tool) => tools.set(tool.name, tool), getActiveTools: () => active, setActiveTools: (names) => { active = names; }, events: eventBus(),
   };
   const ctx = { cwd: "/fixture", isProjectTrusted: () => false, hasUI: false, sessionManager: manager, mode: "rpc", model: { contextWindow: 80000 }, signal: undefined,
     getContextUsage: () => ({ tokens: 79000, contextWindow: 80000 }), abort() {}, ui: { notify() {}, setWidget() {} } };

@@ -15,7 +15,7 @@ import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { BORDER_ORDER, PLAIN_THEME } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, PLAIN_THEME, PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 import { registerBlabber } from "../index.ts";
 import { BlabberFailure } from "../src/client.ts";
 import { MARKER_ALPHABET } from "../src/framing.ts";
@@ -51,6 +51,15 @@ const ALICE_AGENT = { username: "alice", hostname: "peer-host", harness: "pi", s
 
 function reported(agent) {
   return [agent.username, agent.hostname, agent.harness, agent.sessionId, agent.model, agent.effort];
+}
+
+/** Pi's event bus between extensions, for a hand-made `pi`: every listener of a channel hears what is emitted on it. */
+function eventBus() {
+  const listeners = new Map();
+  return {
+    on: (channel, handler) => { listeners.set(channel, [...(listeners.get(channel) ?? []), handler]); return () => {}; },
+    emit: (channel, data) => { for (const handler of listeners.get(channel) ?? []) handler(data); },
+  };
 }
 
 /**
@@ -156,6 +165,7 @@ function fixture(options = {}) {
     },
     registerCommand: (name, value) => commands.set(name, value),
     registerMessageRenderer: (customType, renderer) => renderers.set(customType, renderer),
+    events: eventBus(),
   };
   if (options.stockSdk !== true) {
     pi.enqueueMessage = (message, deliveryOptions) => {
@@ -263,7 +273,7 @@ function fixture(options = {}) {
   const emit = (name, event) => handlers.get(name)({ type: name, ...event }, ctx);
   const ofType = (customType) => accepted.filter((item) => item.message.customType === customType);
   const f = {
-    scheduler, service, serviceAt, entries, notifications, connections, env, host, ctx, handlers, woke, renderers, widgetCalls, customs,
+    scheduler, service, serviceAt, entries, notifications, connections, env, host, pi, ctx, handlers, commands, woke, renderers, widgetCalls, customs,
     /** The open pane as it reads at `width` columns, without the kit's resets and trailing blanks. */
     pane: (width = 100) => customs.at(-1).component.render(width).map((line) => stripTerminalSequences(line).trimEnd()),
     /** A key in the open pane. */
@@ -2420,6 +2430,87 @@ test("the badge of a resumed session is published at start, says stopped when it
   f.host.defaults = JSON.stringify({ version: 1, endpoint: "https://blabber-prod.example", tokenFile: "/run/secrets/blabber-token", allowInsecureHttp: false });
   await f.start("resume");
   assert.deepEqual(mountBadge(f).draw(), [" 💬 deploy-sync · stopped ", "💬off"]);
+});
+
+// ---- the /pony overview ---------------------------------------------------------------------
+
+const OVERVIEW_OFF = { state: { text: "off", state: "settled" }, facts: [[{ label: "State", value: [{ text: "off", state: "settled" }, { text: "/blabber enable <room> joins one" }] }]] };
+const OVERVIEW_ROOM = { label: "Room", value: [{ text: ROOM }] };
+const OVERVIEW_LINK_OK = { label: "Link", value: [{ text: "ok", state: "ok" }] };
+
+test("the /pony overview is offered one entry: the status by this extension's command, and the session's state as its badge reads it", async () => {
+  const f = fixture();
+  const entries = collectPonyEntries(f.pi.events);
+  assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
+    id: "blabber", title: "Blabber", glyph: "💬", order: PONY_ORDER.blabber, actions: [{ key: PONY_ENTER, label: "status", command: "blabber" }],
+  }]);
+  for (const action of entries[0].actions) assert.ok(f.commands.has(action.command.split(" ")[0]), `${action.command} is a registered command`);
+  const summary = () => entries[0].summary(f.ctx);
+  assert.throws(summary, /^Error: Blabber is not initialized for this session/, "a session that has not started has nothing to report");
+
+  await f.start();
+  assert.deepEqual(summary(), OVERVIEW_OFF);
+  const alice = await f.peer("alice", "api-worker");
+  await f.command(`enable ${ROOM}`);
+  const quiet = { state: { text: ROOM, state: "ok" }, facts: [[OVERVIEW_ROOM, OVERVIEW_LINK_OK]] };
+  assert.deepEqual(summary(), quiet);
+  // Delivered while idle without waking: it waits, which is healthy; a direct message that waits asks for attention.
+  await alice.say([], "a room message, which wake dm does not wake for");
+  assert.deepEqual(summary(), { state: { text: `${ROOM} · 1 waiting`, state: "ok" }, facts: [[OVERVIEW_ROOM, OVERVIEW_LINK_OK, { label: "Waiting", value: [{ text: "1 message" }] }]] });
+  await f.command("wake off");
+  await alice.say([SELF], "a direct message under wake off");
+  const waiting = { state: { text: `${ROOM} · 2 waiting`, state: "attention" },
+    facts: [[OVERVIEW_ROOM, OVERVIEW_LINK_OK, { label: "Waiting", value: [{ text: "1 direct message", state: "attention" }, { text: "1 other" }] }]] };
+  assert.deepEqual(summary(), waiting);
+  const cost = () => ({ requests: f.service.log.length, timers: f.scheduler.pending(), tokenReads: f.host.tokenReads, entries: f.entries.length, widgets: f.widgetCalls.length, notifications: f.notifications.length });
+  const before = cost();
+  for (let index = 0; index < 20; index++) assert.deepEqual(summary(), waiting);
+  assert.deepEqual(cost(), before, "reading the summary sends nothing, arms nothing, and records and publishes nothing");
+  // An outage, and its end.
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("network", "the request failed", null, null, null) : null);
+  f.runStarts();
+  await f.scheduler.advance(250);
+  assert.deepEqual(summary(), { state: { text: `${ROOM} · offline`, state: "error" }, facts: [[OVERVIEW_ROOM, { label: "Link", value: [{ text: "offline", state: "error" }, { text: "retrying" }] }]] });
+  f.service.fault = () => null;
+  await f.scheduler.advance(1_000);
+  assert.deepEqual(summary(), quiet);
+  // Polling stops for good.
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unauthorized", "unauthorized", 401, null, null) : null);
+  f.runSettles();
+  await f.scheduler.advance(1_000);
+  assert.deepEqual(summary(), { state: { text: `${ROOM} · stopped`, state: "error" }, facts: [[OVERVIEW_ROOM, { label: "Link", value: [{ text: "stopped", state: "error" }, { text: "unauthorized: unauthorized" }] }]] });
+  f.service.fault = () => null;
+  await f.command("disable");
+  assert.deepEqual(summary(), OVERVIEW_OFF);
+});
+
+test("the overview's summary keeps a session in no room inert, with and without connection settings", async () => {
+  for (const defaults of [DEFAULTS, null]) {
+    const f = fixture({ defaults });
+    await f.start();
+    const [entry] = collectPonyEntries(f.pi.events);
+    for (let index = 0; index < 3; index++) assert.deepEqual(entry.summary(f.ctx), OVERVIEW_OFF);
+    await f.scheduler.advance(600_000);
+    assert.deepEqual([f.service.log, f.scheduler.pending(), f.entries, f.widgetCalls, f.notifications, f.host.tokenReads], [[], [], [], [], [], 0]);
+    assert.equal(f.toolShown(), false);
+  }
+});
+
+test("the overview of a session saved as enabled: not configured without connection settings, stopped with the reason when they name another endpoint", async () => {
+  const { f } = await enabled();
+  const [entry] = collectPonyEntries(f.pi.events);
+  await f.exit();
+  f.host.defaults = null;
+  await f.start("resume");
+  assert.deepEqual(entry.summary(f.ctx), { state: { text: "not configured", state: "settled" },
+    facts: [[{ label: "State", value: [{ text: "not configured", state: "settled" }, { text: "/blabber says how to configure it" }] }]] });
+  assert.deepEqual(f.scheduler.pending(), []);
+  await f.exit();
+  f.host.defaults = JSON.stringify({ version: 1, endpoint: "https://blabber-prod.example", tokenFile: "/run/secrets/blabber-token", allowInsecureHttp: false });
+  await f.start("resume");
+  // The reason is the failure the status pane shows, cut to 80 characters.
+  assert.deepEqual(entry.summary(f.ctx), { state: { text: `${ROOM} · stopped`, state: "error" }, facts: [[OVERVIEW_ROOM,
+    { label: "Link", value: [{ text: "stopped", state: "error" }, { text: "endpoint-changed: the saved membership is of https://blabber.example; the settin…" }] }]] });
 });
 
 test("each delivery records what it did for its transcript line: woke, joined, waits, budget spent, held after an abort, wake not saved", async () => {
