@@ -816,8 +816,9 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     case Here
     /** Authorised with this request's grant alone: the artifact. */
     case Authorised(a: Artifact)
-    /** Refused `password-required`: the unlock page's policy is the answer, by this refusal and without another
-      * authorisation. */
+    /** Refused `password-required`: at a path that is not under `/__manure/` the unlock page's policy is the
+      * answer, by this refusal and without another authorisation. The viewer's path authorises once more, with the
+      * password a request may offer: a later unit, whose refusal is the route's failure answer. */
     case Locked(refusal: DomainError)
     /** Refused, and nothing led on from it: every authorisation `content` makes is a later unit of the request, and
       * its refusal is the route's failure answer. */
@@ -945,8 +946,8 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       artifacts.contentInfo(id,presented(req,ctx,id),None,None).attempt.flatMap {
         case Right(a) => content(req,ctx,id,First.Authorised(a))
         // External navigation belongs to the existing unlock-page/path policy,
-        // not to the internal management-session exchange. The policy answers by this refusal: the content is
-        // not asked for its own authorisation again.
+        // not to the internal management-session exchange. The policy answers by this refusal: at a path that
+        // is not under `/__manure/` the content is not asked for its own authorisation again.
         case Left(d: DomainError) if d.code == "password-required" => content(req,ctx,id,First.Locked(d))
         case Left(d: DomainError) if d.code == "grant-required" =>
           IO {
