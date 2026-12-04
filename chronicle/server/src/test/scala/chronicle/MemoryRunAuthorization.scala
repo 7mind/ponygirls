@@ -12,14 +12,15 @@ import chronicle.api.Scope
   * How the port's guarantees are kept here. A capture takes the archive's lock, makes the re-check, reads the
   * security epoch once the re-check's unit has ended, and gives the lock back only then. The snapshot is the
   * archive's state under that lock: nothing of another thread, neither a unit nor a hook, takes effect between the
-  * re-check's reads and the reading of the epoch, so the rows by which the session is judged and the epoch come
-  * from one snapshot. (The lock is the one the re-check's unit takes itself: the thread that holds it takes it
-  * again.) The lock does not hold the archive's clock, which a case moves from any thread: whether a session that
-  * has an end has reached it is judged at the moment the re-check reads that clock, as the port says. (No port of
-  * this store sets a session's end, so no session that it keeps has one.) And a capture prevents nothing: other
-  * units wait only while it holds the lock, and once it has answered nothing holds what it read. A verification is
-  * a capture of the authority's identity and then the comparison of the epochs, as PostgreSQL's is: the session is
-  * judged first, whatever the epoch.
+  * re-check's reads and the reading of the epoch, so the rows by which the session is judged and the epoch are
+  * read by one snapshot, and a change shows in both or in neither: nothing removes a row of this store beside its
+  * lock. (The lock is the one the re-check's unit takes itself: the thread that holds it takes it again.) The lock
+  * does not hold the archive's clock, which a case moves from any thread: whether a session that has an end has
+  * reached it is judged at the moment the re-check reads that clock, as the port says. (No port of this store sets
+  * a session's end, so no session that it keeps has one.) And a capture prevents nothing, which is all the port
+  * promises: that other units wait while a capture holds the lock is this store's own and promised by nobody, and
+  * once it has answered nothing holds what it read. A verification is a capture of the authority's identity and
+  * then the comparison of the epochs, as PostgreSQL's is: the session is judged first, whatever the epoch.
   *
   * A capture begins one unit and none inside another ([[AccountUnits]], ''No unit inside a unit''): the epoch is read
   * after the unit, by no unit's work, and no view of the unit is kept. */
