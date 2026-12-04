@@ -324,7 +324,7 @@
             touch $out
           '';
           ponygirls-model-stats = pkgs.runCommand "ponygirls-model-stats-test" {
-            nativeBuildInputs = [ pkgs.nodejs ];
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
           } ''
             cp -r ${./nix/pkg/pi-extensions} pi-extensions
@@ -333,6 +333,13 @@
             mkdir -p node_modules/@ponygirls node_modules/@earendil-works
             ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
             ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
+            ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core; do
+              ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
+            # No test loads the file that registers the command and the /pony entry.
+            tsc --noEmit --strict --skipLibCheck --allowImportingTsExtensions --target ES2022 --module ESNext --moduleResolution bundler ponygirls-model-stats.ts
             node --test ponygirls-model-stats-state.test.ts ponygirls-model-stats-collector.test.ts table-viewport.test.ts
             touch $out
           '';
@@ -386,23 +393,40 @@
             touch $out
           '';
           ponygirls-model-picker = pkgs.runCommand "ponygirls-model-picker-test" {
-            nativeBuildInputs = [ pkgs.nodejs ];
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
           } ''
             cp -r ${./nix/pkg/pi-extensions} pi-extensions
             chmod -R u+w pi-extensions
             cd pi-extensions
-            mkdir -p node_modules/@ponygirls && ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            mkdir -p node_modules/@ponygirls node_modules/@earendil-works && ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
+            ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core; do
+              ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
+            # No test loads the file that registers the commands and the /pony entry.
+            tsc --noEmit --strict --skipLibCheck --allowImportingTsExtensions --target ES2022 --module ESNext --moduleResolution bundler ponygirls-model-picker.ts
             node --test ponygirls-model-picker-state.test.ts model-generations.test.ts
             touch $out
           '';
           ponygirls-usage = pkgs.runCommand "ponygirls-usage-test" {
-            nativeBuildInputs = [ pkgs.nodejs ];
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
           } ''
             cp -r ${./nix/pkg/pi-extensions} pi-extensions
             chmod -R u+w pi-extensions
             cd pi-extensions
-            mkdir -p node_modules/@ponygirls && ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            mkdir -p node_modules/@ponygirls node_modules/@earendil-works && ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
+            ln -s "$PI_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core; do
+              ln -s "$PI_SDK_ROOT/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$PI_SDK_ROOT/node_modules/@types" node_modules/@types
+            # No test loads the file that registers the command and the /pony entry.
+            tsc --noEmit --strict --skipLibCheck --allowImportingTsExtensions --target ES2022 --module ESNext --moduleResolution bundler ponygirls-usage.ts
             node --test ponygirls-usage-state.test.ts
             touch $out
           '';
@@ -645,6 +669,9 @@
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
             # The packaged tree: the overview is loaded from it beside the extensions it lists.
             PI_PONY_EXTENSIONS = "${self.packages.${system}.ponygirls-pi-extensions}";
+            PI_PONY_SEARCH_HUB = "${self.packages.${system}.pi-search-hub}/extensions/search-hub.ts";
+            # ponygirls-subagents binds no session without the SDK its workers load.
+            PI_SUBAGENTS_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
             PI_OFFLINE = "1";
             PI_TELEMETRY = "0";
           } ''

@@ -281,17 +281,34 @@ test("an extension that offers an entry works in a session without the overview"
  * network or files of their own, each with the title of its entry.
  */
 const PACKAGED: readonly (readonly [string, string])[] = [
+  ["ponygirls-codex-goals", "Goal"],
+  ["ponygirls-subagents", "Agents"],
+  ["ponygirls-bg-tasks", "Tasks"],
+  ["ponygirls-inbox", "Inbox"],
+  ["ponygirls-blabber", "Blabber"],
+  ["ponygirls-cuckoo", "Cuckoo"],
+  ["ponygirls-historian", "Historian"],
   ["ponygirls-compaction", "Compaction"],
   ["ponygirls-context-archive", "Context archive"],
-  ["ponygirls-historian", "Historian"],
+  ["ponygirls-codegraph", "Code index"],
+  ["ponygirls-tokemon", "Quotas"],
+  ["ponygirls-usage.ts", "Usage"],
+  ["ponygirls-model-stats.ts", "Performance"],
+  ["ponygirls-tools-explorer", "Tools"],
+  ["ponygirls-model-picker.ts", "Model"],
+  ["ponygirls-openai-fast.ts", "Fast mode"],
 ];
+/** The entry of pi-search-hub, a package of its own. */
+const SEARCH_HUB_TITLE = "Web search";
 
 test("the packaged overview loads in pi beside packaged extensions and lists what each reports", { timeout: 30_000 }, async (t) => {
   const root = process.env.PI_PONY_EXTENSIONS;
   assert.ok(root, "PI_PONY_EXTENSIONS must name the packaged extension tree; this test may not be skipped");
+  const searchHub = process.env.PI_PONY_SEARCH_HUB;
+  assert.ok(searchHub, "PI_PONY_SEARCH_HUB must name the packaged pi-search-hub extension; this test may not be skipped");
   const notified: [string, NotifyLevel][] = [];
   const s = await startPiSession(t, {
-    extensions: [], extensionPaths: [`${root}/ponygirls-pony`, ...PACKAGED.map(([directory]) => `${root}/${directory}`)], promptTemplates: NO_TEMPLATES,
+    extensions: [], extensionPaths: [`${root}/ponygirls-pony`, ...PACKAGED.map(([directory]) => `${root}/${directory}`), searchHub], promptTemplates: NO_TEMPLATES,
     ui: { mode: "rpc", notify: (message, level) => { notified.push([message, level]); } },
   });
   // What the extensions said while the session started is not the overview's answer.
@@ -301,6 +318,6 @@ test("the packaged overview loads in pi beside packaged extensions and lists wha
   const answers = notified.slice(before);
   assert.equal(answers.length, 1, JSON.stringify(answers));
   const lines = answers[0]![0].split("\n");
-  assert.deepEqual(lines.map((line) => line.slice(0, line.indexOf(": "))).sort(), PACKAGED.map(([, title]) => title).sort());
+  assert.deepEqual(lines.map((line) => line.slice(0, line.indexOf(": "))).sort(), [...PACKAGED.map(([, title]) => title), SEARCH_HUB_TITLE].sort());
   assert.deepEqual(lines.filter((line) => line.endsWith(`: ${FAILED_STATE}`)), [], "every entry reports in a fresh session");
 });
