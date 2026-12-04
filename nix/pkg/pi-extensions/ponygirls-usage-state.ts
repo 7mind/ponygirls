@@ -1,5 +1,6 @@
 /** Pure /usage pane logic. No Pi runtime imports, so the tests can run under node; styling goes through the kit's UiTheme. */
 
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
 	GRID_SEPARATOR,
 	HINT,
@@ -14,6 +15,7 @@ import {
 	gridSeparator,
 	keyHints,
 	type KeyHint,
+	type PonySummary,
 	type UiTheme,
 } from "@ponygirls/pi-ui";
 import { TAB_ORDER } from "./ponygirls-usage-data.ts";
@@ -562,5 +564,67 @@ export function renderUsagePane(theme: UiTheme, width: number, stats: TimeFilter
 		],
 		lineCount: content.length,
 		scrollTop,
+	};
+}
+
+/** The amounts of Pi's `Usage` that a session's line in the /pony overview is summed from. */
+interface ReportedUsage {
+	input: number;
+	output: number;
+	cacheWrite: number;
+	cost: { total: number };
+}
+
+/**
+ * What a session entry reports as used, by the rule of Pi's footer: every response, the requests a tool or a
+ * summary made itself, and usage entries.
+ */
+function entryUsage(entry: SessionEntry): ReportedUsage | undefined {
+	switch (entry.type) {
+		case "usage":
+		case "compaction":
+		case "branch_summary":
+			return entry.usage;
+		case "message":
+			return entry.message.role === "assistant" || entry.message.role === "toolResult" ? entry.message.usage : undefined;
+		default:
+			return undefined;
+	}
+}
+
+const SESSION_FACT = "Session";
+
+/**
+ * The /pony overview's line for /usage: what this session used so far, summed from the entries Pi holds for
+ * it. Tokens in are the table's ↑In: fresh input and what was written to the cache. The pane's own data is a
+ * scan of every session file and is not read here.
+ */
+export function usageOverview(entries: readonly SessionEntry[]): PonySummary {
+	let cost = 0;
+	let input = 0;
+	let output = 0;
+	for (const entry of entries) {
+		const usage = entryUsage(entry);
+		if (usage === undefined) continue;
+		cost += usage.cost.total;
+		input += usage.input + usage.cacheWrite;
+		output += usage.output;
+	}
+	const amounts = [
+		{ amount: cost, text: formatCost(cost) },
+		{ amount: input, text: `${formatCompact(input)} tokens in` },
+		{ amount: output, text: `${formatCompact(output)} out` },
+	].filter(({ amount }) => amount > 0);
+	if (amounts.length === 0) {
+		return {
+			state: { text: "no usage this session", state: "settled" },
+			facts: [[{ label: SESSION_FACT, value: [{ text: "no usage yet" }, { text: "/usage shows all sessions" }] }]],
+		};
+	}
+	// A session of models without a price still has a size.
+	const size = cost > 0 ? formatCost(cost) : `${formatCompact(input + output)} tokens`;
+	return {
+		state: { text: `${size} this session`, state: "settled" },
+		facts: [[{ label: SESSION_FACT, value: amounts.map(({ text }) => ({ text })) }]],
 	};
 }

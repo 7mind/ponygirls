@@ -21,12 +21,14 @@
  */
 
 import { CancellableLoader, matchesKey, parseKey, type Component, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
-import { formatCount, type InlinePane } from "@ponygirls/pi-ui";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, type InlinePane } from "@ponygirls/pi-ui";
 
 import { TableViewport } from "./table-viewport.ts";
 import { collectUsageData, TAB_ORDER, type CollectProgress, type TabName, type UsageData } from "./ponygirls-usage-data.ts";
-import { renderUsagePane, USAGE_TAB_DEFAULT_MODE, type InputDistStyle, type UsageTableMode, type UsageView } from "./ponygirls-usage-state.ts";
+import { renderUsagePane, USAGE_TAB_DEFAULT_MODE, usageOverview, type InputDistStyle, type UsageTableMode, type UsageView } from "./ponygirls-usage-state.ts";
+
+const USAGE_GLYPH = "💰";
 
 /** "14:32" if the timestamp is today, otherwise "16 Jul" (with year if not this year). */
 function formatSinceDate(ms: number): string {
@@ -163,5 +165,15 @@ export default function (pi: ExtensionAPI): void {
 			// In place, replacing the editor, as /perf does. An overlay is a popup.
 			await ctx.ui.custom<void>((tui, theme, _kb, done): InlinePane => new UsageTableView(theme, tui, data, () => done(), () => tui.requestRender()));
 		},
+	});
+
+	// The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
+	providePonyEntry<ExtensionContext>(pi.events, {
+		id: "usage",
+		title: "Usage",
+		glyph: USAGE_GLYPH,
+		order: PONY_ORDER.usage,
+		actions: [{ key: PONY_ENTER, label: "usage", command: "usage" }],
+		summary: (ctx) => usageOverview(ctx.sessionManager.getEntries()),
 	});
 }
