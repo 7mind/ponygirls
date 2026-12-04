@@ -1,7 +1,7 @@
 package chronicle
 import chronicle.api.*
 import cats.effect.IO
-import ponygirls.auth.{AccountCredential,AccountFailure,AccountJson,AccountOrigin,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AccountSession,AccountSessions,AccountToken,AccountUser,DeclarativeLogin,DeclaredDirectory,Derived,IdentityHistory,ImperativeAccountApi,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,IndexingAccountTransactions,IndexingPreferences,IndexingService,LoginAttempt,LoginDecision,SignedIn}
+import ponygirls.auth.{AccountCredential,AccountFailure,AccountJson,AccountOrigin,AccountSession,AccountSessions,AccountToken,AccountUser,DeclaredDirectory,Derived,IdentityHistory,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,IndexingAccountTransactions,IndexingPreferences,IndexingService}
 import ponygirls.auth.boundary.ConfiguredTokens
 
 /** Chronicle's sessions for the shared imperative-account core in one unit ([[AccountUnit]]): Chronicle's part of each
@@ -81,15 +81,15 @@ private object ChronicleSessions {
   *    nothing and advances no epoch.
   *  - '''The token list''' and '''the account view''' ([[tokens]], [[account]]) are units that only read, each with
   *    its re-check; the list is ordered and cut here.
-  *  - '''A sign-in''' ([[legacyLogin]], [[accountLogin]], [[dispatchedLogin]]) verifies no password in a unit (owner
-  *    decision Q266): its derivations are made between its units, and a unit that lacks one writes nothing.
   *  - '''The imperative core''' ([[imperative]], [[indexing]]) runs in a unit over Chronicle's sessions
   *    ([[ChronicleSessions]]), which put the mutation mutex before the library's exclusion and the projection beside
   *    the library's rows.
   *
-  * Every refusal's code and text is `Auth`'s of before the accounts had a port. */
+  * A sign-in is none of this: it is logic of its own (the admission, the lockout, the derivation that nothing reaches
+  * past its gate) and stays `Auth`'s, over the same units. Every refusal's code and text is `Auth`'s of before the
+  * accounts had a port. */
 final class Credentials(units: AccountUnits,config: Config,clock: java.time.Clock) {
-  private val allScopes = List(Scope.Ingest,Scope.Read,Scope.Raw)
+  import Credentials.allScopes
   /** Present exactly while the master switch is on. */
   val accounts: Option[ImperativeAccess] = ImperativeAccess.load(config)
   /** The declared users as this process has them, with the password hashes of their hash files: read once, with the
@@ -104,82 +104,14 @@ final class Credentials(units: AccountUnits,config: Config,clock: java.time.Cloc
   /** The identity of a session that the library answered live, when the user's projection row is enabled too. */
   private def identity(unit: AccountReading,session: AccountCredential): Option[Identity] =
     unit.login(session.userId).map(login => Identity(UserInfo(session.userId,login,allScopes),true,session.digest,None,Some(session.tokenId)))
-  /** A configured login takes the library's declared sign-in; while imperative accounts are on, any other login is
-    * decided by the imperative core, without a TOTP code. Neither verifies a password in the unit (owner decision
-    * Q266): `derived` holds the derivations made before it began, and a login that needs another raises
-    * `DerivationRequired` before anything is written. The caller lets that end the unit, inside
-    * `Auth.derivations.blocking`, which makes the derivation with no unit open and runs a new one. */
-  private def decide[A](unit: AccountUnit,derived: Derived,loginName: String,password: String,previous: Option[String])(configured: => A)(imperativeUser: SignedIn => A): LoginOutcome[A] =
-    accounts.fold(LoginDecision.NotImperative)(access => imperative(unit,access,derived).login(loginName,password,None,previous)) match {
-      case LoginDecision.NotImperative => LoginOutcome.Established(configured)
-      case LoginDecision.Imperative(AccountOutcome.Completed(signedIn)) => LoginOutcome.Established(imperativeUser(signedIn))
-      case LoginDecision.Imperative(AccountOutcome.Rejected(reason,locked)) => LoginOutcome.Rejected(reason,locked)
-    }
-  /** The legacy request cannot carry a TOTP code, so an account that requires one is refused. `previous` is the
-    * presented session, which an imperative login replaces. `attempt` is used first. A sign-in that used up its
-    * derivations ends `Auth.DerivationsUsedUp`, which the route answers as it answers a full credential gate. */
-  def legacyLogin(attempt: LoginAttempt,r: LoginRequest,previous: Option[String]): LoginOutcome[(LoginResponse,String)] = {
-    attempt.use()
-    Auth.deriving { derived =>
-      units.write { unit =>
-        decide(unit,derived,r.login,r.password,previous)(login(unit,derived,r)) { signedIn =>
-          (LoginResponse(UserInfo(signedIn.user.id,signedIn.user.login.getOrElse(signedIn.user.id),allScopes),Wire.versions),signedIn.session.secret)
-        }
-      }
-    } match {
-      case LoginOutcome.Rejected(AccountRejection.TotpRequired,_) => LoginOutcome.Rejected(AccountRejection.Unauthorized,None)
-      case outcome => outcome
-    }
-  }
-  /** The sign-in of a configured user in one unit: the library's declared sign-in, which verifies nothing here
-    * (`derived`) and writes the session under its owner's exclusion, judged against the fingerprint the last start
-    * wrote. The presented session is not given to it and stays valid. A declared user whose projection row is not
-    * enabled is disabled in the directory the library is given, so that it answers as for a login that selects nobody:
-    * `unauthorized` after the same one derivation, whatever the password. */
-  private def configuredAccountLogin(unit: AccountUnit,derived: Derived,loginName: String,password: String): (AccountUser,AccountSession) = {
-    Check.text(loginName,128); Check.text(password,1024)
-    val users=directory(unit)
-    val selected=users.find(user => user.origin==AccountOrigin.Declarative && user.enabled && user.login.contains(loginName))
-    val gated=selected.filterNot(user => unit.enabled(user.id)).fold(users)(off => users.map(user => if(user.id==off.id) user.copy(enabled=false) else user))
-    val session=try unit.accounts.loginReplacing(gated,loginName,password,derived,None).session
-      catch { case AccountFailure("unauthorized") => throw DomainError("unauthorized","invalid credentials") }
-    (selected.getOrElse(throw DomainError("unauthorized","invalid credentials")),session)
-  }
-  private def login(unit: AccountUnit,derived: Derived,r: LoginRequest): (LoginResponse,String) = {
-    val (user,session)=configuredAccountLogin(unit,derived,r.login,r.password)
-    (LoginResponse(UserInfo(user.id,r.login,allScopes),Wire.versions),session.secret)
-  }
-  /** The password login of a configured user, for the configured logins the shared dispatcher hands back. Private:
-    * only `dispatchedLogin` hands it out, to the dispatcher, together with the admission the dispatcher uses first. Its
-    * derivation is made here, between its units, inside the dispatcher's credential gate; the presented session is not
-    * replaced. */
-  private val configuredFallback: DeclarativeLogin = new DeclarativeLogin {
-    def login(login: String,password: String,previous: Option[String]): IO[SignedIn] = IO.blocking {
-      val (user,session)=Auth.deriving(derived => units.write(unit => configuredAccountLogin(unit,derived,login,password)))
-      SignedIn(user,session)
-    }.adaptError { case d: DomainError => AccountFailure(d.code); case _: Auth.DerivationsUsedUp => AccountFailure("unavailable") }
-  }
-  /** `POST /login` with imperative accounts on: the shared dispatcher's sign-in (`ImperativeAccountApi.login`), which uses
-    * `attempt` first and decides every login but a configured one, for which it calls the configured fallback once. */
-  def dispatchedLogin(api: ImperativeAccountApi,attempt: LoginAttempt,access: ImperativeAccess,request: AccountRequest): IO[AccountReply] =
-    api.login(attempt,access.settings,access.declared,imperative(access),configuredFallback,request)
-  /** `attempt` is used first. A sign-in that used up its derivations is `unavailable`, which the account route answers
-    * `503` with `Retry-After`, as it answers a full credential gate. */
-  def accountLogin(attempt: LoginAttempt,loginName: String,password: String): (AccountUser,String) = {
-    attempt.use()
-    Auth.established(try Auth.deriving { derived =>
-      units.write { unit =>
-        decide(unit,derived,loginName,password,None) { val (user,session)=configuredAccountLogin(unit,derived,loginName,password); (user,session.secret) } (signedIn => (signedIn.user,signedIn.session.secret))
-      }
-    } catch { case _: Auth.DerivationsUsedUp => throw DomainError("unavailable","the sign-in could not be decided") })
-  }
   /** The imperative core in a unit, over Chronicle's sessions. It derives nothing there: `derived` holds the password
     * derivations made before the unit began, and an operation that needs another raises `DerivationRequired`. */
   private def core(unit: AccountUnit,settings: Option[ImperativeSettings],declared: DeclaredDirectory,derived: Derived,holdActor: Boolean): ImperativeAccounts = {
     val sessions=new ChronicleSessions(unit,holdActor,() => unit.accounts.directory(settings,declared))
     unit.accounts.imperativeOver(settings,declared,sessions,sessions,derived,clock)
   }
-  private def imperative(unit: AccountUnit,access: ImperativeAccess,derived: Derived): ImperativeAccounts =
+  /** The imperative core of a unit that the caller runs: for a sign-in, which `Auth` decides in its own units. */
+  private[chronicle] def imperative(unit: AccountUnit,access: ImperativeAccess,derived: Derived): ImperativeAccounts =
     core(unit,Some(access.settings),access.declared,derived,holdActor=false)
   /** One unit per call, kept whatever `work` returns: a rejection may carry a failure counter. A `work` that raises
     * leaves nothing and its failure passes unchanged, `DerivationRequired` too: the dispatcher then makes the
@@ -264,6 +196,8 @@ final class Credentials(units: AccountUnits,config: Config,clock: java.time.Cloc
   }
 }
 object Credentials {
+  /** The scopes of a browser session: every scope. */
+  private[chronicle] val allScopes: List[Scope] = List(Scope.Ingest,Scope.Read,Scope.Raw)
   private[chronicle] def revoked: DomainError = DomainError("unauthorized","session expired or revoked")
   /** A browser session as the library names it: by its owner, its id and the digest of its secret. An identity that no
     * resolution made has no session id and is live nowhere. */
