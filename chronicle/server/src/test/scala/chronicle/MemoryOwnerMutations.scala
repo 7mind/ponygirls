@@ -70,6 +70,9 @@ final class MemoryOwnerRows(clock: Clock,secured: () => Unit) {
     val gone=members.filter(_._1==group)
     groups-=group; members--=gone; gone.foreach(_ => secured()); invites=invites.filter((_,invite) => invite.group!=group)
   }
+  /** Every membership of every group removed, as a table of members that is emptied whole loses them
+    * (DummyArchive.revokeAllSharing): `secured` is told each one. The groups and the invitations stay. */
+  def dissolve(): Unit = { val gone=members.size; members=Set.empty; (1 to gone).foreach(_ => secured()) }
   /** Whether the two are members of one group: each then reads the other's sessions. */
   def together(one: String,other: String): Boolean = members.exists((group,user) => user==one && members((group,other)))
   /** OwnerMutations.groups: the first hundred groups of the user by id, of each the first hundred members by id, and

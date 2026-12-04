@@ -21,8 +21,9 @@ import ponygirls.auth.{AccountFailure,AccountJson}
   * the retry of an owner's failed jobs and an owner's rebuild, each applied by the plan it was previewed with and
   * refused, with the refusal recorded, for another; the owner's purge.
   *
-  * The in-memory leg has two cases of its own (OwnerMutationsDummyTest): what that store refuses of a unit of the
-  * owner's mutations as of every unit of its own, and the profile switch, of which it has no model. Not here,
+  * The in-memory leg has cases of its own (OwnerMutationsDummyTest): what that store refuses of a unit of the
+  * owner's mutations as of every unit of its own; the profile switch, of which it has no model; and its hook that
+  * empties the store's sharing whole, which removes the members of the owners' groups as well. Not here,
   * PostgreSQL's alone: the profile switch (OwnerProfileSwitchHttpTest); the rows a mutation holds, shown by a lock
   * that does not wait (JobOperationsHttpTest); the replies of the routes (JobOperationsHttpTest,
   * AccountHttpCharacterisationTest, DashboardOperationsTest); the limit of a group's members, which takes a hundred
@@ -521,9 +522,11 @@ object OwnerMutationsContract {
 }
 /** The in-memory leg, and what only the in-memory store has of the owner's mutations (MemoryAccountUnits): it refuses
   * a unit of them inside an open unit and a use of its view after its end, as it refuses both of every unit of its
-  * own; and it has no model of the profile switch, whose plan and apply it refuses by name. */
+  * own; it has no model of the profile switch, whose plan and apply it refuses by name; and its hook that empties
+  * the store's sharing whole (MemoryStore.revokeAllSharing) removes the members of the owners' groups as well. */
 final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter) {
   import AccountFixtures.{refusal,session}
+  import ArchiveStateFixtures.{question,revision,source}
   import OwnerMutationsContract.Abandoned
   private def memory(run: ContractStore => Unit): Unit = MemoryAdapter.store(Fixtures.config())(run)
   private def refused(message: String)(use: => Any)(using munit.Location): Unit = assertEquals(intercept[IllegalStateException](use).getMessage,message)
@@ -567,5 +570,22 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
     unmodelled(s.mutations.mutate("a")(_.profileSwitch(request)))
     assertEquals(((s.epochs.security(),s.queue.owners("a")),s.receipts("a"),refusal(auth.receipt(a,request.requestId))),(before,0,Some(DomainError("not-found","receipt not found"))))
   }}
+  test("in memory the hook that empties the store's sharing whole removes every member of every group of the owners' mutations with what the sharing hook gave, and each one removed advances the security epoch: nobody reads another's sessions any more; the groups and their open invitations stay; emptied again, when nothing is shared, it advances nothing") {
+    val s=new MemoryStore(Fixtures.config())
+    val (group,accepted,pending)=(UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID())
+    s.mutations.mutate("a") { unit => unit.created(group,"readers"); unit.invited(accepted,group,"b"); unit.invited(pending,group,"c") }
+    s.mutations.mutate("b")(_.accepted(accepted,group))
+    s.share("b","c")
+    val (ofA,ofB)=(s.archive.ingest("a",revision(source(),0,question)).sessionId,s.archive.ingest("b",revision(source(),0,question)).sessionId)
+    def read: List[Boolean] = List(("b",ofA),("a",ofB),("c",ofB)).map((who,what) => refusal(s.archive.session(who,what)).isEmpty)
+    def kept=(s.mutations.mutate("a")(unit => (unit.owns(group),unit.members(group),unit.invitations(group))),s.mutations.groups("a"),s.mutations.groups("b").groups,s.mutations.groups("c").invitations.map(_.id))
+    assertEquals((read,kept._1),(List(true,true,true),(true,2,1)))
+    val before=s.epochs.security()
+    s.revokeAllSharing()
+    assertEquals((read,s.epochs.security()),(List(false,false,false),before+3),"the group's two members and the one sharing of the hook, each removed")
+    assertEquals(kept,((true,0,1),GroupsResult(Nil,Nil),Nil,List(pending)))
+    s.revokeAllSharing()
+    assertEquals((read,s.epochs.security(),kept._1),(List(false,false,false),before+3,(true,0,1)))
+  }
 }
 final class OwnerMutationsPostgresTest extends OwnerMutationsContract(PostgresAdapter)
