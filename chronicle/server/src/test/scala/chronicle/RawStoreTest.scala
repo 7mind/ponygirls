@@ -228,6 +228,26 @@ abstract class RawStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals((raws.raw("a",id,None).revision,raws.raw("a",id,Some(1)).files.map(_.content)),(3,List(first.raw)),"raw after its user's sign-out")
   }}
 
+  on(StorePart.Accounts,StorePart.Raw)("a raw read that the work of an open unit of the accounts begins answers nothing of that unit's unfinished changes: of a unit that enables a disabled reader and then leaves nothing, the read inside it is refused as a unit inside a unit or answers that the session is not found, and never the files") { store { s =>
+    val raws=s.raws(window); val id=lines(s)
+    s.share("a","b"); s.disable("b")
+    assertEquals(refusal(raws.raw("b",id,Some(3))),sessionNotFound,"a disabled reader")
+    final class Abandoned extends RuntimeException("the unit's work gives up")
+    var inside=""
+    intercept[Abandoned](s.accounts.write { unit =>
+      assert(unit.updated("b",unit.taken("b").get,true),"the unit enables the reader's row")
+      inside=try { raws.raw("b",id,Some(3)); "answered the files" } catch {
+        case _: IllegalStateException => "refused as a unit inside a unit"
+        case refused: DomainError => s"${refused.code}: ${refused.detail}"
+      }
+      throw new Abandoned
+    })
+    assert(Set("refused as a unit inside a unit","not-found: session not found")(inside),s"the raw read inside the unit: $inside")
+    assertEquals(refusal(raws.raw("b",id,Some(3))),sessionNotFound,"after the unit that left nothing")
+    s.enable("b")
+    assertEquals(raws.raw("b",id,Some(3)).files.map(_.content),List(third.raw),"the reader enabled by a unit that ended")
+  }}
+
   on(StorePart.Accounts,StorePart.Raw)("raw and a manifest of the head while revisions arrive name the revision whose files they hold") { store { s =>
     val raws=s.raws(window); val reader=new Reader(raws,s.auth(s.config),"a")
     val identity=source()
