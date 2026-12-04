@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { defineTool, getAgentDir, CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScopedToggleConfiguration, ScopedSettingsController, scopedBooleanField, parseScopedToggleCommand, parseToggleCommand, sessionEnabledData, type ScopedToggleSnapshot, type ToggleDefaults, type TogglePreferenceStore } from "@ponygirls/pi-settings";
 import { Box, Text } from "@earendil-works/pi-tui";
-import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, cutText, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
 import { INBOX_LIMITS, SqliteInboxStore, parseItemId, type InboxItem, type InboxStore, type Resolution } from "./src/store.ts";
 import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
@@ -157,12 +157,6 @@ export type InboxItemsState =
 /** Characters of an item's or a failure's text that one fact of the /pony overview shows; the rest is cut. */
 const OVERVIEW_TEXT_LIMIT = 80;
 
-/** Counted in code points, so that the cut never leaves half of a surrogate pair. */
-function cut(text: string): string {
-  const characters = Array.from(text);
-  return characters.length > OVERVIEW_TEXT_LIMIT ? `${characters.slice(0, OVERVIEW_TEXT_LIMIT).join("")}…` : text;
-}
-
 /** The row and the widget of the /pony overview: what waits, classified as the border badge is, then the automation. */
 export function inboxOverview(automation: InboxAutomation, items: InboxItemsState): PonySummary {
   const pending = items.kind === "read" ? items.here + items.other : 0;
@@ -173,15 +167,15 @@ export function inboxOverview(automation: InboxAutomation, items: InboxItemsStat
   const state: UiState = items.kind === "failed" ? "error"
     : automation.state === "fault" || (items.kind === "read" && items.here > 0) ? "attention" : "settled";
   const facts: Fact[] = [];
-  if (items.kind === "failed") facts.push({ label: "Error", value: [{ text: cut(items.message), state: "error" }] });
+  if (items.kind === "failed") facts.push({ label: "Error", value: [{ text: cutText(items.message, OVERVIEW_TEXT_LIMIT), state: "error" }] });
   if (items.kind === "unread") facts.push({ label: "Items", value: [{ text: "not read while automation is off" }, { text: "/inbox opens the inbox" }] });
   if (items.kind === "read" && items.first !== null) {
-    facts.push({ label: "Here", value: [{ text: `${items.first.id} ${cut(title(items.first))}` }, ...(items.here > 1 ? [{ text: `+${formatCount(items.here - 1)} more` }] : [])] });
+    facts.push({ label: "Here", value: [{ text: `${items.first.id} ${cutText(title(items.first), OVERVIEW_TEXT_LIMIT)}` }, ...(items.here > 1 ? [{ text: `+${formatCount(items.here - 1)} more` }] : [])] });
   }
   if (items.kind === "read" && items.other > 0) facts.push({ label: "Elsewhere", value: [{ text: `${formatCount(items.other)} from other sessions` }] });
   facts.push({ label: "Automation", value: [
     { text: automation.state === "on" ? "on" : "off", state: automation.state === "on" ? "ok" : automation.state === "off" ? "settled" : "attention" },
-    { text: cut(automation.source) },
+    { text: cutText(automation.source, OVERVIEW_TEXT_LIMIT) },
   ] });
   return { state: { text: [stored, ...origin].join(" · "), state }, facts: [facts] };
 }

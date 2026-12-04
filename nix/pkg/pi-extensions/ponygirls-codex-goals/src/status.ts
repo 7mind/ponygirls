@@ -4,7 +4,7 @@
  * borderBottomLeft badge on the editor's border (styling is applied at
  * publish time; a theme switch restyles at the next goal change).
  */
-import { type BorderBadge, type Fact, type FactSegment, type FactsState, formatCompact, fractionState, type PonySummary } from "@ponygirls/pi-ui";
+import { type BorderBadge, cutText, type Fact, type FactSegment, type FactsState, formatCompact, fractionState, type PonySummary } from "@ponygirls/pi-ui";
 import type { GoalRecord } from "./goal.ts";
 import type { GoalSnapshotResult } from "./pane.ts";
 import { formatDuration, GOAL_STATUS_LOOK } from "./presentation.ts";
@@ -46,12 +46,6 @@ export function goalBadge(goal: GoalRecord | null): BorderBadge | null {
 
 /** Longest objective or error text given to the /pony overview; a longer one is cut and ends in `…`. */
 const OVERVIEW_TEXT_CHARS = 80;
-const ELLIPSIS = "…";
-
-function cutText(text: string): string {
-  const chars = Array.from(text);
-  return chars.length > OVERVIEW_TEXT_CHARS ? `${chars.slice(0, OVERVIEW_TEXT_CHARS - ELLIPSIS.length).join("")}${ELLIPSIS}` : text;
-}
 
 /** What the /pony overview shows in a session without a file, which cannot hold a goal. */
 export const UNSAVED_SESSION_OVERVIEW: PonySummary = {
@@ -104,7 +98,7 @@ export function goalOverview(snapshot: GoalSnapshotResult): PonySummary {
   if (!snapshot.ok) {
     return {
       state: { text: "unreadable", state: "error" },
-      facts: [[{ label: "State", value: [{ text: "goal state unreadable", state: "error" }, { text: cutText(snapshot.error) }] }]],
+      facts: [[{ label: "State", value: [{ text: "goal state unreadable", state: "error" }, { text: cutText(snapshot.error, OVERVIEW_TEXT_CHARS) }] }]],
     };
   }
   const goal = snapshot.value.goal;
@@ -114,5 +108,5 @@ export function goalOverview(snapshot: GoalSnapshotResult): PonySummary {
       facts: [[{ label: "State", value: [{ text: "no goal" }, { text: "/goal <objective> sets one" }] }]],
     };
   }
-  return { state: overviewState(goal), facts: [[{ label: "Objective", value: [{ text: cutText(goal.objective) }] }, ...budgetFacts(goal)]] };
+  return { state: overviewState(goal), facts: [[{ label: "Objective", value: [{ text: cutText(goal.objective, OVERVIEW_TEXT_CHARS) }] }, ...budgetFacts(goal)]] };
 }

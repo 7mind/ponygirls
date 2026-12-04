@@ -1,6 +1,6 @@
 import type { ExtensionContext, SessionEntry } from '@earendil-works/pi-coding-agent';
 import { CURSOR_MARKER, Editor, matchesKey, Key, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Focusable, type TuiMouseEvent } from '@earendil-works/pi-tui';
-import { BORDER_ORDER, CustomViewToggle, HINT, KEY, borderBadge, borderBadgeCompact, fit, fitRight, formatAgo, formatCount, frameRule, frameTitle, keyHints, PanelLayout, type BorderBadge, type Fact, type FactsState, type FrameTitle, type KeyHint, type PanelParts, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
+import { BORDER_ORDER, CustomViewToggle, HINT, KEY, borderBadge, borderBadgeCompact, cutText, fit, fitRight, formatAgo, formatCount, frameRule, frameTitle, keyHints, PanelLayout, type BorderBadge, type Fact, type FactsState, type FrameTitle, type KeyHint, type PanelParts, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
 import type { Checkpoint } from './report.ts';
 import { checkpoints as collectCheckpoints, REPORT_TYPE } from './report.ts';
 import { checkpointBlocks, currentBlocks, currentSummary, reportContent, historyContent, terminalText } from './presentation.ts';
@@ -147,10 +147,6 @@ export interface CuckooOverviewStatus {
 }
 /** Longest text of a fault or of a reason in a fact of the overview; the rest is cut. */
 const OVERVIEW_TEXT_LIMIT = 80;
-function cutText(text: string): string {
-  const characters = Array.from(text);
-  return characters.length > OVERVIEW_TEXT_LIMIT ? `${characters.slice(0, OVERVIEW_TEXT_LIMIT - 1).join('')}…` : text;
-}
 const counted = (count: number, noun: string): string => `${formatCount(count)} ${noun}${count === 1 ? '' : 's'}`;
 /** The age of a saved entry; a timestamp that is no date is shown as it is, like the panes do. */
 function ageText(timestamp: string, nowMs: number): string {
@@ -173,11 +169,11 @@ export function cuckooOverview(status: CuckooOverviewStatus, nowMs: number): Pon
     : invalid !== null ? { text: 'attention · last checkpoint invalid', state: 'attention' }
     : { text: counts === null ? switched : `${switched} · ${counts.objectives === 0 ? 'no objectives' : counted(counts.objectives, 'objective')}`, state: enabled ? 'ok' : 'settled' };
   const facts: Fact[] = [];
-  if (fault !== null) facts.push({ label: 'Error', value: [{ text: cutText(fault), state: 'error' }] });
+  if (fault !== null) facts.push({ label: 'Error', value: [{ text: cutText(fault, OVERVIEW_TEXT_LIMIT), state: 'error' }] });
   if (settings !== null) facts.push({ label: 'Checkpoints', value: [
     { text: `${switched} (${settings.enabledSource})`, state: enabled ? 'ok' : 'settled' }, { text: policyText(settings.policy) },
     ...(lastCheckpointAt === null ? [] : [{ text: `last ${ageText(lastCheckpointAt, nowMs)}` }])] });
-  if (invalid !== null && invalid.error !== null) facts.push({ label: 'Invalid report', value: [{ text: cutText(invalid.error), state: 'attention' }] });
+  if (invalid !== null && invalid.error !== null) facts.push({ label: 'Invalid report', value: [{ text: cutText(invalid.error, OVERVIEW_TEXT_LIMIT), state: 'attention' }] });
   if (counts !== null) facts.push(recordFact(counts));
   // Under a fault an empty list may be one that could not be read.
   else if (reports.length === 0 && fault === null) facts.push(NO_REPORTS);

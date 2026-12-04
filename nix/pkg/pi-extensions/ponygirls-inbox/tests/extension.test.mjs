@@ -1259,19 +1259,19 @@ test("overview: a pending item of this session asks for attention; its oldest on
       ON_FACT,
     ]],
   });
-  // An operator action is named by its request; a text longer than 80 characters is cut.
+  // An operator action is named by its request; a text longer than 80 characters is cut to 80, the ellipsis included.
   const merge = { kind: "action", id: "OA7", request: `Merge ${"x".repeat(100)}` };
   assert.deepEqual(inboxOverview(INHERITED_ON, { kind: "read", here: 1200, first: merge, other: 34 }), {
     state: { text: "1,234 pending · 1,200 from this session", state: "attention" },
     facts: [[
-      { label: "Here", value: [{ text: `OA7 Merge ${"x".repeat(74)}…` }, { text: "+1,199 more" }] },
+      { label: "Here", value: [{ text: `OA7 Merge ${"x".repeat(73)}…` }, { text: "+1,199 more" }] },
       { label: "Elsewhere", value: [{ text: "34 from other sessions" }] },
       ON_FACT,
     ]],
   });
   // The limit counts characters, not UTF-16 units: an emoji at the limit stays whole.
-  const emoji = { kind: "question", id: "Q1", question: `${"a".repeat(79)}😀 and more` };
-  assert.equal(inboxOverview(INHERITED_ON, { kind: "read", here: 1, first: emoji, other: 0 }).facts[0][0].value[0].text, `Q1 ${"a".repeat(79)}😀…`);
+  const emoji = { kind: "question", id: "Q1", question: `${"a".repeat(78)}😀 and more` };
+  assert.equal(inboxOverview(INHERITED_ON, { kind: "read", here: 1, first: emoji, other: 0 }).facts[0][0].value[0].text, `Q1 ${"a".repeat(78)}😀…`);
 });
 
 test("overview: pending items of other sessions only are settled, as on the badge", () => {
@@ -1310,7 +1310,7 @@ test("overview: a store that fails is an error with its message, whatever the au
     facts: [[error("Cannot open inbox database: disk I/O error; it was not reset"), ON_FACT]],
   });
   assert.deepEqual(inboxOverview(SESSION_OFF, { kind: "failed", message: "z".repeat(81) }),
-    { state: { text: "unavailable · automation off", state: "error" }, facts: [[error(`${"z".repeat(80)}…`), OFF_FACT]] });
+    { state: { text: "unavailable · automation off", state: "error" }, facts: [[error(`${"z".repeat(79)}…`), OFF_FACT]] });
 });
 
 test("the /pony overview is offered one entry: the inbox and its settings by this extension's command, and what waits in the session's inbox", async (t) => {

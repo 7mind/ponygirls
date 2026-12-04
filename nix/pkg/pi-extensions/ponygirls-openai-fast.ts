@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { getAgentDir, CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { completeArgument, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type ArgumentChoice, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
+import { completeArgument, cutText, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type ArgumentChoice, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { readJsonPreferences, writeJsonPreferences, validateToggleOverrides, FileProjectTogglePreferenceStore, SharedScopedToggleConfiguration, ScopedSettingsController, scopedBooleanField, parseScopedToggleCommand, type ScopedToggleSource, type ToggleOverrideStore, type ToggleOverrides, type ToggleDefaults } from "@ponygirls/pi-settings";
 
 export const PREFERENCE_FILENAME = "openai-fast.json";
@@ -72,11 +72,6 @@ function reportedTier(request: RequestObservation | undefined): string {
 }
 /** Longest model or tier name the /pony overview shows; a longer one is cut. */
 const OVERVIEW_NAME_LIMIT = 80;
-const ELLIPSIS = "…";
-function overviewName(name: string): string {
-  const chars = [...name];
-  return chars.length > OVERVIEW_NAME_LIMIT ? `${chars.slice(0, OVERVIEW_NAME_LIMIT - ELLIPSIS.length).join("")}${ELLIPSIS}` : name;
-}
 /**
  * The /pony overview's line for Fast mode, in the words of `/fast status`. On is healthy with a model it applies to;
  * with another model, or none, the row is quiet and says which.
@@ -89,11 +84,11 @@ export function fastOverview(status: FastStatus): PonySummary {
   const state: UiState = applies ? "ok" : "settled";
   const facts: Fact[] = [
     { label: "State", value: [{ text: `${setting} (${source})`, state }] },
-    { label: "Next request", value: model ? [{ text: next }, { text: overviewName(`${model.provider}/${model.id}`) }] : [{ text: next }] },
+    { label: "Next request", value: model ? [{ text: next }, { text: cutText(`${model.provider}/${model.id}`, OVERVIEW_NAME_LIMIT) }] : [{ text: next }] },
   ];
   if (lastRequest && lastRequest.reportedTier !== undefined) {
     facts.push({ label: "Reported", value: [
-      { text: overviewName(tierName(lastRequest.reportedTier)) }, { text: overviewName(`${lastRequest.provider}/${lastRequest.model}`) },
+      { text: cutText(tierName(lastRequest.reportedTier), OVERVIEW_NAME_LIMIT) }, { text: cutText(`${lastRequest.provider}/${lastRequest.model}`, OVERVIEW_NAME_LIMIT) },
       { text: `asked for ${tierName(lastRequest.requestedTier)}` },
     ] });
   }
