@@ -1,0 +1,242 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { JournalSource } from "@ponygirls/pi-settings";
+import { DeliveryLedger, deliveryHistory, fullToolVersion, indexMessage, itemVersion, receipt, versionKey, INDEX_TYPE, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, LEGACY_TOOL_NAME, NOTICE_TYPE, TOOL_NAME, type DeliveryHistory, type IndexMessage, type JournalEntry } from "../src/delivery.ts";
+import type { InboxItem, OperatorAction, Question } from "../src/store.ts";
+
+function decision(number: number, patch: Partial<Question>): Question {
+  return { kind: "question", project: "p", number, id: `Q${number}`, revision: 1, status: "pending", question: `SECRET TITLE ${number}`,
+    context: "scope", answer: null, options: [], recommended: [], recommendation: "", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    sessionId: "other", toolCallId: `call-${number}`, ...patch };
+}
+function action(number: number, patch: Partial<OperatorAction>): OperatorAction {
+  return { kind: "action", project: "p", number, id: `OA${number}`, revision: 1, status: "pending", request: `SECRET REQUEST ${number}`,
+    instructions: "steps", context: "scope", note: null, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    sessionId: "other", toolCallId: `request-${number}`, ...patch };
+}
+function persisted(update: IndexMessage, customType: string = INDEX_TYPE): JournalEntry {
+  return { type: "custom_message", customType, content: update.content, details: receipt("p", "s", update.kind, update.records) };
+}
+const empty = () => deliveryHistory([], "p", "s");
+
+test("initial index separates four groups, limits each, and never contains titles or answers", () => {
+  const rows = [decision(1, { sessionId: "s" }), ...Array.from({ length: 7 }, (_, i) => decision(i + 2, {})),
+    decision(9, { status: "answered", revision: 2, answer: "SECRET ANSWER" }), decision(10, { status: "dismissed", revision: 2 })];
+  const update = indexMessage(rows, "s", empty()); assert.ok(update);
+  assert.match(update.content, /Unanswered questions in current session: Q1/);
+  assert.match(update.content, /Unanswered questions in other sessions: Q2, Q3, Q4, Q5, Q6 \(\+2 more\)/);
+  assert.match(update.content, /Answered in other sessions: Q9/);
+  assert.match(update.content, /Dismissed in other sessions: Q10/);
+  assert.doesNotMatch(update.content, /SECRET|\[this session\]/);
+  assert.deepEqual(update.records.map(q => q.id), ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q9", "Q10"]);
+  const history = deliveryHistory([persisted(update)], "p", "s");
+  assert.equal(history.full.size, 0, "a summary is not an answer receipt");
+  const remaining = indexMessage(rows, "s", history); assert.ok(remaining);
+  assert.deepEqual(remaining.records.map(q => q.id), ["Q7", "Q8"]);
+  assert.equal(indexMessage(rows, "s", deliveryHistory([persisted(update), persisted(remaining)], "p", "s")), null);
+});
+
+test("pending ordering uses creation time and resolutions use latest modification, not highest ID", () => {
+  const rows = [decision(10, { createdAt: "2026-02-01" }), decision(1, { createdAt: "2026-03-01" }),
+    decision(2, { status: "answered", revision: 2, answer: "x", updatedAt: "2026-04-01" }),
+    decision(20, { status: "answered", revision: 2, answer: "x", updatedAt: "2026-03-01" })];
+  const update = indexMessage(rows, "s", empty()); assert.ok(update);
+  assert.match(update.content, /Unanswered questions in other sessions: Q10, Q1/);
+  assert.match(update.content, /Answered in other sessions: Q2, Q20/);
+});
+
+test("current-session questions come first by creation instant in both compact indexes", async (t) => {
+  const rows = [
+    decision(1, { createdAt: "2026-03-01T00:00:00Z" }),
+    decision(2, { sessionId: "s", createdAt: "2026-03-02T03:00:00+01:00" }),
+    decision(3, { sessionId: "s", createdAt: "2026-03-02T02:30:00Z" }),
+    decision(4, { sessionId: "s", createdAt: "2026-03-02T01:00:00Z" }),
+    decision(5, { sessionId: "s", createdAt: "2026-03-02T02:00:00Z" }),
+    decision(6, { createdAt: "2026-03-01T01:00:00Z" }),
+  ];
+  await t.test("initial snapshot", () => {
+    const snapshot = indexMessage(rows, "s", empty()); assert.ok(snapshot);
+    assert.deepEqual(snapshot.records.map(q => q.id), ["Q4", "Q2", "Q5", "Q3", "Q1", "Q6"]);
+  });
+  await t.test("changes prioritize current-session questions before truncation", () => {
+    const first = indexMessage([decision(7, {})], "s", empty()); assert.ok(first);
+    const history = deliveryHistory([persisted(first)], "p", "s");
+    const changes = indexMessage(rows, "s", history); assert.ok(changes);
+    assert.deepEqual(changes.records.map(q => q.id), ["Q4", "Q2", "Q5", "Q3", "Q1"]);
+    assert.match(changes.content, /\+1 more changes/);
+  });
+});
+
+test("changes are revision-sensitive, bounded, and explicitly withdraw reopened answers", () => {
+  const first = Array.from({ length: 9 }, (_, i) => decision(i + 1, { status: "answered", revision: 2, answer: "old" }));
+  const one = indexMessage(first, "s", empty()); assert.ok(one);
+  const two = indexMessage(first, "s", deliveryHistory([persisted(one)], "p", "s")); assert.ok(two);
+  const entries = [persisted(one), persisted(two)];
+  const rows: Question[] = first.map(q => ({ ...q, revision: 3, answer: "new" }));
+  rows[0] = { ...rows[0]!, status: "pending", answer: null };
+  rows[1] = { ...rows[1]!, status: "dismissed", answer: null };
+  const update = indexMessage(rows, "s", deliveryHistory(entries, "p", "s")); assert.ok(update);
+  assert.equal(update.records.length, 5);
+  assert.match(update.content, /Q1: reopened; previous answer withdrawn/);
+  assert.match(update.content, /Q2: dismissed without an answer; not approval/);
+  assert.match(update.content, /answer revised/);
+  assert.match(update.content, /\+4 more changes/);
+  const next = indexMessage(rows, "s", deliveryHistory([...entries, persisted(update)], "p", "s")); assert.ok(next);
+  assert.equal(next.records.length, 4);
+  assert.ok(next.records.every(q => !update.records.some(old => old.id === q.id)));
+});
+
+test("newly discovered resolutions do not invent an unobserved previous status", () => {
+  const initial = indexMessage([decision(1, {})], "s", empty()); assert.ok(initial);
+  const history = deliveryHistory([persisted(initial)], "p", "s");
+  const unknown = indexMessage([decision(2, { revision: 5, status: "answered", answer: "yes" })], "s", history); assert.ok(unknown);
+  assert.match(unknown.content, /Q2: answered \(revision 5/);
+  assert.doesNotMatch(unknown.content, /unanswered → answered/);
+  history.versions.set("Q1", { id: "Q1", revision: 2, status: "dismissed" });
+  const changed = indexMessage([decision(1, { revision: 3, status: "answered", answer: "yes" })], "s", history); assert.ok(changed);
+  assert.match(changed.content, /dismissed → answered/);
+});
+
+test("session/project receipts are isolated; persisted history does not require the active branch", () => {
+  const rows = [decision(1, {})];
+  const update = indexMessage(rows, "s", empty()); assert.ok(update);
+  const journal = [persisted(update)];
+  assert.equal(indexMessage(rows, "s", deliveryHistory(journal, "p", "s")), null);
+  assert.ok(indexMessage(rows, "fork", deliveryHistory(journal, "p", "fork")));
+  assert.equal(deliveryHistory(journal, "other-project", "s").initialized, false);
+});
+
+test("only complete successful model-facing tool JSON consumes full-delivery receipts", () => {
+  const q = decision(1, { status: "answered", answer: "yes", revision: 2 });
+  const message = { role: "toolResult", toolName: TOOL_NAME, details: q, content: [{ type: "text", text: JSON.stringify(q) }] };
+  assert.deepEqual(fullToolVersion(message, "p"), { id: "Q1", revision: 2, status: "answered" });
+  assert.deepEqual(fullToolVersion({ ...message, toolName: LEGACY_TOOL_NAME }, "p"), { id: "Q1", revision: 2, status: "answered" }, "results of the tool's earlier name keep counting");
+  assert.equal(fullToolVersion({ ...message, toolName: "another" }, "p"), null);
+  const history = deliveryHistory([{ type: "message", message }], "p", "s");
+  assert.ok(history.full.has(versionKey(q)));
+  assert.equal(indexMessage([q], "s", history), null);
+  assert.equal(fullToolVersion({ ...message, isError: true }, "p"), null);
+  assert.equal(fullToolVersion({ ...message, content: [{ type: "text", text: "Q1 created" }] }, "p"), null, "idempotent ask details may contain an answer never shown to the model");
+  assert.equal(fullToolVersion({ ...message, content: [{ type: "text", text: JSON.stringify({ questions: [q] }) }] }, "p"), null);
+  assert.equal(fullToolVersion(message, "another-project"), null);
+});
+
+test("own answer notices and tool receipts are distinct from discovery and survive journal replay", () => {
+  const q = decision(1, { status: "answered", answer: "yes", revision: 2, sessionId: "s" });
+  const entry: JournalEntry = { type: "custom_message", customType: NOTICE_TYPE, details: { ...receipt("p", "s", "full", [q]), id: q.id, revision: q.revision } };
+  const history = deliveryHistory([entry], "p", "s");
+  assert.ok(history.full.has("Q1:2"));
+  assert.equal(history.initialized, false);
+  assert.equal(indexMessage([q], "s", history), null);
+  assert.equal(deliveryHistory([entry], "p", "fork").full.size, 0);
+  assert.throws(() => deliveryHistory([{ ...entry, details: { ...receipt("p", "s", "full", [q]), records: [{}] } }], "p", "s"), /Invalid inbox delivery record/);
+});
+
+// The poll and every prompt read the history; a session's journal reaches tens of thousands of entries.
+test("the ledger reads the journal once, then only what was appended, and agrees with a scan of the whole journal", () => {
+  const entries: JournalEntry[] = [];
+  let copies = 0;
+  const header = {};
+  const journal = { getSessionId: () => "s", getHeader: () => header, getEntryCount: () => entries.length,
+    getEntries: () => { copies++; return entries; } } as unknown as JournalSource;
+  const ledger = new DeliveryLedger("p", "s");
+  const plain = (history: DeliveryHistory) => ({ initialized: history.initialized, versions: [...history.versions], full: [...history.full].sort() });
+  const outcome = (read: () => DeliveryHistory) => { try { return plain(read()); } catch (error) { return String(error); } };
+  const agree = (step: string) => assert.deepEqual(outcome(() => ledger.read(journal)), outcome(() => deliveryHistory(entries, "p", "s")), step);
+  agree("empty journal");
+  const pending = decision(1, {}), answered = decision(2, { status: "answered", answer: "yes", revision: 2, sessionId: "s" });
+  entries.push({ type: "message", message: { role: "user" } }, persisted(indexMessage([pending, answered], "s", empty())!));
+  agree("index receipt");
+  entries.push({ type: "custom_message", customType: NOTICE_TYPE, details: { ...receipt("p", "s", "full", [answered]), id: answered.id, revision: answered.revision } });
+  agree("full notice");
+  const read = decision(1, { status: "dismissed", revision: 3 });
+  entries.push({ type: "message", message: { role: "toolResult", toolName: TOOL_NAME, details: read, content: [{ type: "text", text: JSON.stringify(read) }] } });
+  agree("tool result");
+  entries.push({ type: "custom_message", customType: NOTICE_TYPE, details: { ...receipt("another-project", "s", "full", [decision(9, { revision: 4 })]), id: "Q9", revision: 4 } },
+    { type: "custom_message", customType: NOTICE_TYPE, details: { ...receipt("p", "fork", "full", [decision(8, { revision: 5 })]), id: "Q8", revision: 5 } });
+  agree("another project and another session");
+  const before = copies;
+  for (let i = 0; i < 50; i++) assert.ok(ledger.read(journal).full.has("Q1:3"));
+  assert.equal(copies, before, "an unchanged journal is not read again");
+  entries.push({ type: "custom_message", customType: INDEX_TYPE, details: { ...receipt("p", "s", "changes", []), records: [{}] } });
+  assert.throws(() => ledger.read(journal), /Invalid inbox delivery record/);
+  agree("an invalid receipt is a fault");
+  entries.push({ type: "custom_message", customType: NOTICE_TYPE, details: { ...receipt("p", "s", "full", [decision(3, { revision: 2 })]), id: "Q3", revision: 2 } });
+  agree("the fault stays: the invalid receipt is still in the journal");
+  entries.length = 0;
+  agree("a journal that does not continue the one read starts again");
+});
+
+test("the index lists operator actions beside questions, by kind and outcome, without their texts", () => {
+  const rows: InboxItem[] = [decision(1, { sessionId: "s" }), action(1, { sessionId: "s" }), decision(2, {}), action(2, {}),
+    decision(3, { status: "answered", revision: 2, answer: "SECRET ANSWER" }), action(3, { status: "done", revision: 2, note: "SECRET NOTE" }),
+    action(4, { status: "dismissed", revision: 2, note: "SECRET REASON" }), decision(4, { status: "dismissed", revision: 2 }),
+    action(5, { sessionId: "s", status: "done", revision: 2 })];
+  const update = indexMessage(rows, "s", empty()); assert.ok(update);
+  assert.deepEqual(update.content.split("\n").slice(0, -1), [
+    "Inbox — same project, index only",
+    "Unanswered questions in current session: Q1",
+    "Pending operator actions in current session: OA1",
+    "Unanswered questions in other sessions: Q2",
+    "Pending operator actions in other sessions: OA2",
+    "Answered in other sessions: Q3",
+    "Done in other sessions: OA3",
+    "Dismissed in other sessions: OA4, Q4",
+  ]);
+  assert.match(update.content.split("\n").at(-1)!, /^Use inbox get <id> for current details; list for overflow\. An index entry is not a delivered answer or report\./);
+  assert.doesNotMatch(update.content, /SECRET|OA5/, "this session's resolved items come as notices, not in the index");
+  assert.deepEqual(update.records.map((record) => `${record.id}:${record.status}`),
+    ["Q1:pending", "OA1:pending", "Q2:pending", "OA2:pending", "Q3:answered", "OA3:done", "OA4:dismissed", "Q4:dismissed"]);
+  assert.equal(indexMessage(rows, "s", deliveryHistory([persisted(update)], "p", "s")), null);
+});
+
+test("changes of operator actions say what happened to them", () => {
+  const first = [action(1, {}), action(2, {}), action(3, { status: "done", revision: 2 }), action(4, { status: "dismissed", revision: 2 })];
+  const initial = indexMessage(first, "s", empty()); assert.ok(initial);
+  const history = deliveryHistory([persisted(initial)], "p", "s");
+  const rows = [action(1, { status: "done", revision: 2, note: "SECRET NOTE" }), action(2, { status: "dismissed", revision: 2 }),
+    action(3, { status: "done", revision: 3, note: "SECRET NOTE" }), action(4, { status: "pending", revision: 3 }), action(5, { status: "done", revision: 4 })];
+  const update = indexMessage(rows, "s", history); assert.ok(update);
+  assert.match(update.content, /^Inbox changed — index only\n/);
+  assert.match(update.content, /OA1: pending → reported done \(revision 2; origin: other session\)/);
+  assert.match(update.content, /OA2: dismissed; not performed, not approval/);
+  assert.match(update.content, /OA3: report revised/);
+  assert.match(update.content, /OA4: reopened; previous report withdrawn/);
+  assert.match(update.content, /OA5: reported done \(revision 4/);
+  assert.doesNotMatch(update.content, /SECRET/);
+});
+
+test("a tool result counts as a full reading of an action only as the complete JSON of that action", () => {
+  const a = action(1, { status: "done", revision: 2, note: "Merged." });
+  const message = { role: "toolResult", toolName: TOOL_NAME, details: a, content: [{ type: "text", text: JSON.stringify(a) }] };
+  assert.deepEqual(fullToolVersion(message, "p"), { id: "OA1", revision: 2, status: "done" });
+  assert.ok(deliveryHistory([{ type: "message", message }], "p", "s").full.has("OA1:2"));
+  const summary = { id: a.id, kind: a.kind, request: a.request, status: a.status, revision: a.revision, project: "p" };
+  assert.equal(fullToolVersion({ ...message, content: [{ type: "text", text: JSON.stringify(summary) }] }, "p"), null, "a list row is not the item");
+  assert.equal(fullToolVersion({ ...message, content: [{ type: "text", text: JSON.stringify({ ...a, id: "Q1" }) }] }, "p"), null, "an action under a question's id");
+  assert.equal(fullToolVersion({ ...message, content: [{ type: "text", text: JSON.stringify({ ...decision(1, {}), id: "OA1" }) }] }, "p"), null, "a question under an action's id");
+  assert.equal(fullToolVersion({ ...message, content: [{ type: "text", text: JSON.stringify({ ...a, status: "answered" }) }] }, "p"), null, "a status of the other kind");
+});
+
+test("a recorded version names an item of either kind with a status of its kind", () => {
+  assert.deepEqual(itemVersion({ id: "OA12", revision: 3, status: "done", extra: 1 }), { id: "OA12", revision: 3, status: "done" });
+  assert.deepEqual(itemVersion({ id: "Q1", revision: 1, status: "pending" }), { id: "Q1", revision: 1, status: "pending" });
+  for (const value of [{ id: "Q1", revision: 1, status: "done" }, { id: "OA1", revision: 1, status: "answered" }, { id: "OA0", revision: 1, status: "done" },
+    { id: "oa1", revision: 1, status: "done" }, { id: "OA1", revision: 0, status: "done" }, { id: "OA1", revision: 1.5, status: "done" }, { id: "X1", revision: 1, status: "pending" }, null, "OA1"]) {
+    assert.equal(itemVersion(value), null, JSON.stringify(value));
+  }
+});
+
+// Sessions that ran the extension under its earlier name hold receipts under the earlier message types.
+test("receipts written under the earlier names keep counting", () => {
+  const rows = [decision(1, {}), decision(2, { sessionId: "s", status: "answered", revision: 2, answer: "yes" })];
+  const index = indexMessage(rows, "s", empty()); assert.ok(index);
+  const notice: JournalEntry = { type: "custom_message", customType: LEGACY_NOTICE_TYPE, details: { ...receipt("p", "s", "full", [rows[1]!]), id: "Q2", revision: 2 } };
+  const history = deliveryHistory([persisted(index, LEGACY_INDEX_TYPE), notice], "p", "s");
+  assert.equal(history.initialized, true);
+  assert.ok(history.full.has("Q2:2"));
+  assert.equal(indexMessage(rows, "s", history), null);
+  const unversioned: JournalEntry = { type: "custom_message", customType: LEGACY_NOTICE_TYPE, details: { project: "p", id: "Q7", revision: 4 } };
+  assert.ok(deliveryHistory([unversioned], "p", "s").full.has("Q7:4"), "notices from before receipts carried a version");
+  assert.equal(deliveryHistory([{ ...notice, customType: "another-extension" }], "p", "s").full.size, 0);
+});
