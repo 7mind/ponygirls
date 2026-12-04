@@ -37,6 +37,13 @@ let
   # two thirds of the bound, and the run, with six pieces and the verification still to come, outlasts the
   # activation, whose set-up unit is slowed by the same delay.
   slower = "600ms";
+  # While `delay` is on, the first connection the migration takes from its pool is nine round trips of 0.5 s (set-up,
+  # five of the login, the pool's two looks, the runtime's reset): 4.5 s under `database.limits.connectTimeoutMs`, 5 s
+  # by the modules' default. One run of the twenty on record, all emulated, ended `stage=source code=jdbc-08006`. The
+  # check gives that limit 20 s, four such connections' time: with 20 s and this delay the executable passed with a
+  # pause of 0.6 s added in the login or at the reset, which with 5 s ended it with that code. The pool's two looks
+  # keep a bound of their own, 1 s each: that pause in the first ended it with either value (`code=jdbc-unknown`).
+  connectTimeoutMs = 20000;
   # The generation of (a) of the procedure: both sections and the migration's unit.
   bothSections = { config, ... }: {
     ponygirls.serviceClickhouse = { enable = true; databases.haystack = { passwordFile = "${created}/password"; createPassword = true; }; };
@@ -103,7 +110,7 @@ in pkgs.testers.runNixOSTest {
     smind.services.haystack = let connection = config.ponygirls.servicePostgres.connections.haystack; in {
       enable = true;
       package = haystackPackage;
-      database = { inherit (connection) jdbcUrl readinessUnit; user = connection.databaseUser; passwordFile = connection.databasePasswordFile; limits.maxConnections = connection.maxConnections; };
+      database = { inherit (connection) jdbcUrl readinessUnit; user = connection.databaseUser; passwordFile = connection.databasePasswordFile; limits = { maxConnections = connection.maxConnections; inherit connectTimeoutMs; }; };
       # The browser's origin; TLS would end at an edge, which this check does not have.
       publicUrl = "https://memory.cutover.test";
       proxy.enable = false;
