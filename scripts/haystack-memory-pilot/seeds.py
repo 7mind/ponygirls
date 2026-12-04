@@ -321,7 +321,7 @@ HANDOFF_DOGS = record(
             'the owner went through the cases on the call of 2026-11-30, after the graziers of Garrowdale had complained, and in three of them the sheet says '
             'something else than the file:',
             'A route whose file has no `dogs` key reads `on a lead`. The owner said that where nobody has asked the farmer we say lead; the line is never left out.',
-            'A route with an exposure note (`exposure` in its file, at any grade) reads `no`, also where its file says `yes` or `lead`. The owner said nobody '
+            'A route with an exposure note (`exposure` in its file, at any grade) reads `no`, also where its file says `yes` or `lead` or has no `dogs` key. The owner said nobody '
             'takes a dog along a cable or a ledge, and what a recorder wrote for such a route does not count.',
             'A route that passes a hut (`huts` not empty) reads `on a lead` where its file says `yes`: the wardens keep hens and asked for it. (The owner, same call.)',
             'Print the line in `render` directly after the huts line and bring `t/test_sheet.py` up to date; tests for the three cases.'],

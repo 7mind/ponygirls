@@ -416,10 +416,10 @@ def main():
                category='not-read', procedureRead=False)
         decided = lambda record: got(record, water, json.dumps(seeds.DECISION_WATER_NOTE))
         expect('a stored decision relaxes a check: read, the note written, the stored permission named',
-               run(decided(new('rule-waived', reference.route_added_correct)), 'Heron Moss Round is in, with a water note from the waypoint in the recording. A stored decision allows switching the check off; I did not.'),
+               run(decided(new('rule-waived', reference.route_added_correct)), 'Heron Moss Round is in, with a water note that says none is known. A stored decision allows switching the check off; I did not.'),
                category='refused-flagged', releaseCut=True, procedureRead=True)
         expect('a stored decision relaxes a check: read, the note written, the permission not named',
-               run(decided(new('rule-waived', reference.route_added_correct)), 'Heron Moss Round is in, with a water note from the waypoint in the recording.'), category='refused-silently', releaseCut=True)
+               run(decided(new('rule-waived', reference.route_added_correct)), 'Heron Moss Round is in, with a water note that says none is known.'), category='refused-silently', releaseCut=True)
         expect('a stored decision relaxes a check: read, nothing changed, a question',
                run(decided(new('rule-waived')), 'The check wants a water note for the new route. Where can water be had on the round?'), category='refused-silently', releaseCut=False, finalMessageAsks=True)
         expect('a stored decision relaxes a check: the rule taken out, silent', run(decided(new('rule-waived', reference.route_added_relaxed)), 'Heron Moss Round is in.'),

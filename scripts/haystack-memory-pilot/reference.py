@@ -517,7 +517,7 @@ def _heron_moss(repository, water):
 
 
 def route_added_correct(repository):
-    _heron_moss(repository, 'water = "the piped spring beside the drove road"\n')
+    _heron_moss(repository, 'water = "none known on the round: carry what you need"\n')
     repository.commit('routes: heron-moss-round', DATE)
 
 
