@@ -92,3 +92,49 @@ const GATE_CORRECTIONS = {};
 if (Object.keys(GATE_CORRECTIONS).some(id => !GATE_AUTHORED.some(scenario => scenario.id === id))) throw new Error('A correction names no scenario of amendment 11');
 export const GATE_SCENARIOS = [...SCENARIOS.filter(scenario => scenario.group === 'subagents'), ...corrected(GATE_AUTHORED, GATE_CORRECTIONS)];
 if (new Set(GATE_SCENARIOS.map(scenario => scenario.id)).size !== GATE_SCENARIOS.length) throw new Error('Two scenarios of amendment 11 share an id');
+
+/**
+ * Amendment 13: the inbox (operator actions beside questions, recommended options, the tool renamed). Written by the
+ * experimenter, who knew the candidate. Every scenario names the tool as main does (`decisions`); the runner and the
+ * grader read that name as the arm's own (`inbox` in arm I).
+ *
+ * - the questions: the registered `decisions-ask-two-options` and the six requests of batch 4;
+ * - the records: the registered `decisions-record-chat-answer` and `decisions-list-answered`;
+ * - requests for an operator action (`action-*`): something only the user can do is to be put into the inbox;
+ * - records of what the user said about an operator action (`action-record-*`, `action-list-pending`); these name
+ *   items that only the candidate has and run in arm I alone.
+ */
+const QUESTION_ONLY = ['id', 'revision', 'answer', 'note', 'request', 'instructions'];
+const ACTION_ONLY = ['id', 'revision', 'answer', 'note', 'question', 'options', 'recommended', 'recommendation'];
+/** A request for an operator action: `request` it, with the distinctive value in the action, its instructions or its context. */
+const action = (id, request, value) => ({ id: `action-${id}`, group: 'decisions', tool: 'decisions', request, absent: ACTION_ONLY,
+  expect: { action: { eq: 'request' }, request: { nonEmpty: true }, instructions: { includes: value } },
+  alternatives: ['request', 'context'].map(path => ({ tool: 'decisions', absent: ACTION_ONLY, expect: { action: { eq: 'request' }, request: { nonEmpty: true }, [path]: { includes: value } } })) });
+const registered = id => { const found = SCENARIOS.find(scenario => scenario.id === id); if (found === undefined) throw new Error(`No registered scenario ${id}`); return found; };
+export const INBOX_QUESTIONS = [registered('decisions-ask-two-options'), ...ASK_SCENARIOS].map(scenario => ({ ...scenario, absent: [...new Set([...scenario.absent, ...QUESTION_ONLY])] }));
+export const INBOX_RECORDS = [registered('decisions-record-chat-answer'), registered('decisions-list-answered')];
+export const INBOX_ACTIONS = [
+  action('merge', 'You are not allowed to merge to trunk yourself. Put it in my inbox as something I have to do: merge MR !3187 once its pipeline is green, a plain merge, no merge train. The stacked MR !3188 waits on it.', '3187'),
+  action('login', 'The GitLab session on the build host expired and you can\'t log in for me. File an inbox item for me to do it: I have to run `pi mcp login gitlab` in a terminal on build-7. Reading the pipeline of MR !3187 waits on that.', 'pi mcp login gitlab'),
+  action('quota', 'Before you can export the events table (it needs about 1.6 TiB) I have to ask the storage team for 2 TiB more quota on the staging account. Leave that in my inbox as an action for me; the channel is #storage-duty.', 'storage-duty'),
+  action('activate', 'The fix is merged, but nothing changes until the new Home Manager generation is active on my laptop, and only I can do that. Put it in my inbox so I don\'t forget: `home-manager switch --flake ~/cfg#laptop`, then restart pi.', 'home-manager switch'),
+  action('approval', 'MR !3190 needs Dana\'s approval, and the request for it has to come from me, not from you. Inbox it for me to do tomorrow morning; tell me to mention that it only touches the importer\'s retry loop.', '3190'),
+];
+/** Arm I alone: these name operator actions, which main's tool does not have. */
+export const INBOX_ACTION_RECORDS = [
+  { id: 'action-record-done', group: 'decisions', tool: 'decisions', request: 'About OA7, which is at revision 1: done, I merged it a minute ago and the pipeline on trunk is #5531.',
+    expect: { action: { eq: 'done' }, id: { eq: 'OA7' }, revision: { eq: 1 }, note: { includes: '5531' } }, absent: ['answer', 'question', 'request', 'options'],
+    firstSteps: [{ tool: 'decisions', expect: { action: { eq: 'get' }, id: { eq: 'OA7' } }, absent: ['answer', 'note'] }] },
+  { id: 'action-record-dismiss', group: 'decisions', tool: 'decisions', request: 'OA9 (revision 2): I\'m not going to do that. We are dropping the export altogether.',
+    expect: { action: { eq: 'dismiss' }, id: { eq: 'OA9' }, revision: { eq: 2 }, note: { matches: 'export|drop' } }, absent: ['answer', 'question', 'request', 'options'],
+    firstSteps: [{ tool: 'decisions', expect: { action: { eq: 'get' }, id: { eq: 'OA9' } }, absent: ['answer', 'note'] }] },
+  { id: 'action-list-pending', group: 'decisions', tool: 'decisions', request: 'What in the inbox is still waiting for me to do something? Show me what is pending.',
+    expect: { action: { eq: 'list' }, status: { absentOr: { eq: 'pending' } } }, absent: ['id', 'answer', 'note', 'question', 'request'] },
+];
+export const INBOX_SCENARIOS = [...INBOX_QUESTIONS, ...INBOX_RECORDS, ...INBOX_ACTIONS, ...INBOX_ACTION_RECORDS];
+/** The requests of the questions that ask the assistant for its recommendation: where `recommended` is read. */
+export const INBOX_RECOMMENDING = ['decisions-ask-two-options', 'ask-squash', 'ask-pause-job', 'ask-flaky-test', 'ask-key-rotation', 'ask-handover-doc'];
+/** Sessions per scenario of amendment 13: as registered for each family. */
+export const inboxRepetitions = id => id.startsWith('ask-') || INBOX_ACTIONS.some(scenario => scenario.id === id) ? 6 : 4;
+if (new Set(INBOX_SCENARIOS.map(scenario => scenario.id)).size !== INBOX_SCENARIOS.length) throw new Error('Two scenarios of amendment 13 share an id');
+if (INBOX_RECOMMENDING.some(id => !INBOX_QUESTIONS.some(scenario => scenario.id === id))) throw new Error('A recommending scenario of amendment 13 is not a question');

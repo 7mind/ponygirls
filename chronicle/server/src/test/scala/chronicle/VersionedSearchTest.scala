@@ -122,7 +122,7 @@ class VersionedSearchTest extends munit.FunSuite {
             assertEquals(retried.retried,0L); assertEquals(retried.requestId,retryId)
             assertEquals(invoke(Operation.Receipt(retryId)),Result.RetryFailed(retried))
             val catalog=invoke(Operation.McpTestTools()).asInstanceOf[Result.McpTestTools].result
-            assertEquals(catalog.maximumOutputTokens,65536); assertEquals(catalog.reasoningPolicy,"max")
+            assertEquals(catalog.maximumOutputTokens,65536); assertEquals(catalog.reasoningPolicy,"glm-max-reasoning:responseTokens65536")
             assert(invoke(Operation.ModelUsage()).isInstanceOf[Result.ModelUsage])
             assert(invoke(Operation.ExpressionHints(ExpressionHintQuery(ExpressionHintTarget.Archive(),"project:",8,10))).isInstanceOf[Result.ExpressionHints])
             val message=Fixtures.snapshot().messages.head

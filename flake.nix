@@ -510,8 +510,8 @@
             export HOME=$TMPDIR
             sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
             cp -r ${./nix/pkg/pi-extensions/ponygirls-historian} ponygirls-historian
-            mkdir -p ponygirls-decisions/src
-            cp ${./nix/pkg/pi-extensions/ponygirls-decisions/src/project.ts} ponygirls-decisions/src/project.ts
+            mkdir -p ponygirls-inbox/src
+            cp ${./nix/pkg/pi-extensions/ponygirls-inbox/src/project.ts} ponygirls-inbox/src/project.ts
             chmod -R u+w ponygirls-historian
             cd ponygirls-historian
             mkdir -p node_modules/@ponygirls node_modules/@earendil-works
@@ -529,23 +529,23 @@
             PI_HISTORIAN_EXTENSION=${self.packages.${system}.ponygirls-pi-extensions}/ponygirls-historian/index.ts node --test tests/host.test.mjs
             touch $out
           '';
-          ponygirls-decisions = pkgs.runCommand "ponygirls-decisions-test" {
+          ponygirls-inbox = pkgs.runCommand "ponygirls-inbox-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.git ];
-            PI_DECISIONS_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            PI_INBOX_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
             PI_OFFLINE = "1";
             PI_TELEMETRY = "0";
           } ''
             export HOME=$TMPDIR
-            cp -r ${./nix/pkg/pi-extensions/ponygirls-decisions} ponygirls-decisions
-            chmod -R u+w ponygirls-decisions
-            cd ponygirls-decisions
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-inbox} ponygirls-inbox
+            chmod -R u+w ponygirls-inbox
+            cd ponygirls-inbox
             mkdir -p node_modules/@earendil-works
             mkdir -p node_modules/@ponygirls && ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
             ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
-            ln -s "$PI_DECISIONS_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
-            ln -s "$PI_DECISIONS_SDK_ROOT/node_modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
-            ln -s "$PI_DECISIONS_SDK_ROOT/node_modules/typebox" node_modules/typebox
-            ln -s "$PI_DECISIONS_SDK_ROOT/node_modules/@types" node_modules/@types
+            ln -s "$PI_INBOX_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            ln -s "$PI_INBOX_SDK_ROOT/node_modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
+            ln -s "$PI_INBOX_SDK_ROOT/node_modules/typebox" node_modules/typebox
+            ln -s "$PI_INBOX_SDK_ROOT/node_modules/@types" node_modules/@types
             tsc -p tsconfig.json
             node --test tests/*.test.ts tests/*.test.mjs
             touch $out

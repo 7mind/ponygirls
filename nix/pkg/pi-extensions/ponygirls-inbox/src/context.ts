@@ -1,10 +1,8 @@
 /**
- * Historical title-summary `decisions-context` messages, collapsed to one line
- * in the transcript (ctrl+o shows pi's default full rendering). Only the displayed
- * form changes; the message content sent to the model is untouched.
+ * Index messages from before the index carried receipts listed question titles. They are collapsed to one line
+ * in the transcript (ctrl+o shows pi's default full rendering). Only the displayed form changes; the message
+ * content is untouched, and the extension no longer sends such messages to the model.
  */
-
-export const CONTEXT_TYPE = "decisions-context";
 
 const QUESTION_LINE = /^(Q\d+) \[(pending|answered|dismissed)\] /;
 

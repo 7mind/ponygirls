@@ -15,7 +15,7 @@ abstract class ModelAccountingContract extends munit.FunSuite {
   protected def connection(app: HttpApp[IO],config: Config): Resource[IO,(Client[IO],String)]
   private def configured: Config = {
     val base=Fixtures.config()
-    base.copy(annotation=base.annotation.copy(timeoutSeconds=900,requestPolicy=AnnotationRequestPolicy("glm-max-reasoning:responseTokens65536",65536,io.circe.Json.obj())),indexing=IndexingCapacity(2,1,2))
+    base.copy(annotation=base.annotation.copy(timeoutSeconds=900,requestPolicy=AnnotationRequestPolicy("glm-max-reasoning:responseTokens65536",65536,io.circe.Json.obj("chat_template_kwargs"->io.circe.Json.obj("reasoning_effort"->io.circe.Json.fromString("max"))))),indexing=IndexingCapacity(2,1,2))
   }
   private def telemetry(config: Config): IO[ModelTelemetry] = ModelTelemetry.make(new JavaModelTelemetryClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]))
   private def row(value: ModelUsageSnapshot,purpose: ModelWorkload): ModelWorkloadUsage = value.samples.find(_.purpose==purpose).get
