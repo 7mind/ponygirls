@@ -363,6 +363,8 @@ export class CodegraphWorkspace {
     if (!useAll) {
       const entry = await this.target(path, token);
       this.guard(token, entry.project.root);
+      // A scope at work is not probed: that it is working is its status. A batch skips it the same way.
+      if (action === "status" && entry.session.state.phase === "working") return;
       await this.run(entry, action);
       return;
     }

@@ -295,6 +295,25 @@ test("busy projects are reported but do not abort a batch for other roots", asyn
   await f.workspace.shutdown();
 });
 
+// The /pony overview opens the status with `/cg` whatever the scope does; while it indexes is when one looks.
+test("status of a scope at work probes nothing and shows it as working; another action there is still refused", async () => {
+  const f = fixture();
+  await f.workspace.start(true);
+  f.holds.set("/workspace/a", new Promise(() => {}));
+  const query = f.workspace.query("a");
+  const cancelled = assert.rejects(query, /cancelled/i);
+  await new Promise((resolve) => setImmediate(resolve));
+  const calls = [...f.calls];
+  await f.workspace.perform("status", "a", false);
+  assert.deepEqual(f.calls, calls, "no probe was started beside the work in progress");
+  const snapshot = await f.workspace.snapshot("a");
+  assert.deepEqual(snapshot.scopes.map((scope) => [scope.root, scope.phase]), [["/workspace/a", "working"]]);
+  await assert.rejects(f.workspace.perform("sync", "a", false), /Codegraph busy at \/workspace\/a; \/cg cancel PATH to stop/);
+  await f.workspace.cancel(null, true);
+  await cancelled;
+  await f.workspace.shutdown();
+});
+
 test("rediscovery removes stale roots and replaces changed project identities", async () => {
   const f = fixture();
   await f.workspace.start(true);
