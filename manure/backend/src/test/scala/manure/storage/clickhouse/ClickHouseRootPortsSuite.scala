@@ -454,6 +454,43 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
     }
   }
 
+  // The first review's finding `admission-failure-type` is not built as it asked (the second ruling on it): a refusal
+  // of the engine's admission is the shared runtime's failure with its code, the type and the codes by which Manure's
+  // callers know such a refusal on PostgreSQL too, and the root ports hand it on untranslated. This case holds that.
+  // The queue is filled without a wait: one unit stands inside its work, and a second has arrived behind it.
+  test("a refusal of the engine's admission passes through the root ports as it is, the runtime's failure with its code: admission-full from the unit of the binding, from migrate and from an exclusive unit while the writers' queue is full, and from an observation and the views while the readers admit no more; no work runs, nothing is written, and the ports answer again once the units have ended") {
+    deployed { (files,store) =>
+      val config = ClickHouseLeg.config(store.database)
+      // One writing unit may wait behind the one that runs, and one reading unit runs with none waiting.
+      val narrow = config.copy(writers = config.writers.copy(maxQueued = 1),readers = config.readers.copy(maxActive = 1,maxQueued = 0))
+      ClickHouseEngine.resource(narrow).use { engine =>
+        val (root,commands) = (new ClickHouseRootBinding(engine,files.lease),new ClickHouseRootMigration(engine,store.database.endpoint))
+        val full = ponygirls.runtime.RuntimeFailure("admission-full")
+        val (writing,reading,release) = (new CountDownLatch(1),new CountDownLatch(1),new CountDownLatch(1))
+        for
+          own <- bound(store,files)
+          before <- IO.blocking(units(store))
+          running <- engine.write { _ => writing.countDown(); Engines.await(release) }.start
+          _ <- IO.blocking(Engines.await(writing))
+          waiting <- Engines.arriving(engine)(_ => ())
+          writers <- List(root.initialize(_ => fail("the work of a unit ran that the queue had refused")),root.migrate(),
+            commands.exclusive(_ => fail("the work of a unit ran that the queue had refused"))).traverse(failed)
+          held <- engine.read { _ => reading.countDown(); Engines.await(release) }.start
+          _ <- IO.blocking(Engines.await(reading))
+          readers <- List(root.observe(),commands.snapshot(identity),commands.read(identity)).traverse(failed)
+          _ <- IO(release.countDown())
+          _ <- running.joinWithNever *> waiting *> held.joinWithNever
+          after <- IO.blocking(units(store))
+          observed <- root.observe()
+          view <- commands.exclusive(_.view.binding)
+        yield
+          assertEquals((writers,readers),(List.fill(3)(full),List.fill(3)(full)))
+          assertEquals((full.getMessage,after),("admission-full",before),"the code is the whole message, and no refused call wrote")
+          assertEquals((observed,view),(empty.copy(binding=Some(own)),own: RootBinding))
+      }
+    }
+  }
+
   test("the root is validated when the work of the unit of the binding begins and once more when it has returned, and so is an observation's: on a root that was replaced under its path an observation fails, with the engine's tables and without them, and the work does not run; a root that is replaced while the work runs writes nothing, neither the binding the work adopted nor a mark") {
     ClickHouseLeg.owned.use { (deployment,store) => RootDirectories.resource(deployment.config,true).use { files => binding(store,files).use { root =>
       val own = RootBinding.physical(files.payload)

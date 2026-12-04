@@ -15,6 +15,9 @@ package manure.storage.clickhouse
   * The other failures of this store are the engine's and pass through the storage as they are: the four classes
   * (`ponygirls.storage.StorageFailure`), the engine's own (`ponygirls.clickhouse.ClickHouseFailure`: a database
   * without the engine's log fails a unit `store-unavailable`) and those of its queue and its readers' admission.
+  * The last are the shared runtime's `ponygirls.runtime.RuntimeFailure` with the codes `admission-full`,
+  * `admission-timeout` and `runtime-closed`: the type and the codes by which the service's callers know a refused
+  * admission on PostgreSQL as well, so the storage does not translate them. Their unit did not start.
   *
   * The message is the reason's code and holds nothing of a row.
   */
