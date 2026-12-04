@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="waymark" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>Quarry Incline</name>
+    <trkseg>
+      <trkpt lat="46.79000" lon="9.88000"><ele>1150.0</ele></trkpt>
+      <trkpt lat="46.79065" lon="9.88047"><ele>1161.4</ele></trkpt>
+      <trkpt lat="46.79129" lon="9.88094"><ele>1172.8</ele></trkpt>
+      <trkpt lat="46.79194" lon="9.88141"><ele>1184.2</ele></trkpt>
+      <trkpt lat="46.79258" lon="9.88188"><ele>1195.6</ele></trkpt>
+      <trkpt lat="46.79323" lon="9.88236"><ele>1206.9</ele></trkpt>
+      <trkpt lat="46.79387" lon="9.88283"><ele>1218.3</ele></trkpt>
+      <trkpt lat="46.79452" lon="9.88330"><ele>1229.7</ele></trkpt>
+      <trkpt lat="46.79516" lon="9.88377"><ele>1241.1</ele></trkpt>
+      <trkpt lat="46.79581" lon="9.88424"><ele>1252.5</ele></trkpt>
+      <trkpt lat="46.79645" lon="9.88471"><ele>1263.9</ele></trkpt>
+      <trkpt lat="46.79710" lon="9.88518"><ele>1275.3</ele></trkpt>
+      <trkpt lat="46.79774" lon="9.88565"><ele>1286.7</ele></trkpt>
+      <trkpt lat="46.79839" lon="9.88609"><ele>1298.1</ele></trkpt>
+      <trkpt lat="46.79910" lon="9.88588"><ele>1309.4</ele></trkpt>
+      <trkpt lat="46.79981" lon="9.88568"><ele>1320.8</ele></trkpt>
+      <trkpt lat="46.80051" lon="9.88547"><ele>1332.2</ele></trkpt>
+      <trkpt lat="46.80122" lon="9.88526"><ele>1343.6</ele></trkpt>
+      <trkpt lat="46.80193" lon="9.88506"><ele>1355.0</ele></trkpt>
+      <trkpt lat="46.80263" lon="9.88485"><ele>1366.4</ele></trkpt>
+      <trkpt lat="46.80334" lon="9.88464"><ele>1377.8</ele></trkpt>
+      <trkpt lat="46.80405" lon="9.88444"><ele>1389.2</ele></trkpt>
+      <trkpt lat="46.80476" lon="9.88423"><ele>1400.6</ele></trkpt>
+      <trkpt lat="46.80546" lon="9.88402"><ele>1411.9</ele></trkpt>
+      <trkpt lat="46.80617" lon="9.88382"><ele>1423.3</ele></trkpt>
+      <trkpt lat="46.80688" lon="9.88361"><ele>1434.7</ele></trkpt>
+      <trkpt lat="46.80759" lon="9.88341"><ele>1446.1</ele></trkpt>
+      <trkpt lat="46.80829" lon="9.88320"><ele>1457.5</ele></trkpt>
+      <trkpt lat="46.80894" lon="9.88326"><ele>1468.9</ele></trkpt>
+      <trkpt lat="46.80945" lon="9.88401"><ele>1480.3</ele></trkpt>
+      <trkpt lat="46.80996" lon="9.88475"><ele>1491.7</ele></trkpt>
+      <trkpt lat="46.81047" lon="9.88550"><ele>1503.1</ele></trkpt>
+      <trkpt lat="46.81098" lon="9.88624"><ele>1514.4</ele></trkpt>
+      <trkpt lat="46.81149" lon="9.88699"><ele>1525.8</ele></trkpt>
+      <trkpt lat="46.81201" lon="9.88773"><ele>1537.2</ele></trkpt>
+      <trkpt lat="46.81252" lon="9.88848"><ele>1548.6</ele></trkpt>
+      <trkpt lat="46.81303" lon="9.88922"><ele>1560.0</ele></trkpt>
+      <trkpt lat="46.81354" lon="9.88997"><ele>1550.0</ele></trkpt>
+      <trkpt lat="46.81405" lon="9.89071"><ele>1540.0</ele></trkpt>
+      <trkpt lat="46.81456" lon="9.89146"><ele>1530.0</ele></trkpt>
+      <trkpt lat="46.81507" lon="9.89220"><ele>1520.0</ele></trkpt>
+    </trkseg>
+  </trk>
+</gpx>

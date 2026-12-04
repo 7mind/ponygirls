@@ -218,7 +218,7 @@ final class PoolWiringTest extends munit.FunSuite {
       }
       val db=Database.withRuntime(config,IndexProfileCatalog.current(config),BlockingJdbcDatabase.withConnectionFactory(config.jdbcConfig,factory))
       try {
-        db.transaction(c => Sql.exec(c,"TRUNCATE ch_collector_progress,ch_tokens,ch_mutations CASCADE"))
+        db.transaction(c => Sql.exec(c,"TRUNCATE ch_collector_progress,ponygirls_account_tokens,ch_mutations CASCADE"))
         val auth=new Auth(db,config)
         val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
         def token(scope: Scope): String = auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(s"pool-$scope",List(scope)))).asInstanceOf[Result.Token].result.secret.get

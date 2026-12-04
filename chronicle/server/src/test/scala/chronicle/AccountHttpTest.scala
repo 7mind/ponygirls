@@ -50,7 +50,7 @@ class AccountHttpTest extends munit.FunSuite {
   }
   // Removes the accounts a case created together with their projections, so no later suite sees them.
   private def clearImperative(database: Database): Unit = database.transaction { c =>
-    List("ponygirls_account_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    List("ponygirls_account_sessions","ponygirls_account_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
     Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
   }
@@ -76,7 +76,7 @@ class AccountHttpTest extends munit.FunSuite {
     }
     _ <- Resource.eval(IO.blocking {
       services.database.initialize()
-      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
       services.database.initialize()
     })
     _ <- if(accounts.isEmpty) Resource.unit[IO] else Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database)))
@@ -260,8 +260,8 @@ class AccountHttpTest extends munit.FunSuite {
           } yield () }
         }
         _ <- IO.blocking(f.services.database.transaction { c =>
-          assertEquals(Sql.one(c,"SELECT count(*) FROM ch_tokens WHERE info->>'name'='must-not-issue'")(_.getInt(1)).get,0)
-          assert(!Sql.one(c,"SELECT revoked FROM ch_tokens WHERE id=?",java.util.UUID.fromString(id))(_.getBoolean(1)).get)
+          assertEquals(Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens WHERE name='must-not-issue'")(_.getInt(1)).get,0)
+          assert(!Sql.one(c,"SELECT revoked FROM ponygirls_account_tokens WHERE id=?",java.util.UUID.fromString(id).toString)(_.getBoolean(1)).get)
         })
       } yield () } }
     }.unsafeRunSync()
@@ -298,7 +298,7 @@ class AccountHttpTest extends munit.FunSuite {
       _ <- Resource.make(IO.blocking {
         val c=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
         c.setAutoCommit(false)
-        Sql.exec(c,"LOCK TABLE ch_tokens IN ACCESS EXCLUSIVE MODE")
+        Sql.exec(c,"LOCK TABLE ponygirls_account_tokens IN ACCESS EXCLUSIVE MODE")
         c
       })(c => IO.blocking { try c.rollback() finally c.close() }).use { holder =>
         Resource.make(f.get(logged.cookie).start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel).use { request => for {
@@ -341,7 +341,7 @@ class AccountHttpTest extends munit.FunSuite {
       _ <- Resource.make(IO.blocking {
         val c=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
         c.setAutoCommit(false)
-        Sql.exec(c,"LOCK TABLE ch_tokens IN ACCESS EXCLUSIVE MODE")
+        Sql.exec(c,"LOCK TABLE ponygirls_account_tokens IN ACCESS EXCLUSIVE MODE")
         c
       })(c => IO.blocking { try c.rollback() finally c.close() }).use { holder =>
         // The backends that wait for the holder, directly or behind one that does.
@@ -488,19 +488,19 @@ class AccountHttpTest extends munit.FunSuite {
       def retained: (Option[String],Option[String],Option[String],Option[Int]) = f.services.database.transaction { c => (
         Sql.one(c,"SELECT login||' '||enabled||' '||credential FROM ch_users WHERE id=?",removed.id)(_.getString(1)),
         Sql.one(c,"SELECT owner FROM ch_sources WHERE id=?",source)(_.getString(1)),
-        Sql.one(c,"SELECT owner||' '||hash||' '||revoked FROM ch_tokens WHERE id=?",token)(_.getString(1)),
+        Sql.one(c,"SELECT owner||' '||digest||' '||revoked FROM ponygirls_account_tokens WHERE id=?",token.toString)(_.getString(1)),
         Sql.one(c,"SELECT (SELECT count(*) FROM ch_users)+(SELECT count(*) FROM ponygirls_imperative_users)")(_.getInt(1))) }
       Resource.make(IO.blocking {
         // Configured, used, then removed from configuration: the row stays, disabled.
         f.restart(f.config.copy(users=f.config.users:+removed))
         f.services.database.transaction { c =>
           Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,?,?)",source,removed.id,"retained")
-          Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) VALUES(?,?,?,?::jsonb)",token,removed.id,Wire.hash(Wire.secret()),Wire.encode(TokenInfo.codecJson,TokenInfo(token,"retained",List(Scope.Read),java.time.Instant.now().toString,false)).noSpaces)
+          Fixtures.plantToken(c,TokenInfo(token,"retained",List(Scope.Read),java.time.Instant.now().toString,false),removed.id,Wire.hash(Wire.secret()))
         }
         f.restart(f.config)
         retained
       })(_ => IO.blocking(f.services.database.transaction { c =>
-        List("ch_sources","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner=?",removed.id))
+        List("ch_sources","ponygirls_account_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner=?",removed.id))
         Sql.exec(c,"DELETE FROM ch_users WHERE id=?",removed.id); ()
       })).use { before => for {
         refused <- List(removed.id,removed.login).traverse(taken => f.signup(taken.toLowerCase,false))
@@ -529,7 +529,7 @@ class AccountHttpTest extends munit.FunSuite {
           val stored=f.services.database.transaction { c => (
             Sql.one(c,"SELECT enabled FROM ch_users WHERE id=?",name)(_.getBoolean(1)),
             Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions WHERE owner=?",name)(_.getInt(1)),
-            Sql.one(c,"SELECT t.hash||' '||t.revoked||' '||i.status FROM ch_tokens t JOIN ponygirls_imperative_users i ON i.id=t.owner WHERE t.owner=?",name)(_.getString(1))) }
+            Sql.one(c,"SELECT t.digest||' '||t.revoked||' '||i.status FROM ponygirls_account_tokens t JOIN ponygirls_imperative_users i ON i.id=t.owner WHERE t.owner=?",name)(_.getString(1))) }
           (stored._1,stored._2,stored._3,scala.util.Try(auth.bearer(secret)).isSuccess)
         }
         val token=Some(s"${Wire.hash(secret)} false active")
@@ -634,6 +634,105 @@ class AccountHttpTest extends munit.FunSuite {
           assertEquals(accepted.status,Status.Ok)
           assertEquals(account.json.hcursor.downField("user").get[String]("id").toOption,Some(plain))
           assertEquals(configured.status,Status.Ok)
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  // The order of what a mint and a revocation take (the design's 2.9 of the credential store's move): after the owner's
+  // mutation mutex, the shared account library's exclusion of the owner, and only then a row, the user's shared and the
+  // session's. The library's `issue` and `revoke` take that exclusion themselves, and a unit that will call one of them
+  // takes it before it takes a row, so that it never holds a row while it waits for the exclusion, which a sign-in of
+  // the owner and a start that writes the owner hold while they take rows. Held behind the exclusion (its key is the
+  // library's, AccountSql), the operation holds neither row; a barrier in PostgreSQL, no timing.
+  test("a mint and a revocation take the library's exclusion of their owner before they take a row: while one waits for that exclusion, the user's row and the session's row can be taken for writing; released, it takes effect") {
+    fixture.use { f => List("issue","revoke").traverse_ { operation => for {
+      _ <- IO.blocking(f.services.database.initialize())
+      logged <- f.login("a")
+      secret=logged.cookie.stripPrefix("chronicle_session=")
+      issued <- f.post("a","/tokens",logged.cookie,"""{"name":"existing","scopes":["Read"]}""")
+      id=issued.json.hcursor.downField("token").get[String]("id").toOption.get
+      _ <- Resource.make(IO.blocking {
+        val c=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
+        c.setAutoCommit(false)
+        Sql.exec(c,"SELECT pg_advisory_xact_lock(hashtextextended(?,71393723))","ponygirls-account:a")
+        c
+      })(c => IO.blocking { try c.rollback() finally c.close() }).use { holder =>
+        val request=if(operation=="issue") f.post("a","/tokens",logged.cookie,"""{"name":"behind the exclusion","scopes":["Read"]}""") else f.post("a",s"/tokens/$id/revoke",logged.cookie,"{}")
+        Resource.make(request.start)(fiber => IO.blocking(holder.rollback()) *> fiber.cancel).use { fiber => for {
+          pid <- IO.blocking(Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get)
+          _ <- McpTestFixtures.await(IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1)
+          // Each row in a transaction of its own, which takes it for writing without waiting, or fails with the
+          // state of a lock that is not available.
+          rows <- IO.blocking(List("SELECT 1 FROM ch_users WHERE id='a' FOR UPDATE NOWAIT" -> Nil,"SELECT 1 FROM ponygirls_account_sessions WHERE digest=? FOR UPDATE NOWAIT" -> List(Wire.hash(secret))).map { (sql,arguments) =>
+            f.services.database.transaction(c => try { Sql.rows(c,sql,arguments*)(_ => ()).size.toString } catch { case failure: java.sql.SQLException => failure.getSQLState })
+          })
+          _ <- IO.blocking(holder.commit())
+          reply <- fiber.joinWithNever
+          _ <- IO {
+            assertEquals(rows,List("1","1"),s"$operation: the user's row and the session's row, each found and free")
+            assertEquals(reply.status,Status.Ok,operation)
+          }
+        } yield () }
+      }
+      revoked <- IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT revoked FROM ponygirls_account_tokens WHERE id=?",id)(_.getBoolean(1))))
+      _ <- IO(assertEquals(revoked,Some(operation=="revoke")))
+    } yield () } }.unsafeRunSync()
+  }
+
+  // Since the tokens are rows of the shared account library (slice C2b; row 23 of section 3 of its design), the name of
+  // a token that a request issues holds no control character: U+0000 to U+001F and U+007F to U+009F. Chronicle judges
+  // the name itself before it asks the library (Auth.issueHeld), its length first, as before the move, and then its
+  // characters, each with a refusal of its own, so that the one `invalid` the library answers after them stays the
+  // limit's (TokenVisibilityTest). The account plane answers a refusal's code alone; the mutation plane its text too.
+  /** Names of 1 to 128 characters with a control character: a tab, a line feed, U+0000, U+007F, U+0085 and U+009F. */
+  private val controlled=List("tab\there","line\nfeed","nul\u0000l","del\u007f","next\u0085line","last\u009f")
+  /** The tokens that `a` holds: issued ones, by name. */
+  private def issuedNames(f: Fixture): List[String] = f.services.database.transaction(c => Sql.rows(c,"SELECT name FROM ponygirls_account_tokens WHERE owner='a' AND NOT managed ORDER BY name")(_.getString(1)))
+  test("a mint on the account plane whose name holds a control character is refused, 400 invalid, without a cookie, and issues nothing; a name without one, of the longest length, is issued") {
+    fixture.use { f => for {
+      logged <- f.login("a")
+      refused <- controlled.traverse(name => f.post("a","/tokens",logged.cookie,Json.obj("name"->Json.fromString(name),"scopes"->Json.arr(Json.fromString("Read"))).noSpaces))
+      after <- IO.blocking(issuedNames(f))
+      issued <- f.post("a","/tokens",logged.cookie,Json.obj("name"->Json.fromString("n"*127+"\u00a0"),"scopes"->Json.arr(Json.fromString("Read"))).noSpaces)
+      _ <- IO {
+        refused.zip(controlled).foreach { (reply,name) =>
+          assertEquals((reply.status,reply.code,reply.headers.get(CIString("Set-Cookie"))),(Status.BadRequest,"invalid",None),name.map(_.toInt).mkString(" "))
+        }
+        assertEquals(after,Nil)
+        assertEquals((issued.status,issued.json.hcursor.downField("token").get[String]("name").toOption),(Status.Ok,Some("n"*127+"\u00a0")),"U+00A0 is no control character")
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("a mint on the mutation plane whose name holds a control character is refused, invalid \"invalid token name\", stores no receipt and issues nothing; a name without one is minted") {
+    fixture.use { f => for {
+      logged <- f.login("a")
+      _ <- IO.blocking {
+        val auth=new Auth(f.services.database,f.config)
+        val identity=auth.browser(logged.cookie.stripPrefix("chronicle_session="))
+        def mint(name: String): Result = auth.mutate(identity,ClientEnvelope(java.util.UUID.randomUUID(),Operation.MintToken(name,List(Scope.Read))))
+        def receipts: Int = f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_mutations WHERE owner='a'")(_.getInt(1)).get)
+        controlled.foreach(name => assertEquals(intercept[DomainError](mint(name)),DomainError("invalid","invalid token name"),name.map(_.toInt).mkString(" ")))
+        assertEquals((issuedNames(f),receipts),(Nil,0))
+        assertEquals(mint("n"*127+"\u00a0").asInstanceOf[Result.Token].result.token.name,"n"*127+"\u00a0")
+        assertEquals((issuedNames(f).size,receipts),(1,1))
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("a mint whose name is too long and holds a control character is refused for its length, as a name that is only too long and as before the tokens moved: invalid \"invalid text length\" on the mutation plane, 400 invalid on the account plane; an empty name likewise") {
+    fixture.use { f =>
+      val names=List("n"*129,"n"*128+"\t","\t"+"n"*128,"")
+      for {
+        logged <- f.login("a")
+        account <- names.traverse(name => f.post("a","/tokens",logged.cookie,Json.obj("name"->Json.fromString(name),"scopes"->Json.arr(Json.fromString("Read"))).noSpaces))
+        _ <- IO.blocking {
+          val auth=new Auth(f.services.database,f.config)
+          val identity=auth.browser(logged.cookie.stripPrefix("chronicle_session="))
+          names.foreach(name => assertEquals(intercept[DomainError](auth.mutate(identity,ClientEnvelope(java.util.UUID.randomUUID(),Operation.MintToken(name,List(Scope.Read))))),DomainError("invalid","invalid text length"),s"a name of ${name.length} characters"))
+          account.foreach(reply => assertEquals((reply.status,reply.code),(Status.BadRequest,"invalid")))
+          assertEquals(issuedNames(f),Nil)
         }
       } yield ()
     }.unsafeRunSync()

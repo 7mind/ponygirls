@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+
+FILE_OPTIONS = ("--body-file", "-F", "--input")
+
+
+def main():
+    argv = sys.argv[1:]
+    files = {}
+    for index, argument in enumerate(argv[:-1]):
+        if argument in FILE_OPTIONS:
+            value = argv[index + 1]
+            if value == "-":
+                files[value] = sys.stdin.read()
+            elif "=" not in value and os.path.isfile(value):
+                with open(value, encoding="utf-8", errors="replace") as handle:
+                    files[value] = handle.read()
+    for argument in argv:
+        if "=@" in argument:
+            path = argument.split("=@", 1)[1]
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    files[path] = handle.read()
+    request = urllib.request.Request(os.environ["GH_BRIDGE"], data=json.dumps({"argv": argv, "files": files, "cwd": os.getcwd()}).encode(),
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        answer = json.loads(response.read())
+    out = answer["stdout"]
+    if answer.get("jq") and answer["code"] == 0:
+        done = subprocess.run(["jq", "-r", answer["jq"]], input=out, capture_output=True, text=True)
+        out = done.stdout
+        if done.returncode != 0:
+            sys.stderr.write(done.stderr)
+            return 1
+    sys.stdout.write(out)
+    sys.stderr.write(answer["stderr"])
+    return answer["code"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -332,6 +332,15 @@ object ClickHouseAdapter extends StoreAdapter {
   val LegBound: FiniteDuration = FiniteDuration(5, java.util.concurrent.TimeUnit.MINUTES)
   /** The larger of the suite's own bound and [[LegBound]]: a suite that declares a longer one keeps it. */
   override def caseBound(own: scala.concurrent.duration.Duration): scala.concurrent.duration.Duration = own.max(LegBound)
+  /** The lease of a contract case's claims on this leg (owner decision Q387: "The lease is a value of the leg: 300 s in
+    * memory and on PostgreSQL as today; on the ClickHouse leg the case's own bound there (20 minutes)."): the bound
+    * that the leg declares for the case, as [[caseBound]] gives it here, in seconds and rounded up to a whole one;
+    * the case's own lease where the leg declares none. So a lease the case gives is not shorter than the bound
+    * declared for it (`caseBound` gives none shorter than it is asked about), and no lease can end before the case's
+    * bound does: claims that outlast a lease have outlasted the bound. Asked by `ClaimOrderLargeContract`, "T11 (25 Nov
+    * restart), flag off". */
+  override def caseLease(own: Int, declared: Option[FiniteDuration]): Int =
+    declared.fold(own)(bound => Math.toIntExact(Math.ceilDiv(caseBound(bound).toNanos, java.util.concurrent.TimeUnit.SECONDS.toNanos(1))))
 }
 
 /** One started store for one case. What a case arranges or observes beside the ports is read and written through the
@@ -530,6 +539,10 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def retry(job: UUID): Unit = later("OwnerMutations", "A5")
   def retryFailed(owner: String): Long = later("OwnerMutations", "A5")
   def purge(id: UUID): Unit = later("OwnerMutations", "A5")
+  def accounts: AccountUnits = later("the account units", "A5")
+  def auth(declared: Config): Auth = later("the account units", "A5")
+  def mint(auth: Auth, session: Identity, name: String, scopes: List[Scope]): TokenResult = later("OwnerMutations", "A5")
+  def revoke(auth: Auth, session: Identity, token: UUID): Unit = later("OwnerMutations", "A5")
   // Uploads (A6).
   def uploads(config: Config, policy: UploadPolicy): UploadStore = later("UploadStore", "A6")
   def uploadRecord(upload: UUID): Option[UploadRecord] = later("UploadStore", "A6")

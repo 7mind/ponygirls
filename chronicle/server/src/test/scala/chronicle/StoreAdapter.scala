@@ -199,6 +199,30 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   /** Ends what `share` gave `reader`. */
   def revokeSharing(owner: String,reader: String): Unit
   def disable(user: String): Unit
+  /** The account units of this store ([[AccountUnits]]): PostgreSQL's adapter on the store's database; in memory the
+    * archive's own, over the state every other port of the archive answers from. What a case writes through them
+    * the store takes back when the case ends, as for [[auth]]. */
+  def accounts: AccountUnits
+  /** The `Auth` of a process that declares `declared` over this store, as a server configured with `declared` has
+    * it: its declared users, its master switch of the imperative accounts with their settings, its credentials over
+    * the store's account units. It starts nothing: what the store holds is what its starts left
+    * (`lifecycle.start(declaration(declared))` is a start of that process). PostgreSQL: `new Auth` on the store's
+    * database. In memory: an `Auth` over the archive's account units on the store's clock, which answers everything
+    * the credentials answer and refuses what is PostgreSQL's own until it has its port (an owner's mutation). What
+    * a case leaves through it, the store takes back when the case ends: its sessions and tokens, the declarations
+    * it started, the imperative accounts it made. */
+  def auth(declared: Config): Auth
+  /** An issued token, arranged for the cases of slice C3a alone: minted by the browser session `session` of `auth`
+    * with these scopes and without the job-operation right. PostgreSQL: `Auth`'s mutation (Auth.mutate,
+    * Operation.MintToken). In memory: the shared account library's `issue` in a unit of the store, under
+    * ChronicleAccounts.rules and the directory of `auth`, because the owner's mutations have no port yet; slice C3c
+    * makes both legs go through `Auth`. No case asserts anything of the mint itself: it is how a case comes to hold
+    * an issued token. */
+  def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult
+  /** A revoked issued token, arranged as [[mint]] arranges an issued one: `Auth`'s mutation on PostgreSQL
+    * (Operation.RevokeToken), the library's `revoke` in a unit of the store in memory, until slice C3c. No case
+    * asserts anything of the revocation itself. */
+  def revoke(auth: Auth,session: Identity,token: UUID): Unit
   /** The store's clock now: the one clock by which its leases and holds are judged. */
   def now: Instant
   /** Moves the store's time forward by `duration` for what the archive judges by it: afterwards every lease and every
@@ -319,6 +343,13 @@ trait StoreAdapter {
     * `munitTimeout` from here. The suite's own, unless the backend says otherwise: the in-memory and the PostgreSQL
     * backend give it as it is, and no backend gives a shorter one. */
   def caseBound(own: scala.concurrent.duration.Duration): scala.concurrent.duration.Duration = own
+  /** The lease, in seconds, that a contract case gives with its claims on this backend, given the case's own and the
+    * bound that the case's leg declares for it (None: the leg declares none). The lease is a value of the leg (owner
+    * decision Q387), as the bound is: the case's own, unless the backend says otherwise, and the in-memory and the
+    * PostgreSQL backend give it as it is. A backend that says otherwise guarantees this: on a leg that declares a bound
+    * for the case, a lease the case gives is not shorter than that bound, so that no lease can end before the case's
+    * bound does. */
+  def caseLease(own: Int,declared: Option[FiniteDuration]): Int = own
   /** Whether a publication on this backend has a last phase, which makes the staged pieces searchable part by part
     * and whose stopping part a job's resume hint names (SessionArchive, ''Publications''). A store that makes a piece
     * searchable as it stages it has none: the cases of that phase (a fault of StoreOperation.SearchEntries, the
@@ -359,7 +390,27 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
+  /** Ends every sharing the store holds, at once: each membership is removed as [[revokeSharing]] removes it and
+    * advances the security epoch. This store's alone, and no member of [[ContractStore]]: for the run authority's
+    * case of a sharing that is emptied whole, which PostgreSQL's leg arranges by a statement of its own
+    * (RunAuthorizationTest). */
+  def revokeAllSharing(): Unit = value.revokeAllSharing()
   def disable(user: String): Unit = value.setEnabled(user,false)
+  def accounts: AccountUnits = value.accounts
+  def auth(declared: Config): Auth = Auth.over(value.accounts,declared,new JobBudget(JobLimits.production,clock),clock)
+  /** The run authority of a process on this store ([[MemoryRunAuthorization]]): `auth` is that process's `Auth`
+    * over this store ([[auth]]). This store's alone: PostgreSQL's is production's (PostgresRunAuthorization). */
+  def authorization(auth: Auth): RunAuthorization = new MemoryRunAuthorization(value,auth,value)
+  /** [[authorization]], with the security epoch read through `epochs`: a view of this store's epochs ([[epochs]])
+    * through which a case observes the reading. */
+  def authorization(auth: Auth,epochs: AccessEpochs): RunAuthorization = new MemoryRunAuthorization(value,auth,epochs)
+  /** The directory of a unit as `auth` reads it. */
+  private def directory(auth: Auth,unit: AccountUnit): Vector[ponygirls.auth.AccountUser] = unit.accounts.directory(auth.accounts.map(_.settings),auth.declared)
+  def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult = value.accounts.write { unit =>
+    val issued=unit.accounts.issue(directory(auth,unit),Credentials.credential(session),name,ChronicleAccounts.stored(scopes,false))
+    TokenResult(ChronicleAccounts.typed(issued.token,scopes),Some(issued.secret))
+  }
+  def revoke(auth: Auth,session: Identity,token: UUID): Unit = value.accounts.write(unit => unit.accounts.revoke(directory(auth,unit),Credentials.credential(session),token.toString))
   def now: Instant = clock.instant()
   def advance(duration: FiniteDuration): Unit = clock.advance(duration)
   def retry(job: UUID): Unit = value.retryJob(job)

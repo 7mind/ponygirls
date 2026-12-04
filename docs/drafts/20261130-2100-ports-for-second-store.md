@@ -1959,6 +1959,251 @@ and `members` as statements (S2-B4); whether the bound of 512 rooms and the sear
 (S2-B5, with the six seconds); the native lanes (S2-B6); the migration (S2-BM), whose import writes `blabber.due`
 rows with the server stopped, which is what a start's empty memory is for.
 
+### 9.18 Blabber's pull on ClickHouse in two parts, its acknowledgements in steps, and the storage's admissions (slice S2-B2, 2026-12-03)
+
+Branch `agent/blabber-pull-in-steps`, base `7a0d4ccfe`. The specification is the Blabber ClickHouse design: 2.3, 2.5,
+2.6 (a) and (b), 2.7, 3.2, 3.3, 4.2, 4.3 with the amendments 13.4, 13.5, 15 (as 18 restates it), 16 (i) and (ii), 17
+and 18. No sentence of a port changed, `shared/` is untouched, no statement of PostgreSQL changed, the in-memory store
+and the test store that writes later are as they were. No kind is added and no row's form changes: the layout number
+stays 3 (the count `n2` of a participant's description was written since S2-B1 and is read now). Evidence:
+`.local/storage-ports/evidence/blabber-pull-in-steps/` (`verification.txt` is its index).
+
+**1. The pull in two parts** (`blabber.storage.clickhouse.PullSteps`). The answer is `PullRule.atSnapshot` in a unit
+that only reads, with the participant's mark as that state has it; what was decided waits in the storage; a step is
+one unit that may write, and steps run one at a time, driven by a fiber that the first waiting pull starts and that
+ends when nothing waits. A step takes what waits *when its work begins on the writer's thread* (what came while its
+unit waited for its turn is in it), reads every row it decides from in one statement before it decides anything, and
+records each pull inside a scope of the unit by `PullRule.Decided.written`. A pull is cancelable while it reads its
+answer and not from then to its step's end. A step's failure is each of its pulls'. A step whose unit never began
+(refused by the queue of units that write, or it waited there too long) has taken nothing: it then takes what waits
+at that moment, as far as a step reaches, and fails those pulls with its failure, so that no pull is taken by two
+steps, no step runs while nothing waits, and a pull that came when `n` waited before it is answered or failed by the
+`n + 1`-th step after its arrival.
+
+Every sentence of 2.5's table for a pull holds by the mechanism named there, with two differences from the design:
+
+- *A step's size.* 2.3 has a step of 256 pulls read in one `getAll` of 1 024 keys; the engine's bound is 256 keys a
+  call. A step takes as many pulls as the keys of one call hold (`PullSteps.StepKeys`: four rows a pull, shared where
+  pulls have them in common: 127 pulls of one room's sessions, 64 of sessions of 64 rooms; and 127 pulls at the
+  most, see "After the first review"), chosen against 256 pulls
+  in three calls by measurement: 2 120 against 2 170 pulls a second, half the hold of the queue, and one statement
+  for a group commit to declare.
+- *Where the queue's bound is counted.* The storage holds as many pulls as the service has connections from a
+  pull's beginning, not from its answer: one beyond them is refused before it reads.
+
+**2. The mark** (2.6 (a)) is the participant's id with the count `n2` of its description row, read in the answer's
+snapshot and in the step. Equal: `Since.OnlyAcknowledgements`, the answer stands whatever the head has become, and
+the reach is written. Otherwise (`Since.Written`; also where the participant is gone or another has the session): the
+pull is decided again. The storage never passes `Since.Unknown`, so it never compares the head. 13.5's three points:
+(i) the standings of a step's pulls are counted, not read together (the README's figures: three statements and 22 ms
+a pull that is decided again; reading them together is the shared account adapter's to offer); (ii) a step fails a
+pull `conflict-with-writer` in one process where it would be decided again with more than a page above its cursor,
+without judging its caller again, and the README lists it; (iii) the gate is a constructor hook, below.
+
+**3. The hook** (`StepHook`, a constructor value of the storage and no part of a port; `Main` names
+`StepHook.None`, which is `transaction(work)` and nothing else). `unit(transaction)(work)` runs the unit of work of
+one step: a suite waits there for its gate, so a step is held before its unit arrives in the queue of units that may
+write, with nothing of the engine held, and a suite puts `FailingChatStore` there so that a failure armed for a pull
+is the step's. `taken(pulls)` is told how many pulls a step whose unit ended well took, those that came out empty
+among them. It holds nothing inside a step: what falls there is shown by the engine's fixtures (a second engine, the
+server killed, the queue full).
+
+**4. The admissions** (3.3; `StoreAdmissions`) are constructor values of the storage that `Main` derives from
+`maxConnections`, with no member of the configuration: 32 units that only read at once (by measurement: the server
+answers 32 of a pull's reads at once as fast as one, 18 ms against 16, and 64 half as slow again) and as many
+waiting as there are connections; as many units that may write waiting, and 16 more for what no connection waits
+for; as many pulls; and for `background` an admission of its units that only read, 8 of the 32 places with as many
+waiting, which refuses as the engine's admissions do. `background` is therefore another object than `chat` in front
+of the same store; nothing in main sources relied on the two being one. What each caller of `background.read` does
+with such a refusal is what it did with the engine's: the hub's dispatcher logs a line and offers the batch to the
+sockets without the members' read; a socket's authorisation of a hint raises and the socket closes; a sweep's pass
+ends and is made at the next interval; a start's projection ends the start.
+
+**5. Existing cases that pinned what this slice replaces**, each restated in a commit of its own after its failing
+run was kept (`failing-first/`), by the owner's standing rule for a case of the ClickHouse leg alone that pins how
+the adapter runs an operation (Q358): `ClickHouseStorageSuite`'s pull held across a second engine's detach (old: the
+pull fails `conflict-with-writer`; new: it is decided again in its step, judged twice, and answers empty), whose old
+assertion a new case shows for a step that is open across the other process's commit; the same suite's pinned
+statements of a pull (old: four and five; new: the reading unit's and the step's, six and seven);
+`ClickHouseBlabberStorageSuite`'s "background is chat" (old: `background eq chat`; new: a read through `background`
+of what a request stored through `chat`), with the admission's own case in `ClickHouseStorageSuite`. And one fixture
+change by the owner's rule for a case whose store moves into a fixture (Q359): `BatchingPullCases` and the routes'
+held case take their store through `HeldStore`, three lines of one case among it; the legs of the test store ran the
+same 30 cases with the same results before and after (`fixture/by-leg.txt`).
+
+**6. Cases.** On the adapter with its steps held: `ClickHouseHeldPullSuite` (the 15 cases of the form that goes by
+the store's mark, the cursor beyond the head and the failed step with both failure points among them) and
+`ClickHouseHeldRoutesSuite` (1). `ChatPullContract`, `StoreFailureContract` and `StoreFailureHttpContract` on this
+leg with the failing store under the steps. `ClickHousePullSuite` (11): two pulls of one participant in one step; an
+attach of the session and messages in the gap, with more than a page above the cursor `conflict-with-writer`, and
+through the routes `503` with `Retry-After: 1`; an archive and the absence sweep in the gap; a pull's work that
+throws after it wrote; a step refused by the queue of units that write; a pull beyond those the storage holds; the
+server killed after a step's block landed and before it is whole; two engines on one database, each way; a step at
+its size. `ClickHouseStorageSuite`: the background's admission and the production admissions.
+
+**7. The design's 16 (i) and (ii).** The port states each of the three sentences, so each is now a case of a
+contract on every leg, and passes on PostgreSQL and in memory as they are: a second message of one sender and request
+id is refused and nothing of its unit exists (`ChatStoreContract`); every participant of a room of sixteen sessions
+and a person is read, by session, in the roster and in the room list's counts (`ChatStoreContract`); a pull far
+behind its room with a limit below what lies above its cursor answers the newest and counts the others
+(`ChatPullContract`). On the ClickHouse leg they cross the request row's read, three pages of participants and the
+count over the buckets' typed columns; the mutations that only `ClickHouseStorageSuite` caught fail them now.
+
+**8. Measured** (`blabber/README.md`, "The pull, in steps, and the admissions", with the loads): a step of 127 pulls
+of one room 66 ms; a post beside 64 waiting sessions 167 ms and beside 256 249 ms, where it is 115 ms alone and where
+S2-B1's pulls put 2.4 to 24 s of units before the next post; 371 and 518 pulls recorded a second in those rooms;
+256 attaches at once all served within 10.4 s, of 1 000 a quarter refused after the queue's 30 s; the standings of a
+step of 127 pulls decided again 2.8 s; the worker's look 65 to 72 ms at 3 000 parked or expired jobs, a claim 192 ms.
+The figures confirm that the report as an operation of the port (2.8, item 7) is needed for the reason the design
+gives (each report is a unit of the queue); its size was not measured (one person reported).
+
+**Mutations** (`mutations/summary.txt`; 17, each applied alone and reverted, each failing a case on the ClickHouse
+leg). The three of 2.6 (a) as they apply here: the cursor written in place of the reach; the mark not compared, which
+takes the place of "the head not compared", since the storage never passes `Since.Unknown`; the mark not raised by a
+`reattach` that changes nothing. Those of 9.9's follow-up that apply: an answer returned before its step; every pull
+of a step given the first one's outcome; a failed step answered as success for one of its pulls; a pull cancelable
+between its answer and its step. And: a step that takes one more than its size; pulls of one participant written out
+of their order; a step that fails before its work leaving its pulls waiting; a `background` without its admission; a
+pull decided again reading beyond a page inside the queue; no scope around a pull of a step, and a dropped scope not
+forgotten by the unit; and the three that only `ClickHouseStorageSuite` caught before (a page of participants that
+drops its last row, the count of a pull far behind counting its own messages, the request row not read before a
+message is stored), which fail the contracts' new cases on this leg.
+
+**PostgreSQL unchanged.** No main source outside `blabber.storage.clickhouse` changed but a Scaladoc of `ChatService`
+and `Main`'s ClickHouse branch. The statement trace by the method of 9.5 (`trace/`), four suites at the base
+`7a0d4ccfe` and at `d9cc962d0` without this slice's three contract cases: `PostgresChatSuite` identical (14 828 units,
+111 shapes); `PostgresChatStoreSuite` (51 shapes), `PostgresChatPullSuite` (24) and `PostgresSemanticsSuite` (65) the
+same shapes, their counts differing only for units of cases that race (a pull beside posts, the pool's resets of a
+connection, the probe for a waiting lock), as two runs of one tree differ (9.9).
+
+**After the first review** (two required changes, both built; their failing runs on `2eb443ee1` are
+`failing-first/02-…`). (1) *A step is bounded twice*: by the rows it reads and by the pulls it takes
+(`PullSteps.StepPulls`, 127). The rows did not bound pulls of one session, which share all four, and a step decides
+each pull that the mark tells again by itself: three hundred pulls of one session and an attach of it were one step,
+and a writer that arrived as it began waited behind all of them. The number is chosen from the worst step that was
+measured, every pull decided again with a credential in the account rows and 200 messages above its cursor: 4.7 s
+for 127 at a load of 28, a sixth of the queue's 30 s and a thirteenth of a unit's 60 s, at the lightest rows (what
+that figure does not bound is (3) of "After the second review"). The case holds three hundred such pulls in
+steps of 127, 127 and 46 with a unit that arrived during the first step stored after that one step. So "any number
+of one session" is withdrawn where 1 above and the README said it. (2) *Nothing a step fails with ends the steps
+while pulls wait*: what the hook or the storage throws where the unit's effect is made is the step's failure as a
+failed effect is, what the hook throws when it is told what a step took is not heard, and the steps go on whatever
+a step failed with. Two cases with a hook that throws in the call; three mutations more (the bound by pulls
+removed; each of the hook's two calls not deferred), 20 in all.
+
+**After the second review** (slice S2-B2-2, by a second author: two required changes, both about cancellation, and
+the text of one advisory; the integration branch merged at `04cedd83f`; evidence in `round-3/` of the slice's
+directory).
+
+(1) *The background's admission is one state* (`Places`). It was the shared runtime's expression, a semaphore's
+`acquire` under `timeoutTo` inside a resource's masked acquisition, and there the caller stays masked while it
+waits: a poll unmasks only in the fiber that made it, and `timeoutTo` runs its source in a fiber of the race.
+Reproduced on `cd8029f86` by a probe with one place and one unit that may wait (`round-3/probes/`; loads 41 to 54):
+in 20 rounds of 20 a waiting unit that was cancelled was still counted 200 ms later, one more unit was refused
+`admission-full`, and whoever cancelled it returned when the wait's time had passed (after 1.97 to 1.99 s of a wait
+of 2 s) or when a place was given (after 1.00 s). *That a place is lost where the wait's time meets a place being
+given did not show*: 15.9 million rounds in ten minutes, the place given back as the wait's time ended and the
+waiting unit having it in half of the rounds, and no place lost (57 times a unit waited its 2 ms in vain for a
+free place that a later unit had at once: pauses of the process, at a load that rose from 51 to 361). By the
+library as the build has it, cats-effect 3.7.1, it does not happen: `IO.timeoutTo` cancels its source, joins it
+and returns the value of a source that had one (`IO.scala` 851 to 856); a fiber whose program has ended ends as
+succeeded whatever cancellation it had not observed (`IOFiber.scala` 1493); and a waiter of the semaphore that is
+cancelled in the instant in which it is given its permit gives the permit back (`Semaphore.scala` 188 to 193). The
+expression was safe by those three properties of that version and by nothing of its own.
+
+As built, the free places and the line of the units that wait are one value (`Places.Line`), and each change of it
+is one atomic step: a unit arrives (it has a place, or stands in the line, or is refused); a place is given back,
+and the first of the line has it and stands in the line no longer; a wait ends by its time or by a cancellation,
+and the unit leaves the line where it still stands in it, or passes on the place it was given in that instant
+where it does not. So who has a place and who has left is decided once, in that value, and a place is held by a
+unit that runs, or free, whichever of two endings was first. The wait is cancelable in the caller. The order of
+arrival, the two codes and what the count counts are as they were. The same probes on it: in 20 rounds of 20
+whoever cancelled returned within 6 ms, the unit was counted no longer, and one more unit was admitted to the
+line; 17.9 million rounds by the wait's time and 65 million by a cancellation that meets the place given back, no
+place lost, and no unit waited in vain for a free place (a free place is taken without a timer).
+
+Cases. `PlacesSuite` (5; the admission by itself, without a server, with the suites of no store): a waiting unit
+cancelled while every place is held (whoever cancelled it has returned, it is counted no longer, one more is
+admitted where it stood and has the place given back first); a wait that runs out, and not before, and leaves the
+line; the order of arrival of eight, the third cancelled; a unit cancelled as its work begins; and the two endings
+made to meet, 2 000 rounds by the wait's time and 2 000 by a cancellation, each earlier after a round in which the
+unit had the place and later after one in which it had not, with the places counted after each round (about 3 s of
+the case's 60 at a load of 35). `ClickHouseStorageSuite`, through the storage: a read of the background that waits
+and is cancelled, and its replacement admitted while both places are held by open units. On `cd8029f86` two of
+`PlacesSuite`'s five and the storage's case fail (`round-3/failing-first/`); the rounds pass there, as the probe
+says they must on this build: what they hold now is the passing on of a place, which a mutation shows.
+
+*The shared runtime's admission is the same expression* (`ponygirls.runtime.Admission.run`: under the PostgreSQL
+pools and under the engine's readers), and it is not changed here. The same probes on it: 20 rounds of 20 (one
+more unit refused `admission-full`; whoever cancelled returned after 1.98 s of 2 s, or after 1.00 s where a place
+was given), and 16.2 million rounds in ten minutes with no place lost. So a read of the engine that is cancelled
+while it waits for a reader's place keeps its place in that line until it is given one or its wait has passed, a
+pull's read among them. Told to the integrator, for its owner.
+
+(2) *A step ends its pulls whatever ends it.* A cancellation raised inside the effect of a step's unit, or inside
+the one in which the hook is told what a step took, cancelled the fiber of the steps (`attempt` catches none): the
+pulls of that step and every later pull waited for ever, masked, each holding its place among the pulls the
+storage holds. Now the fiber of the steps runs neither of a step's two effects itself: each runs in a fiber of its
+own, whose end the steps read (a value, an error, a cancellation). *The failure of a cancelled step is
+`outcome-unknown`*, for the pulls it took and, where its work had not begun, for what waits for it: the engine's
+sentence is that a unit which runs runs to its end whatever becomes of its caller, so the block of a step that was
+cancelled may yet be written, and the storage cannot say that nothing of it exists; what waits for a step whose
+work had not begun when it was marked over is not written and is told the same, less than is known and safe.
+*What a step took and that the step is over are one state* (`PullSteps.State`: the step's number, and what its
+work took): the work of a step that is over, where its unit runs on and the work begins only then, takes no pull
+and fails before it reads or writes, so no unit takes a pull whose step no longer answers for it. The hook's
+hearing of what a step took, cancelled, is not heard, as one that throws is not.
+
+*Who can cancel the fiber of the steps, and what a close does.* Nothing holds that fiber (it is started by the
+first pull that waits and is no child of that pull's caller), so nothing outside it cancels it, and it runs no
+effect of a hook or of the storage itself, so nothing inside does. The storage has no close of its own. When the
+engine is closed, the units that wait are refused `runtime-closed` and so is every later one: each step fails
+with that and fails what waits, step by step, and a pull that is made afterwards fails so where it reads. No pull
+is left waiting; a case holds it, and it passes on `cd8029f86` too: a close strands no pull, before or after.
+
+Cases, through the fixture's hook (`HeldSteps.cancelAtUnit`, `cancelAtTaken`), each with the affected pulls'
+outcome and a later pull taken by a later step: the unit's effect cancelled where no unit was asked for; cancelled
+while its unit is open and before the step's work began in it (the pull that waits fails at once; the unit runs on
+and its work, which begins when the step is over, takes neither that pull nor the one that waits by then, which
+the step after it records); cancelled after the step's work is done in the open unit (both pulls fail at once,
+nothing of them written yet; the unit runs to its end and their acknowledgements are read afterwards; a pull that
+came meanwhile is recorded by the step after it); the hook's hearing cancelled after the unit ended well (the
+pulls answered as recorded). And the engine closed while pulls wait. On `cd8029f86` the four cancellations fail,
+each with a pull that is never answered.
+
+(3) *The worst step was measured at the lightest rows* (the first family's advisory; text only). The 4.7 s for 127
+pulls were taken with 200 messages of about 30 bytes, without recipients and without outlooks. A pull that is
+decided again reads a range of messages that costs what a page weighs, and a page is bounded by weight, up to one
+answer of the engine: a step of many such pulls over heavy pages can last longer than a unit that may write waits
+for its turn (those units are then answered `admission-timeout`) and longer than a unit may last (the step then
+fails `unit-too-long` with every pull it took; nothing of them exists, and made again they read outside the
+queue). The README ("The worst step"; "What is not there yet") and the Scaladoc of `PullSteps.StepPulls` say so,
+and "at the most" is gone. Nothing bounds what a step spends on the pulls it decides again, and no step over heavy
+pages was measured: both are the slice's that sizes this store under load (S2-B4), binding before the store is
+called fit for production.
+
+**Mutations of the second review** (`round-3/mutations/summary.txt`; 14, each applied alone and reverted, each
+failing a case). Of the admission: a unit that leaves the line still counted there; the place of a unit that has
+left not passed on (the rounds fail at their eighth); a wait that runs out leaving its unit in the
+line; a unit not cancelable while it waits; a place given back to the last of the line; a unit cancelled with its
+place keeping it. Of the steps: the pulls of a cancelled unit told nothing; a step's effects run in the fiber of
+the steps; the work of a step that is over taking what waits; the hook's hearing run in the fiber of the steps.
+And four of the earlier twenty whose lines this round rewrote, in the lines as they now are (every pull given the
+first one's outcome; a failed step answered as success for one pull; a step that fails before its work leaving
+its pulls waiting; a step's effects not deferred where they are made). 34 in all.
+
+**Where the design and the code differ** (the code holds): 2.3's step of 256 pulls and 1 024 keys (above); 2.3's
+"the queue admits" counted from a pull's beginning; 3.3's `background` "is the same store as `chat`" is the same
+store behind an admission, another object; 2.5 and 3.2 say a unit is refused `conflict-with-writer` only while a
+second process writes (13.5 (ii) already corrects it); 4.2's `a` and `b` of a step are 33 ms and 0.26 ms a pull,
+not 50 and 0.33; 13.5 (i)'s "several seconds at W = 256" is 2.8 s for the 127 pulls a step takes.
+
+**Left**: the report as an operation and the reads in few statements (S2-B4); a bound on what a step spends on the
+pulls it decides again, with the measurement of a step over heavy pages (S2-B4; binding before production); the
+shared runtime's admission, in whose line a cancelled waiter stays until its wait ends (its owner's); the route
+table measured again (Q327); whether the 30 s of the queue becomes a member of the configuration; the standings of
+a step's pulls in one statement (shared); group commit, in which a step is one member with its one read declared.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
@@ -3619,3 +3864,438 @@ this store has published none": it says what `Reads.selected` does since A3. The
 rerun leg `ClaimOrderAnnotationContinuationClickHouseTest` (12 cases): its script lists both legs of the contract.
 `retired-parent-still-readable` (the marker set on a published parent by the tests' hook) is ruled no defect: the
 port sets the marker only in a rebuild's switch, which makes another generation the published one in the same unit.
+
+## 16. Manure's replies when the store fails, and a file's answer (slice M-R1, 2026-12-03)
+
+Record of slice M-R1, branch `agent/manure-store-replies`, from `0c88d6159`. Section 14 pinned what each caller of
+Manure does when a unit of the store fails, changed no reply, and left three replies to the owner (14.1, 14.9). He
+decided them: Q354 ("every `503` for a failure of the store carries `Retry-After: 5`, on the account plane too, and
+a recovering finish answers `503` with it when the store failed"), Q355 ("open before answering"), and, on what
+the slice found while it built them, Q371 (one line of an existing case) and Q373 (one rule for the account plane,
+and the admission at a recovering finish). This slice builds them and nothing else: no ClickHouse code, no port's
+signature, nothing under `shared/`. On PostgreSQL the units of work and their statements are as they were (16.5),
+but for one flow since 16.10: a document navigation that its first authorisation refuses `password-required` takes
+one unit of work where it took two (16.11).
+Evidence: `.local/storage-ports/evidence/manure-store-replies/`, with `verification.txt` as its index. A second
+round after the two reviews (slice M-R1-2, 2026-12-04, by a second author) built two more decisions, Q378 and Q379,
+and five corrections: 16.9, and the sentences of 16.3, 16.4 and 16.7 that it changed.
+
+### 16.1 One word for a failure of the store
+
+The service already knew a failure of the store from every other failure where a later part of an operation fails
+(`LaterParts`, 14.4): the four classes, and the failure type the wiring names for its store
+(`StorageWiring.laterParts`; `JdbcFailure` on PostgreSQL). `LaterParts.ofStore` asks that word. A refusal of the
+store's admission (`RuntimeFailure` `admission-full`, `admission-timeout`, `runtime-closed`: PostgreSQL's pool, and
+the engine's writers' queue and readers' admission) is no failure of the store by it, on either store; where it is
+answered like one, it is named beside it (`Artifacts.AdmissionRefusals`).
+
+### 16.2 The account plane's `503` (Q354, Q373)
+
+Before any line changed, every way in which a route of the account plane answers `503` was listed by cause and
+observed on both stores (`part-a/account-plane-503-by-cause.md`: 14 requests, each unit of work of each failed with
+11 causes, and the causes that are no unit's failure; 300 observations a leg, the legs equal). Nine causes. Q354
+decided the first, and Q373, on the list, the rest: "One rule for the plane: every `503` of the account plane
+carries `Retry-After` (the account protocol's value, 5, as its sign-in route sends), whatever raised it, as every
+`503` of the service's other routes already does."
+
+| Cause | At the base | Now |
+|---|---|---|
+| A failure of the store at any unit of the request (the session's or the credential's, the operation's) | no `Retry-After`; on the sign-in route the protocol's | the protocol's `Retry-After`, on every route (Q354) |
+| The request's time; a refusal of the pool's admission; a declared user's password-hash file that is no hash; a refusal `config` or `unavailable` of the account rules outside the dispatcher; a defect | none; on the sign-in route the protocol's | the same (Q373) |
+| The credential gate full; the account rules' `unavailable` inside the dispatcher | the protocol's | as before |
+| The connection admission (`max_connections`), answered outside the app in the routes' envelope | `Retry-After: 5` | as before |
+
+`Http.planeAnswer` is the rule and the one place that says it: every answer of the plane passes it on its way out
+of `Http.app`, the answers a route builds itself included (the dispatcher's replies, a sign-in the credential gate
+refused), which carry the header already. The value is the plane's own, through the function its sign-in route
+used (`AccountReplies.unavailableRetryAfter`, `ImperativeAccountApi.UnavailableRetryAfterSeconds`): 5. The other
+routes of the service send a literal of their own, also 5 (`Http.failure`); the two are equal and nothing makes
+them one. An account path under a content host is no route of the plane and has the routes' envelope, as before.
+The probe run again on the slice (`part-a/account-503-before-and-after.tsv`): of the 600 observations 422 changed,
+all from `503` without `Retry-After` to `503` with `5`; no `503` is left without it.
+
+### 16.3 A finish that finds its artifact `publishing` (Q354, Q373, Q378)
+
+`Artifacts.finish` recovers such an artifact and answers by what became of the recovery. One predicate decides,
+`Artifacts.handedOn`: whether the recovery could not be made now.
+
+| The recovery | The finish | The artifact |
+|---|---|---|
+| succeeded | `state-conflict`: the conflict is real, this finish completed another publication's work | `ready` (or `uploading`, where no tree was whole) |
+| failed with a failure of the store (16.1), or the store's admission refused its unit | what was raised; a route answers `503 unavailable` with `Retry-After: 5` | `publishing` when the unit was refused; what the unit made it when the unit committed and its answer was lost |
+| failed otherwise (a file error, a refusal that is neither the store's nor its admission's, a defect) | `state-conflict`, as before | `publishing`; `ready` where the file error came after the recovery's unit had committed (the removal of the stage) |
+
+**The lost answer** (Q378). The first brief said of this `503` that "the artifact stays `publishing`" without
+exception, and the three texts repeated it; a unit of the recovery that committed behind a lost answer has made the
+artifact `ready`. The owner: "Accept it and say it: after a 503 of a recovering finish the artifact is `publishing`
+when the store refused the recovery's unit, and may be `ready` when the unit committed and its answer was lost; the
+client cannot tell and makes the finish again, which answers the ready artifact or recovers it. Nothing is retried
+or undone in place." No line of `Artifacts` changed for it. The Scaladoc of `Artifacts.finish`, the backend
+README's bullet and `CONTRACT.md`'s amendment (2) say it, and one thing more that follows from the same sentence:
+a recovery that takes the artifact back to `uploading` (no tree of it was whole) leaves it `uploading` behind a
+lost answer likewise, and the finish made again is then the publish of an upload.
+
+### 16.4 A file's answer (Q355, Q379, Q383)
+
+**The routes.** Every route that answers the bytes of an artifact's file goes through `Http.serveFile`: the
+management download (with a credential after `downloadable`, without one after `contentInfo`), and under the
+artifact's own origin the file's path (a directory's index and the one file of a file artifact included),
+`/__manure/raw/…`, `/__manure/files/…/content`, and `/__manure/view/…` when the request has a `Range` or no viewer
+is configured. No other route does: the viewer's page, a directory's listing, the unlock page and the dashboard's,
+the shell's and the viewer's own assets are no file of an artifact, and those assets are read whole before their
+answer. No file route answers a `HEAD`.
+
+**The order.** The route takes the two units it took, in their order, and makes its head when the second, the
+open, has ended. What the open refuses is the route's answer: `404 not-found` for an artifact that was deleted
+between the two units, `503` with `Retry-After: 5` for a failure of the store in the second. A file that was opened
+is sent whole, also when its artifact is deleted before or while the body is read. A path the manifest lacks and a
+range that cannot be served (`416`) are answered before the open: neither opens.
+
+**A refusal of the open's authorisation** (Q379). The open authorises again, so an artifact that was made internal,
+or whose external password was rotated, between the two units is refused by the open: `grant-required`,
+`password-required`. Two fallbacks stood around the whole request and so, since the open is part of it, around the
+open: the navigation's exchange of a dashboard session for a grant (`Http.contentNavigation`), which answered the
+first with a `303`, two cookies, three further units and two grants written, and the unlock page's mapping of a
+path that is not under `/__manure/` (`Http.content`), which answered the second with the unlock page for the root
+and `404` for a file's path. The owner: "A refusal of the open is the route's failure answer: `401` with the
+refusal's code (`password-required`, `grant-required`), no unlock page, no grant exchange, no further unit; the
+fallbacks stay for a refusal of the first unit." Both fallbacks now follow a refusal of the request's first unit and
+nothing that is raised after it.
+
+**The authorisation between the two (Q383).** Some requests have a unit between the first and the open: a
+request that offers `X-Manure-Password` beside its grant is authorised once more, with the password, before its
+file is opened (at a path that is not under `/__manure/`, and at a navigation of `/__manure/view/…`). It can refuse
+only after the same change between two units. Q379's words name the open and the first unit, not this one, and the
+round put it to the owner with what was built. At the base and at `dd38e828d` its refusal entered the fallbacks as
+the first unit's does: the unlock page for the root and `404` for a file's path, or, for `grant-required` at a
+navigation, the exchange of the session for a grant. The owner: "The same as the open, as built: a refusal of any
+unit after the first is the route's failure answer (`401` with its code, no unlock page, no grant exchange, no
+further unit)." So the fallbacks belong to the request's first unit and to nothing after it, which is what the two
+places of the code say; a case of its own holds it on the three legs.
+
+**The owner of the open file.** An answer is a value: a server, a middleware, or the request's time in the same
+instant may drop it without running a line of its body. So the open file is never handed to the answer.
+`HeldContent` gives each open an owner, a fiber that holds the file inside its `Resource.use` from before the open
+until one of four ends:
+
+| End | Who closes | Shown by |
+|---|---|---|
+| The body ends: read to its end, failed, cut by `interruptAfter(requestTimeout)`, left by a client that went away | the body's finalizer tells the owner and waits for the close | `HeldContentSuite`; `HttpContract`: every route, a reader that stops and one that is ended, a slow reader; through a server's socket |
+| Nobody began to read the body within the request's time of the open | the owner | `HeldContentSuite` (the backstop first); `HttpContract`, an answer nobody reads, with 5 s through the configuration: seen open a second before that time has passed since the open, and closed in the end |
+| The answer was not made: the request ended while the open was in progress, or what makes the answer failed | the owner is ended at once | `HeldContentSuite`; `HttpContract`, the request's time during the open |
+| The service ends: `Http.end`, which `Main.buildResources` runs first of all it releases | every owner is ended, whatever its body does, and the end waits; a second call beside it waits as long | `HeldContentSuite` (also at the step after an owner told its content, and a second end beside a first: 16.9); `HttpContract`, with the request's time at its 30 s; `RuntimePostgresSuite` through `Main.resources` |
+
+Whether the body began or may not begin any more is one decision, the completion of one `Deferred`. A body that
+began keeps the file until it ends, and the time is nothing to it; a body that comes after the owner gave up, and a
+second run of a body, fails `unavailable` without a read of the file. The owner takes its side of the decision on
+every way out, and stands inside that guarantee before it tells the content to its request (16.9). While a body is sent the request holds the
+open file and its owner: no unit of work, no connection, and no side of the gate, which `Artifacts.openContent`
+holds "from before its unit until its file, if any, is open", as before (a case deletes the artifact through the
+same service, so through the same gate, while an answer is unread). The production value of the time is the
+request's, 30 s where the configuration names none (a case).
+
+**What a line cannot close at once.** When the request's time runs out in the instant in which the answer is
+made, `timeoutTo` discards the answer; so does a server that drops an answer before its first pull. Such a file has
+its owner and is closed when the request's time has passed once more.
+
+**What the server does with a body** (http4s Ember 0.23.38; read in the jar, and shown through a socket by a case
+of `HttpContract`, the first in Manure's suites that serves the app so). `Encoder.responseToBytes` appends the
+response's body for every method, `HEAD` included, and, where the response has a `Content-Length`, pulls it through
+`chunkMin` before the head is written: the body of every answer it sends is begun. A body that fails ends
+`ServerHelpers.send` with its failure (`onError`), and the connection with it.
+
+**The fixture's interlock** is as it was: `ConfinedDirectory.close` refuses while a file is open, and the fixture
+closes the root at the end of every case. One existing case took a file's answer and never read it (16.6, Q371).
+
+### 16.5 PostgreSQL: the statement trace
+
+S2-PM's trace (14.7) of the same twelve suites, the base `0c88d6159` twice and the slice twice (the tools copied
+unchanged; the three cases whose names the slice changed are paired under their old names,
+`trace/under-the-old-names.py`). The base against itself: 255 cases, 250 identical, 3 with the same statements in
+another order (14.7), 2 that differ by run: `HttpPostgresSuite`'s deletion beside readers, whose readers race the
+deletion, and `PostgresAdmissionSuite`'s "runtime role is least privilege …", which polls. Base against slice
+(the base twice against `e39af4275` twice and, after Q373 and the merge of the integration branch, against
+`357aefc2c` twice; the same in every pair): every case of the base is identical or in another order as in the base's own control, but those two
+and one: **"files of text types are served …" has one transaction more**, `BEGIN; SELECT pg_advisory_xact_lock;
+SELECT * FROM manure.artifacts WHERE id=$1 FOR UPDATE; COMMIT`, with its checkout. It is the open of the download
+whose body that case dropped: at the base the open was the body's first step and never ran; now it precedes the
+answer. So the route's two units and their statements are equal for every request whose body is read, which is
+every other traced request of a file (the range and download cases, the two cases that count a file's
+transactions, the viewer's and the listing's, the 56 other answers of that case); a request whose body nobody
+reads takes its second unit where it took one. Fifteen cases are only in the slice at `357aefc2c`. The account plane's
+cases and the recovering finish's are identical: neither decision changes a unit.
+
+### 16.6 Existing cases, new cases, mutations
+
+**The existing cases that changed**, each in a commit of its own that gives the old and the new assertion and the
+decision; before them the untouched cases were run on the new code (`failing-before/`): of 857 cases 12 did not
+pass, the first five below on their three legs each but the third, which passes untouched, and after Q373 the
+sixth on its three legs. Each failed by the reply its decision changes and by nothing else.
+
+| Case | What changed | Decision |
+|---|---|---|
+| `AccountHttpContract`, "a unit that the store fails is answered 503 unavailable at the account plane …" | the account read and the sign-out: `Retry-After` `Nil` → the plane's | Q354 |
+| `ArtifactsContract`, "a finish that finds the artifact publishing and whose recovery the store fails answers state-conflict …" | its name; the recovering finish: `fails("state-conflict", …)` → `raises(cause, …)` | Q354 |
+| `HttpContract`, "a deletion beside readers of the same artifact … or 200 whose body ends not-found …" | its name; the third end of an answer, its match and its place in the assertion are gone | Q355 |
+| `HttpContract`, "a unit that the store fails … a file whose head was answered ends its body with the failure of its second unit" | its name; the second unit: `200`, `Content-Length`, no `Retry-After`, a body that ends with the failure → `503 unavailable`, `Retry-After: 5` | Q355 |
+| `HttpContract`, "files of text types are served as text/plain on their direct and raw URLs" | one added line: the body of the download it had dropped is read to its end | Q355, Q371 |
+| `AccountHttpContract`, "an account 503 raised outside the dispatcher carries no Retry-After, except on the sign-in route" | its name; the account read and the indexing read: no `Retry-After` → `5` | Q373 |
+
+**New cases**, 57; the lane has 47 suites and 914 cases, from 46 and 857. `AccountHttpContract`, two on its three
+legs: every endpoint of the plane, as the account library lists them, at the first unit of its request and nine
+requests at the operation's unit, for the store's four classes; and every other cause of a `503` (the admission's
+refusals, `JdbcFailure`, `config`, `unavailable`, a defect) outside the dispatcher and inside it, with the request's
+time. `PoolWiringSuite`, one: the pool's own refusal at an account route. `ArtifactsContract`, two on its three
+legs: the three answers of a recovering finish, the admission's refusals among them; the wiring's word on a failure
+of the store. `HttpContract`, eleven on its three legs: the recovering finish at the route; every route that
+answers a file's bytes opens before it answers and holds no side of the gate; nothing is opened for a refused
+range, a path the manifest lacks and a `HEAD`; the deletion between the units and the store's failure in the unit
+that opens the file, on each route; a reader that goes away; an answer nobody reads; a slow reader; the request's
+time during the open; the end of the service; and two through a server's socket. `HeldContentSuite`, ten, a suite
+of its own for the owner (the claim in both orders and together). `RuntimePostgresSuite`, one: `Main.resources`
+ends its answers before it releases the root.
+
+**Mutations** of main sources, each failing a case and taken back (`mutations/summary.txt`: 20 on `0e17b541a`,
+after a first round of 18 before Q373). Of the account plane: the header left off the account read; the header on
+the sign-in route alone. Of the recovering finish: the conflict for a failure of the store; `unavailable` for a
+recovery that succeeded; a file error handed on; the conflict for a refusal of the admission; every refusal of the
+runtime handed on. Of a file's answer: the head made before the open; the file not released when its reader goes;
+the body not cut at the request's time; an answer nobody reads keeping its file; a refused range opening the file;
+a deletion after the open ending the body; a body that reads whatever the claim says; an end of the service that
+closes nothing. Each of these fifteen fails a case on the three legs of its contract. Five more fail the owner's
+own suite or the start's: the backstop cutting a body that is being read, a request that ends leaving its open
+running, an answer that fails keeping its content, an owner that is never forgotten, a start that does not end its
+answers.
+
+### 16.7 What 14.1's rows and 14.9's items become
+
+- 14.1, "A file's second unit (`Http.serveFile`)": the row is gone. The second unit is the route's last, and its
+  failure is the routes' `503 unavailable` with `Retry-After: 5`, as the first row says of every unit (Q355).
+- 14.1, "The account plane": `503 unavailable` with the account protocol's `Retry-After` on every route, for a
+  failure of the store (Q354) and for every other cause of a `503` there (Q373); on the sign-in route no cookie, also
+  when the session was made behind a lost answer; a refused sign-out leaves the session live.
+- 14.1, "A publication, a deletion": "the next `finish` answers `state-conflict` once and completes" holds when that
+  finish's recovery succeeds; and "A finish that finds the artifact `publishing`": recovers it and answers
+  `state-conflict` when the recovery succeeded or failed with a file error or a refusal that is neither the store's
+  nor its admission's; when the store failed the recovery (Q354) or its admission refused the recovery's unit
+  (Q373), the finish fails with what was raised, which a route answers `503 unavailable` with `Retry-After: 5`. The
+  artifact stays `publishing` when the unit was refused, and a later finish completes it; behind a lost answer of a
+  unit that committed it is what the unit made it, and a later finish answers it (Q378, 16.3).
+- 14.9, first and fourth item (the account plane's other routes): decided and built, 16.2.
+- 14.9, second item (the file route answers a file's head before it opens the file): decided and built, 16.4. The
+  design's 2.8, "a deletion beside readers of the same artifact answers `200` or `404`, never a failure", is now true
+  of the response; the case states two ends.
+
+### 16.8 Found, and not changed
+
+- **The request's time and an answer made in the same instant** (16.4): the answer is discarded by `timeoutTo` and
+  its file closed by its owner one request's time later, not at once. Closing it at once needs the request's time
+  to be raced by the route itself, which is a change of `Http.app` for every route.
+- **A file request whose body nobody reads takes its second unit** (16.5), where at the base it took one.
+- **The body's own time ends a body quietly**, as at the base: `interruptAfter(requestTimeout)` ends the stream
+  without a failure, so a slow reader has a head whose `Content-Length` is not met and, under Ember, a connection
+  that stays open until its idle time. A body that fails ends the connection.
+- **Ember sends a body in answer to a `HEAD`** (16.4). No file route answers one, so Manure's answer to a `HEAD` is
+  a `404` envelope with its body; the framing is the server's.
+- **The design's 2.1 names `RuntimeFailure` among the engine wiring's own failures** (`StorageWiring.failure`). The
+  admission's refusals are `RuntimeFailure`s on both stores and are no failure of the store by PostgreSQL's wiring;
+  since Q373 both places that answer a client treat them like one in any case, so what is left of the difference
+  is the stage of a failed start and a later part's line (`LaterParts`), for the storage slice to settle.
+- `manure/docs/account-auth.md` says "Every `503` of `/login` carries `Retry-After`", which is true and is now true
+  of every route of the plane; the document is not in this slice's files. The client library repeats a publish
+  that is answered `state-conflict` and raises `unavailable` to its caller; no sentence of the client or the CLI
+  states one of the three replies.
+
+### 16.9 The second round (slice M-R1-2, 2026-12-04)
+
+By a second author, on the two reviews of `dd38e828d`: one family approved with three advisories, the other
+required five changes, of which two needed the owner (Q378, Q379); a third question, which the round raised, he
+decided as it was built (Q383, 16.4). It began with the merge of the integration head `66aa31bf1`, with which this
+section became 16; nothing under `manure/`, `shared/` or the build came with that merge. Seven items. Evidence:
+`round-2/` of the evidence directory, with `round-2/verification.txt` as its index.
+
+**1. A late pull after the service's end.** In `HeldContent.open` the owner of an open that succeeded told the
+content to its request before it entered the guarantee that settles the claim. An owner that was ended in between
+(`Http.end` beside a request between its open and its answer) closed the content with the claim undecided, and the
+body's first pull then won the claim and read closed content, where the class says such a body fails `unavailable`
+without a call of the content. `Main` runs `Http.end` when the server has stopped, so the service itself did not
+meet it. The guarantee now stands around the telling: every end of the owner after the telling decides the claim
+before the content is closed, and an owner that is ended before it has told nobody, so that its request is answered
+`unavailable`.
+
+The gap is one step of the owner's run loop, and no effect of a case stands in it. The first author's case reached
+for it by repetition (5,000 rounds, the answer beginning the end) and did not fail once in ten runs on the old code:
+from the telling to the cancellation the request takes seventeen steps of its run loop (counted) and, on the
+service's runtime, a wake-up on another thread before them; the owner takes one step to its guarantee. That case is
+not kept. `HeldContentSuite` has a runtime of its own for the order of two fibers' steps,
+`Stepwise`: every fiber gives way after each step, the calling thread takes all the steps, and of the fibers that
+can take one the fiber seen first takes it. The request was begun before its owner, so from the step in which the
+owner tells the content it stands still until the request has its answer and waits, in `end`, for the owner.
+`Stepwise` rests on how cats-effect 3.7.1 runs fibers (a `cancelationCheckThreshold` of 1 and an
+`autoYieldThreshold` of 2 make a fiber take one step a turn and hand itself back to the executor), so the case
+asserts first where it stands, from what the runtime itself shows (16.10): a fiber that has told an older one
+takes no step into a guarantee before the older one ends it; by the runtime's record of turns the owner took none
+between its telling and the request of the end; the request has the open content, and the owner's wait was not
+begun. On the main code of `dd38e828d` the case fails in ten runs
+of ten, the late body reading closed content (`ClosedChannelException`); on the new code it passes ten of ten.
+Nothing was added to production code for the case.
+
+**2. A refusal of the open** (Q379; the authorisation between the two, Q383): 16.4. Three cases of `HttpContract`
+on its three legs: an artifact made internal between a document navigation's authorisation and the open (`401
+grant-required`, no `Location`, no cookie, two units; the store of these cases remembers the grants its units put,
+and the case reads the store for them: none after the refused navigation, two after the exchange that still
+follows a refusal of the first unit); an external password rotated between the two units, at the root, at a
+navigation of the root and at the file's path (`401 password-required`, two units; after the rotation the first
+unit refuses and the unlock page answers as before); and the authorisation between the two (Q383: `401
+password-required` in two units of three, nothing opened). Run first on
+the main code of `dd38e828d`, the three fail on the three legs: `303` with a `Location` in five units; `200
+text/html`, the unlock page, twice.
+
+**3. The lost answer of a recovering finish** (Q378): 16.3. One case of `HttpContract` on its three legs, beside
+the route's case of a recovery that the store refuses: the store's outcome unknown after the commit of the
+recovery's unit is `503 unavailable` with `Retry-After: 5`, the artifact `ready`, the finish made again `200`. The
+service's case is as it was.
+
+**4. Four cases raced the store against the request's time.** `HttpContract`'s cases of an unread answer (1 s), of
+a slow reader (2 s), of the request's time during the open (0.5 s) and of a late body through a socket (0.5 s) gave
+their requests that time for everything, the route's own units of work included. On a loaded host the units do not
+end inside it: the request is answered `503` before it opens, and the case fails for the load, one of them after
+waiting twenty seconds for an open that never comes. The request's time is real time in the service (the request's
+`timeoutTo`, the owner's wait from the open, the body's `interruptAfter`), and nothing of the adapter lets a case
+complete it by an effect. So the four share one time, 5 s, seconds more than the units take, and each counts what
+it times from its own event: the unread answer and the late body from the open, which the payloads of the case
+note, where they counted from before the request; the slow reader from its first block; the request's time during
+the open holds the open, once it is seen begun, for that time and a second. The assertions keep their kind: closed
+not before the time, cut at it, `503`, closed in the end. A leg of `HttpContract` takes about 16 s longer for it.
+
+**5. The count of owners after a refused open.** The owner of a refused open tells its request the refusal and
+leaves the count after that; `HeldContentSuite`'s case asked for the count at once. It now waits for the count to
+reach zero, within the suite's bound, and says why that order is right: a refused open holds no content, and the
+end of the service waits for every owner that is still counted. The production path is unchanged.
+
+**6. A second `end` beside a first** found no owner left and returned at once, before the first had closed
+everything. Every call of `HeldContent.end` now returns when everything is closed; `Main.buildResources` makes the
+service's one call. A case on `Stepwise` holds the first end inside a content's close and has the second return
+when that close has ended.
+
+**7.** The bound of `HttpContract`'s `eventually` is a named constant, where it was a default that no caller
+overrode.
+
+**Cases.** The lane has 47 suites and 928 cases, from 914, and its list differs from the first round's by
+additions only: two of `HeldContentSuite` (the end at the step after the telling; a second end beside a first) and
+four of `HttpContract` on its three legs (the visibility change, the password rotation, the authorisation between
+the two, the lost answer at the route). No case that is on the integration branch changed. Of the slice's own
+cases, four have another request's time and count from their event (item 4), and one waits where it asked at once
+(item 5); none changed its name.
+
+**Mutations** of main sources, each failing a case and taken back (`round-2/mutations/summary.txt`): twenty-four
+on the round's main code. The first round's twenty, whose texts the round did not move, each fail every case they
+failed in the first round, and six of them cases of this round besides. Four are the round's: the claim's
+guarantee entered after the telling (the case of item 1 fails as on the old code, the late body reading closed
+content); the navigation's fallbacks following a refusal after the first unit (the visibility change, and the
+rotation at its navigation, fail on the three legs); the unlock page's mapping following one (the rotation at the
+root and the authorisation between the two fail on the three legs); a second end that returns at once (its case
+fails).
+
+**PostgreSQL: the statement trace**, as in 16.5, of the round's code at `896ee33ef` (the commits after it change
+comments and sentences; the trace of the final commit is in the round's verification) and, beside it, of the first
+round's delivery `dd38e828d` traced again on the same day and host. **Against that control every case of the first
+round is identical** (271 cases, 13,042 units before and after: 268 identical, 3 in another order as in the base's
+own control, none different), and the round's four cases of `HttpPostgresSuite` are only in the round. Against the
+base's two traces of the day before: 255 cases, 11,933 units before and after; every case of the base is identical
+or in another order as in the base's own control, but "files of text types are served …" with its one transaction
+more (16.5; Q355, Q371) and three cases that differ by run: the deletion beside readers (identical to the base's
+second trace, not to its first) and two cases of `PostgresAdmissionSuite` that poll `pg_stat_activity` until a wait
+is seen, "runtime role is least privilege …" (which differs between the base's own two traces) and "real PG sweep
+revalidates stale idle page …", which made one poll in the seven traces of the day before and two in this trace and
+in the control of the first round's code; a later trace of the round made one again, so its count is the run's and
+no code's. Twenty cases are only in the slice. No unit of an
+existing case changed up to that commit: of these changes of main code only the fallbacks' (item 2) can change
+which units a request takes, and only for a request that is refused after its first unit, which no earlier case
+makes. The change of 16.10 does change the units of one existing case (16.11).
+
+**Found, and not changed.**
+
+- **A refused open's `401` names its refusal where a refused first unit hides it.** A request for a file's path of
+  a locked artifact that its first unit refuses is answered `404` (the locked-path contract: an unknown file and a
+  locked one look alike). The same request refused by its open is `401 password-required`, as Q379 decides: it
+  tells a client whose grant was good one unit earlier that the path is a file of the artifact.
+- **`Stepwise` rests on the run loop of cats-effect 3.7.1** (item 1). The first case's standing check fails under a
+  schedule that lets the owner past its telling before the end is asked (16.10); the owner's place inside its own
+  step it does not show, and the second case's first assertion shows only that the content is open in the first
+  end's close. The mutations of items 1 and 6 are the guards of both.
+- **The request's time and an answer made in the same instant** (16.8) still has no case of its own.
+- **The request's time cannot be completed by a case** (item 4): `Http` takes it from the configuration alone, so
+  the four cases about it wait 5 to 6 s each in real time.
+
+### 16.10 After the review of `ceae6c3a2` (slice M-R1-2, 2026-12-04)
+
+One family required three changes; the governor ruled each to be built (`rulings/m-r1.md` of the storage-ports
+work), the third as far as the test's own runtime can show it.
+
+**The first authorisation alone chooses a fallback, also where the route enters its content again** (Q383). A
+document navigation whose first authorisation was refused entered `Http.content` again in two places, and the
+content then authorised once more with its fallback enabled: after `grant-required` with a credential that is no
+session to exchange (a bearer), and after `password-required`. A later authorisation so chose the fallback: an
+internal artifact made external between the two was answered the unlock page (`200` at the root, `404` at a file's
+path). `Http.content` now takes what the navigation's authorisation found (`First`): nothing asked (the content's
+own authorisation is the request's first, with its fallback, as before); authorised; refused `password-required`
+(at a path that is not under `/__manure/` the unlock page's policy answers by that refusal, and the content is not
+asked again: the ordinary locked landing page, in one unit of work where it took two, also in the existing case
+of 16.11; the viewer's path authorises once more with an offered password); refused with nothing leading on (every authorisation of the content
+is a later unit, whose refusal is `401` with its code). Looked at for other re-entries of an authorisation in the
+route, and found none: the viewer's branch and `serveFile` (their refusals were raised already), the exchange's own
+units (`createGrant`, `redeem`: raised), the content's commands and `/__manure/password` (each its request's first
+unit). One case of `HttpContract` on its three legs, the reviewer's schedule at the root and at the file's path,
+beside the same navigation unchanged (`401 grant-required` in the same units) and the locked landing in one unit;
+on the main code of `ceae6c3a2` it fails on the three legs with `200 text/html`.
+
+**"Not before the request's time" is a look** (`r4-time-lower-bound`). The cases of an unread answer and of a late
+body through a socket took the time when a poll had noticed the close, the second at the client's end of file: a
+file closed just before the time passed them. Each now looks at the file a second before the request's time has
+passed since the open, finds it open, and asserts that the look had ended before that time; in the socket's case
+the app that holds the answer back makes the look, so the server has not been given the answer then, and it notes
+when it hands the answer on. The five seconds, the close in the end and the late body's failure are as they were,
+and the cases wait no longer than they did.
+
+**Where the case of the telling stands** (`r1-stepwise-standing-check`). Its standing assertion saw that the
+owner's wait was not begun, which a schedule that lets the owner past its telling leaves true. `Stepwise` now keeps
+a record of which fiber took each turn, and the case asserts first: that on this runtime a fiber which has told an
+older one takes no step into a guarantee before the older one ends it (a question the suite puts to the runtime
+with a fiber of the shape the owner's line had while the guarantee stood after the telling); that the turn before
+the request went on was its owner's, and every turn from there until the end was asked the request's own; and, as
+before, that the request has the open content and the owner's wait was not begun. No hook stands in main sources,
+and the case rests on no more of the library than it did. What the checks do not show is the owner's place inside
+its own step; the mutation that moves the guarantee back is the guard of that, as the mutation of a second end
+that returns at once is the guard of the second case.
+
+Beside them, one sentence of the first round made true (an advisory of the other family): after `state-conflict`
+for a recovery that failed with a file error the artifact is `publishing`, or `ready` where the file error came
+after the recovery's unit had committed (16.3; the Scaladoc of `Artifacts.finish`).
+
+### 16.11 After the review of `57b470b5e` (slice M-R1-2, 2026-12-04)
+
+**An owner that is ended before its first step** (one family's required change). The owner's cleanup, the answer
+`unavailable` to the request that waits for the open and the owner's leaving of the registry, was the owner's own
+guarantee, and a fiber that is ended before its first step runs nothing of itself. A request ended while its owner
+was still queued left the owner counted until the service ended; the end of the service over a queued owner left a
+request waiting for its open until its own time. `HeldContent.open` now has one effect for each open that ends it
+from outside: the owner is ended, the request is answered, the owner is forgotten, and each part does nothing when
+it was done. The request's end, an answer that fails and the end of the service run it, the last through the
+registry, which holds that effect for each owner; the owner's own guarantee stays for its own ends. An owner ended
+before its first step opens nothing. Two cases of `HeldContentSuite` on `Stepwise`, each asserting first what the
+runtime's record shows of where it stands (only the case, the request and the other side of a pair have taken a
+turn; nothing opened; one owner counted): ended by the pair, the request leaves no owner counted; ended by the
+service, its request is answered `unavailable`. On the main code of `57b470b5e` both fail (the owner stays counted;
+the request waits for ever), and so they do under the two mutations that end the owner alone.
+
+**The statement trace after 16.10** (the other family's advisory: the record denied a difference). One trace of
+`8d6d0b1e5`, the last commit that changes a source, against the trace of `ceae6c3a2`: 275 cases, 270 identical and
+3 in another order as in the controls; two differ, and the new case of 16.10 is only in the later one. The first is
+the change of 16.10 in an existing case: "locked external document navigation retains packaged and builtin password
+pages and missing-path controls" has 43 units where it had 53 (291 statements for 351), one transaction fewer for
+each of its ten navigations that the first authorisation refuses `password-required`; what it is answered is as it
+was. The second is the deletion beside readers, which differs by run (16.5). Nothing else differs.
+
+**Not built in this round**, by the governor's ruling, and on the follow-up list: the two mutations of 16.9 that
+move a fallback back behind the open name texts that 16.10 rewrote; given the new texts they are to be run again.
