@@ -256,8 +256,9 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     *    finish again, which answers the ready artifact or recovers it. Nothing is retried or undone in place. (A
     *    recovery that takes the artifact back to `uploading` leaves it `uploading` behind a lost answer likewise.)
     *  - `state-conflict` when the recovery failed otherwise, with a file error or a refusal that is neither the
-    *    store's nor its admission's, as it always did. The artifact is still `publishing`; what it lacks is not a
-    *    later moment.
+    *    store's nor its admission's, as it always did. The artifact is still `publishing`, and what it lacks is not
+    *    a later moment; it is `ready` where the file error came after the recovery's unit had committed (the removal
+    *    of the stage), and the finish made again answers it.
     */
   def finish(identity: Identity,id: String): IO[Artifact] = mutating {
     read { tx =>
