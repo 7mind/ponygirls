@@ -18,8 +18,6 @@ EOF
     done
   '';
   observer = pkgs.writeTextDir "sitecustomize.py" (builtins.readFile ./service-unit-graph-diagnostic.py);
-  paths=[../nixos/service-postgres.nix ../hm/service-postgres.nix ../nixos/chronicle.nix ../nixos/haystack.nix ../nixos/manure.nix ../postgres/options.nix ../postgres/policy.nix ../postgres/provider.py ./service-unit-graph-vm.nix ./service-unit-graph-adapter.py ./service-unit-graph-snapshot.py ./service-unit-graph-vm.py ./service-unit-graph-controller.py ./service-unit-graph-diagnostic.py ./provider-loaded-systemd-contract.py ./service-unit-graph-restart-evidence.py];
-  sourceManifest=pkgs.writeText "service-unit-graph-source-inputs.sha256" (lib.concatMapStrings (path:"${builtins.hashFile "sha256" path}  ${lib.removePrefix "${toString ../..}/" (toString path)}\n") paths);
   connection=name:{jdbcUrl="jdbc:postgresql://127.0.0.1:15434/${name}";user=name;passwordFile="/etc/unit-graph/${name}-database";readinessUnit="ponygirls-database-${name}.service";};
 in pkgs.testers.runNixOSTest {
   name="shared-provider-actual-module-unit-lifecycle";
@@ -98,8 +96,6 @@ in pkgs.testers.runNixOSTest {
     };
   };
   testScript=''
-    SOURCE_MANIFEST = "${sourceManifest}"
-    CONTROLLER_SOURCE_PATH = "${./service-unit-graph-controller.py}"
     exec(compile(open("${./service-unit-graph-vm.py}").read(), "service-unit-graph-vm.py", "exec"))
   '';
 }

@@ -1,10 +1,7 @@
 # Behavioral-Active / Blackbox-GoodCommunication: real systemd public lifecycle.
 # Specified matrix. Synthetic app CLIs are explicit; PG, module units/configs,
 # role authentication and switch-to-configuration are real inside one owned VM.
-import datetime,importlib.util,json,os,pathlib,shlex,shutil,time
-controller_spec=importlib.util.spec_from_file_location("unit_graph_controller",CONTROLLER_SOURCE_PATH)
-controller=importlib.util.module_from_spec(controller_spec);controller_spec.loader.exec_module(controller)
-run_case,run_matrix=controller.run_case,controller.run_matrix
+import json,shlex,time
 
 APPS=['chronicle.service','haystack.service','manure.service']
 PROVIDER='postgresql.service'
@@ -18,9 +15,6 @@ UNITS=[PROVIDER]+DATABASES+MIGRATIONS+APPS
 # still starting and no case executed. The deadlines inside the guest (the provider's initdb among them) and the
 # cases' own bounds are as they were, so the check still needs a host that is not busy.
 BOOTSTRAP_TIMEOUT=600
-results=[]
-out=pathlib.Path(os.environ['out']);out.mkdir(exist_ok=True)
-shutil.copyfile(SOURCE_MANIFEST,out/'source-inputs.sha256')
 
 def snapshot():
     return json.loads(server.succeed('/etc/unit-graph/snapshot '+' '.join(UNITS)))
@@ -48,27 +42,16 @@ def probes(apps=APPS):
     assert all(before[u]['ActiveState']=='active' and intended[u] for u in apps)
     server.succeed('systemctl kill --kill-whom=main --signal=USR1 '+' '.join(apps))
     return wait(lambda s:all(s[u]['ActiveState']=='active' and s[u]['InvocationID']==intended[u] and s[u]['probeSuccessByInvocation'].get(intended[u],0)>before[u]['probeSuccessByInvocation'].get(intended[u],0) for u in apps),'no fresh SQL success from the active intended invocation')
-def save():
-    receipt={'scope':'actual NixOS module/systemd/real PG lifecycle with explicitly synthetic app CLI adapters; NOT native application/protocol acceptance','manualStopStartPolicy':'provider stop deliberately stops dependents; provider start alone must not resurrect apps; explicitly starting selected consumers restores their own readiness/migrations','cases':results,'failures':sum(c['status']!='pass' for c in results),'mandatoryCases':len(results),'faultsExecuted':sum(bool(c.get('faultEntered')) for c in results),'notExecuted':[c['name'] for c in results if not c.get('faultEntered')],'invalidFixtureCases':[c['name'] for c in results if c['status']=='invalid-fixture']}
-    (out/'lifecycle-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
 def restore():
     current=server.succeed('readlink -f /run/current-system').strip()
     if current!=base:server.succeed(base+'/bin/switch-to-configuration test')
     server.succeed('systemctl start '+PROVIDER)
     server.succeed('systemctl start '+' '.join(APPS))
-    return ready()
+    ready()
 def case(name,body):
-    def update(item):
-        for index,existing in enumerate(results):
-            if existing['name']==name:results[index]=item;break
-        else:results.append(item)
-        save()
-    item=run_case(name,body,ready,snapshot,restore,update)
-    print('UNIT_GRAPH_MILESTONE '+name+' '+item['status'],flush=True)
-    return item
-
-def run_all(plans,bootstrap,execute):
-    return run_matrix(plans,bootstrap,execute,records=results,persist=save)
+    try:body({'before':ready()});restore()
+    except Exception as error:raise AssertionError('unit graph case failed: '+name) from error
+    print('UNIT_GRAPH_MILESTONE '+name,flush=True)
 
 def bootstrap():
     global base
@@ -112,7 +95,7 @@ def crash(item):
     after=wait(lambda s:s[PROVIDER]['ActiveState']=='active' and s[PROVIDER]['MainPID'] not in [0,item['before'][PROVIDER]['MainPID']],'provider did not actually auto-restart')
     ready();probes()
     after=snapshot()
-    evidence=automatic_restarts_since(reference);item['automaticRestartEvidence']={'reference':reference,**evidence}
+    evidence=automatic_restarts_since(reference)
     assert evidence['count']>0,'no fresh exact-unit same-boot automatic-restart event after fault boundary'
     assert after[PROVIDER]['InvocationID']!=item['before'][PROVIDER]['InvocationID']
     assert after[PROVIDER]['startCount']>item['before'][PROVIDER]['startCount']
@@ -161,7 +144,5 @@ def disabled(item):
     assert after['manure.service']['ActiveState']=='inactive' and after['manure-migrate.service']['ActiveState']=='inactive'
 PLANS.append(('actual-disabled-module-preserves-provider-db-and-others-stays-disabled-after-restart',disabled))
 
-run_all(PLANS,bootstrap,lambda plan:case(*plan))
-save()
-print('UNIT_GRAPH_TERMINAL '+(out/'lifecycle-receipt.json').read_text().replace('\n',' '),flush=True)
-assert len(results)==9 and all(c['status']=='pass' for c in results),'actual module lifecycle matrix failed; inspect lifecycle-receipt.json (no dependency fix has been assumed)'
+bootstrap()
+for plan in PLANS:case(*plan)
