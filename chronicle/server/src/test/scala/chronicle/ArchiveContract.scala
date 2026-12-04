@@ -720,7 +720,10 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   private def rawFiles(id: UUID,revision: Int): List[RawFile] = revisions.getOrElse((id,revision),throw DomainError("not-found","content view not found")).files
   private def rawBytes(file: RawFile): Array[Byte] = file.content.getBytes(java.nio.charset.StandardCharsets.UTF_8)
   private def described(files: List[RawFile]): List[RawFileInfo] = files.zipWithIndex.map((file,index) => RawFileInfo(index,file.path,file.sha256,rawBytes(file).length.toLong))
-  def raw(reader: String,id: UUID,revision: Option[Int]): RawResult = synchronized {
+  /** `raw` is a reading unit of the archive's account units, with no judgement of a session: one hold of the monitor,
+    * and refused, as every unit is, when the work of an open unit begins it (it would answer from that unit's
+    * unfinished rows). */
+  def raw(reader: String,id: UUID,revision: Option[Int]): RawResult = accounts.read { _ =>
     val h=head(reader,id); val selected=revision.getOrElse(h.revision)
     Check(selected>0,"invalid","content revision must be positive")
     val files=rawFiles(id,selected)
