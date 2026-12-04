@@ -148,6 +148,15 @@ export class CodegraphWorkspace {
     return { phase: working > 0 ? "working" : errors > 0 ? "error" : "idle",
       detail: `${entries.length} projects; ${ready} ready, ${working} working, ${errors} errors; select with /cg use PATH` };
   }
+  /** The scope queries use when they name none, as it is held now; null when there is none, or several and none selected. Probes nothing. */
+  get defaultScope(): Pick<ScopeStatus, "root" | "phase" | "busyElsewhere"> | null {
+    const root = this.defaultRoot();
+    if (root === null) return null;
+    const entry = this.entries.get(root)!;
+    return { root, phase: entry.session.state.phase, busyElsewhere: entry.busyElsewhere };
+  }
+  /** Scopes in the inventory now. */
+  get scopeCount(): number { return this.entries.size; }
   private assertOpen(): void {
     if (this.closed) throw new Error("Codegraph workspace is closed");
   }

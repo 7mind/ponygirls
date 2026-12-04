@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { PLAIN_THEME, borderBadge, borderBadgeCompact, type UiTheme } from "@ponygirls/pi-ui";
-import { CodegraphStatusPane, codegraphBadge, stateNotice } from "./presentation.ts";
+import { PLAIN_THEME, borderBadge, borderBadgeCompact, type PonySummary, type UiTheme } from "@ponygirls/pi-ui";
+import { CodegraphStatusPane, badgePhase, codegraphBadge, codegraphOverview, stateNotice, type CodegraphOverviewStatus } from "./presentation.ts";
 import type { State } from "./runtime.ts";
 import { reportText, type ScopeStatus, type StatusSnapshot } from "./workspace.ts";
 
@@ -416,4 +416,84 @@ test("status pane: an allocated layout keeps the keys visible and gives the deta
 test("status pane: check times that are not timestamps are refused when the pane opens", () => {
   assert.throws(() => open({ ...ONE, scopes: [scope("/home/u/x", { lastCheck: { at: "fixture-time", state: { phase: "ready", detail: "/home/u/x: 1 files, 1 symbols" } } })] }, PLAIN_THEME, 40),
     /Invalid Codegraph check time: fixture-time/);
+});
+
+// ---- /pony overview ----------------------------------------------------------
+
+const DEFAULT_SCOPE = { root: "/home/u/work/flakes/ponygirls", phase: "ready", busyElsewhere: null } as const;
+/** The summary of a runtime with one ready default project and automatic work on, with `status` in place of that. */
+function overview(status: Partial<CodegraphOverviewStatus>): PonySummary {
+  return codegraphOverview({ state: { phase: "ready", detail: `${DEFAULT_SCOPE.root}: 2808 files, 106105 symbols` }, off: null, queries: 0,
+    defaultScope: DEFAULT_SCOPE, scopes: 1, home: HOME, ...status });
+}
+const project = (word: string, state: string) => ({ label: "Project", value: [{ text: "~/work/flakes/ponygirls" }, { text: word, state }] });
+const NO_DEFAULT = { defaultScope: null, scopes: 3 } as const;
+
+test("/pony overview: the default project and its phase in the status pane's words; a ready index is healthy, work runs, a failure names its first line", () => {
+  assert.deepEqual(overview({}), { state: { text: "ready", state: "ok" }, facts: [[project("ready", "ok")]] });
+  assert.deepEqual(overview({ state: { phase: "working", detail: "sync (wait/run): /r" }, defaultScope: { ...DEFAULT_SCOPE, phase: "working" } }),
+    { state: { text: "indexing", state: "running" }, facts: [[project("indexing", "running")]] });
+  assert.deepEqual(overview({ state: { phase: "error", detail: FAILURE }, defaultScope: { ...DEFAULT_SCOPE, phase: "error" } }), { state: { text: "error", state: "error" }, facts: [[
+    project("error", "error"), { label: "Failure", value: [{ text: "codegraph sync exited 3: database is locked", state: "error" }] }]] });
+  assert.deepEqual(overview({ state: { phase: "cancelled", detail: "Error: Codegraph operation cancelled" }, defaultScope: { ...DEFAULT_SCOPE, phase: "cancelled" } }),
+    { state: { text: "cancelled", state: "attention" }, facts: [[project("cancelled", "attention")]] });
+  assert.deepEqual(overview({ state: { phase: "empty", detail: "/r: no indexable files (0 files, 0 symbols)" }, defaultScope: { ...DEFAULT_SCOPE, phase: "empty" } }),
+    { state: { text: "empty", state: "settled" }, facts: [[project("empty", "settled")]] });
+  assert.deepEqual(overview({ state: { phase: "skipped", detail: "no local index: /r" }, defaultScope: { ...DEFAULT_SCOPE, phase: "skipped" } }),
+    { state: { text: "skipped", state: "settled" }, facts: [[project("skipped", "settled")]] });
+  // A selected project that was not prepared yet; a refused attempt is the pane's "busy elsewhere".
+  assert.deepEqual(overview({ state: { phase: "idle", detail: "not started" }, defaultScope: { ...DEFAULT_SCOPE, phase: "idle" } }),
+    { state: { text: "idle", state: "settled" }, facts: [[project("idle", "settled")]] });
+  assert.deepEqual(overview({ state: { phase: "idle", detail: "not started" },
+    defaultScope: { ...DEFAULT_SCOPE, phase: "idle", busyElsewhere: { at: "2026-11-17T20:59:00.000Z", detail: LOCK_REFUSAL } } }).facts, [[project("busy elsewhere", "settled")]]);
+  const deep = overview({ defaultScope: { ...DEFAULT_SCOPE, root: `/srv/${"x".repeat(100)}` } }).facts[0]![0]!.value[0]!.text;
+  assert.equal(deep, `/srv/${"x".repeat(74)}…`, "a long path is cut to 80 characters");
+});
+
+test("/pony overview: without one default project the row counts the projects, and none is said once discovery has settled", () => {
+  assert.deepEqual(overview({ state: { phase: "idle", detail: "3 projects; 1 ready, 0 working, 0 errors; select with /cg use PATH" }, ...NO_DEFAULT }), { state: { text: "idle · 3 projects", state: "settled" },
+    facts: [[{ label: "Projects", value: [{ text: "3 listed" }, { text: "no default" }, { text: "/cg use PATH selects one" }] }]] });
+  assert.deepEqual(overview({ state: { phase: "working", detail: "3 projects; 1 ready, 1 working, 0 errors; select with /cg use PATH" }, ...NO_DEFAULT }).state, { text: "indexing · 3 projects", state: "running" });
+  const failing = overview({ state: { phase: "error", detail: "3 projects; 1 ready, 0 working, 1 errors; select with /cg use PATH" }, ...NO_DEFAULT });
+  assert.deepEqual(failing.state, { text: "error · 3 projects", state: "error" });
+  assert.deepEqual(failing.facts[0]![1], { label: "Failure", value: [{ text: "3 projects; 1 ready, 0 working, 1 errors; select with /cg use PATH", state: "error" }] });
+  assert.deepEqual(overview({ state: { phase: "idle", detail: "0 projects; 0 ready, 0 working, 0 errors; select with /cg use PATH" }, defaultScope: null, scopes: 0 }), { state: { text: "idle · no projects", state: "settled" },
+    facts: [[{ label: "Projects", value: [{ text: "none listed" }, { text: "/cg discover PATH finds them" }] }]] });
+  assert.deepEqual(overview({ state: { phase: "working", detail: "checking projects" }, defaultScope: null, scopes: 0 }), { state: { text: "indexing", state: "running" }, facts: [[]] },
+    "while the projects are being checked none is not a finding");
+  assert.deepEqual(overview({ state: { phase: "error", detail: "Error: Git checkout detection failed: fatal: unsafe repository" }, defaultScope: null, scopes: 0 }), { state: { text: "error", state: "error" },
+    facts: [[{ label: "Failure", value: [{ text: "Git checkout detection failed: fatal: unsafe repository", state: "error" }] }]] });
+});
+
+test("/pony overview: off says where it comes from; unreadable settings ask for attention; work in progress is still reported", () => {
+  const off = (text: string) => ({ text, state: "settled" });
+  assert.deepEqual(overview({ off: { kind: "setting", source: "session" } }), { state: { text: "off · session", state: "settled" }, facts: [[
+    { label: "Automatic", value: [off("off"), { text: "session setting" }] }, project("ready", "ok")]] });
+  assert.deepEqual(overview({ off: { kind: "setting", source: "global" }, state: { phase: "error", detail: FAILURE }, defaultScope: { ...DEFAULT_SCOPE, phase: "error" } }), { state: { text: "off · global", state: "settled" }, facts: [[
+    { label: "Automatic", value: [off("off"), { text: "global setting" }] }, project("error", "error")]] }, "like the badge, a failure of work that is switched off is not the state");
+  assert.deepEqual(overview({ off: { kind: "launch" }, state: { phase: "idle", detail: "0 projects; 0 ready, 0 working, 0 errors; select with /cg use PATH" }, defaultScope: null, scopes: 0 }),
+    { state: { text: "off · this launch", state: "settled" }, facts: [[{ label: "Automatic", value: [off("off"), { text: "this launch (SMIND_CODEGRAPH_DISABLED=1)" }] }]] });
+  assert.deepEqual(overview({ off: { kind: "unreadable", detail: "Error: Invalid toggle defaults in /home/u/.pi/agent/codegraph.json: SyntaxError: Unexpected token\nat line 1" },
+    state: { phase: "idle", detail: "not started" }, defaultScope: null, scopes: 0 }), { state: { text: "off · settings unreadable", state: "attention" }, facts: [[
+    { label: "Automatic", value: [off("off"), { text: "settings unreadable", state: "attention" }, { text: "Invalid toggle defaults in /home/u/.pi/agent/codegraph.json: SyntaxError: Unexp…" }] }]] },
+    "the first line of the reason, without the Error: prefix, cut to 80 characters");
+  assert.deepEqual(overview({ off: { kind: "setting", source: "project" }, state: { phase: "working", detail: "sync (wait/run): /r" }, defaultScope: { ...DEFAULT_SCOPE, phase: "working" } }),
+    { state: { text: "indexing", state: "running" }, facts: [[{ label: "Automatic", value: [off("off"), { text: "project setting" }] }, project("indexing", "running")]] });
+});
+
+test("/pony overview: running queries outrank the phase, as on the badge, and are counted in the widget", () => {
+  assert.deepEqual(overview({ queries: 1 }), { state: { text: "querying", state: "running" }, facts: [[project("ready", "ok"), { label: "Queries", value: [{ text: "1 running", state: "running" }] }]] });
+  assert.deepEqual(overview({ queries: 2, off: { kind: "launch" }, state: { phase: "idle", detail: "0 projects" }, defaultScope: null, scopes: 0 }), { state: { text: "querying 2", state: "running" }, facts: [[
+    { label: "Automatic", value: [{ text: "off", state: "settled" }, { text: "this launch (SMIND_CODEGRAPH_DISABLED=1)" }] }, { label: "Queries", value: [{ text: "2 running", state: "running" }] }]] });
+  // Every phase, with automatic work on and off, idle and querying: the badge's state, except that a ready index is healthy.
+  for (const phase of ["idle", "working", "ready", "empty", "error", "skipped", "cancelled"] as const) {
+    for (const automatic of [true, false]) {
+      for (const queries of [0, 2]) {
+        const shown = badgePhase(phase, automatic);
+        const expected = queries === 0 && shown === "ready" ? "ok" : codegraphBadge(shown, queries).state;
+        const summary = overview({ state: { phase, detail: "x" }, off: automatic ? null : { kind: "setting", source: "session" }, queries, defaultScope: { ...DEFAULT_SCOPE, phase } });
+        assert.equal(summary.state.state, expected, `${phase}, automatic ${automatic}, ${queries} queries`);
+      }
+    }
+  }
 });
