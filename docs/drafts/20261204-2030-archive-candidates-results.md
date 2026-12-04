@@ -54,8 +54,8 @@ Why each is small, from the old part of the context (before the protected recent
 - **Images.** 443 image results in all 489 states, and no image in an old user message. One image-heavy session
   would gain 26%; the median session nothing.
 
-Error results are the nearest miss, and R0 is the cheapest change of the six: one condition in the planner,
-no new manifest shape, the failed output stays in context verbatim. By the rule it is not applied.
+Error results are the nearest miss, and R0 is a small change: one condition in the planner, no new manifest
+shape, the failed output stays in context verbatim. By the rule it is not applied.
 
 ## Where the old context is
 
@@ -70,7 +70,7 @@ Old part of the 489 states, 244.9 million estimated tokens (the protected suffix
 | Messages injected by extensions | 16,892,790 | 6.9% | no |
 | Successful results of 4,096+ characters not yet archived | 11,701,267 | 4.8% | yes, unless a group rule holds them back or they are recall results |
 | Assistant text | 7,019,418 | 2.9% | no |
-| System messages after the first | 6,254,523 | 2.6% | no |
+| Other system messages (the leading prompt where no compaction preceded; later prompt and tool changes) | 6,254,523 | 2.6% | no |
 | Archive stubs | 3,728,625 | 1.5% | they are the archive: 48,900 stubs, 76 tokens each |
 | Error results | 2,640,603 | 1.1% | no (class R) |
 | Image results | 536,589 | 0.2% | no (class I) |
