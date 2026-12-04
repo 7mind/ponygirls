@@ -26,6 +26,8 @@ import scala.util.Using
   * files had a port, each text, order and unit as it was. */
 private[chronicle] final class PostgresRawStore(db: Database,archive: PostgresArchive,config: Config,policy: RawStream.Policy) extends RawStore {
   import PostgresRawStore.*
+  // The port's sentence of a pin's size: a window holds at least one byte.
+  require(policy.epochWindowBytes>=1 && policy.legacyWindowBytes>=1,"the size of a raw window is at least one byte")
   private val accounts=new PostgresAccountUnits(db)
 
   /** One short repeatable-read transaction: the state of a call. */
