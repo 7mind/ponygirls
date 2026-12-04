@@ -537,6 +537,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def revoke(auth: Auth, session: Identity, token: UUID): Unit = later("OwnerMutations", "A5")
   // Uploads (A6).
   def uploads(config: Config, policy: UploadPolicy): UploadStore = later("UploadStore", "A6")
+  def raws(windowBytes: Int): RawStore = later("RawStore", "A6")
   def uploadRecord(upload: UUID): Option[UploadRecord] = later("UploadStore", "A6")
   def stagedMessages(upload: UUID): Int = later("UploadStore", "A6")
   def liveUploads(owner: String): Int = later("UploadStore", "A6")

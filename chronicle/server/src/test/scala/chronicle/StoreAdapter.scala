@@ -268,6 +268,11 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def chunks(reader: String,id: UUID,view: ContentView,offset: Int,limit: Int): ChunksResult = archive.pageChunks(reader,id,offset,limit,Some(view))
   /** The raw files of a revision: a read both archives have outside a port. */
   def raw(reader: String,id: UUID,revision: Int): RawResult
+  /** The raw files of this store as their port answers them ([[RawStore]]), in windows of `windowBytes`: over the
+    * state every other port of the store answers from, with pins that state that size. PostgreSQL: the port's
+    * adapter on the store's database and archive, both of its sizes `windowBytes` (PostgresRawStore; a server's
+    * archive is that adapter with the sizes of its wiring). In memory: the archive's (DummyArchive.raws). */
+  def raws(windowBytes: Int): RawStore
   /** `messages` of the archive with `pageBytes` in the place of the port's bound of a page (SessionReads.messagePageBytes). */
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult
   /** The job as the store keeps it. */
@@ -327,6 +332,9 @@ enum StorePart {
     * that reads the tags of a published generation needs it, the hints' union of a head's and its published
     * generation's tags among them. */
   case Search
+  /** The raw files: the raw store's port (ContractStore.raws), a revision's files whole and in byte windows to a
+    * browser session (A6). */
+  case Raw
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the
@@ -458,6 +466,7 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def headSnapshot(reader: String,id: UUID): IngestRequest = value.headSnapshot(reader,id)
   def ingestLegacy(owner: String,request: IngestRequest): IngestReceipt = value.ingestLegacy(owner,request)
   def raw(reader: String,id: UUID,revision: Int): RawResult = value.raw(reader,id,Some(revision))
+  def raws(windowBytes: Int): RawStore = value.raws(windowBytes)
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = value.messagesWithin(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = value.jobRecord(id)
   def ledger(job: UUID,window: Int): List[LedgerRecord] = value.ledgerRecords(job,window)
