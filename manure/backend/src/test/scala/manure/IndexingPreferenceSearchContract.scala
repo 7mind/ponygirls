@@ -19,7 +19,7 @@ import scala.concurrent.duration.*
   * and an owned database, in memory the same services over one `MemoryStore`), with a loopback scripted embedding
   * provider (behavior, not relevance quality).
   */
-abstract class IndexingPreferenceSearchContract(postgres: Boolean) extends FunSuite:
+abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
   protected val keyword = "prefneedle"
   private val filePath = "file.txt"
   private val payload = Exact.utf8("payload is never embedded\n")
@@ -41,7 +41,7 @@ abstract class IndexingPreferenceSearchContract(postgres: Boolean) extends FunSu
   /** The deployment's configuration with the scripted model and opt-in and opt-out allowed, its start, the two
     * managers and what the provider was sent. */
   protected def fixture(body: (Config,Config => Resource[IO,Started],Identity,Identity,Ref[IO,Vector[String]]) => IO[Unit]): Unit =
-    (BackendFixture.deployment(postgres),provider).tupled.use { case (deployment,(url,submitted)) => for
+    (leg.deployment,provider).tupled.use { case (deployment,(url,submitted)) => for
       credential <- IO.blocking(Files.writeString(deployment.config.dataDir.getParent.resolve("embedding-credential"),""))
       endpoint = EmbeddingEndpoint(url,"controlled-indexing","immutable-v1",3,false,"doc:","query:","cosine",credential.toString,
         5.seconds,4096,16,1024,4096)
@@ -133,8 +133,8 @@ abstract class IndexingPreferenceSearchContract(postgres: Boolean) extends FunSu
     yield ()
   }}
 
-final class IndexingPreferenceSearchMemorySuite extends IndexingPreferenceSearchContract(false)
-final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSearchContract(true):
+final class IndexingPreferenceSearchMemorySuite extends IndexingPreferenceSearchContract(MemoryLeg)
+final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSearchContract(PostgresLeg):
   // PostgreSQL only: the rows of a deployment from before attribution existed are written with SQL (legacy data).
   test("startup restores exact creator attribution to a historical semantic publication without replacing it") { fixture { (config,start,producer,reader,_) =>
     val disabled = config.copy(indexingPolicy=config.indexingPolicy.copy(defaultEnabled=false))

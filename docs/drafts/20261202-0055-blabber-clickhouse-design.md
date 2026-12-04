@@ -1596,3 +1596,75 @@ the integration branch; their records are sections 9.14 to 9.16 of the record of
   the route table measured again (S2-B4), the module and the native lanes (S2-B6), and from the engine: collection
   under the provider of Q309, the server's check of the head, group commit. There is no production store of
   Blabber to carry over (Q311), so S2-BM is last.
+
+## 18. What slices S2-B3 and S2-B3-2 built, measured and left (added by the integrator, 2026-12-03; binding on S2-B2, S2-B4, S2-B6, S2-BM and the shared slice R5)
+
+S2-B3 (merge `21c960fe1`) and its follow-up S2-B3-2 (`b3a8db921`, with the integrator's `0337f0bcc`) are on the
+integration branch; their record is section 9.17 of the record of ports and `blabber/README.md` ("Search at a chat's
+size", "Retention's part"). Where a section above says otherwise, this section holds.
+
+- **Section 5 as built.** `indexSources` asks the index which of a batch's projections it does not hold
+  (`outstanding`) and writes those alone (`putAll`); a batch that changes nothing is five statements and no block at
+  the default body limit. A start has a term section 5 did not count: two units a room, the last of which finds
+  nothing. Measured at 100 000 messages in 1 024 rooms: a start that changes nothing is 2 266 units and 149 s (not
+  16 s); one that projects everything is 3 872 s, 38.7 ms a message, because the index stages one `INSERT` a
+  source.
+- **4.5 is corrected: the batch of the largest bodies is at the engine's bound.** A batch of 256 messages of 1 MiB
+  took 49.9 s of a unit's 60 at a load of 38 to 41 (earlier samples of the same batch: 50 to 56 s), not 4.4 s. The
+  batch is the service's constant; a start that fails `unit-too-long` there fails again at every start. Before a
+  deployment may raise `limits.bodyBytes` towards 1 MiB on this store, either the index stages a batch's sources in
+  one `INSERT` (shared), or the projection's batch is bounded by the weight of its bodies (the service; it changes
+  PostgreSQL's transactions at a start, so it is the owner's to allow). Listed with R5 below.
+- **The scope hint (14) does little through Blabber's index.** A query gives 63 bytes a room and the hint decides
+  nothing, as designed. But section 14's figures are of an index without account control: through Blabber's
+  account-controlled index a member of 512 rooms that hold 50 000 of 100 000 messages waits 6.1 s with the hint and
+  6.2 s without (the index's statement 5.2 and 5.5 s); at 3 and 128 rooms 0.57 and 1.03 s. **Whether the bound of 512
+  rooms stands on this store, and whether a search gets a deadline of its own (it has none in the server: the store's
+  bounds of a statement and a unit are what ends it), is open with these figures (Q-B10, new; section 14 left it to
+  S2-B5, which stated the figure and decided nothing)** and goes to the owner with S2-B4's, which measures a search
+  page's own reads.
+- **Retention as built (replaces 13.6's remedy and section 16's "as S2-B1 left it").** Production's part is 256
+  messages (`StoreShape.ProductionExpiryPart`; a message cost 17.8 ms in parts of 8 and 0.5 ms in parts of 256; the
+  rows read past tombstones, 13.6's reason, cost no time that could be measured). A part purges its sources in one
+  `purgeAll`: nine statements where its sources hold no more than a thousand rows of a kind. The storage remembers,
+  in the process, the last `due` key up to which its parts deleted every row they read, under three rules that
+  each have a case (the key is taken only from a unit that ended well; a row of the cutoff's millisecond that is
+  not due yet stops it; a message stored with an earlier time gives it up); a start begins without it. It relies
+  on one serving process a database (Q293).
+- **A part is a number of messages, not a weight, and that is bounded in three ways** (counted; an accepted batch
+  is one `accept` of a source's job). What a unit may change: from about 1 482 accepted batches a message on, a
+  part of 256 is refused `unit-too-large`, **and the storage halves that room's next part, down to one message,
+  and returns to the store's part after a part that left nothing**. The part's publications in one answer of the
+  client: from about 6 700 accepted batches a message on. A thousand rows of accepted vectors in one answer: at
+  batches of about 915 chunks or more, whatever the part, for a part of one message too. **In the last two the
+  unit fails without a class, the part is not halved, and the sweep's pass ends at that room, for it and every
+  later room, at every pass: retention of the store stops.** The storage does not lower a part after a failure
+  without a class (integrator's ruling: a store that is away is no reason to shrink every room's parts).
+- **R5 (shared, `shared/retrieval-clickhouse`), binding before this store is called fit for production**: the
+  adapter's reads by weight (`held`: a part's publications; `acceptedOf`: the range of accepted rows; a search
+  page of 50 chunks, which is 75 MiB against the 64 MiB answer bound where chunks pass 223 696 bytes), and a purge
+  bounded by what it deletes. The reproduction it starts from is kept
+  (`.local/storage-ports/evidence/blabber-search-at-size/followup-1/`). With it: one staged `INSERT` for a batch's
+  sources, if the owner does not choose the weighted batch above.
+- **The worker (5, 6.6, 15).** An embedding is six units of the engine, three of which write (the claim, the
+  acceptance, the publication). Since R4 (section 13 of the record) a poll that finds nothing due is a look that
+  only reads and takes nothing of the writers' queue; an expired or parked job between two sweeps costs that look
+  (191 ms against 34 by the shared adapter's figures) and no longer the queue. So what section 15 asks of S2-B2
+  is now: the look's cost beside posts with Blabber's shape of index (it takes a reader's place, 3.3), and what a
+  due job's claim costs the writers' queue, with the number of parked and expired messages it was taken at. An
+  expired message's job stays queued until the retention part that deletes the message; where retention stops
+  (above) that has no bound.
+- **Two existing expectations followed production's part** (integrator's ruling on the measurement; the owner was
+  told): `ClickHouseStorageSuite`'s case of production's bucket (its cutoff moved so that a call still stops at
+  the part and says `more`) and one literal of `MessageWeightSuite`.
+- **Found and for the owner, with S2-B4's figures:** `SearchService.reproject` opens two units a room at every
+  start on every store; ending a room at a batch of fewer than 256 messages would halve a start that changes
+  nothing. It changes PostgreSQL's transactions at a start and the count of units that an existing case of
+  `SearchContract` asserts.
+- **What the later slices take.** S2-B2: the pull at a snapshot and the admissions (it does not touch what the
+  storage remembers of retention, and its step leaves `ExpiryMemory`'s rules as they are: a step puts no message).
+  S2-B4: a search page's hits in one read (a page of ten hits costs 0.4 to 0.8 s beyond the index's statement
+  today), the room list and `members` as statements, the route table measured again (Q327). S2-B6: the native
+  lanes, among them the cases of the two PostgreSQL suites of search by meaning that are not on this leg yet.
+  S2-BM: the import writes `blabber.due` rows with the server stopped, which is what a start's empty memory is
+  for.

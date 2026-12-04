@@ -3,11 +3,10 @@ package manure
 import java.nio.file.Path
 import ponygirls.runtime.BoundedSecretFile
 import java.security.{MessageDigest, SecureRandom}
-import java.sql.Connection
 import cats.effect.IO
 import cats.syntax.all.*
 import ponygirls.auth.boundary.{ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
-import ponygirls.auth.{AccountCredential,AccountEffects,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountRules,AccountSession,AccountSql,AccountStore,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordDerivations,PasswordHasher,Secrets,SharedAccountStorage,SignedIn,TotpVault}
+import ponygirls.auth.{AccountCredential,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReads,AccountReply,AccountRequest,AccountSession,AccountStore,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordDerivations,PasswordHasher,Secrets,SignedIn,TotpVault}
 
 object SecretCodec:
   private val random = new SecureRandom()
@@ -252,22 +251,6 @@ private[manure] final class StoreAuthTxn(store: AccountStore,bringUp: () => Unit
   def logout(users: Vector[AccountUser],secret: String): Unit = store.logout(keyed(users),secret)
   def issue(users: Vector[AccountUser],session: AccountCredential,name: String): AccountIssued = store.issue(keyed(users),stored(session),name)
   def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit = store.revoke(keyed(users),stored(session),id)
-
-/** [[AuthTxn]] on PostgreSQL: [[StoreAuthTxn]] over the account library's store of the transaction's connection (the
-  * shared tables, under the standard rules), with the schema of those tables as its start-up and the artifacts' table
-  * as the creators' history. */
-private[manure] object PostgresAuthTxn:
-  def apply(c: Connection): AuthTxn = new StoreAuthTxn(
-    SharedAccountStorage.store(c,fingerprints => fingerprints,AccountRules.standard,AccountEffects.none),
-    () => { AccountSql.initialize(c); ImperativeAccountSql.initialize(c) },
-    username => Jdbc.rows(c,"SELECT EXISTS(SELECT 1 FROM manure.artifacts WHERE created_by_user=?)",Exact.utf8(username))(_.getBoolean(1)).head)
-
-/** [[AuthReads]] on PostgreSQL, for the view of a unit of work that only reads: the reads of the account library's
-  * store of the transaction's connection, which send the statements they sent inside [[PostgresAuthTxn]], and no call
-  * that writes. `reconciled` is the one read of the fingerprints that the reconciliation begins with. */
-private[manure] object PostgresAuthReads:
-  def apply(c: Connection): AuthReads =
-    new StoreAuthReads(SharedAccountStorage.store(c,fingerprints => fingerprints,AccountRules.standard,AccountEffects.none))
 
 /** All browser/account mutations share the root-protected metadata transaction;
   * grant revocation and credential invalidation commit together.

@@ -1991,3 +1991,45 @@ merged on the integration branch. Where the body above says otherwise, this sect
   give `config`); the library's four account contract suites on PostgreSQL with the base's test sources over the
   slice's main sources (three identical statement by statement, the plane's suite the same statements with 4 at
   other places between units of two connections); on the merged tree the other services' suites (the Log).
+
+## 17. What slice S2-MT built and left (added by the integrator, 2026-12-03; binding on M-R1 and the storage slices)
+
+S2-MT (merged 2026-12-03, `6c7ed55e3`; one review family, approved at its first candidate) is the last slice before
+the storage slices. It added no ClickHouse code and changed no behaviour: the lane's list of cases is the base's,
+name for name (46 suites, 857 cases), and the statement trace of the twelve PostgreSQL suites is equal (255 cases,
+11,930 units).
+
+- **The store leg.** `StoreLeg` (`manure/backend/src/test/scala/manure/StoreLeg.scala`): `name`, `memory`,
+  `resource`, `deployment`; `MemoryLeg` and `PostgresLeg`. The eleven contracts take a leg in the place of
+  `postgres: Boolean`, their 33 registrations name theirs, and every suite kept its class name. **A third leg is an
+  object of the trait in a file of its own with its suites; no contract's file is edited for it.**
+- **The lines of existing cases that changed, and by which of the owner's rules:** 21 lines that pass the leg to
+  the fixture (Q359: how a case obtains its store), and the nine lines `if !postgres then`, now `if leg.memory then`
+  (Q365, and its standing rule: a line of a case that only tests which leg it runs on is restated in terms of the
+  leg when the fixture gains a leg). No other line of a case changed.
+- **Narrower than row S2-MT of section 9, by the integrator** (existing cases' lines are the owner's): the two lines
+  of contract bodies that use the fixture's optional PostgreSQL handle stay (`CatalogueContract`, `HttpContract`:
+  they run where the handle exists), so nothing "moved to the PostgreSQL-only suites" and item 6 of 1.5 stands as
+  it was; the two constructor shapes that S2-PM left (`Artifacts` over a semaphore, `Accounts` without `LaterParts`)
+  stay with their calls, **and what those cases build on a third store is decided when a ClickHouse leg reaches
+  their suites**; `SharedKinds` keeps its mechanism: a leg carries no kinds, they stay the suite's
+  (`BackendFixture.kinds`), and a store whose wiring picks the shared kinds arranges them in its own fixtures.
+- **Item 1 of 1.5 is done.** `Metadata.scala` and `Auth.scala` name nothing of `java.sql`, of JDBC or of
+  PostgreSQL; their adapters and `JdbcTransactions` stand in `JdbcTransactions.scala`, `PostgresMetadata.scala` and
+  `PostgresAuth.scala`, the text moved unchanged.
+- **`HttpContract` is under the guard of Q266** (section 16 left this to S2-MT): its plane's test hasher goes through
+  `UnitsOpen.hasher`; every case passes on the three legs, and a password hashed inside a metadata transaction
+  fails a case on each.
+- **For the storage slice that adds the ClickHouse leg (S2-M1, S2-M2), from the review:** a leg hands over a whole
+  `BackendFixture` and a `Deployment`, which today only `BackendFixture`'s private steps construct, switched by a
+  Boolean. That slice opens the shared construction as a step that takes a `StoreBackend`; it does not copy it,
+  because what gives the suites their teeth sits in those steps (`Stores.counted`, without which no unit is counted
+  and the guard of Q266 passes whatever the service does; `WatchedGate`; `GatedPayloads`). It runs the mutation of
+  Q266 on the new leg's `HttpContract`, `AccountsContract` and `AccountHttpContract` suites.
+- **Found, not changed:** `HttpPostgresSuite`'s case of a deletion beside readers of the same artifact has one
+  transaction more in some runs than in others (a reader's unit, which the case races against the deletion); six
+  lines of `ArtifactsContract` assert of a store that it answers every id asked, which a store that reads in parts
+  must be held against when its leg arrives.
+- **The target suite's case of the connection admission** failed once in this slice's verification by a race of
+  its own (reproduced on the base's executable); the owner decided its correction (Q367, slice H15) and an interim
+  rule of one reported second run until that is merged.
