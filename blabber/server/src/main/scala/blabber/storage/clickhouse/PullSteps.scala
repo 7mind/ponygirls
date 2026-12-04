@@ -5,7 +5,7 @@ import blabber.storage.{ChatTransaction, Pending, PullRule, SessionPull}
 import cats.effect.{Deferred, IO}
 import cats.effect.kernel.Outcome.{Canceled, Errored, Succeeded}
 import cats.syntax.all.*
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.atomic.AtomicReference
 import ponygirls.clickhouse.ReadLimits
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
@@ -95,13 +95,16 @@ object StepHook {
   * answers was read first, and so they are written in that order: the sight and the activity that stand are those
   * of the pull that reached the storage last, as where a pull is one unit of work that waits for the one before it
   * (owner decision Q405). A pull stands in the line of its participant from the moment it is admitted, before it
-  * reads anything: the line of the room, the owner and the session key that the pull names. When its answer is
-  * read, it joins the queue once every pull that stood in that line before it has joined the queue or has ended
-  * without an answer: it answered empty, it failed, or it was cancelled while it read. Until then it waits in its
-  * line, outside the queue, and the later pulls of the participant behind it. Whatever ends that wait, the pulls
-  * of the line whose turn has come with it join the queue in the same step of the storage's state, in their order.
-  * Pulls of different participants stand in different lines and nothing orders them: each joins the queue when
-  * its answer is read, whatever a pull of another participant does meanwhile.
+  * reads anything: the line of the room, the owner and the session key that the pull names. Its admission is one
+  * step of the storage's state, in which it is refused as one beyond the pulls the storage holds, or is one of
+  * them and has its place in its line: the order in which pulls reached the storage is the order of that step, and
+  * no later pull of a participant passes an earlier one between the two. When its answer is read, it joins the
+  * queue once every pull that stood in that line before it has joined the queue or has ended without an answer: it
+  * answered empty, it failed, or it was cancelled while it read. Until then it waits in its line, outside the
+  * queue, and the later pulls of the participant behind it. Whatever ends that wait, the pulls of the line whose
+  * turn has come with it join the queue in the same step of the storage's state, in their order. Pulls of
+  * different participants stand in different lines and nothing orders them: each joins the queue when its answer
+  * is read, whatever a pull of another participant does meanwhile.
   *
   * What a pull holds while it waits in its line is its place among the `most` pulls of the storage, and nothing of
   * the engine: its unit that only reads has ended, so it has no reader's place, and it is not in the queue, so no
@@ -148,8 +151,7 @@ object StepHook {
   * `store`: the storage's units of work. `most`: how many pulls the storage holds at once. `hook`: [[StepHook]]. */
 private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int, hook: StepHook) {
   import PullSteps.{Line, Outcome, Place, State, Waiting}
-  private val state = new AtomicReference(State(Vector.empty, stepping = false, step = 0L, taken = None, pulls = 0L, lines = Map.empty))
-  private val admitted = new AtomicInteger(0)
+  private val state = new AtomicReference(State(Vector.empty, stepping = false, step = 0L, taken = None, held = 0, pulls = 0L, lines = Map.empty))
 
   /** How many pulls have joined the queue and wait for a step to take them. */
   def waiting: IO[Int] = IO(state.get.queue.size)
@@ -158,27 +160,34 @@ private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int,
   def lined: IO[(Int, Int)] = IO { val pulls = state.get.lines.values.flatMap(_.values); (pulls.count(_.isEmpty), pulls.count(_.nonEmpty)) }
 
   def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = IO.uncancelable { poll =>
-    IO(if (admitted.incrementAndGet() > most) { admitted.decrementAndGet(); throw RuntimeFailure(Places.Full) }) *>
-      IO(came(pull)).flatMap { place =>
-        // Cancelable while it reads: a unit that only reads leaves nothing. A pull that ends without an answer,
-        // cancelled here, empty or failed, leaves its line: what waited behind it there waits for it no longer.
-        poll(store.reading((reads, unit) => PullRule.atSnapshot(reads, pull, judge).map(decided => (decided, unit.mark(decided.found))))).onCancel(gone(place).void).flatMap {
-          case None => gone(place).as(Option.empty[Pending])
-          case Some((decided, mark)) => Deferred[IO, Outcome].flatMap { written =>
-            // Cancelable while it waits in its line, which leaves nothing either. From the queue on it is not:
-            // a pull that is cancelled and stands in its line no longer has joined, and waits for its step.
-            read(place, Waiting(decided, judge, mark, written)) *>
-              poll(written.get).onCancel(gone(place).flatMap(stood => if (stood) IO.unit else written.get.void)).rethrow
-          }
-        }.onError { case _ => gone(place).void }
-      }.guarantee(IO(admitted.decrementAndGet()).void)
+    // Admitted and in its line by one step of the state, or refused there, before it reads.
+    IO(came(pull)).flatMap { place =>
+      // Cancelable while it reads: a unit that only reads leaves nothing. A pull that ends without an answer,
+      // cancelled here, empty or failed, leaves its line: what waited behind it there waits for it no longer.
+      poll(store.reading((reads, unit) => PullRule.atSnapshot(reads, pull, judge).map(decided => (decided, unit.mark(decided.found))))).onCancel(gone(place).void).flatMap {
+        case None => gone(place).as(Option.empty[Pending])
+        case Some((decided, mark)) => Deferred[IO, Outcome].flatMap { written =>
+          // Cancelable while it waits in its line, which leaves nothing either. From the queue on it is not:
+          // a pull that is cancelled and stands in its line no longer has joined, and waits for its step.
+          read(place, Waiting(decided, judge, mark, written)) *>
+            poll(written.get).onCancel(gone(place).flatMap(stood => if (stood) IO.unit else written.get.void)).rethrow
+        }
+      }.onError { case _ => gone(place).void }.guarantee(IO(state.updateAndGet(now => now.copy(held = now.held - 1))).void)
+    }
   }
-  /** A pull comes: it stands in the line of its participant, the last there, as the number it came as. */
+  /** A pull comes, in one step of the state: it is refused, as one beyond the pulls the storage holds, and then
+    * nothing of it is there; or it is one of those pulls and stands in the line of its participant, the last
+    * there, as the number it came as. So the order in which the pulls of one participant reached the storage is the
+    * order of this one step, which is the order of their numbers: no pull holds a place among the storage's pulls
+    * and has yet to take its place in its line, where a later pull of its participant could pass it. */
   private def came(pull: SessionPull): Place = {
     val session = (pull.room, pull.owner, pull.sessionKey)
-    var number = 0L
-    state.updateAndGet { now => number = now.pulls; now.copy(pulls = number + 1, lines = now.lines.updated(session, now.lines.getOrElse(session, PullSteps.NoLine).updated(number, None))) }
-    Place(session, number)
+    var place = Option.empty[Place]
+    state.updateAndGet { now =>
+      place = Option.when(now.held < most)(Place(session, now.pulls))
+      place.fold(now)(_ => now.copy(held = now.held + 1, pulls = now.pulls + 1, lines = now.lines.updated(session, now.lines.getOrElse(session, PullSteps.NoLine).updated(now.pulls, None))))
+    }
+    place.getOrElse(throw RuntimeFailure(Places.Full))
   }
   /** The answer of the pull at `place` is read: the pull joins the queue, or waits in its line with what it decided
     * where a pull that came before it stands there still. */
@@ -310,9 +319,10 @@ private[clickhouse] object PullSteps {
   final case class Place(session: Session, number: Long)
   /** The pulls that wait in the queue, in the order in which they came there; whether the steps run; the number of
     * the step that is not over yet, or of the next where none runs; what that step's work took when it began:
-    * nothing while it has not begun; how many pulls have come, which is the number the next comes as; and the
-    * lines of the participants that have a pull which has not joined the queue: no empty line among them. */
-  final case class State(queue: Vector[Waiting], stepping: Boolean, step: Long, taken: Option[Vector[Waiting]], pulls: Long, lines: Map[Session, Line])
+    * nothing while it has not begun; how many pulls the storage holds, from a pull's admission to its end; how
+    * many pulls have been admitted, which is the number the next comes as; and the lines of the participants that
+    * have a pull which has not joined the queue: no empty line among them. */
+  final case class State(queue: Vector[Waiting], stepping: Boolean, step: Long, taken: Option[Vector[Waiting]], held: Int, pulls: Long, lines: Map[Session, Line])
   /** What the work of a step fails with where it begins when its step is over: its unit writes nothing. */
   final class Over extends RuntimeException("a step's work began when the step was over") with NoStackTrace
   /** How far a step reaches: the rows it decides its pulls from are the keys of one call of several reads of the
