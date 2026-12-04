@@ -47,3 +47,5 @@ final class RootBindingPolicyMemorySharedSuite extends RootBindingPolicyContract
 final class RootMigrationMemorySharedSuite extends RootMigrationContract(MemoryLeg) with SharedKinds
 final class RuntimeMemorySharedSuite extends RuntimeContract(MemoryLeg) with SharedKinds
 final class SearchMemorySharedSuite extends SearchContract(MemoryLeg) with SharedKinds
+final class ValuesMemorySharedSuite extends ValuesContract(MemoryLeg) with SharedKinds
+final class ValuesHttpMemorySharedSuite extends ValuesHttpContract(MemoryLeg) with SharedKinds

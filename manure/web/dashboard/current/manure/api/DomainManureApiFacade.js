@@ -4,6 +4,7 @@ import { Artifact_JsonCodec } from './Artifact.js';
 import { ArtifactKind_JsonCodec } from './ArtifactKind.js';
 import { ArtifactPatch_JsonCodec } from './ArtifactPatch.js';
 import { ArtifactState_JsonCodec } from './ArtifactState.js';
+import { ArtifactValues_JsonCodec } from './ArtifactValues.js';
 import { ByteRange_JsonCodec } from './ByteRange.js';
 import { Capabilities_JsonCodec } from './Capabilities.js';
 import { CataloguePage_JsonCodec } from './CataloguePage.js';
@@ -15,6 +16,8 @@ import { Command_JsonCodec } from './Command.js';
 import { ContentCommand_JsonCodec } from './ContentCommand.js';
 import { ContentEnvelope_JsonCodec } from './ContentEnvelope.js';
 import { ContentMode_JsonCodec } from './ContentMode.js';
+import { Edit_JsonCodec } from './Edit.js';
+import { EditPage_JsonCodec } from './EditPage.js';
 import { ErrorCode_JsonCodec } from './ErrorCode.js';
 import { EvidenceField_JsonCodec } from './EvidenceField.js';
 import { ExpiryChange_JsonCodec } from './ExpiryChange.js';
@@ -35,6 +38,8 @@ import { SearchQuery_JsonCodec } from './SearchQuery.js';
 import { ServerEnvelope_JsonCodec } from './ServerEnvelope.js';
 import { SortDirection_JsonCodec } from './SortDirection.js';
 import { UploadStatus_JsonCodec } from './UploadStatus.js';
+import { ValueChange_JsonCodec } from './ValueChange.js';
+import { ValueEntry_JsonCodec } from './ValueEntry.js';
 import { VersionInfo_JsonCodec } from './VersionInfo.js';
 import { Visibility_JsonCodec } from './Visibility.js';
 class DomainManureApiV1_0_0JsonCodecs extends AbstractBaboonJsonCodecs {
@@ -44,6 +49,7 @@ class DomainManureApiV1_0_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(ArtifactKind_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ArtifactKind_JsonCodec.instance));
         this.register(ArtifactPatch_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ArtifactPatch_JsonCodec.instance));
         this.register(ArtifactState_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ArtifactState_JsonCodec.instance));
+        this.register(ArtifactValues_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ArtifactValues_JsonCodec.instance));
         this.register(ByteRange_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ByteRange_JsonCodec.instance));
         this.register(Capabilities_JsonCodec.BaboonTypeIdentifier, new Lazy(() => Capabilities_JsonCodec.instance));
         this.register(CataloguePage_JsonCodec.BaboonTypeIdentifier, new Lazy(() => CataloguePage_JsonCodec.instance));
@@ -55,6 +61,8 @@ class DomainManureApiV1_0_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(ContentCommand_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ContentCommand_JsonCodec.instance));
         this.register(ContentEnvelope_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ContentEnvelope_JsonCodec.instance));
         this.register(ContentMode_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ContentMode_JsonCodec.instance));
+        this.register(Edit_JsonCodec.BaboonTypeIdentifier, new Lazy(() => Edit_JsonCodec.instance));
+        this.register(EditPage_JsonCodec.BaboonTypeIdentifier, new Lazy(() => EditPage_JsonCodec.instance));
         this.register(ErrorCode_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ErrorCode_JsonCodec.instance));
         this.register(EvidenceField_JsonCodec.BaboonTypeIdentifier, new Lazy(() => EvidenceField_JsonCodec.instance));
         this.register(ExpiryChange_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ExpiryChange_JsonCodec.instance));
@@ -75,6 +83,8 @@ class DomainManureApiV1_0_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(ServerEnvelope_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ServerEnvelope_JsonCodec.instance));
         this.register(SortDirection_JsonCodec.BaboonTypeIdentifier, new Lazy(() => SortDirection_JsonCodec.instance));
         this.register(UploadStatus_JsonCodec.BaboonTypeIdentifier, new Lazy(() => UploadStatus_JsonCodec.instance));
+        this.register(ValueChange_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ValueChange_JsonCodec.instance));
+        this.register(ValueEntry_JsonCodec.BaboonTypeIdentifier, new Lazy(() => ValueEntry_JsonCodec.instance));
         this.register(VersionInfo_JsonCodec.BaboonTypeIdentifier, new Lazy(() => VersionInfo_JsonCodec.instance));
         this.register(Visibility_JsonCodec.BaboonTypeIdentifier, new Lazy(() => Visibility_JsonCodec.instance));
     }
@@ -94,6 +104,7 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/:#ArtifactKind": ['1.0.0'],
         "manure.api/:#ArtifactPatch": ['1.0.0'],
         "manure.api/:#ArtifactState": ['1.0.0'],
+        "manure.api/:#ArtifactValues": ['1.0.0'],
         "manure.api/:#ByteRange": ['1.0.0'],
         "manure.api/:#Capabilities": ['1.0.0'],
         "manure.api/:#CataloguePage": ['1.0.0'],
@@ -105,6 +116,8 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/:#ContentCommand": ['1.0.0'],
         "manure.api/:#ContentEnvelope": ['1.0.0'],
         "manure.api/:#ContentMode": ['1.0.0'],
+        "manure.api/:#Edit": ['1.0.0'],
+        "manure.api/:#EditPage": ['1.0.0'],
         "manure.api/:#ErrorCode": ['1.0.0'],
         "manure.api/:#EvidenceField": ['1.0.0'],
         "manure.api/:#ExpiryChange": ['1.0.0'],
@@ -125,6 +138,8 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/:#ServerEnvelope": ['1.0.0'],
         "manure.api/:#SortDirection": ['1.0.0'],
         "manure.api/:#UploadStatus": ['1.0.0'],
+        "manure.api/:#ValueChange": ['1.0.0'],
+        "manure.api/:#ValueEntry": ['1.0.0'],
         "manure.api/:#VersionInfo": ['1.0.0'],
         "manure.api/:#Visibility": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#CreateGrant": ['1.0.0'],
@@ -135,17 +150,23 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/[manure.api/:#Command]#GetExternalPassword": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#GetManifest": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#GetUploadStatus": ['1.0.0'],
+        "manure.api/[manure.api/:#Command]#GetValues": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#InitUpload": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#ListArtifacts": ['1.0.0'],
+        "manure.api/[manure.api/:#Command]#ListEdits": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#Login": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#Logout": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#PatchArtifact": ['1.0.0'],
+        "manure.api/[manure.api/:#Command]#PutValues": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#RotateExternalPassword": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#Search": ['1.0.0'],
+        "manure.api/[manure.api/:#Command]#SetEditable": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#Version": ['1.0.0'],
         "manure.api/[manure.api/:#Command]#Whoami": ['1.0.0'],
         "manure.api/[manure.api/:#ContentCommand]#GetManifest": ['1.0.0'],
+        "manure.api/[manure.api/:#ContentCommand]#GetValues": ['1.0.0'],
         "manure.api/[manure.api/:#ContentCommand]#Logout": ['1.0.0'],
+        "manure.api/[manure.api/:#ContentCommand]#PutValues": ['1.0.0'],
         "manure.api/[manure.api/:#ContentCommand]#RedeemGrant": ['1.0.0'],
         "manure.api/[manure.api/:#ContentCommand]#Unlock": ['1.0.0'],
         "manure.api/[manure.api/:#ExpiryChange]#Clear": ['1.0.0'],
@@ -158,6 +179,7 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/[manure.api/:#Result]#ArtifactPatched": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#CapabilityInfo": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#Catalogue": ['1.0.0'],
+        "manure.api/[manure.api/:#Result]#EditHistory": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#Error": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#ExternalPasswordRetrieved": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#GrantCreated": ['1.0.0'],
@@ -168,6 +190,7 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/[manure.api/:#Result]#UploadFinished": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#UploadInitialized": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#UploadProgress": ['1.0.0'],
+        "manure.api/[manure.api/:#Result]#ValuesInfo": ['1.0.0'],
         "manure.api/[manure.api/:#Result]#Version": ['1.0.0'],
     };
     static FORWARD = {
@@ -175,6 +198,7 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/:#ArtifactKind": { '1.0.0': 'identical' },
         "manure.api/:#ArtifactPatch": { '1.0.0': 'identical' },
         "manure.api/:#ArtifactState": { '1.0.0': 'identical' },
+        "manure.api/:#ArtifactValues": { '1.0.0': 'identical' },
         "manure.api/:#ByteRange": { '1.0.0': 'identical' },
         "manure.api/:#Capabilities": { '1.0.0': 'identical' },
         "manure.api/:#CataloguePage": { '1.0.0': 'identical' },
@@ -186,6 +210,8 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/:#ContentCommand": { '1.0.0': 'identical' },
         "manure.api/:#ContentEnvelope": { '1.0.0': 'identical' },
         "manure.api/:#ContentMode": { '1.0.0': 'identical' },
+        "manure.api/:#Edit": { '1.0.0': 'identical' },
+        "manure.api/:#EditPage": { '1.0.0': 'identical' },
         "manure.api/:#ErrorCode": { '1.0.0': 'identical' },
         "manure.api/:#EvidenceField": { '1.0.0': 'identical' },
         "manure.api/:#ExpiryChange": { '1.0.0': 'identical' },
@@ -206,6 +232,8 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/:#ServerEnvelope": { '1.0.0': 'identical' },
         "manure.api/:#SortDirection": { '1.0.0': 'identical' },
         "manure.api/:#UploadStatus": { '1.0.0': 'identical' },
+        "manure.api/:#ValueChange": { '1.0.0': 'identical' },
+        "manure.api/:#ValueEntry": { '1.0.0': 'identical' },
         "manure.api/:#VersionInfo": { '1.0.0': 'identical' },
         "manure.api/:#Visibility": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#CreateGrant": { '1.0.0': 'identical' },
@@ -216,17 +244,23 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/[manure.api/:#Command]#GetExternalPassword": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#GetManifest": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#GetUploadStatus": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Command]#GetValues": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#InitUpload": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#ListArtifacts": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Command]#ListEdits": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#Login": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#Logout": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#PatchArtifact": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Command]#PutValues": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#RotateExternalPassword": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#Search": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Command]#SetEditable": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#Version": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Command]#Whoami": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#ContentCommand]#GetManifest": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#ContentCommand]#GetValues": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#ContentCommand]#Logout": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#ContentCommand]#PutValues": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#ContentCommand]#RedeemGrant": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#ContentCommand]#Unlock": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#ExpiryChange]#Clear": { '1.0.0': 'identical' },
@@ -239,6 +273,7 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/[manure.api/:#Result]#ArtifactPatched": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#CapabilityInfo": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#Catalogue": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Result]#EditHistory": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#Error": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#ExternalPasswordRetrieved": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#GrantCreated": { '1.0.0': 'identical' },
@@ -249,6 +284,7 @@ class DomainManureApiV1_0_0Meta {
         "manure.api/[manure.api/:#Result]#UploadFinished": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#UploadInitialized": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#UploadProgress": { '1.0.0': 'identical' },
+        "manure.api/[manure.api/:#Result]#ValuesInfo": { '1.0.0': 'identical' },
         "manure.api/[manure.api/:#Result]#Version": { '1.0.0': 'identical' },
     };
     sameInVersions(typeId) { return [...(DomainManureApiV1_0_0Meta.SAME_IN[typeId] ?? [])]; }

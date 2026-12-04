@@ -2,8 +2,10 @@ import {type BaboonAdtMemberMeta, type BaboonGeneratedLatest} from '../../Baboon
 import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
 import {Artifact, Artifact_JsonCodec} from './Artifact.js'
 import {ArtifactState, ArtifactState_JsonCodec} from './ArtifactState.js'
+import {ArtifactValues, ArtifactValues_JsonCodec} from './ArtifactValues.js'
 import {Capabilities, Capabilities_JsonCodec} from './Capabilities.js'
 import {CataloguePage, CataloguePage_JsonCodec} from './CataloguePage.js'
+import {EditPage, EditPage_JsonCodec} from './EditPage.js'
 import {Failure, Failure_JsonCodec} from './Failure.js'
 import {Manifest, Manifest_JsonCodec} from './Manifest.js'
 import {Principal, Principal_JsonCodec} from './Principal.js'
@@ -11,7 +13,7 @@ import {SearchPage, SearchPage_JsonCodec} from './SearchPage.js'
 import {UploadStatus, UploadStatus_JsonCodec} from './UploadStatus.js'
 import {VersionInfo, VersionInfo_JsonCodec} from './VersionInfo.js'
 
-export type Result = Result_Version | Result_CapabilityInfo | Result_Identity | Result_Ok | Result_Catalogue | Result_UploadInitialized | Result_ArtifactInfo | Result_ArtifactPatched | Result_PasswordRotated | Result_ExternalPasswordRetrieved | Result_ArtifactManifest | Result_UploadProgress | Result_UploadFinished | Result_GrantCreated | Result_SearchResults | Result_Error
+export type Result = Result_Version | Result_CapabilityInfo | Result_Identity | Result_Ok | Result_Catalogue | Result_UploadInitialized | Result_ArtifactInfo | Result_ArtifactPatched | Result_PasswordRotated | Result_ExternalPasswordRetrieved | Result_ArtifactManifest | Result_UploadProgress | Result_UploadFinished | Result_GrantCreated | Result_SearchResults | Result_ValuesInfo | Result_EditHistory | Result_Error
 
 export const Result = {
     BaboonDomainVersion: '1.0.0',
@@ -1713,6 +1715,222 @@ export class Result_SearchResults_JsonCodec {
     }
 }
 
+export class Result_ValuesInfo implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'manure.api/[manure.api/:#Result]#ValuesInfo' as const;
+    private readonly _values: ArtifactValues;
+
+    constructor(values: ArtifactValues) {
+        this._values = values
+    }
+
+    public get values(): ArtifactValues {
+        return this._values;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            values: this._values
+        };
+    }
+
+    public with(overrides: {values?: ArtifactValues}): Result_ValuesInfo {
+        return new Result_ValuesInfo(
+            'values' in overrides ? overrides.values! : this._values
+        );
+    }
+
+    public static fromPlain(obj: {values: ArtifactValues}): Result_ValuesInfo {
+        return new Result_ValuesInfo(
+            obj.values
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return Result_ValuesInfo.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return Result_ValuesInfo.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/[manure.api/:#Result]#ValuesInfo'
+    public baboonTypeIdentifier() {
+        return Result_ValuesInfo.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.0.0"]
+    public baboonSameInVersions() {
+        return Result_ValuesInfo.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.0.0": "identical" }
+    public baboonForwardReadable() {
+        return Result_ValuesInfo.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.0.0", "prefix-compact": "1.0.0", "prefix-any-mode": "1.0.0", "identical": "1.0.0" }
+    public baboonMinReaderVersions() {
+        return Result_ValuesInfo.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_ValuesInfo.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Result_ValuesInfo_JsonCodec {
+        return Result_ValuesInfo_JsonCodec.instance
+    }
+}
+
+export class Result_ValuesInfo_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Result_ValuesInfo): unknown {
+        if (this !== Result_ValuesInfo_JsonCodec.lazyInstance.value) {
+          return Result_ValuesInfo_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "values": ArtifactValues_JsonCodec.instance.encode(BaboonCodecContext.Default, value.values),
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Result_ValuesInfo {
+        if (this !== Result_ValuesInfo_JsonCodec .lazyInstance.value) {
+            return Result_ValuesInfo_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Result_ValuesInfo (
+            ArtifactValues_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["values"]),
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return Result_ValuesInfo_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return Result_ValuesInfo_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/[manure.api/:#Result]#ValuesInfo'
+    public baboonTypeIdentifier() {
+        return Result_ValuesInfo_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_ValuesInfo_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Result_ValuesInfo_JsonCodec())
+    public static get instance(): Result_ValuesInfo_JsonCodec {
+        return Result_ValuesInfo_JsonCodec.lazyInstance.value
+    }
+}
+
+export class Result_EditHistory implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
+    public readonly $type = 'manure.api/[manure.api/:#Result]#EditHistory' as const;
+    private readonly _page: EditPage;
+
+    constructor(page: EditPage) {
+        this._page = page
+    }
+
+    public get page(): EditPage {
+        return this._page;
+    }
+
+    public toJSON(): Record<string, unknown> {
+        return {
+            page: this._page
+        };
+    }
+
+    public with(overrides: {page?: EditPage}): Result_EditHistory {
+        return new Result_EditHistory(
+            'page' in overrides ? overrides.page! : this._page
+        );
+    }
+
+    public static fromPlain(obj: {page: EditPage}): Result_EditHistory {
+        return new Result_EditHistory(
+            obj.page
+        );
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return Result_EditHistory.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return Result_EditHistory.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/[manure.api/:#Result]#EditHistory'
+    public baboonTypeIdentifier() {
+        return Result_EditHistory.BaboonTypeIdentifier
+    }
+    public static readonly BaboonSameInVersions = ["1.0.0"]
+    public baboonSameInVersions() {
+        return Result_EditHistory.BaboonSameInVersions
+    }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "1.0.0": "identical" }
+    public baboonForwardReadable() {
+        return Result_EditHistory.BaboonForwardReadable
+    }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "1.0.0", "prefix-compact": "1.0.0", "prefix-any-mode": "1.0.0", "identical": "1.0.0" }
+    public baboonMinReaderVersions() {
+        return Result_EditHistory.BaboonMinReaderVersions
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_EditHistory.BaboonAdtTypeIdentifier
+    }
+    
+    public static jsonCodec(): Result_EditHistory_JsonCodec {
+        return Result_EditHistory_JsonCodec.instance
+    }
+}
+
+export class Result_EditHistory_JsonCodec {
+    public encode(ctx: BaboonCodecContext, value: Result_EditHistory): unknown {
+        if (this !== Result_EditHistory_JsonCodec.lazyInstance.value) {
+          return Result_EditHistory_JsonCodec.lazyInstance.value.encode(ctx, value)
+        }
+    
+        return {
+            "page": EditPage_JsonCodec.instance.encode(BaboonCodecContext.Default, value.page),
+        }
+    }
+    public decode(ctx: BaboonCodecContext, json: unknown): Result_EditHistory {
+        if (this !== Result_EditHistory_JsonCodec .lazyInstance.value) {
+            return Result_EditHistory_JsonCodec.lazyInstance.value.decode(ctx, json)
+        }
+    
+        const obj = json as Record<string, unknown>;
+        return new Result_EditHistory (
+            EditPage_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["page"]),
+        )
+    }
+
+    public static readonly BaboonDomainVersion = '1.0.0'
+    public baboonDomainVersion() {
+        return Result_EditHistory_JsonCodec.BaboonDomainVersion
+    }
+    public static readonly BaboonDomainIdentifier = 'manure.api'
+    public baboonDomainIdentifier() {
+        return Result_EditHistory_JsonCodec.BaboonDomainIdentifier
+    }
+    public static readonly BaboonTypeIdentifier = 'manure.api/[manure.api/:#Result]#EditHistory'
+    public baboonTypeIdentifier() {
+        return Result_EditHistory_JsonCodec.BaboonTypeIdentifier
+    }
+    public static readonly BaboonAdtTypeIdentifier = 'manure.api/:#Result'
+    public baboonAdtTypeIdentifier() {
+        return Result_EditHistory_JsonCodec.BaboonAdtTypeIdentifier
+    }
+
+    public static lazyInstance = new Lazy(() => new Result_EditHistory_JsonCodec())
+    public static get instance(): Result_EditHistory_JsonCodec {
+        return Result_EditHistory_JsonCodec.lazyInstance.value
+    }
+}
+
 export class Result_Error implements BaboonAdtMemberMeta, BaboonGeneratedLatest {
     public readonly $type = 'manure.api/[manure.api/:#Result]#Error' as const;
     private readonly _failure: Failure;
@@ -1873,6 +2091,12 @@ export class Result_JsonCodec {
             if (value instanceof Result_SearchResults) {
                 return { "SearchResults": Result_SearchResults_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
+            if (value instanceof Result_ValuesInfo) {
+                return { "ValuesInfo": Result_ValuesInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
+            if (value instanceof Result_EditHistory) {
+                return { "EditHistory": Result_EditHistory_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
+            }
             if (value instanceof Result_Error) {
                 return { "Error": Result_Error_JsonCodec.instance.encode(BaboonCodecContext.Default, value) }
             }
@@ -1901,6 +2125,8 @@ export class Result_JsonCodec {
                 case "UploadFinished": return Result_UploadFinished_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "GrantCreated": return Result_GrantCreated_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "SearchResults": return Result_SearchResults_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "ValuesInfo": return Result_ValuesInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
+                case "EditHistory": return Result_EditHistory_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
                 case "Error": return Result_Error_JsonCodec.instance.decode(BaboonCodecContext.Default, obj[key])
             default: throw new Error("Unknown ADT branch: " + key);
         }

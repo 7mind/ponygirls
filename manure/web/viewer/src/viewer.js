@@ -1,4 +1,7 @@
-import { renderMarkdown } from './markdown.js';
+import { renderMarkdown, KEY_ATTRIBUTE, TASK_ATTRIBUTE } from './markdown.js';
+import { declaresControls, editingToolbar, markdownForm } from './markdown-form.js';
+import { FORM_INPUT_TYPES } from './fields.js';
+import { valuesClient, ValuesError } from './values.js';
 import { markdownWidth } from './markdown-width.js';
 import { makeMarkdownPdf, markdownPdfFilename, PdfExportError, VIEWER_UI_ATTRIBUTE } from './markdown-pdf.js';
 import DOMPurify from 'dompurify';
@@ -210,14 +213,21 @@ async function diagram(text, kind, target) {
   const svg = renderer === 'graphviz' ? await graphviz(source) : (await mermaid.render(`diagram-${++graphId}`, source)).svg;
   svgImage(svg,target,'Rendered diagram',renderer);
 }
-function sanitizedMarkdown(html) {
+/** The address of the artifact's root: the document's raw address without its reserved route. */
+function artifactMount() { return raw.slice(0, raw.indexOf('/__manure/raw/')); }
+/** `form`: the inputs the document declares are kept for a form over the artifact's values; otherwise every input
+ * of an upload is removed, as before there were forms. */
+function sanitizedMarkdown(html, form) {
   // Rewrite in the inert sanitizer document, BEFORE creating any live image nodes.
   // Resolve against the original document URL, not the reserved viewer/raw route.
-  const mount = raw.slice(0, raw.indexOf('/__manure/raw/'));
+  const mount = artifactMount();
   const base = `${mount}/${meta.path.split('/').map(encodeURIComponent).join('/')}`;
   const mountPath = new URL(mount).pathname.replace(/\/$/, '');
   const purifier = DOMPurify(window);
   purifier.addHook('afterSanitizeAttributes', node => {
+    // Judged on the attributes as the sanitizer leaves them (it trims a `type`): an input stays only as one that the
+    // document declares by a name, and only of a type a form has.
+    if (node.tagName === 'INPUT' && !(form && node.hasAttribute(KEY_ATTRIBUTE) && FORM_INPUT_TYPES.includes(node.type))) { node.remove(); return; }
     for (const attr of ['src','href']) {
       if (!node.hasAttribute?.(attr)) continue;
       const value = node.getAttribute(attr);
@@ -227,8 +237,13 @@ function sanitizedMarkdown(html) {
     }
     if (node.tagName === 'A') node.setAttribute('rel','noopener noreferrer');
   });
-  // These attributes are reserved for the viewer's own chrome, not uploaded content.
-  return purifier.sanitize(html, {USE_PROFILES:{html:true}, FORBID_TAGS:['style','iframe','object','embed','form','input','video','audio','source'], FORBID_ATTR:['style','srcset','background','data-icon',VIEWER_UI_ATTRIBUTE]});
+  // These attributes are reserved for the viewer's own chrome, not uploaded content. The two that mark what a
+  // document declares for editing are the renderer's own and stay only where a form is made of them.
+  const inert = ['style','iframe','object','embed','form','video','audio','source'];
+  const reserved = ['style','srcset','background','data-icon',VIEWER_UI_ATTRIBUTE];
+  // A control of a form does not take the focus by itself and belongs to no form element.
+  return purifier.sanitize(html, {USE_PROFILES:{html:true}, FORBID_TAGS:form ? inert : [...inert,'input'],
+    FORBID_ATTR:form ? [...reserved,'autofocus','form','formaction'] : [...reserved,KEY_ATTRIBUTE,TASK_ATTRIBUTE]});
 }
 function markdownLinks(article) {
   const headings = [...article.querySelectorAll('h1,h2,h3,h4,h5,h6')];
@@ -436,10 +451,49 @@ function markdownCode(article, diagrams) {
   }
   return plain;
 }
+/**
+ * The values of the artifact of a document that declares controls: `{ client, loaded }` when the artifact is open
+ * for editing or holds values (then the document is a form), null when it is neither, and a `ValuesError` when the
+ * service did not say.
+ */
+async function documentValues() {
+  const client = valuesClient(`${artifactMount()}/__manure/current`, (url, init) => fetch(url, init));
+  const loaded = await client.load();
+  return loaded.editable || Object.keys(loaded.values).length > 0 ? { client, loaded } : null;
+}
+function valuesNotice() {
+  const notice = element('div', null, 'notice notice-warn'); notice.setAttribute('role', 'status');
+  const body = element('div');
+  body.append(element('div', 'Saved answers could not be loaded', 'notice-title'),
+    document.createTextNode('This document has inputs, and Manure did not say whether they can be filled in. Reload the page to try again.'));
+  notice.append(iconSlot('alert'), body);
+  return notice;
+}
+/** Under a directory listing the README shows what was entered; its form is filled in on the document's own page,
+ * the viewer's page of a file of a directory, where the listing's "Open file" leads as well. */
+function formElsewhereNotice() {
+  const notice = element('div', null, 'notice notice-neutral');
+  const name = meta.path.split('/').at(-1);
+  const link = element('a', `Open ${name}`);
+  link.href = `${artifactMount()}/__manure/view/${meta.path.split('/').map(encodeURIComponent).join('/')}`;
+  const body = element('div');
+  body.append('This document has inputs. ', link, ' to fill them in.');
+  notice.append(iconSlot('edit'), body);
+  return notice;
+}
 async function markdown(text, target) {
   const article = element('article',null,'markdown prose');
   const rendered = renderMarkdown(text);
-  article.innerHTML = sanitizedMarkdown(rendered.html);
+  // Whether the document declares a control is told on what the sanitizer leaves of it, and only then is the
+  // service asked. A document that is no form is sanitized as every document was before there were forms.
+  const asForm = rendered.declared > 0 ? sanitizedMarkdown(rendered.html, true) : null;
+  let values = null, unanswered = false;
+  if (asForm !== null && declaresControls(asForm)) {
+    try { values = await documentValues(); }
+    catch (error) { if (!(error instanceof ValuesError)) throw error; unanswered = true; }
+  }
+  article.innerHTML = values !== null ? asForm : sanitizedMarkdown(rendered.html, false);
+  if (unanswered) target.append(valuesNotice());
   const scrollToFragment = markdownLinks(article);
   markdownCopyControls(article, rendered.sources, text);
   const graphs = [...article.querySelectorAll('pre > code')].filter(code => /language-(mermaid|mmd|dot|gv|graphviz)\b/.test(code.className));
@@ -449,6 +503,13 @@ async function markdown(text, target) {
   if (!embedded) document.querySelector('#meta-extra').textContent =
     `${counted(article.querySelectorAll('h1,h2,h3,h4,h5,h6').length, 'section')} · ${counted(lineCount(text), 'line')}` +
     (plainBlocks ? ` · ${counted(plainBlocks, 'code block')} not highlighted` : '');
+  if (values !== null) {
+    // The editing toolbar is the document's own page's: under a listing the README shows what was entered, read only.
+    const bar = editingToolbar(toast);
+    if (!embedded) { toolbar.classList.add('edit-bar'); tools('Editing', ...bar.elements); }
+    else if (values.loaded.editable) target.prepend(formElsewhereNotice());
+    markdownForm({ article, client: values.client, loaded: embedded ? { ...values.loaded, editable: false } : values.loaded, toolbar: bar });
+  }
   scrollToFragment();
   const deadline = Date.now() + 30000;
   for (const code of graphs) {

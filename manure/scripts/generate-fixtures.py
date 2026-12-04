@@ -24,11 +24,12 @@ def sample(t, field='', options=False):
         return [sample(inner, field, options)]
     if t is str:
         return {'apiVersion':p.API_VERSION, 'artifactId':'a'*32, 'sha256':'a'*64,
-                'createdAt':'2026-11-03T00:00:00Z', 'expiresAt':'2026-11-04T00:00:00Z',
+                'createdAt':'2026-11-03T00:00:00Z', 'expiresAt':'2026-11-04T00:00:00Z', 'updatedAt':'2026-11-03T00:00:01Z',
                 'contentUrl':'https://'+'a'*32+'.example.invalid', 'current':p.API_VERSION,
                 'supported':p.API_VERSION, 'query':'Straße Σ İ E\u0301',
                 'name':'é𐐀\u0000name', 'tags':'release:2026',
-                'hostname':'build.example.invalid', 'projectPath':'/work/é project'}.get(field, 'fixture-'+field)
+                'hostname':'build.example.invalid', 'projectPath':'/work/é project',
+                'key':'é𐐀 key', 'json':'{"n":12345678901234567890,"s":"é\\ud801\\udc00","a":[true,null]}'}.get(field, 'fixture-'+field)
     if t is UUID: return REQUEST_ID
     if t is p.Int32: return 50
     if t is p.Int64: return 9007199254740993
