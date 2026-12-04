@@ -4323,7 +4323,7 @@ reply** (17.6). No migration. On ClickHouse the port is not built: its adapter s
 | A revision's files never change | while an id and a revision name files they name the same bytes, so a store may read the bytes in several steps after the call's state, and then answers them exactly or fails | PG reads every byte in the snapshot. The sentence is weaker than PostgreSQL gives, for a store whose one answer is bounded (ruling 7) |
 | Visibility | `SessionReads`' rule, of the call's state; then `not-found` for a revision ("content view not found") and for a file ("raw file not found") that is not there | PG: `PostgresArchive.authorized`, `RevisionContent.resolve`. Memory: `head`, the archive's revisions |
 | Raw, not indexed | no call reads indexed content or fails for an indexing choice; no `ReadBudget`; no run authority | PG: `raw` never was an indexed read (`IndexedRead.transaction(db,false)` with the unrestricted materialization: a plain repeatable-read transaction) |
-| The session | the three reads of a browser session are given the session's judgement and run it first, in the call's own unit, on that unit's view of the accounts, of the same state as the source; what it throws is the answer, whatever the id; `raw` judges no session | PG: `judged(accounts.joined(c))` before `archive.authorized`: the judgement's statements open the snapshot. Memory: `accounts.read { unit => judged(unit); … }`, which refuses a unit begun inside it |
+| The session | the three reads of a browser session are given the session's judgement and run it first, in the call's own unit, on that unit's view of the accounts, of the same state as the source; what it throws is the answer, whatever the id; `raw` judges no session | PG: `judged(accounts.reading(c))`, a view that cannot write (17.11), before `archive.authorized`: the judgement's statements open the snapshot. Memory: `accounts.read { unit => judged(unit); … }`, which refuses a unit begun inside it |
 | The raw read bound | `raw` refuses a revision above `Config.maxRawReadBytes`, `too-large` with both sizes, before a byte is read | PG: the revision's size from its columns or its snapshot's sizes. Memory: gained the bound in this slice |
 | The size of a window | a pin states the size of a window in which its store serves the file; a caller asks no larger one, and a store may refuse a larger one | PG: the policy's size for the revision's layout (`RawStream.Policy`), as `RawStream` computed it; a larger window is answered up to 2^31-1 bytes. Memory: the size its hook is given; a larger window is refused |
 | A window | exactly its bytes or the call fails; each is a call of its own that judges the session, the visibility and the pinned revision again; a window that is not within its file is `internal`; a pin of another store is a fault of the caller | PG: the cut is in the statement; a shorter result or a gap fails. Memory: the same refusals |
@@ -4358,7 +4358,7 @@ given the graph's policy too.
 
 `DummyArchive.raws(windowBytes)` is the port over the archive's state, each call one hold of the monitor: the
 judgement in a reading unit of the archive's account units, then the visibility, the revision and the bytes.
-Strict: it refuses a window that is not within its file, a window larger than its pin's size, a pin that this archive
+Strict: it refuses a window that is not within its file, a window larger than its pin's size, a pin that this store
 did not answer, a file the revision lacks and a pinned revision that is no longer there as it was pinned. `raw`
 gained the raw read bound; no existing in-memory case answered otherwise (the fast lane at `3948620c5`).
 
@@ -4496,3 +4496,27 @@ report. On the code-complete tree before it (`8e84be80f`): the PostgreSQL lane 2
 base has 235 and 2,527 (the contract's two legs of eleven cases), and the ClickHouse lane 46 suites and 460 cases as
 the base, none failed; the README's tables are made from those two runs, and the fast lane has 82 suites where the
 base has 81.
+
+### 17.11 Follow-up of the review (2026-12-04)
+
+Seven findings of the second reviewer on `0179e1dee`, each ruled by the integrator (`rulings/f6b.md` in the evidence
+root) and each a commit; and one advisory of the first reviewer.
+
+| Finding | What was wrong | What was built |
+|---|---|---|
+| `foreign-pin` | each store accepted the pin of another store over the same state (PostgreSQL: any adapter's; in memory: any `raws` of the archive), and served it after the judgement had run | a pin keeps the store that answered it, and any other pin is refused before the unit. The contract takes a genuine pin from a second store with another size of a window and asserts the refusal both ways, the judgement not run (`c455a1cfc`) |
+| `writable-judgement-view` | PostgreSQL's judgement ran on the unit of the read's transaction, which may write under the narrower type: a judgement could write and the read committed it | the judgement gets the view of a unit that only reads, on the same connection (`PostgresAccountUnits.reading`); its statements, their order and the isolation are as they were. A case in which the judgement tests its view (`40619f3b5`) |
+| `legacy-offset-overflow` | a legacy window that began at 2^31-1 or beyond passed the check and failed in the cut's cast: a failure of the store where the port says `internal` | the check holds the window's end to 2^31-1, before the statement; the cut's SQL is untouched. Only the stream calls `window`, a client's range is clamped to the file before any window is asked, and a legacy file is below 1 GiB: no request can ask such a window, and before the slice the same call would have failed in the cast. Three such windows in the contract's case (`84f081c12`) |
+| `memory-raw-nested-unit` | the in-memory `raw` took the reentrant monitor alone: begun inside an open unit it answered from that unit's unfinished rows | a reading unit of the archive's account units, refused inside an open unit. A case on both legs (`2f2230b44`) |
+| `memory-bound-materialization` | the in-memory `raw` encodes a revision before the bound refuses it | no code, by ruling: one sentence in the implementation's comment (`7809efb58`) |
+| `same-unit-contract-coverage` | no case would have failed had a store judged the session in a unit of its own before the read's | a case whose judgement, once it has accepted the session, begins a unit that disables the source's owner. PostgreSQL commits it beside the read, which still answers from its state, and the reads after it are refused; the in-memory store refuses it as a unit inside a unit (`bb82042c9`) |
+| `pin-size-contract-coverage` | the contract's stream had the store's size of a window in its own policy | the stream's policy names other sizes; the chunks are asserted of the pin's (`0a7a2b710`) |
+
+The first reviewer's advisory on the sentences: the sentence of an inconsistent revision speaks of a window alone
+(`8a33f2c66`): `raw` of an epoch revision whose segments do not join answers what its statement joins. Two more
+advisories are not built, and are for the slice that builds this port on ClickHouse: no case reads a manifest, a pin
+or a window of a source whose owner's indexing is off or whose revision is published; and no case holds PostgreSQL's
+choice of a pin's size by the revision's layout (the contract's hook and `RawStreamTest` give both layouts one size).
+
+The contract has fourteen cases on each leg. The statement traces were made again on the round's head, and the new
+guards have their mutations (the evidence index).
