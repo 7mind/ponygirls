@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { defineTool, getAgentDir, CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScopedToggleConfiguration, ScopedSettingsController, scopedBooleanField, parseScopedToggleCommand, parseToggleCommand, sessionEnabledData, type ScopedToggleSnapshot, type ToggleDefaults, type TogglePreferenceStore } from "@ponygirls/pi-settings";
 import { Box, Text } from "@earendil-works/pi-tui";
-import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, ScopedSettingsView, type BorderBadge } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
 import { INBOX_LIMITS, SqliteInboxStore, parseItemId, type InboxItem, type InboxStore, type Resolution } from "./src/store.ts";
 import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
@@ -131,6 +131,59 @@ function refuseForeignArguments(action: ToolAction, params: Readonly<Record<stri
   const owners = [...new Set(given.flatMap((name) => TOOL_ACTIONS.filter((candidate) => (TOOL_ARGUMENTS[candidate] as readonly string[]).includes(name))))];
   const named = owners.length === 1 ? owners[0]! : `${owners.slice(0, -1).join(", ")} or ${owners.at(-1)!}`;
   throw new Error(`${given.join(", ")} ${given.length === 1 ? "belongs" : "belong"} to ${named}, not to ${action}`);
+}
+
+/** Where the automation setting comes from, as the `/inbox status` reply and the /pony overview say it. */
+function settingsSource(settings: SettingsMode): string {
+  return settings.kind === "fault" ? `settings error: ${settings.message}` : settings.snapshot.sources.enabled === 'project' ? 'project override' : settings.override === null
+    ? "inherited global default" : `session override; global default ${settings.defaultEnabled ? "ON" : "OFF"}`;
+}
+
+/** Whether automation is on, and where that comes from. A fault of the settings switches it off. */
+export interface InboxAutomation {
+  state: "on" | "off" | "fault";
+  source: string;
+}
+
+/** What the /pony overview is told of the stored items. */
+export type InboxItemsState =
+  /** Pending items of this session with the oldest of them, and pending items of the project's other sessions. */
+  | { kind: "read"; here: number; first: InboxItem | null; other: number }
+  /** The store, or the automation that reads it, fails. */
+  | { kind: "failed"; message: string }
+  /** Automation is off and this session has not opened the store. */
+  | { kind: "unread" };
+
+/** Characters of an item's or a failure's text that one fact of the /pony overview shows; the rest is cut. */
+const OVERVIEW_TEXT_LIMIT = 80;
+
+/** Counted in code points, so that the cut never leaves half of a surrogate pair. */
+function cut(text: string): string {
+  const characters = Array.from(text);
+  return characters.length > OVERVIEW_TEXT_LIMIT ? `${characters.slice(0, OVERVIEW_TEXT_LIMIT).join("")}…` : text;
+}
+
+/** The row and the widget of the /pony overview: what waits, classified as the border badge is, then the automation. */
+export function inboxOverview(automation: InboxAutomation, items: InboxItemsState): PonySummary {
+  const pending = items.kind === "read" ? items.here + items.other : 0;
+  const stored = items.kind === "failed" ? "unavailable" : items.kind === "unread" ? "not read" : pending === 0 ? "nothing pending" : `${formatCount(pending)} pending`;
+  // Automation that is not on is said second, where the row otherwise says whose items wait.
+  const origin = automation.state === "off" ? ["automation off"] : automation.state === "fault" ? ["settings error"]
+    : items.kind !== "read" || pending === 0 ? [] : [items.here > 0 ? `${formatCount(items.here)} from this session` : "other sessions"];
+  const state: UiState = items.kind === "failed" ? "error"
+    : automation.state === "fault" || (items.kind === "read" && items.here > 0) ? "attention" : "settled";
+  const facts: Fact[] = [];
+  if (items.kind === "failed") facts.push({ label: "Error", value: [{ text: cut(items.message), state: "error" }] });
+  if (items.kind === "unread") facts.push({ label: "Items", value: [{ text: "not read while automation is off" }, { text: "/inbox opens the inbox" }] });
+  if (items.kind === "read" && items.first !== null) {
+    facts.push({ label: "Here", value: [{ text: `${items.first.id} ${cut(title(items.first))}` }, ...(items.here > 1 ? [{ text: `+${formatCount(items.here - 1)} more` }] : [])] });
+  }
+  if (items.kind === "read" && items.other > 0) facts.push({ label: "Elsewhere", value: [{ text: `${formatCount(items.other)} from other sessions` }] });
+  facts.push({ label: "Automation", value: [
+    { text: automation.state === "on" ? "on" : "off", state: automation.state === "on" ? "ok" : automation.state === "off" ? "settled" : "attention" },
+    { text: cut(automation.source) },
+  ] });
+  return { state: { text: [stored, ...origin].join(" · "), state }, facts: [facts] };
 }
 
 export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
@@ -576,9 +629,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
           if (control !== null && control.kind === "default") deps.preferences.write({ enabled: control.enabled });
           const enabled = refreshSettings(ctx, control === null || control.kind !== "status");
           if (binding !== null) refresh(binding);
-          const source = settings.kind === "fault" ? `settings error: ${settings.message}` : settings.snapshot.sources.enabled === 'project' ? 'project override' : settings.override === null
-            ? "inherited global default" : `session override; global default ${settings.defaultEnabled ? "ON" : "OFF"}`;
-          ctx.ui.notify(`Inbox: ${settings.kind === "fault" ? "ERROR" : enabled ? "ON" : "OFF"} (${source})\nGlobal defaults: ${deps.preferences.path}\nManual inbox remains available; stored items are preserved.`, "info");
+          ctx.ui.notify(`Inbox: ${settings.kind === "fault" ? "ERROR" : enabled ? "ON" : "OFF"} (${settingsSource(settings)})\nGlobal defaults: ${deps.preferences.path}\nManual inbox remains available; stored items are preserved.`, "info");
           return;
         }
         const b = active(ctx);
@@ -617,6 +668,35 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     },
   });
   pi.registerShortcut(INBOX_SHORTCUT.key, { description: "Open the inbox", handler: async (ctx) => { await openPane(active(ctx), null, "open"); } });
+
+  /**
+   * What the /pony overview is told of the stored items. While automation is off the session may have no store open,
+   * and the overview opens none: reading for it creates no database and migrates none.
+   */
+  const overviewItems = (b: Binding, automated: boolean): InboxItemsState => {
+    // The automation's poll records a failure and clears it again; without automation nothing does.
+    if (automated && b.failure !== null) return { kind: "failed", message: b.failure };
+    if (!automated && b.store === null) return { kind: "unread" };
+    try {
+      const { here, other, ordered } = snapshot(b);
+      // This session's items lead the inbox order, oldest first.
+      const first = here === 0 ? undefined : ordered.find((item) => item.status === "pending" && item.sessionId === b.sessionId);
+      return { kind: "read", here, first: first === undefined ? null : first, other };
+    } catch (error) {
+      return { kind: "failed", message: error instanceof Error ? error.message : String(error) };
+    }
+  };
+
+  // The /pony overview, when it is loaded, lists this entry; the commands are the ones registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "inbox", title: "Inbox", glyph: BADGE_GLYPH, order: PONY_ORDER.inbox,
+    actions: [{ key: PONY_ENTER, label: "inbox", command: "inbox" }, { key: "s", label: "settings", command: "inbox settings" }],
+    summary: (ctx) => {
+      const b = active(ctx);
+      const automation: InboxAutomation = { state: settings.kind === "fault" ? "fault" : settings.enabled ? "on" : "off", source: settingsSource(settings) };
+      return inboxOverview(automation, overviewItems(b, automation.state === "on"));
+    },
+  });
 }
 
 export default function inboxExtension(pi: ExtensionAPI): void {
