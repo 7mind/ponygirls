@@ -83,7 +83,7 @@ Policy kind and value are one setting, so changing units cannot inherit a value
 from a different mode. Existing `threshold PERCENT`, `threshold inherit`, and
 `default threshold PERCENT` commands remain aliases for the relative policy.
 
-Defaults: **master OFF**, **all seven new features OFF**, **growth equal to 15% of
+Defaults: **master ON**, **all seven optional features OFF**, **growth equal to 15% of
 context-window capacity** (`window 15`). Each field resolves independently:
 session → trusted project → global → built-in default. Policy kind/value remains
 one indivisible setting. A checked feature stays checked when master/dependencies

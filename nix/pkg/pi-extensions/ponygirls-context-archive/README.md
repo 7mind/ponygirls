@@ -1,6 +1,6 @@
 # ponygirls-context-archive
 
-**Experimental, off by default.** Automatic mechanical context reduction for Pi
+**Experimental, on by default.** Automatic mechanical context reduction for Pi
 1.4.0; no summarizer, janitor model, timer, or extra inference request.
 
 ## Controls
@@ -69,10 +69,10 @@ The global defaults file is `<getAgentDir()>/context-archive.json`, normally
 `~/.pi/agent/context-archive.json`:
 
 ```json
-{"version":3,"enabled":false,"thresholds":{"highWatermark":0.7,"lowWatermark":0.5}}
+{"version":3,"enabled":true,"thresholds":{"highWatermark":0.7,"lowWatermark":0.5}}
 ```
 
-Missing means OFF with 70/50 watermarks. Global v1/v2 files remain readable without
+Missing means ON with 70/50 watermarks. Global v1/v2 files remain readable without
 rewriting on read. Explicit global changes write sparse v3 atomically; absent fields
 inherit builtin values. Project files use sparse v1 with the same optional enabled
 and thresholds fields. These files are independent of Pi's possibly Nix-managed
@@ -96,10 +96,11 @@ changes require `default thresholds HIGH LOW`. Older loaded extensions can still
 interpret plain thresholds globally, or interpret on/off globally and write
 version 1, resetting configurable defaults.
 
-The extension loads through the ponygirls Pi package/Home Manager module. Merely
-loading it does not enable it. While OFF with no archives, its recovery tool is
-hidden and adds no model-facing tool declaration. No host activation is required
-to test a source checkout: `pi -ne -e ./nix/pkg/pi-extensions/ponygirls-context-archive`.
+The extension loads through the ponygirls Pi package/Home Manager module. It
+starts ON unless a preference overrides it. While OFF with no archives, its
+recovery tool is hidden and adds no model-facing tool declaration. No host
+activation is required to test a source checkout:
+`pi -ne -e ./nix/pkg/pi-extensions/ponygirls-context-archive`.
 
 ## Archival and recovery
 
