@@ -368,7 +368,11 @@ export class CodegraphWorkspace {
       await this.run(entry, action);
       return;
     }
-    if (this.batch !== null) throw new Error("Codegraph batch is busy; /cg cancel --all to stop");
+    if (this.batch !== null) {
+      // One batch at a time. A status asked for meanwhile probes nothing, as for one scope at work.
+      if (action === "status") return;
+      throw new Error("Codegraph batch is busy; /cg cancel --all to stop");
+    }
     const batch = new AbortController();
     this.batch = batch;
     this.lastBatch = [];
