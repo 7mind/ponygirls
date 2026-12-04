@@ -16,9 +16,6 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
   def stoppedRange: Option[Int] = stopped.get
   override def toString: String = "MemoryAttempt"
 }
-/** The in-memory archive's pin of a raw file ([[RawStore.Pin]]): the files of the pinned revision as the pin's call
-  * found them, and the store that answered it (one `raws` of an archive). */
-private final class MemoryRawPin(val issuer: RawStore,val id: UUID,val revision: Int,val file: RawFileInfo,val windowBytes: Int,val files: List[RawFile]) extends RawStore.Pin
 /** The in-memory archive: one object and one lock for every port of the archive, as the PostgreSQL adapters share one
   * database. `clock` is the store's clock: leases and holds are judged by it alone, as PostgreSQL judges them by the
   * database's. It stands as the first start of `config` with `catalog` left it: the users `config` declares, each with
@@ -737,6 +734,11 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     * and the read inside that unit. The unit holds the monitor for the whole call, and refuses a judgement that
     * begins a unit of its own (MemoryAccountUnits, ''No unit inside a unit''). */
   private def judging[A](judged: AccountReading => Unit)(read: => A): A = accounts.read { unit => judged(unit); read }
+  /** The archive's pin of a raw file ([[RawStore.Pin]]): the files of the pinned revision as the pin's call found
+    * them, and the store that answered it (one `raws` of this archive). The class is private to the archive: no
+    * other code, of this package either, can make one, so a pin of this class that names a store as its issuer was
+    * answered by that store. */
+  private final class RawPin(val issuer: RawStore,val id: UUID,val revision: Int,val file: RawFileInfo,val windowBytes: Int,val files: List[RawFile]) extends RawStore.Pin
   /** The raw files in windows of `windowBytes` ([[RawStore]]), over this archive's state: the same sources, revisions,
     * users and sharing that every other port of the archive answers from. `raw` is the archive's own. Strict: it
     * refuses a window that is not within its file, a window larger than its pin's size, and a pin that this store
@@ -753,11 +755,11 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         head(reader,id)
         val files=rawFiles(id,revision)
         val found=described(files).find(_.index==file).getOrElse(throw DomainError("not-found","raw file not found"))
-        new MemoryRawPin(this,id,revision,found,windowBytes,files)
+        new RawPin(this,id,revision,found,windowBytes,files)
       }
       def window(reader: String,judged: AccountReading => Unit,pin: RawStore.Pin,from: Long,until: Long): Array[Byte] = {
         val pinned=pin match {
-          case own: MemoryRawPin if own.issuer eq this => own
+          case own: RawPin if own.issuer eq this => own
           case _ => throw new IllegalArgumentException("a raw window of a pin that this store did not answer")
         }
         judging(judged) {
