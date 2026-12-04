@@ -297,26 +297,40 @@ class Builder {
   }
 }
 
-/** The current set of a branch: its numbered reports and edits, folded in branch order. */
-export function currentSet(branch: readonly SessionEntry[]): CurrentSet {
-  const builder = new Builder();
-  let saved = 0;
-  branch.forEach((entry, position) => {
-    if (entry.type !== 'custom') return;
+/**
+ * The fold behind `currentSet`, one branch entry at a time, so that a reader can keep it and continue it with the
+ * entries appended to the branch. After `add` threw, the fold holds part of the failing entry and must be discarded.
+ */
+export class CurrentSetFold {
+  private readonly builder = new Builder();
+  private saved = 0;
+
+  /** Fold the entry at `position` of the branch; true when it is a saved report or edit. */
+  add(entry: SessionEntry, position: number): boolean {
+    if (entry.type !== 'custom') return false;
     if (entry.customType === REPORT_TYPE) {
-      saved++;
+      this.saved++;
       const [value] = checkpoints([entry]);
       // Reports saved before numbering name no entries; an invalid reply states nothing.
-      if (value.assigned === null || value.report === null) return;
-      builder.report(value.report, value.assigned, { entryId: entry.id, timestamp: entry.timestamp, via: 'checkpoint', position, checkpoint: saved });
-      return;
+      if (value.assigned === null || value.report === null) return true;
+      this.builder.report(value.report, value.assigned, { entryId: entry.id, timestamp: entry.timestamp, via: 'checkpoint', position, checkpoint: this.saved });
+      return true;
     }
     const edit = savedEdit(entry);
-    if (edit === null) return;
-    try { builder.edit(edit, { entryId: entry.id, timestamp: entry.timestamp, via: 'tool', position }); }
+    if (edit === null) return false;
+    try { this.builder.edit(edit, { entryId: entry.id, timestamp: entry.timestamp, via: 'tool', position }); }
     catch (error) { throw new Error(`Invalid saved Cuckoo edit at entry ${entry.id}: ${error instanceof Error ? error.message : String(error)}`); }
-  });
-  return builder.set();
+    return true;
+  }
+
+  set(): CurrentSet { return this.builder.set(); }
+}
+
+/** The current set of a branch: its numbered reports and edits, folded in branch order. */
+export function currentSet(branch: readonly SessionEntry[]): CurrentSet {
+  const fold = new CurrentSetFold();
+  branch.forEach((entry, position) => { fold.add(entry, position); });
+  return fold.set();
 }
 
 /** The set of a branch without numbered reports or edits. */

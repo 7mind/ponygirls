@@ -14,6 +14,20 @@ async function scene(configure, viewport, deviceScaleFactor) {
 }
 async function group(name, body) { if (process.env.CHRONICLE_GOAL50_CASE !== undefined && !name.includes(process.env.CHRONICLE_GOAL50_CASE)) return; await body(); console.log(`PASS browser goal50: ${name}`); }
 async function caret(input, position) { await input.evaluate((element, offset) => element.setSelectionRange(offset, offset), position); await input.press('ArrowLeft'); await input.press('ArrowRight'); }
+// What the server answers for the drafts below with the caret at their end (ExpressionHints.scala): field names and operators
+// that begin with the typed word, after a space all of them, and after a field's colon its values that begin with the typed value.
+const fieldHint = name => new api.ExpressionHint(api.ExpressionHintKind.Field, name, `${name}:`, name.length + 1), operatorHint = name => new api.ExpressionHint(api.ExpressionHintKind.Operator, name, name, name.length), valueHint = name => new api.ExpressionHint(api.ExpressionHintKind.Value, name, JSON.stringify(name), name.length + 2);
+const SERVED_HINTS = {
+  'test ': [5, 5, [operatorHint('AND'), operatorHint('NOT'), operatorHint('OR'), fieldHint('after'), fieldHint('agent')]],
+  'pro': [0, 3, [fieldHint('producer'), fieldHint('project')]], 'proj': [0, 4, [fieldHint('project')]],
+  'status:': [7, 7, [valueHint('complete'), valueHint('failed')]], 'status:f': [7, 8, [valueHint('failed')]], 'status:failed': [7, 13, [valueHint('failed')]],
+  'status:FAILED': [7, 13, [valueHint('failed')]], 'status: ': [8, 8, [valueHint('complete'), valueHint('failed')]],
+  'tag:arch': [4, 8, [valueHint('arch'), valueHint('architecture')]], 'x an': [2, 4, [operatorHint('AND')]], 'x and': [2, 5, [operatorHint('AND')]],
+};
+// The draft 'bad' is answered without a query hash, which the editor reports as an error.
+function servedHints(query) { const [start, end, hints] = SERVED_HINTS[query.expression] ?? [query.caretUtf16, query.caretUtf16, []]; return new api.ExpressionHintsResult(query.expression === 'bad' ? '' : 'hash', NOW, start, end, hints, false); }
+const hintCalls = fixture => fixture.calls.filter(call => call.operation instanceof api.Operation_ExpressionHints).length;
+const archiveExpressions = fixture => fixture.calls.filter(call => call.operation instanceof api.Operation_Archive).map(call => call.operation.query.expression);
 try {
   // Specified: Behavioral-Active Blackbox / Good Communication. Navigation identifies
   // each tab; reference copy stays optional without hiding task or safety controls.
@@ -43,6 +57,8 @@ try {
     const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }), before = fixture.searchCount;
     await input.fill(expression); await caret(input, start + 1); await page.clock.runFor(200); await page.getByRole('option', { name: /Exact authorized literal/ }).waitFor();
     const query = fixture.calls.filter(call => call.operation instanceof api.Operation_ExpressionHints).at(-1).operation.query; assert.equal(query.caretUtf16, start + 1); assert.equal(query.target instanceof api.ExpressionHintTarget_Archive, true);
+    // The caret is inside the value: the hint would replace all of it, so it is not preselected and the reader chooses it.
+    assert.equal(await input.getAttribute('aria-activedescendant'), null); await input.press('ArrowDown');
     await input.press('Enter'); assert.equal(await input.inputValue(), expression.slice(0, start) + replacement + expression.slice(end)); assert.equal(fixture.searchCount, before); assert.equal(await input.evaluate(element => element === document.activeElement), true); assert.equal(await input.evaluate(element => element.selectionStart), start + replacement.length);
     assert.equal(fixture.calls.some(call => call.operation instanceof api.Operation_Search), false); await context.close();
   });
@@ -54,13 +70,79 @@ try {
     fixture.hintPending.shift()(); await page.getByRole('option', { name: /For latest/ }).waitFor(); assert.equal(fixture.searchCount, before); await context.close();
   });
   await group('completion keyboard arrows Escape normal Tab IME and scalar-safe selection', async () => {
-    const { context, page, fixture } = await scene(fixture => { fixture.hintResult = query => new api.ExpressionHintsResult('hash', NOW, 0, query.expression.length, ['one', 'two'].map(label => new api.ExpressionHint(api.ExpressionHintKind.Field, label, `${label}:`, 4)), false); });
-    const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }); await input.fill('p'); await page.clock.runFor(200); await page.getByRole('listbox').waitFor(); await input.press('ArrowDown'); await input.press('Enter'); assert.equal(await input.inputValue(), 'two:');
+    const { context, page, fixture } = await scene(fixture => { fixture.hintResult = query => new api.ExpressionHintsResult('hash', NOW, 0, query.expression.length, [fieldHint('producer'), fieldHint('project')], false); });
+    const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }); await input.fill('p'); await page.clock.runFor(200); await page.getByRole('listbox').waitFor(); await input.press('ArrowDown'); await input.press('Enter'); assert.equal(await input.inputValue(), 'project:');
     await input.fill('q'); await page.clock.runFor(200); await page.getByRole('listbox').waitFor(); await input.press('Escape'); assert.equal(await page.getByRole('listbox').count(), 0); assert.equal(await input.inputValue(), 'q');
     await input.fill('r'); await page.clock.runFor(200); await page.getByRole('listbox').waitFor(); await input.press('Tab'); assert.equal(await input.inputValue(), 'r'); assert.equal(await page.getByRole('button', { name: 'Clear Search conversations', exact: true }).evaluate(element => element === document.activeElement), true);
     await input.focus(); await input.dispatchEvent('compositionstart'); await input.fill('猫'); const before = fixture.calls.filter(call => call.operation instanceof api.Operation_ExpressionHints).length; await page.clock.runFor(220); assert.equal(fixture.calls.filter(call => call.operation instanceof api.Operation_ExpressionHints).length, before); await input.press('Enter'); assert.equal(fixture.searchCount, 1, 'IME Enter does not submit');
     await input.dispatchEvent('compositionend'); await page.clock.runFor(220); await fixture.waitCall(api.Operation_ExpressionHints, before + 1);
     await input.fill('🦄'); await input.evaluate(element => { element.setSelectionRange(1, 1); element.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true })); }); await page.clock.runFor(220); assert.ok(fixture.calls.filter(call => call.operation instanceof api.Operation_ExpressionHints).every(call => call.operation.query.expression !== '🦄' || call.operation.query.caretUtf16 !== 1)); await context.close();
+  });
+  await group('a hint is preselected only when it completes the typed term: Enter searches an empty term and a term complete as typed', async () => {
+    const { context, page, fixture } = await scene(fixture => { fixture.hintResult = servedHints; });
+    // Paused: the Archive's own delayed application of a draft (350 ms) does not run, so a search below is Enter's.
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 1000));
+    const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }), listbox = page.getByRole('listbox', { name: 'Expression suggestions', exact: true }), options = listbox.getByRole('option');
+    const selected = () => listbox.locator('[role="option"][aria-selected="true"] span').allTextContents(), legend = () => listbox.locator('.expression-hints-foot').textContent();
+    const offered = async (text, labels) => { await input.fill(text); await page.clock.runFor(200); await page.waitForFunction(expected => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Expression suggestions"] [role="option"] span')].map(option => option.textContent)) === JSON.stringify(expected), labels); };
+    // After a space nothing of the next term is typed: fields and operators are offered, none is preselected, Enter searches.
+    await offered('test ', ['AND', 'NOT', 'OR', 'after', 'agent']);
+    assert.deepEqual(await selected(), []); assert.equal(await input.getAttribute('aria-activedescendant'), null, 'an empty term preselects nothing'); assert.equal(await legend(), '↑↓ select · Enter search · Escape close');
+    await input.press('Enter'); await fixture.waitUntil(() => archiveExpressions(fixture).at(-1) === 'test ', 'Enter did not search the text as typed');
+    assert.equal(await input.inputValue(), 'test '); assert.equal(await listbox.count(), 0, 'the submission closes the suggestions');
+    // The arrows choose among hints that are not preselected: up from the bottom, down from the top.
+    await input.fill(''); await offered('test ', ['AND', 'NOT', 'OR', 'after', 'agent']);
+    await input.press('ArrowUp'); assert.deepEqual(await selected(), ['agent']); assert.equal(await input.getAttribute('aria-activedescendant'), await options.last().getAttribute('id')); assert.equal(await legend(), '↑↓ select · Enter insert · Escape close');
+    await input.press('ArrowDown'); assert.deepEqual(await selected(), ['AND']); await input.press('Enter'); assert.equal(await input.inputValue(), 'test AND');
+    // A value, or an operator, that is complete as typed is searched, although a longer value is offered beside it.
+    for (const [text, labels] of [['status:failed', ['failed']], ['status:FAILED', ['failed']], ['tag:arch', ['arch', 'architecture']]]) {
+      await offered(text, labels); assert.deepEqual(await selected(), [], `${text}: a complete term preselects nothing`);
+      await input.press('Enter'); await fixture.waitUntil(() => archiveExpressions(fixture).at(-1) === text, `${text}: Enter did not search the term as typed`); assert.equal(await input.inputValue(), text);
+    }
+    await offered('x and', ['AND']); assert.deepEqual(await selected(), []);
+    await offered('status: ', ['complete', 'failed']); assert.deepEqual(await selected(), [], 'whitespace after the colon: nothing of the value is typed');
+    // The beginning of a field, of an operator or of a value, and a field's colon, preselect the first hint: Enter inserts it.
+    const searches = archiveExpressions(fixture).length;
+    for (const [text, labels, inserted] of [['pro', ['producer', 'project'], 'producer:'], ['x an', ['AND'], 'x AND'], ['status:', ['complete', 'failed'], 'status:"complete"'], ['status:f', ['failed'], 'status:"failed"']]) {
+      await offered(text, labels); assert.deepEqual(await selected(), [labels[0]], `${text}: the first hint is preselected`); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
+      await input.press('Enter'); assert.equal(await input.inputValue(), inserted);
+    }
+    assert.equal(archiveExpressions(fixture).length, searches, 'inserting a hint does not search'); await context.close();
+  });
+  await group('hints stay while the reader types: the earlier ones are shown, and cannot be inserted, until the next ones replace them', async () => {
+    const { context, page, fixture } = await scene(fixture => { fixture.hintResult = servedHints; });
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 1000));
+    const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }), listbox = page.getByRole('listbox', { name: 'Expression suggestions', exact: true }), options = listbox.getByRole('option');
+    const labels = () => options.locator('span').allTextContents();
+    const shown = expected => page.waitForFunction(wanted => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Expression suggestions"] [role="option"] span')].map(option => option.textContent)) === JSON.stringify(wanted), expected);
+    await input.fill('pro'); await page.clock.runFor(200); await shown(['producer', 'project']); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
+    // The next key: no time has passed and no answer has come, and the list has not gone.
+    await input.press('j'); assert.equal(await input.inputValue(), 'proj');
+    assert.deepEqual(await labels(), ['producer', 'project'], 'the earlier hints stay in place'); assert.equal(await listbox.getAttribute('aria-busy'), 'true');
+    assert.equal(await input.getAttribute('aria-activedescendant'), null, 'a hint for an earlier text is not preselected');
+    await input.press('ArrowDown'); assert.equal(await input.getAttribute('aria-activedescendant'), null, 'nor chosen with the arrows');
+    await options.first().click(); assert.equal(await input.inputValue(), 'proj', 'nor inserted with the pointer');
+    await page.clock.runFor(200); await shown(['project']); assert.equal(await listbox.getAttribute('aria-busy'), 'false'); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
+    // A choice belongs to the state it was made in: a text typed and deleted again starts from the preselected hint.
+    await input.fill('pro'); await page.clock.runFor(200); await shown(['producer', 'project']); await input.press('ArrowDown'); assert.equal(await input.getAttribute('aria-activedescendant'), await options.last().getAttribute('id'));
+    await input.press('z'); await input.press('Backspace'); assert.equal(await input.inputValue(), 'pro'); assert.deepEqual(await labels(), ['producer', 'project']);
+    assert.equal(await input.getAttribute('aria-activedescendant'), null, 'the earlier choice does not come back with the earlier text'); assert.equal(await listbox.getAttribute('aria-busy'), 'true');
+    await page.clock.runFor(200); await page.waitForFunction(() => document.querySelector('[role="listbox"][aria-label="Expression suggestions"]')?.getAttribute('aria-busy') === 'false'); assert.equal(await input.getAttribute('aria-activedescendant'), await options.first().getAttribute('id'));
+    // Text with no hint: the list goes when that answer has come, not at the key.
+    await input.press('j'); await page.clock.runFor(200); await shown(['project']);
+    await input.press('x'); assert.equal(await listbox.count(), 1); await page.clock.runFor(200); await listbox.waitFor({ state: 'detached' });
+    // Enter while the list is that of an earlier text searches what is typed.
+    await input.fill('pro'); await page.clock.runFor(200); await shown(['producer', 'project']); await input.press('z');
+    await input.press('Enter'); await fixture.waitUntil(() => archiveExpressions(fixture).at(-1) === 'proz', 'Enter did not search the text as typed'); assert.equal(await input.inputValue(), 'proz'); await listbox.waitFor({ state: 'detached' });
+    // A search submitted before the hints of its text are requested: no request starts for them afterwards.
+    await input.fill('pro'); const requested = hintCalls(fixture); await input.press('Enter'); await fixture.waitUntil(() => archiveExpressions(fixture).at(-1) === 'pro', 'Enter did not search');
+    await page.clock.runFor(200); assert.equal(hintCalls(fixture), requested, 'no hints are read for a submitted draft'); assert.equal(await listbox.count(), 0);
+    // An error of the hints goes with the next key, and with a submission: it is never left over another draft.
+    const error = page.locator('.completion-error');
+    await input.fill('bad'); await page.clock.runFor(200); await error.waitFor(); assert.equal(await error.textContent(), 'Completions unavailable: Invalid completion response.');
+    await input.press('x'); await error.waitFor({ state: 'detached' });
+    await input.fill('bad'); await page.clock.runFor(200); await error.waitFor(); await input.press('Enter'); await error.waitFor({ state: 'detached' });
+    await context.close();
   });
   await group('320px light/dark and zoom keep autocomplete surfaces inside viewport', async () => {
     for (const colorScheme of ['light', 'dark']) {
@@ -74,7 +156,9 @@ try {
     const { context, page, fixture } = await scene(fixture => { fixture.holdHints = true; }); const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }); await input.fill('private-owner-draft'); await page.clock.runFor(200); await fixture.waitCall(api.Operation_ExpressionHints, 1); const old = fixture.hintPending.shift(); fixture.user = new api.UserInfo('bob', 'bob', [api.Scope.Read, api.Scope.Raw]); fixture.restart(); await page.getByRole('combobox', { name: 'Search conversations', exact: true }).filter({ hasText: '' }).waitFor(); old(); assert.equal(await page.getByRole('listbox').count(), 0); await page.waitForFunction(() => document.querySelector('input[aria-label="Search conversations"]').value === ''); await context.close();
   });
   await group('regression same-text completion applies caret immediately without leaking the command into later typing', async () => {
-    const { context, page } = await scene(fixture => { fixture.hintResult = () => new api.ExpressionHintsResult('hash', NOW, 0, 8, [new api.ExpressionHint(api.ExpressionHintKind.Field, 'project:', 'project:', 8)], false); }); const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }); await input.fill('project:'); await caret(input, 3); await page.clock.runFor(200); await page.getByRole('option', { name: /project:/ }).waitFor(); await input.press('Enter'); assert.equal(await input.evaluate(element => element.selectionStart), 8); await input.press('X'); assert.equal(await input.inputValue(), 'project:X'); assert.equal(await input.evaluate(element => element.selectionStart), 9); await context.close();
+    const { context, page } = await scene(fixture => { fixture.hintResult = () => new api.ExpressionHintsResult('hash', NOW, 0, 8, [new api.ExpressionHint(api.ExpressionHintKind.Field, 'project:', 'project:', 8)], false); }); const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }); await input.fill('project:'); await caret(input, 3); await page.clock.runFor(200); await page.getByRole('option', { name: /project:/ }).waitFor();
+    // The term already is what the hint inserts: the hint is not preselected, the reader chooses it.
+    await input.press('ArrowDown'); await input.press('Enter'); assert.equal(await input.evaluate(element => element.selectionStart), 8); await input.press('X'); assert.equal(await input.inputValue(), 'project:X'); assert.equal(await input.evaluate(element => element.selectionStart), 9); await context.close();
   });
   await group('inline field shortcuts focus the single authoritative completion input with unique linked IDs', async () => {
     const { context, page, fixture } = await scene(); const before = fixture.searchCount; await page.getByRole('button', { name: 'Add Project filter', exact: true }).click(); const input = page.getByRole('combobox', { name: 'Search conversations', exact: true }); assert.equal(await input.inputValue(), 'project:'); await page.clock.runFor(200); await page.getByRole('listbox').waitFor(); const linked = await input.evaluate(element => ({ id: element.getAttribute('aria-controls'), matching: document.querySelectorAll(`[id="${element.getAttribute('aria-controls')}"]`).length, focused: element === document.activeElement })); assert.equal(linked.matching, 1); assert.equal(linked.focused, true); assert.equal(fixture.searchCount, before); await context.close();
