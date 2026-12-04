@@ -327,7 +327,7 @@ final class TablesSuite extends ServerSuite {
     })
   }
 
-  store.test("laidOut answers whether the engine's two tables are there by one statement that makes none: no on a database without them and where one of the two is missing, yes once a start has made them, and yes of a `control` that is not the engine's, which a start then refuses as before") { db =>
+  store.test("laidOut answers whether the engine's two tables are there by one statement that makes none: no on a database without them and where one of the two is missing, yes once a start has made them, and yes of a `control` that is not the engine's, which a start then refuses as before; of a database that is not there it fails store-unavailable with the server's code") { db =>
     val wire = new RecordingWire(db.wire())
     def tables: Vector[String] = db.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name"))
     val Asked = "SELECT count() AS present FROM system.tables"
@@ -351,6 +351,10 @@ final class TablesSuite extends ServerSuite {
       }
     })
     assertEquals(start(db), Refused)
+    // A database that is not there is no store to ask about: the server's refusal is told, with its code.
+    val here = Engines.config(db, Engines.Units)
+    val nowhere = run(ClickHouseEngine.resource(here.copy(endpoint = here.endpoint.copy(database = db.name + "_absent"))).use(_.laidOut).attempt)
+    assertEquals(nowhere.left.map { case failure: ClickHouseFailure => failure.code -> failure.exception; case other => throw other }, Left("store-unavailable" -> Some(81)))
   }
 
   // The second reviewer's finding on X6: a table that the definitions' read did not show was left to the unit, which
