@@ -70,7 +70,7 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
     }
     assertEquals(labels(f,"a",collectors,"agent:"),Nil)
   }}
-  on(StorePart.Publications)("Blackbox Atomic/GoodCommunication specified: Archive uses authorized live HEAD metadata plus the published tag union, independent of clauses") { fixture(seed) { f =>
+  on(StorePart.Publications,StorePart.Search)("Blackbox Atomic/GoodCommunication specified: Archive uses authorized live HEAD metadata plus the published tag union, independent of clauses") { fixture(seed) { f =>
     assertEquals(labels(f,"a",archive,"project:"),List("current-project","literal-percent","orphan-project","wildcard-neighbor"))
     assertEquals(labels(f,"a",archive,"tag:"),List("head-tag","published-tag"))
     assertEquals(labels(f,"a",archive,"project:missing AND tag:"),List("head-tag","published-tag"))

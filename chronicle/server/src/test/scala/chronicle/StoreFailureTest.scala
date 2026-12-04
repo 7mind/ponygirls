@@ -571,7 +571,7 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends munit.FunSuit
     "unit-too-long" -> (() => CommonFailure(CommonClass.UnitTooLong,None)),"outcome-unknown" -> (() => CommonFailure(CommonClass.OutcomeUnknown,None)),
     "conflict-with-writer, classified" -> conflict(RaisedAs.Classified),"unit-too-large, classified" -> tooLarge(RaisedAs.Classified))
 
-  on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a maintenance pass whose step the store fails, whatever the class, ends at that step with one line and leaves the steps after it undone; the next pass runs every step again and does the rest") { withStore { f =>
+  on(StorePart.Content,StorePart.Jobs,StorePart.Publications,StorePart.Accounts)("a maintenance pass whose step the store fails, whatever the class, ends at that step with one line and leaves the steps after it undone; the next pass runs every step again and does the rest") { withStore { f =>
     val interval=7.seconds
     /** Two passes over a purged source's leftovers, the second step of the first one failed as `arm` says; `done`:
       * whether the failed step took effect all the same (an unknown outcome that followed it). */

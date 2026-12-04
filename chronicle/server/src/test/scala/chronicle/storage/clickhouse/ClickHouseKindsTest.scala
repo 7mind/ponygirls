@@ -28,7 +28,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
   private def bytes(one: String, other: String): Int = java.util.Arrays.compareUnsigned(one.getBytes(UTF_8), other.getBytes(UTF_8))
 
   test("every kind of the design is declared once, under a name of its own that begins with ch. and is no kind of the engine, the accounts or the index") {
-    assertEquals(All.size, 49)
+    assertEquals(All.size, 50)
     assertEquals(All.map(_.name).distinct.size, All.size, s"two kinds under one name: ${All.groupBy(_.name).collect { case (name, kinds) if kinds.size > 1 => name }}")
     All.foreach { kind =>
       assert(kind.name.startsWith(Prefix) && kind.name.length > Prefix.length && kind.name != "commit", kind.name)
@@ -158,7 +158,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
     import io.circe.Json
     val (source, epoch, job) = (ids(3), ids(2), ids(1))
     for (owner <- texts) {
-      val stored = StoredSource(source, owner, "f" * 64, 7, epoch, Some(job), tombstone = true)
+      val stored = StoredSource(source, owner, "f" * 64, 7, epoch, Some(PublishedGeneration(job, 5, epoch, 3)), tombstone = true)
       assertEquals(SrcRow.value(SrcRow.row(stored)), stored)
       assertEquals((SrcRow.row(stored).key, SrcRow.row(stored).columns), (source.toString, Columns.empty.copy(s1 = owner, n1 = 7L)))
       assertEquals(SrcRow.value(SrcRow.row(stored.copy(published = None, tombstone = false))), stored.copy(published = None, tombstone = false))
@@ -221,5 +221,66 @@ final class ClickHouseKindsTest extends munit.FunSuite {
       () => JobRows.value(Job, JobRows.body(StoredJob(job, source, "a", 1, "p", JobState.Queued, 0L, epoch, 0, None, None, None, 0, None, 0L, 0L, Some(0L), Some(false), 0)).replace("Queued", "Waiting")),
       () => ReceiptRow.value(Row("ch.receipt", "k", """{"digest":"d","receipt":{}}""", Columns.empty)))
     unreadable.foreach(read => assertEquals(intercept[StorageFailure](read()).failureClass, StorageFailureClass.Fault))
+  }
+  test("the rows of a publication are read back as the values they were written from: a staged generation, a generation, a segment, a recorded part, a version and a retirement; the typed columns hold what a statement of a read joins and filters by") {
+    import chronicle.{GenerationRows, ProblemRows, StagedPhase}
+    import io.circe.Json
+    val (job, run, generation, source, lineage) = (ids(0), ids(1), ids(2), ids(3), ids(1))
+    val last = Map(GenerationRows.Kind.Piece -> (0, 41L), GenerationRows.Kind.Passage -> (0, 7L), GenerationRows.Kind.Span -> (7, 3L), GenerationRows.Kind.Context -> (0, 12L))
+    val staging = StoredStaging(job, run, generation, source, lineage, Some(ids(0)), Int.MaxValue, StagedPhase.Pieces, 9, Some(ProblemRows.Counts(12, 8, 42)), invalid = true, last,
+      Vector(ids(2) -> 7), Vector(30L, 36L), 5, described = true, abandoned = false, invalidations = 3)
+    val fresh = StoredStaging(job, run, generation, source, generation, None, 3, StagedPhase.Passages, 0, None, invalid = false, Map.empty, Vector.empty, Vector.empty, 0, described = false, abandoned = true,
+      invalidations = 0)
+    List(staging, fresh).foreach { value =>
+      val row = SGenRow.row(value)
+      assertEquals((row.kind, row.key), ("ch.sgen", s"$job/$run"))
+      // A kind without a point reads as none added.
+      assertEquals(SGenRow.value(row), value.copy(last = Points.kinds.map(kind => kind -> value.added(kind)).toMap))
+      assertEquals(SGenRow.row(SGenRow.value(row)), row)
+      // The row a call holds is the row it reads back: whole, whichever of the two a value came from.
+      assert(SGenRow.same(value, SGenRow.value(row)) && SGenRow.same(SGenRow.value(row), value))
+    }
+    // Two staged generations are one row only when every member is: the count of invalidations is one of them, and
+    // the one by which a row that a removal of no discarded piece leaves differs from the row before the discard.
+    val changed = List[StoredStaging => StoredStaging](_.copy(invalidations = staging.invalidations + 1), _.copy(step = 8), _.copy(parts = 6), _.copy(invalid = false), _.copy(abandoned = true),
+      _.copy(last = last.updated(GenerationRows.Kind.Piece, (0, 40L))), _.copy(rewritten = Vector(30L)), _.copy(open = Vector.empty), _.copy(generation = ids(3)), _.copy(run = ids(0)), _.copy(counts = None),
+      _.copy(phase = StagedPhase.Passages), _.copy(described = false), _.copy(horizon = 2), _.copy(parent = None), _.copy(lineage = ids(2)), _.copy(source = ids(0)), _.copy(job = ids(1)))
+    assertEquals(changed.map(change => SGenRow.same(staging, change(staging))), changed.map(_ => false))
+    assertEquals(io.circe.parser.parse(SGenRow.row(staging).body).toOption.flatMap(_.hcursor.get[Int]("invalidations").toOption), Some(3))
+    assertEquals(staging.point, chronicle.StagedGeneration(generation, StagedPhase.Pieces, 9, Some(ProblemRows.Counts(12, 8, 42)), invalid = true, lineageTags = false, Some(ids(0)), Some(Int.MaxValue)))
+    assertEquals((fresh.point.lineageTags, fresh.added(GenerationRows.Kind.Span), Points.after(fresh.added(GenerationRows.Kind.Span))), (true, (0, -1L), (0, 0L)))
+    val cut = Json.obj("window" -> Json.fromInt(3))
+    for (published <- List(true, false); version <- List(Some(4), None); stored <- List(Some(cut), None)) {
+      val value = StoredGeneration(source, generation, 6, "profile", "ContextAwareProblemsLineage", lineage, version, run, job, Some(ids(0)), 8, 42, stored, retired = !published, published)
+      val row = GenRow.row(value)
+      assertEquals((row.key, row.columns.s1, row.columns.s2), (s"$source/$generation", if (published) "published" else "staged", run.toString))
+      assertEquals((GenRow.value(row), value.current), (value, true))
+    }
+    assert(!StoredGeneration(source, generation, 6, "profile", "LegacyAnnotations", lineage, None, run, job, None, 0, 0, None, retired = false, published = true).current)
+    val segment = Segment(lineage, GenerationRows.Kind.Span, 4, (7, 3L), Points.Open, generation, Segment.Open)
+    val closed = segment.copy(until = 6L, hi = (9, 0L))
+    List(segment, closed).foreach { value =>
+      val row = LSegRow.row(value)
+      assertEquals((row.key, row.columns.s1, row.columns.n1, row.columns.n2), (s"$lineage/span/0000000004/0000000007/0000000000000000003", generation.toString, 4L, value.until))
+      assertEquals(LSegRow.value(row), value)
+    }
+    assertEquals(LSegRow.row(segment).columns.a1, Vector("7", "3", "2147483647", "9223372036854775807"))
+    val batch = StoredBatch(lineage, GenerationRows.Kind.Piece, generation, 3, "stage-of-pieces", "stage-of-vectors", (0, 30L), (0, 42L), 11, 12L)
+    val batched = BatchRow.row(batch)
+    assertEquals((batched.key, batched.columns.s1, batched.columns.s2, batched.columns.a1, batched.columns.a2),
+      (s"$lineage/piece/$generation/0000000003", "stage-of-pieces", "stage-of-vectors", Vector("0", "30", "0", "42"), Vector(generation.toString)))
+    assertEquals((BatchRow.value(batched), BatchRow.value(BatchRow.row(batch.copy(second = ""))).second), (batch, ""))
+    assert(batched.key.startsWith(BatchRow.of(lineage, GenerationRows.Kind.Piece, generation)))
+    val version = StoredVersion(lineage, 4, generation, run, job)
+    assertEquals((LVerRow.row(version).key, LVerRow.row(version).columns.s1, LVerRow.value(LVerRow.row(version))), (s"$lineage/0000000004", run.toString, version))
+    for (what <- List(RetireRow.Staged, RetireRow.Lineage)) {
+      val entry = Retirement(source, what, generation, lineage)
+      assertEquals((RetireRow.row(entry).key, RetireRow.value(RetireRow.row(entry))), (s"$source/$what/$generation", entry))
+    }
+    List[() => Any](() => SGenRow.value(SGenRow.row(staging).copy(body = "{}")), () => GenRow.value(GenRow.row(StoredGeneration(source, generation, 6, "p", "f", lineage, None, run, job, None, 0, 0, None, false, true)).copy(columns = Columns.empty)),
+      () => LSegRow.value(LSegRow.row(segment).copy(columns = Columns.empty.copy(s1 = generation.toString, a1 = Vector("7", "3")))), () => BatchRow.value(batched.copy(columns = batched.columns.copy(a2 = Vector(lineage.toString)))),
+      () => RetireRow.value(RetireRow.row(Retirement(source, "other", generation, lineage)))).foreach { read =>
+      assertEquals(chronicle.StorageFailure.classOf(intercept[Throwable](read())), Some(chronicle.StorageFailureClass.Fault))
+    }
   }
 }

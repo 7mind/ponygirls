@@ -75,6 +75,10 @@ object ArchiveStateFixtures {
 abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ArchiveStateFixtures.*
   override val munitTimeout=adapter.caseBound(2.minutes)
+  /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  /** The parts every case here needs: it drives a worker, whose job is claimed and published. */
+  private val worked=List(StorePart.Content,StorePart.Jobs,StorePart.Publications)
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private def code(body: => Any): String = intercept[DomainError](body).code
   /** Everything a pass has work on, each of one kind: a's session with a replaced head and a publication of each
@@ -107,7 +111,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
   // The answers compared are the reads of the archive's content. The epochs are no part of them: the pass removes a
   // staged generation, and the deletion of a generation advances the security epoch (AccessEpochs), which the case
   // states for itself.
-  test("a pass changes no answer of a read of content: of a replaced head, of a replaced generation, of a purged source, of a session whose job's staged work it removes; the security epoch alone tells of it, by the staged generation it removed") { store { s =>
+  on(worked++List(StorePart.Accounts,StorePart.Find,StorePart.Context)*)("a pass changes no answer of a read of content: of a replaced head, of a replaced generation, of a purged source, of a session whose job's staged work it removes; the security epoch alone tells of it, by the staged generation it removed") { store { s =>
     val (views,purged,job,staged)=arranged(s)
     val before=answers(s,views)
     val due=work(s,purged,job)
@@ -120,7 +124,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assert(s.epochs.security()>security,"the removal of the staged generation advances the security epoch: a reading held across the pass is asked again")
     assertEquals(s.epochs.indexing(),indexing)
   }}
-  test("a second pass right after a pass changes nothing: no answer, no job, no epoch, nothing left to do") { store { s =>
+  on(worked++List(StorePart.Accounts,StorePart.Find,StorePart.Context)*)("a second pass right after a pass changes nothing: no answer, no job, no epoch, nothing left to do") { store { s =>
     val (views,purged,job,_)=arranged(s)
     pass(s)
     def all()=(answers(s,views),s.queue.rows.map(row => row.job.id -> s.queueRow(row.job.id)).toMap,s.epochs.security(),s.epochs.indexing(),work(s,purged,job))
@@ -128,7 +132,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     pass(s)
     assertEquals(all(),after)
   }}
-  test("every step of a store without work succeeds and changes nothing, alone and through the loop") { store { s =>
+  on(worked++List(StorePart.Find,StorePart.Context)*)("every step of a store without work succeeds and changes nothing, alone and through the loop") { store { s =>
     val id=s.archive.ingest("a",revision(source(),0,question)).sessionId
     val view=published(s,claim(s,"a"))
     val before=(reads(s,"a",id,List(view)),s.epochs.security(),s.epochs.indexing())
@@ -137,7 +141,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     pass(s)
     assertEquals((reads(s,"a",id,List(view)),s.epochs.security(),s.epochs.indexing()),before)
   }}
-  test("the loop runs the store's steps an interval after it started, and not before") { store { s =>
+  on(worked++List(StorePart.Accounts)*)("the loop runs the store's steps an interval after it started, and not before") { store { s =>
     val purged=s.archive.ingest("a",revision(source(),0,question)).sessionId
     s.purge(purged)
     val interval=7.seconds
@@ -155,7 +159,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
       }
     } yield ()).unsafeRunSync()
   }}
-  test("what a purge left of a source is removed by deletePurged alone; the source stays purged and another source of its owner stays whole") { store { s =>
+  on(worked++List(StorePart.Accounts)*)("what a purge left of a source is removed by deletePurged alone; the source stays purged and another source of its owner stays whole") { store { s =>
     val archive=s.archive
     val gone=source(); val purged=archive.ingest("a",revision(gone,0,question))
     archive.ingest("a",revision(gone,1,answered))
@@ -177,7 +181,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertEquals(s.raw("a",other,1).files.map(_.content),List(question.raw))
     assertEquals(archive.ingest("a",revision(kept,1,answered)).revision,2)
   }}
-  test("a staged generation whose job ended is removed by sweepStaged, and the job's retry publishes afresh") { store { s =>
+  on(worked++List(StorePart.Accounts)*)("a staged generation whose job ended is removed by sweepStaged, and the job's retry publishes afresh") { store { s =>
     val archive=s.archive
     val receipt=archive.ingest("a",revision(source(),0,question))
     val attempt=claim(s,"a")
@@ -197,7 +201,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertEquals(code(archive.pageChunks("a",receipt.sessionId,0,100,Some(ContentView(1,Some(staged))))),"not-found")
     assert(archive.pageChunks("a",receipt.sessionId,0,100,Some(view)).total>0)
   }}
-  test("sweepStaged leaves the staged generation of a run that continues: queued again, the job resumes and publishes it") { store { s =>
+  on(worked*)("sweepStaged leaves the staged generation of a run that continues: queued again, the job resumes and publishes it") { store { s =>
     val archive=s.archive
     val receipt=archive.ingest("a",revision(source(),0,question))
     val attempt=claim(s,"a")
@@ -210,7 +214,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertEquals((s.epochs.security(),s.epochs.indexing()),epochs,"a pass that removes no generation advances no epoch")
     assertEquals(published(s,claim(s,"a")),ContentView(1,Some(staged)))
   }}
-  test("a retirement that nothing ran after the switch is completed by retire, and the replaced generation's view reads as before") { store { s =>
+  on(worked++List(StorePart.Find,StorePart.Context)*)("a retirement that nothing ran after the switch is completed by retire, and the replaced generation's view reads as before") { store { s =>
     val archive=s.archive
     val identity=source(); val receipt=archive.ingest("a",revision(identity,0,question))
     val first=published(s,claim(s,"a"))
@@ -230,7 +234,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertEquals((s.epochs.security(),s.epochs.indexing()),epochs,"a retirement deletes no generation and advances no epoch")
     assert(archive.pageChunks("a",receipt.sessionId,0,100,Some(first)).total>0,"the replaced generation is still a view")
   }}
-  test("the worker's retirement completes its own source's alone; the maintenance's the others'") { store { s =>
+  on(worked*)("the worker's retirement completes its own source's alone; the maintenance's the others'") { store { s =>
     val archive=s.archive
     def replaced(owner: String): Claim = {
       val identity=source(); archive.ingest(owner,revision(identity,0,question))
@@ -257,7 +261,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     UploadFixtures.send(uploads,owner,id,UploadFixtures.part(0,sent))
     id
   }
-  test("what ended upload attempts received is gone once sweepUploads has run, after a head and of a source that never was; no step changes what a port answers of them or of their heads, which take their next append; no epoch moves, and a second pass changes nothing") { store { s =>
+  on(worked++List(StorePart.Uploads,StorePart.Find,StorePart.Context)*)("what ended upload attempts received is gone once sweepUploads has run, after a head and of a source that never was; no step changes what a port answers of them or of their heads, which take their next append; no epoch moves, and a second pass changes nothing") { store { s =>
     val archive=s.archive; val uploads=s.uploads(s.config,UploadPolicy.production)
     val (kept,other)=(source(),source())
     val first=archive.ingest("a",revision(kept,0,question)).sessionId
@@ -303,7 +307,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
       assertEquals((archive.messages("a",id,0,100,None).messages.map(_.text),s.raw("a",id,2).files.map(_.content)),(List("question","answer"),List(answered.raw)))
     }
   }}
-  test("an upload attempt whose lease has ended is recorded Expired at the pass, and not before; one whose lease has not ended is left Open with what it received") { store { s =>
+  on(worked++List(StorePart.Uploads)*)("an upload attempt whose lease has ended is recorded Expired at the pass, and not before; one whose lease has not ended is left Open with what it received") { store { s =>
     val lease=10.minutes
     val uploads=s.uploads(s.config,UploadPolicy(lease,UploadPolicy.production.liveAttemptsPerOwner))
     val identity=source(); s.archive.ingest("a",revision(identity,0,question))
@@ -324,7 +328,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     UploadFixtures.send(uploads,"a",lasting,UploadFixtures.part(1,answer))
     assertEquals(uploads.commit("a",lasting).revision,1)
   }}
-  test("the sweep of an ended upload attempt leaves what the attempt that took its place has received: abort A, open B, B receives, sweep, commit B") { store { s =>
+  on(worked++List(StorePart.Uploads)*)("the sweep of an ended upload attempt leaves what the attempt that took its place has received: abort A, open B, B receives, sweep, commit B") { store { s =>
     val archive=s.archive; val uploads=s.uploads(s.config,UploadPolicy.production)
     val identity=source()
     val id=archive.ingest("a",revision(identity,0,question)).sessionId
@@ -339,7 +343,7 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertEquals(s.raw("a",id,2).files.head.content,(question++delta).raw)
     assertEquals(List(a,b).map(s.uploadRecord).toSet,Set(Option(UploadRecord(1,UploadPhase.Aborted,true)),Option(UploadRecord(1,UploadPhase.Committed,true))))
   }}
-  test("an ended upload attempt that did not commit is forgotten after the retention, and not before, and its intent with it; a committed attempt is kept") { store { s =>
+  on(worked++List(StorePart.Uploads)*)("an ended upload attempt that did not commit is forgotten after the retention, and not before, and its intent with it; a committed attempt is kept") { store { s =>
     val uploads=s.uploads(s.config,UploadPolicy.production)
     val open=UploadFixtures.declaration(source(),0,question,None)
     val aborted=uploads.open("a",open).uploadId
@@ -368,3 +372,4 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
 }
 final class StorageMaintenanceDummyTest extends StorageMaintenanceContract(MemoryAdapter)
 final class StorageMaintenancePostgresTest extends StorageMaintenanceContract(PostgresAdapter)
+final class StorageMaintenanceClickHouseTest extends StorageMaintenanceContract(chronicle.storage.clickhouse.ClickHouseAdapter)
