@@ -220,7 +220,7 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
       def initialize = Main.resources(config).use { services => for
         _ <- IO(assert(services != null))
         versions <- services.database.transaction(c => Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)))
-        _ <- IO(assertEquals(versions,Vector(1,2,3,4,5)))
+        _ <- IO(assertEquals(versions,Vector(1,2,3,4,5,6)))
       yield () }
       initialize *> initialize *> IO.blocking {
         val root = ConfinedDirectory.open(config.dataDir,PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY")))
@@ -243,7 +243,8 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
             Jdbc.exec(c,"UPDATE manure.search_versions SET metadata=?",Exact.utf8(old.noSpaces))
             Jdbc.exec(c,"DROP TABLE manure.artifact_tags")
             Jdbc.exec(c,"ALTER TABLE manure.artifacts DROP COLUMN tags_json,DROP COLUMN hostname,DROP COLUMN project_path,DROP COLUMN hostname_match,DROP COLUMN project_path_match")
-            Jdbc.exec(c,"DELETE FROM ponygirls_runtime_migrations WHERE namespace='manure' AND version=5")
+            // The ledger as it was before migration 5: a ledger is a prefix of the migrations, so the later ones leave it too.
+            Jdbc.exec(c,"DELETE FROM ponygirls_runtime_migrations WHERE namespace='manure' AND version>=5")
             frozen
           }
         yield (ready,version,frozen) }
@@ -252,7 +253,7 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
           _ <- IO(assertEquals(current,original._1))
           _ <- services.database.transaction { c =>
             assertEquals(ledger(c),original._3)
-            assertEquals(Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)),Vector(1,2,3,4,5))
+            assertEquals(Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)),Vector(1,2,3,4,5,6))
             val pinned=services.postgres.pinned(c,current.id,original._2)
             assertEquals(pinned.tags,Nil);assertEquals(pinned.hostname,None);assertEquals(pinned.projectPath,None)
             val stored=Jdbc.rows(c,"SELECT metadata FROM manure.search_versions WHERE artifact_id=? AND version=?",Exact.utf8(current.id),Exact.utf8(original._2))(r => CurrentWire.parse(Exact.string(r.getBytes(1)))).head

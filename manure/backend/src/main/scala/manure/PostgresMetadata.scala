@@ -167,6 +167,17 @@ private[manure] sealed abstract class PostgresView(c: Connection) extends Metada
   def content(hash: String): Option[ContentGrant] = rows(c,"SELECT * FROM manure.content_grants WHERE grant_hash=? FOR UPDATE",Exact.utf8(hash)) { r =>
     ContentGrant(text(r,"grant_hash"),text(r,"artifact_id"),time(r,"expires_at"),time(r,"created_at"),optional(r,"user_id"),optional(r,"token_id"),optional(r,"token_digest"),optional(r,"pwd_hash"))
   }.headOption
+  def editing(id: String): Option[Editing] = rows(c,"SELECT editable,revision,history_bytes,updated_at FROM manure.artifact_editing WHERE artifact_id=?",Exact.utf8(id)) { r =>
+    Editing(id,r.getBoolean("editable"),r.getLong("revision"),optionalTime(r,"updated_at"),r.getLong("history_bytes"))
+  }.headOption
+  def values(id: String): Vector[ValueEntry] =
+    rows(c,"SELECT key,value FROM manure.artifact_values WHERE artifact_id=? ORDER BY key",Exact.utf8(id))(r => ValueEntry(text(r,"key"),text(r,"value")))
+  def edits(id: String, before: Option[Long], limit: Int): Vector[Edit] =
+    Require(limit > 0 && limit <= 10000, "bad-envelope")
+    def edit(r: ResultSet): Edit = Edit(id,r.getLong("revision"),time(r,"created_at"),optional(r,"author"),EditRules.decode(text(r,"change")))
+    before match
+      case None => rows(c,"SELECT revision,created_at,author,change FROM manure.artifact_edits WHERE artifact_id=? ORDER BY revision DESC LIMIT ?",Exact.utf8(id),limit)(edit)
+      case Some(revision) => rows(c,"SELECT revision,created_at,author,change FROM manure.artifact_edits WHERE artifact_id=? AND revision<? ORDER BY revision DESC LIMIT ?",Exact.utf8(id),revision,limit)(edit)
 
 /** The view of a unit of work that only reads, on PostgreSQL: no call that writes. */
 private[manure] final class PostgresReads(c: Connection) extends PostgresView(c):
@@ -191,11 +202,24 @@ private[manure] final class PostgresTxn(c: Connection,search: PostgresSearch) ex
     ArtifactMetadataProjection.backfill(c,a)
     search.put(c,a)
   // Each of the four removes everything by the statements it had and answers that nothing is left: no later unit.
+  // The values and the edits of the artifact leave by the cascade of its row, as its recoverable password does.
   def delete(id: String): Boolean =
     search.remove(c,id); revokeArtifact(id); clearReceipts(id); exec(c,"DELETE FROM manure.artifacts WHERE id=?",Exact.utf8(id)); false
   def putExternalPassword(id: String, password: Option[ExternalPasswordSecret]): Unit = password match
     case None => exec(c,"DELETE FROM manure.external_passwords WHERE artifact_id=?",Exact.utf8(id))
     case Some(secret) => exec(c,"INSERT INTO manure.external_passwords(artifact_id,password) VALUES(?,?) ON CONFLICT(artifact_id) DO UPDATE SET password=excluded.password",Exact.utf8(id),Exact.utf8(secret.reveal))
+  def putEditing(e: Editing): Unit = exec(c,"""INSERT INTO manure.artifact_editing(artifact_id,editable,revision,history_bytes,updated_at) VALUES(?,?,?,?,?)
+    ON CONFLICT(artifact_id) DO UPDATE SET editable=excluded.editable,revision=excluded.revision,history_bytes=excluded.history_bytes,updated_at=excluded.updated_at""",
+    Exact.utf8(e.artifactId),e.editable,e.revision,e.historyBytes,bits(e.updatedAt))
+  // The primary key refuses a revision the artifact already has.
+  def putEdit(e: Edit): Unit =
+    exec(c,"INSERT INTO manure.artifact_edits(artifact_id,revision,created_at,author,change) VALUES(?,?,?,?,?)",
+      Exact.utf8(e.artifactId),e.revision,Exact.timestamp(e.createdAt),bytes(e.author),Exact.utf8(EditRules.encode(e.change)))
+    e.change.remove.foreach(key => exec(c,"DELETE FROM manure.artifact_values WHERE artifact_id=? AND key=?",Exact.utf8(e.artifactId),Exact.utf8(key)))
+    e.change.set.foreach { entry =>
+      exec(c,"INSERT INTO manure.artifact_values(artifact_id,key,value) VALUES(?,?,?) ON CONFLICT(artifact_id,key) DO UPDATE SET value=excluded.value",
+        Exact.utf8(e.artifactId),Exact.utf8(entry.key),Exact.utf8(entry.json))
+    }
   def putReceipt(r: Receipt): Unit = exec(c,"INSERT INTO manure.receipts(artifact_id,path,\"offset\",length,sha256) VALUES(?,?,?,?,?)",Exact.utf8(r.artifactId),Exact.utf8(r.path),r.offset,r.length,Exact.utf8(r.sha256))
   def deleteReceipt(id: String,path: String,offset: Long): Unit = exec(c,"DELETE FROM manure.receipts WHERE artifact_id=? AND path=? AND \"offset\"=?",Exact.utf8(id),Exact.utf8(path),offset)
   def clearReceipts(id: String): Unit = exec(c,"DELETE FROM manure.receipts WHERE artifact_id=?",Exact.utf8(id))
