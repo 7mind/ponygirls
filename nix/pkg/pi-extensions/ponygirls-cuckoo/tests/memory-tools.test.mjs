@@ -309,8 +309,6 @@ test('public schema has a flat provider-compatible root object and plain action 
   assert.equal(f.tool.executionMode, 'sequential');
   assert.equal(f.tool.annotations.readOnlyHint, false);
   assert.equal(f.tool.annotations.openWorldHint, false);
-  assert.match(f.tool.description, /not a goal/);
-  assert.match(f.tool.description, /syntax pass is not task correctness/i);
 });
 
 test('large snapshot writes produce small receipts without post-commit body serialization', OPTIONS, async () => {

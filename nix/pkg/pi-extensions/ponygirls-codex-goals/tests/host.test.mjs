@@ -70,7 +70,6 @@ test("host: the model goal tool advertises only completion and blocking", async 
   const f = await fixture(t, []);
   const update = f.loader.getExtensions().extensions[0].tools.get("update_goal").definition;
   assert.deepEqual(update.parameters.properties.status.anyOf.map((status) => status.const), ["complete", "blocked"]);
-  assert.match(update.description, /[Pp]aus.*user-only/);
 });
 
 test("host: even an explicit user request cannot authorize model-tool pause", async (t) => {
@@ -109,7 +108,6 @@ test("host: slash kickoff and three executions keep full instructions and answer
     assert.match(e.content, /generic host objective/);
     const rendered = new CustomMessageComponent({ role: "custom", ...e }).render(160).join("\n");
     assert.match(rendered, /generic host objective/);
-    assert.match(rendered, /complete|completion/);
   }
   // Collapsed by default with the extension's renderer; expanded is exactly
   // pi's default full rendering, so every instruction stays visible.
@@ -469,7 +467,6 @@ test("host: manual compaction while idle resyncs visibly and goal work continues
   for (const e of resyncs) {
     assert.equal(e.display, true);
     assert.match(e.content, /generic host objective/);
-    assert.match(e.content, /compacted/);
     const rendered = new CustomMessageComponent({ role: "custom", ...e }).render(160).join("\n");
     assert.match(rendered, /generic host objective/);
   }

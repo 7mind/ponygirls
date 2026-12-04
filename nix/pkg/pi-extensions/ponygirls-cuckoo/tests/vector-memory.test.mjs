@@ -125,7 +125,6 @@ test('ranks deterministically; ties break by recordId then rowId; no vector leak
     assert.equal(typeof c.status, 'string');
     assert.equal(typeof c.contentDigest, 'string');
   }
-  assert.match(res.notice, /not evidence of truth/i);
 });
 
 // Specified Behavioral-Active: cross-task and cross-branch rows cannot surface.

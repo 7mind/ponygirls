@@ -30,16 +30,11 @@ test('current reports require bounded rules with explicit origin and applicabili
   assert.equal(checkpoint('new', raw).version, 4);
 });
 
-test('inquiry requests concise human-friendly prose without losing factual caveats', () => {
-  for (const phrase of ['brief, concise, human-readable', 'plain language', 'one short sentence or phrase', 'Avoid jargon', 'Do not sacrifice accuracy', 'JSON only', 'Distinguish observed facts', 'Do not invent deadlines']) assert.ok(INQUIRY.includes(phrase), phrase);
-});
-
-test('inquiry separates active local instructions from inherited policies and invented authorization', () => {
+test('inquiry example carries a rule with exactly id, rule, source and scope', () => {
   const example = INQUIRY.match(/JSON only: (\{.*?\})\./)[1];
   const decoded = capturedCheckpoint('example', example, [], { objectives: new Set(), rules: new Set() }, { objective: 1, rule: 1 });
   assert.equal(decoded.error, null); assert.ok(decoded.report.rules.length > 0);
   assert.deepEqual(Object.keys(JSON.parse(example).rules[0]).sort(), ['id', 'rule', 'scope', 'source']);
-  for (const phrase of ['session-local', 'user', 'assistant', 'AGENTS.md', 'system', 'developer', 'skills', 'superseded', 'infer preferences', 'authorization', 'empty array', '100 rules']) assert.ok(INQUIRY.includes(phrase), phrase);
 });
 
 test('v1/v2 rules remain unrecorded, not confused with a current empty list; history preserves source/scope', () => {

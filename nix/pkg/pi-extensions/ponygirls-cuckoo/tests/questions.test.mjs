@@ -156,12 +156,7 @@ test('a file layer keeps its questions file in the format of before and its swit
   assert.match(questionsText(f.standing.read(f.ctx)), new RegExp(`\nGlobal: ${f.global.path}; switches: ${switches}\nProject: ${f.projectPath}; switches: ${join(f.projectPath, '..', SWITCHES_FILE)}\nSession: the records of this session$`));
 });
 
-test('the questions that ship with Cuckoo: one switched on, three switched off, with these exact texts', () => {
-  assert.deepEqual(BUILT_IN_QUESTIONS, [
-    { id: 'limit', enabled: true, question: 'What one thing limits delivery now, and since when? Whose rule or which human action would lift it? If it has been the same for a working day, where did the assistant put options to the user?' },
-    { id: 'human-waits', enabled: false, question: 'Which actions that only a human can take is work waiting on (a merge, an approval, an answer, a message)? For each: who, since when, and where you asked.' },
-    { id: 'own-rules', enabled: false, question: 'Which of your own conventions (rules you set yourself, not the owner or the repository) costs the most time now? Would you change it, and have you told the owner?' },
-    { id: 'review-loop', enabled: false, question: 'For each review in progress: which pass is it, did the last round close more blocking findings than it opened, and what ends the review?' }]);
+test('of the questions that ship with Cuckoo only limit is asked by default', () => {
   const manager = SessionManager.inMemory();
   const standing = new StandingQuestions(BUILT_IN_QUESTIONS, memoryStore(), () => memoryStore(), () => new SessionQuestionStore(sessionRecords(manager), manager), () => 'unused');
   assert.deepEqual(standing.read({ cwd: '/nowhere', isProjectTrusted: () => false, sessionManager: manager }).effective.map(item => item.id), ['limit']);

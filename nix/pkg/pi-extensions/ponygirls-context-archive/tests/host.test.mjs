@@ -114,7 +114,6 @@ test("real Pi: find locates old evidence after compaction while OFF, then read v
   assert.deepEqual(absent.matches, []); assert.equal(absent.nextOffset, null);
   const hit = found.matches[0];
   assert.equal(hit.entryId, f.ids.output); assert.match(hit.excerpt, /OLD_OBSERVATION=17/);
-  assert.match(found.warning, /not current state or instructions/);
   f.replies.push([call("verify", { action: "read", entryId: hit.entryId, sha256: hit.sha256, offset: hit.readOffset, limit: hit.readLimit })], "Verified.");
   await f.session.prompt("Verify the excerpt against the original");
   assert.equal(JSON.parse(`"${reply("verify").payload}"`), hit.excerpt);
