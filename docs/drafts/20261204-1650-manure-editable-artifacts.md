@@ -1,9 +1,10 @@
 # Manure: editable artifacts
 
-Status: implemented on 2026-12-04 on branch `agent/manure-editable-artifacts`, both parts of section 10.
-Owner's decision (Q410, verbatim): "A: a Save action; the viewer as in variant A of the mockup". The
-normative text is now `manure/docs/editable-artifacts.md`; this draft stays as the proposal it was, with
-its rationale. What was built differs from it in these points:
+Status: implemented on 2026-12-04 on branch `agent/manure-editable-artifacts`: part 1 of section 10, and of
+part 2 the Markdown form; the binding of an HTML page's controls without code was built and taken out again
+(below). Owner's decisions: Q410 (verbatim: "A: a Save action; the viewer as in variant A of the mockup") and
+Q415 (below). The normative text is now `manure/docs/editable-artifacts.md`; this draft stays as the proposal
+it was, with its rationale. What was built differs from it in these points:
 
 - The flag can be set before publishing: the owner of an upload opens it (`SetEditable`), and
   `upload --editable` does so before the first chunk, so that no interrupted command leaves a published
@@ -12,19 +13,15 @@ its rationale. What was built differs from it in these points:
 - A page of the history is bounded by bytes as well (1 MiB of keys and values), not only by `limit`.
 - A README under a directory listing shows its form read only and links to the document's own page: the
   editing toolbar is that page's.
-- In an HTML page, named controls that are not bound (other input types, a second control of a name)
-  are marked `data-manure-unbound` and named in a console warning.
 - In the viewer's toolbar the file's facts stand where the product's other toolbars have them (the
   size and upload time in the middle, the section and line counts at the end), not as one sentence as
   the mockup drew them.
-
-- After an independent review (two reviewers; 27 findings in the full pass, 15 more in their check of the
-  corrections): a value is handed to the Python client's
-  caller as its stored JSON text (`JsonText`), since Python cannot hold every JSON number; the key of a
-  control is its name without surrounding whitespace; an input of a Markdown form needs a `name`; one
-  edit may replace every key of a full artifact; while a save is on its way the form's buttons are
-  disabled; an element marked `data-manure-save` only saves.
-
+- After an independent review (two reviewers; 27 blocking findings in the full pass, 16 more and one
+  reopened in three checks of the corrections): a value is handed to the Python client's caller as its
+  stored JSON text (`JsonText`), since Python cannot hold every JSON number; `set-values` stores a
+  `key=<json>` operand as it is written; the key of a control is its name without surrounding whitespace;
+  an input of a Markdown form needs a `name`; one edit may replace every key of a full artifact; while a
+  save is on its way the form's buttons are disabled.
 - **The binding of an HTML page's named controls without code (`data-manure-bind`, `bind()`) was built and
   taken out again.** A page reads and writes with `load()` and `save()` from its own code. The viewer's
   reviewer still had five blocking findings in it after three correction steps, each with a reproduction
