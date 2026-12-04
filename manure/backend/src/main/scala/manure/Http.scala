@@ -513,9 +513,10 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     * An authorisation that the artifact gave the first unit and gives no more (it was made internal, or its external
     * password was rotated, between the two) is the open's refusal like any other, `401` with its code,
     * `grant-required` or `password-required` (owner decision Q379). What leads a refused request on, the unlock
-    * page and the exchange of a session for a grant ([[content]], [[contentNavigation]]), follows a refusal of the
-    * request's first unit only: after a refusal of the open nothing is asked for, no grant is written and no
-    * further unit is taken.
+    * page and the exchange of a session for a grant ([[content]], [[contentNavigation]]), belongs to the request's
+    * first unit and to nothing after it (Q379, Q383): after a refusal of a later unit, the open's or that of a
+    * second authorisation with a password before it, nothing is asked for, no grant is written and no further unit
+    * is taken.
     *
     * A path the manifest lacks and a range that is refused (`416`) are answered before the open: neither opens.
     *
@@ -865,9 +866,10 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       artifacts.externalInfo(id).flatMap(_ => unlockPage(ctx))
     else if req.method == Method.GET && !path.startsWith("/__manure/") then
       val (file,trailing) = decoded(if path.isEmpty then "/" else path)
-      // The unlock page's policy answers a refusal of this first authorisation alone (owner decision Q379). What a
-      // later unit of the request refuses, the open of the file above all, is the route's failure answer as it is,
-      // `401` with the refusal's code: no page, and no `404` in its place.
+      // The unlock page's policy belongs to this first authorisation and to nothing after it (owner decisions Q379
+      // and Q383). What any later unit of the request refuses, a second authorisation with a password or the open of
+      // the file, is the route's failure answer as it is, `401` with the refusal's code: no page, and no `404` in
+      // its place.
       navigated.fold(artifacts.contentInfo(id,presented(req,ctx,id),None,None))(IO.pure).attempt.flatMap {
         case Right(a) =>
           val isDirectory = a.kind == ArtifactKind.Directory && (file.isEmpty ||
@@ -912,10 +914,11 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     val target = !path.startsWith("/api/") && (!path.startsWith("/__manure/") || path.startsWith("/__manure/view/"))
     if config.contentMode != "path" || !document || !target then content(req,ctx,id,None)
     else
-      // What a refusal leads on to, the unlock page's policy or the exchange of the session for a grant, is decided
-      // by this first authorisation alone (owner decision Q379). What a later unit of the request refuses, the open
-      // of the file above all, which authorises again, is the route's failure answer as it is: it asks for no
-      // credential, writes no grant and takes no further unit.
+      // The fallbacks belong to the request's first unit and to nothing after it (owner decisions Q379 and Q383):
+      // what a refusal leads on to, the unlock page's policy or the exchange of the session for a grant, is decided
+      // by this first authorisation alone. What any later unit of the request refuses, a second authorisation with
+      // a password or the open of the file, is the route's failure answer as it is: it asks for no credential,
+      // writes no grant and takes no further unit.
       artifacts.contentInfo(id,presented(req,ctx,id),None,None).attempt.flatMap {
         case Right(a) => content(req,ctx,id,Some(a))
         // External navigation belongs to the existing unlock-page/path policy,

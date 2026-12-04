@@ -74,7 +74,7 @@
 > refused because others filled it. This is not a deployment authorization.
 
 > **Replies when the store fails, and a file beside a deletion (owner decisions Q354, Q355 and Q373, 2026-12-03;
-> Q378 and Q379, 2026-12-04):**
+> Q378, Q379 and Q383, 2026-12-04):**
 > "The store fails" means that a unit of work of the metadata store was refused or ended by the store, or that its
 > answer was lost: nothing the client sent is wrong, and the same request is to be made again. Three replies follow.
 > (1) Every `503 unavailable` carries `Retry-After: 5`. §7.4 said so of the artifact routes; it now holds on the
@@ -96,7 +96,7 @@
 > early because the artifact went. A failure of the store before the file is open is `503 unavailable` with
 > `Retry-After: 5`. A request that its artifact stops authorising meanwhile (the artifact made internal, or its
 > external password rotated, after the request was authorised and before its file is open) is answered `401` with
-> `grant-required` or `password-required` in the API's envelope (owner decision Q379): neither the unlock page nor
+> `grant-required` or `password-required` in the API's envelope (owner decisions Q379 and Q383): neither the unlock page nor
 > the redirect that exchanges a dashboard session for a grant follows it, and no grant is made; both answer a
 > request that is refused from its beginning, as before. A response whose body nobody reads keeps its file open for
 > `request_timeout_s` at most.
