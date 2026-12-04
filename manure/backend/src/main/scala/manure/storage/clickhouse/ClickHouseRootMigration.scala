@@ -18,10 +18,15 @@ import ponygirls.storage.{StorageFailure,StorageFailureClass}
   *    observation refuses them. The store's identity is the address, the account and the database of `endpoint`, as
   *    configured, and the number that `migrate` drew when it laid the store out: it stays for as long as the store
   *    exists, two stores laid out apart differ in it, and a copy of the server's directory carries it.
+  *  - '''Every unit asks first''' which of the engine's two tables the database holds (`engine.laidOut`, one
+  *    statement, which makes none; [[StoreLayout.readable]]). A database that holds the log, `control`, and not
+  *    `incarnation` is a store that is partly there: it may hold a binding and a receipt that no unit can read, so
+  *    `snapshot`, `read` and `exclusive` each fail `store-partly-there` ([[StoreRefusal]]), with no domain code,
+  *    and make nothing.
   *  - '''`snapshot` and `read`''' are a unit of the engine that only reads: one state for both, which is what
-  *    `snapshot` promises and more than `read` does. They ask first whether the engine's tables are there
-  *    (`engine.laidOut`): a database without them is a store without a schema, `migration-required`, and no table
-  *    is made. So is one whose layout `migrate` has not recorded.
+  *    `snapshot` promises and more than `read` does. A database without the log (neither table, or `incarnation`
+  *    alone) is a store without a schema, `migration-required`, and no table is made. So is one whose layout
+  *    `migrate` has not recorded.
   *  - '''`exclusive`''' is a unit of the engine that may write, and no change that another unit made to the binding
   *    or the receipt takes effect between its first read and its end, in this process or another. What its end is
   *    depends on whether it wrote. A unit that wrote (`begin`, `finish`) ends with its block, which names the head
@@ -35,8 +40,8 @@ import ponygirls.storage.{StorageFailure,StorageFailureClass}
   *    is what a command that is replayed over its own receipt runs. A change made after that read is after the
   *    unit. Of two such units one commits after the other and reads what it left, or one fails
   *    `conflict-with-writer` and nothing of it exists. Nothing waits: there is no wait to bound. On a database
-  *    without the engine's tables it fails by the engine (`store-unavailable`), and on tables that `migrate` has
-  *    not laid out it is refused `store-not-laid-out`: in both cases as the store, with no domain code.
+  *    without the log it fails by the engine (`store-unavailable`), and on tables that `migrate` has not laid out
+  *    it is refused `store-not-laid-out`: in both cases as the store, with no domain code.
   *  - '''`begin`''' refuses a plan that is larger than a receipt may be, and a store that has a receipt, each as
   *    the store itself ([[StoreRefusal]]); then it writes the receipt, `pending`. '''`finish`''' compares in the
   *    order of PostgreSQL's two statements: `migration-plan-stale` unless the stored binding is the plan's legacy
@@ -68,13 +73,13 @@ import ponygirls.storage.{StorageFailure,StorageFailureClass}
 final class ClickHouseRootMigration(engine: ClickHouseEngine,endpoint: Endpoint) extends RootMigrationStore:
   /** A store without a binding, which a store without a schema is. */
   private def required: Nothing = throw DomainError("migration-required")
-  private def reading[A](work: RootMigrationView => A): IO[A] = engine.laidOut.flatMap {
+  private def reading[A](work: RootMigrationView => A): IO[A] = StoreLayout.readable(engine).flatMap {
     case false => IO(required)
     case true => engine.read(view => work(ClickHouseRootFound.read(view,endpoint,required).view))
   }
   def snapshot[A](work: RootMigrationView => A): IO[A] = reading(work)
   def read[A](work: RootMigrationView => A): IO[A] = reading(work)
-  def exclusive[A](work: RootMigrationUnit => A): IO[A] = engine.write { view =>
+  def exclusive[A](work: RootMigrationUnit => A): IO[A] = StoreLayout.readable(engine) *> engine.write { view =>
     val found = ClickHouseRootFound.read(view,endpoint,throw StoreRefusal(StoreRefusal.Reason.NotLaidOut))
     val unit = new ClickHouseRootMigrationUnit(view,found)
     val result = work(unit)

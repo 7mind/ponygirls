@@ -327,27 +327,36 @@ final class TablesSuite extends ServerSuite {
     })
   }
 
-  store.test("laidOut answers whether the engine's two tables are there by one statement that makes none: no on a database without them and where one of the two is missing, yes once a start has made them, and yes of a `control` that is not the engine's, which a start then refuses as before; of a database that is not there it fails store-unavailable with the server's code") { db =>
+  store.test("laidOut answers which of the engine's two tables are there by one statement that makes none: neither on a database without them, incarnation alone where a start made the first of the two, both once a start has made them, control alone where incarnation was dropped, and both of a `control` that is not the engine's, which a start then refuses as before; of a database that is not there it fails store-unavailable with the server's code") { db =>
     val wire = new RecordingWire(db.wire())
     def tables: Vector[String] = db.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name"))
-    val Asked = "SELECT count() AS present FROM system.tables"
+    val Asked = "SELECT countIf(name = 'control') AS control, countIf(name = 'incarnation') AS incarnation FROM system.tables WHERE database = currentDatabase()"
     run(ClickHouseEngine.over(wire, Engines.config(db, Engines.Units), Pace.system).use { engine =>
       for {
         none <- engine.laidOut
         untouched <- IO.blocking(tables)
         _ <- IO.blocking(db.command(ControlTable.incarnation))
-        one <- engine.laidOut
+        first <- engine.laidOut
         _ <- IO.blocking(assertEquals(start(db), Right("started")))
         both <- engine.laidOut
+        // The log without the writers' table, which no statement of the engine leaves, and which the server refuses to
+        // leave (its code 630: the constraint of `control` names the table) unless the statement says that a table
+        // another depends on may go. The question makes nothing of it.
+        _ <- IO.blocking(ServerSuite.done(db.direct.execute(Statement("DROP TABLE incarnation SYNC", Nil, List("check_table_dependencies" -> "0"), Payload.Alone))))
+        log <- engine.laidOut
+        alone <- IO.blocking(tables)
+        _ <- IO.blocking(db.command(ControlTable.incarnation))
         // A table of the name that is not the engine's is there all the same: what it is, a start says.
         _ <- IO.blocking(remade(db, "control", otherwise(control(db), "non_replicated_deduplication_window = 100000", "non_replicated_deduplication_window = 0")))
         another <- engine.laidOut
         after <- IO.blocking(tables)
       } yield {
-        assertEquals((none, untouched, one), (false, Vector.empty[String], false), "a database without the tables, and with one of the two")
-        assertEquals((both, another, after), (true, true, Vector("control", "incarnation")))
-        // The engine sent the four questions and nothing else: no table's statement, no read of a definition, no unit.
-        assertEquals(wire.requests.map(request => new String(request.body, java.nio.charset.StandardCharsets.UTF_8).take(Asked.length)), List.fill(4)(Asked))
+        assertEquals((none, untouched), (EngineTables(control = false, incarnation = false), Vector.empty[String]), "a database without the tables")
+        assertEquals(first, EngineTables(control = false, incarnation = true), "the first of the two that a start makes")
+        assertEquals((log, alone), (EngineTables(control = true, incarnation = false), Vector("control")), "the log without the writers' table")
+        assertEquals((both, another, after), (EngineTables(control = true, incarnation = true), both, Vector("control", "incarnation")))
+        // The engine sent the five questions and nothing else: no table's statement, no read of a definition, no unit.
+        assertEquals(wire.requests.map(request => new String(request.body, java.nio.charset.StandardCharsets.UTF_8).take(Asked.length)), List.fill(5)(Asked))
       }
     })
     assertEquals(start(db), Refused)

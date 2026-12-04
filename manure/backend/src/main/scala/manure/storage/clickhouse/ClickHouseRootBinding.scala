@@ -11,26 +11,34 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,WriteView}
   *
   * What keeps each sentence of the port:
   *
-  *  - '''`observe`''' asks first whether the engine's tables are there (`engine.laidOut`, one statement, which makes
-  *    none). Without them it answers the empty state, and no table is made: an observation is valid on a store that
-  *    has no schema. With them it is one unit of the engine that only reads, whose four reads are one statement at
-  *    one state: the destination record, the binding, whether a row of `manure.artifact` exists, the receipt, each
-  *    judged in that order as PostgreSQL's adapter judges it. The reads run inside `root.run`, and so does the
-  *    empty answer.
+  *  - '''Every operation asks first''' which of the engine's two tables the database holds (`engine.laidOut`, one
+  *    statement, which makes none; [[StoreLayout.readable]]). A database that holds the log, `control`, and not
+  *    `incarnation` is a store that is partly there: it may hold a binding that no unit can read, so `observe`,
+  *    `migrate` and `initialize` each fail `store-partly-there` ([[StoreRefusal]]) and make nothing; an operator
+  *    repairs such a store. No statement of the engine leaves a database so.
+  *  - '''`observe`''' on a database without the log (neither table, or `incarnation` alone, which a first start
+  *    leaves that failed between the two) answers the empty state, and no table is made: an observation is valid on
+  *    a store that has no schema. With both tables it is one unit of the engine that only reads, whose four reads
+  *    are one statement at one state: the destination record, the binding, whether a row of `manure.artifact`
+  *    exists, the receipt, each judged in that order as PostgreSQL's adapter judges it. The reads run inside
+  *    `root.run`, and so does the empty answer.
   *  - '''`migrate`''' makes the engine's tables where they are not there (`engine.createTables`: several statements,
   *    each repeatable) and then, in one unit, writes the layout's row and the store's number in a store that has
   *    neither ([[StoreLayout]]). Made again it writes nothing and takes no slot of the log. A store of another
   *    layout is refused in that unit, which then wrote nothing ([[StoreRefusal]], `store-layout-unknown`), and so is
-  *    a store that is laid out and has no number of its own (`store-identity-invalid`): none is drawn for it. Tables
-  *    that are not the engine's are refused by the engine before the unit (`store-layout`). What a refused or failed
-  *    call had made of the tables stays, as the port allows; the store counts as laid out only by the layout's row.
+  *    a store that is laid out and has no number of its own (`store-identity-invalid`): none is drawn for it. A
+  *    call that this storage refuses has made no table and written no row, so every reader finds what it found
+  *    before: a store with such a row had both tables before the call, and a store that is partly there is refused
+  *    before anything is made. Tables that are not the engine's are refused by the engine before the unit
+  *    (`store-layout`). What a failed call had made of the tables stays, as the port allows: a table is made only
+  *    where there was no log, and so no row, before the call, and the store counts as laid out only by the
+  *    layout's row.
   *  - '''`initialize`''' is one unit of the engine that may write. It reads the layout's row and the binding by one
   *    statement, then runs `work` inside `root.run`, on the binding as the unit read it; the unit's own write
   *    answers `stored` after `adopt`. When `work` has returned the root is validated once more, and only then is
   *    the unit's block sent: a root that was replaced under its path while `work` ran writes nothing. A `work` that
-  *    throws writes nothing. On a database without the engine's tables the unit fails by the engine
-  *    (`store-unavailable`) and nothing is made; on tables that `migrate` has not laid out it is refused
-  *    `store-not-laid-out`.
+  *    throws writes nothing. On a database without the log the unit fails by the engine (`store-unavailable`) and
+  *    nothing is made; on tables that `migrate` has not laid out it is refused `store-not-laid-out`.
   *  - '''Two adoptions at once.''' Both units read no binding at one head and send their blocks for the same slot
   *    of the log: one lands, and the other fails `conflict-with-writer` and wrote nothing; started again it sees
   *    the stored binding through `stored`.
@@ -76,8 +84,8 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,WriteView}
   */
 final class ClickHouseRootBinding(engine: ClickHouseEngine,root: RootLease) extends RootBindingStore:
   def observe(): IO[RootOwnershipState] = ClickHouseRootBinding.observe(engine,Some(root))
-  def migrate(): IO[Unit] = engine.createTables(Nil) *> engine.write(StoreLayout.settle)
-  def initialize(work: RootBindingUnit => Unit): IO[Unit] = engine.write { view =>
+  def migrate(): IO[Unit] = StoreLayout.readable(engine) *> engine.createTables(Nil) *> engine.write(StoreLayout.settle)
+  def initialize(work: RootBindingUnit => Unit): IO[Unit] = StoreLayout.readable(engine) *> engine.write { view =>
     val unit = ClickHouseRootBindingUnit.open(view)
     root.run(work(unit))
     // The root as it is now that `work` has returned: before the unit's block is sent.
@@ -92,7 +100,7 @@ object ClickHouseRootBinding:
     * without one as a caller does that holds no payload root. */
   private[manure] def observe(engine: ClickHouseEngine,lease: Option[RootLease]): IO[RootOwnershipState] =
     def under(body: => RootOwnershipState): RootOwnershipState = lease.fold(body)(_.run(body))
-    engine.laidOut.flatMap {
+    StoreLayout.readable(engine).flatMap {
       case false => IO.blocking(under(Unlaid))
       case true => engine.read(view => under(observed(view)))
     }

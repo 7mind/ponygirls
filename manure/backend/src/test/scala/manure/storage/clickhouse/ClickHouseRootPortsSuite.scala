@@ -8,7 +8,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 import manure.*
 import manure.storage.{RootLeaseKind,RootReplaced}
-import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,Columns,EngineConfig,Engines,Fault,FaultProxy,Held,Row}
+import ponygirls.clickhouse.{Answer,ClickHouseEngine,ClickHouseFailure,Columns,EngineConfig,Engines,Fault,FaultProxy,Held,Payload,Row,Statement}
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -68,6 +68,16 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
     store.database.rows(s"SELECT body, deleted FROM control WHERE kind = '$kind' AND key = '$key' ORDER BY seq").map(row => Option.when(row.whole("deleted") == 0)(row.text("body")))
   private def plant(store: ClickHouseDeployment,kind: String,key: String,body: String,columns: Columns = Columns.empty): IO[Unit] =
     store.own.write(_.put(Row(kind,key,body,columns)))
+  /** The tables of the store's database, by name. */
+  private def tables(store: ClickHouseDeployment): Vector[String] =
+    store.database.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name"))
+  /** Removes `incarnation` from under the log. The server refuses that of itself (its code 630: a constraint of
+    * `control` names the table) unless the statement says that a table another depends on may go: so a store is left
+    * by a hand that insisted, or by a restore of `control` alone. */
+  private def dropWriters(store: ClickHouseDeployment): Unit =
+    store.database.direct.command(Statement("DROP TABLE incarnation SYNC",Nil,List("check_table_dependencies" -> "0"),Payload.Alone)) match
+      case Answer.Done(_) => ()
+      case other => fail(s"the table was not removed: $other")
 
   test("on a database without the engine's tables every unit of the two ports answers as its port says and none makes a table: the observation is empty, the views are migration-required, and the two units that may write fail as the store, by the engine") {
     deployed { (files,store) => ports(store,files).use { (root,commands) =>
@@ -84,6 +94,63 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
         assertEquals((snapshot,read),(required,required))
         assert(untouched,"a unit made a table")
     }}
+  }
+
+  // The first review's advisory `control-without-incarnation`, its first half: the engine makes `incarnation` before
+  // `control`, so this is what a first start leaves that failed between the two.
+  test("on a database that holds the engine's table of writers alone, which a start leaves that failed between the two tables, every unit answers as on a database without tables and none makes the log: the observation is empty, the views are migration-required, and the two units that may write fail as the store, by the engine; migrate then makes the log and lays the store out") {
+    deployed { (files,store) => ports(store,files).use { (root,commands) =>
+      val own = RootBinding.physical(files.payload)
+      for
+        // Both tables as an engine makes them, and the log removed: `incarnation` is the engine's own.
+        _ <- ClickHouseLeg.engine(store.database).use(_.createTables(Nil)) *> IO.blocking(store.database.command("DROP TABLE control SYNC"))
+        observed <- root.observe()
+        adopting <- failed(root.initialize(_ => fail("the work of a unit ran on a database without the log")))
+        snapshot <- failed(commands.snapshot(identity))
+        read <- failed(commands.read(identity))
+        exclusive <- failed(commands.exclusive(_ => fail("the work of a unit ran on a database without the log")))
+        untouched <- IO.blocking(tables(store))
+        _ <- root.migrate()
+        made <- IO.blocking((tables(store),versions(store,"manure.layout","version"),units(store)))
+        _ <- root.initialize(_.adopt(own))
+        bound <- (root.observe(),commands.snapshot(_.binding)).tupled
+      yield
+        assertEquals(observed,empty)
+        assertEquals((adopting,exclusive),(unavailable,unavailable))
+        assertEquals((snapshot,read),(required,required))
+        assertEquals(untouched,Vector("incarnation"),"a unit made a table")
+        assertEquals(made,(Vector("control","incarnation"),Vector(Option("1")),1L))
+        assertEquals(bound,(empty.copy(binding=Some(own)),own: RootBinding))
+    }}
+  }
+
+  // The first review's finding `refused-partial-migration-changes-observation`, with the other half of the advisory
+  // `control-without-incarnation`: every `laidOut` that was no stood for a database without tables, so a log without
+  // `incarnation` was observed empty, and a `migrate` that was then refused had completed the tables on its way, after
+  // which the same observation found the binding.
+  test("a database that holds the engine's log and not its table of writers is a store that is partly there: the observation, migrate, the unit of the binding and every unit of the root commands each fail as the store itself, store-partly-there, the same before a refused migrate and after it, and nothing is made or written; whether the log holds a store of this layout with its binding, or a binding under the row of another layout") {
+    List(false,true).foreach { foreign => deployed { (files,store) => ports(store,files).use { (root,commands) =>
+      val partly = StoreRefusal(Reason.PartlyThere)
+      val own = RootBinding.physical(files.payload)
+      def rows: Long = store.database.rows("SELECT count() AS rows FROM control").head.whole("rows")
+      def all: IO[List[Throwable]] = List(root.observe(),store.observe,root.initialize(_ => fail("the work of a unit ran on a store that is partly there")),
+        commands.snapshot(identity),commands.read(identity),commands.exclusive(_ => fail("the work of a unit ran on a store that is partly there"))).traverse(failed)
+      for
+        _ <- if foreign then store.own.createTables(Nil) *> plant(store,"manure.layout","version","2") *> plant(store,"manure.root","binding",hex(own.bytes))
+          else bound(store,files).void
+        whole <- store.observe
+        _ <- IO.blocking(dropWriters(store))
+        before <- IO.blocking((tables(store),rows))
+        first <- all
+        migrating <- failed(root.migrate())
+        second <- all
+        after <- IO.blocking((tables(store),rows))
+      yield
+        assertEquals(whole,empty.copy(binding=Some(own)),"the store that the log holds")
+        assertEquals((first,migrating,second),(List.fill(6)(partly),partly,List.fill(6)(partly)),s"under the row of another layout: $foreign")
+        assertEquals((before._1,after),(Vector("control"),before),"no table was made and no row written")
+        assertEquals((partly.getMessage,partly.code),("store-partly-there","store-partly-there"))
+    }}}
   }
 
   test("a migrate that fails by the store after it made the tables leaves a store that counts as not laid out: an observation finds nothing, the views are migration-required, the unit of the binding and an exclusive unit are refused store-not-laid-out with nothing written, and the next migrate lays the store out") {
@@ -682,5 +749,6 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
 
   test("every reason of the storage's own refusal has its code, which is its whole message") {
     assertEquals(Reason.values.toList.map(reason => reason -> StoreRefusal(reason).getMessage),List(Reason.NotLaidOut -> "store-not-laid-out",Reason.OtherLayout -> "store-layout-unknown",
-      Reason.ReceiptExists -> "receipt-exists",Reason.ReceiptTooLarge -> "receipt-too-large",Reason.ReceiptAbsent -> "receipt-absent",Reason.IdentityInvalid -> "store-identity-invalid"))
+      Reason.ReceiptExists -> "receipt-exists",Reason.ReceiptTooLarge -> "receipt-too-large",Reason.ReceiptAbsent -> "receipt-absent",Reason.IdentityInvalid -> "store-identity-invalid",
+      Reason.PartlyThere -> "store-partly-there"))
   }
