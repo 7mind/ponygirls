@@ -710,7 +710,7 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
     }
     assertEquals((answered,auth.groups(a).groups.map(_.name)),(("the refusal of the step around",true,false,false),List("before the steps")))
   }}
-  test("in memory a failure by which a step ended unnamed is remembered until a step around that step takes it as its named refusal, and ends the unit otherwise, though the work catches it and returns: a step that the refusal of another step begins; a step inside a step whose failure the step around catches and returns from; one whose failure the step around catches and ends by another failure, which it names; one whose failure a later step beside it ends by and names; of each the unit's call raises that failure, a use of the unit's view afterwards is refused, and the group made before the steps does not exist") { memory { s =>
+  test("in memory a failure by which a step ended unnamed is remembered until a step around that step takes it as its named refusal, and ends the unit otherwise, though the work catches it and returns: a step that the refusal of another step begins; a step inside a step whose failure the step around catches and returns from; one whose failure the step around catches and ends by another failure, which it names; one whose failure a later step beside it ends by and names; the second of two failures of which the step around names the first; a failure that the step around its step did not take and a step further out names; a failure whose refusal fails when it is asked; of each the unit's call raises that failure, a use of the unit's view afterwards is refused, and the group made before the steps does not exist; a failure that passes two steps unnamed and is named by the third around them is taken there, and the unit goes on") { memory { s =>
     val auth=s.auth(s.config)
     val a=session(auth,"a")._2
     def state()=(s.epochs.security(),s.epochs.indexing(),s.receipts("a"),auth.groups(a))
@@ -766,6 +766,52 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
       } { case _: Refused => () }
     }
     assertEquals((renamed,beside),(None,None),"each step around returned, and the work caught nothing")
+    // Two steps inside a step end by two failures. The step around catches both, ends by the first and names it:
+    // nothing took the second.
+    val (fifth,named)=(new Abandoned,new Abandoned)
+    val second2=ended(fifth) { unit =>
+      unit.attempt[Any] {
+        try unit.attempt[Any] { unit.created(UUID.randomUUID(),"in the first step inside"); throw named } { case _: Refused => () } catch { case _: Abandoned => () }
+        try unit.attempt[Any] { unit.created(UUID.randomUUID(),"in the second step inside"); throw fifth } { case _: Refused => () } catch { case _: Abandoned => () }
+        throw named
+      } { case _: Abandoned => "the step around named the first failure" }
+    }
+    // The other order, over three steps: the innermost ends by a failure that the step around it catches; that step
+    // ends by another, which the outermost catches; the outermost ends by the innermost's failure and names it.
+    // The step directly around the innermost did not take that failure, and a step further out cannot.
+    val (sixth,between)=(new Abandoned,new Abandoned)
+    val further=ended(sixth) { unit =>
+      unit.attempt[Any] {
+        try unit.attempt[Any] {
+          try unit.attempt[Any] { unit.created(UUID.randomUUID(),"in the innermost step"); throw sixth } { case _: Refused => () } catch { case _: Abandoned => () }
+          throw between
+        } { case _: Refused => () } catch { case _: Abandoned => throw sixth }
+      } { case _: Abandoned => "the outermost step named the innermost's failure" }
+    }
+    assertEquals((second2,further),(None,None),"each step around answered its refusal, and the work caught nothing")
+    // A refusal that fails when it is asked whether it takes the failure has not taken it: the work catches what
+    // the refusal threw.
+    val (seventh,asking)=(new Abandoned,new Abandoned)
+    def asked(failure: Throwable): Boolean = throw asking
+    val guarded=ended(seventh) { unit =>
+      unit.attempt[Any] { unit.created(UUID.randomUUID(),"in the step whose refusal fails"); throw seventh } { case failure: Abandoned if asked(failure) => "the refusal took the failure" }
+    }
+    assert(guarded.exists(_ eq asking),"the work caught what the refusal threw when it was asked")
+    // A failure that two steps, one inside the other, did not name passes to the third around them, which names
+    // it: the three steps are undone, and the unit goes on and is kept.
+    val (kept,passing)=(UUID.randomUUID(),new Refused)
+    val answered=s.mutations.mutate("a") { unit =>
+      unit.created(kept,"before the three steps")
+      val answer=unit.attempt[String] {
+        unit.created(UUID.randomUUID(),"in the outermost step")
+        unit.attempt[String] {
+          unit.created(UUID.randomUUID(),"in the step between")
+          unit.attempt[String] { unit.created(UUID.randomUUID(),"in the innermost step"); throw passing } { case _: Abandoned => "the refusal of the innermost step" }
+        } { case _: Abandoned => "the refusal of the step between" }
+      } { case _: Refused => "the refusal of the outermost step" }
+      (answer,unit.owns(kept),unit.memberships("a"))
+    }
+    assertEquals((answered,auth.groups(a).groups.map(group => (group.id,group.name))),(("the refusal of the outermost step",true,1),List((kept,"before the three steps"))))
   }}
   test("in memory the profile switch is refused by name, its plan and its apply, and leaves nothing: no receipt under the request's id, which stays free") { memory { s =>
     val auth=s.auth(s.config)
