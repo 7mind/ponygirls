@@ -6,7 +6,8 @@ import chronicle.api.Scope
 /** The run authority of the in-memory archive ([[RunAuthorization]]), for a process whose `Auth` is `auth`: an `Auth`
   * over the archive's account units ([[MemoryAccountUnits]]), whose re-check is a unit of those units that only
   * reads (Auth.currentBrowser). `lock` is the archive's one lock, under which every unit and every hook of the
-  * archive runs; `epochs` are the archive's epochs.
+  * archive runs; `epochs` are the archive's epochs, or a view of them through which a case observes the reading
+  * (MemoryStore.authorization).
   *
   * How the port's guarantees are kept here. A capture takes the archive's lock, makes the re-check, reads the
   * security epoch once the re-check's unit has ended, and gives the lock back only then: nothing of another thread,

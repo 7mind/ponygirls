@@ -401,6 +401,9 @@ final class MemoryStore(val config: Config) extends ContractStore {
   /** The run authority of a process on this store ([[MemoryRunAuthorization]]): `auth` is that process's `Auth`
     * over this store ([[auth]]). This store's alone: PostgreSQL's is production's (PostgresRunAuthorization). */
   def authorization(auth: Auth): RunAuthorization = new MemoryRunAuthorization(value,auth,value)
+  /** [[authorization]], with the security epoch read through `epochs`: a view of this store's epochs ([[epochs]])
+    * through which a case observes the reading. */
+  def authorization(auth: Auth,epochs: AccessEpochs): RunAuthorization = new MemoryRunAuthorization(value,auth,epochs)
   /** The directory of a unit as `auth` reads it. */
   private def directory(auth: Auth,unit: AccountUnit): Vector[ponygirls.auth.AccountUser] = unit.accounts.directory(auth.accounts.map(_.settings),auth.declared)
   def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult = value.accounts.write { unit =>
