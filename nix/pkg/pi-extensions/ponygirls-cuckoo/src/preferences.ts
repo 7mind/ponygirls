@@ -187,24 +187,43 @@ function resolve<T>(fallback: T, global: T | undefined, project: T | undefined, 
   return { value: fallback, source: 'default' };
 }
 
+type Outcome = { readonly failed: false; readonly value: PreferenceOverrides } | { readonly failed: true; readonly error: unknown };
+
 /**
- * The preference records of a session's journal, in its order: read once, then kept current from what was appended.
- * `sessionPreferences` over them returns or throws what it does over the whole journal. The records span branches,
- * so the journal is followed, not the branch; each change of the leaf costs one copy of the journal and no scan of it.
+ * The session's preferences, kept current from what the journal gained: `read` returns or throws what
+ * `sessionPreferences` over the whole journal does, at every read.
+ *
+ * The fold reads its records newest first and fails at one it cannot read, so it cannot be continued with later
+ * entries; it is run again over the records it does not pass over, and only when the journal gained one of them.
+ * A custom entry without a type is such a record: the fold fails there, for as long as the entry is in the journal.
+ * The preferences span branches, so the journal is followed, not the branch: each entry appended anywhere costs one
+ * copy of the journal, and a journal that did not grow costs neither a copy nor a read of a record.
  */
-export class PreferenceRecords {
+export class SessionPreferenceReader {
   private tail = new JournalTail();
   private records: readonly SessionEntry[] = [];
+  private outcome: Outcome | null = null;
 
-  read(source: JournalSource): readonly SessionEntry[] {
+  read(source: JournalSource): PreferenceOverrides {
     const { restarted, entries } = this.tail.advance(source);
-    const added = entries.filter(preferenceRecord);
-    if (restarted) this.records = added;
-    else if (added.length > 0) this.records = [...this.records, ...added];
-    return this.records;
+    const added = entries.filter(entry => entry.type === 'custom' && (typeof entry.customType !== 'string' || preferenceRecord(entry)));
+    if (restarted) { this.records = added; this.outcome = null; }
+    else if (added.length > 0) { this.records = [...this.records, ...added]; this.outcome = null; }
+    if (this.outcome === null) {
+      try { this.outcome = { failed: false, value: frozenOverrides(sessionPreferences(this.records, source.getSessionId())) }; }
+      catch (error) { this.outcome = { failed: true, error }; }
+    }
+    if (this.outcome.failed) throw this.outcome.error;
+    return this.outcome.value;
   }
 
-  forget(): void { this.tail = new JournalTail(); this.records = []; }
+  forget(): void { this.tail = new JournalTail(); this.records = []; this.outcome = null; }
+}
+/** The value is handed out at every read until the journal gains a preference record: nothing may change it. */
+function frozenOverrides(value: PreferenceOverrides): PreferenceOverrides {
+  if (value.policy !== undefined) Object.freeze(value.policy);
+  if (value.features !== undefined) Object.freeze(value.features);
+  return Object.freeze(value);
 }
 
 export function resolvePreferences(layers: PreferenceLayers): EffectivePreferences {
@@ -237,13 +256,13 @@ export class CuckooPreferences {
   constructor(pi: Pick<ExtensionAPI, 'appendEntry'>, global: PreferenceStore, projectStore: (path: string) => PreferenceStore) {
     this.pi = pi; this.global = global; this.projectStore = projectStore;
   }
-  read(ctx: PreferenceContext): PreferenceSnapshot { return this.readFrom(ctx, () => ctx.sessionManager.getEntries()); }
-  /** As `read`, for a caller that keeps the journal's preference records: `entries` gives at least those, in journal order. */
-  readFrom(ctx: PreferenceContext, entries: () => readonly SessionEntry[]): PreferenceSnapshot {
+  read(ctx: PreferenceContext): PreferenceSnapshot { return this.readWith(ctx, () => sessionPreferences(ctx.sessionManager.getEntries(), ctx.sessionManager.getSessionId())); }
+  /** As `read`, for a caller that keeps the session's preferences between reads: `session` gives them, or throws why they cannot be read. */
+  readWith(ctx: PreferenceContext, session: () => PreferenceOverrides): PreferenceSnapshot {
     const path = join(ctx.cwd, CONFIG_DIR_NAME, 'cuckoo.json');
     const projectTrusted = ctx.isProjectTrusted();
     const layers = { global: this.global.read(), project: projectTrusted ? this.projectStore(path).read() : {},
-      session: sessionPreferences(entries(), ctx.sessionManager.getSessionId()) };
+      session: session() };
     return { ...layers, effective: resolvePreferences(layers), projectTrusted,
       paths: { global: this.global.path, project: path, session: ctx.sessionManager.getSessionId() } };
   }

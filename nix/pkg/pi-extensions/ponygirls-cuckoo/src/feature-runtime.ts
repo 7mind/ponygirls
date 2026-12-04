@@ -1,7 +1,8 @@
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { TSchema } from 'typebox';
 import { featureActivation, type FeatureId } from './features.ts';
-import { CuckooPreferences, PreferenceRecords, type EffectivePreferences } from './preferences.ts';
+import { journalOf } from '@ponygirls/pi-settings';
+import { CuckooPreferences, SessionPreferenceReader, type EffectivePreferences } from './preferences.ts';
 import { createBuiltinCheckerRegistry } from './memory-checks.ts';
 import { createMemoryTool, type MemoryToolInput } from './memory-tools.ts';
 import { MemoryScopeEpoch, nativeMemoryRuntime } from './memory-runtime.ts';
@@ -21,9 +22,9 @@ export class CuckooFeatures {
   private ownerSession: string | null = null;
   private alive = false;
   private abort = new AbortController();
-  /** What this binding derived from the session's branch; dropped with the binding, like the journal's preference records. */
+  /** What this binding derived from the session's branch; dropped with the binding, like the session's preferences read from its journal. */
   readonly branch = new CuckooBranch();
-  private readonly preferenceRecords = new PreferenceRecords();
+  private readonly sessionPreferences = new SessionPreferenceReader();
 
   constructor(pi: ExtensionAPI, preferences: CuckooPreferences, nonce: string) {
     this.pi = pi; this.preferences = preferences; this.epoch = new MemoryScopeEpoch(nonce);
@@ -60,10 +61,9 @@ export class CuckooFeatures {
     this.abort = new AbortController();
   }
 
-  /** A journal read again, or a leaf that tree navigation moved, is read from its start. */
   private forgetJournal(): void {
     this.branch.forget();
-    this.preferenceRecords.forget();
+    this.sessionPreferences.forget();
   }
 
   start(ctx: ExtensionContext): void {
@@ -77,7 +77,6 @@ export class CuckooFeatures {
   }
 
   navigate(ctx: ExtensionContext): void {
-    this.forgetJournal();
     this.requireOwner(ctx);
     this.ownerEpoch.advance();
     this.invalidate();
@@ -109,7 +108,7 @@ export class CuckooFeatures {
   refresh(ctx: ExtensionContext): EffectivePreferences {
     this.requireOwner(ctx);
     let settings: EffectivePreferences;
-    try { settings = this.preferences.readFrom(ctx, () => this.preferenceRecords.read(ctx.sessionManager)).effective; }
+    try { settings = this.preferences.readWith(ctx, () => this.sessionPreferences.read(journalOf(ctx.sessionManager))).effective; }
     catch (error) { this.invalidate(); this.configurationIdentity = null; this.select(new Set()); throw error; }
     const identity = JSON.stringify([settings.enabled, settings.features]);
     if (this.configurationIdentity !== null && identity !== this.configurationIdentity) this.invalidate();

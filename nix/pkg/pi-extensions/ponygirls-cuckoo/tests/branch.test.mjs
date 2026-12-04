@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { journalOf } from '@ponygirls/pi-settings';
 import { CuckooBranch } from '../src/branch.ts';
 import { COMMENT_TYPE, COMMENTS_TYPE, commentDelivery, savedComments, undeliveredComments } from '../src/comments.ts';
 import { EDIT_TYPE, currentSet, editRecord, knownIds, nextNumbers } from '../src/current.ts';
-import { ENABLED_TYPE, FEATURE_TYPE_PREFIX, POLICY_TYPE, PREFERENCES_TYPE, PreferenceRecords, sessionPreferences } from '../src/preferences.ts';
+import { ENABLED_TYPE, FEATURE_TYPE_PREFIX, POLICY_TYPE, PREFERENCES_TYPE, SessionPreferenceReader, sessionPreferences } from '../src/preferences.ts';
 import { QUESTIONS_TYPE, SessionQuestionStore } from '../src/questions.ts';
 import { REPORT_TYPE, capturedCheckpoint, checkpoint, checkpointRequestIds, checkpoints, closedCheckpoints } from '../src/report.ts';
 import { INQUIRY_TYPE, RESUME_TYPE, STATE_TYPE, stateOnBranch } from '../src/state.ts';
@@ -40,10 +41,10 @@ const DERIVED = {
   },
   preferences: {
     fold: manager => sessionPreferences(manager.getEntries(), manager.getSessionId()),
-    kept: (readers, manager) => sessionPreferences(readers.preferences.read(manager), manager.getSessionId()),
+    kept: (readers, manager) => readers.preferences.read(journalOf(manager)),
   },
 };
-const newReaders = () => ({ branch: new CuckooBranch(), preferences: new PreferenceRecords() });
+const newReaders = () => ({ branch: new CuckooBranch(), preferences: new SessionPreferenceReader() });
 /** Compare every derived value; returns the names of the ones whose fold throws, for tests that expect a failure. */
 function compare(readers, manager, step) {
   const thrown = [];
@@ -114,7 +115,7 @@ test('a journal that grows entry by entry derives at every step what the folds d
   assert.equal(readers.branch.checkpoints(manager).length, 4);
   assert.deepEqual(readers.branch.currentSet(manager).objectives.map(item => [item.id, item.status]), [['AO1', 'active'], ['AO2', 'complete']]);
   assert.deepEqual(readers.branch.undeliveredComments(manager).map(item => item.commentId), ['c-3']);
-  assert.deepEqual(sessionPreferences(readers.preferences.read(manager), id), { enabled: false, policy: { kind: 'tokens', value: 5000 }, features: { evidence: true } });
+  assert.deepEqual(readers.preferences.read(journalOf(manager)), { enabled: false, policy: { kind: 'tokens', value: 5000 }, features: { evidence: true } });
   // Where the record's entries were created and last stated: the place on the whole branch and the count of its saved reports.
   const [rule] = readers.branch.currentSet(manager).rules;
   assert.deepEqual([rule.created.checkpoint, rule.created.position, rule.stated.checkpoint, rule.stated.position], [1, 7, 3, 17]);
@@ -159,6 +160,23 @@ test('a branch left by navigation gives nothing to the branch navigated to, back
   assert.deepEqual(compare(readers, manager, 'a second root'), []);
 });
 
+// Regression: the preferences were taken for unchanged while the leaf was the one of the previous read.
+test('a session preference on a branch the leaf came back from stays in force: preferences span branches', () => {
+  const manager = SessionManager.inMemory(); const readers = newReaders(); const id = manager.getSessionId();
+  manager.appendMessage(user('Start'));
+  const read = manager.appendCustomEntry(STATE_TYPE, state());
+  assert.deepEqual(compare(readers, manager, 'the leaf that is read'), []);
+  preference(manager, id, [{ field: 'enabled', value: false }]);
+  manager.branch(read);
+  assert.equal(manager.getLeafId(), read);
+  assert.deepEqual(compare(readers, manager, 'the same leaf after a preference was appended and left behind'), []);
+  assert.deepEqual(readers.preferences.read(journalOf(manager)), { enabled: false });
+  manager.appendCustomEntry(`${FEATURE_TYPE_PREFIX}evidence`, { version: 1, sessionId: id, enabled: true });
+  manager.resetLeaf();
+  assert.deepEqual(compare(readers, manager, 'the leaf before every entry'), []);
+  assert.deepEqual(readers.preferences.read(journalOf(manager)), { enabled: false, features: { evidence: true } });
+});
+
 test('records of another session in the journal configure and state nothing', () => {
   const manager = SessionManager.inMemory(); const readers = newReaders(); const id = manager.getSessionId();
   questions(manager, id, 'Asked here?');
@@ -185,6 +203,7 @@ const MALFORMED = [
   { name: 'standing questions without a session', append: manager => manager.appendCustomEntry(QUESTIONS_TYPE, { version: 1 }), throws: ['questions'] },
   { name: 'standing questions that are not questions', append: manager => manager.appendCustomEntry(QUESTIONS_TYPE, { version: 1, sessionId: manager.getSessionId(), questions: 'none', enabled: {} }), throws: ['questions'] },
   { name: 'a preference without a session', append: manager => manager.appendCustomEntry(PREFERENCES_TYPE, { version: 1 }), throws: ['preferences'] },
+  { name: 'a custom entry without a type', append: manager => manager.appendCustomEntry(undefined, {}), throws: ['preferences'] },
 ];
 for (const malformed of MALFORMED) test(`a malformed record (${malformed.name}) throws what the fold throws, for as long as it is on the branch`, () => {
   const manager = SessionManager.inMemory(); const readers = newReaders();
@@ -195,8 +214,10 @@ for (const malformed of MALFORMED) test(`a malformed record (${malformed.name}) 
   assert.deepEqual(compare(readers, manager, 'the sound branch'), []);
   malformed.append(manager);
   assert.deepEqual(compare(readers, manager, 'the malformed record'), malformed.throws);
-  const first = outcome(() => DERIVED[malformed.throws[0]].kept(readers, manager));
-  assert.deepEqual(outcome(() => DERIVED[malformed.throws[0]].kept(readers, manager)), first, 'the same leaf throws the same again');
+  assert.deepEqual(compare(readers, manager, 'a second read with nothing appended'), malformed.throws);
+  manager.appendMessage(assistant('An unrelated entry'));
+  assert.deepEqual(compare(readers, manager, 'a read after an unrelated append'), malformed.throws);
+  assert.deepEqual(compare(readers, manager, 'and once more'), malformed.throws);
   // Sound records of other kinds after it do not repair the branch.
   manager.appendMessage(assistant('More'));
   manager.appendCustomEntry(EDIT_TYPE, editRecord({ action: 'add_rule', id: 'AR7', rule: 'Later rule', source: 'assistant', scope: 'Here' }));
@@ -214,6 +235,27 @@ for (const malformed of MALFORMED) test(`a malformed record (${malformed.name}) 
   manager.appendCustomEntry(STATE_TYPE, state());
   questions(manager, manager.getSessionId(), 'Asked after the malformed record?');
   assert.deepEqual(compare(readers, manager, 'a newer state and newer questions'), malformed.throws.filter(name => name !== 'state' && name !== 'questions'));
+});
+
+// Regression: the reader passed the batch that held the unreadable entry, threw once and then read the journal as if
+// the batch, the valid record in it included, had never been there.
+test('a session preference followed by a custom entry without a type: the preferences stay unreadable, as over the whole journal', () => {
+  const manager = SessionManager.inMemory(); const readers = newReaders(); const id = manager.getSessionId();
+  manager.appendMessage(user('Start'));
+  assert.deepEqual(readers.preferences.read(journalOf(manager)), {});
+  // Both are in one batch of new entries.
+  preference(manager, id, [{ field: 'enabled', value: false }]);
+  manager.appendCustomEntry(undefined, {});
+  const failure = outcome(() => sessionPreferences(manager.getEntries(), id));
+  assert.ok('thrown' in failure);
+  for (const step of ['the first read', 'a second read with nothing appended']) assert.deepEqual(outcome(() => readers.preferences.read(journalOf(manager))), failure, step);
+  manager.appendMessage(assistant('An ordinary entry'));
+  assert.deepEqual(outcome(() => readers.preferences.read(journalOf(manager))), failure, 'after an ordinary append');
+  assert.deepEqual(compare(readers, manager, 'after an ordinary append'), ['preferences']);
+  preference(manager, id, [{ field: 'enabled', value: true }]);
+  assert.deepEqual(compare(readers, manager, 'after a newer preference of the same setting'), ['preferences']);
+  // A reader that first reads the journal as it stands fails the same way.
+  assert.deepEqual(outcome(() => new SessionPreferenceReader().read(journalOf(manager))), failure);
 });
 
 test('another session read through the same session manager starts from nothing', () => {
@@ -324,7 +366,7 @@ function sequence(seed) {
 for (const seed of [1, 2, 3, 4, 5, 6]) test(`a generated journal (seed ${seed}) derives at every read what the folds derive`, () => {
   const random = sequence(seed); const pick = items => items[Math.floor(random() * items.length)];
   const manager = SessionManager.inMemory(); const readers = newReaders();
-  let serial = 0; let compared = 0; const seenThrown = new Set(); let navigations = 0;
+  let serial = 0; let compared = 0; const seenThrown = new Set(); let navigations = 0; let preferencesRead = 0;
   /** An append the folds over the branch as it stands may refuse to prepare: then the journal gets a plain message instead. */
   const prepared = append => { try { append(); } catch { manager.appendMessage(assistant('Could not be prepared')); } };
   const sound = [
@@ -357,8 +399,8 @@ for (const seed of [1, 2, 3, 4, 5, 6]) test(`a generated journal (seed ${seed}) 
     () => { const branch = manager.getBranch(); if (branch.length > 0) manager.appendCompaction(`Summary ${++serial}`, pick(branch).id, 1000); },
     () => { const branch = manager.getBranch(); if (branch.length > 0) manager.appendLabelChange(pick(branch).id, `label ${++serial}`); },
   ];
-  /** Navigation in pi emits session_tree, at which the extension drops the journal's preference records; the branch reader is told nothing. */
-  const navigated = move => { move(); navigations++; readers.preferences.forget(); };
+  /** The readers are told nothing of a navigation. */
+  const navigated = move => { move(); navigations++; };
   const navigation = [
     () => { const entries = manager.getEntries(); if (entries.length > 0) navigated(() => manager.branch(pick(entries).id)); },
     () => { const branch = manager.getBranch(); if (branch.length > 0) navigated(() => manager.branch(pick(branch).id)); },
@@ -372,11 +414,18 @@ for (const seed of [1, 2, 3, 4, 5, 6]) test(`a generated journal (seed ${seed}) 
   for (let step = 0; step < 700; step++) {
     const kind = random();
     if (kind < 0.80) pick(sound)();
-    else if (kind < 0.86) pick(MALFORMED).append(manager);
+    // A record that fails the preferences fails them on every branch until the session is replaced: it is appended rarely, so that most reads compare values.
+    else if (kind < 0.855) pick(MALFORMED.filter(item => !item.throws.includes('preferences'))).append(manager);
+    else if (kind < 0.86) pick(MALFORMED.filter(item => item.throws.includes('preferences'))).append(manager);
     else if (kind < 0.985) pick(navigation)();
     else pick(replacement)();
-    if (random() < 0.6) { for (const name of compare(readers, manager, `step ${step}`)) seenThrown.add(name); compared++; }
+    if (random() < 0.6) {
+      const thrown = compare(readers, manager, `step ${step}`);
+      for (const name of thrown) seenThrown.add(name);
+      compared++;
+      if (!thrown.includes('preferences') && Object.keys(DERIVED.preferences.fold(manager)).length > 0) preferencesRead++;
+    }
   }
-  // The walk reached what it is meant to cover: many reads, navigation, and failures of the folds.
-  assert.ok(compared > 300 && navigations > 40 && seenThrown.size >= 4, `reads ${compared}, navigations ${navigations}, failing folds ${[...seenThrown].join(' ')}`);
+  // The walk reached what it is meant to cover: many reads, navigation, failures of the folds, and preferences that hold values.
+  assert.ok(compared > 300 && navigations > 40 && seenThrown.size >= 4 && preferencesRead > 50, `reads ${compared}, navigations ${navigations}, failing folds ${[...seenThrown].join(' ')}, reads of preferences with values ${preferencesRead}`);
 });
