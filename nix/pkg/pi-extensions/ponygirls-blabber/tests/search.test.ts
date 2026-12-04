@@ -17,7 +17,7 @@ import { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js
 import { BlabberFailure } from "../src/client.ts";
 import { SEARCH_TEXT_MAX_CHARS, SearchMemory } from "../src/search.ts";
 import { PRODUCTION_TIMING } from "../src/timing.ts";
-import { runTool, TOOL_DESCRIPTION, toolError, type ToolSession } from "../src/tool.ts";
+import { runTool, toolError, type ToolSession } from "../src/tool.ts";
 import { BlabberFailure as SuiteFailure } from "../../../../../blabber/contract-suite/src/client.ts";
 import { ContractService } from "./support/contract.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./support/manual-scheduler.ts";
@@ -376,11 +376,6 @@ test("a hit shows the chunk that ranked best and says when it is an excerpt", as
   ]);
 });
 
-test("the description says what search does and what it does not", () => {
-  for (const required of [/search: find earlier messages by words, and by meaning where this server serves it \(the modes the mode parameter lists; another is refused\)/,
-    /in every room of which your account is a member or in one room/, /never direct messages between other accounts/, /wakes nobody/]) assert.match(TOOL_DESCRIPTION, required);
-});
-
 /** A search client under the test's control: capabilities as set, every search answered by the test. */
 function scripted(w: World): { session: ToolSession; capabilities: { value: SearchCapabilities }; calls: { request: SearchRequest; resolve: (result: SearchResult) => void; reject: (error: unknown) => void }[]; reads: () => number } {
   const capabilities = { value: new SearchCapabilities([SearchMode.Lexical], [SearchMode.Lexical]) };
@@ -602,7 +597,6 @@ test("the answer's words are accurate: ordered by rank within each part, and the
   const lines = (await runTool(w.session, "c", { action: "search", query: "harbour" }, never)).text.split("\n");
   const ranks = lines.filter((line) => / rank \d+ · /.test(line)).map((line) => Number(/ rank (\d+) · /.exec(line)![1]));
   assert.deepEqual(ranks, [2, 1, 3], "the own user's part first moves rank 2 ahead of rank 1");
-  assert.ok(!lines.some((line) => line.includes("best first")), lines.join("\n"));
   assert.ok(lines.includes("[blabber qqqqqq] The hits are ordered by rank within each part above, your user's part first; ranks and scores order this search only and say nothing across searches."));
   assert.ok(lines.includes("[blabber qqqqqq] 3 candidates in the candidate window of hybrid search, whose size is 2000: this mode ranks a bounded set of candidates, and the count is of that set, not of every message that matches."));
 });

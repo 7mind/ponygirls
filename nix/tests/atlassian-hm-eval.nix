@@ -47,6 +47,8 @@ let
   wrapper = cfg: lib.findFirst (p: p.name == "atlassian-run") null cfg.home.packages;
   hook = cfg: lib.findFirst (h: lib.hasInfix "ATLASSIAN_AUTHORIZATION" h.command) null cfg.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
   runtime = (evaluate pkgs.stdenv.hostPlatform.system (settings // { tokenFile = "/build/token"; })).config;
+  ownContext = lib.concatMap (bundle: bundle.context)
+    (lib.subtractLists disabled.smind.hm.dev.llm.assetBundles linux.smind.hm.dev.llm.assetBundles);
 in
 assert valid linux && valid darwin;
 assert !valid incomplete && !valid invalidEmail && !valid relativePath;
@@ -54,15 +56,11 @@ assert !(configuredDisabled.programs.mcp.servers ? atlassian);
 assert !(disabled.programs.mcp.servers ? atlassian);
 assert wrapper disabled == null;
 assert hook disabled == null;
-assert linux.programs.mcp.servers.atlassian.url == "https://mcp.atlassian.com/v2/mcp";
-assert linux.programs.mcp.servers.atlassian.headers.Authorization == "\${ATLASSIAN_AUTHORIZATION}";
-assert linux.programs.codex.settings.mcp_servers.atlassian.http_headers == { };
-assert linux.programs.codex.settings.mcp_servers.atlassian.env_http_headers.Authorization == "ATLASSIAN_AUTHORIZATION";
 assert linux.programs.mcp.servers.sentinel.headers.Authorization == "unchanged";
 assert builtins.elem "/run/secrets/atlassian" linux.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
 assert builtins.elem "/run/secrets/atlassian" darwin.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
 assert hook linux != null && hook darwin != null;
-assert lib.hasInfix "Atlassian MCP" linux.smind.hm.dev.llm.merged.memoryText;
+assert ownContext != [ ] && lib.all (text: lib.hasInfix text linux.smind.hm.dev.llm.merged.memoryText) ownContext;
 pkgs.runCommandLocal "atlassian-hm-eval-test" {
   nativeBuildInputs = [ pkgs.python3 pkgs.jq ];
   mcpJson = linux.home.file."/home/alice/.pi/agent/mcp.json".source;

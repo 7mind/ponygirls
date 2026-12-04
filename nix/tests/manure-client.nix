@@ -21,15 +21,12 @@
 # controller input, never a host/delivered path.
 { pkgs, manurePackage }:
 let
-  lib = pkgs.lib;
   python = pkgs.python3.withPackages (p: [ p.mcp ]);
-  jq = pkgs.jq;
   driver = pkgs.writeText "manure-client-check.py" ''
     import base64, hashlib, json, os, secrets, socket, subprocess, sys
     import tempfile, time, urllib.request
     from pathlib import Path
 
-    passed = []
     pkg = sys.argv[1]
     site = sys.argv[2]
     sys.path.insert(0, site)
@@ -94,12 +91,10 @@ let
         else:
             raise SystemExit("server never became healthy")
 
-        passed.append("native-current-version-readiness-on-isolated-role")
         # Immutable package assets, not repository-cwd fallback. Both shells
         # are exercised through the installed native server/current client.
         with urllib.request.urlopen(base + "/", timeout=5) as dashboard:
             assert dashboard.status == 200 and b"<html" in dashboard.read().lower()
-        passed.append("installed-dashboard-assets-no-repository-fallback")
         from manure.client import ManureClient
         management = ManureClient(base, token_file=token_file)
         empty = management.init_upload("installed-shell-probe", "dir", "external", [])
@@ -109,7 +104,6 @@ let
         unlock = urllib.request.Request(base + "/__manure/password", headers={"Host": aid + ".artifacts.localhost:" + str(port)})
         with urllib.request.urlopen(unlock, timeout=5) as shell:
             assert shell.status == 200 and b"unlock-form" in shell.read()
-        passed.append("installed-external-unlock-assets-current-init-publish")
         management.delete(aid)
         print("manure-client: installed dashboard + unlock assets through native server OK")
 
@@ -154,10 +148,8 @@ let
                      "get_manifest", "upload_artifact", "fetch_artifact",
                      "delete_artifact", "rotate_external_password"):
             assert want in names, names
-        passed.append("manual-mcp-initialize-and-tool-surface-stdout-purity")
         text = by_id[3]["result"]["content"][0]["text"]
         assert json.loads(text)["user_id"] == "check", text
-        passed.append("manual-mcp-current-native-whoami-roundtrip")
         print("manure-client: manual MCP exchange OK (9 tools, whoami)")
 
         # Phase 2 — official SDK interop.
@@ -177,7 +169,6 @@ let
 
         sdk_names = asyncio.run(sdk_exchange())
         assert "whoami" in sdk_names and "search" in sdk_names and len(sdk_names) == 9, sdk_names
-        passed.append("official-python-sdk-stdio-initialize-list-tools")
         print("manure-client: SDK interop OK")
 
         # Phase 3 — CLI cache precedence + resume + round-trip.
@@ -265,7 +256,6 @@ let
             assert rejected.returncode == 2 and rejected.stdout == "" and "invalid-visibility" in rejected.stderr
             assert "--access" in rejected.stderr and "credentials" not in rejected.stderr
             assert "private-access-canary" not in rejected.stderr and "\x1b" not in rejected.stderr
-        passed.append("cli-human-default-and-global-json-selection")
         # Flag wins over env: record lands in the flag cache only.
         rec = interrupt_upload(
             ["upload", big, "--cache-dir", flag_cache,
@@ -284,7 +274,6 @@ let
         run_cli(["fetch", aid, dest, "--json"], {})
         assert open(os.path.join(dest, "big.bin"), "rb").read() == \
             open(big, "rb").read()
-        passed.append("cli-flag-cache-precedence-kill-auto-resume-32mib-fetch")
         # Env default applies when no flag is given.
         rec2 = interrupt_upload(
             ["upload", big, "--access", "internal", "--json"],
@@ -295,7 +284,6 @@ let
         run_cli(["upload", big, "--access", "internal",
                  "--resume", aid2, "--json"],
                 {"MANURE_CACHE_DIR": env_cache})
-        passed.append("cli-env-cache-default-and-explicit-resume")
         expression = 'state:ready text:"big.bin" sort:name direction:asc'
         catalogue = run_cli(["search", expression, "--json"], {})
         assert {item["artifact_id"] for item in catalogue["artifacts"]} == {aid, aid2}
@@ -315,13 +303,11 @@ let
                                       env=child_env, cwd=work, timeout=60)
             assert rejected.returncode == expected and rejected.stdout == "" and code in rejected.stderr
             assert "private-query" not in rejected.stderr and raw not in rejected.stderr
-        passed.append("cli-shared-search-catalogue-ranked-metadata-and-explicit-errors")
         print("manure-client: CLI cache precedence + resume + round-trip OK")
     finally:
         server.terminate()
         server.wait(timeout=10)
         server_log.close()
-    artifact = Path(pkg, "bin/manure-server").resolve(strict=True)
     assets = Path(pkg, "share/manure/web")
     viewer = assets / "viewer"
     expected_viewer = {"index.html", "viewer.js", "graphviz-worker.js", "pdf.worker.min.mjs", "pdf.renderer.min.mjs", "styles.css",
@@ -329,22 +315,12 @@ let
     assert {path.name for path in viewer.iterdir() if path.is_file()} == expected_viewer
     assert all((viewer / name).stat().st_size > 0 for name in expected_viewer)
     assert "__MANURE_ASSET_BASE__/viewer.js" in (viewer / "index.html").read_text()
-    passed.append("installed-offline-viewer-assets")
-    assert len(passed) == 11 and len(passed) == len(set(passed))
-    receipt = {"tests":passed,"cases":len(passed),"failures":0,"errors":0,"skips":0,
-      "package":pkg,"artifact":str(artifact),"artifactSHA256":hashlib.sha256(artifact.read_bytes()).hexdigest(),
-      "driverSHA256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-      "clients":{name:hashlib.sha256(Path(site,"manure",name+".py").read_bytes()).hexdigest() for name in ("client","current_protocol","query","cli","cli_output","mcp")},
-      "assets":{str(path.relative_to(assets)):hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(assets.rglob("*")) if path.is_file()},
-      "scope":"Installed current-protocol portable clients and immutable UI assets on actual native server/owned non-superuser shared-provider role. Not full browser/domain/migration acceptance."}
-    Path(os.environ["MANURE_CLIENT_RECEIPT"]).write_text(json.dumps(receipt,indent=2)+"\n")
   '';
 in
 pkgs.runCommand "manure-client-test"
 ({
-  nativeBuildInputs = [ pkgs.coreutils python jq ];
+  nativeBuildInputs = [ pkgs.coreutils python ];
 } // (import ./owned-postgres-environment.nix { inherit pkgs; })) ''
-  mkdir "$out"
-  export MANURE_CLIENT_RECEIPT="$out/receipt.json"
   ${python}/bin/python ${./with-owned-postgres.py} ${python}/bin/python "${driver}" "${manurePackage}" "${manurePackage}/lib/python"
+  touch "$out"
 ''

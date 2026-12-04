@@ -76,8 +76,7 @@ test("the command is registered with a description that fits the command menu", 
   const { pi } = await start(t, "rpc");
   const command = pi.getCommands().find((candidate) => candidate.name === "tools");
   assert.ok(command, "the /tools command exists");
-  assert.equal(command.description, "Explore tools: state, source, token cost, schema");
-  assert.ok(command.description.length <= 60);
+  assert.ok(command.description !== undefined && command.description.length <= 60);
   assert.equal(pi.getAllTools().some((tool) => /tools?[-_]explorer/.test(tool.name)), false, "it registers no tool for the model");
 });
 

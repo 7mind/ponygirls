@@ -67,8 +67,7 @@ class TmuxContextTests(unittest.TestCase):
             for sandboxed in (False, True):
                 with self.subTest(sandboxed=sandboxed):
                     calls.unlink(missing_ok=True)
-                    environment = {"TMUX": "/private-source,1,0", "TMUX_PANE": "%4",
-                                   "SMIND_TMUX_WINDOW_CONTEXT": '{"index":7,"name":"stale snapshot"}'}
+                    environment = {"TMUX": "/private-source,1,0", "TMUX_PANE": "%4"}
                     if sandboxed:
                         environment.update(SMIND_SANDBOXED="1", SMIND_TMUX_COMMAND=str(command))
                     else:

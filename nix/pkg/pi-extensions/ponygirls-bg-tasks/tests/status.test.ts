@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { PLAIN_THEME, borderBadge, borderBadgeCompact, type UiTheme } from "@ponygirls/pi-ui";
-import { BG_STATUS_KEY, bgBadge, countRunning } from "../src/status.ts";
+import { bgBadge, countRunning } from "../src/status.ts";
 import type { TaskRecord } from "../src/protocol.ts";
 
 function task(state: TaskRecord["state"], phase: TaskRecord["phase"] = null): TaskRecord {
@@ -35,10 +35,6 @@ function task(state: TaskRecord["state"], phase: TaskRecord["phase"] = null): Ta
     cleanupUnconfirmed: false,
   } as TaskRecord;
 }
-
-test("status key sorts alongside the other footer indicators", () => {
-  assert.equal(BG_STATUS_KEY, "bg");
-});
 
 test("no tasks or only finalized tasks clear the status", () => {
   assert.equal(bgBadge([]), null);

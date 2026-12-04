@@ -3,7 +3,7 @@
 The fast LoadCredential leg uses a hand-written descriptor filesystem; the SAME
 production adapter additionally runs against real systemd in the owned VM.
 """
-import copy,errno,importlib.util,json,os,pathlib,stat,struct,sys,tempfile,types
+import copy,errno,importlib.util,os,pathlib,stat,struct,sys,tempfile,types
 spec=importlib.util.spec_from_file_location('provider',sys.argv[1]);provider=importlib.util.module_from_spec(spec);spec.loader.exec_module(provider)
 UNDEFINED=0xffffffff
 acl=lambda uid,perm:struct.pack('<I',2)+b''.join(struct.pack('<HHI',*entry) for entry in [(1,perm,UNDEFINED),(2,perm,uid),(4,0,UNDEFINED),(16,perm,UNDEFINED),(32,0,UNDEFINED)])
@@ -35,7 +35,7 @@ class MemoryDescriptors:
     def close(self,fd):self.closed.append(fd);del self.fds[fd]
 
 cfg={'adminRole':'postgres'};directory='/run/credentials/ponygirls-database-manure.service';file=directory+'/database-password'
-env={'CREDENTIALS_DIRECTORY':directory,'PONYGIRLS_PASSWORD_FILE':file};passed=[]
+env={'CREDENTIALS_DIRECTORY':directory,'PONYGIRLS_PASSWORD_FILE':file}
 def load(fs,environment=env,key='manure'):
     try:return provider.loaded_systemd_secret(cfg,key,fs,environment)
     finally:assert not fs.fds,'descriptor leak'
@@ -46,15 +46,14 @@ with tempfile.TemporaryDirectory() as root:
     for name,raw,valid in cases:
         path.write_bytes(raw)
         for transport,reader in [('ordinary',lambda:provider.private_secret(path)),('systemd-descriptor-dummy',lambda:load(MemoryDescriptors(raw)))]:
-            try:value=reader();assert valid
-            except (provider.ProviderError,UnicodeError):assert not valid
-            passed.append(transport+'/'+name)
+            try:value=reader();assert valid,transport+'/'+name
+            except (provider.ProviderError,UnicodeError):assert not valid,transport+'/'+name
     for mode in [0o440,0o640,0o644,0o660,0o666]:
         path.chmod(mode)
         try:provider.private_secret(path);raise AssertionError('ordinary group/world file accepted')
-        except provider.ProviderError:passed.append('ordinary-reject-mode-'+oct(mode))
+        except provider.ProviderError:pass
     # Prior contents invalid-UTF8: restore with owner write, then verify strict400.
-    path.chmod(0o600);path.write_bytes(b'private');path.chmod(0o400);assert provider.private_secret(path)=='private';passed.append('ordinary-private0400')
+    path.chmod(0o600);path.write_bytes(b'private');path.chmod(0o400);assert provider.private_secret(path)=='private'
 
 def reject(name,change=None,environment=env,key='manure'):
     fs=MemoryDescriptors(b'not-logged')
@@ -62,7 +61,6 @@ def reject(name,change=None,environment=env,key='manure'):
     try:load(fs,environment,key);raise AssertionError('invalid transport accepted: '+name)
     except (provider.ProviderError,OSError):pass
     assert fs.reads==0,'invalid transport read bytes'
-    passed.append('loaded-reject/'+name)
 for name,environment in [('missing',{}),('forged-root',{'CREDENTIALS_DIRECTORY':'/tmp/forged','PONYGIRLS_PASSWORD_FILE':'/tmp/forged/database-password'}),('escaped',{'CREDENTIALS_DIRECTORY':directory,'PONYGIRLS_PASSWORD_FILE':directory+'/../database-password'}),('wrong-name',{'CREDENTIALS_DIRECTORY':directory,'PONYGIRLS_PASSWORD_FILE':directory+'/other'})]:reject(name,environment=environment)
 reject('invalid-unit',key='../manure')
 for target in ['/', '/run','/run/credentials',directory,file]:
@@ -86,8 +84,4 @@ long_key='a'*65;long_directory='/run/credentials/ponygirls-database-'+long_key+'
 fs=MemoryDescriptors(b'long-key-private')
 fs.nodes={path.replace(directory,long_directory):node for path,node in fs.nodes.items()}
 assert load(fs,{'CREDENTIALS_DIRECTORY':long_directory,'PONYGIRLS_PASSWORD_FILE':long_directory+'/database-password'},long_key)=='long-key-private'
-passed.append('loaded-existing-65-character-unit-key-admission')
-assert len(passed)==len(set(passed))
-report={'cases':passed,'tests':len(passed),'failures':0,'errors':0,'skips':0,'scope':'same bounded read contract: ordinary real FS + hand-written loaded-credential descriptor adapter; exact real systemd leg separately mandatory'}
-if len(sys.argv)>2:pathlib.Path(sys.argv[2]).write_text(json.dumps(report,indent=2)+'\n')
-print('PASS credential transport contract:',len(passed),'cases; no credential bytes logged')
+print('PASS credential transport contract; no credential bytes logged')

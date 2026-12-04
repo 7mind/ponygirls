@@ -1,4 +1,4 @@
-# Synthetic legacy deployment binding used only for offline compatibility checks.
+# Synthetic legacy deployment binding: the common binding of the test files that evaluate the agentic services stack.
 { pkgs, ... }:
 {
   smind.hm.services.agentic = {

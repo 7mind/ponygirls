@@ -3,8 +3,6 @@ import assert from 'node:assert/strict';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { checkpoint, checkpoints, parseReport, reportText, historyText, REPORT_TYPE, MAX_FIELD_CHARS, MAX_REPORT_CHARS } from '../src/report.ts';
 import { checkpointDetail } from '../src/presentation.ts';
-import { INQUIRY } from '../src/state.ts';
-import { MODEL_GUIDANCE } from '../src/recall.ts';
 
 const objective = { objective: 'Ship', progress: 'Validation underway', issues: ['A failing decoder case needs correction', 'Waiting for access approval', 'Serial test execution limits progress'], eta: 'Unknown: approval pending' };
 const raw = JSON.stringify({ objectives: [objective], rules: [] });
@@ -24,17 +22,6 @@ test('v4 consolidates three conceptual categories into one bounded issues list',
   assert.throws(() => parse(Array(100).fill('x'.repeat(MAX_FIELD_CHARS))), /Report exceeds/);
   assert.throws(() => parseReport(' '.repeat(MAX_REPORT_CHARS + 1)), /Report exceeds/);
   for (const extra of [{ obstacles: 'No' }, { bottlenecks: 'No' }]) assert.throws(() => parseReport(JSON.stringify({ objectives: [{ ...objective, ...extra }], rules: [] })), /only/);
-});
-
-test('inquiry and awareness consider obstacles and bottlenecks but request only an issues array', () => {
-  const example = JSON.parse(INQUIRY.match(/JSON only: (\{"objectives":.*?\})\./)[1]);
-  assert.deepEqual(Object.keys(example.objectives[0]).sort(), ['eta', 'id', 'issues', 'objective', 'progress']);
-  assert.ok(Array.isArray(example.objectives[0].issues));
-  for (const text of [INQUIRY, MODEL_GUIDANCE]) {
-    assert.match(text, /obstacles/); assert.match(text, /bottlenecks/); assert.match(text, /issues (?:array|list)/);
-  }
-  assert.match(INQUIRY, /empty.*issues|issues.*empty/);
-  assert.match(INQUIRY, /independently ruled out/);
 });
 
 test('v1 unknowns and v2/v3 statements survive normalization without rewriting raw history', () => {

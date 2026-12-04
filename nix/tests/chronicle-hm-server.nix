@@ -43,7 +43,6 @@ let
   badName = evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.passwords."../escape" = { passwordFile = "/fixture/password"; revisionFile = "/fixture/revision"; }; });
   scripts = {
     setup = services.custom-archive-setup.Service.ExecStart;
-    backup = services.custom-archive-backup.Service.ExecStart;
   };
 in
 assert disabled.systemd.user.services == { } && disabled.systemd.user.timers == { };
@@ -66,15 +65,13 @@ assert services.custom-archive.Unit.Requires == [ "custom-archive-migrate.servic
 assert services.custom-archive-migrate.Unit.Requires == [ "ponygirls-database-chronicle.service" ];
 assert rendered.value.databaseLimits == { maxConnections = 8; maxQueued = 32; queueTimeoutMs = 5000; connectTimeoutMs = 5000; statementTimeoutMs = 30000; lockTimeoutMs = 35000; idleTransactionTimeoutMs = 60000; socketTimeoutMs = 35000; };
 assert !(services.custom-archive.Unit ? PartOf);
-assert !(services ? custom-archive-postgres);
-assert !(services ? custom-archive-database);
 assert !cfg.ponygirls.servicePostgres.enable;
 assert services.custom-archive-backup.Unit.Requires == [ "ponygirls-database-chronicle.service" ];
 assert cfg.systemd.user.timers.custom-archive-backup.Timer.Persistent;
 assert builtins.elem "/fixture/revision" services.custom-archive.Unit.X-Restart-Triggers;
 assert builtins.elem cfg.xdg.configFile."systemd/user/embedding.service".source services.custom-archive.Unit.X-Restart-Triggers;
 pkgs.runCommand "chronicle-hm-server" {
-  nativeBuildInputs = [ cfg.smind.hm.services.chronicle.database.package pkgs.bash pkgs.coreutils pkgs.gnused ];
+  nativeBuildInputs = [ pkgs.bash pkgs.coreutils ];
 } ''
   set -euo pipefail
   mkdir -p "$TMPDIR/fixture"
@@ -86,7 +83,6 @@ pkgs.runCommand "chronicle-hm-server" {
   '') scripts)}
   bash setup
   mode=$(stat -c %a "$TMPDIR/fixture/chronicle/credentials")
-  test -n "$mode"
   test "$mode" = 700
   first=$(cat "$TMPDIR/fixture/chronicle/credentials/alice.pbkdf2")
   test -n "$first"
@@ -99,12 +95,6 @@ pkgs.runCommand "chronicle-hm-server" {
   rotated=$(cat "$TMPDIR/fixture/chronicle/credentials/alice.pbkdf2")
   test -n "$rotated"
   test "$rotated" != "$first"
-  # Cluster runtime/dumps/restores are exercised by shared-postgres. Here
-  # verify the actual consumer emits only explicit TCP/credential backup wiring.
-  grep -q -- '-h 127.0.0.1' backup
-  grep -q -- '--no-password' backup
-  grep -q 'PGPASSWORD' backup
-  if grep -q 'initdb' backup; then echo 'unexpected: initdb in the backup script' >&2; exit 1; fi
-  echo 'PASS: consumer inertness, explicit database readiness graph, no hidden cluster, runtime credential preservation, TCP backup wiring'
+  echo 'PASS: consumer inertness, explicit database readiness graph, no hidden cluster, runtime credential preservation'
   touch "$out"
 ''

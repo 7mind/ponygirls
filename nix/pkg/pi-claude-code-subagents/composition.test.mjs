@@ -263,6 +263,4 @@ test("Effectual-GoodCommunication no addon and loaded-but-unselected addon prese
     observations.push({ requests: normalize(f.requests), usage: status.usage, authCalls: authCalls.length });
   }
   assert.deepEqual(observations[1], observations[0]);
-  const destination = process.env.PI_COMPOSITION_OBSERVATION_PATH;
-  if (destination !== undefined) await writeFile(destination, JSON.stringify({ inputs: { sdkRoot, providerPackage, addonPackage, corePackage, fakeCli }, observations }, null, 2));
 });

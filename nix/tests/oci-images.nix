@@ -128,14 +128,13 @@ in
 pkgs.runCommand "oci-images-test" {
   nativeBuildInputs = [ pkgs.coreutils pkgs.gnugrep pkgs.python3 ];
 } ''
-  mkdir "$out"
-  python3 ${./oci-image-layout.py} ${expectations} | tee "$out/layout.txt"
-  grep -qx '7 image layouts ok' "$out/layout.txt"
+  python3 ${./oci-image-layout.py} ${expectations} | tee "$TMPDIR/layout.txt"
+  grep -qx '7 image layouts ok' "$TMPDIR/layout.txt"
 
   # Redis entrypoint: the password never appears in argv (process-list
   # exposure); it reaches the server through a private config file.
   export PATH=${stub}/bin:$PATH
-  export STUB_LOG="$out/redis-invocations.txt"
+  export STUB_LOG="$TMPDIR/redis-invocations.txt"
   : > "$STUB_LOG"
   printf 's3cret\n' > "$TMPDIR/redis-password"
   REDIS_PASSWORD_FILE="$TMPDIR/redis-password" REDIS_DATA_DIR="$TMPDIR/redis-data" \
@@ -160,4 +159,5 @@ pkgs.runCommand "oci-images-test" {
     exit 1
   fi
   test ! -s "$STUB_LOG"
+  touch "$out"
 ''
