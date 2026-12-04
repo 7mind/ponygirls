@@ -1,9 +1,12 @@
 # Haystack, Manure and Chronicle as agent memory: review and proposal
 
-Status: a proposal for the owner's decision. Nothing in it is implemented. Written 2026-12-03 against commit
-`a51164ae8`; the main line has moved since (storage ports of Manure, Chronicle and Blabber), without a
-change to the surfaces this proposal is about (the Home Manager modules, the skills and contexts, Haystack,
-the MCP texts, the Manure client, the Chronicle collector) up to `ae090e53c`.
+Status on 4 December 2026: the owner accepted all ten recommendations of section 9 (decision Q361). Phase 0 of
+section 7 is implemented and on the main line as merge `fac13843a`, after the pilot of section 8, which is
+`scripts/haystack-memory-pilot/` with its results (decisions Q372 and Q382). The texts as shipped are not the
+drafts of Appendices B and C, which are kept as written: they are `nix/hm/haystack/`, `nix/hm/chronicle/`,
+`nix/hm/manure/` and the section "Memory across sessions" of `nix/pkg/llm-contexts/pi-context.md`, and the
+catalogue of Appendix A became `haystack/docs/record-types.md` for the types of phase 0. Phases 1 to 3 are not
+started. The rest of this document is as written on 2026-12-03 against commit `a51164ae8`, before any of that.
 
 Supporting files are in `20261203-1620-agentic-memory-proposal/`: the record types (Appendix A,
 `catalogue.md`), the draft texts for agents (Appendix B, `prose.md`), the draft texts of the MCP servers
