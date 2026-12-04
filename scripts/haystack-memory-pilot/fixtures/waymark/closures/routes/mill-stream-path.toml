@@ -1,0 +1,11 @@
+title = "Mill Stream Path"
+grade = "T1"
+track = "tracks/mill-stream-path.gpx"
+huts = []
+summary = "Along the mill stream from the upper bridge to the old sawmill; pushchairs manage the first half."
+
+[[closure]]
+kind = "works"
+from = "09-01"
+to = "12-20"
+reason = "the footbridge is being rebuilt; the way round by the upper bridge is signposted"
