@@ -9,6 +9,7 @@ import extension from "../index.ts";
 type Result = { content: Array<{ text: string }> };
 type Execute = (id: string, params: unknown, signal: unknown, update: unknown, ctx: unknown) => Promise<Result>;
 import { ENV_PROVIDER_KEYS } from "../src/discovery.ts";
+import { eventBus } from "./scripted-http.ts";
 
 test("independent pi extensions share Anthropic requests, including forced pane refreshes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tokemon-shared-"));
@@ -30,7 +31,7 @@ test("independent pi extensions share Anthropic requests, including forced pane 
     const instance = () => {
       let execute: Execute;
       let command: (args: string, ctx: unknown) => Promise<void>;
-      extension({ registerTool: (tool: { execute: Execute }) => { execute = tool.execute; }, registerCommand: (_name: string, definition: { handler: typeof command }) => { command = definition.handler; }, on: () => {} } as unknown as ExtensionAPI);
+      extension({ registerTool: (tool: { execute: Execute }) => { execute = tool.execute; }, registerCommand: (_name: string, definition: { handler: typeof command }) => { command = definition.handler; }, on: () => {}, events: eventBus() } as unknown as ExtensionAPI);
       return { report: () => execute("test", {}, undefined, undefined, ctx), pane: () => command("", ctx) };
     };
     const a = instance();

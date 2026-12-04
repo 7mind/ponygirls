@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
-import { PLAIN_THEME } from "@ponygirls/pi-ui";
+import { PLAIN_THEME, collectPonyEntries } from "@ponygirls/pi-ui";
 import { BADGE_KEY, registerCompaction } from "../index.ts";
 import { ATTEMPT_TYPE, readAttemptRecord } from "../src/records.ts";
 import { FileDefaultsStore, FileOverrideStore } from "../src/stores.ts";
@@ -376,6 +376,24 @@ test("real Pi: a fault in a stored value makes the handler return nothing and sh
   assert.equal(f.summaryRequests.length, 1, "repaired: the global value decides again");
   assert.equal(f.badge(), null);
   assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: an overview extension loaded beside it collects the entry; its actions are commands of the session", { timeout: 30000 }, async (t) => {
+  const seen = [];
+  const overview = (pi) => {
+    pi.registerCommand("overview", { description: "Collect the entries", handler: async (_args, ctx) => {
+      const commands = new Set(pi.getCommands().filter((command) => command.source === "extension").map((command) => command.name));
+      for (const entry of collectPonyEntries(pi.events)) {
+        seen.push({ id: entry.id, unregistered: entry.actions.filter((action) => !commands.has(action.command.split(" ")[0])), summary: entry.summary(ctx) });
+      }
+    } });
+  };
+  const f = await fixture(t, { later: [overview] });
+  await f.session.prompt("/overview");
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(seen.map(({ id, unregistered }) => ({ id, unregistered })), [{ id: "compaction", unregistered: [] }]);
+  assert.deepEqual(seen[0].summary.state, { text: "ok · next at 83.6k", state: "ok" });
+  assert.deepEqual(seen[0].summary.facts.map((group) => group.map((fact) => fact.label)), [["State", "Context"]]);
 });
 
 test("real Pi: the defaults file's threshold for the model id is given to Pi", { timeout: 30000 }, async (t) => {

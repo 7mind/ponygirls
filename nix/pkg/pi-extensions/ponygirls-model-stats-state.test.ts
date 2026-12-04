@@ -16,6 +16,7 @@ import {
 	MIN_MODEL_WIDTH,
 	parseStatsLine,
 	percentile,
+	performanceOverview,
 	pruneRecords,
 	renderStatsScreen,
 	renderWindow,
@@ -977,4 +978,39 @@ test("shownColumns follows the width until the user chooses; every period has to
 test("the period tabs are the reporting windows", () => {
 	assert.deepEqual(WINDOWS.map((window) => window.label), ["Last hour", "24 hours", "Week"]);
 	assert.deepEqual(summarize([], NOW, "model").map((summary) => summary.label), ["Last hour", "24 hours", "Week"]);
+});
+
+test("the /pony overview shows the last sampled response: its model, the time to its first token and its decode rate", () => {
+	assert.deepEqual(performanceOverview(sample({ key: "anthropic/claude-sonnet-4-5", ttftMs: 1_200, totalMs: 6_200, outputTokens: 240 })), {
+		state: { text: "48.0 tok/s · 1.2s to first token", state: "settled" },
+		facts: [[{ label: "Last response", value: [{ text: "anthropic/claude-sonnet-4-5" }, { text: "1.2s to first token" }, { text: "48.0 tok/s" }] }]],
+	});
+	// The figures are the table's: a response without a first-token mark is rated over the whole request.
+	assert.deepEqual(performanceOverview(sample({ ttftMs: 4_000, totalMs: 4_000, outputTokens: 1_000 })).state, {
+		text: "250 tok/s · 4.0s to first token",
+		state: "settled",
+	});
+});
+
+test("the /pony overview leaves out the decode rate of a response without output tokens", () => {
+	assert.deepEqual(performanceOverview(sample({ ttftMs: 1_200, totalMs: 6_200, outputTokens: 0 })), {
+		state: { text: "1.2s to first token", state: "settled" },
+		facts: [[{ label: "Last response", value: [{ text: "anthropic/claude-sonnet" }, { text: "1.2s to first token" }] }]],
+	});
+});
+
+test("the /pony overview shortens a model label longer than 80 characters as the table does", () => {
+	const modelOf = (key: string): string => performanceOverview(sample({ key })).facts[0]![0]!.value[0]!.text;
+	assert.equal(modelOf(`novita/${"deepseek-ai/".repeat(8)}DeepSeek-V4.1-Flash-1017`), "novita/…/DeepSeek-V4.1-Flash-1017");
+	const flat = `provider/${"a".repeat(60)}${"z".repeat(60)}`;
+	assert.equal(modelOf(flat), `${flat.slice(0, 39)}…${flat.slice(-40)}`);
+	assert.equal(modelOf(flat).length, 80);
+	assert.equal(modelOf(flat.slice(0, 80)), flat.slice(0, 80));
+});
+
+test("the /pony overview before a response was sampled says where the records are shown", () => {
+	assert.deepEqual(performanceOverview(undefined), {
+		state: { text: "no response measured yet", state: "settled" },
+		facts: [[{ label: "Last response", value: [{ text: "none measured yet" }, { text: "/perf shows the last week by model" }] }]],
+	});
 });

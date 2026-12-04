@@ -7,11 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { BORDER_ORDER, PLAIN_THEME } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, PLAIN_THEME, PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 import { BADGE_KEY, registerCompaction } from "../index.ts";
 import { ATTEMPT_TYPE, readAttemptRecord } from "../src/records.ts";
 import { FileDefaultsStore, FileOverrideStore, SESSION_SETTINGS_TYPE } from "../src/stores.ts";
-import { HOME, MemoryDefaults, MemoryOverrides, summaryWith, usage } from "./fixtures.mjs";
+import { HOME, MemoryDefaults, MemoryOverrides, eventBus, summaryWith, usage } from "./fixtures.mjs";
 
 const BASE = { enabled: true, reserveTokens: 100000, keepRecentTokens: 20000, summaryTokens: 30000 };
 const WIDE = { provider: "fixture", id: "wide-1", contextWindow: 1000000, maxTokens: 128000 };
@@ -35,7 +35,7 @@ function fixture(t, { files = false, trusted = true } = {}) {
   const state = { level: "max", base: { ...BASE }, trusted };
   const pi = {
     on: (name, handler) => handlers.set(name, handler), registerCommand: (name, command) => commands.set(name, command),
-    appendEntry: (type, data) => manager.appendCustomEntry(type, data), getThinkingLevel: () => state.level,
+    appendEntry: (type, data) => manager.appendCustomEntry(type, data), getThinkingLevel: () => state.level, events: eventBus(),
   };
   const ctx = { cwd: dir, isProjectTrusted: () => state.trusted, hasUI: false, mode: "rpc", sessionManager: manager, model: { ...WIDE }, signal: undefined,
     getContextUsage: () => ({ tokens: 412000, contextWindow: ctx.model.contextWindow, percent: 41.2 }), getCompactionSettings: () => ({ ...state.base }),
@@ -470,6 +470,55 @@ test("the files on disk: the global file under the agent directory, the project'
   assert.deepEqual(JSON.parse(readFileSync(join(f.dir, "agent", "compaction.json"), "utf8")), { version: 1, thinkingLevel: "low" });
   assert.deepEqual(JSON.parse(readFileSync(join(f.dir, ".pi", "compaction.json"), "utf8")), { version: 1, summaryTokens: 0 });
   assert.deepEqual(f.settings(), { summaryTokens: 0, thinkingLevel: "low" });
+});
+
+test("the /pony overview is offered one entry: the state of the status pane, and status and settings by this extension's command", async (t) => {
+  const f = fixture(t);
+  const entries = collectPonyEntries(f.pi.events);
+  assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
+    id: "compaction", title: "Compaction", glyph: "🗜️", order: PONY_ORDER.compaction,
+    actions: [{ key: PONY_ENTER, label: "status", command: "compaction" }, { key: "s", label: "settings", command: "compaction settings" }],
+  }]);
+  for (const action of entries[0].actions) assert.ok(f.commands.has(action.command.split(" ")[0]), `${action.command} is a registered command`);
+
+  assert.deepEqual(entries[0].summary(f.ctx), { state: { text: "ok · next at 900k", state: "ok" }, facts: [[
+    { label: "State", value: [{ text: "ok", state: "ok" }, { text: "no compaction on this branch yet" }, { text: "/compact starts one" }] },
+    { label: "Context", value: [{ text: "412k / 1M tokens" }, { text: "compacts at 900k" }] },
+  ]] });
+
+  // What the status pane reports is what the overview reports: here a failed automatic attempt and Pi's back-off.
+  f.before("threshold"); f.fail("threshold", { errorMessage: "400 invalid request", resumeAtTokens: 928000 });
+  const failing = entries[0].summary(f.ctx);
+  assert.deepEqual(failing.state, { text: "attention · last attempt failed", state: "attention" });
+  assert.deepEqual(failing.facts[0].map((fact) => fact.label), ["State", "Next", "Context"]);
+});
+
+test("a status reads the journal, the branch and pi's usage once per state of the session and model, as the /pony overview needs every second", async (t) => {
+  const f = fixture(t);
+  const [entry] = collectPonyEntries(f.pi.events);
+  const reads = { entries: 0, branch: 0, usage: 0 };
+  for (const name of ["getEntries", "getBranch"]) {
+    const original = f.manager[name].bind(f.manager);
+    f.manager[name] = (...args) => { reads[name === "getEntries" ? "entries" : "branch"]++; return original(...args); };
+  }
+  f.ctx.getContextUsage = () => { reads.usage++; return { tokens: 412000 + reads.usage, contextWindow: f.ctx.model.contextWindow, percent: 41.2 }; };
+  const context = () => entry.summary(f.ctx).facts[0].find((fact) => fact.label === "Context").value[0].text;
+
+  assert.equal(context(), "412k / 1M tokens");
+  for (let i = 0; i < 20; i++) entry.summary(f.ctx);
+  assert.deepEqual(reads, { entries: 1, branch: 1, usage: 1 }, "twenty more readings of the same session");
+
+  // A session setting is an entry: the layer, the statistics and the usage are read again, and the new value counts.
+  await f.command("at 500k");
+  const afterCommand = { ...reads };
+  assert.deepEqual(entry.summary(f.ctx).state, { text: "ok · next at 500k", state: "ok" });
+  entry.summary(f.ctx);
+  assert.deepEqual(reads, afterCommand, "the command read the new state; the readings after it derive nothing");
+
+  f.ctx.model = { ...f.ctx.model };
+  entry.summary(f.ctx);
+  assert.deepEqual([reads.branch, reads.usage], [afterCommand.branch + 1, afterCommand.usage + 1], "another model: its window decides the usage");
+  assert.equal(reads.entries, afterCommand.entries, "the session's layer does not depend on the model");
 });
 
 test("shutdown removes the badge", (t) => {

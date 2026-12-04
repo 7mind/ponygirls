@@ -1,10 +1,11 @@
 /**
  * The border badge of an enabled session: the room, what waits unread, and
- * whether polling works. Shown only while the session is enabled.
+ * whether polling works. Shown only while the session is enabled. The entry
+ * of the /pony overview reports the same, and the session that has no badge.
  */
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { borderBadgeCompact, type BorderBadge, type UiTheme } from "@ponygirls/pi-ui";
-import { safeRoom } from "./framing.ts";
+import { borderBadgeCompact, formatCount, type BorderBadge, type FactSegment, type PonySummary, type UiTheme } from "@ponygirls/pi-ui";
+import { safeRoom, sanitizeLine } from "./framing.ts";
 import { GLYPH } from "./transcript.ts";
 
 export interface BadgeInput {
@@ -55,4 +56,52 @@ export function blabberBadgeCompact(theme: UiTheme, badge: BorderBadge, width: n
     if (visibleWidth(line) <= width) return line;
   }
   return "";
+}
+
+/** What the /pony overview is told of a session. */
+export type OverviewInput =
+  /** Not enabled in this session. */
+  | { kind: "off" }
+  /** Enabled for a room, without any connection settings. */
+  | { kind: "unconfigured" }
+  /** In a room: what its badge shows, and why polling stopped (null while it has not). */
+  | { kind: "room"; badge: BadgeInput; stopped: string | null };
+
+/** Characters of a stop's reason that the overview shows; the rest is cut. */
+const OVERVIEW_REASON_CHARS = 80;
+
+function counted(count: number, noun: string): string {
+  return `${formatCount(count)} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * The row and the widget of the /pony overview. A session in a room is
+ * classified as its badge is, except that the badge's quiet state is the
+ * healthy one here: the overview keeps the quiet colour for a session that is
+ * in no room.
+ */
+export function blabberOverview(input: OverviewInput): PonySummary {
+  if (input.kind === "off") {
+    return { state: { text: "off", state: "settled" }, facts: [[{ label: "State", value: [{ text: "off", state: "settled" }, { text: "/blabber enable <room> joins one" }] }]] };
+  }
+  if (input.kind === "unconfigured") {
+    return { state: { text: "not configured", state: "settled" }, facts: [[{ label: "State", value: [{ text: "not configured", state: "settled" }, { text: "/blabber says how to configure it" }] }]] };
+  }
+  const { link, waiting, waitingDirect } = input.badge;
+  const badge = blabberBadge(input.badge);
+  const room = safeRoom(input.badge.room);
+  const others = waiting - waitingDirect;
+  const linkValue: FactSegment[] = link === "ok" ? [{ text: link, state: "ok" }]
+    : link === "offline" ? [{ text: link, state: badge.state }, { text: "retrying" }]
+    : [{ text: link, state: badge.state }, ...(input.stopped === null ? [] : [{ text: sanitizeLine(input.stopped, OVERVIEW_REASON_CHARS) }])];
+  const waitingValue: FactSegment[] = waitingDirect === 0 ? [{ text: counted(waiting, "message") }]
+    : [{ text: counted(waitingDirect, "direct message"), state: "attention" }, ...(others === 0 ? [] : [{ text: counted(others, "other") }])];
+  return {
+    state: { text: link !== "ok" ? `${room} · ${link}` : waiting === 0 ? room : `${room} · ${formatCount(waiting)} waiting`, state: badge.state === "settled" ? "ok" : badge.state },
+    facts: [[
+      { label: "Room", value: [{ text: room }] },
+      { label: "Link", value: linkValue },
+      ...(waiting === 0 ? [] : [{ label: "Waiting", value: waitingValue }]),
+    ]],
+  };
 }

@@ -488,7 +488,7 @@ async function extensionFixture(t) {
     on(name, handler) { handlers.set(name, handler); },
     registerCommand(name, command) { commands.set(name, command); },
     appendEntry(type, data) { manager.appendCustomEntry(type, data); appendHook(type, data); },
-    events: { emit() {} },
+    events: { emit() {}, on: () => () => {} },
   });
 
   t.after(async () => {

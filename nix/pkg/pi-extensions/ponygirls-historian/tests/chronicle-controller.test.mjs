@@ -120,7 +120,7 @@ test('a failed Chronicle settings read retires its dialog operation', async t =>
   const directory = mkdtempSync(join(tmpdir(), 'historian-dialog-upload-'));
   const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = directory;
   const handlers = new Map(), header = {}, notices = []; let command;
-  const pi = { registerCommand(_name, spec) { command = spec; }, on(name, handler) { handlers.set(name, handler); }, events: { emit() {} }, appendEntry() {} };
+  const pi = { registerCommand(_name, spec) { command = spec; }, on(name, handler) { handlers.set(name, handler); }, events: { emit() {}, on: () => () => {} }, appendEntry() {} };
   extension(pi);
   const ctx = { cwd: directory, mode: 'tui', hasUI: true, isProjectTrusted: () => false,
     sessionManager: { getSessionId: () => 'dialog-root', getHeader: () => header, getEntryCount: () => 0, getEntries: () => [] }, modelRegistry: {}, ui: { notify(value) { notices.push(value); }, setWidget() {} } };

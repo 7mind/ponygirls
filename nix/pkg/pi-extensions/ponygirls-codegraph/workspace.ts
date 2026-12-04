@@ -148,6 +148,15 @@ export class CodegraphWorkspace {
     return { phase: working > 0 ? "working" : errors > 0 ? "error" : "idle",
       detail: `${entries.length} projects; ${ready} ready, ${working} working, ${errors} errors; select with /cg use PATH` };
   }
+  /** The scope queries use when they name none, as it is held now; null when there is none, or several and none selected. Probes nothing. */
+  get defaultScope(): Pick<ScopeStatus, "root" | "phase" | "busyElsewhere"> | null {
+    const root = this.defaultRoot();
+    if (root === null) return null;
+    const entry = this.entries.get(root)!;
+    return { root, phase: entry.session.state.phase, busyElsewhere: entry.busyElsewhere };
+  }
+  /** Scopes in the inventory now. */
+  get scopeCount(): number { return this.entries.size; }
   private assertOpen(): void {
     if (this.closed) throw new Error("Codegraph workspace is closed");
   }
@@ -354,10 +363,16 @@ export class CodegraphWorkspace {
     if (!useAll) {
       const entry = await this.target(path, token);
       this.guard(token, entry.project.root);
+      // A scope at work is not probed: that it is working is its status. A batch skips it the same way.
+      if (action === "status" && entry.session.state.phase === "working") return;
       await this.run(entry, action);
       return;
     }
-    if (this.batch !== null) throw new Error("Codegraph batch is busy; /cg cancel --all to stop");
+    if (this.batch !== null) {
+      // One batch at a time. A status asked for meanwhile probes nothing, as for one scope at work.
+      if (action === "status") return;
+      throw new Error("Codegraph batch is busy; /cg cancel --all to stop");
+    }
     const batch = new AbortController();
     this.batch = batch;
     this.lastBatch = [];

@@ -4,7 +4,7 @@
  */
 import { join } from "node:path";
 import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { ScopedSettingsController, type ScopedSettingChange, type ScopedSettingsScope, type ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
+import { ScopedSettingsController, SessionMemo, journalOf, type ScopedSettingChange, type ScopedSettingsScope, type ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
 import { formatCompact } from "@ponygirls/pi-ui";
 import { windowHolds, type Layers } from "./resolve.ts";
 import { PROJECT_FILENAME, SESSION_SETTINGS_TYPE, applyChanges, sessionOverrides, validateChanges, type CompactionChange, type DefaultsStore, type OverrideStore } from "./stores.ts";
@@ -27,6 +27,8 @@ export function projectSettingsPath(cwd: string): string {
 export class CompactionSettings {
   private readonly pi: Pick<ExtensionAPI, "appendEntry">;
   private readonly stores: CompactionStores;
+  /** Read before every threshold check and by every status: the journal is walked once per state of the session. */
+  private readonly sessionLayer = new SessionMemo<Layers["session"]>();
   constructor(pi: Pick<ExtensionAPI, "appendEntry">, stores: CompactionStores) { this.pi = pi; this.stores = stores; }
 
   /** The stored layers. Throws when one cannot be read; an untrusted project's file is not opened. */
@@ -34,7 +36,7 @@ export class CompactionSettings {
     const projectTrusted = ctx.isProjectTrusted();
     if (typeof projectTrusted !== "boolean") throw new Error("Project trust unavailable");
     return {
-      session: sessionOverrides(ctx.sessionManager.getEntries(), ctx.sessionManager.getSessionId()),
+      session: this.sessionLayer.read(journalOf(ctx.sessionManager), null, () => sessionOverrides(ctx.sessionManager.getEntries(), ctx.sessionManager.getSessionId())),
       project: projectTrusted ? this.stores.projects(projectSettingsPath(ctx.cwd)).read() : {},
       global: this.stores.global.read(), projectTrusted, modelDefaults: this.stores.defaults.read(),
     };

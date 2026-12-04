@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
+import { eventBus } from './fixtures/event-bus.mjs';
 import { EDIT_TYPE, MAX_CLOSED_SHOWN, currentSet, editRecord, knownIds, nextNumbers } from '../src/current.ts';
 import { REPORT_TYPE, capturedCheckpoint } from '../src/report.ts';
 import { CURRENT_NOTICE } from '../src/recall.ts';
@@ -11,7 +12,7 @@ function fixture() {
   const manager = SessionManager.inMemory(); const tools = new Map(); const handlers = new Map(); const activeTools = new Set();
   const preferences = { path: 'memory:cuckoo', read: () => ({ enabled: false, policy: { kind: 'window', value: 15 } }), write() { assert.fail('recall must not write preferences'); } };
   const pi = { registerTool: tool => { tools.set(tool.name, tool); if (tool.defaultActive !== false) activeTools.add(tool.name); }, getActiveTools: () => [...activeTools], setActiveTools(names) { activeTools.clear(); for (const name of names) activeTools.add(name); },
-    on: (name, fn) => handlers.set(name, fn), registerCommand() {}, registerShortcut() {}, sendMessage() { assert.fail('recall must not request inference'); }, appendEntry() { assert.fail('recall must not append entries'); } };
+    on: (name, fn) => handlers.set(name, fn), registerCommand() {}, registerShortcut() {}, sendMessage() { assert.fail('recall must not request inference'); }, appendEntry() { assert.fail('recall must not append entries'); }, events: eventBus() };
   const ctx = { cwd: '/fixture', isProjectTrusted: () => false, sessionManager: manager, ui: { notify() {}, setWidget() {} } };
   registerCuckoo(pi, preferences, { place: 'memory:questions', read: () => ({ questions: [], enabled: {} }), write() { assert.fail('standing questions write not expected'); } }, [], inertNetworkServices());
   handlers.get('session_start')({}, ctx);

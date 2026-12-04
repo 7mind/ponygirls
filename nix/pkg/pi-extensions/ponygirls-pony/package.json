@@ -1,0 +1,18 @@
+{
+  "name": "ponygirls-pony",
+  "version": "0.1.0",
+  "description": "One pane for the ponygirls Pi extensions: each one's state, a widget of its facts, its panes and settings",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "dependencies": {
+    "@ponygirls/pi-ui": "0.1.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  }
+}
