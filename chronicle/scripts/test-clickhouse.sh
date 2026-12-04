@@ -29,7 +29,10 @@
 #   another group's run (its server did not start, or the fixture's bound has passed for its command): the lane has
 #   failed. No suite of that group moves to another server. This script ends the runs that are left, as below.
 # SIGTERM, SIGINT, SIGHUP and SIGQUIT to this script end the runs the same way; one that comes while the runs are
-# being started is acted on once every run that was started is recorded, and no further run is started.
+# being started is acted on once every run that was started is recorded, and no run is started after it: a start is
+# decided in the forked child, by what was recorded when the shell forked it (a signal taken after the fork finds the
+# run started, and it is recorded and ended with the others). A run that ends while the others are still being started
+# ends the lane like any other: the runs are asked of, not waited for in the order of their ends.
 #
 # How the runs that are left are ended. A run of the fixture must not be signalled while it creates its server (it could
 # end without removing what was just created), so:
@@ -43,9 +46,21 @@
 # does not answer; with --docker also DOCKER_SECONDS, 300 s, for each docker command of the start).
 # The runs are in sessions of their own so that what a terminal sends to this script's process group (SIGINT, SIGQUIT,
 # SIGHUP) reaches the runs through this script only.
-# What this script cannot guarantee: a signal that somebody sends to a run of the fixture itself, past this script,
-# while that run creates its server (the fixture's own window); and its own end by SIGKILL: then nobody waits, the
-# holding runs end by their pipe and remove their servers, and the run of group 0 goes on until sbt has ended.
+# What this script cannot guarantee:
+#   a signal that somebody sends to a run of the fixture itself, past this script, while that run creates its server
+#   (the fixture's own window);
+#   with --docker, a container whose creation was done but not answered within the fixture's bound on a docker command:
+#   the fixture ends without having recorded the container and removes nothing, and this script must not remove a
+#   container that it cannot know to be its own (the fixture's limit: that container is left);
+#   its own end by SIGKILL: then nobody waits. The holding runs end by their pipe and remove their servers; the run of
+#   group 0 goes on until sbt has ended or, where a group's file never comes (this script was killed while it started
+#   the runs, or a server did not start), until the fixture's bound on a command (3,600 s). Until then that sbt can
+#   still write reports into this worktree (chronicle/target/test-reports), so a new run of this lane here is refused
+#   while that run lives (the lock below).
+# One run of this lane a worktree: a lock on chronicle/target/clickhouse-lane.lock, taken without waiting before the
+# earlier reports are moved aside and held by this script and by the run of group 0 (sbt's), so also after this
+# script's own end. It does not exclude the PostgreSQL lane, which writes the same directory, nor a reader of the
+# reports.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 usage='Usage: chronicle/scripts/test-clickhouse.sh [--docker]'
@@ -62,6 +77,11 @@ else
 fi
 if [[ ! "$groups" =~ ^[1-9][0-9]*$ ]]; then echo 'CHRONICLE_CLICKHOUSE_TEST_GROUPS must be a positive integer' >&2; exit 2; fi
 mkdir -p chronicle/target/validation-runs
+exec {lane}> chronicle/target/clickhouse-lane.lock
+if ! python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$lane" 2> /dev/null; then
+  echo 'test-clickhouse.sh: refused: a run of this lane in this worktree has not ended (its sbt can still write chronicle/target/test-reports)' >&2
+  exit 2
+fi
 report=$(mktemp -d "$PWD/chronicle/target/validation-runs/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
 # Earlier XML is moved aside: it must not count for this run.
 xml=chronicle/target/test-reports
@@ -108,6 +128,9 @@ runs_on() {
   read -r state parent _ <<< "${stat##*) }"
   [[ $state != Z && $parent == "$$" ]]
 }
+# Waits until that child of this shell has ended. Bash ends a `wait` early for a signal that it has taken, also one
+# that is ignored by now (two signals that came together): so the wait is made again while the child still runs.
+reap() { while wait "$1" 2> /dev/null; runs_on "$1"; do sleep 0.2; done; }
 # Ends the runs that are left and waits for them (the head says why in this way): the run of group 0 by SIGTERM once
 # its command has started, the others by the end of their pipe alone.
 end_runs() {
@@ -116,32 +139,46 @@ end_runs() {
   if [[ -v 'runs[0]' ]]; then
     until [[ -e $CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS/0 ]] || ! runs_on "${runs[0]}"; do sleep 0.2; done
     if runs_on "${runs[0]}"; then kill -TERM "${runs[0]}" 2>/dev/null || true; fi
-    wait "${runs[0]}" || true
+    reap "${runs[0]}"
     unset 'runs[0]'
   fi
   exec {hold}>&-
-  for group in "${!runs[@]}"; do wait "${runs[group]}" || true; done
+  for group in "${!runs[@]}"; do reap "${runs[group]}"; done
   runs=()
   exec {log}>&-
-  wait "$tee" || true
+  reap "$tee"
 }
 trap end_runs EXIT
 # While the runs are being started a signal is only recorded: acted on at once, it could come between the start of a
 # run and the record of its process, and that run would be left to itself.
 signalled=''
 for name in TERM INT HUP QUIT; do trap "signalled=\${signalled:-$name}" "$name"; done
-end_by() { case $1 in TERM) exit 143 ;; INT) exit 130 ;; HUP) exit 129 ;; QUIT) exit 131 ;; esac; }
+# Ends this script for the signal named, or does nothing where none is. The four signals are ignored before the exit,
+# not only in end_runs, which the exit starts: a second signal between the two would end the script without it.
+end_by() {
+  local code
+  case $1 in TERM) code=143 ;; INT) code=130 ;; HUP) code=129 ;; QUIT) code=131 ;; *) return 0 ;; esac
+  trap '' TERM INT HUP QUIT
+  exit "$code"
+}
 
+# Becomes the run of the fixture for group $1. Called in the background, so this is the forked child, which has
+# `signalled` as it was at the fork: where a signal was recorded by then, it starts nothing. The run of group 0 keeps
+# the lane's lock.
+start_run() {
+  if [[ -n $signalled ]]; then trap - EXIT; exit 0; fi
+  if (( $1 == 0 )); then
+    exec python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" 0 "$groups" \
+      bash scripts/backend-sbt.sh 'chronicleServer/ClickHouseSuites/testFull' >&"$log" 2>&1 {log}>&- {hold}>&- {held}<&-
+  else
+    exec python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" "$1" "$groups" \
+      <&"$held" >&"$log" 2>&1 {log}>&- {hold}>&- {held}<&- {lane}>&-
+  fi
+}
 printf 'CHRONICLE ON CLICKHOUSE: %s test groups, one owned ClickHouse server each.\n' "$groups" >&"$log"
 for (( group = 0; group < groups; group++ )); do
   if [[ -n $signalled ]]; then break; fi
-  if (( group == 0 )); then
-    python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" 0 "$groups" \
-      bash scripts/backend-sbt.sh 'chronicleServer/ClickHouseSuites/testFull' >&"$log" 2>&1 {log}>&- {hold}>&- {held}<&- &
-  else
-    python3 -c "$in_session" python3 nix/tests/with-owned-clickhouse.py "${owner[@]}" bash -c "$group_command" group "$CHRONICLE_CLICKHOUSE_TEST_GROUP_SERVERS" "$group" "$groups" \
-      <&"$held" >&"$log" 2>&1 {log}>&- {hold}>&- {held}<&- &
-  fi
+  start_run "$group" &
   runs[group]=$!
 done
 exec {held}<&-
@@ -150,9 +187,15 @@ exec {held}<&-
 for name in TERM INT HUP QUIT; do trap "end_by $name" "$name"; done
 end_by "$signalled"
 
-status=0 first=0 ended='' which=''
-wait -n -p ended "${runs[@]}" || first=$?
-for group in "${!runs[@]}"; do if [[ ${runs[group]} == "$ended" ]]; then which=$group; fi; done
+# The first run that has ended, the lowest group of several: looked for twice a second in what the shell's children
+# are (runs_on), not with `wait -n`, which waits for the next end and can pass over a run that ended earlier, as one
+# does whose server did not start while the other runs were still being started.
+status=0 first=0 which=''
+until [[ -n $which ]]; do
+  for group in "${!runs[@]}"; do if ! runs_on "${runs[group]}"; then which=$group; break; fi; done
+  if [[ -z $which ]]; then sleep 0.5; fi
+done
+wait "${runs[which]}" || first=$?
 if [[ $which == 0 ]]; then
   unset 'runs[0]'
   status=$first
@@ -168,8 +211,8 @@ if [[ $which == 0 ]]; then
     fi
   done
 else
-  if [[ -n $which ]]; then unset "runs[$which]"; fi
-  echo "test-clickhouse.sh: the lane has failed: the fixture's run for group ${which:-?} ended with status $first before sbt had ended" \
+  unset "runs[$which]"
+  echo "test-clickhouse.sh: the lane has failed: the fixture's run for group $which ended with status $first before sbt had ended" \
     '(of the fixture: 124 when its bound on a command has passed; 1, with its report above, when its server did not start)' >&"$log"
   status=1
 fi
