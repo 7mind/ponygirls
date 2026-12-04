@@ -266,7 +266,8 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = archive.pageChunks(reader,id,0,100,Some(view))
   /** The page of a view's chunks with ordinals in [offset, offset+limit). */
   def chunks(reader: String,id: UUID,view: ContentView,offset: Int,limit: Int): ChunksResult = archive.pageChunks(reader,id,offset,limit,Some(view))
-  /** The raw files of a revision: a read both archives have outside a port. */
+  /** The raw files of a revision, whole: the raw store's `raw` ([[RawStore]]) on the stores that have the port
+    * ([[raws]]), and the ClickHouse store's own read until it has it (A6). */
   def raw(reader: String,id: UUID,revision: Int): RawResult
   /** The raw files of this store as their port answers them ([[RawStore]]), in windows of `windowBytes`: over the
     * state every other port of the store answers from, with pins that state that size. PostgreSQL: the port's
