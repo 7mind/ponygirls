@@ -13,7 +13,8 @@ import type { ScopedSettingsScope } from '@ponygirls/pi-settings';
 import type { HistorianSettingsSnapshot } from './scoped-values.ts';
 import { ProjectSettings, type ConfirmDisclosure, type ProjectApplyResult } from './project-settings.ts';
 import { ConfigurationFence, type ConfigurationObservation } from './configuration-fence.ts';
-import { acquireSessionLock, JournalStore } from './store.ts';
+import { acquireSessionLock, captureState, JournalStore } from './store.ts';
+import { JournalEntries } from './journal-entries.ts';
 import { HistorianWorker, OBJECTIVE_VERSION } from './worker.ts';
 import { WorkerFailure, type AttemptFinish, type AttemptSummary } from './attempt.ts';
 import { ChroniclePreferences, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
@@ -73,6 +74,7 @@ export class HistorianController {
   private activeConfiguration: string | null = null;
   private readonly configurationFence = new ConfigurationFence();
   private readonly projectSettings: ProjectSettings;
+  private readonly journalEntries = new JournalEntries();
   private readonly chroniclePreferences: ChroniclePreferences;
   private uploading: Promise<void> | null = null;
   private uploadRequest: AbortController | null = null;
@@ -186,10 +188,11 @@ export class HistorianController {
     cursors.set('session-enabled-revision', config.enabledRevision);
     if (config.enabledGeneration === null) cursors.delete('global-enabled-generation');
     else cursors.set('global-enabled-generation', config.enabledGeneration);
-    const capacity = MAX_PENDING_EVENTS - store.pending(this.owner);
+    const pending = store.pending(this.owner);
+    const capacity = MAX_PENDING_EVENTS - pending;
     if (capacity < 0) throw new Error('Historian pending capacity invariant violated');
     const evidence: Evidence[] = []; const gaps: string[] = [];
-    const main = this.ctx.sessionManager.getEntries();
+    const main = this.journalEntries.read(this.ctx.sessionManager);
     const start = baseline ? main.length : (cursors.get('main') ?? 0);
     if (start > main.length) throw new Error('Main history shrank; refusing to reset capture cursor');
     const end = Math.min(main.length, start + Math.min(PAGE_RECORDS, capacity));
@@ -231,10 +234,14 @@ export class HistorianController {
       }
       cursors.set('feed-ready', 1);
     }
+    const captured = [...cursors].map(([sourceId, offset]): SourceCursor => ({ sourceId, offset }));
+    // At rest the capture would store the stored state again and no evidence waits for admission: nothing to authorize.
+    const settled = !baseline && evidence.length === 0 && pending === 0 &&
+      JSON.stringify(captureState(previous, true, captured, gaps)) === JSON.stringify(previous);
     // Serialize synchronous capture/admission and commit with defaults mutations, never inference or feed I/O.
-    this.withAuthorization(key, () => {
+    if (!settled) this.withAuthorization(key, () => {
       if (baseline) gaps.push(`${new Date().toISOString()}: Activation/attachment boundary: earlier or offline history was not backfilled; only already captured pending evidence resumes`);
-      store.capture(this.owner, true, [...cursors].map(([sourceId, offset]): SourceCursor => ({ sourceId, offset })), evidence, gaps);
+      store.capture(this.owner, true, captured, evidence, gaps);
       this.configurationFence.captured(key);
       this.attachmentBaseline = false;
       if (this.working === null && !this.worker.busy && this.failures < MAX_RETRIES && performance.now() >= this.retryAt) {
