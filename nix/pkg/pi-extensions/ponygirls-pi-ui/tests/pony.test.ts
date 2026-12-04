@@ -159,6 +159,20 @@ test("checkPonySummary returns the summary with control characters turned into b
   });
 });
 
+test("a segment that is blank once cleaned is left out, and a fact left without segments: text from elsewhere may be empty", () => {
+  const summary = checkPonySummary({
+    state: { text: "1 asks you", state: "attention" },
+    facts: [[
+      { label: "Asks you", value: [{ text: "scout" }, { text: "\n", state: "attention" }] },
+      { label: "Objective", value: [{ text: " \x1b " }] },
+      { label: "Settled", value: [] },
+    ]],
+  });
+  assert.deepEqual(summary, { state: { text: "1 asks you", state: "attention" }, facts: [[{ label: "Asks you", value: [{ text: "scout" }] }]] });
+  assert.throws(() => checkPonySummary({ state: { text: "on", state: "ok" }, facts: [[{ label: "Objective", value: [{ text: "", state: "green" }] }]] }),
+    /summary\.facts\[0\]\[0\]\.value\[0\]\.state is not a state/, "a blank segment is still checked");
+});
+
 test("checkPonySummary names what is wrong with a summary", () => {
   const cases: readonly [string, unknown, RegExp][] = [
     ["nothing", undefined, /summary is not an object/],
