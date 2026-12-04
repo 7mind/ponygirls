@@ -4,7 +4,7 @@ import java.util.UUID
 import java.sql.Connection
 import java.nio.file.Path
 import cats.effect.{IO,Resource}
-import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountFailure,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclaredDirectory,Derived,FailurePath,IndexingAccountTransactions,ImperativeAccountApi,ImperativeSettings,ImperativeTransactions,LoginAttempt,PasswordDerivations,PasswordHasher,TotpVault}
+import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,Derived,FailurePath,IndexingAccountTransactions,ImperativeAccountApi,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordDerivations,PasswordHasher,SignedIn,TotpVault}
 import ponygirls.auth.{AccountEffects,AccountInstallation,AccountRules,AccountSql,AccountSqlOperations,BearerForm,OwnerTokens,TokenIds}
 
 /** Outcome of a password login. A rejection of an imperative account is a value: the transaction that counted
@@ -112,14 +112,22 @@ private[chronicle] object ChronicleAccounts {
   * token that executed it first (None: a browser session). */
 final case class Receipted(result: Result,replayed: Boolean,actor: Option[UUID])
 
-/** `jobs`: the budget of job operations by tokens (JobOperations). `clock`: the clock of Chronicle's wiring, which the
+/** The account plane of a Chronicle process, over the account units ([[AccountUnits]]): the sign-ins, which are its
+  * own; the credentials ([[Credentials]]: the resolutions, the re-check, the renewal, the sign-outs, the token list,
+  * the account view, the imperative core); and the owner's mutations with the reads beside them, which are
+  * PostgreSQL's own until they have their port. The two public constructors build it on PostgreSQL, with the account
+  * units of the database; [[Auth.over]] builds it over other account units, and such an `Auth` refuses what
+  * PostgreSQL alone has.
+  *
+  * `jobs`: the budget of job operations by tokens (JobOperations). `clock`: the clock of Chronicle's wiring, which the
   * imperative core's second-factor and lock checks and the account plane's sign-in window read. */
 final class Auth private (units: AccountUnits, postgres: Option[PostgresAccountUnits], config: Config, val jobs: JobBudget, val clock: java.time.Clock) {
   private def this(postgres: PostgresAccountUnits,config: Config,jobs: JobBudget,clock: java.time.Clock) = this(postgres,Some(postgres),config,jobs,clock)
   /** On PostgreSQL: the account units of `db` (PostgresAccountUnits), and `db` for the owner's mutations. */
   def this(db: Database, config: Config, jobs: JobBudget, clock: java.time.Clock) = this(new PostgresAccountUnits(db),config,jobs,clock)
   def this(db: Database,config: Config) = this(db,config,new JobBudget(JobLimits.production,java.time.Clock.systemUTC()),java.time.Clock.systemUTC())
-  /** The credentials, over the account units alone. */
+  /** The credentials, over the account units alone: the resolutions, the re-check, the renewal, the sign-outs, the
+    * token list, the account view and the imperative core. */
   private val credentials = new Credentials(units,config,clock)
   /** The database of the owner's mutations and of the units that only read an owner's groups, receipts and plans,
     * which are PostgreSQL's own until they have their port: an `Auth` over other account units refuses each of them. */
@@ -140,11 +148,80 @@ final class Auth private (units: AccountUnits, postgres: Option[PostgresAccountU
   private def tokenCredential(i: Identity): Option[AccountCredential] = Credentials.tokenCredential(i)
   private def revoked: DomainError = Credentials.revoked
   private def accountToken(token: ListedToken,operateJobs: Boolean,all: Boolean): AccountToken = Credentials.accountToken(token,operateJobs,all)
-  // The credentials (Credentials): each call its own unit of the account units, a sign-in its units with its
-  // derivations between them.
-  def legacyLogin(attempt: LoginAttempt,r: LoginRequest,previous: Option[String]): LoginOutcome[(LoginResponse,String)] = credentials.legacyLogin(attempt,r,previous)
-  def dispatchedLogin(api: ImperativeAccountApi,attempt: LoginAttempt,access: ImperativeAccess,request: AccountRequest): IO[AccountReply] = credentials.dispatchedLogin(api,attempt,access,request)
-  def accountLogin(attempt: LoginAttempt,loginName: String,password: String): (AccountUser,String) = credentials.accountLogin(attempt,loginName,password)
+  // The sign-ins: Auth's own, each in units of the account units with its derivations between them. Nothing outside
+  // Auth reaches a password verification past its admission: `configuredAccountLogin` and `configuredFallback` are
+  // private.
+  private val allScopes = Credentials.allScopes
+  /** A configured login takes the library's declared sign-in; while imperative accounts are on, any other login is
+    * decided by the imperative core, without a TOTP code. Neither verifies a password in the unit (owner decision
+    * Q266): `derived` holds the derivations made before it began, and a login that needs another raises
+    * `DerivationRequired` before anything is written. The caller lets that end the unit, inside
+    * `Auth.derivations.blocking`, which makes the derivation with no unit open and runs a new one. */
+  private def decide[A](unit: AccountUnit,derived: Derived,loginName: String,password: String,previous: Option[String])(configured: => A)(imperativeUser: SignedIn => A): LoginOutcome[A] =
+    accounts.fold(LoginDecision.NotImperative)(access => credentials.imperative(unit,access,derived).login(loginName,password,None,previous)) match {
+      case LoginDecision.NotImperative => LoginOutcome.Established(configured)
+      case LoginDecision.Imperative(AccountOutcome.Completed(signedIn)) => LoginOutcome.Established(imperativeUser(signedIn))
+      case LoginDecision.Imperative(AccountOutcome.Rejected(reason,locked)) => LoginOutcome.Rejected(reason,locked)
+    }
+  /** The legacy request cannot carry a TOTP code, so an account that requires one is refused. `previous` is the
+    * presented session, which an imperative login replaces. `attempt` is used first. A sign-in that used up its
+    * derivations ends `Auth.DerivationsUsedUp`, which the route answers as it answers a full credential gate. */
+  def legacyLogin(attempt: LoginAttempt,r: LoginRequest,previous: Option[String]): LoginOutcome[(LoginResponse,String)] = {
+    attempt.use()
+    Auth.deriving { derived =>
+      units.write { unit =>
+        decide(unit,derived,r.login,r.password,previous)(login(unit,derived,r)) { signedIn =>
+          (LoginResponse(UserInfo(signedIn.user.id,signedIn.user.login.getOrElse(signedIn.user.id),allScopes),Wire.versions),signedIn.session.secret)
+        }
+      }
+    } match {
+      case LoginOutcome.Rejected(AccountRejection.TotpRequired,_) => LoginOutcome.Rejected(AccountRejection.Unauthorized,None)
+      case outcome => outcome
+    }
+  }
+  /** The sign-in of a configured user in one unit: the library's declared sign-in, which verifies nothing here
+    * (`derived`) and writes the session under its owner's exclusion, judged against the fingerprint the last start
+    * wrote. The presented session is not given to it and stays valid. A declared user whose projection row is not
+    * enabled is disabled in the directory the library is given, so that it answers as for a login that selects nobody:
+    * `unauthorized` after the same one derivation, whatever the password. */
+  private def configuredAccountLogin(unit: AccountUnit,derived: Derived,loginName: String,password: String): (AccountUser,AccountSession) = {
+    Check.text(loginName,128); Check.text(password,1024)
+    val users=credentials.directory(unit)
+    val selected=users.find(user => user.origin==AccountOrigin.Declarative && user.enabled && user.login.contains(loginName))
+    val gated=selected.filterNot(user => unit.enabled(user.id)).fold(users)(off => users.map(user => if(user.id==off.id) user.copy(enabled=false) else user))
+    val session=try unit.accounts.loginReplacing(gated,loginName,password,derived,None).session
+      catch { case AccountFailure("unauthorized") => throw DomainError("unauthorized","invalid credentials") }
+    (selected.getOrElse(throw DomainError("unauthorized","invalid credentials")),session)
+  }
+  private def login(unit: AccountUnit,derived: Derived,r: LoginRequest): (LoginResponse,String) = {
+    val (user,session)=configuredAccountLogin(unit,derived,r.login,r.password)
+    (LoginResponse(UserInfo(user.id,r.login,allScopes),Wire.versions),session.secret)
+  }
+  /** The password login of a configured user, for the configured logins the shared dispatcher hands back. Private:
+    * only `dispatchedLogin` hands it out, to the dispatcher, together with the admission the dispatcher uses first. Its
+    * derivation is made here, between its units, inside the dispatcher's credential gate; the presented session is not
+    * replaced. */
+  private val configuredFallback: DeclarativeLogin = new DeclarativeLogin {
+    def login(login: String,password: String,previous: Option[String]): IO[SignedIn] = IO.blocking {
+      val (user,session)=Auth.deriving(derived => units.write(unit => configuredAccountLogin(unit,derived,login,password)))
+      SignedIn(user,session)
+    }.adaptError { case d: DomainError => AccountFailure(d.code); case _: Auth.DerivationsUsedUp => AccountFailure("unavailable") }
+  }
+  /** `POST /login` with imperative accounts on: the shared dispatcher's sign-in (`ImperativeAccountApi.login`), which uses
+    * `attempt` first and decides every login but a configured one, for which it calls the configured fallback once. */
+  def dispatchedLogin(api: ImperativeAccountApi,attempt: LoginAttempt,access: ImperativeAccess,request: AccountRequest): IO[AccountReply] =
+    api.login(attempt,access.settings,access.declared,imperative(access),configuredFallback,request)
+  /** `attempt` is used first. A sign-in that used up its derivations is `unavailable`, which the account route answers
+    * `503` with `Retry-After`, as it answers a full credential gate. */
+  def accountLogin(attempt: LoginAttempt,loginName: String,password: String): (AccountUser,String) = {
+    attempt.use()
+    Auth.established(try Auth.deriving { derived =>
+      units.write { unit =>
+        decide(unit,derived,loginName,password,None) { val (user,session)=configuredAccountLogin(unit,derived,loginName,password); (user,session.secret) } (signedIn => (signedIn.user,signedIn.session.secret))
+      }
+    } catch { case _: Auth.DerivationsUsedUp => throw DomainError("unavailable","the sign-in could not be decided") })
+  }
+  // The credentials (Credentials): each call its own unit of the account units.
   def imperative(access: ImperativeAccess): ImperativeTransactions = credentials.imperative(access)
   def indexing(plane: AccountPlane): IndexingAccountTransactions = credentials.indexing(plane)
   def accountSession(secret: String): Option[AccountCredential] = credentials.accountSession(secret)
@@ -389,10 +466,10 @@ final class Auth private (units: AccountUnits, postgres: Option[PostgresAccountU
   }
 }
 object Auth {
-  /** The credential logic over account units that are not PostgreSQL's (the in-memory store of the contract suites):
-    * everything that is [[Credentials]]'. What is PostgreSQL's own until it has its port is refused by such an `Auth`
-    * ([[postgresOnly]]): an owner's mutation, a mint and a revocation among them, and a credential judged on a
-    * connection. */
+  /** An `Auth` over account units that are not PostgreSQL's (the in-memory store of the contract suites): its
+    * sign-ins and everything that is [[Credentials]]'. What is PostgreSQL's own until it has its port is refused by
+    * such an `Auth` ([[postgresOnly]]): an owner's mutation, a mint and a revocation among them, and a credential
+    * judged on a connection. */
   private[chronicle] def over(units: AccountUnits,config: Config,jobs: JobBudget,clock: java.time.Clock): Auth = new Auth(units,None,config,jobs,clock)
   /** The refusal of an `Auth` that was built over account units alone, for what only PostgreSQL has: a fault of the
     * wiring, never a reply. */
@@ -411,7 +488,7 @@ object Auth {
   final class DerivationsUsedUp private[Auth] () extends RuntimeException("a sign-in used up its password derivations") with scala.util.control.NoStackTrace
   /** A sign-in that blocks, in the transactions `unit` runs, with its derivations made between them. One that used up
     * its derivations wrote nothing and ends [[DerivationsUsedUp]]. A failure of a transaction itself passes. */
-  private[chronicle] def deriving[A](unit: Derived => A): A = {
+  private def deriving[A](unit: Derived => A): A = {
     var ofUnit = false
     try derivations.blocking { derived =>
       try unit(derived) catch { case failure: AccountFailure => ofUnit = true; throw failure }
