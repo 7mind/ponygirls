@@ -15,7 +15,7 @@ import { CuckooVectors } from './src/vector-runtime.ts';
 import { CuckooCritic } from './src/critic-runtime.ts';
 import { nativeNetworkServices, type CuckooNetworkServices } from './src/network-services.ts';
 import { growthTokens, policyText, validatePolicy } from './src/policy.ts';
-import { REPORT_TYPE, cancelledCheckpoint, capturedCheckpoint, lastCheckpointTime, rejectedCheckpoint, type Checkpoint } from './src/report.ts';
+import { REPORT_TYPE, cancelledCheckpoint, capturedCheckpoint, rejectedCheckpoint, type Checkpoint } from './src/report.ts';
 import { EMPTY_SET, inquiryRecord, knownIds, nextNumbers, unnumberedCompleted, type CurrentSet } from './src/current.ts';
 import type { CuckooBranch } from './src/branch.ts';
 import { createUpdateTool } from './src/update.ts';
@@ -132,7 +132,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
       try { standing.read(ctx); } catch (error) { problem = error; }
       if (problem === null) fault = null; else warn(ctx, problem);
       view.publish(ctx, reports, current.set, config.enabled, fault, display.showJson !== previous);
-      refreshed = { settings: { enabledSource: config.enabledSource, policy: config.policy }, lastCheckpointAt: lastCheckpointTime(ctx.sessionManager.getBranch()) };
+      refreshed = { settings: { enabledSource: config.enabledSource, policy: config.policy }, lastCheckpointAt: branch.lastCheckpointTime(ctx.sessionManager) };
     } catch (error) { warn(ctx, error); view.publish(ctx, [], EMPTY_SET, false, fault, display.showJson !== previous); refreshed = { settings: null, lastCheckpointAt: null }; }
   }
   /** `recordFault` is why the current set cannot be shown, or null. */
