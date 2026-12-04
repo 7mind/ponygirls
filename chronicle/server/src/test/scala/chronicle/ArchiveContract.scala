@@ -436,6 +436,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   private val owned=new MemoryOwnerRows(clock,() => secured())
   /** The receipts the archive keeps of the owner's requests (ContractStore.receipts). */
   def receiptsOf(owner: String): Int = synchronized(owned.receiptsOf(owner))
+  /** The end of an invitation the archive keeps (ContractStore.endInvitation). */
+  def invitationEnd(invitation: UUID): Instant = synchronized(owned.end(invitation))
   /** The archive's units over its state and under its lock: the account units, with the rows of the shared account
     * library (the sessions, the tokens, the fingerprints and the imperative accounts), and over the same units the
     * owner's mutations (MemoryAccountUnits). */
