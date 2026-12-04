@@ -156,6 +156,8 @@ assert builtins.any (h: h.tags == [ "manure-cache" ] && h.command == "mkdir -p \
   darwinMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.host;
 assert builtins.any (h: h.tags == [ "manure-cache" ]) linuxMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
 assert builtins.any (h: h.tags == [ "manure-cache" ]) darwinMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
+assert builtins.any (h: builtins.match ".*/home/alice/.cache/manure.*" h.command != null) linuxMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
+assert builtins.any (h: builtins.match ".*HOME.*cache/manure.*" h.command != null) darwinMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
 assert !(darwinMod.config.home.sessionVariables ? MANURE_CACHE_DIR);
 assert !(darwinMod.config.smind.hm.dev.llm.yolo.sessionVariables ? MANURE_CACHE_DIR);
 assert darwinMod.config.smind.hm.dev.llm.yolo.extraReadWritePaths == [ ];
