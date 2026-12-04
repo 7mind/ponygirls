@@ -1646,17 +1646,20 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   private final class CountedUnits(underlying: Metadata) extends Metadata:
     private val begun = new AtomicInteger
     @volatile private var after: Int => IO[Unit] = _ => IO.unit
+    @volatile private var ended: Int => IO[Unit] = _ => IO.unit
     /** The grants the units put, each as its hash and whether it is a one-time grant. */
     private val grants = new ConcurrentLinkedQueue[(String,Boolean)]
     /** From now on the units are counted from 1, and `next(n)` follows the end of the n-th. */
-    def reset(next: Int => IO[Unit] = _ => IO.unit): IO[Unit] = IO { begun.set(0); after = next }
+    def reset(next: Int => IO[Unit] = _ => IO.unit): IO[Unit] = IO { begun.set(0); after = next; ended = _ => IO.unit }
+    /** As `reset`, with `next(n)` following the end of the n-th unit however it ended: a unit that refuses too. */
+    def resetEnded(next: Int => IO[Unit]): IO[Unit] = IO { begun.set(0); after = _ => IO.unit; ended = next }
     def count: IO[Int] = IO(begun.get)
     /** How many grants the store holds of those that a unit of this adapter put into it, of both kinds: a look into
       * the store for every grant that a request to the adapter can have made. */
     def grantsStored: IO[Int] = underlying.read { tx =>
       grants.asScala.toVector.distinct.count((hash,oneTime) => if oneTime then tx.oneTime(hash).nonEmpty else tx.content(hash).nonEmpty)
     }
-    private def unit[A](work: IO[A]): IO[A] = IO(begun.incrementAndGet()).flatMap(n => work.flatTap(_ => after(n)))
+    private def unit[A](work: IO[A]): IO[A] = IO(begun.incrementAndGet()).flatMap(n => work.flatTap(_ => after(n)).guarantee(ended(n)))
     private final class Putting(tx: MetadataTxn) extends MetadataTxn:
       export tx.{putOneTime as _,putContent as _,*}
       def putOneTime(grant: OneTimeGrant): Unit = { grants.add((grant.hash,true)); tx.putOneTime(grant) }
@@ -2135,6 +2138,46 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       assertEquals((routes.files.opened,routes.files.stillOpen),(1,0))
     }
   yield () }}.unsafeRunSync() }
+
+  test("an internal artifact that is made external between a document navigation's first authorisation and the route's entry into its content again is answered that later authorisation's refusal, 401 password-required, at the root and at the file's path, in the units of the navigation that nothing changed: not the unlock page and not 404; a navigation that its first authorisation refuses password-required is answered the unlock page by that refusal, in one unit of work") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
+    val refusal = (401,Option[wire.ErrorCode](wire.ErrorCode.PasswordRequired),Option("application/json"))
+    /** The status, the failure's code and the content type of the answer to a document navigation of `path` by a bearer. */
+    def asked(path: String): IO[(Int,Option[wire.ErrorCode],Option[String])] = routes.http.app.run(navigated(request(Method.GET,path,Some(f.token)))).flatMap { response =>
+      response.body.compile.to(Array).map(body => (response.status.code,failureCode(body),headerOf(response,"Content-Type")))
+    }
+    for
+      artifact <- uploaded(f,Exact.utf8("0123456789"),Visibility.Internal)
+      id = artifact.artifact.id
+      visible = (as: Visibility) => f.artifacts.patch(f.identity,id,ArtifactPatch(None,Some(as),TtlPatch.Unchanged)).void
+      // Beside them, the same navigation with no change in between. A bearer is no session to exchange, so the route
+      // enters its content again, whose authorisation refuses as the first did.
+      _ <- routes.units.reset()
+      unchanged <- asked(s"/view/$id/")
+      units <- routes.units.count
+      // Made external when the first authorisation has ended, refused: the content's authorisation is a later unit
+      // of the request, and its refusal is the route's failure answer (owner decision Q383).
+      _ <- routes.units.resetEnded(n => if n == 1 then visible(Visibility.External) else IO.unit)
+      atRoot <- asked(s"/view/$id/")
+      rootUnits <- routes.units.count
+      _ <- visible(Visibility.Internal) *> routes.units.resetEnded(n => if n == 1 then visible(Visibility.External) else IO.unit)
+      atPath <- asked(s"/view/$id/a.txt")
+      pathUnits <- routes.units.count
+      // The ordinary locked landing: the artifact is external from the first unit on, and the navigation has no
+      // grant. Its first authorisation's refusal is the unlock page's, and the content is not asked again.
+      _ <- routes.units.reset()
+      landing <- routes.http.app.run(navigated(request(Method.GET,s"/view/$id/")))
+      page <- landing.as[String]
+      landingUnits <- routes.units.count
+      _ <- routes.units.reset()
+      _ <- IO {
+        assertEquals(unchanged,(401,Option[wire.ErrorCode](wire.ErrorCode.GrantRequired),Option("application/json")))
+        assertEquals((atRoot,rootUnits),(refusal,units),"the artifact's root")
+        assertEquals((atPath,pathUnits),(refusal,units),"the file's path")
+        assertEquals((landing.status.code,headerOf(landing,"Content-Type").exists(_.startsWith("text/html")),page.contains("password"),landingUnits),(200,true,true,1))
+        assertEquals((routes.files.opened,routes.files.stillOpen),(0,0))
+      }
+    yield ()
+  }}.unsafeRunSync() }
 
 final class HttpMemorySuite extends HttpContract(MemoryLeg)
 final class HttpPostgresSuite extends HttpContract(PostgresLeg)
