@@ -54,7 +54,9 @@ test('trusted project thresholds and enablement inherit independently into a ses
   assert.match(f.notifications.at(-1).message, /archive trigger 64000 \(80%\), release toward 24000 \(30%\)/);
   await f.command('inherit'); await f.command('project thresholds inherit');
   assert.match(f.notifications.at(-1).message, /archive trigger 56000 \(70%\), release toward 40000 \(50%\)/);
-  assert.equal(f.preferences.read().enabled, false);
+  await f.command('project off');
+  assert.ok(!f.active().includes(RECALL_TOOL));
+  assert.deepEqual(f.preferences.readOverrides(), {});
 });
 
 // Specified: a root union reaches Anthropic models as an empty parameter list, so the model would see no argument of the tool.
@@ -88,8 +90,8 @@ test('the recall tool declares one root object, and each action checks the field
 
 // Controller behavior is identical against the in-memory preference port and real FS adapter.
 for (const backend of ["memory", "filesystem"]) {
-  test(`${backend}: default-off inert, persistent controls, bounded badge and no implicit inference`, async (t) => {
-    const f = fixture(t, backend); productionHistory(f.manager); f.start();
+  test(`${backend}: explicit global off is inert; persistent controls, bounded badge and no implicit inference`, async (t) => {
+    const f = fixture(t, backend); f.preferences.writeOverrides({ enabled: false }); productionHistory(f.manager); f.start();
     assert.equal(f.tools.get(RECALL_TOOL).exposure, "hidden");
     assert.equal(f.widgets.at(-1)[1], undefined);
     assert.equal(f.boundary(), undefined);
@@ -141,10 +143,9 @@ for (const backend of ["memory", "filesystem"]) {
     const f = fixture(t, backend); f.start();
     const reader = backend === "filesystem" ? new FilePreferenceStore(f.preferences.path) : f.preferences;
     const other = controller(reader, SessionManager.inMemory()); other.start();
-    await f.command("on");
-    await other.command("status"); assert.match(other.notifications.at(-1).message, /OFF \(inherited global default\)/);
-    await other.command("default on");
     await f.command("off");
+    await other.command("status"); assert.match(other.notifications.at(-1).message, /ON \(inherited global default\)/);
+    await other.command("default on");
     await f.command("status"); assert.match(f.notifications.at(-1).message, /OFF \(session override; global default ON\)/);
     other.handlers.get("context")({ messages: [] }, other.ctx);
     assert.ok(other.active().includes(RECALL_TOOL));
@@ -171,11 +172,10 @@ for (const backend of ["memory", "filesystem"]) {
   test(`${backend}: global thresholds change real selection while session override stays ON`, async (t) => {
     const f = fixture(t, backend); productionHistory(f.manager); f.start(); await f.command("on");
     await f.command("default thresholds 100 90");
-    assert.equal(f.preferences.read().enabled, false);
     assert.equal(f.boundary(), undefined, "higher trigger suppresses this otherwise eligible history");
     await f.command("default thresholds 60 40");
     assert.ok(f.boundary().entries.length > 0);
-    assert.deepEqual(f.preferences.read(), { enabled: false, highWatermark: 0.6, lowWatermark: 0.4 });
+    assert.deepEqual(f.preferences.readOverrides(), { thresholds: { highWatermark: 0.6, lowWatermark: 0.4 } });
     f.ctx.getContextUsage = () => ({ tokens: 71000, contextWindow: 80000, percent: 88.75 });
     await f.command("status");
     assert.match(f.notifications.at(-1).message, /48000 \(60%\).*32000 \(40%\)/);
@@ -242,7 +242,7 @@ for (const backend of ["memory", "filesystem"]) {
     assert.equal(reloaded.boundary().entries.filter((e) => e.type === "context_edit").length, 2);
     await f.command("thresholds inherit");
     assert.equal(reloaded.boundary(), undefined);
-    assert.deepEqual(f.preferences.read(), { enabled: false, highWatermark: 1, lowWatermark: 0.9 });
+    assert.deepEqual(f.preferences.readOverrides(), { thresholds: { highWatermark: 1, lowWatermark: 0.9 } });
   });
 }
 
@@ -381,7 +381,7 @@ test("cross-instance preference changes are observed before the next request; in
   assert.equal(f.notifications.filter((n) => n.level === "error").length, 1, "one visible warning per outage");
   assert.ok(f.widgets.at(-1)[1], "fault isn't displayed as a valid OFF state");
   new FilePreferenceStore(f.preferences.path).write({ ...DEFAULT_PREFERENCES });
-  await f.command("off"); assert.equal(f.preferences.read().enabled, false);
+  await f.command("off"); assert.equal(f.preferences.read().enabled, true);
 });
 
 test("invalid session settings stop selection visibly and a later explicit override repairs them", async (t) => {

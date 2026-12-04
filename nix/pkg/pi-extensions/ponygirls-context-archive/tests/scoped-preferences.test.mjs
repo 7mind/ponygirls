@@ -19,10 +19,10 @@ test('global sparse overrides distinguish inheritance without changing legacy fu
   for (const legacy of ['{"version":1,"enabled":true}\n', '{"version":2,"enabled":false,"highWatermark":0.6,"lowWatermark":0.4}\n']) {
     writeFileSync(path, legacy); store.readOverrides(); store.read(); assert.equal(readFileSync(path, 'utf8'), legacy);
   }
-  store.writeOverrides({ enabled: true });
-  assert.deepEqual(store.read(), { ...DEFAULT_PREFERENCES, enabled: true });
+  store.writeOverrides({ enabled: false });
+  assert.deepEqual(store.read(), { ...DEFAULT_PREFERENCES, enabled: false });
   store.writeOverrides({ thresholds: { highWatermark: 0.8, lowWatermark: 0.3 } });
-  assert.deepEqual(store.read(), { enabled: false, highWatermark: 0.8, lowWatermark: 0.3 });
+  assert.deepEqual(store.read(), { enabled: true, highWatermark: 0.8, lowWatermark: 0.3 });
   store.writeOverrides({}); assert.deepEqual(store.readOverrides(), {}); assert.deepEqual(store.read(), DEFAULT_PREFERENCES);
   store.write({ enabled: false, highWatermark: 0.9, lowWatermark: 0.7 });
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { version: 2, enabled: false, highWatermark: 0.9, lowWatermark: 0.7 });

@@ -15,6 +15,7 @@ import { join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER } from "@ponygirls/pi-ui";
 import { Supervisor } from "../src/supervisor.ts";
+import { GateController } from "../src/gate.ts";
 import { DEFAULT_LIMITS } from "../src/scheduler.ts";
 import { WorkerHandle } from "../src/worker-launch.ts";
 
@@ -25,7 +26,7 @@ type Handler = (event: unknown, ctx: unknown) => Promise<void>;
 
 type Schema = { properties?: Record<string, Schema>; items?: Schema; anyOf?: Schema[] };
 
-async function loadExtension(agentDir: string): Promise<{ tools: Map<string, ToolExecute>; schemas: Map<string, Schema>; descriptions: Map<string, string>; commands: Map<string, string>; handlers: Map<string, Handler>; sent: Submission[]; ctx: unknown; events: EventEmitter }> {
+async function loadExtension(agentDir: string): Promise<{ tools: Map<string, ToolExecute>; schemas: Map<string, Schema>; descriptions: Map<string, string>; commands: Map<string, string>; handlers: Map<string, Handler>; sent: Submission[]; ctx: unknown; events: EventEmitter; active: string[] }> {
   process.env["PI_CODING_AGENT_DIR"] = agentDir;
   process.env["PI_SUBAGENTS_SDK_ROOT"] = process.env["PI_SUBAGENTS_SDK_ROOT"] ?? "/nonexistent-sdk";
   const tools = new Map<string, ToolExecute>();
@@ -34,17 +35,22 @@ async function loadExtension(agentDir: string): Promise<{ tools: Map<string, Too
   const commands = new Map<string, string>();
   const handlers = new Map<string, Handler>();
   const sent: Submission[] = [];
+  const active: string[] = [];
   const events = new EventEmitter();
   const pi = {
     events: {
       on: (channel: string, handler: (value: unknown) => void) => { events.on(channel, handler); return () => { events.off(channel, handler); }; },
       emit: (channel: string, value: unknown) => { events.emit(channel, value); },
     },
-    registerTool: (t: { name: string; execute: ToolExecute; parameters: Schema; description: string }) => {
+    registerTool: (t: { name: string; execute: ToolExecute; parameters: Schema; description: string; defaultActive?: boolean }) => {
       tools.set(t.name, t.execute);
       schemas.set(t.name, t.parameters);
       descriptions.set(t.name, t.description);
+      // As pi does: registering a tool declares it to the model unless it says otherwise.
+      if (t.defaultActive !== false) active.push(t.name);
     },
+    getActiveTools: () => [...active],
+    setActiveTools: (names: string[]) => { active.splice(0, active.length, ...names); },
     registerCommand: (name: string, command: { description: string }) => { commands.set(name, command.description); },
     registerMessageRenderer: () => {},
     on: (event: string, h: Handler) => handlers.set(event, h),
@@ -66,7 +72,7 @@ async function loadExtension(agentDir: string): Promise<{ tools: Map<string, Too
     ui: { notify: () => {}, setWidget: () => {}, theme: { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text, bold: (text: string) => text } },
     isProjectTrusted: () => true,
   };
-  return { tools, schemas, descriptions, commands, handlers, sent, ctx, events };
+  return { tools, schemas, descriptions, commands, handlers, sent, ctx, events, active };
 }
 
 test("the /agents command says what it is for, in at most 60 characters and without syntax", async () => {
@@ -173,7 +179,7 @@ test("capacity tool descriptions explain descendant authority and reclaimable op
     assert.match(descriptions.get("close_agent")!, new RegExp(`\\(default cap ${DEFAULT_LIMITS.maxOpenAgents}\\)`));
     const cap = new RegExp(`default ${DEFAULT_LIMITS.maxOpenAgents}-agent cap`);
     assert.match(descriptions.get("spawn_agent")!, cap);
-    assert.match(childToolSpec<TSchema>(Type, "spawn_agent").description, cap);
+    assert.match(childToolSpec<TSchema>(Type, "spawn_agent", "worktree").description, cap);
     assert.match(descriptions.get("close_agent")!, /cumulative usage.*preserved/);
     for (const name of ["spawn_agent", "send_message", "close_agent"]) assert.doesNotMatch(descriptions.get(name)!, /lifetime.*cap|cannot refund/);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
@@ -428,7 +434,7 @@ test("the governing send_message forwards the spawn gate schema and does not exp
   const { schemas, tools, handlers, ctx } = await loadExtension(agentDir);
   try {
     assert.deepEqual(schemas.get("send_message")!.properties!["gate"], schemas.get("spawn_agent")!.properties!["gate"]);
-    assert.equal((childToolSpec<TSchema>(Type, "send_message").parameters as Schema).properties?.["gate"], undefined);
+    assert.equal((childToolSpec<TSchema>(Type, "send_message", "worktree").parameters as Schema).properties?.["gate"], undefined);
     const result = await tools.get("send_message")!("id", {
       target: "missing", mode: "note", message: "not a task", gate: { model: { provider: "p", id: "m" }, thinkingLevel: "low", prompt: "rubric" },
     }, undefined, undefined, ctx);
@@ -455,6 +461,82 @@ test("review panels and advisory dispatch are exposed by the governing schemas",
     assert.equal(spawn["review"]!.properties!["checks"], undefined);
     assert.equal(spawn["review"]!.properties!["promisedOutputs"], undefined);
   } finally {
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+const CORE_TOOLS = ["spawn_agent", "send_message", "list_agents", "read_agent", "wait_agent", "interrupt_agent", "close_agent"];
+
+test("manage_gate is declared from the session's first gated or reviewed run on", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-gate-controls-"));
+  // What a spawn or a follow-up does is the supervisor's (tests/gate-lifecycle.test.ts, tests/gated-followup.test.ts);
+  // here only what the tools do with its outcome.
+  const spawned = t.mock.method(Supervisor.prototype, "spawn", async () => ({ agentId: "agent", taskRunId: "run" }));
+  const sent = t.mock.method(Supervisor.prototype, "sendMessage", async () => ({ messageId: "message", taskRunId: "run" }));
+  const specification = { model: { provider: "test", id: "model" }, thinkingLevel: "low", prompt: "rubric" };
+  const session = async (name: string) => {
+    const agentDir = join(dir, name);
+    mkdirSync(agentDir);
+    const extension = await loadExtension(agentDir);
+    const ctx = { ...(extension.ctx as object), sessionManager: { getSessionId: () => `sess-${name}` } };
+    assert.ok(extension.tools.has("manage_gate"), "it is registered");
+    assert.deepEqual(extension.active, CORE_TOOLS, "the tools declared when the extension loads");
+    await extension.handlers.get("session_start")!({}, ctx);
+    assert.deepEqual(extension.active, CORE_TOOLS, "a session whose store holds no gated run");
+    return {
+      spawn: (extra: Record<string, unknown>) => extension.tools.get("spawn_agent")!("spawn", { task_name: "k", message: "m", profile: "reader", ...extra }, undefined, undefined, ctx),
+      send: (extra: Record<string, unknown>) => extension.tools.get("send_message")!("send", { target: "agent", mode: "task", message: "next", ...extra }, undefined, undefined, ctx),
+      active: extension.active,
+      close: () => extension.handlers.get("session_shutdown")!({ reason: "quit" }, ctx),
+    };
+  };
+  const refuse = async () => { throw new Error("INVALID: refused by the stand-in"); };
+  try {
+    const gated = await session("gated");
+    assert.notEqual((await gated.spawn({})).isError, true);
+    assert.deepEqual(gated.active, CORE_TOOLS, "a spawn without a gate or a review");
+    spawned.mock.mockImplementationOnce(refuse);
+    assert.equal((await gated.spawn({ gate: specification })).isError, true);
+    assert.deepEqual(gated.active, CORE_TOOLS, "a spawn with a gate that was refused");
+    assert.notEqual((await gated.spawn({ gate: specification })).isError, true);
+    assert.deepEqual(gated.active, [...CORE_TOOLS, "manage_gate"], "a spawn with a gate declares it and changes nothing else");
+    assert.notEqual((await gated.spawn({ gate: specification })).isError, true);
+    assert.deepEqual(gated.active, [...CORE_TOOLS, "manage_gate"], "it is declared once");
+    await gated.close();
+
+    const reviewed = await session("reviewed");
+    assert.notEqual((await reviewed.spawn({ review: specification })).isError, true);
+    assert.deepEqual(reviewed.active, [...CORE_TOOLS, "manage_gate"], "a spawn with an advisory review");
+    await reviewed.close();
+
+    const followup = await session("followup");
+    assert.notEqual((await followup.send({})).isError, true);
+    assert.deepEqual(followup.active, CORE_TOOLS, "a follow-up without a gate");
+    sent.mock.mockImplementationOnce(refuse);
+    assert.equal((await followup.send({ gate: specification })).isError, true);
+    assert.deepEqual(followup.active, CORE_TOOLS, "a gated follow-up that was refused");
+    assert.notEqual((await followup.send({ gate: specification })).isError, true);
+    assert.deepEqual(followup.active, [...CORE_TOOLS, "manage_gate"], "a gated follow-up");
+    await followup.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("opening a session whose store holds a gated or reviewed run declares manage_gate", async (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), "subagents-gate-controls-"));
+  // Whether the store holds one is the controller's (tests/gate-lifecycle.test.ts).
+  const holds = t.mock.method(GateController.prototype, "hasTasks", () => true);
+  const { handlers, ctx, active } = await loadExtension(agentDir);
+  try {
+    assert.deepEqual(active, CORE_TOOLS, "before the session is bound");
+    await handlers.get("session_start")!({}, ctx);
+    assert.equal(holds.mock.callCount(), 1);
+    assert.deepEqual(active, [...CORE_TOOLS, "manage_gate"]);
+    await handlers.get("session_start")!({ reason: "reload" }, ctx);
+    assert.deepEqual(active, [...CORE_TOOLS, "manage_gate"], "a reload keeps it, once");
+  } finally {
+    await handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
     rmSync(agentDir, { recursive: true, force: true });
   }
 });
@@ -500,7 +582,7 @@ test("repo_path is exposed only by the governing schema and mapped to source sel
   try {
     assert.ok(extension.schemas.get("spawn_agent")!.properties!["repo_path"]);
     assert.match(extension.descriptions.get("spawn_agent")!, /repo_path selects a committed Git top-level/);
-    const childSchema = childToolSpec<TSchema>(Type, "spawn_agent").parameters as Schema;
+    const childSchema = childToolSpec<TSchema>(Type, "spawn_agent", "worktree").parameters as Schema;
     assert.equal(childSchema.properties!["repo_path"], undefined);
     const spawn = extension.tools.get("spawn_agent")!;
     const relative = await spawn("relative", { task_name: "relative", message: "m", profile: "writer", repo_path: "child" }, undefined, undefined, ctx);

@@ -87,7 +87,8 @@ Markdown; use the `code` shape for standalone snippets. Plain strings are
 never guessed to be Markdown or code. Leave numeric facts as JSON numbers.
 Verify the persisted content through `get`, following the existing CAS,
 privacy, and accounting rules. A skill draft remains inert until a separate
-explicit installation action.
+explicit installation action. Which types of record use which typed nodes:
+[record types](record-types.md).
 
 ## Rendering boundary
 
