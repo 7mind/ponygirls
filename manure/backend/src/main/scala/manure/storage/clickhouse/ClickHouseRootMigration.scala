@@ -39,7 +39,9 @@ import ponygirls.storage.{StorageFailure,StorageFailureClass}
   *    loses, and what its `work` returned is dropped; a commit that changed neither row (a start's mark) does not
   *    fail it. That is the cost: the opening read and one statement more for every unit that writes nothing, which
   *    is what a command that is replayed over its own receipt runs. A change made after that read is after the
-  *    unit. Of two such units one commits after the other and reads what it left, or one fails
+  *    unit. The second read is a unit of its own and passes the readers' admission: where that refuses it, or the
+  *    read fails by the store, the caller is answered that failure after `work` has run, and nothing of the unit
+  *    exists. Of two such units one commits after the other and reads what it left, or one fails
   *    `conflict-with-writer` and nothing of it exists. Nothing waits: there is no wait to bound. On a database
   *    without the log it fails by the engine (`store-unavailable`), and on tables that `migrate` has not laid out
   *    it is refused `store-not-laid-out`: in both cases as the store, with no domain code.

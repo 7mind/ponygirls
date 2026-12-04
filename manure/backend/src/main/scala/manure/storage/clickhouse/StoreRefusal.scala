@@ -17,7 +17,11 @@ package manure.storage.clickhouse
   * without the engine's log fails a unit `store-unavailable`) and those of its queue and its readers' admission.
   * The last are the shared runtime's `ponygirls.runtime.RuntimeFailure` with the codes `admission-full`,
   * `admission-timeout` and `runtime-closed`: the type and the codes by which the service's callers know a refused
-  * admission on PostgreSQL as well, so the storage does not translate them. Their unit did not start.
+  * admission on PostgreSQL as well, so the storage does not translate them. Their unit did not start, on one path
+  * but for its end: an `exclusive` unit of the root commands that wrote nothing ends with a reading unit of the
+  * engine ([[ClickHouseRootMigration]]), and where the readers' admission refuses that one the caller is answered
+  * the refusal after its `work` has run. Only the closing read did not start then; the unit wrote nothing, nothing
+  * of it exists, and what its `work` returned is dropped.
   *
   * The message is the reason's code and holds nothing of a row.
   */
