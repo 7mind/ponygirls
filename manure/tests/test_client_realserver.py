@@ -459,7 +459,7 @@ class TestRealServer(unittest.TestCase):
                 resps = [json.loads(ln) for ln in lines]
                 by_id = {r.get("id"): r for r in resps}
                 self.assertEqual(by_id[2]["result"], {})
-                self.assertEqual(len(by_id[3]["result"]["tools"]), 9)
+                self.assertEqual(len(by_id[3]["result"]["tools"]), 12)
                 self.assertNotIn("isError", by_id[4]["result"])
                 self.assertNotIn("isError", by_id[5]["result"],
                                  msg=by_id[5]["result"])
@@ -924,7 +924,7 @@ try {
   const tools = await client.listTools();
   const good = await client.callTool({ name: 'whoami', arguments: {} });
   const bad = await client.callTool({ name: 'get_artifact', arguments: { artifact_id: '0'.repeat(32) } });
-  if (tools.tools.length !== 9 || good.isError || !bad.isError)
+  if (tools.tools.length !== 12 || good.isError || !bad.isError)
     throw new Error('official SDK lifecycle/tools/call invariant failed');
   const identity = JSON.parse(good.content.find(c => c.type === 'text').text);
   if (!identity.user_id)
@@ -951,7 +951,7 @@ try {
                 self.assertEqual(proc.returncode, 0,
                     msg=f"A4 FAIL — official SDK lifecycle failed: {proc.stderr[:2000]}")
                 obj = json.loads(proc.stdout.strip().splitlines()[-1])
-                self.assertEqual(obj["toolCount"], 9)
+                self.assertEqual(obj["toolCount"], 12)
                 self.assertTrue(obj["successfulToolsCall"])
                 self.assertTrue(obj["domainErrorToolsCall"])
             finally:

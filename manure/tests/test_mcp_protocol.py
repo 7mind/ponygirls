@@ -1,7 +1,7 @@
 """MCP stdio JSON-RPC 2.0 behavioral tests (contract v0.2 §10).
 
 Covers: initialize negotiation (supported + offered-downgrade),
-tools/list (9 tools+schemas+annotations), tools/call round-trip,
+tools/list (12 tools+schemas+annotations), tools/call round-trip,
 JSON-RPC error shapes, stdout-purity, SDK-client interop (skip w/o SDK);
 malformed lifecycle, official schemas, nulls and capabilities (hardening).
 Pure-stdlib protocol always; SDK path discovered via env/repo.
@@ -136,17 +136,17 @@ class TestMcpProtocol(unittest.TestCase):
         names = sorted(t["name"] for t in tools)
         self.assertEqual(names, sorted(["whoami", "list_artifacts", "search", "get_artifact", "get_manifest",
                                         "upload_artifact", "fetch_artifact", "delete_artifact",
-                                        "rotate_external_password"]))
+                                        "rotate_external_password", "get_values", "set_values", "set_editable"]))
         # schemas strict objects + annotations present
         for t in tools:
             self.assertIn("inputSchema", t)
             self.assertEqual(t["inputSchema"].get("type"), "object")
             self.assertIn("annotations", t)
         ann = {t["name"]: t["annotations"] for t in tools}
-        for n in ("whoami", "list_artifacts", "search", "get_artifact", "get_manifest"):
+        for n in ("whoami", "list_artifacts", "search", "get_artifact", "get_manifest", "get_values"):
             self.assertTrue(ann[n].get("readOnlyHint"))
             self.assertTrue(ann[n].get("idempotentHint"))
-        for n in ("upload_artifact", "fetch_artifact", "delete_artifact", "rotate_external_password"):
+        for n in ("upload_artifact", "fetch_artifact", "delete_artifact", "rotate_external_password", "set_values", "set_editable"):
             self.assertTrue(ann[n].get("openWorldHint"))
 
     def test_jsonrpc_error_shapes(self):
@@ -356,7 +356,7 @@ await client.close();
                 _srv.shutdown()
                 _srv.server_close()
             obj = json.loads(proc.stdout.strip().splitlines()[-1])
-            self.assertEqual(obj["toolCount"], 9)
+            self.assertEqual(obj["toolCount"], 12)
             self.assertFalse(obj["whoErr"])
             self.assertTrue(obj["badErr"])
 

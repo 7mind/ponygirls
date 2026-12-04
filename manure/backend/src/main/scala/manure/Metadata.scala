@@ -73,6 +73,15 @@ trait MetadataReads:
   def receipts(id: String, path: String): Vector[Receipt]
   def oneTime(hash: String): Option[OneTimeGrant]
   def content(hash: String): Option[ContentGrant]
+  /** What the store keeps of the artifact's values beside them ([[Editing]]); none for an artifact that was never
+    * opened for editing, and for an unknown id. */
+  def editing(id: String): Option[Editing]
+  /** Every key of the artifact with its value, in the order of the keys (unsigned UTF-8 bytes); none for an unknown
+    * id. At most `Limits.maxValueKeys` keys and `Limits.maxValuesBytes` bytes, which the writer keeps. */
+  def values(id: String): Vector[ValueEntry]
+  /** The edits of the artifact whose revision is below `before` (every edit without it), the newest first, at most
+    * `limit`, which is positive; fewer than `limit` only when none is older. */
+  def edits(id: String, before: Option[Long], limit: Int): Vector[Edit]
 /** The view of a unit of work of [[Metadata]] that may write: what [[MetadataReads]] reads, and every call that
   * writes. */
 trait MetadataTxn extends MetadataReads:
@@ -82,8 +91,10 @@ trait MetadataTxn extends MetadataReads:
     * unit of work of [[SearchStore]] sees one without the other. A ready artifact becomes the head of its source
     * under the version of this content; an artifact in any other state is hidden from every query. */
   def put(artifact: Artifact): Unit
-  /** Deletes the artifact with its receipts, grants, recoverable password and search snapshots and, in this unit of
-    * work, hides it from every query ([[SearchProjection.remove]]); nothing, and `false`, for an unknown id.
+  /** Deletes the artifact with its receipts, grants, recoverable password, values, edits and search snapshots and, in
+    * this unit of work, hides it from every query ([[SearchProjection.remove]]); nothing, and `false`, for an unknown
+    * id. The values and the edits of one artifact are bounded by the limits (`Limits.maxValueKeys`,
+    * `Limits.maxEdits`), so they leave in the unit that removes the artifact.
     *
     * '''In parts.''' A store may bound how much one unit of work changes (`unit-too-large`), and the grants and the
     * snapshots of one artifact grow under no limit of the configuration. So a store may remove a part and answer
@@ -93,6 +104,12 @@ trait MetadataTxn extends MetadataReads:
     * then it is stored and served by its id. PostgreSQL removes everything in one unit and answers `false`. */
   def delete(id: String): Boolean
   def putExternalPassword(id: String, password: Option[ExternalPasswordSecret]): Unit
+  /** Stores what the store keeps of a stored artifact's values beside them, in the place of what it had. */
+  def putEditing(editing: Editing): Unit
+  /** Applies one edit of a stored artifact: keeps it as the edit of its revision, removes the keys it removes and
+    * sets the keys it sets. The caller has judged the limits on the values as the unit read them and stores the
+    * artifact's [[Editing]] with this revision in the same unit; a revision that the artifact already has is refused. */
+  def putEdit(edit: Edit): Unit
   def putReceipt(receipt: Receipt): Unit
   def deleteReceipt(id: String, path: String, offset: Long): Unit
   /** Removes the receipts of the artifact. What it removes is bounded by the limits: a receipt for each chunk and
