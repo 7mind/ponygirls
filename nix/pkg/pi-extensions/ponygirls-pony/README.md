@@ -51,6 +51,8 @@ holds the keys that open its panes and settings.
 - A line above the hints after a key: the action's command is not a command of
   this session, so nothing was sent.
 - A state too long for the room beside the names is shown under its name.
+- A list longer than the pane shows whole entries around the selected one, and
+  the title says which: `12–17 of 17 extensions`.
 
 ## How the extensions are found
 
@@ -91,4 +93,9 @@ section "Overview entries". A new place in the list is a new line in
 - The shortcut opens the pane only while the editor has the focus: Pi hands
   extension shortcuts to the editor.
 - An action's key is `⏎`, a lower-case letter other than `q`, a digit or `?`.
+- Pi's event bus is a Node `EventEmitter`, and every entry is one listener on
+  one of its channels. With more than ten entries Node issues its
+  listener-leak warning once (`MaxListenersExceededWarning`). Pi's
+  command-line program silences process warnings, so nothing is shown there; a
+  program that embeds the SDK, like this extension's own check, logs the line.
 - The extension registers no tool and adds nothing to the model's context.
