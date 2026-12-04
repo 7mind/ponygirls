@@ -148,7 +148,10 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
       assertEquals(auth.browser(cookie),identity)
     }
   }}
-  on(StorePart.Accounts)("an imperative account: its sign-up and a sign-in that presents no session advance neither epoch; a sign-in that replaces the presented session advances the security epoch, and so does the core's revocation of the account's sessions, at its password change and at an administrator's disabling") { store { s =>
+  // A password change and an administrator's disabling also write the account's user row, which advances the epoch
+  // by itself. An account that begins to require its second factor writes no user's row: there the advance is the
+  // core's revocation alone, of the sessions it removes.
+  on(StorePart.Accounts)("an imperative account: its sign-up and a sign-in that presents no session advance neither epoch; a sign-in that replaces the presented session advances the security epoch, and so does the core's revocation of the account's sessions, at its password change, when the account begins to require its second factor, which writes no user's row, and at an administrator's disabling") { store { s =>
     val declared=switchedOn(s.config)
     s.lifecycle.start(s.declaration(declared),_ => ())
     val auth=s.auth(declared); val accounts=new Dispatcher(auth)
@@ -164,6 +167,11 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     secures(s,"a password change") { fourth=accounts.changePassword(name,third,imperativePassword,"another synthetic imperative") }
     assertEquals(List(second,third).map(cookie => refusal(auth.browser(cookie))),List(sessionRefused,sessionRefused))
     assertEquals(auth.browser(fourth).user.id,name)
+    // The account requires its second factor from now on: every other session of it is ended, the caller's is kept.
+    val fifth=signIn(auth,name,"another synthetic imperative")
+    assertEquals(List(fourth,fifth).map(auth.browser(_).user.id),List(name,name))
+    secures(s,"an account that begins to require its second factor")(accounts.requireTotp(name,fourth))
+    assertEquals((refusal(auth.browser(fifth)),auth.browser(fourth).user.id),(sessionRefused,name))
     val administrator=signIn(auth,"a")
     secures(s,"an administrator's disabling")(accounts.setEnabled("a",administrator,name,false))
     assertEquals(refusal(auth.browser(fourth)),sessionRefused)
