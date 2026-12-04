@@ -64,6 +64,36 @@ implements the pane parts; use it instead of formatting by hand.
   tight slots at any width; Pi can then drop wide details instead of clipping
   a label or key hint.
 
+## Overview entries
+
+An extension with a pane, settings or a state worth a look offers one entry to
+the `/pony` overview: `providePonyEntry(pi.events, entry)` in its factory. The
+overview lists what answers; neither side imports the other.
+
+- **Place**: `PONY_ORDER`. The hundreds are groups: what works for the user or
+  waits for the user, what shapes the session, reference panes.
+- **State text**: lower case, at most about 40 characters, state first and
+  where it comes from second, joined with ` · ` (`on · 3 objectives`,
+  `off · global`, `2 running · 1 asks you`).
+- **State**: the worst that applies, classified as the extension's badge and
+  status pane classify it: `error` (failing, or holding something failed that
+  needs repair), `attention` (something waits for the user), `running` (work
+  in progress now), `ok` (on and healthy), `settled` (off, not configured,
+  finished, nothing to report).
+- **Facts**: one group of at most four, with the labels and wording of the
+  extension's own pane. The rules for panes above apply: zeros stay quiet, no
+  standing disclaimers, an empty state says how to get content.
+- **Actions**: the extension's own slash commands, each doing what its label
+  says when sent as written. `PONY_ENTER` opens the main pane, `s` the
+  settings; other panes take a lower-case letter, a digit or `?`.
+- **`summary` costs nothing**: it is called about once a second while the
+  overview is open. It is synchronous and reports what the extension holds in
+  memory, or what its status command already reads from small files. It starts
+  no process, makes no request, arms no timer and reads no log or session file.
+- **A condition is a state, not a throw**: off, not configured and nothing yet
+  are states. `summary` throws only when the extension cannot report at all;
+  the overview then shows `status unavailable` with the message.
+
 ## Transcript
 
 - One line per event the user cares about; detail expands with ctrl+o.
