@@ -32,6 +32,4 @@ with tempfile.TemporaryDirectory(prefix='provider-hyphen-admin-') as name:
         assert result.stdout.strip()=='owned-admin'
     finally:
         subprocess.run([pg+'/pg_ctl','-D',data,'-m','fast','-w','-t','30','stop'],check=True,capture_output=True,timeout=45)
-receipt={'cases':2,'tests':['initdb-hyphen-admin-preserved','quoted-hba-hyphen-admin-peer-authentication'],'failures':0,'errors':0,'skips':0,'scope':'Disposable PG18 with exact fixture peer map; production admin principal is not rewritten.'}
-if len(sys.argv)>1: Path(sys.argv[1]).write_text(json.dumps(receipt,indent=2)+'\n')
 print('PASS: hyphenated admin initdb identity and quoted HBA peer mapping')

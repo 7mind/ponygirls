@@ -185,6 +185,5 @@ pkgs.runCommand "shared-three-service-provider-module-composition" { nativeBuild
   jq -e --slurpfile before ${systemCommand system "haystack"} 'del(.storage, .clickhouse) == ($before[0] | del(.database))' ${systemCommand systemClickhouse "haystack"}
   jq -e '.indexing == {defaultEnabled:false,allowOptIn:true,allowOptOut:true}' "$(manureTemplate ${systemCommand systemIndexing "manure"})"
   jq -e '.indexing == {defaultEnabled:false,allowOptIn:true,allowOptOut:true,annotationSessions:2,embeddingRequests:8,embeddingBatchSize:16,annotationContinuations:true}' ${systemCommand systemIndexing "chronicle"}
-  mkdir "$out"
-  printf '%s\n' 'Actual HM+NixOS three-service modules (and Blabber on Home Manager): one provider, independent database/migration units, model-independent migrations, app-disable/provider retention and unrelated-package restart identity.' > "$out/scope"
+  touch "$out"
 ''
