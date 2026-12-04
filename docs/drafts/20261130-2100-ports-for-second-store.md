@@ -3629,7 +3629,9 @@ a recovering finish answers `503` with it when the store failed"), Q355 ("open b
 the slice found while it built them, Q371 (one line of an existing case) and Q373 (one rule for the account plane,
 and the admission at a recovering finish). This slice builds them and nothing else: no ClickHouse code, no port's
 signature, nothing under `shared/`. On PostgreSQL the units of work and their statements are as they were (16.5).
-Evidence: `.local/storage-ports/evidence/manure-store-replies/`, with `verification.txt` as its index.
+Evidence: `.local/storage-ports/evidence/manure-store-replies/`, with `verification.txt` as its index. A second
+round after the two reviews (slice M-R1-2, 2026-12-04, by a second author) built two more decisions, Q378 and Q379,
+and five corrections: 16.9, and the sentences of 16.3, 16.4 and 16.7 that it changed.
 
 ### 16.1 One word for a failure of the store
 
@@ -3665,7 +3667,7 @@ them one. An account path under a content host is no route of the plane and has 
 The probe run again on the slice (`part-a/account-503-before-and-after.tsv`): of the 600 observations 422 changed,
 all from `503` without `Retry-After` to `503` with `5`; no `503` is left without it.
 
-### 16.3 A finish that finds its artifact `publishing` (Q354, Q373)
+### 16.3 A finish that finds its artifact `publishing` (Q354, Q373, Q378)
 
 `Artifacts.finish` recovers such an artifact and answers by what became of the recovery. One predicate decides,
 `Artifacts.handedOn`: whether the recovery could not be made now.
@@ -3673,10 +3675,20 @@ all from `503` without `Retry-After` to `503` with `5`; no `503` is left without
 | The recovery | The finish | The artifact |
 |---|---|---|
 | succeeded | `state-conflict`: the conflict is real, this finish completed another publication's work | `ready` (or `uploading`, where no tree was whole) |
-| failed with a failure of the store (16.1), or the store's admission refused its unit | what was raised; a route answers `503 unavailable` with `Retry-After: 5` | `publishing`; a finish made again recovers it. Behind a lost answer it is `ready`, as the unit left it |
+| failed with a failure of the store (16.1), or the store's admission refused its unit | what was raised; a route answers `503 unavailable` with `Retry-After: 5` | `publishing` when the unit was refused; what the unit made it when the unit committed and its answer was lost |
 | failed otherwise (a file error, a refusal that is neither the store's nor its admission's, a defect) | `state-conflict`, as before | `publishing` |
 
-### 16.4 A file's answer (Q355)
+**The lost answer** (Q378). The first brief said of this `503` that "the artifact stays `publishing`" without
+exception, and the three texts repeated it; a unit of the recovery that committed behind a lost answer has made the
+artifact `ready`. The owner: "Accept it and say it: after a 503 of a recovering finish the artifact is `publishing`
+when the store refused the recovery's unit, and may be `ready` when the unit committed and its answer was lost; the
+client cannot tell and makes the finish again, which answers the ready artifact or recovers it. Nothing is retried
+or undone in place." No line of `Artifacts` changed for it. The Scaladoc of `Artifacts.finish`, the backend
+README's bullet and `CONTRACT.md`'s amendment (2) say it, and one thing more that follows from the same sentence:
+a recovery that takes the artifact back to `uploading` (no tree of it was whole) leaves it `uploading` behind a
+lost answer likewise, and the finish made again is then the publish of an upload.
+
+### 16.4 A file's answer (Q355, Q379)
 
 **The routes.** Every route that answers the bytes of an artifact's file goes through `Http.serveFile`: the
 management download (with a credential after `downloadable`, without one after `contentInfo`), and under the
@@ -3692,6 +3704,28 @@ between the two units, `503` with `Retry-After: 5` for a failure of the store in
 is sent whole, also when its artifact is deleted before or while the body is read. A path the manifest lacks and a
 range that cannot be served (`416`) are answered before the open: neither opens.
 
+**A refusal of the open's authorisation** (Q379). The open authorises again, so an artifact that was made internal,
+or whose external password was rotated, between the two units is refused by the open: `grant-required`,
+`password-required`. Two fallbacks stood around the whole request and so, since the open is part of it, around the
+open: the navigation's exchange of a dashboard session for a grant (`Http.contentNavigation`), which answered the
+first with a `303`, two cookies, three further units and two grants written, and the unlock page's mapping of a
+path that is not under `/__manure/` (`Http.content`), which answered the second with the unlock page for the root
+and `404` for a file's path. The owner: "A refusal of the open is the route's failure answer: `401` with the
+refusal's code (`password-required`, `grant-required`), no unlock page, no grant exchange, no further unit; the
+fallbacks stay for a refusal of the first unit." Both fallbacks now follow a refusal of the request's first unit and
+nothing that is raised after it.
+
+**The authorisation between the two (owner question Q383, pending when this was written).** Some requests have a
+unit between the first and the open: a request that offers `X-Manure-Password` beside its grant is authorised once
+more, with the password, before its file is opened (at a path that is not under `/__manure/`, and at a navigation
+of `/__manure/view/…`). It can refuse only after the same change between two units. Q379's words name the open and
+the first unit, not this one. At the base and at `dd38e828d` its refusal entered the fallbacks as the first unit's
+does: the unlock page for the root and `404` for a file's path, or, for `grant-required` at a navigation, the
+exchange of the session for a grant. **Built as option 1 of Q383**: a refusal of any unit after the first is the
+route's failure answer, `401` with its code, in the request's units so far and with nothing opened (a case of its
+own on the three legs, in a commit of its own, to be turned if the owner chooses option 2: only the open's refusal
+leaves the fallbacks, and this authorisation keeps them).
+
 **The owner of the open file.** An answer is a value: a server, a middleware, or the request's time in the same
 instant may drop it without running a line of its body. So the open file is never handed to the answer.
 `HeldContent` gives each open an owner, a fiber that holds the file inside its `Resource.use` from before the open
@@ -3700,13 +3734,14 @@ until one of four ends:
 | End | Who closes | Shown by |
 |---|---|---|
 | The body ends: read to its end, failed, cut by `interruptAfter(requestTimeout)`, left by a client that went away | the body's finalizer tells the owner and waits for the close | `HeldContentSuite`; `HttpContract`: every route, a reader that stops and one that is ended, a slow reader; through a server's socket |
-| Nobody began to read the body within the request's time of the open | the owner | `HeldContentSuite` (the backstop first); `HttpContract`, an answer nobody reads, with 1 s through the configuration: closed then and not before |
+| Nobody began to read the body within the request's time of the open | the owner | `HeldContentSuite` (the backstop first); `HttpContract`, an answer nobody reads, with 5 s through the configuration: closed that long after the open and not before |
 | The answer was not made: the request ended while the open was in progress, or what makes the answer failed | the owner is ended at once | `HeldContentSuite`; `HttpContract`, the request's time during the open |
-| The service ends: `Http.end`, which `Main.buildResources` runs first of all it releases | every owner is ended, whatever its body does, and the end waits | `HeldContentSuite`; `HttpContract`, with the request's time at its 30 s; `RuntimePostgresSuite` through `Main.resources` |
+| The service ends: `Http.end`, which `Main.buildResources` runs first of all it releases | every owner is ended, whatever its body does, and the end waits; a second call beside it waits as long | `HeldContentSuite` (also at the step after an owner told its content, and a second end beside a first: 16.9); `HttpContract`, with the request's time at its 30 s; `RuntimePostgresSuite` through `Main.resources` |
 
 Whether the body began or may not begin any more is one decision, the completion of one `Deferred`. A body that
 began keeps the file until it ends, and the time is nothing to it; a body that comes after the owner gave up, and a
-second run of a body, fails `unavailable` without a read of the file. While a body is sent the request holds the
+second run of a body, fails `unavailable` without a read of the file. The owner takes its side of the decision on
+every way out, and stands inside that guarantee before it tells the content to its request (16.9). While a body is sent the request holds the
 open file and its owner: no unit of work, no connection, and no side of the gate, which `Artifacts.openContent`
 holds "from before its unit until its file, if any, is open", as before (a case deletes the artifact through the
 same service, so through the same gate, while an answer is unread). The production value of the time is the
@@ -3797,7 +3832,8 @@ answers.
   `state-conflict` when the recovery succeeded or failed with a file error or a refusal that is neither the store's
   nor its admission's; when the store failed the recovery (Q354) or its admission refused the recovery's unit
   (Q373), the finish fails with what was raised, which a route answers `503 unavailable` with `Retry-After: 5`. The
-  artifact stays `publishing`, and a later finish completes it.
+  artifact stays `publishing` when the unit was refused, and a later finish completes it; behind a lost answer of a
+  unit that committed it is what the unit made it, and a later finish answers it (Q378, 16.3).
 - 14.9, first and fourth item (the account plane's other routes): decided and built, 16.2.
 - 14.9, second item (the file route answers a file's head before it opens the file): decided and built, 16.4. The
   design's 2.8, "a deletion beside readers of the same artifact answers `200` or `404`, never a failure", is now true
