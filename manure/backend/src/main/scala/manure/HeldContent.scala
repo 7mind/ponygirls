@@ -37,6 +37,8 @@ import fs2.Stream
 private[manure] final class HeldContent(patience: IO[Unit]):
   /** The owners that have not ended; none once the service ended. */
   private val owners = Ref.unsafe[IO,Option[Map[Unique.Token,FiberIO[Unit]]]](Some(Map.empty))
+  /** Completed when the end of the service has closed everything. */
+  private val closed = Deferred.unsafe[IO,Unit]
   /** Opens `content` and answers what `answer` makes of it: the opened value, and the body over a stream that reads
     * it ([[HeldContent.Opened]]). A refusal of the open is raised as it is, and then nothing is held. Nothing is
     * opened after the service's end: the open fails `unavailable`.
@@ -85,9 +87,16 @@ private[manure] final class HeldContent(patience: IO[Unit]):
     * service's end. */
   def holding: IO[Int] = owners.get.map(_.fold(0)(_.size))
   /** The end of the service: every content that is still open is closed, whether its body began or not, and this
-    * waits until it is. Nothing is opened afterwards. To be run when the server that sent the answers has stopped,
-    * and before the payload root closes, which refuses to close while a file of it is open. */
-  def end: IO[Unit] = IO.uncancelable(_ => owners.getAndSet(None).flatMap(_.fold(IO.unit)(_.values.toVector.traverse_(_.cancel))))
+    * waits until it is. Nothing is opened afterwards. It may be asked for more than once, and beside itself: the
+    * first call closes, and every call returns when everything is closed, none before. To be run when the server
+    * that sent the answers has stopped, and before the payload root closes, which refuses to close while a file of
+    * it is open. */
+  def end: IO[Unit] = IO.uncancelable { poll =>
+    owners.getAndSet(None).flatMap {
+      case Some(all) => all.values.toVector.traverse_(_.cancel) *> closed.complete(()).void
+      case None => poll(closed.get)
+    }
+  }
 private[manure] object HeldContent:
   /** Content that is open for an answer: `value`, and the answer's body. */
   final class Opened[A] private[HeldContent] (val value: A,claimed: Stream[IO,Byte] => Stream[IO,Byte]):
