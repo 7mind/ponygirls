@@ -199,14 +199,15 @@ private[clickhouse] object SearchStatements {
   }
   /** A page of the tag catalog over the corpus: the tags whose fold holds `needle`, the fold of the query, after
     * `after`, the first `limit` in the order of their bytes (which is the order of their code points), each with
-    * the count of the sessions that have it. */
+    * the count of the sessions that have it. The cursor travels as `after_tag`: `after` is the corpus's parameter
+    * for a filter's lower bound of the start, and a page after a tag under such a filter carries both. */
   def tags(corpus: Corpus, needle: String, after: Option[String], limit: Int, bound: Option[FiniteDuration]): (SnapshotQuery, Record => (List[Facet], Facts)) = {
     val text = s"""SELECT * FROM (WITH
       |(SELECT (groupArrayIf(source, ok), groupUniqArray(profile), countIf(stale)) FROM (SELECT $Source AS source, s2 AS profile, $Stale AS stale, (${corpus.where}) AS ok FROM pub)) AS scoped,
       |(SELECT (groupArray(tag), groupArray(n)) FROM (SELECT z.1 AS tag, count() AS n FROM (SELECT arrayJoin(arrayZip(a1, a2)) AS z FROM tags WHERE $Source IN (SELECT arrayJoin(scoped.1)))
-      |  WHERE position(z.2, {needle:String}) > 0${if (after.nonEmpty) " AND z.1 > {after:String}" else ""} GROUP BY tag ORDER BY tag ASC LIMIT {limit:UInt64})) AS listed
+      |  WHERE position(z.2, {needle:String}) > 0${if (after.nonEmpty) " AND z.1 > {after_tag:String}" else ""} GROUP BY tag ORDER BY tag ASC LIMIT {limit:UInt64})) AS listed
       |SELECT listed.1 AS tag_values, listed.2 AS tag_counts, scoped.2 AS profiles, toUInt64(scoped.3) AS stale)""".stripMargin
-    val parameters = corpus.parameters.filterNot(_._1 == "owner") ++ List("needle" -> Parameter.Text(needle), "limit" -> Parameter.Whole(limit.toLong)) ++ after.map(tag => "after" -> Parameter.Text(tag))
+    val parameters = corpus.parameters.filterNot(_._1 == "owner") ++ List("needle" -> Parameter.Text(needle), "limit" -> Parameter.Whole(limit.toLong)) ++ after.map(tag => "after_tag" -> Parameter.Text(tag))
     (SnapshotQuery(text, corpus.tables(tagged = true), parameters, bound), { record =>
       val (values, counts) = (record.texts("tag_values"), record.wholes("tag_counts"))
       if (values.size != counts.size) Stored.broken(PubTag)

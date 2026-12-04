@@ -237,6 +237,25 @@ final class ClickHouseSearchTest extends munit.FunSuite {
     assertEquals(storage.tags("a", TagSearchQuery("tag-19-1", none, None, 100, SessionScope.none)), List("tag-19-1", "tag-19-10", "tag-19-11", "tag-19-12", "tag-19-13", "tag-19-14", "tag-19-15").map(Facet(_, 1)))
   }}
 
+  test("the tag catalog pages under a filter's lower bound of the start: the page after a tag keeps the bound, whose value travels beside the cursor's and is not the cursor; every tag of the sessions that pass is listed once and in order, and no tag of a session that began before the bound") { store { s =>
+    def published(start: String, tags: List[String]): Unit = {
+      val base = Fixtures.snapshot()
+      val receipt = s.archive.ingest("a", base.copy(metadata = base.metadata.copy(startedAt = Some(start))))
+      s.storePublication(claim(s, "a"), List(IndexedChunk(Chunk(UUID.randomUUID(), receipt.sessionId, "text", "summary", tags, Nil, 0.0), east)))
+    }
+    published("2026-01-01T00:00:00Z", List("early-1", "early-2"))
+    published("2026-03-01T00:00:00Z", List("late-1", "late-2", "late-3"))
+    published("2026-04-01T00:00:00Z", List("late-3", "late-4", "late-5"))
+    val bounded = none.copy(after = Some("2026-02-01T00:00:00Z"))
+    def pages(after: Option[String]): List[List[Facet]] = {
+      val found = s.search.tags("a", TagSearchQuery("", bounded, after, 2, SessionScope.none), ReadBudget.unrestricted)
+      if (found.isEmpty) Nil else found :: pages(Some(found.last.value))
+    }
+    assertEquals(pages(None), List(List(Facet("late-1", 1), Facet("late-2", 1)), List(Facet("late-3", 2), Facet("late-4", 1)), List(Facet("late-5", 1), Facet("synthetic", 2))))
+    // The same pages without the bound hold the early session's tags too: the bound is what leaves them out.
+    assertEquals(s.search.tags("a", TagSearchQuery("early", none, None, 10, SessionScope.none), ReadBudget.unrestricted).map(_.value), List("early-1", "early-2"))
+  }}
+
   test("a scope names at most 1,000 sessions of the reader, both lists together: at the bound every read is answered, one over it is refused `invalid` in every read, in the port's words, and nothing is charged; never cut") { store { s =>
     def source(producer: String): IngestRequest = { val base = Fixtures.snapshot(); base.copy(source = base.source.copy(producerSessionId = producer)) }
     def published(producer: String): UUID = {
