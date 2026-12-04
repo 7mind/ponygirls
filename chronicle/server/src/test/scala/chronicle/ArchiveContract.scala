@@ -717,6 +717,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     view
   }
   // The raw files (RawStore): a revision's files are those of its request, whole; each call is one hold of the monitor.
+  // The archive holds every file in memory and measures a revision by encoding it: it has no reading of its own to put
+  // the raw read bound before, so the bound's refusal, its text and its case are the port's and what it spares is not.
   private def rawFiles(id: UUID,revision: Int): List[RawFile] = revisions.getOrElse((id,revision),throw DomainError("not-found","content view not found")).files
   private def rawBytes(file: RawFile): Array[Byte] = file.content.getBytes(java.nio.charset.StandardCharsets.UTF_8)
   private def described(files: List[RawFile]): List[RawFileInfo] = files.zipWithIndex.map((file,index) => RawFileInfo(index,file.path,file.sha256,rawBytes(file).length.toLong))
