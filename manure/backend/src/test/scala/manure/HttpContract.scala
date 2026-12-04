@@ -2120,8 +2120,10 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     whole <- routes.http.app.run(asked)
     body <- whole.body.compile.to(Array)
     units <- routes.units.count
-    // Rotated when the first authorisation has ended: the second one refuses. The fallbacks follow a refusal of the
-    // first unit only (owner decision Q379), so this refusal is the route's failure answer as the open's is.
+    // Rotated when the first authorisation has ended: the second one refuses. The fallbacks belong to the first unit
+    // and to nothing after it, so this refusal is the route's failure answer as the open's is. The owner's decision
+    // Q383: "The same as the open, as built: a refusal of any unit after the first is the route's failure answer
+    // (`401` with its code, no unlock page, no grant exchange, no further unit)."
     _ <- routes.units.reset(n => if n == 1 then f.artifacts.rotate(f.identity,id).void else IO.unit)
     refused <- routes.http.app.run(asked)
     refusedBody <- refused.body.compile.to(Array)
