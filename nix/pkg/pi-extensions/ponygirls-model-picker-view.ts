@@ -2,10 +2,10 @@
  * Rendering for the model/effort pickers and the border indicator's compact
  * form. Only the shared kit is imported, so the tests run under plain node.
  */
-import { MARKER_WIDTH, fit, frameTitle, keyHints, listRow, type KeyHint, type RenderedTitle, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
+import { MARKER_WIDTH, fit, frameTitle, keyHints, listRow, type KeyHint, type PonySummary, type RenderedTitle, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
 
 import { METER_STEPS, MIN_ANSWER_TOKENS, type EffortModel, type EffortRow, type ThinkingApi, type ThinkingLevelName, type ThinkingWire } from "./ponygirls-model-picker-effort.ts";
-import type { Hit } from "./ponygirls-model-picker-state.ts";
+import { modelKey, type Hit, type ModelRef } from "./ponygirls-model-picker-state.ts";
 
 const THINKING_COLOR: Readonly<Record<ThinkingLevelName, UiFg>> = {
 	off: "thinkingOff",
@@ -254,5 +254,35 @@ function composeCompact(
 			{ line: 0, start: 0, end: modelEnd, action: "model" },
 			{ line: 0, start: effortStart, end, action: "thinking" },
 		],
+	};
+}
+
+const MODEL_FACT = "Model";
+/** Longest model name the /pony overview shows; a longer one is cut. */
+const OVERVIEW_NAME_LIMIT = 80;
+const ELLIPSIS = "…";
+
+function overviewName(name: string): string {
+	const chars = [...name];
+	return chars.length > OVERVIEW_NAME_LIMIT ? `${chars.slice(0, OVERVIEW_NAME_LIMIT - ELLIPSIS.length).join("")}${ELLIPSIS}` : name;
+}
+
+/**
+ * The /pony overview's line for the pickers: the model and the effort in force, the two values of the border
+ * indicator. A session without a model cannot answer, which is for the user to settle.
+ */
+export function modelOverview(model: ModelRef | undefined, level: ThinkingLevelName): PonySummary {
+	if (model === undefined) {
+		return {
+			state: { text: "no model", state: "attention" },
+			facts: [[{ label: MODEL_FACT, value: [{ text: "none selected", state: "attention" }, { text: "/pick-model selects one" }] }]],
+		};
+	}
+	return {
+		state: { text: `${overviewName(model.id)} · ${level}`, state: "settled" },
+		facts: [[
+			{ label: MODEL_FACT, value: [{ text: overviewName(modelKey(model)) }] },
+			{ label: EFFORT_TITLE, value: [{ text: level }] },
+		]],
 	};
 }
