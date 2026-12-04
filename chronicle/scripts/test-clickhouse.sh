@@ -9,7 +9,10 @@
 #
 # The suites run in groups, side by side: one owned server and one forked test JVM a group, the suites of a group one
 # after the other on its server. CHRONICLE_CLICKHOUSE_TEST_GROUPS is the number of groups (1: the serial lane); without
-# it there are as many as processors (NIX_BUILD_CORES, else nproc), at most max_groups. Which suites share a group is
+# it there are as many as processors (NIX_BUILD_CORES, else nproc), at most max_groups. The number is taken only as
+# decimal digits and from 1 to 64: a group is a server and a JVM (about 1.3 GiB), the default is at most 6, and two
+# digits keep every later arithmetic on it far from an overflow. Anything else is refused (status 2) before the lane's
+# lock is taken and before the earlier reports are moved. Which suites share a group is
 # sbt's, and so is the one group that runs while no other does, after the others have ended: the group of the suite
 # whose case races the leases it gives (chronicleClickHouseSerialSuites in build.sbt). The servers of the groups that
 # have ended stay, idle, until the lane ends.
@@ -30,7 +33,7 @@
 #   failed. No suite of that group moves to another server. This script ends the runs that are left, as below.
 # SIGTERM, SIGINT, SIGHUP and SIGQUIT to this script end the runs the same way; one that comes while the runs are
 # being started is acted on once every run that was started is recorded, and no run is started after it: a start is
-# decided in the forked child, by what was recorded when the shell forked it (a signal taken after the fork finds the
+# decided in the forked child, by what was recorded when the shell forked it (a signal recorded only after the fork finds the
 # run started, and it is recorded and ended with the others). A run that ends while the others are still being started
 # ends the lane like any other: the runs are asked of, not waited for in the order of their ends.
 #
@@ -52,6 +55,9 @@
 #   with --docker, a container whose creation was done but not answered within the fixture's bound on a docker command:
 #   the fixture ends without having recorded the container and removes nothing, and this script must not remove a
 #   container that it cannot know to be its own (the fixture's limit: that container is left);
+#   the SIGTERM to the run of group 0 names its process by its number, checked just before as this shell's child: a
+#   number that the system gave to another process between the two commands (the run ended and was reaped there, and
+#   its number was taken again at once) would get the signal;
 #   its own end by SIGKILL: then nobody waits. The holding runs end by their pipe and remove their servers; the run of
 #   group 0 goes on until sbt has ended or, where a group's file never comes (this script was killed while it started
 #   the runs, or a server did not start), until the fixture's bound on a command (3,600 s). Until then that sbt can
@@ -75,7 +81,11 @@ else
   if (( cores == 0 )); then cores=$(nproc); fi
   groups=$(( cores < max_groups ? cores : max_groups ))
 fi
-if [[ ! "$groups" =~ ^[1-9][0-9]*$ ]]; then echo 'CHRONICLE_CLICKHOUSE_TEST_GROUPS must be a positive integer' >&2; exit 2; fi
+# Judged as text, before any arithmetic on it: at most two digits, so nothing can wrap round.
+if [[ ! $groups =~ ^[1-9][0-9]?$ ]] || (( groups > 64 )); then
+  echo "test-clickhouse.sh: refused: CHRONICLE_CLICKHOUSE_TEST_GROUPS must be a number from 1 to 64 in decimal digits, not '$groups'" >&2
+  exit 2
+fi
 mkdir -p chronicle/target/validation-runs
 exec {lane}> chronicle/target/clickhouse-lane.lock
 if ! python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$lane" 2> /dev/null; then
@@ -186,6 +196,8 @@ exec {held}<&-
 # does now.
 for name in TERM INT HUP QUIT; do trap "end_by $name" "$name"; done
 end_by "$signalled"
+# Without a run there is nothing whose end could end the lane.
+if (( ${#runs[@]} == 0 )); then echo 'test-clickhouse.sh: no run of the fixture was started' >&"$log"; exit 1; fi
 
 # The first run that has ended, the lowest group of several: looked for twice a second in what the shell's children
 # are (runs_on), not with `wait -n`, which waits for the next end and can pass over a run that ended earlier, as one
