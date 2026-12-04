@@ -254,6 +254,31 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
     s.enable("b")
     assertEquals(refusal(auth.browser(cookie)),sessionRefused)
   }}
+  on(StorePart.Accounts)("an activation that is refused for an id or a login that a projection row holds ends its unit, whether or not the work catches the refusal: the unit's call answers what the work returned and nothing of the unit exists, not the row it disabled before, not an advance of the security epoch, not a row of the offered id; an activation of a free id and login takes effect with its unit") { store { s =>
+    val security=s.epochs.security()
+    val (fresh,another,taken)=(username(),username(),username())
+    def refused(id: String,login: String): Unit = {
+      val answer=s.accounts.write { unit =>
+        val credential=unit.taken("b").getOrElse(fail("the user has a projection row"))
+        assert(unit.updated("b",credential,false))
+        // The work catches the refusal and returns.
+        s"the work went on after ${intercept[AccountFailure](unit.activated(id,login,credential)).code}"
+      }
+      assertEquals(answer,"the work went on after username-unavailable",s"an activation of $id with the login $login")
+      assertEquals((s.accounts.read(unit => (unit.enabled("b"),unit.login(fresh),unit.login(another))),s.queue.owners("b").enabled,s.epochs.security()),((true,None,None),true,security),
+        s"after the unit of a refused activation of $id with the login $login")
+    }
+    refused("a",fresh)
+    refused(another,"a")
+    // A free id and login: the row exists with what the unit wrote before it.
+    s.accounts.write { unit =>
+      val credential=unit.taken("b").getOrElse(fail("the user has a projection row"))
+      assert(unit.updated("b",credential,false))
+      unit.activated(taken,taken,credential)
+    }
+    assertEquals((s.accounts.read(unit => (unit.enabled("b"),unit.login(taken))),s.queue.owners(taken).enabled),((false,Some(taken)),true))
+    assert(s.epochs.security()>security)
+  }}
   on(StorePart.Accounts)("a unit that shares a user's projection row lets no disabling of the user take effect before it ends: the disabling waits for the unit, which reads the row enabled to its end, and has taken effect once the unit has ended") { store { s =>
     var disabling=Option.empty[Arrival[Unit]]
     s.accounts.write { unit =>
