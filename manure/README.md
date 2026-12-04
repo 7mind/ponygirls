@@ -485,9 +485,13 @@ sorts, state/expiry toggles and pagination do not apply to retrieval.
 The draft is marked distinct from the URL-applied query; Search applies it.
 The fragment carries search mode and filters through reload, detail and back,
 but retrieval results on a fresh deep link require Search. Ctrl/Meta+K focuses
-the input when the workspace list is visible. Arrow keys select suggestions,
-Enter inserts one without submitting, and Escape dismisses suggestions before
-clearing the draft. Completion is local and provider-free. No browser storage is used. Confirmed logout
+the input when the workspace list is visible. Arrow keys choose a suggestion,
+Enter inserts the chosen one without submitting, and Escape dismisses suggestions
+before clearing the draft. A suggestion is preselected only when it continues the
+term being typed (a field of whose name a beginning is typed, or a value after
+its field's colon); after a space, and with the caret inside a term, none is,
+and Enter applies the draft as typed.
+Completion is local and provider-free. No browser storage is used. Confirmed logout
 or loss of an authenticated session removes the prior identity's URL query and
 creator filter. Incoming unauthenticated shared links survive login but do not
 auto-submit retrieval.

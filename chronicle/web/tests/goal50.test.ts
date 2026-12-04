@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ExpressionHint, ExpressionHintKind, ExpressionHintsResult, Operation_ApplyOwnerReindex, OwnerReindexResult, Result_OwnerReindexed, Result_Mutation, MutationReceipt, ContentView, PassageFormat, PassagePoint, PassageInfo, PassageSourceSpan, PassagesResult, PassageSpansResult, McpTestLimits, McpTestSnapshot, McpTestState, McpTestItem_ToolCall, McpTestItem_ToolResult, McpTestItem_Response, McpTestEvent, ModelPurpose, ModelRateBasis, ModelUsageSlice, ModelUsageResult, IndexingSettings, TokenRateWindow } from '../src/api.ts';
-import { acceptExpressionHint, scalarBoundary, scalarUtf8Bytes } from '../src/completion.ts';
+import { acceptExpressionHint, preselectedHint, scalarBoundary, scalarUtf8Bytes } from '../src/completion.ts';
 import { validateMutationResult } from '../src/mutations.ts';
 import { RequestFailure } from '../src/transport/types.ts';
 import { validatePassages, validatePassageSpans } from '../src/passages.ts';
@@ -21,6 +21,43 @@ test('BA specified: invalid surrogate boundaries and unpaired insertion scalars 
   for (const [start, end, text, caret] of [[1, 2, 'x', 1], [0, 2, '🦄', 1], [0, 2, '\ud800', 1]] as const) { const { hint, result } = hints(start, end, text, caret); assert.throws(() => acceptExpressionHint('🦄 end', result, hint), /Unicode|surrogate/); }
   assert.equal(scalarUtf8Bytes('猫🦄'), 7); assert.throws(() => scalarUtf8Bytes('\udc00'), /surrogate/);
   assert.equal(scalarUtf8Bytes('🦄'.repeat(4096)), limits.maximumPromptBytes); assert.equal(scalarUtf8Bytes('🦄'.repeat(4097)), 16388);
+});
+test('BA specified: a hint is preselected only when it continues the term as it is typed up to the caret', () => {
+  const field = (name: string) => new ExpressionHint(ExpressionHintKind.Field, name, `${name}:`, name.length + 1), operator = (name: string) => new ExpressionHint(ExpressionHintKind.Operator, name, name, name.length);
+  const value = (name: string, separator: string) => new ExpressionHint(ExpressionHintKind.Value, name, JSON.stringify(name) + separator, name.length + 2 + separator.length);
+  /** The hint preselected for `expression` with the caret at `caret`, when the server answers the range `start`..`end` and `served`. */
+  const preselected = (expression: string, caret: number, start: number, end: number, served: ExpressionHint[]) => preselectedHint(expression, caret, new ExpressionHintsResult('server-query-hash', NOW, start, end, served, false));
+  const statuses = [value('complete', ''), value('failed', '')], arches = [value('arch', ''), value('architecture', '')];
+  // Nothing of a term is typed: after a space, in an empty expression, and after whitespace that follows a field's colon.
+  assert.equal(preselected('test ', 5, 5, 5, [operator('AND'), operator('NOT'), field('after')]), null);
+  assert.equal(preselected('', 0, 0, 0, [operator('NOT'), field('after')]), null);
+  assert.equal(preselected('status: ', 8, 8, 8, statuses), null);
+  // The beginning of a field name or of an operator, in either case; a whole field name is continued by its colon.
+  assert.equal(preselected('pro', 3, 0, 3, [field('producer'), field('project')]), 0);
+  assert.equal(preselected('x an', 4, 2, 4, [operator('AND')]), 0);
+  assert.equal(preselected('x AN', 4, 2, 4, [operator('AND')]), 0);
+  assert.equal(preselected('tag', 3, 0, 3, [field('tag'), field('tags')]), 0);
+  // A value: directly after the colon, and from its beginning, bare or in an open quote.
+  assert.equal(preselected('status:', 7, 7, 7, statuses), 0);
+  assert.equal(preselected('status:f', 8, 7, 8, [value('failed', '')]), 0);
+  assert.equal(preselected('tag:"arch', 9, 4, 9, arches), 0);
+  // The term already is what a hint inserts: an operator or a value in either case, a value bare, quoted or escaped.
+  assert.equal(preselected('x and', 5, 2, 5, [operator('AND')]), null);
+  assert.equal(preselected('status:failed', 13, 7, 13, [value('failed', '')]), null);
+  assert.equal(preselected('status:FAILED', 13, 7, 13, [value('failed', '')]), null);
+  assert.equal(preselected('status:"failed"', 15, 7, 15, [value('failed', '')]), null);
+  assert.equal(preselected('tag:arch', 8, 4, 8, arches), null, 'a longer value beside it does not replace the typed one');
+  assert.equal(preselected('tag:"\\u0061rch"', 15, 4, 15, arches), null, 'a JSON escape spells the same value');
+  assert.equal(preselected('tag:a\\:b', 8, 4, 8, [value('a:b', ''), value('a:bc', '')]), null, 'a backslash escape spells the same value');
+  assert.equal(preselected('tag:"architec"', 14, 4, 14, [value('architecture', '')]), null, 'a quoted literal that is closed is not continued');
+  // The term goes on after the caret: a hint replaces the whole range, so none is inserted unasked.
+  assert.equal(preselected('project:', 3, 0, 8, [field('producer'), field('project')]), null, 'the caret in a field name that has its colon');
+  assert.equal(preselected('status :failed', 3, 0, 8, [field('status')]), null);
+  assert.equal(preselected('status:  failed', 8, 8, 15, statuses), null, 'the caret before a value');
+  assert.equal(preselected('status:failedOR', 13, 7, 15, [value('failed', ' ')]), null);
+  assert.equal(preselected('project:old', 9, 8, 11, [value('older', '')]), null, 'the caret in a value');
+  // A hint that does not continue the typed word is not preselected.
+  assert.equal(preselected('zoom', 4, 0, 4, [field('project')]), null);
 });
 test('BA specified: owner reprocess result must match original action ID, target and exact nonnegative i64 shape', () => {
   const operation = new Operation_ApplyOwnerReindex('target', 'hash', true), result = new OwnerReindexResult(ID, 'target', 9007199254740995n, 9007199254740995n, 0n, 8n), valid = new Result_OwnerReindexed(result);
