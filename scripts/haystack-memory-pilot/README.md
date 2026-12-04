@@ -731,9 +731,11 @@ Ten readers of the other model family than the subject read all 251 sessions aga
 - A limit of the scorer that a reader found: `put` attempts and refusals are not counted where a session ran
   `haystack put` from a script of its own. Four sessions of B (two of each subject) have a changed record and no
   counted attempt; the records themselves are found, in the store.
-- Two readers ran `git status` in stored working copies, which their task allowed as a read command: it rewrites
-  a working copy's index file, and did so in records of the second subject. The 120 runs that had been scored
-  score the same afterwards; the later readers' task forbids git commands in the records.
+- Three readers of the second subject's sessions ran `git status` in stored working copies, which their task
+  allowed as a read command (two of them reported it): it rewrites a working copy's index file, and did so in
+  about 56 records (by the files' modification times). The 120 runs that had been scored score the same
+  afterwards; the later readers' task forbids git commands in the records, and no index file of the first
+  subject's records changed after its sessions.
 
 ### What the pilot does not show
 
