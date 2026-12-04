@@ -2,8 +2,10 @@
  * ponygirls-subagents — the child tool contract shared by worker and broker.
  *
  * File/shell tools keep pi's built-in names and argument shapes (models are
- * trained on them), but execute through the supervisor broker inside the
- * sandbox. Control tools route to the same supervisor methods as the
+ * trained on them), but execute through the supervisor broker: inside the
+ * sandbox view for isolation "sandbox", directly on the host for "none" and
+ * "worktree". Their descriptions say which (childToolSpec takes the child's
+ * isolation). Control tools route to the same supervisor methods as the
  * governing session's tools, with the caller derived from the worker channel.
  *
  * Schemas are built with whichever TypeBox instance the caller holds (the
@@ -11,6 +13,7 @@
  */
 
 import { err } from "./errors.ts";
+import type { Isolation } from "./types.ts";
 
 export const FILE_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const WRITE_TOOLS = ["write", "edit"] as const;
@@ -81,11 +84,38 @@ export interface ToolSpec<S> {
   parameters: S;
 }
 
-export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
+/**
+ * A host child's tree in the child's own words: `own` is where a writer's changes belong, `workdir` is what its
+ * working directory is. Under "worktree" a writer has a worktree (made by the extension, or prepared by its spawner)
+ * and starts in it or in a directory inside it; under "none" it works in the working directory of the agent that
+ * delegated to it, which that agent keeps using (supervisor.ts bindWorkspace). Null for "sandbox".
+ */
+function hostPlace(isolation: Isolation): { own: string; workdir: string } | null {
+  switch (isolation) {
+    case "sandbox":
+      return null;
+    case "worktree":
+      return { own: "your assigned worktree", workdir: "the worktree assigned to you, or a directory inside it" };
+    case "none":
+      return { own: "your working directory", workdir: "your parent's own, which it shares with you" };
+  }
+}
+
+/**
+ * The description and schema of one child tool. `isolation` is the child's own (its record's grants.isolation); the
+ * control tools read the same under all three, the file and shell tools say where their jobs run. Only "sandbox" has
+ * a boundary: the broker gives those jobs a restricted view (broker.ts jobSpec, sandbox.ts BwrapToolExecutor). Under
+ * "none" and "worktree" the same jobs run on the host, as the user and with the governing process's environment, and
+ * nothing confines them (sandbox.ts HostToolExecutor), so a host child is never told of a sandbox, a view or a
+ * private home: a child that believed in them deleted files in the user's home directory.
+ */
+export function childToolSpec<S>(T: TypeBuilder<S>, name: string, isolation: Isolation): ToolSpec<S> {
+  const host = hostPlace(isolation);
+  const reads = host === null ? "inside your workspace view" : "on the host";
   switch (name) {
     case "read":
       return {
-        description: "Read a text file inside your workspace view. Output is limited to `limit` lines (default 2000) from `offset`; continue with offset for large files.",
+        description: `Read a text file ${reads}. Output is limited to \`limit\` lines (default 2000) from \`offset\`; continue with offset for large files.`,
         parameters: T.Object({
           path: T.String({ description: "Path to the file (relative to the working directory or absolute)" }),
           offset: T.Optional(T.Integer({ minimum: 1, description: "Line number to start reading from (1-indexed)" })),
@@ -94,7 +124,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
       };
     case "grep":
       return {
-        description: "Search file contents (regex or literal) inside your workspace view. Skips .git and node_modules.",
+        description: `Search file contents (regex or literal) ${reads}. Skips .git and node_modules.`,
         parameters: T.Object({
           pattern: T.String({ description: "Search pattern (regex, or literal string with literal=true)" }),
           path: T.Optional(T.String({ description: "Directory or file to search (default: working directory)" })),
@@ -107,7 +137,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
       };
     case "find":
       return {
-        description: "Find files and directories by glob inside your workspace view. Patterns without '/' match names; patterns with '/' match relative paths.",
+        description: `Find files and directories by glob ${reads}. Patterns without '/' match names; patterns with '/' match relative paths.`,
         parameters: T.Object({
           pattern: T.String({ description: "Glob, e.g. '*.ts', '**/*.json', 'src/**/*.spec.ts'" }),
           path: T.Optional(T.String({ description: "Directory to search (default: working directory)" })),
@@ -116,7 +146,7 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
       };
     case "ls":
       return {
-        description: "List a directory inside your workspace view (directories end with '/').",
+        description: `List a directory ${reads} (directories end with '/').`,
         parameters: T.Object({
           path: T.Optional(T.String({ description: "Directory to list (default: working directory)" })),
           limit: T.Optional(T.Integer({ minimum: 1, description: "Maximum entries (default 500)" })),
@@ -124,15 +154,19 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
       };
     case "write":
       return {
-        description: "Create or overwrite a file inside your assigned worktree.",
+        description: host === null
+          ? "Create or overwrite a file inside your assigned worktree."
+          : `Create or overwrite a file on the host, where nothing confines this tool: write only inside ${host.own} and at paths your task names.`,
         parameters: T.Object({
-          path: T.String({ description: "Path to the file (relative to the worktree or absolute inside it)" }),
+          path: T.String({ description: host === null ? "Path to the file (relative to the worktree or absolute inside it)" : "Path to the file (relative to your working directory, or absolute)" }),
           content: T.String({ description: "Full file content" }),
         }),
       };
     case "edit":
       return {
-        description: "Edit a file inside your assigned worktree with exact text replacements. Each edits[].oldText must occur exactly once in the original file; edits must not overlap.",
+        description: host === null
+          ? "Edit a file inside your assigned worktree with exact text replacements. Each edits[].oldText must occur exactly once in the original file; edits must not overlap."
+          : `Edit a file on the host with exact text replacements; nothing confines this tool, so edit only inside ${host.own} and at paths your task names. Each edits[].oldText must occur exactly once in the original file; edits must not overlap.`,
         parameters: T.Object({
           path: T.String({ description: "Path to the file to edit" }),
           edits: T.Array(
@@ -146,7 +180,9 @@ export function childToolSpec<S>(T: TypeBuilder<S>, name: string): ToolSpec<S> {
       };
     case "bash":
       return {
-        description: "Run a shell command in the restricted sandbox: your worktree is writable, there is no network, and your home directory is private scratch.",
+        description: host === null
+          ? "Run a shell command in the restricted sandbox: your worktree is writable, there is no network, and your home directory is private scratch."
+          : `Run a shell command on the host, under the user's real account with its environment and network access, in your working directory (${host.workdir}). This is not a sandbox: the home directory is the user's real home, and it and everything else outside ${host.own} belong to the user and to other sessions. Write only inside ${host.own} and at paths your task names, put scratch files in a directory you make with \`mktemp -d\`, and delete nothing you did not create.`,
         parameters: T.Object({
           command: T.String({ description: "Shell command to execute" }),
           timeout: T.Optional(T.Number({ description: "Timeout in seconds (default 120, maximum 600)" })),
@@ -294,7 +330,7 @@ export function readParameters<S>(T: TypeBuilder<S>): S {
   });
 }
 
-// -- broker side: argument validation and sandboxed implementations ---------
+// -- broker side: argument validation and the file tools' implementations ---
 
 function str(args: Record<string, unknown>, key: string, required: boolean): string | undefined {
   const v = args[key];
@@ -384,8 +420,10 @@ export function bashTimeoutMs(args: Record<string, unknown>): number {
 }
 
 /**
- * Node scripts for file tools, run inside the sandbox. They are static:
- * arguments arrive as JSON on stdin, never spliced into source.
+ * Node scripts for file tools, run by the broker's executor for the caller:
+ * inside the sandbox view, or on the host, where they reach every path the
+ * user can (they check none themselves). They are static: arguments arrive
+ * as JSON on stdin, never spliced into source.
  */
 const PRELUDE = `const fs=require('fs'),path=require('path');const a=JSON.parse(fs.readFileSync(0,'utf8'));
 const fail=(m)=>{process.stderr.write(m+'\\n');process.exit(1)};
