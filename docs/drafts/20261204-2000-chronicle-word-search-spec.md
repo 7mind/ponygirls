@@ -858,7 +858,8 @@ first word to the last byte of the code point whose fold holds the last characte
 `words(operand)` stand nowhere, the place of `parts(operand)` chosen the same way. So for typed `toString`, whose
 parts R8 does not ask, a `toString` in the text is marked and an earlier `to string` is not. (Left: a piece that
 matched by stem or in its summary, and whose text holds `to string` and no `toString`, gets that place; the pure
-function does not know the store's stop words.) The evidence is
+function does not know the store's stop words.) An operand without a word has no place (R9); an unpaired surrogate,
+which no store holds, counts three bytes, as in `TextFold.occurrence`. The evidence is
 `ArchiveSourceMatch(published view, span, Literal, operand, None)` with
 - the place in the piece's text, moved by the piece's span start (a piece's text is the bytes of its span **[C
   `ProblemPassages.scala:63`]**; a text whose byte length is not the span's fails the read `projection`), or
@@ -1007,10 +1008,16 @@ quoted phrase (from a `"` to the next `"` or the end), or a run of characters th
   `words` of the rest joined by single spaces, `"`.
 - A phrase is emitted as `"`, its `words` joined by single spaces, `"`.
 - The items are joined by single spaces.
+- Items are separated by exactly six characters, U+0009 to U+000D and U+0020: the ones that separate items in
+  PostgreSQL's parser. Every other character, a no-break or an ideographic space included, belongs to its run or its
+  phrase and is cut by `words`, as PostgreSQL reads such a run as one item today **[O
+  `…/out/76-websearch-spaces.txt`, `77-websearch-ascii-spaces.txt`, `79-websearch-more.txt`: production's server, own
+  strings]**.
 
 So `gateway_deploy.py` becomes `"gateway deploy py"`, `-flake.lock terraform` becomes `-"flake lock" "terraform"`,
 `statement_timeout OR lock_timeout` becomes `"statement timeout" or "lock timeout"`, and an item without a word
-becomes `""`, which PostgreSQL drops as it drops a stop word. No case cut on this side (O4).
+becomes `""`, which PostgreSQL drops as it drops a stop word; a run of dashes alone has nothing after its dashes and
+stays as it is (`-`, `--`). No case cut on this side (O4).
 
 **R63. The syntax survives where there is nothing to cut.** For a text made of words of small ASCII letters and
 digits, `or`, dashes, quotes and spaces in any arrangement *in which no dash stands directly after a letter or a
@@ -1028,8 +1035,17 @@ grouping; `or` inside quotes is a stop word of the phrase.
 search finds the word in paths, file names, dotted names and URLs, where today it returns 4 of the 746 conversations
 that the whole-word rule lost for `terraform` and 3 of 1,051 for `gateway` **[F7, `…/out/72-mcp-lexical-totals.txt`]**.
 The parts of a camel-case name in a passage are found when typed as words. Scores change (a list holds each word
-twice); scores are the store's (Q254). Spellings of `or` other than the word between spaces (`or.`) are operands, not
-operators.
+twice); scores are the store's (Q254). A run that is exactly `or`, between whitespace or quotes and in any
+ASCII case, is the operator, as today (`"a"or"b"`); `or` with punctuation attached (`or.`), which PostgreSQL reads as
+the operator today when a term follows, is an operand and a stop word **[O `…/out/79-websearch-more.txt`]**.
+
+Words joined inside one run by `!`, `&`, `|`, `(`, `)` or `:` are a phrase. PostgreSQL's parser ends an item at each
+of these characters, so today `fn(arg)`, `a|b` and `key:value` are two terms joined by AND; rewritten they are
+`"fn arg"`, `"a b"` and `"key value"`, and a leading dash negates the whole run (`-fn(arg) x`: today
+`!fn & arg & x`, rewritten `!(fn <-> arg) & x`) **[O `…/out/78-websearch-operator-characters.txt`]**. It is the
+hyphen's case again (R63): the run is cut as stored text is. The generator of R63 has none of these characters. A
+passage that holds the two words apart is found today and not afterwards. (Ruling of the campaign's coordinator,
+2026-12-04, which the owner may strike; the alternative is to end a run at these characters as PostgreSQL does.)
 
 *What is lost against today.* A hyphenated or dotted term whose words are all stop words: stored `use for-each here`
 holds today the lexeme `for-each`, which typed `for-each` matches; the rewrite gives `"for each"`, an empty query, no
@@ -1057,7 +1073,10 @@ is no stop word still matches" (plain words, phrases, OR, minus, hyphenated and 
 `flake.lock`, on the same published corpus through `search` before and after the rewrite; the before side is today's
 statement kept in the test) and "specified: a hyphenated or dotted term made only of stop words matched before and
 matches nothing now" (`for-each`, `it.each`: the before side finds the session, the after side has no hit; O1) (R64,
-R65). The property case of R63 generates its texts without a dash directly after a letter or digit and asserts, as a
+R65); and "specified: words joined by an operator character or a colon in one run were joined by AND and are a
+phrase now" (`fn(arg)`, `key:value`: a session that holds the two words apart is found before and not after, one that
+holds them adjacent both times; R64).
+The property case of R63 generates its texts without a dash directly after a letter or digit and asserts, as a
 fixed value, that `a-x1` is rewritten to `"a x1"`. `SearchIndexContract`: unchanged
 assertions must pass (they assert nothing a store defines). `McpSearchGuidanceTest`: R67.
 
@@ -1216,3 +1235,15 @@ by text. The coordinator applied the texts below; they were not reviewed again.
 | C2-E | The report predicate of a failed batch agrees with R68 (a chunk without `tags` is inside the domain) | R34 | reader B, not blocking; the coordinator's wording |
 | C2-F | `FROMJSON` is inferred, not in the cited table; the error text for a `tags` that is an object | O1, R68 | reader B, not blocking; the coordinator's wording |
 
+**While U1 was built and reviewed (2026-12-04).** U1's author listed the behaviour that R59 and R62 left open. An
+independent reader traced the code against R1 to R5, R9, R59 and R62 and found nothing that blocks; the unit's tests
+killed all 24 mutations of a list that was fixed before the code existed (`…/campaign/review-u1/`). The texts below are
+the coordinator's.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U1-A | The six characters that separate items | R62 | the author's open choice (Java's whitespace and space characters), ruled otherwise on measurements of PostgreSQL's parser |
+| U1-B | A run of dashes alone stays as it is | R62 | the author's choice, as the prototype; accepted |
+| U1-C | An operand without a word has no place; an unpaired surrogate counts three bytes | R59 | the author's choices, as `TextFold.occurrence`; accepted |
+| U1-D | Words joined in one run by an operator character of a tsquery or by a colon were joined by AND and are a phrase; U4's case for it | R64, tests of section 11 | found by the coordinator while checking U1-A; measured; R62 itself is unchanged |
+| U1-E | Which `or` is the operator | R64 | U1's reader, not blocking; measured |
