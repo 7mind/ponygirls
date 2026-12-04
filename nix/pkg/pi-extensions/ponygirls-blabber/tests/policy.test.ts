@@ -7,7 +7,7 @@ import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
 import {
-  afterOwnUserMessages, decideDelivery, isDirect, isOwnUserMessage, OWN_USER_MESSAGE_RULES, OWN_USER_MESSAGE_VARIANT, reportedActivity, splitBatches, WAKE_BUDGET,
+  afterOwnUserMessages, decideDelivery, isDirect, isOwnUserMessage, OWN_USER_MESSAGE_RULES, reportedActivity, splitBatches, WAKE_BUDGET,
   type OwnUserMessageVariant, type WakeMode,
 } from "../src/policy.ts";
 
@@ -164,13 +164,4 @@ test("Q213 answer 3: a message of the own user resets no safety limit", () => {
     [3, false, 1, 1, "off", 3, false, false],
     [5, false, 0, 1, "dm", 5, false, true],
   ]);
-});
-
-test("the owner answered Q213 with answer 2: a message of the own user restores the budget only", () => {
-  assert.equal(OWN_USER_MESSAGE_VARIANT, "restore-only");
-  assert.deepEqual(OWN_USER_MESSAGE_RULES, {
-    "restore-and-lift": { restoresBudget: true, liftsHolds: true },
-    "restore-only": { restoresBudget: true, liftsHolds: false },
-    neither: { restoresBudget: false, liftsHolds: false },
-  });
 });

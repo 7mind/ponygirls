@@ -84,6 +84,5 @@ assert system.services.postgresql.settings.full_page_writes;
 assert system.services.postgresql.settings.synchronous_commit == "on";
 pkgs.runCommand "shared-postgres-module-adapters" { } ''
   test -f ${system.services.postgresql.finalPackage}/share/postgresql/extension/vector.control
-  mkdir "$out"
-  printf '%s\n' 'HM: exactly one daemon + 4 database units; independent application package change leaves provider/unrelated database unit unchanged. NixOS: existing sole postgresql.service adapter. No activation/runtime-systemd claim.' > "$out/scope"
+  touch "$out"
 ''

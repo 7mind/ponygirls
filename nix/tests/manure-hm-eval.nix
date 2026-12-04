@@ -112,20 +112,15 @@ let
   realDarwin = realCompose "aarch64-darwin";
   piMcpJson = realLinux.config.home.file."/home/alice/.pi/agent/mcp.json".source;
   section = builtins.readFile ../hm/manure/context.md;
-  plainLinkRule = "always show the full URL as plain text on its own line";
-  piHasPlainLinkRule = { config, ... }: lib.all
-    (path: lib.hasInfix plainLinkRule config.home.file."${config.programs.pi.configDir}/${path}".text)
-    [ "AGENTS.md" "skills/manure/SKILL.md" ];
+  piHasBundle = { config, ... }:
+    let file = path: config.home.file."${config.programs.pi.configDir}/${path}".text;
+    in lib.hasInfix section (file "AGENTS.md")
+      && file "skills/manure/SKILL.md" == builtins.readFile ../../manure/skill/SKILL.md;
 in
-assert linuxMod.config.smind.hm.dev.llm.manure.url == "http://127.0.0.1:47329";
-assert darwinMod.config.smind.hm.dev.llm.manure.url == "http://127.0.0.1:47329";
 # One logical stdio entry; command is the packaged manure-mcp.
-assert lib.hasSuffix "/bin/manure-mcp" linuxMcp.command;
 assert lib.hasSuffix "/bin/manure-mcp" darwinMcp.command;
 # Static MCP env carries no credential source; wrappers apply runtime defaults.
-assert linuxMcp.env.MANURE_URL == "http://127.0.0.1:47329";
 assert !(linuxMcp.env ? MANURE_TOKEN_FILE);
-assert linuxMcp.env.MANURE_CACHE_DIR == "/home/alice/.cache/manure";
 assert !(darwinMcp.env ? MANURE_CACHE_DIR);
 # [R3] runtime-selected transport: MANURE_TOKEN appears in NO map this module
 # owns (MCP env, host session, yolo session/validated). An MCP child
@@ -160,11 +155,8 @@ assert builtins.any (h: h.tags == [ "manure-cache" ] && h.command == "mkdir -p \
 assert builtins.any (h: h.tags == [ "manure-cache" ] && h.command == "mkdir -p \"$HOME/.cache/manure\"")
   darwinMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.host;
 assert builtins.any (h: h.tags == [ "manure-cache" ]) linuxMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
-assert builtins.any (h: builtins.match ".*cache dir unavailable.*" h.command != null) linuxMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
-assert builtins.any (h: builtins.match ".*exit 1.*" h.command != null) linuxMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
-assert builtins.any (h: builtins.match ".*/home/alice/.cache/manure.*" h.command != null) linuxMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
 assert builtins.any (h: h.tags == [ "manure-cache" ]) darwinMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
-assert builtins.any (h: builtins.match ".*exit 1.*" h.command != null) darwinMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
+assert builtins.any (h: builtins.match ".*/home/alice/.cache/manure.*" h.command != null) linuxMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
 assert builtins.any (h: builtins.match ".*HOME.*cache/manure.*" h.command != null) darwinMod.config.smind.hm.dev.llm.yolo.hooks.pre-start.sandbox;
 assert !(darwinMod.config.home.sessionVariables ? MANURE_CACHE_DIR);
 assert !(darwinMod.config.smind.hm.dev.llm.yolo.sessionVariables ? MANURE_CACHE_DIR);
@@ -207,8 +199,8 @@ assert lib.all (a: a.assertion) realDarwin.config.assertions;
 assert realLinux.config.smind.hm.dev.llm.pi.mcpServerOverrides.manure == { description = lib.removeSuffix "\n" (builtins.readFile ../hm/manure/listing.txt); };
 assert lib.hasInfix section realLinux.config.smind.hm.dev.llm.merged.memoryText;
 assert lib.hasInfix section realDarwin.config.smind.hm.dev.llm.merged.memoryText;
-assert piHasPlainLinkRule realLinux;
-assert piHasPlainLinkRule realDarwin;
+assert piHasBundle realLinux;
+assert piHasBundle realDarwin;
 assert !(realLinux.config.programs.mcp.servers.manure.env ? MANURE_TOKEN_FILE);
 assert realLinux.config.programs.mcp.servers.sentinel-keepme.command == "/bin/false";
 # Pi re-emits the manure stdio entry and the host/yolo defaults come

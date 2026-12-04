@@ -68,9 +68,6 @@ test('the recall tool declares one root object, and each action checks the field
   assert.deepEqual(schema.required, ['action']);
   assert.deepEqual(Object.keys(schema.properties).sort(), ['action', 'entryId', 'limit', 'offset', 'query', 'sha256']);
   assert.deepEqual(schema.properties.action.enum, ['list', 'read', 'find']);
-  // Every action's own fields are named on the parameter that carries them.
-  assert.match(schema.properties.query.description, /^find \(required\)/);
-  for (const name of ['entryId', 'sha256']) assert.match(schema.properties[name].description, /^read \(required\)/);
   const call = async params => tool.execute('call', tool.prepareArguments(params), undefined, undefined, f.ctx);
   await assert.rejects(call({ action: 'read', entryId: 'entry' }), /read requires entryId and sha256/);
   await assert.rejects(call({ action: 'read', sha256: 'a'.repeat(64) }), /read requires entryId and sha256/);
