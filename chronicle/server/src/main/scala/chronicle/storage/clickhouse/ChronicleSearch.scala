@@ -330,7 +330,10 @@ private[clickhouse] trait SearchPorts extends SearchIndex with StorageUnits {
       val wanted = if (leg) refusal { SearchPolicy.vector(vector.getOrElse(throw DomainError("unavailable", "query embedding unavailable")), deployment); () } else None
       def refused(): Unit = malformed.foreach(throw _)
       val within: Option[Vector[UUID]] =
-        if (!of.reads) { refused(); Option.when(!scope.isEmpty)(Vector.empty[UUID]) }
+        // A reader without a corpus: an enabled one whose indexing is off still reads its sessions, so its scope
+        // is resolved and bounded as the port bounds it (by the sessions a reader may read), and names nothing of a
+        // corpus; one that is no enabled user names nothing.
+        if (!of.reads) { refused(); if (of.enabled) scoped(view, reader, scope, facts = false, bound)(_ => ()).map(_ => Vector.empty[UUID]) else Option.when(!scope.isEmpty)(Vector.empty[UUID]) }
         else if (!leg) { refused(); scoped(view, reader, scope, facts = false, bound)(_ => ()) }
         // What a semantic leg refuses of the corpus as a whole comes before a malformed scope or filter, the scope's
         // bound and the vector's refusal: where one of those is due, the corpus is asked first; else the statement
@@ -385,7 +388,12 @@ private[clickhouse] trait SearchPorts extends SearchIndex with StorageUnits {
     indexed { view =>
       val of = this.reader(view, reader, leg = false)
       val malformed = refusal { SessionScopePolicy.validate(scope); SearchPolicy.validate(f) }
-      val fields = if (!of.reads) { malformed.foreach(throw _); Vector.fill(SearchPolicy.facetFields)(List.empty[Facet]) } else {
+      val fields = if (!of.reads) {
+        malformed.foreach(throw _)
+        // No corpus: the scope of an enabled reader is bounded all the same (`search`).
+        if (of.enabled) scoped(view, reader, scope, facts = false, bound)(_ => ())
+        Vector.fill(SearchPolicy.facetFields)(List.empty[Facet])
+      } else {
         // The corpus's refusal comes before the scope's and the filter's: where one of those is malformed, or a
         // scope is to be resolved, it is asked first; else the statement that counts answers it.
         val within = scoped(view, reader, if (malformed.isEmpty) scope else SessionScope.none, malformed.nonEmpty || !scope.isEmpty, bound) { facts => current(facts); malformed.foreach(throw _) }
@@ -405,7 +413,7 @@ private[clickhouse] trait SearchPorts extends SearchIndex with StorageUnits {
     val bound = statementBound(readBudget)
     indexed { view =>
       val of = this.reader(view, reader, leg = false)
-      val page = if (!of.reads) Nil else {
+      val page = if (!of.reads) { if (of.enabled) scoped(view, reader, q.scope, facts = false, bound)(_ => ()); Nil } else {
         val within = scoped(view, reader, q.scope, !q.scope.isEmpty, bound)(current)
         val (query, decode) = SearchStatements.tags(Corpus(reader, q.filter, within), TextFold.fold(q.query), q.afterTag, q.limit, bound)
         val (found, facts) = one(view.select(query)(decode))

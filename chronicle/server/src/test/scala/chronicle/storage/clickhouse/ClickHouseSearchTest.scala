@@ -256,6 +256,32 @@ final class ClickHouseSearchTest extends munit.FunSuite {
     assertEquals(s.search.tags("a", TagSearchQuery("early", none, None, 10, SessionScope.none), ReadBudget.unrestricted).map(_.value), List("early-1", "early-2"))
   }}
 
+  test("a scope is bounded for an enabled reader whose indexing is off, by the sessions the reader may read and not by its corpus, which is empty: at 1,000 sessions every read answers nothing, one over it is refused `invalid` in every read, in the port's words, and nothing is charged") {
+    ClickHouseAdapter.store({ val base = Fixtures.config(); base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = false)) }) { contract =>
+      val s = contract.asInstanceOf[ClickHouseStore]
+      def source(): IngestRequest = { val base = Fixtures.snapshot(); base.copy(source = base.source.copy(producerSessionId = "p-many")) }
+      // One source of the reader that carries the id, by an ingest, and 999 more as an ingest of each writes them.
+      s.archive.ingest("a", source())
+      def carrying(count: Int): Unit = s.storage.writing(view => (1 to count).foreach(_ => view.put(ProducerRow.row("a", UUID.randomUUID(), source().source))))
+      carrying(999)
+      val many = SessionScope(Nil, List("p-many"))
+      def reads(budget: ReadBudget): List[(String, () => Any)] =
+        SearchMode.all.map(mode => s"search $mode" -> (() => { val result = s.search.search("a", SearchQuery("", mode, none, 100, 0), many, Option.when(mode != SearchMode.Lexical)(east), budget); (result.hits, result.total) })) ++
+          List[(String, () => Any)]("facets" -> (() => s.search.facets("a", none, many, budget)), "tags" -> (() => s.search.tags("a", TagSearchQuery("", none, None, 10, many), budget)))
+      reads(ReadBudget.unrestricted).foreach((name, read) => assertEquals(read(), if (name.startsWith("search")) (Nil, 0) else if (name == "facets") FacetsResult(Nil, Nil, Nil) else Nil, s"$name at the bound"))
+      carrying(1)
+      val charges = ListBuffer.empty[Long]
+      val recording = ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges += bytes; () } })
+      reads(recording).foreach { (name, read) =>
+        val refusal = intercept[DomainError](read())
+        assertEquals((refusal.code, refusal.detail), ("invalid", SessionScopePolicy.tooManySessions), name)
+      }
+      assertEquals(charges.toList, Nil)
+      // A reader that is no enabled user names nothing, whatever the scope holds.
+      assertEquals(s.search.search("nobody", lexical(""), many, None, ReadBudget.unrestricted).total, 0)
+    }
+  }
+
   test("a scope names at most 1,000 sessions of the reader, both lists together: at the bound every read is answered, one over it is refused `invalid` in every read, in the port's words, and nothing is charged; never cut") { store { s =>
     def source(producer: String): IngestRequest = { val base = Fixtures.snapshot(); base.copy(source = base.source.copy(producerSessionId = producer)) }
     def published(producer: String): UUID = {
