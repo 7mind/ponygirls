@@ -557,6 +557,83 @@ below).
 - `check-legacy-free.sql` reads the sessions with an end from the shared table (`LP.sessions.deadline`) and expects
   `ponygirls_account_sessions` in place of `ch_sessions`.
 
+## Word lists (migration 036)
+
+- **Migration 036** makes the word lists of the word search: the table `ch_search_words` (one row a search row: the
+  words of the passage's text, summary and tags as one `tsvector`, with its GIN index `ch_search_words_fts`), the column
+  `ch_revision_info.words` (one list for each metadata value of a revision), seven functions (`ch_words_plain`,
+  `ch_words_cased`, `ch_word_list`, `ch_passage_words`, `ch_metadata_words` and the two trigger functions) and two
+  triggers: every statement that inserts search rows inserts their lists, and every revision's info row gets its
+  metadata lists as it is inserted, whichever release writes. A list goes with its search row. This release only
+  keeps the lists; no search reads them yet. Ledger row 36 says that every search row has its list, every head its
+  metadata lists and that the index is valid.
+- **Before the first start of this release on an existing archive.** A start builds the lists itself only on an archive
+  of at most 10,000 search rows and 50,000 sources. A larger one it refuses with `migration-required` until
+  `chronicle/scripts/build-036-search-words.sql` has run, and it refuses an invalid `ch_search_words_fts` (an
+  interrupted concurrent build) at any size. Run the script before the upgrade, while the running release keeps
+  serving, with psql in autocommit:
+
+  ```
+  psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/build-036-search-words.sql
+  psql -X -q -v ON_ERROR_STOP=1 -c 'SET ROLE <owner>' -f chronicle/scripts/build-036-search-words.sql    # an admin session
+  ```
+
+  It prints `BUILD036.<key>|<value>` lines (names, counts and ids, never stored text) and ends with
+  `BUILD036.result|built` once the ledger row is written.
+- **As the owner of the service's tables.** The script compares its role with the owner of `ch_search_chunks` and
+  `ch_revision_info` before it makes anything, and stops (`refused-another-role`, with the `SET ROLE` command) when they
+  differ. Objects made by another role, a superuser included, would belong to that role: the trigger then runs the
+  service's insert into a table the service may not write, so every publication of the serving release fails
+  (`permission denied for table ch_search_words`), and the next start fails at `CREATE OR REPLACE FUNCTION` (`must be
+  owner of function`). An admin session becomes the owner with `-c 'SET ROLE <owner>'` ahead of `-f`: the whole file
+  then runs as that role. `down-036` makes the same check.
+- **What the script does.** (1) A preflight that only reads: the role, PostgreSQL 18 with the Unicode 16.0 tables, the
+  counts, and a probe (about 10 s): a digest of the word lists of every character, which must be the one the tests
+  hold; a database host whose text search parser or Unicode tables give another digest is refused before anything is
+  made (`refused-another-probe`; what to do then is a decision of its own). (2) The objects, by the migration file a
+  start runs. (3) The lists of the search rows that have none, 2,000 rows a batch in id order, each batch committed.
+  (4) The metadata lists of the heads that have none. (5) `CREATE INDEX CONCURRENTLY IF NOT EXISTS
+  ch_search_words_fts`. (6) The final check (no search row without a list, no head without metadata lists, the index
+  valid), and only then ledger row 36.
+- **Beside the serving release.** The script only inserts lists, sets the `words` of head rows that have none and
+  creates objects. From step 2 on the triggers list everything the serving release writes. A batch that fails because
+  the serving release retired a search row the batch had selected (`foreign_key_violation`) is run again, at most 5
+  times in a row; the script says so in a notice and counts it (`BUILD036.batches.repeated`). It can be interrupted at
+  any point and run again; what exists is passed over. Several sessions can share step 3: `-v from=<uuid> -v
+  until=<uuid>` confines a run to the search rows with `from < id < until`, and such a run ends after step 3
+  (`range-complete`); a last run without them does the rest.
+- **When it stops.** A chunk whose stored JSON has no `text` or `summary` string, or `tags` that are no array, has no
+  list: the batch fails, the error names the ids of such search rows of that batch and nothing else, every earlier
+  batch stays committed and no ledger row is written. What is done with such a row is a decision of its own; the
+  script goes on from there when it is run again. An interrupted index build leaves an invalid index, which the final
+  check reports (`check-failed`) and a start refuses: `DROP INDEX CONCURRENTLY ch_search_words_fts;` and the script
+  again.
+- **Locks of step 2.** The script runs the migration file under `lock_timeout` 5 s, each statement in its own
+  transaction. `ALTER TABLE ch_revision_info ADD COLUMN words` takes ACCESS EXCLUSIVE on `ch_revision_info` and waits
+  for every open transaction that has read or written the table; while it waits, at most 5 s, every statement of the
+  service that needs the table (every archive and session read, every ingest) queues behind it. `CREATE TRIGGER` on
+  `ch_revision_info`, and `CREATE TABLE ch_search_words` with its foreign key and `CREATE TRIGGER` on
+  `ch_search_chunks`, take SHARE ROW EXCLUSIVE: they wait for open transactions that wrote the table (also for a
+  vacuum, an analyze or an index build on it), and new writes queue meanwhile; reads go on. Once granted each is a
+  change of the catalog and gives its lock back at once. A statement that does not get its lock in time fails
+  (`canceling statement due to lock timeout`) and has changed nothing: run the script again, its guards pass over what
+  exists. On a database on which the script has run, a start finds every object and takes no lock for them.
+- **A start that makes the objects itself** (a small archive on which the script has not run) holds the same locks
+  until its first transaction commits. As for migrations 033 and 034, that first application is an offline step: the
+  previous release must not serve beside it.
+- **Cost.** From step 2 on, the release that serves pays for the list of every search row it inserts: about 0.8 to
+  0.95 ms a row on the test host, so about 0.4 to 0.6 s for a statement of 500 search rows. Estimates for an archive
+  of 5.8 million search rows, from measurements on a loaded test host and not on production: 1.4 to 1.9 hours of one
+  session's CPU for step 3 (less wall time with several sessions over ranges), 3 to 4 minutes for the index, about
+  18 GB of disk and write-ahead log of the same order while it runs. The time to read the chunk values from disk was
+  not measured.
+- **Rollback.** The previous release starts and serves on a database with these objects without any script; the
+  triggers keep the lists complete meanwhile, and this release starts again afterwards. To remove the objects, stop
+  the server and run `chronicle/scripts/down-036-search-words.sql` as the tables' owner (read-only preflight, then
+  `mode=apply` with the confirmation it names): it drops the triggers, the table, the column, the functions and ledger
+  row 36. For an older rollback run it first: `down-028` refuses while `ch_search_words` exists, because it relabels
+  search rows whose generation and revision the lists repeat.
+
 ## Provider back-off (`indexing.providerBackoff`)
 
 - **Off (default)** every model-provider failure is recorded as before: the job is Queued again at once, its attempt

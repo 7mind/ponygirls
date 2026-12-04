@@ -294,7 +294,8 @@ def hold_invisible():
 BEGIN;
 INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id)
   SELECT md5('invisible-{k}')::uuid,md5('invisible')::uuid,1,profile,'ContextAwareProblems',0,gen_random_uuid() FROM ch_index_profiles LIMIT 1;
-INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT md5('invisible-{k}-'||i)::uuid,md5('invisible-{k}')::uuid,'{{}}'::jsonb,to_tsvector('english','topicalpha'),
+INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal) SELECT md5('invisible-{k}-'||i)::uuid,md5('invisible-{k}')::uuid,
+    jsonb_build_object('id',md5('invisible-{k}-'||i)::uuid,'sessionId',md5('invisible')::uuid,'text','topicalpha','summary','','tags','[]'::jsonb,'spans','[]'::jsonb,'score',0),to_tsvector('english','topicalpha'),
   t.c + (SELECT array_agg(random()*2-1)::vector FROM generate_series(1,{DIMENSIONS}) WHERE i>0)*array_fill(0.003::real,ARRAY[{DIMENSIONS}])::vector,i
   FROM generate_series(1,{per}) i, ann_topics t WHERE t.name='alpha';
 INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding)
