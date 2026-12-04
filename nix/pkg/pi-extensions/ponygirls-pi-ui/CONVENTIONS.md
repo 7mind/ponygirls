@@ -91,10 +91,10 @@ overview lists what answers; neither side imports the other.
   no action: the overview covers the transcript, and the entry's facts are the
   place for what it says.
 - **`summary` is cheap**: it is called about once a second while the overview
-  is open. It is synchronous and reports what the extension holds in memory,
-  what its status command already reads from small files, or a few keyed
-  lookups in its own store: a millisecond, not tens. It starts no process,
-  makes no request, arms no timer and reads no log or session file. The
+  is open. It is synchronous and costs about a millisecond at most: what the
+  extension holds in memory, what its status command already reads from small
+  files, a few questions to its own store. It starts no process, makes no
+  request, arms no timer and reads no log or session file. The
   session in memory counts too: `getEntries()`, `getBranch()` and pi's
   `getContextUsage()` copy tens of thousands of entries in a long session. A
   value derived from them is kept in a `SessionMemo` of `@ponygirls/pi-settings`
