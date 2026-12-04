@@ -314,6 +314,25 @@ test("status of a scope at work probes nothing and shows it as working; another 
   await f.workspace.shutdown();
 });
 
+// Several scopes and none selected: `/cg` is the status of all of them, a batch. One batch runs at a time.
+test("status of all scopes while a batch runs probes nothing and shows what is known; another batch is still refused", async () => {
+  const f = fixture();
+  await f.workspace.start(true);
+  f.holds.set("/workspace/a", new Promise(() => {}));
+  const batch = f.workspace.perform("sync", null, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  const calls = [...f.calls];
+  await f.workspace.perform("status", null, false);
+  await f.workspace.perform("status", null, true);
+  assert.deepEqual(f.calls, calls, "no probe was started beside the batch in progress");
+  const snapshot = await f.workspace.snapshot(null);
+  assert.deepEqual(snapshot.scopes.map((scope) => [scope.root, scope.phase]), [["/workspace/a", "working"], ["/workspace/b", "idle"]]);
+  await assert.rejects(f.workspace.perform("sync", null, true), /Codegraph batch is busy; \/cg cancel --all to stop/);
+  await f.workspace.cancel(null, true);
+  await batch;
+  await f.workspace.shutdown();
+});
+
 test("rediscovery removes stale roots and replaces changed project identities", async () => {
   const f = fixture();
   await f.workspace.start(true);
