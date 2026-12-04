@@ -11,7 +11,7 @@ import java.net.URI
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import ponygirls.auth.{AccountFailure, DerivationsOutsideUnits, IndexingPolicy, UnitsOpen}
-import ponygirls.clickhouse.{Answer, ClickHouseClient, ClickHouseEngine, ClickHouseFailure, Columns, Endpoint, EngineConfig, Engines, HttpWire, KeyRange, Payload, Row, SnapshotQuery,
+import ponygirls.clickhouse.{Answer, ClickHouseClient, ClickHouseEngine, ClickHouseFailure, CollectionNotPermitted, Columns, Endpoint, EngineConfig, Engines, HttpWire, KeyRange, Payload, Row, SnapshotQuery, StageNames,
   ReadView, SnapshotTable, StagedColumn, StagedRow, StagedTable, StagedValue, Statement, StatementLimits}
 import ponygirls.retrieval.{AttributeKey, AttributeValue, ChunkProvenance, EmbeddingSpace, EpochSeconds, InputChunk, Principals, ProjectionAttribute, RetrievalMode,
   RetrievalProfile, RetrievalQuery, SourceProjection}
@@ -169,7 +169,7 @@ final class ProvisionedClickHouseTest extends munit.FunSuite with DerivationsOut
     }
   }
 
-  test("the key's user reaches nothing of another key's database: its reads, writes and tables there are refused for want of a privilege, while the same statements pass in its own") {
+  test("the key's user is refused each statement that names another key's database: its reads, writes and tables there for want of a privilege, while the same statements pass in its own") {
     val other = lane.otherDatabase
     val count = "SELECT count() AS n FROM"
     run(engine.use(_.createTables(Nil)))
@@ -199,6 +199,36 @@ final class ProvisionedClickHouseTest extends munit.FunSuite with DerivationsOut
     // An engine without the secret fails as a store that is not there, before it has read or written anything.
     val failed = run(ClickHouseEngine.resource(EngineConfig.production(lane.endpoint.copy(passwordFile = None))).use(_.read(_.head)).attempt)
     assertEquals(failed.left.map(Engines.storeCode), Left(Some("store-unavailable")))
+  }
+
+  // A collection pass is not the key's user's to run: it holds no mutation privilege (nix/clickhouse/README.md,
+  // "The restricted user"). The pass asks the server first and writes nothing. Real time
+  // against the server's clock: the unit's header is older than the horizon when the pass is asked for, so that a pass
+  // which went on would record a floor.
+  test("a collection pass as the key's user is refused before it writes anything: the refusal names what its deletes need, no floor is recorded and no slot is taken") {
+    val kind = "provisioned.collected"
+    val staged = StagedTable("provisioned_collected", List(StagedColumn.Text("body")), List(StageNames.s1(kind)))
+    val production = EngineConfig.production(lane.endpoint)
+    val config = production.copy(units = production.units.copy(duration = 2.seconds), collection = production.collection.copy(horizon = 4.seconds, stagingHorizon = 4.seconds))
+    def floors: Answer[Long] = asked(lane.endpoint, lane.endpoint.database, select("SELECT count() AS n FROM control WHERE kind = 'engine.floor'"))
+    val (before, refused, after) = run(ClickHouseEngine.resource(config).use { engine =>
+      for {
+        _ <- engine.createTables(List(staged))
+        _ <- engine.write(_.put(Row(kind, "a", "1", Columns.empty)))
+        _ <- engine.write(_.put(Row(kind, "a", "2", Columns.empty)))
+        before <- engine.read(_.head)
+        _ <- IO.sleep(4500.millis)
+        refused <- engine.collect(List(staged)).attempt
+        after <- engine.read(_.head)
+      } yield (before, refused, after)
+    })
+    val database = lane.endpoint.database
+    refused match {
+      case Left(refusal: CollectionNotPermitted) =>
+        assertEquals(refusal.missing, List(s"ALTER DELETE ON $database.control", s"ALTER DELETE ON $database.provisioned_collected", "SELECT ON system.mutations"))
+      case other => fail(s"the pass was not refused for its privileges: $other")
+    }
+    assertEquals((after, floors), (before, Answer.Done(Vector(0L))))
   }
 
   test("a lane is refused without the fixture's marker, and when the marker names another server") {

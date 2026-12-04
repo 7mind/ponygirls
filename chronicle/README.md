@@ -364,7 +364,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     measure of the row, computed in SQL (`Find.measure`); the contracts' cases hold it to `ReadBudget.bytes`. The
     storage's own statements of both reads, the extent's among them, end after the admitted read's 5 seconds whatever
     the budget, as PostgreSQL's adapters bound theirs, and a statement that the server ended is answered `deadline`;
-    the engine's two statements of the unit (the opening read, the source's rows) have the engine's bound. **Find has
+    the engine's statements of the unit (the opening read, the source's rows, and its `floor` after each statement of
+    the storage's own) have the engine's bound. **Find has
     no index**: it is one scan of the revision's folds, so a session whose folds take longer than 5 seconds to scan
     answers `deadline` to every Find (the size, and whose the index is: "What is not built"). A cursor of Find is of the storage's
     instance, as PostgreSQL's reader has its own.
@@ -426,8 +427,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     the pages of the reader's heads and of its jobs, which travel with the bound of an admitted read's statement
     (`StorageLimits.admittedStatement`), and a read whose statement the server ended fails `DeadlineExceeded`, the
     class of PostgreSQL's cancelled statement. The engine's reads of the same unit (the reader's row, the
-    collectors' range, the revisions' rows by key) have no bound of their own and keep the engine's bound of every
-    statement, 20 seconds, after which the read fails `Unavailable`, as the source's two statements of Find and of
+    collectors' range, the revisions' rows by key, and its `floor` after each page) have no bound of their own and
+    keep the engine's bound of every statement, 20 seconds, after which the read fails `Unavailable`, as the source's two statements of Find and of
     the context do ("What is not built"). Of `ExpressionHintsContract`'s eleven cases seven run on
     this store; one waits for the tags of a published generation (A4b: `StorePart.Search`) and three for sharing or
     a purge (A5).
@@ -610,47 +611,52 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 `ClickHousePublicationCostsTest` for a publication, a retirement, a sweep and the reads of a generation,
 `ClickHouseCollectorsTest` and `ClickHouseActivityTest`; a unit
 that only reads is its opening read and its reads, a unit that writes adds
-its block and the block's read-back when it put a row). The times are of one run each on the suites' owned server,
-on a shared host whose 1-minute load was 33 to 37: they show the order and no more.
+its block and the block's read-back when it put a row). Three statements are the engine's own beside the
+storage's: `clock`, its one read of the server's clock for the stages of a staging call outside a unit; the read of
+the engine's row by a unit that records a stage (the stage floor of its head); and `floor`, its statement after
+each statement of the storage's own and each staged read, which holds the recorded floor of collection against
+the unit's head (the engine's README, "Collection"). The times are of one run each on the suites' owned server, on
+a shared host whose 1-minute load was 75 for the ingests, 44 for the reads and 56 for the claims and the operations
+of a claimed job: they show the order and no more.
 
 | Operation | Units | Statements | Time |
 |---|---|---|---|
 | `security()`, `indexing()` | 1, reading | 2: the opening read, the counter's key (3 where the counter is not there: the layout's key) | |
-| `start`, empty store | 1, writing | 12 `CREATE TABLE IF NOT EXISTS` (the engine's two, nine staged tables, one of vectors for each dimension), then 4: the opening read, one statement for the layout, both counters, the profiles and spaces and the first page of users, logins and targets, the block, its read-back | |
-| `start`, laid out, the declaration as the store holds it | 1, writing nothing | the 12, then 2: the opening read, the reads; no block | |
-| `start`, laid out, a user changed | 1, writing | the 12, then 4 | |
+| `start`, empty store | 1, writing | 12 `CREATE TABLE IF NOT EXISTS` (the engine's two, nine staged tables, one of vectors for each dimension); the engine's two reads after them (the tables' definitions, once for an engine, which verifies the tables it starts on; and what collection recorded in the store, at every start); then 4: the opening read, one statement for the layout, both counters, the profiles and spaces and the first page of users, logins and targets, the block, its read-back | |
+| `start`, laid out, the declaration as the store holds it | 1, writing nothing | the 12 and the engine's read of what collection recorded (15 in all: the definitions were read at this engine's first start), then 2: the opening read, the reads; no block | |
+| `start`, laid out, a user changed | 1, writing | the 12 and that read, then 4 (17 in all) | |
 | a user enabled or disabled (the building block of the account plane's projection; a test hook today) | 1, writing | 4: the opening read, the user and the counter in one statement, the block, its read-back; 2 when the user is as asked | |
-| `ingest`, a source's first revision (one message) | 1 reading, 1 writing | 11: 2 (the opening read; the owner, its target and the source key in one statement); 5 staged `INSERT`s (messages, raw, records, fragments, metadata fragments); 4 (the opening read, one statement for the owner, the source, the receipt, the head's description and the source's jobs, the block of 11 rows, its read-back) | 117 ms |
-| `ingest`, a revision that extends its head | 1 reading, 1 writing | 11: 3 (a second statement for the source's rows), 4 staged `INSERT`s (the metadata fragments are the head's), 4; the block is 14 rows where it ends the head's Queued job | 122 ms |
-| `ingest`, a revision that replaces its head, with other metadata | 1 reading, 1 writing | 12: 3, 5, 4 | 181 ms |
-| `ingest`, 10 000 messages and 4 MiB of raw in a request of 8 MiB (the example configuration's bounds) | 1 reading, 1 writing | 12: 2, 6 staged `INSERT`s (the messages in two), 4 | 791 ms |
-| `ingest`, a repeat of a request | 1, reading | 3 | 31 ms |
-| `session`; `readSession` of the default view | 2, reading | 4: the opening read, the source, the reader and the indexing epoch in one statement, the revision's key; the last step's opening read (2 where the head moved meanwhile) | 40 ms; 31 ms |
-| `readSession` of a pinned view; of the default view, admitted | 2, reading | 4, as of the default view (the revision's key after the source); 5 (the cost of the description before the revision) | 62 ms; 54 ms (load 57) |
-| `messages`, a page of 100 (112 KiB) of the default view; of a pinned view | 2; 1, reading | 6: the opening read, the source, the extent of the view's revision, the costs, the values, the last step; 5 for a view without a generation, which has no last step | 97 ms; 193 ms (load 57) |
-| `locateMessage` | 1, reading | 4: the opening read, the source, the extent of the view's revision, one statement over the revision's message ids | 39 ms (load 57) |
-| `searchSessionMessages`, a page with hits; none | 1, reading | 5: the opening read, the source, the extent of the view's revision, Find's statement over the folds (positions and costs), the ids of the page; 4 where nothing matches | 108 ms; 88 ms (load 71) |
-| `readMessageContext`, within the anchor's message; across four messages | 1, reading | 6: the opening read, the source, the extent, the anchor's message, the costs of the excerpts, the excerpts; 7 where a side goes on: the messages beside the anchor | 125 ms; 143 ms (load 71) |
-| `statuses`; admitted | 2, reading | 4: the opening read, the reader and the indexing epoch, the count and the page in one statement, the last step; 5 (the costs first, then the jobs) | 32 ms; 43 ms |
-| `claim`, `claimInLane`: a poll that finds no job | 1, reading; **no block** | 3: the opening read, the users and their targets (two keys for one owner), the claim's statement over the queue's index | 123 ms (load 95) |
-| `claim`: a job taken | 1 reading, 1 writing | 11: the poll's 3, the rows of the selected jobs and of their sources, the claimed revision's row; then the unit: its opening read, the same 3 reads at its own head, the block of 4 rows (the job under its three keys and its row of the queue), its read-back | 256 ms (load 95) |
-| `claim`: an older revision's job ended superseded first | 1 reading, 2 writing | 18: 4; a unit of 7 (one statement more for the windows' rows of a job that kept a part); the take's unit of 7 (with the revision's row, which the read did not know to fetch) | 335 ms (load 95) |
-| `renew`, `progress`, `defer`, `fail`, `holdTransient`, `holdProvider` | 1, writing | 4: the opening read, the claim's authority (the job, the source, the user, the target) in one statement, the block of 4 rows, its read-back; 2 where the claim is no longer current | 65 ms (`renew`) (load 95) |
-| `authorizeModelDispatch`; `windowWork` or `checkpoint` on a miss | 1, reading | 2: the opening read, the authority with the rows at the key's coordinates | 26 ms (load 95) |
-| `checkpoint`, `windowWork`: the run's own work read | 1, reading | 3: the 2, the value from its stage (4 through a reference: the checkpoint it names) | 37 ms (load 95) |
-| `reserveAnnotation`, `rejectAnnotation`, `discardPartial` | 1, writing | 4: the authority with the window's ledger and its row of kept parts in one statement; the block of 1 row | 54 ms (load 95) |
-| `checkpoint` (write); `acceptAnnotation` | 1, writing | 5: the staged `INSERT` of the value, then 4; the block is the checkpoint and its content hash's row, and with an acceptance the ledger's row | 92 ms; 59 ms (load 95) |
-| `checkpoint` (write) of an embedding part, 16 pieces of 1 024 dimensions (190 KiB of text) | 1, writing | 5 | 88 ms (load 95) |
-| `continueAnnotation` | 1, writing | 5; the block is the ledger's row and the window's row, and with a job's first kept parts the job's 4 rows | 68 ms (load 95) |
-| `loadPartial`, a partial found | 1, reading | 3: the 2, the kept parts from their stage | 45 ms (load 95) |
-| `windowWork` that takes another run's work by reference | 1 reading, 1 writing | 9: 4 (the authority with the content hash's rows, the checkpoint the newest names, its value); a unit of 5 that decides again (the value is not read twice) and puts the reference | 109 ms (load 95) |
-| `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 8: 2 and each part's value, held to its hash outside the writers' queue; a unit of 4 | 107 ms (load 95) |
-| `CollectorProgressStore.update`: a collector the owner did not have; a newer report; a repeat or an older report | 1, writing | 5: the opening read, the user's row and the collector's in one statement, the owner's count, the block of 1 row, its read-back; 4 for a collector the owner has; 2 and no block for a report that is not newer | 154 ms; 115 ms; 58 ms (load 54) |
+| `ingest`, a source's first revision (one message) | 1 reading, 1 writing | 13: 2 (the opening read; the owner, its target and the source key in one statement); the clock, once, and 5 staged `INSERT`s (messages, raw, records, fragments, metadata fragments); 5 (the opening read, one statement for the owner, the source, the receipt, the head's description and the source's jobs, the engine's row, the block of 11 rows, its read-back) | 197 ms |
+| `ingest`, a revision that extends its head | 1 reading, 1 writing | 13: 3 (a second statement for the source's rows), the clock and 4 staged `INSERT`s (the metadata fragments are the head's), 5; the block is 14 rows where it ends the head's Queued job | 178 ms |
+| `ingest`, a revision that replaces its head, with other metadata | 1 reading, 1 writing | 14: 3, the clock and 5, 5 | 180 ms |
+| `ingest`, 10 000 messages and 4 MiB of raw in a request of 8 MiB (the example configuration's bounds) | 1 reading, 1 writing | 14: 2, the clock and 6 staged `INSERT`s (the messages in two), 5 | 940 ms |
+| `ingest`, a repeat of a request | 1, reading | 3 | 41 ms |
+| `session`; `readSession` of the default view | 2, reading | 4: the opening read, the source, the reader and the indexing epoch in one statement, the revision's key; the last step's opening read (2 where the head moved meanwhile) | 38 ms; 37 ms |
+| `readSession` of a pinned view; of the default view, admitted | 2, reading | 4, as of the default view (the revision's key after the source); 6 (the cost of the description, a statement of the storage's own, and the engine's `floor` after it, before the revision) | 35 ms; 53 ms |
+| `messages`, a page of 100 (112 KiB) of the default view; of a pinned view | 2; 1, reading | 9: the opening read, the source, then the extent of the view's revision, the costs and the values, each followed by `floor`, and the last step; 8 for a view without a generation, which has no last step | 85 ms; 74 ms |
+| `locateMessage` | 1, reading | 6: the opening read, the source, the extent of the view's revision and one statement over the revision's message ids, each followed by `floor` | 48 ms |
+| `searchSessionMessages`, a page with hits; none | 1, reading | 8: the opening read, the source, then the extent of the view's revision, Find's statement over the folds (positions and costs) and the ids of the page, each followed by `floor`; 6 where nothing matches | 71 ms; 57 ms (load 35) |
+| `readMessageContext`, within the anchor's message; across four messages | 1, reading | 10: the opening read, the source, then the extent, the anchor's message, the costs of the excerpts and the excerpts, each followed by `floor`; 12 where a side goes on: the messages beside the anchor, and `floor` after them | 104 ms; 120 ms (load 35) |
+| `statuses`; admitted | 2, reading | 5: the opening read, the reader and the indexing epoch, the count and the page in one statement and `floor` after it, the last step; 7 (the costs first, then the jobs, `floor` after each) | 40 ms; 58 ms |
+| `claim`, `claimInLane`: a poll that finds no job | 1, reading; **no block** | 4: the opening read, the users and their targets (two keys for one owner), the claim's statement over the queue's index and the engine's `floor` after it | 166 ms (load 56) |
+| `claim`: a job taken | 1 reading, 1 writing | 13: the poll's 4, the rows of the selected jobs and of their sources, the claimed revision's row; then the unit: its opening read, the same 4 reads at its own head, the block of 4 rows (the job under its three keys and its row of the queue), its read-back | 387 ms (load 56) |
+| `claim`: an older revision's job ended superseded first | 1 reading, 2 writing | 21: 5; a unit of 8 (one statement more for the windows' rows of a job that kept a part); the take's unit of 8 (with the revision's row, which the read did not know to fetch) | 394 ms (load 56) |
+| `renew`, `progress`, `defer`, `fail`, `holdTransient`, `holdProvider` | 1, writing | 4: the opening read, the claim's authority (the job, the source, the user, the target) in one statement, the block of 4 rows, its read-back; 2 where the claim is no longer current | 87 ms (`renew`) (load 56) |
+| `authorizeModelDispatch`; `windowWork` or `checkpoint` on a miss | 1, reading | 2: the opening read, the authority with the rows at the key's coordinates | 42 ms (load 56) |
+| `checkpoint`, `windowWork`: the run's own work read | 1, reading | 4: the 2, the value from its stage and the engine's `floor` after that staged read (5 through a reference: the checkpoint it names) | 55 ms (load 56) |
+| `reserveAnnotation`, `rejectAnnotation`, `discardPartial` | 1, writing | 4: the authority with the window's ledger and its row of kept parts in one statement; the block of 1 row | 78 ms (load 56) |
+| `checkpoint` (write); `acceptAnnotation` | 1, writing | 7: the engine's `clock` and the staged `INSERT` of the value, then 5 (the engine's row where the unit records the value's stage); the block is the checkpoint and its content hash's row, and with an acceptance the ledger's row | 138 ms; 118 ms (load 56) |
+| `checkpoint` (write) of an embedding part, 16 pieces of 1 024 dimensions (190 KiB of text) | 1, writing | 7 | 137 ms (load 56) |
+| `continueAnnotation` | 1, writing | 7; the block is the ledger's row and the window's row, and with a job's first kept parts the job's 4 rows | 104 ms (load 56) |
+| `loadPartial`, a partial found | 1, reading | 4: the 2, the kept parts from their stage and `floor` | 49 ms (load 56) |
+| `windowWork` that takes another run's work by reference | 1 reading, 1 writing | 10: 5 (the authority with the content hash's rows, the checkpoint the newest names, its value and `floor`); a unit of 5 that decides again (the value is not read twice) and puts the reference | 116 ms (load 56) |
+| `discardCheckpoints`, a window's two embedding parts | 1 reading, 1 writing | 10: 2 and each part's value with `floor` after it, held to its hash outside the writers' queue; a unit of 4 | 133 ms (load 56) |
+| `CollectorProgressStore.update`: a collector the owner did not have; a newer report; a repeat or an older report | 1, writing | 6: the opening read, the user's row and the collector's in one statement, the owner's count and `floor` after it, the block of 1 row, its read-back; 4 for a collector the owner has; 2 and no block for a report that is not newer | 95 ms; 47 ms; 28 ms (load 31) |
 | `CollectorProgressStore.status` | 1, reading | 2: the opening read, the range of the owner's collectors | 34 ms (load 54) |
-| `ActivityIndex.jobs`, `summary`: an owner of 5 jobs | 1, reading | 7: the opening read, the viewer and its target, the row of the target's profile, its collectors, a page of its heads, a page of its jobs, the revisions' rows by key | 63 ms (load 25) |
-| `ActivityIndex.claimOrderSummary`, `claimOrderJobs` | 1, reading | 12: those 7, the targets and the users, a page of the queue's index, the rows of the other owners' unfinished jobs and of their sources | 117 ms (load 25) |
-| `ExpressionHintStore.read`: the archive's values of a field; the job list's or the collectors'; no field | 1, reading | 4: the opening read, the reader's row, a page of its heads, their revisions' rows by key; 6, an Activity read's; 2 without a field | 48 ms; 104 ms; 25 ms (load 95) |
-| a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 24: 3 × 2, 4 × 4, 2 staged values; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
+| `ActivityIndex.jobs`, `summary`: an owner of 5 jobs | 1, reading | 9: the opening read, the viewer and its target, the row of the target's profile, its collectors, a page of its heads and a page of its jobs, each followed by `floor`, the revisions' rows by key | 98 ms (load 32) |
+| `ActivityIndex.claimOrderSummary`, `claimOrderJobs` | 1, reading | 15: those 9, the targets and the users, a page of the queue's index and `floor` after it, the rows of the other owners' unfinished jobs and of their sources | 152 ms (load 31) |
+| `ExpressionHintStore.read`: the archive's values of a field; the job list's or the collectors'; no field | 1, reading | 5: the opening read, the reader's row, a page of its heads and `floor` after it, their revisions' rows by key; 8, an Activity read's; 2 without a field | 42 ms; 74 ms; 13 ms (load 32) |
+| a window with one embedding part, annotation continuations off (`windowWork`, `reserveAnnotation`, `checkpoint`; `windowWork`, `authorizeModelDispatch`, `checkpoint`; `progress`) | 3 reading, 4 writing | 28: 3 × 2, 2 × 4, and for each of the 2 values the clock, its staged `INSERT` and a unit of 5; 10 row versions. The design's 4.1 expected 1 + 2E reads and 3 + E units for E embedding parts: so built | |
 | `publicationParent`: nothing published; a published root without a cut; a parent | 1, reading | 2: the opening read, the source's key; 3 with the generation's key; 4 with one statement for the extents of the two revisions | 14 ms; 21 ms |
 | `publishProblems`, a root of one part in each phase (3 passages, 12 pieces) | 4, writing | 21: the start's unit of 4 (the authority, the job's staged generations and the security epoch in one statement; a block of 1 row); 3 staged `INSERT`s (passages, spans, Context spans) and the record's unit of 4 (a block of 5 rows: three recorded parts, the generation's row, the staged generation); 2 staged `INSERT`s (pieces, vectors) and a unit of 4 (2 rows); the switch's unit of 4, a block of 12 rows whatever the generation holds (four segments, the version, the generation, the source, the staged generation deleted, the job under its four keys) | 279 ms; its units 42, 46, 54 and 39 ms |
 | a part of a publication | 1, writing | its staged `INSERT`s (3 of a part of the passages that has rows of each kind, 2 of a part of pieces), then a unit of 4; a part is at most 500 rows or 8 MiB by the port's measure (`PublicationRules`) | 46 to 54 ms the unit |
@@ -664,12 +670,13 @@ on a shared host whose 1-minute load was 33 to 37: they show the order and no mo
 
 **What Find and the context answer** (`ClickHouseFindTest`: the bytes of the answers, and the server's own count
 of what a statement read, `read_bytes` of its summary). In a session of 300 messages of 1.1 KiB a page of Find is
-answered in 1,081 bytes by its five statements, a context of 2048 bytes a side in 5.5 KiB by its seven (the
-excerpts 4,349). With a message of 1.2 MiB in the session Find's statement answers 96 bytes, where the server counts
-1,234,746 read; the context of 64 bytes a side in that message is answered in 1,012 bytes by six statements, three
-of which read the message (3.7 MiB counted). An envelope of 3 MiB changes no answer by a byte and adds no
-statement; the server counts its bytes read with every statement of the read, the engine's and the storage's, the
-store of a case being one granule of `control`. Neither read adds anything to an ingest's or a claim's unit: both
+answered in 1,115 bytes by its eight statements, a context of 2048 bytes a side in 5.5 KiB by its twelve (the
+excerpts 4,349; the engine's `floor` answers 11 bytes each time). With a message of 1.2 MiB in the session Find's
+statement answers 96 bytes, where the server counts 1,234,872 read; the context of 64 bytes a side in that message
+is answered in 1,057 bytes by ten statements, three of which read the message (3.7 MiB counted). An envelope of
+3 MiB changes no answer by a byte and adds no statement; the server counts its bytes read with every statement of
+the read, the engine's and the storage's (`floor` apart, which reads the floor's row alone), the store of a case
+being one granule of `control`. Neither read adds anything to an ingest's or a claim's unit: both
 read rows that an ingest writes already (`ch_messages` with its `fold`).
 
 **An Activity page by the jobs of its owner** (`ActivityMeasurement`, run by hand on the suites' owned server: an
@@ -683,6 +690,12 @@ Every read reads all of the owner's rows, so the statements, the bytes and the t
 | 20,000 | 86 | 35.1 MB | 6.1 s | 7.7 s | 29 to 41 |
 | 30,000 | 126 | 52.6 MB | 9.9 s | 13.3 s | 36 |
 | 100,000 | 407 | 175 MB | 38 s | 97 s | 25 |
+
+The table was measured before the engine checked the floor of collection in every read, and not again: on this
+engine each page of rows is followed by the engine's `floor`, which is one statement more of a read for each of
+its pages of rows (the read of an owner of 5 jobs, in the table of costs above, is 9 statements, two of them
+`floor`). The counts are also of the read before one statement of the storage's own was added to it, so a read on
+this tree is one statement more than the table's count, beside the engine's `floor`s.
 
 A page passes the 5 seconds of an admitted read between 10,000 and 20,000 jobs of one owner. Nothing ends the read
 there: `ActivityIndex` takes no budget and no statement of the read is long (its largest answer is 6.1 MB, a page of
@@ -707,17 +720,20 @@ merged before a configuration can select this store: until then Activity stops a
 somewhere between 10,000 and 20,000 jobs, and fails for one of about 150,000.
 
 **What one queue carries.** The units of a claimed job, one after another on one engine (`ClickHouseJobCostsTest`,
-24 of each on the suites' owned server; the host's 1-minute load 71 to 96 during the run; median, and the 90th
-percentile in brackets): a poll that finds no job 61 ms (69); a claim that takes a job 176 ms (197), of
-which its unit is 6 of the 11 statements; a renewal 36 ms (49); a progress report 43 ms (55); a reservation
-43 ms (53); an accepted annotation of one window, with its staged value, 56 ms (87); an accepted embedding
-part 59 ms (67). So one queue carried 5.7 claims, 17.9 acceptances or 27.8 renewals a second one after
-another, where the design measured 6 to 12 of its shapes of these units (its 4.3: a renewal 83 ms, an accepted
-annotation 122 ms, a claim 161 ms, each row by a statement of its own): the authority is one statement here.
-Renewals from several workers at once, each of a claim of its own, for 5 seconds: 25.2 a second from one worker,
-23.6 from 4, 22.8 from 8, 26.4 from 16: the writers' queue runs them one at a time, and more workers add
-nothing but what the one's own pauses left. An idle lane's poll is no unit of that queue. These are times of a
-shared host under load; they show the order and no more.
+24 of each on the suites' owned server; the host's 1-minute load 54 to 63 during the medians and 59 to 104 during
+the renewals of several workers; median, and the 90th percentile in brackets), on the engine that checks the floor
+of collection in every read and records a stage floor: a poll that finds no job 73 ms (79); a claim that takes a
+job 232 ms (261), of which its unit is 7 of the 13 statements; a renewal 59 ms (71); a progress report 53 ms (79);
+a reservation 57 ms (70); an accepted annotation of one window, with its staged value, 92 ms (111); an accepted
+embedding part 103 ms (128): an acceptance is 7 statements where it was 5, the engine's read of the clock before
+the staged value and of its own row in the unit that records it. So one queue carried 4.3 claims, 9.7 to 10.9
+acceptances or 16.9 renewals a second one after another, where the design measured 6 to 12 of its shapes of
+these units (its 4.3: a renewal 83 ms, an accepted annotation 122 ms, a claim 161 ms, each row by a statement of
+its own): the authority is one statement here. (On the engine before those checks the same run gave 61, 176, 36,
+43, 43, 56 and 59 ms, at a load of 71 to 96.) Renewals from several workers at once, each of a claim of its own,
+for 5 seconds: 13.2 a second from one worker, 15.4 from 4, 19.4 from 8, 19.8 from 16: the writers' queue runs them
+one at a time, and more workers add nothing but what the one's own pauses left. An idle lane's poll is no unit of
+that queue. These are times of a shared host under load; they show the order and no more.
 
 **Publications in that queue** (`ClickHousePublicationCostsTest`; the rows of the table above from `publicationParent`
 on are one run each at a load of 38 to 43). A small root, 12 one after another: 346 ms at the median (436 at the
@@ -753,7 +769,9 @@ so the versions of a job's rows, and what a claim's statement reads of the queue
 until the engine's collection runs (the design's section 3).
 
 The first unit of an engine that may write also registers its writer (one statement) and, on a log that holds
-units, checks the chain of headers (a statement for each 10 000). Beyond 1 000 users a start reads a page more of
+units, checks the chain of headers (a statement for each 10 000). So a first start on an empty store is 19
+statements (the 12, the two reads, the registration, then 4), and the first start of another engine on a store that
+is laid out 18 (the 12, the two reads, the registration, the opening read, a page of the chain, the reads). Beyond 1 000 users a start reads a page more of
 users, of logins and of targets for each 1 000. The unit of an ingest reads its source's jobs with the source's
 rows while they are fewer than 64; for a source of more it asks for the unfinished ones by their state, one
 statement more, so that a head switch does not read the source's history. A staged `INSERT` holds at most 4 million
@@ -805,9 +823,11 @@ of 1 MiB answers: under its own limits the request is refused `UnitTooLarge`; un
   succeed.) Held with the bound lowered; a row of that size was not sent.
 - **The block** is then far below the engine's bounds of a unit (1 048 448 rows, 256 MiB): an ingest cannot reach
   them in production. With the bound of a block lowered, the engine's own `unit-too-large` leaves nothing either.
-- **Time.** The unit of an ingest is four statements, or five for a source of more than 64 jobs; the 60 s of a unit
-  do not bound the staging, which is outside it, each `INSERT` under the engine's bound of a statement (20 s). A
-  request of the example configuration's bounds (10 000 messages, 4 MiB of raw, 8 MiB) took 0.8 to 1.7 s.
+- **Time.** The unit of an ingest that names a new stage is five statements (the opening read, its reads, the
+  engine's row, the block, its read-back), or seven for a source of more than 64 jobs (the statement for the
+  unfinished ones and the engine's `floor` after it); the 60 s of a unit do not bound the staging, which is
+  outside it, each `INSERT` under the engine's bound of a statement (20 s). A request of the example
+  configuration's bounds (10 000 messages, 4 MiB of raw, 8 MiB) took 0.8 to 1.7 s.
 
 **Two processes.** An engine is a writer; a second process is a second engine. Nothing waits between them: of two
 units that read the same head, the one that commits second fails with the engine's `conflict-with-writer`
