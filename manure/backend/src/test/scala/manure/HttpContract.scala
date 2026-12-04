@@ -1605,15 +1605,27 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     /** How many files were opened, and how many of them are still open. */
     def opened: Int = files.size
     def stillOpen: Int = files.asScala.count(file => try { file.size(); true } catch case _: java.nio.channels.ClosedChannelException => false)
-  /** A store that counts the units of work begun since `reset`, and runs what a case gave it when one has ended. */
+  /** A store that counts the units of work begun since `reset`, runs what a case gave it when one has ended, and
+    * remembers which grants its units put into the store. */
   private final class CountedUnits(underlying: Metadata) extends Metadata:
     private val begun = new AtomicInteger
     @volatile private var after: Int => IO[Unit] = _ => IO.unit
+    /** The grants the units put, each as its hash and whether it is a one-time grant. */
+    private val grants = new ConcurrentLinkedQueue[(String,Boolean)]
     /** From now on the units are counted from 1, and `next(n)` follows the end of the n-th. */
     def reset(next: Int => IO[Unit] = _ => IO.unit): IO[Unit] = IO { begun.set(0); after = next }
     def count: IO[Int] = IO(begun.get)
+    /** How many grants the store holds of those that a unit of this adapter put into it, of both kinds: a look into
+      * the store for every grant that a request to the adapter can have made. */
+    def grantsStored: IO[Int] = underlying.read { tx =>
+      grants.asScala.toVector.distinct.count((hash,oneTime) => if oneTime then tx.oneTime(hash).nonEmpty else tx.content(hash).nonEmpty)
+    }
     private def unit[A](work: IO[A]): IO[A] = IO(begun.incrementAndGet()).flatMap(n => work.flatTap(_ => after(n)))
-    def transaction[A](body: MetadataTxn => A): IO[A] = unit(underlying.transaction(body))
+    private final class Putting(tx: MetadataTxn) extends MetadataTxn:
+      export tx.{putOneTime as _,putContent as _,*}
+      def putOneTime(grant: OneTimeGrant): Unit = { grants.add((grant.hash,true)); tx.putOneTime(grant) }
+      def putContent(grant: ContentGrant): Unit = { grants.add((grant.hash,false)); tx.putContent(grant) }
+    def transaction[A](body: MetadataTxn => A): IO[A] = unit(underlying.transaction(tx => body(new Putting(tx))))
     def read[A](body: MetadataReads => A): IO[A] = unit(underlying.read(body))
   /** The adapter of a case about the file routes: over payloads that remember their opens, and over a store that
     * fails the units a case names and counts the units of a request. */
@@ -1625,15 +1637,17 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     val artifacts = new Artifacts(units,files,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults)
     FileRoutes(adapter(f,units,artifacts,adjust,FastPasswordHasher),files,faults,units)
   }
-  /** A ready public artifact of the one file `a.txt` with `content`, uploaded chunk by chunk. */
-  private def served(f: BackendFixture,content: Array[Byte]): IO[String] = for
-    a <- f.artifacts.init(f.identity,InitUpload("served",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
+  /** A ready artifact of the one file `a.txt` with `content`, uploaded chunk by chunk, as its creation answered it. */
+  private def uploaded(f: BackendFixture,content: Array[Byte],visibility: Visibility): IO[Initialized] = for
+    a <- f.artifacts.init(f.identity,InitUpload("served",ArtifactKind.File,visibility,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
     step = f.config.limits.chunkBytes
     _ <- content.grouped(step).toVector.zipWithIndex.traverse_ { (chunk,index) =>
       f.artifacts.putChunk(f.identity,a.artifact.id,"a.txt",index.toLong*step,chunk,SecretCodec.sha256(chunk))
     }
     _ <- f.artifacts.finish(f.identity,a.artifact.id)
-  yield a.artifact.id
+  yield a
+  /** A ready public artifact of the one file `a.txt` with `content`. */
+  private def served(f: BackendFixture,content: Array[Byte]): IO[String] = uploaded(f,content,Visibility.Public).map(_.artifact.id)
   /** Every route that answers the bytes of an artifact's file, each as its request for the file `name` of `id` and
     * the status of its answer: the management route without and with a credential, and under the artifact's own
     * origin the file's path, the raw path, the download and the viewer's path, which answers bytes to a request
@@ -1947,6 +1961,99 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       yield () }
     }
   }.unsafeRunSync() }
+
+  // ---- A refusal of the open is the route's failure answer (slice M-R1-2, owner decision Q379). ----
+
+  /** `asked` as a browser asks for a document it navigates to. */
+  private def navigated(asked: Request[IO]): Request[IO] =
+    asked.putHeaders(Header.Raw(CIString("Sec-Fetch-Mode"),"navigate"),Header.Raw(CIString("Sec-Fetch-Dest"),"document"))
+  private def cookiesSet(response: org.http4s.Response[IO]): Vector[String] =
+    response.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value).toVector
+
+  test("an artifact that is made internal between a document navigation's authorisation and the open of its file is answered the open's refusal, 401 grant-required, in the route's two units of work: the session is not exchanged for a grant, no grant is stored and nothing leads on; the same navigation of an artifact that is internal from its first unit on is led on to its grant as before") { leg.resource.use { f => fileRoutes(f).flatMap { routes => for
+    id <- served(f,Exact.utf8("0123456789"))
+    session <- browserCookie(routes.http)
+    navigation = navigated(request(Method.GET,s"/view/$id/a.txt").putHeaders(Header.Raw(CIString("Cookie"),session)))
+    // Beside it, the same navigation with no change in between: while the artifact is public, the navigation of a
+    // signed-in human is the file, in the route's two units.
+    _ <- routes.units.reset()
+    whole <- routes.http.app.run(navigation)
+    body <- whole.body.compile.to(Array)
+    units <- routes.units.count
+    // Made internal when the navigation's authorisation has ended: the unit that opens the file refuses. While the
+    // open was in the body, that refusal ended a body; as an answer it must not begin the exchange, which asks for
+    // the session and writes a grant.
+    _ <- routes.units.reset(n => if n == 1 then f.artifacts.patch(f.identity,id,ArtifactPatch(None,Some(Visibility.Internal),TtlPatch.Unchanged)).void else IO.unit)
+    refused <- routes.http.app.run(navigation)
+    refusedBody <- refused.body.compile.to(Array)
+    after <- routes.units.count
+    stored <- routes.units.grantsStored
+    // And the navigation again: the artifact is internal now, the refusal is the first unit's, and the exchange is
+    // its answer as it was. It also shows that a grant the adapter makes is found in the store by this case.
+    _ <- routes.units.reset()
+    led <- routes.http.app.run(navigation)
+    _ <- led.body.compile.drain
+    exchanged <- routes.units.grantsStored
+    _ <- IO {
+      assertEquals((whole.status.code,Exact.string(body),units),(200,"0123456789",2))
+      assertEquals((refused.status.code,failureCode(refusedBody),headerOf(refused,"Location"),after),(401,Option[wire.ErrorCode](wire.ErrorCode.GrantRequired),Option.empty[String],2))
+      assertEquals(cookiesSet(refused),Vector.empty[String],"the refused navigation set a cookie")
+      assertEquals(stored,0,"grants in the store after the refused navigation")
+      assertEquals((led.status.code,headerOf(led,"Location")),(303,Option(s"/view/$id/a.txt")))
+      assert(cookiesSet(led).exists(_.startsWith(s"mgrant-dev-$id=")),cookiesSet(led).map(_.takeWhile(_ != '=')).toString)
+      assertEquals(exchanged,2,"the one-time grant and the content grant of the exchange, in the store")
+      assertEquals((routes.files.opened,routes.files.stillOpen),(1,0))
+    }
+  yield () }}.unsafeRunSync() }
+
+  test("an external password that is rotated between the authorisation of a file's request and the open of the file is answered the open's refusal, 401 password-required, in the route's two units of work, at the artifact's root, at a document navigation of the root and at the file's path: no unlock page, no 404 and no grant; the same request after the rotation is refused by its first unit and answered the unlock page as before") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
+    val refusal = (401,Option[wire.ErrorCode](wire.ErrorCode.PasswordRequired),Option("application/json"),2)
+    for
+      artifact <- uploaded(f,Exact.utf8("0123456789"),Visibility.External)
+      id = artifact.artifact.id
+      root = request(Method.GET,s"/view/$id/")
+      /** The cookie of a grant that `password` unlocks. */
+      unlocked = (password: String) => f.artifacts.unlock(id,password).map(grant => Header.Raw(CIString("Cookie"),s"mgrant-dev-$id=${grant._1}"))
+      /** `asked` with a grant of `password`, the password rotated when the request's first unit has ended: the new
+        * password, and the answer's status, failure, content type and count of units. */
+      rotatedBeneath = (asked: Request[IO],password: String) => for
+        cookie <- unlocked(password)
+        next <- Deferred[IO,String]
+        _ <- routes.units.reset(n => if n == 1 then f.artifacts.rotate(f.identity,id).flatMap(next.complete).void else IO.unit)
+        response <- routes.http.app.run(asked.putHeaders(cookie))
+        bytes <- response.body.compile.to(Array)
+        count <- routes.units.count
+        _ <- routes.units.reset()
+        rotated <- next.tryGet.flatMap(IO.fromOption(_)(new IllegalStateException("the request's first unit did not end: nothing was rotated")))
+      yield (rotated,(response.status.code,failureCode(bytes),headerOf(response,"Content-Type"),count))
+      first <- IO.fromOption(artifact.externalPassword)(new IllegalStateException("an external artifact without a password"))
+      // Beside them, the same request with no change in between: the file, in the route's two units.
+      cookie <- unlocked(first)
+      _ <- routes.units.reset()
+      whole <- routes.http.app.run(root.putHeaders(cookie))
+      body <- whole.body.compile.to(Array)
+      units <- routes.units.count
+      (second,atRoot) <- rotatedBeneath(root,first)
+      (third,atNavigation) <- rotatedBeneath(navigated(root),second)
+      (_,atPath) <- rotatedBeneath(request(Method.GET,s"/view/$id/a.txt"),third)
+      stored <- routes.units.grantsStored
+      // And the root again with the grant of the first password: the refusal is the first unit's, and the unlock
+      // page is its answer as it was.
+      _ <- routes.units.reset()
+      prompted <- routes.http.app.run(root.putHeaders(cookie))
+      page <- prompted.as[String]
+      asked <- routes.units.count
+      _ <- IO {
+        assertEquals((whole.status.code,Exact.string(body),units),(200,"0123456789",2))
+        assertEquals(atRoot,refusal,"the artifact's root")
+        assertEquals(atNavigation,refusal,"a document navigation of the root")
+        assertEquals(atPath,refusal,"the file's path")
+        assertEquals(stored,0,"grants in the store that the adapter made")
+        assertEquals((prompted.status.code,headerOf(prompted,"Content-Type").exists(_.startsWith("text/html")),page.contains("password"),asked),(200,true,true,1))
+        assertEquals((routes.files.opened,routes.files.stillOpen),(1,0))
+      }
+    yield ()
+  }}.unsafeRunSync() }
 
 final class HttpMemorySuite extends HttpContract(MemoryLeg)
 final class HttpPostgresSuite extends HttpContract(PostgresLeg)
