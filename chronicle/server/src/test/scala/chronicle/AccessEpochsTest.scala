@@ -170,7 +170,8 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(auth.browser(administrator).user.id,"a")
   }}
   // Each of these starts also writes a user's row, which advances the epoch by itself: that a session's end alone
-  // advances it is the sign-outs' case above. Which sessions a start ends is ArchiveLifecycleContract's.
+  // advances it is the sign-outs' case above and, for a start, the case after this one. Which sessions a start ends
+  // is ArchiveLifecycleContract's.
   on(StorePart.Accounts)("a start that ends sessions advances the security epoch and leaves the indexing epoch: of a user it disables, of one it no longer declares, of one whose credential it replaces, and of an imperative account when it runs with the master switch off") { store { s =>
     val base=switchedOn(s.config)
     def start(declared: Config): Auth = { s.lifecycle.start(s.declaration(declared),_ => ()); s.auth(declared) }
@@ -190,6 +191,29 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals((refusal(current.browser(cookies("a"))),refusal(current.browser(imperative))),(sessionRefused,None))
     secures(s,"a start with the master switch off while an imperative account has a session") { current=start(off) }
     assertEquals(refusal(current.browser(imperative)),sessionRefused)
+  }}
+  // No user's row changes at the measured start: every row is disabled before it and declared disabled by it, and a
+  // declared row is written as it stands. Its installation removes the one stored session, whose owner it declares
+  // disabled: the epoch's advance is that removal's alone.
+  on(StorePart.Accounts)("a start that changes no user's row and whose installation removes a stored session advances the security epoch, by the session's end alone, and leaves the indexing epoch; the session is deleted, not held back: declared enabled again its user signs in anew and the earlier session stays refused") { store { s =>
+    def start(declared: Config): Unit = s.lifecycle.start(s.declaration(declared),_ => ())
+    def declaring(enabled: UserConfig => Boolean): Config = s.config.copy(users=s.config.users.map(user => user.copy(enabled=enabled(user))))
+    val only=declaring(_.id=="a"); val none=declaring(_ => false)
+    start(only)
+    val auth=s.auth(only)
+    val (cookie,identity)=session(auth,"a")
+    // Any writer disables the user's row. The session is refused and stays stored: the row enabled again lets it
+    // resolve.
+    s.disable("a")
+    assertEquals(refusal(auth.browser(cookie)),sessionRefused)
+    s.enable("a"); assertEquals(auth.browser(cookie),identity); s.disable("a")
+    def rows: List[Boolean] = List("a","b","c").map(s.queue.owners(_).enabled)
+    assertEquals(rows,List(false,false,false),"every user's row is disabled before the start")
+    secures(s,"a start that removes a session and changes no user's row")(start(none))
+    assertEquals(rows,List(false,false,false))
+    start(only)
+    assertEquals(refusal(auth.browser(cookie)),sessionRefused,"the session the start removed stays refused")
+    assertEquals(auth.browser(signIn(auth,"a")).user,identity.user)
   }}
 }
 final class AccessEpochsDummyTest extends AccessEpochsContract(MemoryAdapter)
