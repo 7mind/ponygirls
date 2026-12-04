@@ -120,6 +120,31 @@ final class GenerationLineageTest extends munit.FunSuite {
   }
   private val emptyFilter=SearchFilter(None,None,None,None,Nil)
   private val vector=List(1.0,0.0,0.0)
+  /** A down-script of chronicle/scripts on the fixture's database, as the operator runs it. */
+  private def downScript(f: Fixture,script: String,variables: (String,String)*): CheckChild.Result = {
+    val psql=java.nio.file.Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString
+    val address=f.config.jdbcUrl.stripPrefix("jdbc:postgresql://").takeWhile(_!='/')
+    val connection=Map("PGHOST"->address.takeWhile(_!=':'),"PGPORT"->address.dropWhile(_!=':').drop(1),"PGUSER"->f.config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,"PGDATABASE"->OwnedDatabase.name(f.config))
+    CheckChild.run(List(psql,"-X","-q","-v","ON_ERROR_STOP=1")++variables.flatMap((key,value) => List("-v",s"$key=$value"))++List("-f",java.nio.file.Path.of("scripts",script).toString),sys.env,connection,CheckChild.limit)
+  }
+  /** What a run of down-028 changed although it had to refuse for the word lists: nothing, when it exits 3 with that
+    * refusal as its last line, names the script to run first, and 028's tables and the lists are as they were. */
+  private def wordListsRefusal(f: Fixture,variables: (String,String)*): Option[String] = {
+    def rows(): String = f.db.transaction(c => Sql.one(c,"""SELECT concat_ws('|',(SELECT count(*) FROM ch_lineage_segments),(SELECT count(*) FROM ch_generations WHERE lineage IS NOT NULL),(SELECT count(*) FROM ch_search_words),
+      (SELECT md5(coalesce(string_agg(concat_ws(':',id,generation,revision),',' ORDER BY id),'')) FROM ch_search_chunks))""")(_.getString(1)).get)
+    val before=rows()
+    val ran=downScript(f,"down-028-generation-lineage.sql",variables*)
+    val refused=ran.exit==3 && ran.out.linesIterator.toList.lastOption.contains("DOWN028.result|refused-word-lists") && ran.err.contains("chronicle/scripts/down-036-search-words.sql")
+    Option.when(!refused || rows()!=before)(s"exit ${ran.exit}\n${ran.out}\n${ran.err}\n$before\n${rows()}")
+  }
+  /** down-036 applied: the operator's step before down-028. */
+  private def wordListsDown(f: Fixture): Unit = {
+    val name=OwnedDatabase.name(f.config)
+    val preflight=downScript(f,"down-036-search-words.sql").out.linesIterator.toList
+    val plan=preflight.collectFirst { case line if line.startsWith("DOWN036.plan|") => line.stripPrefix("DOWN036.plan|") }.getOrElse(fail(preflight.mkString("\n")))
+    val applied=downScript(f,"down-036-search-words.sql","mode"->"apply","apply_irreversible"->"yes","confirm_database"->name,"expect_plan"->plan)
+    assertEquals((applied.exit,applied.out.linesIterator.toList.lastOption),(0,Some("DOWN036.result|applied")),applied.out+applied.err)
+  }
   private def encode(result: Result): String = Wire.encode(Result.codecJson,result).noSpaces
   /** What the owner reads of each view: the session (`session`: its head and published revision move on), chunk pages
     * (three per page: pages cross segment ranges), passage pages and every passage's span pages. */
@@ -230,13 +255,7 @@ final class GenerationLineageTest extends munit.FunSuite {
     }
     assertEquals(intercept[StorageFailure](previousRelease()).state,Some("23514"))
     val name=f.config.jdbcUrl.drop(f.config.jdbcUrl.lastIndexOf('/')+1)
-    def down(variables: (String,String)*): (Int,List[String]) = {
-      val psql=java.nio.file.Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString
-      val address=f.config.jdbcUrl.stripPrefix("jdbc:postgresql://").takeWhile(_!='/')
-      val connection=Map("PGHOST"->address.takeWhile(_!=':'),"PGPORT"->address.dropWhile(_!=':').drop(1),"PGUSER"->f.config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,"PGDATABASE"->name)
-      val ran=CheckChild.run(List(psql,"-X","-q","-v","ON_ERROR_STOP=1")++variables.flatMap((key,value) => List("-v",s"$key=$value"))++List("-f",java.nio.file.Path.of("scripts","down-028-generation-lineage.sql").toString),sys.env,connection,CheckChild.limit)
-      (ran.exit,ran.out.linesIterator.toList)
-    }
+    def down(variables: (String,String)*): (Int,List[String]) = { val ran=downScript(f,"down-028-generation-lineage.sql",variables*); (ran.exit,ran.out.linesIterator.toList) }
     def plan(): Map[String,String] = {
       val (exit,lines)=down()
       assertEquals((exit,lines.lastOption),(0,Some("DOWN028.result|preflight-complete")),lines.mkString("\n"))
@@ -244,6 +263,9 @@ final class GenerationLineageTest extends munit.FunSuite {
     }
     def apply(token: String): (Int,List[String]) = down("mode"->"apply","apply_irreversible"->"yes","confirm_database"->name,"expect_plan"->token)
     try {
+      // The word lists repeat the generation and the revision that down-028 relabels: it refuses until down-036 has run.
+      assertEquals(wordListsRefusal(f,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->name,"expect_plan"->"stale"),None)
+      wordListsDown(f)
       val first=plan()
       assertEquals(List("sources","lineage.published","lineage.staged","lineage.unpublished","retired.generations","relabeled.chunks","relabeled.passages").map(first),List("2","2","1","1","3","10","5"))
       assertEquals(apply("stale")._1,3)
@@ -290,6 +312,19 @@ final class GenerationLineageTest extends munit.FunSuite {
     f.db.transaction(c => Sql.exec(c,"UPDATE ch_search_chunks sc SET ordinal=ch.ordinal FROM ch_chunks ch WHERE ch.id=sc.id AND sc.session_id<>?",s3))
     assertEquals(content(f,"a",views),lineageContent)
     assertEquals(found(f,"a"),lineageFound)
+  }}
+
+  test("specified: down-028 refuses while the word lists exist") { database { f =>
+    val s1=root(f,"a")
+    grow(f,s1,revise(f,"a",s1,8),"revised goal","t-revised",Some(("interim goal","t-interim",7)))
+    // In every mode, before the plan: a preflight that printed a plan would invite the apply.
+    assertEquals(List[List[(String,String)]](Nil,List("mode"->"dry-run"),List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->OwnedDatabase.name(f.config),"expect_plan"->"stale")).map(variables => wordListsRefusal(f,variables*)),List(None,None,None))
+    try {
+      // Once the lists are gone it goes on: the preflight prints its plan.
+      wordListsDown(f)
+      val preflight=downScript(f,"down-028-generation-lineage.sql")
+      assertEquals((preflight.exit,preflight.out.linesIterator.toList.lastOption),(0,Some("DOWN028.result|preflight-complete")),preflight.out+preflight.err)
+    } finally f.db.initialize()
   }}
 
   test("the semantic legs' per-tuple membership probe is correlated on lineage and origin with a freshly analyzed near-empty segment table, and an index probe on both once it holds 10,000 rows, analyzed or not") { database { f =>

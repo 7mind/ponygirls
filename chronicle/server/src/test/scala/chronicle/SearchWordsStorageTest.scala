@@ -8,6 +8,31 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import ProblemPassages.{Decision,Part,Point}
 
+/** Sessions and their publications for the suites of the word lists: one passage of one piece a message, annotated and
+  * embedded by scripts, published by the production worker. */
+private[chronicle] object SearchWordsFixtures {
+  def messages(count: Int,first: String): List[Message] = (0 until count).map(p => Message(s"m$p",None,"user",if(p==0) first else s"finding$p in gateway_deploy.py",None,p)).toList
+  def request(values: List[Message],source: Option[SourceIdentity],revision: Int): IngestRequest = {
+    val raw=values.map(m => Json.obj("id"->Json.fromString(m.id),"text"->Json.fromString(m.text)).noSpaces+"\n").mkString
+    val base=Fixtures.snapshot()
+    base.copy(source=source.getOrElse(base.source),expectedRevision=revision,messages=values,files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
+  }
+  /** One passage of one piece a message. `changing`: its summary names the window that was annotated last, so every
+    * appended window changes the metadata of all its pieces; else the summary never changes. */
+  final class OnePassage(changing: Boolean) extends ScriptedAnnotator {
+    def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[Decision] = IO {
+      val summary=if(changing) s"summary of window${window.fragments.head.messagePosition}" else "steady ArchiveIndex summary"
+      val decision=Decision(window.fragments.indices.map(i => Part(Point(i,0),Point(i+1,0),previous.nonEmpty || i>0,summary,List("wordtag"))).toVector)
+      ProblemPassages.validate(window,previous.nonEmpty,decision); decision
+    }
+  }
+  object Vectors extends Embedder {
+    def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO(text.map { value => val h=Wire.hash(value); List(1.0,Integer.parseInt(h.take(4),16)/65536.0,Integer.parseInt(h.slice(4,8),16)/65536.0) })
+    def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker queried embedding"))
+  }
+  def worker(archive: SessionArchive,config: Config,changing: Boolean): Worker = ModelFixtures.worker(archive,new OnePassage(changing),Vectors,config,logstage.IzLogger())
+  def drain(worker: Worker): Unit = while(worker.once.unsafeRunSync()) {}
+}
 /** The stored word lists (word-search specification, sections 5 and 8; migration 036): the database writes the list of
   * every search row in the statement that inserts the row and removes it with the row, and writes the metadata lists of
   * every revision as it is stored. The publications, retirements and ingests are the production ones; the cases read
@@ -25,27 +50,7 @@ final class SearchWordsStorageTest extends munit.FunSuite {
     }
     try f(config,db,new PostgresArchive(db,config)) finally db.close()
   }
-  private def messages(count: Int,first: String): List[Message] = (0 until count).map(p => Message(s"m$p",None,"user",if(p==0) first else s"finding$p in gateway_deploy.py",None,p)).toList
-  private def request(values: List[Message],source: Option[SourceIdentity],revision: Int): IngestRequest = {
-    val raw=values.map(m => Json.obj("id"->Json.fromString(m.id),"text"->Json.fromString(m.text)).noSpaces+"\n").mkString
-    val base=Fixtures.snapshot()
-    base.copy(source=source.getOrElse(base.source),expectedRevision=revision,messages=values,files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
-  }
-  /** One passage of one piece a message. `changing`: its summary names the window that was annotated last, so every
-    * appended window changes the metadata of all its pieces; else the summary never changes. */
-  private final class OnePassage(changing: Boolean) extends ScriptedAnnotator {
-    def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[Decision] = IO {
-      val summary=if(changing) s"summary of window${window.fragments.head.messagePosition}" else "steady ArchiveIndex summary"
-      val decision=Decision(window.fragments.indices.map(i => Part(Point(i,0),Point(i+1,0),previous.nonEmpty || i>0,summary,List("wordtag"))).toVector)
-      ProblemPassages.validate(window,previous.nonEmpty,decision); decision
-    }
-  }
-  private object Vectors extends Embedder {
-    def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO(text.map { value => val h=Wire.hash(value); List(1.0,Integer.parseInt(h.take(4),16)/65536.0,Integer.parseInt(h.slice(4,8),16)/65536.0) })
-    def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker queried embedding"))
-  }
-  private def worker(archive: SessionArchive,config: Config,changing: Boolean): Worker = ModelFixtures.worker(archive,new OnePassage(changing),Vectors,config,logstage.IzLogger())
-  private def drain(worker: Worker): Unit = while(worker.once.unsafeRunSync()) {}
+  import SearchWordsFixtures.*
   /** Inserting a search row of a piece with an ordinal of 500 or more fails while `body` runs: the first statement of a
     * publication's search rows commits, the next one stops the publication (StagedGenerationTest's device). */
   private def stopped[A](db: Database)(body: => A): A = {
