@@ -1,0 +1,51 @@
+/** Texts the model reads about an item; the pane has its own. */
+import { TOOL_NAME } from "./delivery.ts";
+import type { InboxItem } from "./store.ts";
+
+const origin = (item: InboxItem, sessionId: string): string => (item.sessionId === sessionId ? "current session" : "other session");
+
+/** What an item is listed by: a question's question, an operator action's request. */
+export function title(item: InboxItem): string {
+  return item.kind === "question" ? item.question : item.request;
+}
+
+export function summary(item: InboxItem, sessionId: string): string {
+  return `${item.id} [${item.status}] ${title(item)}\nOrigin: ${origin(item, sessionId)}`;
+}
+
+/** The message the requesting session receives when the user resolved or reopened its item. */
+export function notice(item: InboxItem, sessionId: string): string {
+  const head = `${item.kind === "question" ? "Decision update" : "Operator action update"}\nProject: ${item.project}\nID: ${item.id}\nRevision: ${item.revision}\nStatus: ${item.status}\nOrigin: ${origin(item, sessionId)}`;
+  if (item.kind === "question") {
+    return [
+      head,
+      `Question:\n${item.question}`,
+      item.status === "answered" ? `User answer:\n${item.answer}` : item.status === "dismissed"
+        ? "This question was dismissed without an answer. This is not approval."
+        : "The user reopened this question. Any previous answer has been withdrawn; it is pending again.",
+      "Apply this only to the question's scope. Do not treat an answer as broader authorization.",
+    ].join("\n\n");
+  }
+  const note = item.note === null ? [] : [`User's note:\n${item.note}`];
+  const outcome = item.status === "done"
+    ? ["The user reports this action as done.", ...note, "Check the result where it can be observed before relying on it. A report on this action gives no broader authorization."]
+    : item.status === "dismissed"
+      ? ["The user dismissed this request: the action was not performed.", ...note, "This is not approval to perform the action or to reach its effect another way."]
+      : ["The user reopened this request. Any previous report has been withdrawn; the action is pending again."];
+  return [head, `Requested action:\n${item.request}`, ...outcome].join("\n\n");
+}
+
+/** Replaces a notice whose revision is no longer the item's current one. */
+export function superseded(item: InboxItem, historicalRevision: unknown): string {
+  const [name, response] = item.kind === "question" ? ["Decision", "answer"] : ["Operator action", "report"];
+  const consequence = item.status === "pending" ? `Any previous ${response} has been withdrawn; it is pending again.` : `Do not act on the historical ${response}.`;
+  return `${name} ${item.id}: historical revision ${String(historicalRevision)} is superseded. Current status: ${item.status} (revision ${item.revision}). ${consequence} Use ${TOOL_NAME} get for current details.`;
+}
+
+export const UNVERIFIED = `Inbox verification is unavailable. Historical answers and reports in this notification are not current evidence. Do not act on them until ${TOOL_NAME} get succeeds.`;
+
+export function created(item: InboxItem): string {
+  return item.kind === "question"
+    ? `${item.id} created (${item.status}). The user can answer via /inbox or chat; record explicit chat responses with answer/dismiss. Continue independent work; this is not an answer or approval.`
+    : `${item.id} created (${item.status}). The user can report it done via /inbox or chat; record explicit chat reports with done/dismiss. Continue independent work; a pending action is neither performed nor approved.`;
+}

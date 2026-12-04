@@ -1,0 +1,392 @@
+# Inbox
+
+The user's persistent, asynchronous inbox for Pi, per project. It holds two kinds
+of items that an agent posts and the user resolves:
+
+- a **question** (`Q1`, `Q2`, …): something the user decides. It has context,
+  options (the most advisable first, the recommended ones marked) and a
+  recommendation; the user answers or dismisses it.
+- an **operator action** (`OA1`, `OA2`, …): something only the user can do, such
+  as a merge, a login, a command outside the agent's reach or a message to another
+  team. It has instructions and context; the user reports it done or dismisses it,
+  each with an optional note.
+
+Posting records the item and returns immediately; it does **not** open a modal or
+suspend the agent. An unanswered question is not permission to choose an answer,
+and a pending or dismissed operator action is neither performed nor approved. The
+agent should continue only independent work and say what waits on the item.
+
+The extension was called `ponygirls-decisions` (tool `decisions`, command
+`/decisions`) while it held questions only. Stored data kept its names: the
+database path, the preference files and the session setting record below still
+say `decisions`, and receipts journaled under the earlier tool and message names
+keep counting.
+
+## Use
+
+Home Manager loads this extension with the other ponygirls extensions after the
+next configuration activation. To try it without activation:
+
+```bash
+pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
+```
+
+- `/inbox` or **⌃⌥D** opens the project's pending inbox (⌃ = Control, ⌥ = Alt).
+- `/inbox Q12` or `/inbox OA3` opens a particular item, including resolved history.
+- The **📥 K+M · ⌃⌥D** badge separates the pending items of this session (`K`)
+  from those of the project's other sessions (`M`) at 120 columns or more, when
+  it fits. Narrower terminals show the project total (`📥 N`, or `📥N` in a
+  tight slot). The count warns when this session has pending items and is
+  muted otherwise. The badge is clickable in fullscreen or regular mode with
+  `regularMouse` enabled, and disappears when nothing is pending.
+- The inbox frame shows `pending N` / `all` tabs and the repository name (the
+  directory owning the Git common directory, so worktrees show the main repository).
+  Both kinds share one list. A row shows the id, the status (`? pending` for a
+  question, `! pending` for an operator action, `✓ answered`, `✓ done`,
+  `– dismissed`) and the question or the requested action.
+  Items originating in the active session carry a `[this session]` marker in
+  both tabs and in detail. They appear first in both tabs, in non-TUI summaries,
+  and in ID completions, oldest by creation time first. Items of other sessions
+  follow: each kind in the order of its numbers, which is the order in which its
+  items were created, and a question and an action placed by their creation times
+  (a clock set back between two items of one kind does not reorder them). Rows
+  show creation and last-modification ages (for example, `2h 30m ago`). Long titles
+  are ellipsized to reserve room for both ages; narrow rows place ages below the
+  title instead, and below about 55 columns the id, status and session marker leave
+  the title little or no room (the preview below the list shows it). Ages refresh
+  while the inbox is open, when one of the shown ages changes.
+- The preview below the list and the detail view show the item: for a question its
+  text, context, options and recommendation; for an operator action its request,
+  instructions and context. Both ages with UTC timestamps at minute precision, the
+  saved answer or the user's note, and the full originating session ID follow.
+  Recommended options carry a ★ and the accent colour.
+- An option of a question is chosen where it stands, in the list and in the detail
+  view: **1–9** chooses that option (**o** the first), **↑/↓** and the digits move
+  the choice, and the question, its context and the recommendation stay on the
+  screen. Where the pane is too small for all of it, the chosen option is what is
+  brought into view when the choice moves and when a resize changes the room the
+  preview has: the preview scrolls to it, and the list gives up lines for it, down
+  to the row of the question being answered. **PgUp/PgDn** still scroll the preview
+  away from it, and it then stays where it was scrolled until the choice moves or
+  the preview's room changes. **^S** saves the chosen option as the
+  answer, **e** edits its text first, **esc** discards the choice. A choice made on
+  a question that is then changed elsewhere (answered, dismissed or reopened by
+  another session) is dropped with a notice; nothing was typed, so nothing is lost.
+- Free text (an answer, or the note of an operator action) is written in a
+  multiline editor below the item it belongs to; **PgUp/PgDn** scroll the item
+  while the editor is open. Nothing is saved by moving the selection or by Enter.
+  Press Escape twice in a row to leave modified text. Opening the same editor for
+  the same item at the same revision restores the draft, even after closing the
+  inbox. One draft is kept per item and outcome: an answer; for an operator action
+  a note for done and a reason for a dismissal, side by side. **e** on a chosen
+  option starts from that option's text, not from a kept draft (**a** resumes the
+  draft). Drafts are kept in memory for the current Pi session only; saving clears
+  the drafts of that item.
+- Saving the final pending item as answered or done automatically closes the pane.
+  Editing history or dismissing an item keeps it open.
+- **↑/↓** selects; **⏎** expands detail; **PgUp/PgDn** scrolls; **tab** toggles
+  pending/all. A question: **a/e** writes or edits an answer, **1–9**/**o** choose
+  an option, **d** stages dismissal. An operator action: **x** marks it done and
+  **d** dismisses it, each opening the editor for an optional note. **u** stages
+  reopening of either kind. **^S** (Control+S) saves; **esc** goes back, with two
+  presses only for modified text. A stale edit keeps its draft; **^R** explicitly
+  adopts the latest revision.
+- History retains resolved items. Answers and notes can be revised; reopening
+  withdraws the previous answer or note and makes the item pending again.
+
+Commands also work without custom terminal UI (for example, through RPC):
+
+```text
+/inbox answer Q12 Use SQLite; concurrent sessions need atomic ID allocation.
+/inbox dismiss Q13
+/inbox done OA3 Merged; the pipeline on trunk is green.
+/inbox dismiss OA4 Not needed: the export goes to the experiments account.
+/inbox reopen Q12
+```
+
+The note after `done OAn` or `dismiss OAn` is optional. A dismissed question
+records no text.
+
+### Enable or disable automation
+
+Inbox automation is enabled by default. Controls use the same shared settings
+code and precedence as `/context-archive`:
+
+```text
+/inbox off           # disable for this session
+/inbox on            # enable for this session
+/inbox inherit       # follow project/global inheritance again
+/inbox settings      # shared staged session/project/global dialog
+/inbox project on    # trusted project override (also off/inherit)
+/inbox default off   # change the global default
+/inbox default on
+/inbox status        # show effective state, source and defaults path
+```
+
+Session overrides survive reload/resume and apply across branches of that session.
+Pi does not persist a new session until its first conversation message; toggles in
+an otherwise empty or `--no-session` session are not durable across process exit.
+New sessions and forks with a different session ID inherit project/global values.
+Precedence is session → trusted project → global → builtin ON. Project preferences
+live in `<cwd>/.pi/decisions.json` (sparse v1); untrusted project files are ignored
+and cannot be edited through these controls. Global preferences live in
+`<agent-dir>/decisions.json` (legacy v1 readable, sparse v2 writes), independently
+of archive settings. Inheriting sessions observe changes on the next request or settings poll
+(approximately one second). Explicit session overrides take precedence. Corrupt
+settings visibly disable automation rather than silently selecting a default.
+
+The dialog stages each scope independently: Tab switches scope, Space toggles,
+`r` inherits, Ctrl-S applies that scope, and Esc cancels unsaved drafts. Settings
+remain accessible even if the store's project binding fails. Applying a
+preference does not answer, dismiss, approve or delete any item.
+
+While off, the agent tool is hidden and calls are rejected, the badge is cleared,
+no new project indexes or wake-ups are admitted, and automatic inbox
+messages are omitted from future provider requests (the stored transcript is not
+rewritten). Previously admitted wake-ups cannot be cancelled by this extension;
+already-running requests/actions are not revoked. The manual inbox, shortcut and
+answer/done/dismiss/reopen commands remain available; items are never deleted.
+Re-enabling reconciles outstanding responses once, using the existing receipt rules.
+
+Dismissing a question means “no answer”, not approval; dismissing an operator
+action means it was not performed, and gives no leave to reach its effect another
+way. Done is the user's report: the agent checks the result where it can be
+observed. The model tool can record an explicit chat answer, report or dismissal
+on the user's behalf. It cannot reopen, delete, or rewrite an item.
+
+## Agent tool
+
+The tool is `inbox`. A question:
+
+```json
+{
+  "action": "ask",
+  "question": "Should the cache expire after 1 hour or remain until invalidated?",
+  "context": "Invalidation is reliable locally, but another session may update the source.",
+  "options": ["Expire after 1 hour, and invalidate explicitly as well", "Explicit invalidation only"],
+  "recommended": [1],
+  "recommendation": "Expiry is a bounded backstop when another session updates the source."
+}
+```
+
+`options` are listed from the most to the least advisable. `recommended` holds the
+numbers of the options the asker recommends, counted from 1; it may be empty or
+absent, and it may name several options. `recommendation` says why, or gives the
+recommended answer when it is not among the options.
+
+An operator action:
+
+```json
+{
+  "action": "request",
+  "request": "Merge MR !4521 (importer: bounded retries) into trunk",
+  "instructions": "1. Open the merge request.\n2. Check that the pipeline is green.\n3. Press Merge.",
+  "context": "The assistant may not merge. MR !4522 is stacked on it and stays unopened until it lands."
+}
+```
+
+`request` says in one sentence what the user is asked to do, `instructions` gives
+the exact steps or commands, and `context` says why and what waits on it.
+
+Every action takes its own arguments only: `ask` the question, context, options,
+recommended and recommendation; `request` the request, instructions and context;
+`list` status, offset and limit; `get` the id; `answer` the id, revision and
+answer; `done` and `dismiss` the id, revision and note. A call with any other
+declared argument (`options` on a request, `answer` on a request, `options` on a
+report) is refused with the actions that argument belongs to, and stores nothing:
+no argument is dropped silently. An `ask` without a question and a `request`
+without a request are told that first. An argument given as `null` counts as left
+out.
+
+Call `inbox` with `action: "list"` to read summaries of both kinds. `status` may be
+`pending`, `answered`, `done`, `dismissed`, or `all`; `offset` and `limit` paginate
+(10 by default, maximum 50) after applying the same current-session-first order as
+the inbox. `action: "get", id: "Q12"` or `id: "OA3"` retrieves the full item with
+its current answer or note.
+
+If the user responds in chat, the agent should read the full item with `get`, then
+record the user's explicit response itself:
+
+```json
+{ "action": "answer", "id": "Q12", "revision": 1, "answer": "Use SQLite; concurrent sessions need atomic ID allocation." }
+```
+
+```json
+{ "action": "done", "id": "OA3", "revision": 1, "note": "Merged; the pipeline on trunk is green." }
+```
+
+```json
+{ "action": "dismiss", "id": "Q13", "revision": 1 }
+```
+
+Every mutation requires the current `revision` returned by `list`/`get`. `answer`
+applies to questions and requires nonempty answer text (at most 16,000 characters).
+`done` applies to operator actions. `dismiss` applies to both; with `done` and
+with the dismissal of an operator action an optional `note` (at most 16,000
+characters) carries what the user said beyond done or no, and a dismissed question
+takes no text. Preserve the user's meaning and the item's scope.
+Use dismissal only when the user explicitly dismisses the item or makes it
+obsolete, never to clear an unresolved blocker for convenience. Ambiguous chat
+replies require clarification, not an invented answer, an assumed approval or a
+report the user did not give.
+Existing answers and notes can be corrected or dismissed at their current revision
+when the user explicitly requests it. A stale revision fails without changing the
+item: reread and reconcile with the user rather than blindly retrying over a
+newer response. These are recording capabilities, not permission for the agent to
+make the user's decision or to count an action as performed. Scripted tests do not
+establish model compliance with this policy.
+
+Repeated `ask` or `request` calls with the same project/session/tool-call identity
+are idempotent. Resolutions use compare-and-swap, not replay deduplication: reusing
+a saved revision fails even when the text is unchanged. Separate items
+receive separate IDs even if their text matches.
+List summaries and full `get` results include the `kind`, the originating
+`sessionId` and an `isCurrentSession` flag computed for the active session. Origin
+metadata is kept separate from the item's text in model-facing messages; the human
+inbox retains its visual `[this session]` badge. The `question` and `request`
+arguments are plain text, without IDs/status/origin prefixes. Stored text is never
+silently stripped.
+
+An open requesting session receives a visible message automatically when the user
+resolves or reopens its item: for a question the exact question and answer, for an
+operator action the request, the outcome and the user's note. A report of done
+tells the agent to check the result where it can be observed; a dismissal tells it
+that the action was not performed and that this is not leave to reach its effect
+another way. A busy session receives it at the next
+turn boundary: after the current tool batch's results (never between a tool call
+and its result), so the next model request in the same run sees it; if the run
+would otherwise stop, it continues with the response. Idle sessions wake. A response admitted while a user prompt is being prepared
+(for example during asynchronous input handlers, or on resume before the first
+prompt) is committed ahead of that prompt and joins its run instead of starting a
+competing run that would reject the prompt. Abort clears wake intent but
+retains the admitted response in context; dequeuing user input for editing
+(`clearQueue`) is not cancellation and keeps the wake. This uses this repository's retained-message API patch, as
+well as its editor-border badge patch. Another open session can resolve the item using the same inbox. Other
+sessions' items do not automatically wake the current agent. Resuming the
+requesting session reconstructs delivery history from the entire raw session
+journal, including abandoned branches and compacted entries. Reload, resume,
+compaction and tree navigation do not reset receipts. New/forked session IDs have
+independent index receipts. A receipt records durable session content, not proof
+that a model understood it.
+
+Successful persisted full JSON results from `get`/`answer`/`done`/`dismiss` also count as
+full delivery. List summaries and details-only `ask`/`request` results do not. The latter
+matters for an idempotent replay whose stored record may already be resolved.
+Nested tool execution without its own persisted result cannot supply a receipt.
+Full origin notifications are admitted in batches of at most five; omitted
+revisions remain eligible. Stored item state is authoritative; crash-before-persistence
+can cause redelivery. The SDK cannot retract an already-admitted notice: a
+concurrent full tool read can suppress its duplicate provider-facing body, but
+not its stored event or wake intent. Exactly-once delivery is not claimed.
+
+### Compact context
+
+The first automatic index is ID/status only, with no titles, answers or notes:
+
+```text
+Inbox — same project, index only
+Unanswered questions in current session: Q8
+Pending operator actions in current session: OA3
+Unanswered questions in other sessions: Q1, Q3 (+6 more)
+Pending operator actions in other sessions: OA2
+Answered in other sessions: Q2, Q4 (+12 more)
+Done in other sessions: OA1
+Dismissed in other sessions: Q6
+```
+
+Empty rows are omitted. Each row shows at most five IDs, with exact overflow.
+Current-session items come first in the initial index and subsequent changes,
+oldest by creation time first. For other sessions, pending items are
+oldest-first and resolutions use latest modification rather than the number.
+Subsequent insertions contain only uncommunicated revisions, at most five per
+message. Answer and note edits, reports, dismissals and reopenings are
+explicit; reopening withdraws the previous answer or report. Omitted records are never
+marked delivered, so later runs can drain overflow. Unchanged state adds no new
+message—not even “No changes.” The live badge continues updating independently.
+An index receipt is not a receipt of the full item; use `get` for current scoped details.
+Only indices matching the active project and recipient session reach the provider;
+inherited indices remain in raw history without mislabelling their origin.
+
+Notification snapshots are checked against storage on every model request.
+Only one historical notice per item is projected; stale notices become an
+explicit superseded/withdrawn warning, not another copy of the latest response.
+A full current tool result suppresses redundant notification bodies. Legacy
+title-summary messages are omitted from future provider requests, without
+rewriting the transcript. If verification fails, including failed session
+binding, the request sees an unavailable warning rather than historical approval.
+This does not revoke an already-running action. Answers never expand the
+original question's authorization, and a report on an operator action authorizes
+nothing beyond it. Explicit reads may repeat data and ordinary
+conversation history still replays; deduplication prevents new automatic insertions.
+
+## Persistence and isolation
+
+Storage is `<agent-dir>/decisions/questions.sqlite`, normally
+`~/.pi/agent/decisions/questions.sqlite`; `PI_CODING_AGENT_DIR` selects another Pi
+home. Node 24's built-in SQLite is used, with no npm runtime dependency.
+
+The canonical Git common directory defines a project: checkout subdirectories,
+symlinks, and linked worktrees share its two sequences, Q1, Q2, … for questions
+and OA1, OA2, … for operator actions. Outside Git, the
+canonical working directory is the project. Different repositories are isolated.
+Moving a repository to a different canonical path creates a different identity.
+IDs are never reused after dismissal or reopening. Items are external to
+session branches: forks and `/new` do not roll back the project's inbox. The saved
+`sessionId` is the session that originally posted the item, not the session that later
+resolved or reopened it. Resuming that session restores its `[this session]`
+markers; a new or forked session does not inherit them.
+
+Creation timestamps are retained permanently. Every successful save (answer,
+report, edit, dismissal, reopening, or same-value save) updates the modification
+timestamp; reads, duplicate posts and rejected stale writes do not.
+
+Questions live in the tables of the first schema (`projects`, `decisions`). What
+came later is added to that schema in place, without a new schema version: a
+column of recommended options, a second sequence per project and the table
+`operator_actions`. The earlier code names its columns and tables, so sessions
+that still run it keep reading and writing questions in the same file; they do
+not see operator actions or recommendation marks until they are restarted, and a
+question they ask recommends nothing. A test runs the earlier store beside the
+current one on one file.
+
+Concurrent writes allocate IDs atomically. Changes compare the item's
+revision, so a stale editor cannot silently overwrite someone else's response.
+Storage failures are visible; there is no in-memory fallback, reset, or automatic
+data deletion. Polling starts with the session, stops at shutdown/reload, and
+refreshes other sessions' changes approximately once a second. While automation is enabled, a storage failure retains the last badge instead of
+claiming the inbox is empty. Disabling still clears it even during a storage outage.
+
+A poll, a frame or a key press that finds nothing changed reads neither the
+items nor the session journal. The store reports a generation (SQLite's
+`data_version` for other connections' commits, a counter for its own), and the
+project's items are read again only after it moved. The journal is read
+whole once per session, then only its new entries. The badge is repainted when
+its counts change. The list draws at most the eight rows it can show, whatever the
+tab holds. With the inbox open, a poll asks for a frame only when a stored item,
+a failure to load, or the text of an age changed that the last frame wrote: the
+ages of the listed rows and of the item shown, also while that part of the item is
+scrolled out of view (at most one frame a minute for it). A key bound to nothing
+asks for none. A frame reads the clock once, so the ages it shows are the
+ages the next poll compares with. After a resize the pane asks for one frame drawn
+for its new height (Pi draws the frame it asks for itself from the output of the
+frame before). A list of both kinds is read inside one read transaction, so it is
+a state that existed.
+
+The database and its immediate directory are private to the Unix user. Questions,
+requests, context, answers and notes remain plaintext local data and appear in
+relevant session transcripts. Do not put credentials in them. Back up the database with
+SQLite's backup facility, or close Pi sessions before copying it (including any
+SQLite journal/WAL sidecars).
+
+## Validation
+
+```bash
+nix build .#checks.x86_64-linux.ponygirls-inbox
+```
+
+The check typechecks against the pinned Pi API and runs storage contracts,
+concurrency/project-identity tests, component interaction tests, extension
+wiring checks, and real Pi SDK tests with a scripted, network-free provider.
+The scripted provider verifies tool/message lifecycle, not model judgement.
+Terminal journeys must additionally be exercised through a real PTY; component
+and SDK tests alone are not evidence of rendered interactive behavior.

@@ -318,7 +318,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
               assertEquals(catalog.tools.map(_.name),tools.definitions.map(_.name))
               assertEquals(catalog.tools.map(_.inputSchemaJson),tools.definitions.map(_.inputSchemaJson.noSpaces))
               assertEquals(catalog.maximumOutputTokens,65536)
-              assertEquals(catalog.reasoningPolicy,"max")
+              assertEquals(catalog.reasoningPolicy,"glm-max-reasoning:responseTokens65536")
             }
             id <- IO(UUID.randomUUID())
             _ <- socket.request(Operation.StartMcpTest(catalog.instanceId,id,"synthetic user request"))
