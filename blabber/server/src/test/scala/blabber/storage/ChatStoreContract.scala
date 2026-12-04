@@ -320,6 +320,56 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
     } yield ()
   }
 
+  check("a store refuses, by throwing, a second message of one sender and request id, and nothing of the refused unit of work exists; the request id of another sender, and another request id of the same sender, are kept, and the first post is still found by its request") { store =>
+    /** Appends a message of `sender` at the head the unit finds, under `requestId`. */
+    def requested(sender: Participant, body: String, requestId: String)(t: ChatTransaction): Int = {
+      val found = t.lockRoom(sender.room).getOrElse(fail("the room is absent"))
+      t.appendMessage(chat(sender.room, found.lastSeq + 1, sender, body, Start), Some(requestId), Vector.empty)
+      found.lastSeq + 1
+    }
+    for {
+      alice <- agent(store, MainRoom, "alice", "pi:a1", "api")
+      bob <- agent(store, MainRoom, "bob", "pi:b1", "reviewer")
+      first <- store.transaction(requested(alice, "stored once", "the-request"))
+      everything = (store.read(t => (t.room(MainRoom).map(_.lastSeq), t.room(MainRoom).map(_.topic), t.history(MainRoom, Everything, HistoryPage.Newest, 100).fold(Vector.empty[String])(_.messages.map(_.body)))),
+        store.read(_.postByRequest(alice.id, "the-request").map(post => (post.message.seq, post.message.body)))).tupled
+      before <- everything
+      // The refused unit wrote something else first: nothing of it is left either.
+      again <- store.transaction { t => t.lockRoom(MainRoom); t.setTopic(MainRoom, "refused"); requested(alice, "stored twice", "the-request")(t) }.attempt
+      after <- everything
+      _ = assertEquals((first, again.isLeft, after, before._2), (1, true, before, Some((1, "stored once"))))
+      other <- store.transaction(requested(bob, "another sender's", "the-request"))
+      next <- store.transaction(requested(alice, "another request", "another-request"))
+      kept <- store.read(t => (t.room(MainRoom).map(_.lastSeq), t.postByRequest(alice.id, "the-request").map(_.message.body), t.postByRequest(bob.id, "the-request").map(_.message.body),
+        t.postByRequest(alice.id, "another-request").map(_.message.body)))
+      _ = assertEquals((other, next, kept), (2, 3, (Some(3), Some("stored once"), Some("another sender's"), Some("another request"))))
+    } yield ()
+  }
+
+  check("every participant of a room is read, however many it has: of sixteen sessions and a person, four of the sessions left, each is there once, in the order of their creation, by its session, in the room's roster and for the room list, which counts the active ones and those seen since") { store =>
+    val Sessions = 16
+    val seen = Start.plusSeconds(60)
+    for {
+      sessions <- (1 to Sessions).toVector.traverse(n => agent(store, MainRoom, s"owner$n", s"pi:s$n", s"nick$n"))
+      person <- store.transaction(_.insertParticipant(NewParticipant(MainRoom, "owner1", Syntax.PersonNick, ParticipantKind.Human, "The First", None, None, "", Accept.Room, 0, None, Start)))
+      // Every fourth session leaves; every third of the others is seen later than the rest.
+      left = sessions.zipWithIndex.collect { case (session, index) if index % 4 == 3 => session }
+      later = sessions.zipWithIndex.collect { case (session, index) if index % 4 != 3 && index % 3 == 0 => session }
+      _ <- store.transaction { t => t.lockRoom(MainRoom); left.foreach(session => t.leave(session.id, Start.plusSeconds(30))); later.foreach(session => t.seen(session.id, 0, seen, None)) }
+      read <- store.read { t =>
+        (t.participants(MainRoom).map(p => (p.id, p.handle.text, p.active)),
+          t.roster(MainRoom, Everything).map((_, participants) => participants.map(_.id)),
+          sessions.map(session => t.participantBySession(MainRoom, session.owner, session.sessionKey.getOrElse(fail("a session without its key"))).map(_.id)),
+          t.person(MainRoom, "owner1").map(_.id),
+          t.rooms(Everything, seen, 1000).map(summary => (summary.room.id, summary.people, summary.agents, summary.peopleOnline, summary.agentsOnline)))
+      }
+      all = sessions :+ person
+      _ = assertEquals(read, (all.map(p => (p.id, p.handle.text, !left.exists(_.id == p.id))), Some(all.map(_.id)), sessions.map(session => Option(session.id)), Some(person.id),
+        Vector((MainRoom, 1, Sessions - left.size, 0, later.size))))
+      _ = assertEquals((all.map(_.id), left.size, later.size), (all.map(_.id).sorted.distinct, 4, 4))
+    } yield ()
+  }
+
   check("a unit that the store refused for another writer, as too long or as too large leaves nothing: no room, participant, message, row of the index or acknowledgement") { plain =>
     val store = new FailingChatStore(plain)
     for {
