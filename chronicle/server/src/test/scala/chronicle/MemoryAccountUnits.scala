@@ -3,7 +3,7 @@ package chronicle
 import java.nio.file.Files
 import java.time.Clock
 import scala.collection.mutable
-import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGrant,AccountIssued,AccountLogin,AccountOrigin,AccountReads,AccountSessions,AccountStore,AccountToken,AccountUser,
+import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGrant,AccountIssued,AccountLogin,AccountOrigin,AccountReads,AccountSession,AccountSessions,AccountStore,AccountToken,AccountUser,
   DeclaredDirectory,Derived,IdentityHistory,ImperativeAccounts,ImperativePolicy,ImperativeSettings,IndexingPolicy,IndexingPreferences,IndexingService,LifecycleRecord,ManagedToken,MemoryAccountRows,
   Secrets,TotpVault}
 
@@ -39,8 +39,10 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   *
   * A view of a unit is the unit's ([[AccountUnits]], ''The views of a unit''): once the unit has ended, because its
   * work returned or threw or because an activation of it was refused, every member of the view is refused
-  * ([[MemoryAccountUnits.ended]]). The view alone asks: what the library gave through it while the unit was open
-  * (its store, its sessions, its core) is not guarded here.
+  * ([[MemoryAccountUnits.ended]]), and so is the library's store that the view gave while the unit was open, with
+  * the sessions that store gave: a store or sessions taken before a refused activation fail after it, as they do on
+  * PostgreSQL. The reads of a unit that only reads and the imperative core are the library's own objects and ask
+  * nothing: the core reaches the unit through the sessions it is given, which ask.
   *
   * Strict: it answers nothing it does not keep. The owners' indexing preferences are the archive's own
   * (`indexingChoices`, which its claims and reads judge by), not the library's rows: the store of a unit refuses
@@ -82,7 +84,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     /** Whether an activation of this unit was refused: such a refusal ends the unit, whatever its work then does. */
     var refused=false
     // A serving unit installs nothing: its library's store tells of the sessions it removes alone.
-    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())))
+    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),() => live())
     override def accounts: AccountStore = { live(); store }
     // One unit at a time: a shared row, a taken row and the mutex have nothing to take.
     def shared(user: String): Boolean = enabled(user)
@@ -179,39 +181,55 @@ object MemoryAccountUnits {
       ImperativeSettings(AccountsConfig.service,false,false,false,1,ImperativePolicy.MinimumEnrollmentTtl,"Chronicle",Set.empty,TotpVault.load(key,AccountsConfig.service))
     } finally Files.delete(key)
   }
-  /** The library's store of an in-memory unit: every call passes on to the store over the rows, but for the owners'
-    * indexing preferences, which this archive keeps itself and not in the library's rows. */
-  private final class UnitStore(store: AccountStore) extends AccountStore {
-    def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = store.directory(settings,declared)
-    def activeImperativeUsers(): Int = store.activeImperativeUsers()
-    def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = store.browser(users,secret)
-    def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential] = store.bearer(users,secret)
-    def tokens(owner: String): Vector[AccountToken] = store.tokens(owner)
-    def administrator(settings: Option[ImperativeSettings],declared: DeclaredDirectory,userId: String): Boolean = store.administrator(settings,declared,userId)
-    override def live(users: Vector[AccountUser],credential: AccountCredential): Boolean = store.live(users,credential)
-    override def grant(users: Vector[AccountUser],secret: String): Option[AccountGrant] = store.grant(users,secret)
-    override def grant(users: Vector[AccountUser],bearer: AccountCredential): Option[AccountGrant] = store.grant(users,bearer)
-    override def live(users: Vector[AccountUser],owner: String,id: String,digest: String): Boolean = store.live(users,owner,id,digest)
-    override def reconciled(users: Vector[AccountUser]): Boolean = store.reconciled(users)
-    def installDeclared(declared: DeclaredDirectory,users: Vector[AccountUser]): Unit = store.installDeclared(declared,users)
-    def loginReplacing(users: Vector[AccountUser],login: String,password: String,derived: Derived,previous: Option[String]): AccountLogin = store.loginReplacing(users,login,password,derived,previous)
-    def logout(users: Vector[AccountUser],secret: String): Unit = store.logout(users,secret)
-    def issue(users: Vector[AccountUser],session: AccountCredential,name: String): AccountIssued = store.issue(users,session,name)
-    override def issue(users: Vector[AccountUser],session: AccountCredential,name: String,scopes: Vector[String]): AccountIssued = store.issue(users,session,name,scopes)
-    def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit = store.revoke(users,session,id)
+  /** The library's store of an in-memory unit: every call asks first whether the unit has ended (`asked`: a store
+    * that the unit gave its work is the unit's, and is refused with the unit's view once the unit has ended), and then
+    * passes on to the store over the rows, but for the owners' indexing preferences, which this archive keeps itself
+    * and not in the library's rows. The sessions it gives ask the same. The imperative core it gives is the library's
+    * own object and asks nothing itself: it reaches the unit through the sessions it is given. */
+  private final class UnitStore(store: AccountStore,asked: () => Unit) extends AccountStore {
+    def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = { asked(); store.directory(settings,declared) }
+    def activeImperativeUsers(): Int = { asked(); store.activeImperativeUsers() }
+    def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = { asked(); store.browser(users,secret) }
+    def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential] = { asked(); store.bearer(users,secret) }
+    def tokens(owner: String): Vector[AccountToken] = { asked(); store.tokens(owner) }
+    def administrator(settings: Option[ImperativeSettings],declared: DeclaredDirectory,userId: String): Boolean = { asked(); store.administrator(settings,declared,userId) }
+    override def live(users: Vector[AccountUser],credential: AccountCredential): Boolean = { asked(); store.live(users,credential) }
+    override def grant(users: Vector[AccountUser],secret: String): Option[AccountGrant] = { asked(); store.grant(users,secret) }
+    override def grant(users: Vector[AccountUser],bearer: AccountCredential): Option[AccountGrant] = { asked(); store.grant(users,bearer) }
+    override def live(users: Vector[AccountUser],owner: String,id: String,digest: String): Boolean = { asked(); store.live(users,owner,id,digest) }
+    override def reconciled(users: Vector[AccountUser]): Boolean = { asked(); store.reconciled(users) }
+    def installDeclared(declared: DeclaredDirectory,users: Vector[AccountUser]): Unit = { asked(); store.installDeclared(declared,users) }
+    def loginReplacing(users: Vector[AccountUser],login: String,password: String,derived: Derived,previous: Option[String]): AccountLogin = { asked(); store.loginReplacing(users,login,password,derived,previous) }
+    def logout(users: Vector[AccountUser],secret: String): Unit = { asked(); store.logout(users,secret) }
+    def issue(users: Vector[AccountUser],session: AccountCredential,name: String): AccountIssued = { asked(); store.issue(users,session,name) }
+    override def issue(users: Vector[AccountUser],session: AccountCredential,name: String,scopes: Vector[String]): AccountIssued = { asked(); store.issue(users,session,name,scopes) }
+    def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit = { asked(); store.revoke(users,session,id) }
     def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,directory: () => Vector[AccountUser],derived: Derived,clock: Clock,record: LifecycleRecord): ImperativeAccounts =
-      store.imperative(settings,declared,directory,derived,clock,record)
+      { asked(); store.imperative(settings,declared,directory,derived,clock,record) }
     def indexing(service: IndexingService,policy: IndexingPolicy): IndexingPreferences =
       throw new UnsupportedOperationException("the in-memory archive keeps the owners' indexing choices itself, not in the account library's rows: the indexing preferences of a unit are not kept here")
-    override def install(imperativeAccountsOn: Boolean,declared: DeclaredDirectory,users: Vector[AccountUser],managed: Option[Vector[ManagedToken]]): Unit = store.install(imperativeAccountsOn,declared,users,managed)
-    override def lockOwners(declarative: Vector[String],imperative: Vector[String]): Unit = store.lockOwners(declarative,imperative)
-    override def pin(users: Vector[AccountUser],credential: AccountCredential): Boolean = store.pin(users,credential)
-    override def endSession(users: Vector[AccountUser],session: AccountCredential): Unit = store.endSession(users,session)
-    override def sessions(directory: () => Vector[AccountUser]): AccountSessions & IdentityHistory = store.sessions(directory)
+    override def install(imperativeAccountsOn: Boolean,declared: DeclaredDirectory,users: Vector[AccountUser],managed: Option[Vector[ManagedToken]]): Unit = { asked(); store.install(imperativeAccountsOn,declared,users,managed) }
+    override def lockOwners(declarative: Vector[String],imperative: Vector[String]): Unit = { asked(); store.lockOwners(declarative,imperative) }
+    override def pin(users: Vector[AccountUser],credential: AccountCredential): Boolean = { asked(); store.pin(users,credential) }
+    override def endSession(users: Vector[AccountUser],session: AccountCredential): Unit = { asked(); store.endSession(users,session) }
+    override def sessions(directory: () => Vector[AccountUser]): AccountSessions & IdentityHistory = { asked(); new UnitSessions(store.sessions(directory),asked) }
     override def imperativeOver(settings: Option[ImperativeSettings],declared: DeclaredDirectory,sessions: AccountSessions,history: IdentityHistory,derived: Derived,clock: Clock): ImperativeAccounts =
-      store.imperativeOver(settings,declared,sessions,history,derived,clock)
-    override def reconcile(users: Vector[AccountUser]): Unit = store.reconcile(users)
-    override def sessions(directory: () => Vector[AccountUser],ownerKey: String => String): AccountSessions & IdentityHistory = store.sessions(directory,ownerKey)
-    override def installDeclared(declared: DeclaredDirectory)(users: => Vector[AccountUser]): Unit = store.installDeclared(declared)(users)
+      { asked(); store.imperativeOver(settings,declared,sessions,history,derived,clock) }
+    override def reconcile(users: Vector[AccountUser]): Unit = { asked(); store.reconcile(users) }
+    override def sessions(directory: () => Vector[AccountUser],ownerKey: String => String): AccountSessions & IdentityHistory = { asked(); new UnitSessions(store.sessions(directory,ownerKey),asked) }
+    override def installDeclared(declared: DeclaredDirectory)(users: => Vector[AccountUser]): Unit = { asked(); store.installDeclared(declared)(users) }
+  }
+  /** The library's sessions of an in-memory unit, as the unit's store gives them: every call asks first whether the
+    * unit has ended. */
+  private final class UnitSessions(sessions: AccountSessions & IdentityHistory,asked: () => Unit) extends AccountSessions with IdentityHistory {
+    def lockOwners(declarative: Vector[String],imperative: Vector[String]): Unit = { asked(); sessions.lockOwners(declarative,imperative) }
+    def sessionOwner(secret: String): Option[String] = { asked(); sessions.sessionOwner(secret) }
+    def live(session: AccountCredential): Boolean = { asked(); sessions.live(session) }
+    def establish(user: AccountUser,replaced: Option[String]): AccountSession = { asked(); sessions.establish(user,replaced) }
+    def revokeSessions(userId: String,keep: Option[AccountCredential]): Unit = { asked(); sessions.revokeSessions(userId,keep) }
+    def revokeTokens(userId: String): Unit = { asked(); sessions.revokeTokens(userId) }
+    def activated(user: AccountUser): Unit = { asked(); sessions.activated(user) }
+    def updated(user: AccountUser): Unit = { asked(); sessions.updated(user) }
+    def retained(username: String): Boolean = { asked(); sessions.retained(username) }
   }
 }
