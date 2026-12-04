@@ -62,8 +62,9 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   * with what it held before the step. The receipts, the groups and the invitations are the archive's rows
   * (MemoryOwnerRows), the operations on an owner's jobs and sources the archive's own. The units that only read
   * are units too: one state for all that one of them reads, as under the lock there is no other. Of the profile
-  * switch the archive has no model (no registered embedding spaces to compare, no jobs of another profile to end):
-  * its plan and its apply are refused ([[MemoryAccountUnits.noProfileSwitch]]) and answer nothing. */
+  * switch the archive has no model (the selection its plan names, the rule of one embedding space, the jobs of
+  * other profiles that it ends): its plan and its apply are refused ([[MemoryAccountUnits.noProfileSwitch]]) and
+  * answer nothing. */
 final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock) extends AccountUnits with OwnerMutations {
   import MemoryAccountUnits.*
   private val rows=new MemoryAccountRows(clock)
@@ -222,7 +223,7 @@ object MemoryAccountUnits {
   /** The refusal of a unit that the work of an open unit begins. */
   val nested = "the in-memory archive runs one account unit at a time: a unit inside a unit"
   /** The refusal of the profile switch, its plan and its apply. */
-  val noProfileSwitch = "the in-memory archive has no model of an owner's profile switch (no registered embedding spaces to compare, no jobs of another profile to end): its plan and its apply are not answered here"
+  val noProfileSwitch = "the in-memory archive has no model of an owner's profile switch (the selection its plan names, the rule of one embedding space, the jobs of other profiles that it ends): its plan and its apply are not answered here"
   /** A row of the projection (`ch_users`): what the last start declared, what earlier starts left, disabled, and the
     * imperative accounts that have been active. */
   final case class User(login: String,enabled: Boolean,credential: String)
