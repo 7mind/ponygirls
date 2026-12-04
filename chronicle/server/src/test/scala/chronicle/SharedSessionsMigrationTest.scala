@@ -632,6 +632,35 @@ FOR EACH ROW WHEN (
     } finally let(writer)
   }}}
 
+  // A table under the name is the state before the move, and the script answers it so wherever it finds it: at its
+  // first check, and again once it has its lock. Found only there, the table was put under the name while the script
+  // waited: the view dropped and the earlier release's table made, as a way back that is taken meanwhile does it. The
+  // lock that the script is given is then on that table, there is no move to take back, and it says `absent` and
+  // exits 0 as its first check would have, where it refused before with the text of a view that is not the
+  // migration's. Shown by that replacement behind the lock (the barrier of the cases above).
+  test("down-034 answers a table that it finds under the name once it has its lock as it answers one at its first check: where the view is dropped and the earlier release's table is put under the name while the apply or the dry run waits for its lock, DOWN034.result|absent, exit 0, no other line and no error, and nothing changes") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    assert(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2.nonEmpty)
+    val database=OwnedDatabase.name(config)
+    def apply(preflight: List[String])=List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN034.plan"))
+    /** The preflight of a database that migration 034 left: its lines. */
+    def preflight(): List[String] = {
+      val (exit,lines)=down(config)
+      assertEquals((exit,lines.last,db.transaction(under)),(0,"DOWN034.result|preflight-complete",(Some("v"),Some(view))),lines.mkString("\n"))
+      lines
+    }
+    /** What is under the name, the ledger row, Chronicle's triggers on the library's table, and how many sessions it holds. */
+    def state()=db.transaction(c => (kindUnder(c),ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1),Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1))))
+    List(false,true).foreach { dryRun =>
+      val plan=preflight()
+      val ran=behindItsLock(config,db,("VERBOSITY"->"sqlstate")::(if(dryRun) List("mode"->"dry-run") else apply(plan)))(holder => exec(holder,("DROP VIEW ch_sessions"::earlierSessions)*))
+      assertEquals(((ran.exit,ran.out.linesIterator.toList,states(ran)),state()),((0,List(s"DOWN034.database|$database","DOWN034.result|absent"),Nil),(Some("r"),true,triggers,Some(1))),s"a table under the name behind the lock, dry run $dryRun")
+      // The table is empty and the session is in the library's table still: the migration's view again.
+      db.transaction { c => exec(c,"DROP TABLE ch_sessions"); migrate(c) }
+    }
+  }}}
+
   // The transaction that changes is at READ COMMITTED whatever isolation level its caller's session has by default: the
   // script states the level. Its first lock statement stands in a block, and a block takes a snapshot where LOCK TABLE
   // alone takes none: at REPEATABLE READ or SERIALIZABLE that would be the transaction's one snapshot, taken before
