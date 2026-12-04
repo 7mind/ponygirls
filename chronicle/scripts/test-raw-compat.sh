@@ -47,21 +47,28 @@ def check(label, condition, detail=''):
     print('ok -', label, flush=True)
 
 
-def down034():
-    """The way back of migration 034 (the browser sessions' move onto the shared account tables), as the operator runs it
-    with the server stopped: the preflight, then the apply with the plan the preflight printed. The base server cannot
-    start on a database whose sessions have moved until this has run (docs/operations.md)."""
+def down(number, name, counted):
+    """The way back of a move of the credential store onto the shared account tables, as the operator runs it with the
+    server stopped: the preflight, then the apply with the plan the preflight printed. Migration 034 moved the browser
+    sessions and migration 035 the tokens; the base server cannot start on a database on which either has run until
+    their ways back have, the tokens' first (docs/operations.md)."""
     jdbc = re.fullmatch(r'jdbc:postgresql://([^:/]+):(\d+)/([^?]+).*', DATABASE['jdbcUrl'])
     env = dict(os.environ, PGPASSWORD=Path(DATABASE['passwordFile']).read_text().strip())
     base = ['psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-h', jdbc.group(1), '-p', jdbc.group(2), '-U', DATABASE['user'], '-d', jdbc.group(3)]
-    script = ['-f', 'chronicle/scripts/down-034-shared-sessions.sql']
+    script = ['-f', f'chronicle/scripts/down-{number}-{name}.sql']
     preflight = subprocess.run(base + script, env=env, capture_output=True, text=True, timeout=60)
     printed = dict(line.split('|', 1) for line in preflight.stdout.splitlines() if '|' in line)
-    check('down-034: the preflight completes on the moved database', preflight.returncode == 0 and printed.get('DOWN034.result') == 'preflight-complete', preflight.stdout + preflight.stderr)
-    applied = subprocess.run(base + ['-v', 'mode=apply', '-v', 'apply_irreversible=yes', '-v', f'confirm_database={jdbc.group(3)}', '-v', f"expect_plan={printed['DOWN034.plan']}"] + script,
+    check(f'down-{number}: the preflight completes on the moved database', preflight.returncode == 0 and printed.get(f'DOWN{number}.result') == 'preflight-complete', preflight.stdout + preflight.stderr)
+    applied = subprocess.run(base + ['-v', 'mode=apply', '-v', 'apply_irreversible=yes', '-v', f'confirm_database={jdbc.group(3)}', '-v', f"expect_plan={printed[f'DOWN{number}.plan']}"] + script,
                              env=env, capture_output=True, text=True, timeout=60)
-    check('down-034: applied', applied.returncode == 0 and applied.stdout.splitlines()[-1:] == ['DOWN034.result|applied'], applied.stdout + applied.stderr)
-    print('   down-034:', {key: value for key, value in printed.items() if key.startswith('DOWN034.sessions')}, flush=True)
+    check(f'down-{number}: applied', applied.returncode == 0 and applied.stdout.splitlines()[-1:] == [f'DOWN{number}.result|applied'], applied.stdout + applied.stderr)
+    print(f'   down-{number}:', {key: value for key, value in printed.items() if key.startswith(f'DOWN{number}.{counted}')}, flush=True)
+
+
+def ways_back():
+    """Both ways back, in their order: the tokens' (migration 035), then the sessions' (migration 034)."""
+    down('035', 'shared-tokens', 'tokens')
+    down('034', 'shared-sessions', 'sessions')
 
 
 def pi_lines(identifier, texts):
@@ -216,9 +223,10 @@ def main():
             servers.pop().stop()
 
             # New client × old server: the raw download API is missing; nothing is written, GetRaw still works. The tree
-            # server moved the browser sessions onto the shared account tables (migration 034), on which the base server
-            # cannot start: the way back first, as before a rollback.
-            down034()
+            # server moved the browser sessions and the tokens onto the shared account tables (migrations 034 and 035),
+            # on which the base server cannot start: the ways back first, the tokens' before the sessions', as before a
+            # rollback.
+            ways_back()
             base_config, base = config('base')
             servers.append(Server(root, 'base', BASE_SERVER, base_config, env))
             login(TREE_CLI, base, 'tree-cli')
