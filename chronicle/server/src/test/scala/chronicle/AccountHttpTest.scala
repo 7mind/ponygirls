@@ -665,7 +665,10 @@ class AccountHttpTest extends munit.FunSuite {
           // Each row in a transaction of its own, which takes it for writing without waiting, or fails with the
           // state of a lock that is not available.
           rows <- IO.blocking(List("SELECT 1 FROM ch_users WHERE id='a' FOR UPDATE NOWAIT" -> Nil,"SELECT 1 FROM ponygirls_account_sessions WHERE digest=? FOR UPDATE NOWAIT" -> List(Wire.hash(secret))).map { (sql,arguments) =>
-            f.services.database.transaction(c => try { Sql.rows(c,sql,arguments*)(_ => ()).size.toString } catch { case failure: java.sql.SQLException => failure.getSQLState })
+            f.services.database.transaction { c =>
+              val probing=c.setSavepoint() // A refused lock must not leave the unit failed: a failed unit raises (owner decision Q397).
+              try { Sql.rows(c,sql,arguments*)(_ => ()).size.toString } catch { case failure: java.sql.SQLException => c.rollback(probing); failure.getSQLState }
+            }
           })
           _ <- IO.blocking(holder.commit())
           reply <- fiber.joinWithNever

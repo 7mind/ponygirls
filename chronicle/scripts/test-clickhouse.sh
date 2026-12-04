@@ -13,9 +13,9 @@
 # decimal digits and from 1 to 64: a group is a server and a JVM (about 1.3 GiB), the default is at most 6, and two
 # digits keep every later arithmetic on it far from an overflow. Anything else is refused (status 2) before the lane's
 # lock is taken and before the earlier reports are moved. Which suites share a group is
-# sbt's, and so is the one group that runs while no other does, after the others have ended: the group of the suite
-# whose case races the leases it gives (chronicleClickHouseSerialSuites in build.sbt). The servers of the groups that
-# have ended stay, idle, until the lane ends.
+# sbt's, and so is the one group that runs while no other does, before the others or after them: the group of the suite
+# with a case that comes near its bound beside them (chronicleClickHouseSerialSuites in build.sbt, with what was
+# measured). The servers of the groups that have ended stay, idle, until the lane ends.
 #
 # A server is one run of the fixture (nix/tests/with-owned-clickhouse.py): it starts the server, gives it to one command
 # and removes it when that command has ended, after it has stopped whatever the command left running. This script

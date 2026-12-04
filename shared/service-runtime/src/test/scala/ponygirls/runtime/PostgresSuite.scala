@@ -191,4 +191,15 @@ final class PostgresSuite extends FunSuite {
       _ <- IO { assert(rejected.isLeft); assertEquals(count, 1) }
     } yield () })
   }
+  test("a transaction whose statement failed raises 25P02 although its callback caught the error and returned a value; its write is not kept") {
+    run(database.use { db => for {
+      _ <- db.transaction(c => { execute(c, "DROP TABLE IF EXISTS runtime_failed"); execute(c, "CREATE TABLE runtime_failed(id int PRIMARY KEY)"); execute(c, "INSERT INTO runtime_failed VALUES(1)") })
+      outcome <- db.transaction { c =>
+        execute(c, "INSERT INTO runtime_failed VALUES(2)")
+        try { execute(c, "INSERT INTO runtime_failed VALUES(1)"); 0 } catch { case e: java.sql.SQLException if e.getSQLState == "23505" => 7 }
+      }.attempt
+      count <- db.transaction(c => integer(c, "SELECT count(*) FROM runtime_failed"))
+      _ <- IO(assertEquals((outcome, count), (Left(JdbcFailure("database-unavailable", Some("25P02"))), 1)))
+    } yield () })
+  }
 }
