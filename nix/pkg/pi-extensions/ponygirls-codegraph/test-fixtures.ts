@@ -13,5 +13,5 @@ export function isolateAgentConfig(t: TestContext, root: string): string {
 // The legacy CLI and badge tests exercise no saved settings.
 export const emptySettingsContext = {
   isProjectTrusted: () => false,
-  sessionManager: { getSessionId: () => "fixture", getEntries: () => [] },
+  sessionManager: { getSessionId: () => "fixture", getLeafId: () => null, getEntries: () => [] },
 };

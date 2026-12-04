@@ -36,5 +36,20 @@ full v1 and writes sparse v2 overrides; `FileProjectTogglePreferenceStore` uses
 sparse v1. Existing full read/write callers remain supported. The SDK project
 configuration directory is explicitly injected rather than imported at runtime.
 
+## Reading the session journal
+
+pi's `getEntries()` copies the whole journal on every call, and a long session
+holds tens of thousands of entries. Code that runs on a timer or before every
+model request must not scan it each time. `JournalTail.advance(sessionManager)`
+returns the entries appended since its previous call and `restarted: true` when
+earlier state must be discarded (another session, or a journal that does not
+continue the one read). It copies the journal only after the leaf entry changed:
+every append moves the leaf, and reading the leaf id costs nothing.
+`SessionSettingReader` keeps one setting type current this way and returns or
+throws what `sessionSetting` over the whole journal would;
+`SharedScopedToggleConfiguration.read` uses it, so a toggle can be read on every
+poll. An entry appended and then left behind by tree navigation between two
+reads is seen with the next append.
+
 Tests include pure resolver/controller contracts and the same toggle behavior
 against in-memory stores and real filesystem/native-session adapters.
