@@ -514,7 +514,8 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   ignores. A later start of this release moves again; sessions made in between survive both ways. Its lines are
   `DOWN034.<key>|<count>` (no row, owner or digest); `DOWN034.result|absent` means that no view is under the name: the
   sessions have not moved there (the same answer where a dry run or an apply finds a table there only once it has
-  its lock: another transaction put it there while the script waited for that lock). It takes back the view of migration 034 and no other: a view under the name
+  its lock: another transaction put it there while the script waited for that lock, and the script answers before
+  it asks for its other locks). It takes back the view of migration 034 and no other: a view under the name
   `ch_sessions` that is not that one is refused, `DOWN034.result|refused-another-view`, exit 3, in the preflight and
   again inside the transaction that would change, and nothing is changed. It knows the view from the catalog (its one
   text column `moved`, and its definition, the constant text that the migration writes) and runs the query of no view
@@ -645,7 +646,8 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   the 100 newest of its user, above) does not come back. Its lines are `DOWN035.<key>|<count>` (no id, owner, name or
   digest); `DOWN035.result|absent` means that nothing or a table is under the name: the tokens have not moved there
   (the same answer, exit 0 and nothing changed, where a dry run or an apply finds a table there only once it has
-  its lock: another transaction put it there while the script waited for that lock).
+  its lock: another transaction put it there while the script waited for that lock, and the script answers before
+  it asks for its other locks).
   It refuses, before any change and in every mode (`DOWN035.result|refused-tokens`, exit 3, with five counts), a
   token that the previous release's table or a later move of this release cannot take: an id that is no UUID in its
   canonical text (`tokens.refused.id_no_uuid`: that table's uuid column would give it another text), an owner without
@@ -678,14 +680,20 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   detail otherwise). Two ends of a dry run or an apply are PostgreSQL's own error and no refusal of the script's,
   exit 3, nothing changed and no `DOWN035.result` line: a lock that is not granted within the script's 5 s (SQLSTATE
   `55P03`: something still uses the tables; stop it and run the preflight again) and a name that holds nothing when
-  the lock is taken (`42P01`). A third such end, in every mode: a run that is started while another run of the
-  script holds the name waits at its first check and, when the other run commits, ends with PostgreSQL's own error
-  (`XX000`, could not open relation), exit 3, with the `DOWN035.database` line only and nothing changed; run the
-  preflight again (where the other run rolls back, the waiting run goes on; a wait of more than the 5 s ends with
-  `55P03`). The transaction that changes states its isolation level, read committed, so that a default of the
-  caller's session, of the role or of the database (`default_transaction_isolation`) does not matter, and it reads
-  the rows from the table that its lock holds under the library's name: an apply whose plan was made of other rows
-  than that table holds is refused (`refused-unconfirmed`).
+  the lock is taken (`42P01`). A third such end, in every mode, where two runs of the script meet: a run whose
+  first check was already waiting for the view's definition while another run held the name ends, when that run
+  commits, with PostgreSQL's own error (`XX000`, could not open relation), exit 3, with the `DOWN035.database` line
+  only (where the other run rolls back, the waiting run goes on; a wait of more than the 5 s ends with `55P03`);
+  and a run that read the kind under the name before the other run's commit and tests the view after it can print
+  `DOWN035.result|refused-another-view`, exit 3, though a table and no view is under the name by then. Nothing is
+  changed in either case: run the preflight again. The transaction that changes states its isolation level, read
+  committed, so that a default of the caller's session, of the role or of the database
+  (`default_transaction_isolation`) does not matter, and it reads the rows from the table that its lock holds under
+  the library's name. An apply is refused (`refused-unconfirmed`) when the rows under its locks give another plan
+  than the one it was told to expect. A plan is made of each row's id and of how the row is judged (for a token
+  also of whether it is revoked and whether it is configured), of the counts and of the ledger's row, not of a
+  digest or of the rest of a row: a plan that matches does not show that the table, or a credential's digest in
+  it, is the one that the preflight read.
   `down-034-shared-sessions.sql` answers all of this the same way under `ch_sessions` (`DOWN034.…`). It takes back
   the view of migration 035 and no other: a view under the name `ch_tokens` that is not that one is refused,
   `DOWN035.result|refused-another-view`, exit 3, in the preflight and again inside the transaction that would change,
