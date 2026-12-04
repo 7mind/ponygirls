@@ -2031,6 +2031,65 @@ final class UnitMachineSuite extends munit.FunSuite {
     ended(closing)
   }
 
+  // The same fault, raised later still: while the request of a block is built, after the block was encoded and the
+  // wait for its answer computed, and before the request is handed to the wire. (The latch was asked before the block
+  // was encoded: a fault that a reader raised during that preparation went unseen, and the block was sent. The first
+  // review of the server's check of the head.) Each case raises the fault where the client draws the request's query
+  // id, and states everything that reached the wire: the reader's opening read, which raised the fault, is the last.
+  /** While the client builds its next request, a reading unit of the same engine opens and is answered a clock five
+    * seconds earlier. */
+  private def stepBackWhileNextRequestIsBuilt(b: Bench): Unit = b.whileNextRequestIsBuilt { () =>
+    b.script.step { case Sent.Open => opened(0, Stamp0 - 5000) }
+    assertEquals(coded(b.reader.run(_.stamp)), Left("store-fault"))
+  }
+  /** What reached the wire, in order. */
+  private def reached(b: Bench): List[String] = b.script.sent.map {
+    case Sent.Register(_) => "registration"
+    case Sent.Open => "head"
+    case commit: Sent.Commit => (if (field(commit, "void") == Json.fromInt(1)) "void header for slot " else "block for slot ") + commit.slot
+    case Sent.Slot(_, _) => "slot"
+    case Sent.Vacancy(_) => "slot with the floor"
+    case other => other.toString
+  }
+
+  test("the clock's fault, raised while the request of a unit's first block is built, keeps that request from the wire: nothing of the unit is sent, and it fails store-fault") {
+    val b = bench()
+    begin(b, 0)
+    val told = b.unit { unit => stepBackWhileNextRequestIsBuilt(b); write(unit) }
+    assertEquals(reached(b), List("registration", "head", "head"), "the unit's opening read and the reader's, and no block after it")
+    assertEquals((told, b.faulted), (Left("store-fault"), true))
+    ended(b)
+  }
+
+  test("the clock's fault, raised while the request of a repeat is built, keeps that request from the wire: the block in doubt is not sent again, and the caller is told outcome-unknown") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => stepBackWhileNextRequestIsBuilt(b); lost }
+    val told = b.unit(write)
+    assertEquals(reached(b), List("registration", "head", "block for slot 1", "head"), "the attempt in doubt, the reader's opening read, and no repeat after it")
+    assertEquals((told, b.faulted), (Left("outcome-unknown"), true))
+    ended(b)
+  }
+
+  test("the clock's fault, raised while the request of a block for the next slot is built, keeps that request from the wire: after a slot whose token was used up no block is sent for the next, and the caller is told outcome-unknown") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => vacant }
+      .step { case Sent.Vacancy(Slot1) => stepBackWhileNextRequestIsBuilt(b); untouched }
+    val told = b.unit(write)
+    assertEquals(reached(b), List("registration", "head", "block for slot 1", "slot", "slot with the floor", "head"), "the reader's opening read, and no block for slot 2 after it")
+    assertEquals((told, b.faulted), (Left("outcome-unknown"), true))
+    ended(b)
+  }
+
+  test("the clock's fault, raised while the request of a void header is built, keeps that request from the wire: after the round's read that admitted it no void header is sent, and the caller is told outcome-unknown") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("not_stale") }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Open => stepBackWhileNextRequestIsBuilt(b); opened(0, Stamp0 + 10) }
+    val told = b.unit(write)
+    assertEquals(reached(b), List("registration", "head", "block for slot 1", "block for slot 1", "slot", "head", "head"), "the round's read of the head, the reader's opening read, and no void header after it")
+    assertEquals((told, b.faulted), (Left("outcome-unknown"), true))
+    ended(b)
+  }
+
   // The two cases of the close above ("the close: a repeat refused …", "the close reads the head with the stamp of a
   // void header …") ended, until the server's clock was watched, with a unit that opened at `Stamp0` after the
   // close's own round had read `Stamp0 + 7000`: a server whose clock went back seven seconds. Their assertions of the
