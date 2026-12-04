@@ -1,0 +1,163 @@
+package chronicle
+
+import java.nio.file.Files
+import java.time.Clock
+import scala.collection.mutable
+import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGrant,AccountIssued,AccountLogin,AccountOrigin,AccountReads,AccountSessions,AccountStore,AccountToken,AccountUser,
+  DeclaredDirectory,Derived,IdentityHistory,ImperativeAccounts,ImperativePolicy,ImperativeSettings,IndexingPolicy,IndexingPreferences,IndexingService,LifecycleRecord,ManagedToken,MemoryAccountRows,
+  Secrets,TotpVault}
+
+/** The account units of the in-memory archive ([[AccountUnits]]), and the accounts' part of its start. It holds the
+  * rows of the shared account library in memory (`MemoryAccountRows`: the sessions, the tokens, the fingerprints of
+  * the declared directory, the imperative accounts) on the archive's clock, and runs every use of them under the
+  * archive's one lock. The projection of the directory, the security epoch and the owners' targets are the archive's
+  * ([[MemoryAccountUnits.Archive]]): one state for every port of the archive.
+  *
+  * How the port's guarantees are kept here. One unit at a time, under the archive's lock: there is nothing to share,
+  * to take or to wait for, and no unit is refused for another writer. A unit that may write keeps what the library's
+  * rows and the archive held before it and puts both back when its work throws. The library's store of a unit is
+  * `MemoryAccountRows.store` under Chronicle's rules, told to advance the security epoch for each session the unit
+  * removes, as PostgreSQL's triggers do. A user row that a write changes advances it too; a new row does not.
+  *
+  * Strict: it answers nothing it does not keep. The owners' indexing preferences are the archive's own
+  * (`indexingChoices`, which its claims and reads judge by), not the library's rows: the store of a unit refuses
+  * them. The archive keeps no key of a second factor: the diagnostic that counts by one is refused. */
+final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock) extends AccountUnits {
+  import MemoryAccountUnits.*
+  private val rows=new MemoryAccountRows(clock)
+  private def users: mutable.LinkedHashMap[String,User] = archive.users
+  private var open=false
+  /** What the library is told in a unit: each session the unit removes advances the security epoch. */
+  private def effects(installation: () => Unit): AccountEffects = new AccountEffects {
+    def installing(): Unit = installation()
+    def sessionEnded(owner: String,sessionId: String): Unit = archive.secured()
+  }
+  private def changed(id: String,written: User): Unit = { users.get(id).foreach(known => if(known!=written) archive.secured()); users(id)=written }
+  private class Reading extends AccountReading {
+    def accounts: AccountReads = rows.reads(ChronicleAccounts.rules)
+    def enabled(user: String): Boolean = users.get(user).exists(_.enabled)
+    def login(user: String): Option[String] = users.get(user).filter(_.enabled).map(_.login)
+    def credential(user: String): Option[String] = users.get(user).filter(_.enabled).map(_.credential)
+  }
+  private final class Writing extends Reading with AccountUnit {
+    // A serving unit installs nothing: its library's store tells of the sessions it removes alone.
+    override val accounts: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())))
+    // One unit at a time: a shared row, a taken row and the mutex have nothing to take.
+    def shared(user: String): Boolean = enabled(user)
+    def mutex(owner: String): Unit = ()
+    def sharedActor(user: String): Boolean = enabled(user)
+    def taken(user: String): Option[String] = users.get(user).map(_.credential)
+    def activated(user: String,login: String,credential: String): Unit = {
+      if(users.contains(user) || users.exists(_._2.login==login)) throw AccountFailure("username-unavailable")
+      users(user)=User(login,true,credential)
+      archive.targeted(user)
+    }
+    def updated(user: String,credential: String,enabled: Boolean): Boolean = users.get(user).fold(false) { known => changed(user,known.copy(credential=credential,enabled=enabled)); true }
+    def retained(name: String): Boolean = users.exists((id,row) => ImperativePolicy.fold(id)==name || ImperativePolicy.fold(row.login)==name)
+  }
+  def write[A](work: AccountUnit => A): A = archive.monitor.synchronized {
+    if(open) throw new IllegalStateException("the in-memory archive runs one account unit at a time: a unit inside a unit")
+    open=true
+    val before=archive.kept()
+    try rows.unit(work(new Writing)) catch { case failure: Throwable => before(); throw failure } finally open=false
+  }
+  def read[A](work: AccountReading => A): A = archive.monitor.synchronized(work(new Reading))
+
+  /** The accounts' part of a start's first phase, inside the phase and under the archive's lock: `phase` with the
+    * library's rows as it found them when it throws. The archive puts back what is its own. */
+  def phase[A](work: => A): A = rows.unit(work)
+  /** A start's installation of the declared users and of the configured tokens, the library's, as
+    * PostgresLifecycle makes it: the switch of the imperative accounts and the tokens are read here, before a user
+    * is written; the installation refuses what it refuses with the start's one text; in its `installing` the
+    * projection is written (every user disabled, then each declared user written, then, while the imperative
+    * accounts are on, each active one enabled again with its own credential); each session it removes advances the
+    * security epoch. A login that a user no longer declared holds is the store's own refusal, as the table's unique
+    * login is PostgreSQL's. */
+  def install(declared: List[DeclaredUser],accountsEnabled: => Boolean,tokens: => List[ConfiguredToken]): Unit =
+    try {
+      val directory=DeclaredUsers.directoryOf(declared)
+      val on=accountsEnabled
+      val managed=tokens.map(token => ManagedToken(token.id.toString,token.owner,token.hash,token.name,ChronicleAccounts.stored(token.scopes,token.operateJobs))).toVector
+      rows.store(identity,ChronicleAccounts.rules,effects(() => project(declared,directory,on))).install(on,directory,directory.users,Some(managed))
+    } catch { case failure: AccountFailure => throw DomainError(failure.code,PostgresLifecycle.installationRefused) }
+  private def project(declared: List[DeclaredUser],directory: DeclaredDirectory,accountsEnabled: Boolean): Unit = {
+    users.keys.toList.foreach(id => if(users(id).enabled) changed(id,users(id).copy(enabled=false)))
+    declared.foreach { user =>
+      // A login is unique among the users (`ch_users.login`): the store refuses a second one.
+      if(users.exists((id,known) => id!=user.id && known.login==user.login)) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException("the in-memory archive holds each login once"))
+      changed(user.id,User(user.login,user.enabled,user.credential))
+    }
+    // Master switch off: the projections stay disabled by the first step (suspended; rows, tokens and data kept).
+    if(accountsEnabled) {
+      val active=rows.reads(ChronicleAccounts.rules).directory(Some(switchedOn),directory).filter(_.origin==AccountOrigin.Imperative)
+      Check(active.forall(user => users.contains(user.id)),"internal","active imperative account without a user row")
+      // Update only: a projection is created by the activating unit, never here.
+      active.foreach(user => changed(user.id,users(user.id).copy(enabled=true,credential=user.passwordHash.getOrElse(throw AccountFailure("unavailable")))))
+    }
+  }
+  /** The first diagnostic: the library's count. */
+  def activeImperative(): Int = archive.monitor.synchronized(rows.reads(ChronicleAccounts.rules).activeImperativeUsers())
+}
+object MemoryAccountUnits {
+  /** A row of the projection (`ch_users`): what the last start declared, what earlier starts left, disabled, and the
+    * imperative accounts that have been active. */
+  final case class User(login: String,enabled: Boolean,credential: String)
+  /** What the account units take of the archive they are of: its lock and its state. Every member but `monitor` is
+    * called under the lock. */
+  trait Archive {
+    def monitor: AnyRef
+    def users: mutable.LinkedHashMap[String,User]
+    /** A change of the security epoch's list took effect. */
+    def secured(): Unit
+    /** The owner has a target: the catalog's preferred profile when it had none. */
+    def targeted(owner: String): Unit
+    /** What a unit may change of the archive's own state, kept: the answer puts it back. */
+    def kept(): () => Unit
+  }
+  /** Settings for a read of the merged directory by a start, which is given the switch and no settings: the directory
+    * asks of them only that they are there (the library reads it by the switch alone inside an installation only).
+    * The vault's key is this process's own, sealed nothing and is kept nowhere. */
+  private lazy val switchedOn: ImperativeSettings = {
+    val key=Files.createTempFile("chronicle-memory-accounts-",".key")
+    try {
+      Files.setPosixFilePermissions(key,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+      Files.writeString(key,Secrets.generate())
+      ImperativeSettings(AccountsConfig.service,false,false,false,1,ImperativePolicy.MinimumEnrollmentTtl,"Chronicle",Set.empty,TotpVault.load(key,AccountsConfig.service))
+    } finally Files.delete(key)
+  }
+  /** The library's store of an in-memory unit: every call passes on to the store over the rows, but for the owners'
+    * indexing preferences, which this archive keeps itself and not in the library's rows. */
+  private final class UnitStore(store: AccountStore) extends AccountStore {
+    def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = store.directory(settings,declared)
+    def activeImperativeUsers(): Int = store.activeImperativeUsers()
+    def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = store.browser(users,secret)
+    def bearer(users: Vector[AccountUser],secret: String): Option[AccountCredential] = store.bearer(users,secret)
+    def tokens(owner: String): Vector[AccountToken] = store.tokens(owner)
+    def administrator(settings: Option[ImperativeSettings],declared: DeclaredDirectory,userId: String): Boolean = store.administrator(settings,declared,userId)
+    override def live(users: Vector[AccountUser],credential: AccountCredential): Boolean = store.live(users,credential)
+    override def grant(users: Vector[AccountUser],secret: String): Option[AccountGrant] = store.grant(users,secret)
+    override def grant(users: Vector[AccountUser],bearer: AccountCredential): Option[AccountGrant] = store.grant(users,bearer)
+    override def live(users: Vector[AccountUser],owner: String,id: String,digest: String): Boolean = store.live(users,owner,id,digest)
+    override def reconciled(users: Vector[AccountUser]): Boolean = store.reconciled(users)
+    def installDeclared(declared: DeclaredDirectory,users: Vector[AccountUser]): Unit = store.installDeclared(declared,users)
+    def loginReplacing(users: Vector[AccountUser],login: String,password: String,derived: Derived,previous: Option[String]): AccountLogin = store.loginReplacing(users,login,password,derived,previous)
+    def logout(users: Vector[AccountUser],secret: String): Unit = store.logout(users,secret)
+    def issue(users: Vector[AccountUser],session: AccountCredential,name: String): AccountIssued = store.issue(users,session,name)
+    override def issue(users: Vector[AccountUser],session: AccountCredential,name: String,scopes: Vector[String]): AccountIssued = store.issue(users,session,name,scopes)
+    def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit = store.revoke(users,session,id)
+    def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,directory: () => Vector[AccountUser],derived: Derived,clock: Clock,record: LifecycleRecord): ImperativeAccounts =
+      store.imperative(settings,declared,directory,derived,clock,record)
+    def indexing(service: IndexingService,policy: IndexingPolicy): IndexingPreferences =
+      throw new UnsupportedOperationException("the in-memory archive keeps the owners' indexing choices itself, not in the account library's rows: the indexing preferences of a unit are not kept here")
+    override def install(imperativeAccountsOn: Boolean,declared: DeclaredDirectory,users: Vector[AccountUser],managed: Option[Vector[ManagedToken]]): Unit = store.install(imperativeAccountsOn,declared,users,managed)
+    override def lockOwners(declarative: Vector[String],imperative: Vector[String]): Unit = store.lockOwners(declarative,imperative)
+    override def pin(users: Vector[AccountUser],credential: AccountCredential): Boolean = store.pin(users,credential)
+    override def endSession(users: Vector[AccountUser],session: AccountCredential): Unit = store.endSession(users,session)
+    override def sessions(directory: () => Vector[AccountUser]): AccountSessions & IdentityHistory = store.sessions(directory)
+    override def imperativeOver(settings: Option[ImperativeSettings],declared: DeclaredDirectory,sessions: AccountSessions,history: IdentityHistory,derived: Derived,clock: Clock): ImperativeAccounts =
+      store.imperativeOver(settings,declared,sessions,history,derived,clock)
+    override def reconcile(users: Vector[AccountUser]): Unit = store.reconcile(users)
+    override def sessions(directory: () => Vector[AccountUser],ownerKey: String => String): AccountSessions & IdentityHistory = store.sessions(directory,ownerKey)
+    override def installDeclared(declared: DeclaredDirectory)(users: => Vector[AccountUser]): Unit = store.installDeclared(declared)(users)
+  }
+}
