@@ -84,7 +84,9 @@ trait OwnerMutations {
     * owner's indexing is off. */
   def retryFailedPlan(owner: String): RetryFailedPlan
   /** The plan of a rebuild of the owner's sources at the deployment's preferred profile, which [[OwnerUnit.reindex]]
-    * applies. */
+    * applies. Its selection is of the owner's sources and jobs as they are and of the owner's indexing epoch: a
+    * plan made before the owner's indexing was turned off or on is no longer the selection. Refused `unauthorized`
+    * for an owner that is not enabled and `forbidden` while the owner's indexing is off. */
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview
   /** The plan of a switch of the owner's target to the deployment's preferred profile, which
     * [[OwnerUnit.profileSwitch]] applies. */
@@ -174,11 +176,12 @@ trait OwnerUnit extends AccountUnit {
   def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult
   /** The owner's rebuild of its sources at `targetProfile`, when `selectionHash` is the hash of
     * [[OwnerMutations.reindexPlan]]'s selection now: the owner's target moves to the profile at its next epoch,
-    * every unfinished job of the owner ends, and a job of each head is queued as the request's cohort. A request id
-    * that began a rebuild answers that rebuild's outcome again and changes nothing. Refused `invalid` without
-    * `confirm` or with a text that is no hash, `unauthorized` for an owner that is not enabled, `forbidden` while
-    * the owner's indexing is off, and `conflict` when the selection is another or the request id began a rebuild of
-    * another selection, which is the refusal to [[attempt]]. */
+    * every unfinished job of the owner ends, and a job of each head is queued as the request's cohort. Judged in
+    * this order: refused `invalid` without `confirm` or with a text that is no hash; `unauthorized` for an owner
+    * that is not enabled; a request id that began a rebuild answers that rebuild's outcome again and changes
+    * nothing, whatever the owner's indexing is by then, and is refused `conflict` when that rebuild was of another
+    * selection; then, for a request id that began none, `forbidden` while the owner's indexing is off, and
+    * `conflict` when the selection is another. Either `conflict` is the refusal to [[attempt]]. */
   def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome
   /** The owner's target moved to the profile that `request` names, at its next epoch, when the request's selection
     * is [[OwnerMutations.profileSwitchPlan]]'s now; the owner's unfinished jobs of other profiles end. Refused

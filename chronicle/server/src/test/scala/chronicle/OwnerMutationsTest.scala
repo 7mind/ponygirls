@@ -19,7 +19,9 @@ import ponygirls.auth.{AccountFailure,AccountJson}
   * process whose declaration is older than the last start's (design amendment A4) and holds its owner's projection
   * row to its end; the charge of such a mutation, for every fresh attempt whatever its outcome and for no repeat;
   * the retry of an owner's failed jobs and an owner's rebuild, each applied by the plan it was previewed with and
-  * refused, with the refusal recorded, for another; the owner's purge.
+  * refused, with the refusal recorded, for another; of the rebuild also the refusal of an apply that is not valid,
+  * the repeat under a request id that began one, whatever the owner's indexing is by then, and the plan that the
+  * owner's indexing, turned off and on, made stale; the owner's purge.
   *
   * The in-memory leg has cases of its own (OwnerMutationsDummyTest): what that store refuses of a unit of the
   * owner's mutations as of every unit of its own; the profile switch, of which it has no model; and its hook that
@@ -372,6 +374,55 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     auth.logout(a)
     List[() => Any](() => auth.previewOwnerReindex(a),() => auth.reindexStatus(a,apply.requestId),() => auth.mutate(a,asked(Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true))))
       .foreach(read => assertEquals(refusal(read()),sessionRefused))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("an owner's rebuild that is applied without the confirmation, or with a text that is no hash, is refused invalid with the one text of every store: nothing is rebuilt and no receipt is kept, and the request's id is free for the same plan with the confirmation") { store { s =>
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a")
+    val head=ingested(s,"a")
+    val plan=auth.previewOwnerReindex(a)
+    val before=(s.queue.owners("a"),s.queueRow(head.jobId))
+    val invalid=Some(DomainError("invalid","valid rebuild selection and explicit confirmation required"))
+    val unconfirmed=asked(Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,false))
+    assertEquals((refusal(auth.mutate(a,unconfirmed)),refusal(auth.mutate(a,asked(Operation.ApplyOwnerReindex(plan.targetProfile,"no hash of a selection",true))))),(invalid,invalid))
+    assertEquals(((s.queue.owners("a"),s.queueRow(head.jobId)),s.receipts("a"),refusal(auth.receipt(a,unconfirmed.requestId)),auth.previewOwnerReindex(a)),(before,0,Some(DomainError("not-found","receipt not found")),plan))
+    val confirmed=unconfirmed.copy(operation=Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true))
+    assertEquals((auth.mutate(a,confirmed),s.receipts("a")),(Result.OwnerReindexed(OwnerReindexResult(confirmed.requestId,plan.targetProfile,1L,1L,0L,0L)),1))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a request id that began a rebuild answers that rebuild's outcome again and changes nothing, whatever the owner's indexing is by then: asked again in a unit of its own while the indexing is off it is answered as at first, and for another selection it is refused conflict; a request under an id that began none is refused forbidden then, and so is a plan") { store { s =>
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a")
+    val head=ingested(s,"a")
+    val plan=auth.previewOwnerReindex(a)
+    val request=UUID.randomUUID()
+    def rebuilt(id: UUID,selection: String): OwnerReindexOutcome = s.mutations.mutate("a")(_.reindex(id,plan.targetProfile,selection,true))
+    val outcome=rebuilt(request,plan.selectionHash)
+    assertEquals(outcome,OwnerReindexOutcome(request,plan.targetProfile,1L,1L,0L,0L))
+    s.chooseIndexing("a",false)
+    def state()=(s.queue.owners("a"),s.queueRow(head.jobId),auth.reindexStatus(a,request),s.epochs.security(),s.epochs.indexing())
+    val before=state()
+    assertEquals((before._1.allowed,before._3.total),(false,1L))
+    val off=Some(DomainError("forbidden","indexing is disabled for this account"))
+    assertEquals(rebuilt(request,plan.selectionHash),outcome)
+    assertEquals(refusal(rebuilt(request,"0"*64)),Some(DomainError("conflict","rebuild request ID bound to another selection")))
+    assertEquals((refusal(rebuilt(UUID.randomUUID(),plan.selectionHash)),refusal(auth.previewOwnerReindex(a))),(off,off))
+    assertEquals(state(),before)
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("the plan of a rebuild is bound to the owner's indexing epoch: the apply of a plan that was made before the owner's indexing was turned off and on again is refused, the refusal recorded and answered again, and the owner's target and jobs are as they were; the plan made afterwards names another selection, and is applied") { store { s =>
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a")
+    val head=ingested(s,"a")
+    val plan=auth.previewOwnerReindex(a)
+    s.chooseIndexing("a",false); s.chooseIndexing("a",true)
+    val before=(s.queue.owners("a"),s.queueRow(head.jobId))
+    val stale=asked(Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true))
+    val refused=Result.Error(Failure("conflict","owner reindex selection changed; preview again"))
+    assertEquals((auth.mutate(a,stale),auth.mutate(a,stale),auth.receipt(a,stale.requestId),s.receipts("a")),(refused,refused,refused,1))
+    assertEquals(((s.queue.owners("a"),s.queueRow(head.jobId)),refusal(auth.reindexStatus(a,stale.requestId))),(before,Some(DomainError("not-found","rebuild request not found"))))
+    val current=auth.previewOwnerReindex(a)
+    assertEquals((current.selectionHash==plan.selectionHash,current.copy(selectionHash=plan.selectionHash)),(false,plan))
+    val apply=asked(Operation.ApplyOwnerReindex(current.targetProfile,current.selectionHash,true))
+    assertEquals(auth.mutate(a,apply),Result.OwnerReindexed(OwnerReindexResult(apply.requestId,current.targetProfile,1L,1L,0L,0L)))
+    assertEquals((s.queue.owners("a").targetEpoch,s.queueRow(head.jobId).state),(before._1.targetEpoch+1,JobState.Queued))
   }}
   on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("the owner's purge makes its source unreadable, removes its job and advances the security epoch, in the unit of its receipt; a source of another owner and one that is none are refused, purge nothing and keep no receipt; the purge of a purged source is recorded and advances nothing") { store { s =>
     val auth=s.auth(s.config)
