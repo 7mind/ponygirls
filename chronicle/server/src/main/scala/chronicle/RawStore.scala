@@ -50,8 +50,9 @@ import java.util.UUID
   * '''Failures of the store.''' A failure of the store itself is a [[StorageFailure]] of its class; every call only
   * reads, so nothing has changed after any of them. A store may bound how long the unit of a call lasts
   * ([[StorageFailureClass.DeadlineExceeded]]). How much one answer holds is bounded by the size of a window and by
-  * the raw read bound, which are refusals of this port and no failures of the store. An inconsistency of what the
-  * store holds of a revision (segments that do not join, a file that ends before its size) is `internal`. */
+  * the raw read bound, which are refusals of this port and no failures of the store. A window that meets an
+  * inconsistency of what the store holds of its file (segments that do not join, a file that ends before its size)
+  * fails `internal`; of `raw` the port says nothing for such a revision: a store answers what it holds. */
 trait RawStore {
   /** The raw files of revision `revision` of the source, whole and in their order, with that revision; without a
     * revision, those of the head of the call's state. Refused, in this order: by the visibility; `invalid`, "content
