@@ -257,6 +257,13 @@ function composeCompact(
 	};
 }
 
+/** A session's model as the /pony overview reads it: its identity, and the API that tells Pi's stand-in from a model. */
+export interface SessionModel extends ModelRef {
+	api: string;
+}
+
+/** Until a model is selected, a Pi session holds a stand-in whose provider, id and API all read this (pi-agent-core's default model). */
+const UNSELECTED = "unknown";
 const MODEL_FACT = "Model";
 /** Longest model name the /pony overview shows; a longer one is cut. */
 const OVERVIEW_NAME_LIMIT = 80;
@@ -271,8 +278,8 @@ function overviewName(name: string): string {
  * The /pony overview's line for the pickers: the model and the effort in force, the two values of the border
  * indicator. A session without a model cannot answer, which is for the user to settle.
  */
-export function modelOverview(model: ModelRef | undefined, level: ThinkingLevelName): PonySummary {
-	if (model === undefined) {
+export function modelOverview(model: SessionModel | undefined, level: ThinkingLevelName): PonySummary {
+	if (model === undefined || (model.provider === UNSELECTED && model.id === UNSELECTED && model.api === UNSELECTED)) {
 		return {
 			state: { text: "no model", state: "attention" },
 			facts: [[{ label: MODEL_FACT, value: [{ text: "none selected", state: "attention" }, { text: "/pick-model selects one" }] }]],
