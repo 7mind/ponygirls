@@ -3858,3 +3858,117 @@ answers.
   of every route of the plane; the document is not in this slice's files. The client library repeats a publish
   that is answered `state-conflict` and raises `unavailable` to its caller; no sentence of the client or the CLI
   states one of the three replies.
+
+### 16.9 The second round (slice M-R1-2, 2026-12-04)
+
+By a second author, on the two reviews of `dd38e828d`: one family approved with three advisories, the other
+required five changes, of which two needed the owner (Q378, Q379; a third question that the round raised, Q383, was
+pending when this was written). It began with the merge of the integration head `66aa31bf1`, with which this
+section became 16; nothing under `manure/`, `shared/` or the build came with that merge. Seven items. Evidence:
+`round-2/` of the evidence directory, with `round-2/verification.txt` as its index.
+
+**1. A late pull after the service's end.** In `HeldContent.open` the owner of an open that succeeded told the
+content to its request before it entered the guarantee that settles the claim. An owner that was ended in between
+(`Http.end` beside a request between its open and its answer) closed the content with the claim undecided, and the
+body's first pull then won the claim and read closed content, where the class says such a body fails `unavailable`
+without a call of the content. `Main` runs `Http.end` when the server has stopped, so the service itself did not
+meet it. The guarantee now stands around the telling: every end of the owner after the telling decides the claim
+before the content is closed, and an owner that is ended before it has told nobody, so that its request is answered
+`unavailable`.
+
+The gap is one step of the owner's run loop, and no effect of a case stands in it. The first author's case reached
+for it by repetition (5,000 rounds, the answer beginning the end) and did not fail once in ten runs on the old code:
+from the telling to the cancellation the request takes seventeen steps of its run loop (counted) and, on the
+service's runtime, a wake-up on another thread before them; the owner takes one step to its guarantee. That case is
+not kept. `HeldContentSuite` has a runtime of its own for the order of two fibers' steps,
+`Stepwise`: every fiber gives way after each step, the calling thread takes all the steps, and of the fibers that
+can take one the fiber seen first takes it. The request was begun before its owner, so from the step in which the
+owner tells the content it stands still until the request has its answer and waits, in `end`, for the owner.
+`Stepwise` rests on how cats-effect 3.7.1 runs fibers (a `cancelationCheckThreshold` of 1 and an
+`autoYieldThreshold` of 2 make a fiber take one step a turn and hand itself back to the executor), so the case
+asserts first where it stands (the request has the open content; the owner's wait was not begun): a version that
+runs fibers otherwise fails the case and cannot pass it. On the main code of `dd38e828d` the case fails in ten runs
+of ten, the late body reading closed content (`ClosedChannelException`); on the new code it passes ten of ten.
+Nothing was added to production code for the case.
+
+**2. A refusal of the open** (Q379; the authorisation between the two, Q383): 16.4. Three cases of `HttpContract`
+on its three legs: an artifact made internal between a document navigation's authorisation and the open (`401
+grant-required`, no `Location`, no cookie, two units; the store of these cases remembers the grants its units put,
+and the case reads the store for them: none after the refused navigation, two after the exchange that still
+follows a refusal of the first unit); an external password rotated between the two units, at the root, at a
+navigation of the root and at the file's path (`401 password-required`, two units; after the rotation the first
+unit refuses and the unlock page answers as before); and the authorisation between the two (Q383). Run first on
+the main code of `dd38e828d`, the three fail on the three legs: `303` with a `Location` in five units; `200
+text/html`, the unlock page, twice.
+
+**3. The lost answer of a recovering finish** (Q378): 16.3. One case of `HttpContract` on its three legs, beside
+the route's case of a recovery that the store refuses: the store's outcome unknown after the commit of the
+recovery's unit is `503 unavailable` with `Retry-After: 5`, the artifact `ready`, the finish made again `200`. The
+service's case is as it was.
+
+**4. Four cases raced the store against the request's time.** `HttpContract`'s cases of an unread answer (1 s), of
+a slow reader (2 s), of the request's time during the open (0.5 s) and of a late body through a socket (0.5 s) gave
+their requests that time for everything, the route's own units of work included. On a loaded host the units do not
+end inside it: the request is answered `503` before it opens, and the case fails for the load, one of them after
+waiting twenty seconds for an open that never comes. The request's time is real time in the service (the request's
+`timeoutTo`, the owner's wait from the open, the body's `interruptAfter`), and nothing of the adapter lets a case
+complete it by an effect. So the four share one time, 5 s, seconds more than the units take, and each counts what
+it times from its own event: the unread answer and the late body from the open, which the payloads of the case
+note, where they counted from before the request; the slow reader from its first block; the request's time during
+the open holds the open, once it is seen begun, for that time and a second. The assertions keep their kind: closed
+not before the time, cut at it, `503`, closed in the end. A leg of `HttpContract` takes about 16 s longer for it.
+
+**5. The count of owners after a refused open.** The owner of a refused open tells its request the refusal and
+leaves the count after that; `HeldContentSuite`'s case asked for the count at once. It now waits for the count to
+reach zero, within the suite's bound, and says why that order is right: a refused open holds no content, and the
+end of the service waits for every owner that is still counted. The production path is unchanged.
+
+**6. A second `end` beside a first** found no owner left and returned at once, before the first had closed
+everything. Every call of `HeldContent.end` now returns when everything is closed; `Main.buildResources` makes the
+service's one call. A case on `Stepwise` holds the first end inside a content's close and has the second return
+when that close has ended.
+
+**7.** The bound of `HttpContract`'s `eventually` is a named constant, where it was a default that no caller
+overrode.
+
+**Cases.** The lane has 47 suites and 928 cases, from 914, and its list differs from the first round's by
+additions only: two of `HeldContentSuite` (the end at the step after the telling; a second end beside a first) and
+four of `HttpContract` on its three legs (the visibility change, the password rotation, the authorisation between
+the two, the lost answer at the route). No case that is on the integration branch changed. Of the slice's own
+cases, four have another request's time and count from their event (item 4), and one waits where it asked at once
+(item 5); none changed its name.
+
+**Mutations** of main sources, each failing a case and taken back (`round-2/mutations/summary.txt`): twenty-four
+on the round's main code. The first round's twenty, whose texts the round did not move, each fail every case they
+failed in the first round, and six of them cases of this round besides. Four are the round's: the claim's
+guarantee entered after the telling (the case of item 1 fails as on the old code, the late body reading closed
+content); the navigation's fallbacks following a refusal after the first unit (the visibility change, and the
+rotation at its navigation, fail on the three legs); the unlock page's mapping following one (the rotation at the
+root and the authorisation between the two fail on the three legs); a second end that returns at once (its case
+fails).
+
+**PostgreSQL: the statement trace**, as in 16.5, of the round's code at `896ee33ef` (the commits after it add
+this subsection; the trace of the final commit is in the round's verification). Against the base's two traces: 255
+cases, 11,933 units before and after; every case of the base is identical or in another order as in the base's own
+control, but "files of text types are served …" with its one transaction more (16.5; Q355, Q371) and three cases
+that differ by run: the deletion beside readers (identical to the base's second trace, not to its first) and two
+cases of `PostgresAdmissionSuite` that poll `pg_stat_activity` until a wait is seen, "runtime role is least
+privilege …" (which differs between the base's own two traces) and "real PG sweep revalidates stale idle page …"
+(one poll more than in the base's traces). Twenty cases are only in the slice. Against the first round's final
+trace: 271 cases, of which two differ, by run: the deletion beside readers and the second of those polls; the
+round's four cases of `HttpPostgresSuite` are only in the round. No unit of an existing case changed: of the
+round's changes of main code only the fallbacks' (item 2) can change which units a request takes, and only for a
+request that is refused after its first unit, which no earlier case makes.
+
+**Found, and not changed.**
+
+- **A refused open's `401` names its refusal where a refused first unit hides it.** A request for a file's path of
+  a locked artifact that its first unit refuses is answered `404` (the locked-path contract: an unknown file and a
+  locked one look alike). The same request refused by its open is `401 password-required`, as Q379 decides: it
+  tells a client whose grant was good one unit earlier that the path is a file of the artifact.
+- **`Stepwise` rests on the run loop of cats-effect 3.7.1** (item 1). A later version that runs fibers otherwise
+  fails the two cases at their first assertion, which says where the case stands; the runtime is then to be made
+  again for that version, or the cases to be held by a hook that production code does not have today.
+- **The request's time and an answer made in the same instant** (16.8) still has no case of its own.
+- **The request's time cannot be completed by a case** (item 4): `Http` takes it from the configuration alone, so
+  the four cases about it wait 5 to 6 s each in real time.
