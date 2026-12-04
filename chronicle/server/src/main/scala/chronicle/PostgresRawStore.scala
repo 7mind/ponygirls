@@ -12,8 +12,8 @@ import scala.util.Using
   *
   * How the port's guarantees are kept here. ''One state'': the snapshot, which PostgreSQL takes at the transaction's
   * first statement; every byte of an answer is read in it, so nothing is read in steps after it. ''The session'': the
-  * judgement runs first, on the account unit of the call's transaction ([[PostgresAccountUnits.joined]]), so that its
-  * statements open the snapshot the source is then read in. ''A window'': the pinned revision must resolve again to
+  * judgement runs first, on a view of the call's transaction that only reads and has no call that writes
+  * ([[PostgresAccountUnits.reading]]), so that its statements open the snapshot the source is then read in. ''A window'': the pinned revision must resolve again to
   * what the pin holds (the same layout, epoch and counts); an epoch revision's window is cut from the segments in the
   * statement and a legacy file's from the snapshot's text, and a window that comes out shorter or with a gap fails.
   * ''The size of a window'' is `policy`'s for the revision's layout (RawStream.Policy: its two sizes are costs of this
@@ -38,7 +38,7 @@ private[chronicle] final class PostgresRawStore(db: Database,archive: PostgresAr
   }
   /** The state of a call of a browser session: the session judged first, then the visibility. */
   private def authorized[A](reader: String,judged: AccountReading => Unit,id: UUID)(read: Connection => A): A = state { c =>
-    judged(accounts.joined(c))
+    judged(accounts.reading(c))
     archive.authorized(c,reader,id)
     read(c)
   }
