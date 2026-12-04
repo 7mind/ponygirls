@@ -1085,10 +1085,10 @@ in
             # or deferred) with its state, source, token estimate and schema;
             # loads and unloads tools for the session. No tool for the model.
             "${piExtensions}/ponygirls-tools-explorer"
-            # /pony and ctrl+alt+p: one pane for the extensions above: each
-            # one's state, a widget of its facts, and its panes and settings by
-            # its own commands. It lists the extensions that are loaded and
-            # offer an entry; none of them depends on it.
+            # /pony and ctrl+alt+p: one pane for the extensions that offer it
+            # an entry (most of this list, codegraph below and pi-search-hub):
+            # each one's state, a widget of its facts, and its panes and
+            # settings by its own commands. None of them depends on it.
             "${piExtensions}/ponygirls-pony"
           ] ++ lib.optional codegraphLocal "${piExtensions}/ponygirls-codegraph";
         };

@@ -84,16 +84,24 @@ overview lists what answers; neither side imports the other.
   extension's own pane. The rules for panes above apply: zeros stay quiet, no
   standing disclaimers, an empty state says how to get content.
 - **Actions**: the extension's own slash commands, each doing what its label
-  says when sent as written. `PONY_ENTER` opens the main pane, `s` the
-  settings; other panes take a lower-case letter, a digit or `?`.
-- **`summary` costs nothing**: it is called about once a second while the
-  overview is open. It is synchronous and reports what the extension holds in
-  memory, or what its status command already reads from small files. It starts
-  no process, makes no request, arms no timer and reads no log or session file.
-  The session in memory counts too: `getEntries()`, `getBranch()` and pi's
+  says when sent as written, also while the row says the extension is at work.
+  `PONY_ENTER` opens the main pane, `s` the settings beside it; other panes
+  take a lower-case letter, a digit or `?`. An extension whose only pane is its
+  settings opens them with `PONY_ENTER`. A command that only prints a notice is
+  no action: the overview covers the transcript, and the entry's facts are the
+  place for what it says.
+- **`summary` is cheap**: it is called about once a second while the overview
+  is open. It is synchronous and reports what the extension holds in memory,
+  what its status command already reads from small files, or a few keyed
+  lookups in its own store: a millisecond, not tens. It starts no process,
+  makes no request, arms no timer and reads no log or session file. The
+  session in memory counts too: `getEntries()`, `getBranch()` and pi's
   `getContextUsage()` copy tens of thousands of entries in a long session. A
   value derived from them is kept in a `SessionMemo` of `@ponygirls/pi-settings`
   and derived again only after the session changed.
+- **`summary` has no effect of its own**: what it calls may do what the
+  extension's badge or status refresh already does on its own schedule (expire
+  what is past its deadline, notice a changed settings file), and nothing else.
 - **A condition is a state, not a throw**: off, not configured and nothing yet
   are states. `summary` throws only when the extension cannot report at all;
   the overview then shows `status unavailable` with the message.
