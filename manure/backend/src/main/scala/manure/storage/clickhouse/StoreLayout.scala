@@ -16,12 +16,17 @@ private[clickhouse] object StoreLayout:
     *  - Neither table: no. No row of a store exists; an observation is empty, a view is `migration-required`, a
     *    unit that may write fails by the engine, and `migrate` makes the tables.
     *  - `incarnation` alone, which a first start leaves that failed between the two tables: no, and all as with
-    *    neither; `migrate` makes what is missing.
+    *    neither; `migrate` makes what is missing. That is the engine's own `incarnation`: the engine's question
+    *    judges the table where it stands alone, and fails with the engine's `store-layout` where it is another's.
+    *    So does every operation then, `migrate` too, which makes no `control` beside a table that the engine would
+    *    refuse once it had made it.
     *  - Both: yes.
     *  - `control` without `incarnation`: refused, by every operation, `migrate` too, which would otherwise complete
     *    the tables over rows that nothing has judged. No statement of the engine leaves a database so, and the log
     *    may hold a binding and a receipt: nothing answers that the store is empty, and nothing is made.
-    * @throws StoreRefusal `store-partly-there` for `control` without `incarnation` */
+    * @throws StoreRefusal `store-partly-there` for `control` without `incarnation`
+    * @throws ponygirls.clickhouse.ClickHouseFailure `store-layout` for an `incarnation` that stands alone and is not
+    *   the engine's */
   def readable(engine: ClickHouseEngine): IO[Boolean] = engine.laidOut.map { tables =>
     if tables.control && !tables.incarnation then throw StoreRefusal(StoreRefusal.Reason.PartlyThere)
     tables.control

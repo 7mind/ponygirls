@@ -22,7 +22,8 @@ import ponygirls.storage.{StorageFailure,StorageFailureClass}
   *    statement, which makes none; [[StoreLayout.readable]]). A database that holds the log, `control`, and not
   *    `incarnation` is a store that is partly there: it may hold a binding and a receipt that no unit can read, so
   *    `snapshot`, `read` and `exclusive` each fail `store-partly-there` ([[StoreRefusal]]), with no domain code,
-  *    and make nothing.
+  *    and make nothing. Over a table named `incarnation` that stands alone and is not the engine's the question
+  *    itself fails, with the engine's `store-layout`, and so does each of the three.
   *  - '''`snapshot` and `read`''' are a unit of the engine that only reads: one state for both, which is what
   *    `snapshot` promises and more than `read` does. A database without the log (neither table, or `incarnation`
   *    alone) is a store without a schema, `migration-required`, and no table is made. So is one whose layout

@@ -393,16 +393,18 @@ Every unit of work is one unit of the engine, whose reads are one statement at o
 statement of its own. Every operation of the two ports first asks the engine which of its two tables are there
 (`engine.laidOut`). A database without the log, `control` (neither table, or `incarnation` alone, which a first start
 leaves that failed between the two), was never laid out: it is observed empty, is `migration-required` to the
-commands' views, and gets no table from either. `migrate` makes the engine's tables and writes the layout and the
-store's number in one unit, once; a store that is laid out and has lost its number is refused and given no other.
-`initialize` runs the start's work inside the root lease, validates the root again when the work has returned, and
-always writes one row, the mark of the start: its unit takes the next slot of the log, so that a block which an
-earlier process had sent and the server had not yet taken cannot land after it, or landed first and fails the start
-`conflict-with-writer` (the design's 3.5; PostgreSQL has no such window). An exclusive unit of the commands that wrote
-is held to the head it read by the slot of its block; one that wrote nothing ends with a second read of the binding's
-row and the receipt's, and fails `conflict-with-writer` where either changed between its first read and that one. The
-Scaladoc of the two classes says what keeps each sentence of the ports and where the store cannot equal PostgreSQL.
-What an operator and the later slices go by:
+commands' views, and gets no table from either. An `incarnation` that stands alone and is not the engine's is another
+thing: the engine's question refuses it as the engine refuses a table of another layout (`store-layout`), so every
+operation fails so, before a refused `migrate` and after it, and nothing is made beside it. `migrate` makes the
+engine's tables and writes the layout and the store's number in one unit, once; a store that is laid out and has lost
+its number is refused and given no other. `initialize` runs the start's work inside the root lease, validates the root
+again when the work has returned, and always writes one row, the mark of the start: its unit takes the next slot of
+the log, so that a block which an earlier process had sent and the server had not yet taken cannot land after it, or
+landed first and fails the start `conflict-with-writer` (the design's 3.5; PostgreSQL has no such window). An
+exclusive unit of the commands that wrote is held to the head it read by the slot of its block; one that wrote nothing
+ends with a second read of the binding's row and the receipt's, and fails `conflict-with-writer` where either changed
+between its first read and that one. The Scaladoc of the two classes says what keeps each sentence of the ports and
+where the store cannot equal PostgreSQL. What an operator and the later slices go by:
 
 - **Stop every server of the store before a root command** (owner decision Q301). ClickHouse shows a service's user no
   connected client, so `plan-root-identity` and `migrate-root-identity` cannot refuse `migration-active-clients` on
