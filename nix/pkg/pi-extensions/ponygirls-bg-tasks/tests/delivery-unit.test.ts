@@ -1,6 +1,7 @@
 /** Deterministic guard-transition checks for the completion dispatcher (fake timers, sink, receipts). */
 import assert from "node:assert/strict";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { constants as bufferConstants } from "node:buffer";
+import { appendFileSync, closeSync, ftruncateSync, openSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { NoticeDispatcher, SessionFileReceipts, type CompletionMessage, type Timers } from "../src/delivery.ts";
@@ -363,6 +364,61 @@ test("a notice is answered only by a successful assistant response descending fr
   assert.deepEqual([...r.answered], ["e2"], "a sibling branch's answer does not answer e1; errors and aborts never answer");
   appendFileSync(file, line({ type: "compaction", id: "c", parentId: "r1", summary: "s" }) + reply("r4", "c", "toolUse"));
   assert.deepEqual([...receipts.scan(["e1", "e2"]).answered].sort(), ["e1", "e2"], "answers reach through intermediate entries");
+});
+
+// Regression: the unread part of the session file was decoded as one string. Session files grow past V8's string
+// limit (536,870,888 characters): with real files of 538 MB and 842 MB every scan threw "Cannot create a string
+// longer than 0x1fffffe8 characters" after reading the whole file, and a 307 MB file took 0.9 GB to scan.
+test("receipts read the session file in pieces: a line, a character and a later append may span any of them", (t) => {
+  const dir = tempDir(t, "bg-receipts-");
+  const line = (o: Record<string, unknown>) => `${JSON.stringify(o)}\n`;
+  const notice = (id: string, parentId: string | null, eventId: string) => line({ type: "custom_message", id, parentId, customType: "bg-task-completion", details: { schemaVersion: 1, sessionId: SID, events: [{ taskId: "t", eventId, state: "completed", reason: "exit", logPath: "/x/日本語/👩🏽‍💻" }] } });
+  const reply = (id: string, parentId: string, stopReason: string) => line({ type: "message", id, parentId, message: { role: "assistant", content: [{ type: "text", text: "héllo ✓ 👍" }], stopReason } });
+  const first = line({ type: "message", id: "u", parentId: null, message: { role: "user", content: "long ".repeat(300) } }) + "\n" + notice("n1", "u", "e1") + reply("r1", "n1", "stop") + notice("n2", "r1", "e2");
+  const appended = [reply("r2", "n2", "error"), "not json at all\n", notice("n3", "r2", "e3"), reply("r3", "n3", "toolUse").slice(0, -1)];
+  const ids = ["e1", "e2", "e3", "e4"];
+  const observed = (readBytes: number | undefined) => {
+    const file = join(dir, `s-${readBytes}.jsonl`);
+    writeFileSync(file, first);
+    const receipts = readBytes === undefined ? new SessionFileReceipts(file, SID) : new SessionFileReceipts(file, SID, readBytes);
+    const steps: string[][][] = [];
+    const scan = () => { const r = receipts.scan(ids); steps.push([[...r.present].sort(), [...r.answered].sort()]); };
+    scan();
+    for (const piece of appended) { appendFileSync(file, piece); scan(); }
+    appendFileSync(file, "\n"); scan();
+    return steps;
+  };
+  const whole = observed(undefined);
+  assert.deepEqual(whole.at(0), [["e1", "e2"], ["e1"]]);
+  assert.deepEqual(whole.at(-2), [["e1", "e2", "e3"], ["e1"]], "an unfinished last line is not an entry yet");
+  assert.deepEqual(whole.at(-1), [["e1", "e2", "e3"], ["e1", "e2", "e3"]], "it counts once its newline is written");
+  for (const readBytes of [1, 2, 3, 5, 7, 64, 1000]) assert.deepEqual(observed(readBytes), whole, `pieces of ${readBytes} bytes`);
+  assert.throws(() => new SessionFileReceipts(join(dir, "x"), SID, 0), /readBytes/);
+});
+
+test("receipts are found in a session file longer than the longest string", (t) => {
+  const dir = tempDir(t, "bg-receipts-");
+  const file = join(dir, "s.jsonl");
+  // A sparse file: lines of NUL bytes (no entries) up to just past the limit, then a notice and its answer.
+  const lineBytes = 1024 * 1024, lines = Math.ceil(bufferConstants.MAX_STRING_LENGTH / lineBytes) + 1;
+  const fd = openSync(file, "w");
+  try {
+    ftruncateSync(fd, lines * lineBytes);
+    for (let i = 1; i <= lines; i++) writeSync(fd, "\n", i * lineBytes - 1);
+  } finally { closeSync(fd); }
+  const entry = (o: Record<string, unknown>) => `${JSON.stringify(o)}\n`;
+  appendFileSync(file, entry({ type: "custom_message", id: "n1", parentId: null, customType: "bg-task-completion", details: { schemaVersion: 1, sessionId: SID, events: [{ taskId: "t", eventId: "e1", state: "completed", reason: "exit", logPath: "/x" }] } })
+    + entry({ type: "message", id: "r1", parentId: "n1", message: { role: "assistant", content: [], stopReason: "stop" } }));
+  const receipts = new SessionFileReceipts(file, SID).scan(["e1"]);
+  assert.deepEqual([[...receipts.present], [...receipts.answered]], [["e1"], ["e1"]]);
+});
+
+test("a scan with nothing to look up does not read the session file", (t) => {
+  const dir = tempDir(t, "bg-receipts-");
+  // A directory can be opened but not read: a read of it fails, so its absence is observable.
+  const receipts = new SessionFileReceipts(dir, SID);
+  assert.deepEqual(receipts.scan([]), { present: new Set(), answered: new Set() });
+  assert.throws(() => receipts.scan(["e1"]), /EISDIR/);
 });
 
 test("a completion that arrives while the session is busy but not running is sent once it becomes idle", async (t) => {

@@ -5,8 +5,9 @@ import {
   readJsonPreferences,
   writeJsonPreferences,
 } from "./json-preferences.ts";
+import { SessionSettingReader } from "./journal.ts";
 import {
-  sessionEnabled,
+  enabledSetting,
   sessionEnabledData,
 } from "./session-settings.ts";
 import {
@@ -102,6 +103,7 @@ export class SharedScopedToggleConfiguration {
   private readonly pi:
     Pick<ExtensionAPI, "appendEntry">;
   private readonly options: ScopedToggleOptions;
+  private readonly session: SessionSettingReader<boolean | null>;
 
   constructor(
     pi: Pick<ExtensionAPI, "appendEntry">,
@@ -109,6 +111,7 @@ export class SharedScopedToggleConfiguration {
   ) {
     this.pi = pi;
     this.options = options;
+    this.session = new SessionSettingReader(options.customType, enabledSetting);
   }
 
   private projectPath(ctx: ScopedToggleContext): string {
@@ -142,11 +145,8 @@ export class SharedScopedToggleConfiguration {
     const sessionId =
       ctx.sessionManager.getSessionId();
 
-    const enabled = sessionEnabled(
-      ctx.sessionManager.getEntries(),
-      sessionId,
-      this.options.customType,
-    );
+    // Called from poll timers and before every model request: only new journal entries are read.
+    const enabled = this.session.read(ctx.sessionManager);
 
     const session: ToggleOverrides =
       enabled === null ? {} : { enabled };

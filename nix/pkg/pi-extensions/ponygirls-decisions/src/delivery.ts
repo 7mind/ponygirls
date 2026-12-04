@@ -1,3 +1,4 @@
+import { JournalTail, type JournalSource } from "@ponygirls/pi-settings";
 import type { Decision, QuestionStatus } from "./store.ts";
 import { CONTEXT_TYPE } from "./context.ts";
 import { currentSessionFirst } from "./order.ts";
@@ -77,6 +78,42 @@ export function fullToolVersion(message: NonNullable<JournalEntry["message"]>, p
 
 export function deliveryHistory(entries: readonly JournalEntry[], project: string, sessionId: string): DeliveryHistory {
   const history: DeliveryHistory = { initialized: false, versions: new Map(), full: new Set() };
+  fold(history, entries, project, sessionId);
+  return history;
+}
+
+/**
+ * One session's delivery history, kept current from the journal's new entries: the journal is read whole once
+ * and never again. `read` returns or throws what `deliveryHistory` over the whole journal would.
+ */
+export class DeliveryLedger {
+  private readonly tail = new JournalTail();
+  private readonly project: string;
+  private readonly sessionId: string;
+  private history: DeliveryHistory = { initialized: false, versions: new Map(), full: new Set() };
+  private failure: { readonly error: unknown } | null = null;
+
+  constructor(project: string, sessionId: string) {
+    this.project = project;
+    this.sessionId = sessionId;
+  }
+
+  read(journal: JournalSource): DeliveryHistory {
+    const { restarted, entries } = this.tail.advance(journal);
+    if (restarted) {
+      this.history = { initialized: false, versions: new Map(), full: new Set() };
+      this.failure = null;
+    }
+    if (this.failure === null && entries.length > 0) {
+      // An invalid receipt stays in the journal, so the fault stays as well.
+      try { fold(this.history, entries, this.project, this.sessionId); } catch (error) { this.failure = { error }; }
+    }
+    if (this.failure !== null) throw this.failure.error;
+    return this.history;
+  }
+}
+
+function fold(history: DeliveryHistory, entries: readonly JournalEntry[], project: string, sessionId: string): void {
   const observe = (record: DecisionVersion, full: boolean): void => {
     const previous = history.versions.get(record.id);
     if (previous === undefined || previous.revision < record.revision) history.versions.set(record.id, record);
@@ -111,7 +148,6 @@ export function deliveryHistory(entries: readonly JournalEntry[], project: strin
       if (record !== null) observe(record, true);
     }
   }
-  return history;
 }
 
 function pendingFirst(a: Decision, b: Decision): number {
