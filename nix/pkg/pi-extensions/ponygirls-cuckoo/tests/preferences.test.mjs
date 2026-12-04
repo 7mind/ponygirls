@@ -35,10 +35,10 @@ for (const storage of ['memory', 'filesystem']) {
   test(`${storage}: each field resolves independently and false is an explicit override`, t => {
     const f = fixture(t, storage);
     assert.deepEqual(f.read().effective.features, DEFAULT_FEATURES);
-    assert.equal(f.read().effective.enabled, false);
+    assert.equal(f.read().effective.enabled, true);
     assert.equal(f.read().effective.enabledSource, 'default');
     f.apply('global', [{ field: 'enabled', value: true }, { field: 'feature', id: 'evidence', value: true }, { field: 'policy', value: { kind: 'window', value: 20 } }]);
-    f.apply('project', [{ field: 'feature', id: 'reader', value: true }, { field: 'feature', id: 'evidence', value: false }]);
+    f.apply('project', [{ field: 'enabled', value: false }, { field: 'feature', id: 'reader', value: true }, { field: 'feature', id: 'evidence', value: false }]);
     f.apply('session', [{ field: 'enabled', value: false }, { field: 'feature', id: 'vectors', value: true }]);
     const effective = f.read().effective;
     assert.equal(effective.enabled, false); assert.equal(effective.enabledSource, 'session');
@@ -47,13 +47,14 @@ for (const storage of ['memory', 'filesystem']) {
     assert.equal(effective.features.vectors, true); assert.equal(effective.featureSources.vectors, 'session');
     assert.deepEqual(effective.policy, { kind: 'window', value: 20 }); assert.equal(effective.policySource, 'global');
     assert.equal(throughScope(f.read(), 'global').features.evidence, true);
-    assert.equal(throughScope(f.read(), 'project').enabled, true);
+    assert.equal(throughScope(f.read(), 'project').enabled, false);
     assert.equal(throughScope(f.read(), 'session').enabled, false);
   });
 
   test(`${storage}: resets remove only selected overrides and session apply is one native entry`, t => {
     const f = fixture(t, storage);
-    f.apply('global', [{ field: 'enabled', value: true }, { field: 'feature', id: 'reader', value: true }]);
+    f.apply('global', [{ field: 'enabled', value: false }, { field: 'feature', id: 'reader', value: true }]);
+    assert.equal(f.read().effective.enabled, false);
     const before = f.manager.getEntries().length;
     f.apply('session', [{ field: 'feature', id: 'reader', value: false }, { field: 'policy', value: { kind: 'tokens', value: 7000 } }]);
     assert.equal(f.manager.getEntries().length, before + 1);
@@ -64,7 +65,7 @@ for (const storage of ['memory', 'filesystem']) {
     assert.deepEqual(f.read().effective.policy, { kind: 'tokens', value: 7000 });
     f.apply('global', [{ field: 'enabled', value: null }]);
     assert.deepEqual(f.global.read(), { features: { reader: true } });
-    assert.equal(f.read().effective.enabled, false);
+    assert.equal(f.read().effective.enabled, true);
     f.apply('project', [{ field: 'feature', id: 'reader', value: false }]);
     f.apply('project', [{ field: 'feature', id: 'reader', value: null }]);
     assert.deepEqual(f.project.read(), {});

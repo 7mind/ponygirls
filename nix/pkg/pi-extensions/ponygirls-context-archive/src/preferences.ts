@@ -24,7 +24,7 @@ export function validateOverrides(value: unknown): ArchiveOverrides {
 }
 
 export const DEFAULT_PREFERENCES: Readonly<ArchiveDefaults> = {
-  enabled: false, highWatermark: DEFAULT_POLICY.highWatermark, lowWatermark: DEFAULT_POLICY.lowWatermark,
+  enabled: true, highWatermark: DEFAULT_POLICY.highWatermark, lowWatermark: DEFAULT_POLICY.lowWatermark,
 };
 
 export function validateThresholds(value: unknown): ArchiveThresholds {
