@@ -1018,7 +1018,7 @@ state, the saved reports, the current set, the comments and their deliveries,
 and the session's standing questions from the current branch; the session's
 settings from the whole journal. Cuckoo reads them at every agent event, and a
 long session holds tens of thousands of entries, so the derived values are kept
-between events (`src/branch.ts`, `PreferenceRecords` in `src/preferences.ts`):
+between events (`src/branch.ts`, `SessionPreferenceReader` in `src/preferences.ts`):
 
 - The same leaf entry as at the previous read costs one lookup: no walk of the
   branch, no copy of the journal, no fold.
@@ -1032,12 +1032,16 @@ between events (`src/branch.ts`, `PreferenceRecords` in `src/preferences.ts`):
 - A saved record that cannot be read fails the values folded from it for as
   long as it is on the branch, with the error the fold over the whole branch
   gives.
-- The session's settings span branches, so they follow the journal through
-  `JournalTail` of `@ponygirls/pi-settings`: one copy of the journal per change
-  of the leaf, and no scan of it.
+- The session's settings span branches, so they follow the journal, not the
+  leaf, through `JournalTail` of `@ponygirls/pi-settings`: a journal that did
+  not grow costs nothing, and each appended entry costs one copy of the journal.
+  The settings are folded again only when the journal gained a preference
+  record, and are then what the fold over the whole journal gives: a record it
+  cannot read, also a custom entry without a type, keeps the settings
+  unavailable for as long as it is in the journal.
 
 What was derived belongs to the session binding and is dropped at session
-start, tree navigation and shutdown. The whole journal is still read where
+start and shutdown. The whole journal is still read where
 that happens once per action, not per event: numbering at a checkpoint and in
 `cuckoo_update`, `cuckoo_recall`, `/cuckoo history`, `/cuckoo status`, the audit
 memory and a network consent; and by the advisory critic at every turn boundary
