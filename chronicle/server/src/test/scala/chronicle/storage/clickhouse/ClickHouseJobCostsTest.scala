@@ -20,9 +20,16 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
   private val profiles: Set[String] = IndexProfileCatalog.current(config).knownProfiles
   private val reads = List("opening read", "several reads")
   private val unit = reads ++ List("block", "read-back")
-  private val candidates = "statement: candidates"
-  private val staged = "staged ch_values"
-  private val valueRead = "stage of ch_values"
+  // Three statements are the engine's own beside the storage's: its statement that holds the recorded floor of
+  // collection against the unit's head, after each statement of the storage's own and after each staged read; its one
+  // read of the server's clock for the stage of a staging call outside a unit; and its own row, the stage floor, where a
+  // unit records a stage.
+  private val floor = ClickHouseFixture.Floor
+  private val candidates = List("statement: candidates", floor)
+  private val staged = List(ClickHouseFixture.Clock, "staged ch_values")
+  private val valueRead = List("stage of ch_values", floor)
+  /** A unit that records the value staged before it. */
+  private val recording = reads ++ List("key of engine.floor", "block", "read-back")
   private def owned(storage: ClickHouseStorage, owner: String = "a", lease: Int = 300): Option[Claim] = storage.claim(profiles, ClaimScope.Owner(owner), lease)
   private def annotation(claim: Claim, window: Int): CheckpointKey = {
     val of = IndexCheckpoints.key(claim, IndexingStage.Annotation, window, 0, "synthetic-policy", Json.fromInt(window))
@@ -52,7 +59,7 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
       if (blocks > 0) assertEquals(rowsOf(fixture, slots(fixture)), rows.toLong, s"$what: the row versions of its block")
       statements += sentNow.size
     }
-    val poll = reads :+ candidates
+    val poll = reads ++ candidates
     cost("claim, a poll of all owners that finds no job", poll)(assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None))
     cost("claimInLane, a lane's poll that finds no job", poll)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1)), ClaimOutcome.Idle))
     cost("claim, a poll of one owner that finds no job", poll)(assertEquals(owned(storage), None))
@@ -68,30 +75,30 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     val window = annotation(claim, 0); val part = embedding(claim, 0, 0)
     cost("windowWork, a window no run has accepted", reads)(assertEquals(storage.windowWork(claim, window), None))
     cost("reserveAnnotation", unit, blocks = 1, rows = 1)(assertEquals(storage.reserveAnnotation(claim, window), AnnotationReservation.Reserved(1)))
-    cost("checkpoint, a window's decision accepted", staged :: unit, blocks = 1, rows = 2)(storage.checkpoint(claim, window, decision))
+    cost("checkpoint, a window's decision accepted", staged ++ recording, blocks = 1, rows = 2)(storage.checkpoint(claim, window, decision))
     cost("windowWork, an embedding part no run has accepted", reads)(assertEquals(storage.windowWork(claim, part), None))
     cost("authorizeModelDispatch, before the embedding call", reads)(storage.authorizeModelDispatch(claim))
-    cost("checkpoint, an embedding part of 16 pieces of 1,024 dimensions accepted", staged :: unit, blocks = 1, rows = 2)(storage.checkpoint(claim, part, vectors))
+    cost("checkpoint, an embedding part of 16 pieces of 1,024 dimensions accepted", staged ++ recording, blocks = 1, rows = 2)(storage.checkpoint(claim, part, vectors))
     cost("progress", unit, blocks = 1, rows = 4)(assert(storage.progress(claim, 1, 3)))
     println(s"chronicle-clickhouse cost: a window with one embedding part, continuations off: $statements statements: 3 units that only read, 4 units that write, 2 staged values")
-    assertEquals(statements, 3 * reads.size + 4 * unit.size + 2)
+    assertEquals(statements, 3 * reads.size + 2 * unit.size + 2 * (staged.size + recording.size))
     // The same window's decision through the ledger of the continuation path, in the next window.
     val next = annotation(claim, 1)
     cost("reserveAnnotation, with continuations", unit, blocks = 1, rows = 1)(assertEquals(storage.reserveAnnotation(claim, next, false), AnnotationReservation.Reserved(1)))
     cost("rejectAnnotation", unit, blocks = 1, rows = 1)(assertEquals(storage.rejectAnnotation(claim, next, 1, "annotation-partition-incomplete", false), 1))
     assertEquals(storage.reserveAnnotation(claim, next, false), AnnotationReservation.Reserved(2))
-    cost("acceptAnnotation, a window's decision accepted", staged :: unit, blocks = 1, rows = 3)(storage.acceptAnnotation(claim, next, 2, 0, decision))
-    cost("checkpoint, a run's accepted work read", reads :+ valueRead)(assertEquals(storage.checkpoint(claim, next), Some(decision)))
-    cost("windowWork, the run's own work", reads :+ valueRead)(assertEquals(storage.windowWork(claim, part), Some(WindowWork.Accepted(vectors))))
+    cost("acceptAnnotation, a window's decision accepted", staged ++ recording, blocks = 1, rows = 3)(storage.acceptAnnotation(claim, next, 2, 0, decision))
+    cost("checkpoint, a run's accepted work read", reads ++ valueRead)(assertEquals(storage.checkpoint(claim, next), Some(decision)))
+    cost("windowWork, the run's own work", reads ++ valueRead)(assertEquals(storage.windowWork(claim, part), Some(WindowWork.Accepted(vectors))))
     // A window's kept parts: the first of a job also marks the job, which is written with them.
     val third = annotation(claim, 2)
     assertEquals(storage.reserveAnnotation(claim, third, false), AnnotationReservation.Reserved(1))
     val kept = AnnotationPartial(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), ProblemPassages.Point(1, 0), false, "synthetic goal", Nil))), 4, 2, 1, Vector(2), UUID.randomUUID())
-    cost("continueAnnotation, the first kept parts of a job", staged :: unit, blocks = 1, rows = 6)(assertEquals(storage.continueAnnotation(claim, third, 1, kept), 1))
-    cost("loadPartial, a partial found", reads :+ valueRead)(assert(storage.loadPartial(claim, third).isInstanceOf[PartialLoad.Found]))
+    cost("continueAnnotation, the first kept parts of a job", staged ++ recording, blocks = 1, rows = 6)(assertEquals(storage.continueAnnotation(claim, third, 1, kept), 1))
+    cost("loadPartial, a partial found", reads ++ valueRead)(assert(storage.loadPartial(claim, third).isInstanceOf[PartialLoad.Found]))
     cost("discardPartial", unit, blocks = 1, rows = 1)(storage.discardPartial(claim, third))
     storage.checkpoint(claim, embedding(claim, 0, 1), vectors)
-    cost("discardCheckpoints, a window's two embedding parts", reads ++ List(valueRead, valueRead) ++ unit, blocks = 1, rows = 4)(assertEquals(storage.discardCheckpoints(claim, IndexingStage.Embedding, 0), 2))
+    cost("discardCheckpoints, a window's two embedding parts", reads ++ valueRead ++ valueRead ++ unit, blocks = 1, rows = 4)(assertEquals(storage.discardCheckpoints(claim, IndexingStage.Embedding, 0), 2))
     // The records of a failure, each on a claim of its own.
     cost("holdTransient", unit, blocks = 1, rows = 4)(assert(storage.holdTransient(claim, Some(IndexingStage.Annotation), Deadline.now + 30.seconds).isInstanceOf[TransientOutcome.Held]))
     view.advance(Jobs.transientBackoff.delay(1))
@@ -112,10 +119,10 @@ final class ClickHouseJobCostsTest extends munit.FunSuite with ClickHouseContent
     assertEquals((claim.jobId, jobOf(storage, receipt.jobId).error, view.chainMarkers(receipt.jobId)), (head.jobId, Some(Jobs.supersededRevision), Nil))
     // The head's run takes the first run's accepted decision of window 1 by reference: a read, and a unit that decides again.
     val reused = annotation(claim, 1)
-    cost("windowWork, another run's work taken by reference", reads ++ List("key of ch.ckpt", valueRead) ++ reads ++ List("key of ch.ckpt", "block", "read-back"), blocks = 1, rows = 1) {
+    cost("windowWork, another run's work taken by reference", reads ++ List("key of ch.ckpt") ++ valueRead ++ reads ++ List("key of ch.ckpt", "block", "read-back"), blocks = 1, rows = 1) {
       assertEquals(storage.windowWork(claim, reused), Some(WindowWork.Reused(decision)))
     }
-    cost("windowWork, a reference of the run", reads ++ List("key of ch.ckpt", valueRead))(assertEquals(storage.windowWork(claim, reused), Some(WindowWork.Accepted(decision))))
+    cost("windowWork, a reference of the run", reads ++ List("key of ch.ckpt") ++ valueRead)(assertEquals(storage.windowWork(claim, reused), Some(WindowWork.Accepted(decision))))
   }}
 
   test("how long the units of a claimed job take, one after another and from several workers at once: the medians of a renewal, a progress report, a reservation, an accepted annotation, an accepted embedding part and a claim that takes a job, and how many renewals a second one queue carries") { ClickHouseFixture { fixture =>

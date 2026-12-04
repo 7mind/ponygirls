@@ -84,6 +84,25 @@ final class WireSuite extends munit.FunSuite {
     assertEquals((server.connections.get, server.calls.size, server.incomplete.get), (2, 2, 1))
   }
 
+  test("a request with a bound of its own for its answer is held to that bound and not to the wire's: a body within it is read whole though it is beyond the wire's bound, a longer one is told with the status and the headers it came with and without its body, and a request without one fails beyond the wire's bound") {
+    val long = "x" * 4000
+    val server = new FakeServer((index, _) => if (index == 3) FakeServer.Reply.Status(500, Some("60"), Some("asked"), long) else FakeServer.Reply.Status(200, None, Some("asked"), long))
+    // The wire's own bound is 1 024 bytes.
+    val http = wire(server)
+    def told(answer: WireAnswer): (Int, Option[String], Option[String], Int, Boolean) = (answer.status, answer.exceptionCode, answer.queryId, answer.body.length, answer.beyond)
+    val within = told(http.send(request(5.seconds).copy(most = Some(4000))))
+    val beyond = told(http.send(request(5.seconds).copy(most = Some(3999))))
+    val refused = told(http.send(request(5.seconds).copy(most = Some(100))))
+    val unbounded = lost(http.send(request(5.seconds)))
+    val small = told(http.send(request(5.seconds).copy(most = Some(1))))
+    http.close()
+    server.close()
+    // A refusal is told with its text whatever the request's bound for its rows: the text says what was refused.
+    assertEquals((within, beyond, refused), ((200, None, Some("asked"), 4000, false), (200, None, Some("asked"), 0, true), (500, Some("60"), Some("asked"), 4000, false)))
+    assertEquals((unbounded, small), (Some(WireLost.Reason.Connection), (200, None, Some("asked"), 0, true)))
+    assertEquals(server.calls.size, 5, "each request was sent once")
+  }
+
   test("the wait for an answer ends at the request's deadline and not before") {
     val server = new FakeServer((_, _) => FakeServer.Reply.Silence)
     val http = wire(server)
@@ -151,5 +170,25 @@ final class WireSuite extends munit.FunSuite {
     assert(invalid("ftp://127.0.0.1", "service"))
     assert(invalid("http://127.0.0.1:8123", "a.b"))
     assert(invalid("http://127.0.0.1:8123", "a'b"))
+  }
+
+  test("the wire's bound for an answer is not on a refusal: the server's status and its exception code are told whatever the length of its text, of which 4 096 bytes are kept; rows beyond the bound still fail the exchange") {
+    val long = "x" * 5000
+    val server = new FakeServer((index, _) => index match {
+      case 1 => FakeServer.Reply.Status(500, Some("395"), Some("asked"), long)
+      // An error that the server reports under status 200, as it does when progress travels in the headers.
+      case 2 => FakeServer.Reply.Status(200, Some("469"), Some("asked"), long)
+      case _ => FakeServer.Reply.Status(200, None, Some("asked"), long)
+    })
+    // The wire's own bound is 1 024 bytes.
+    val http = wire(server)
+    def told(answer: WireAnswer): (Int, Option[String], Option[String], Int, Boolean) = (answer.status, answer.exceptionCode, answer.queryId, answer.body.length, answer.beyond)
+    val refused = told(http.send(request(5.seconds)))
+    val reported = told(http.send(request(5.seconds)))
+    val rows = lost(http.send(request(5.seconds)))
+    http.close()
+    server.close()
+    assertEquals((refused, reported), ((500, Some("395"), Some("asked"), HttpWire.RefusalBytes, false), (200, Some("469"), Some("asked"), HttpWire.RefusalBytes, false)))
+    assertEquals(rows, Some(WireLost.Reason.Connection))
   }
 }

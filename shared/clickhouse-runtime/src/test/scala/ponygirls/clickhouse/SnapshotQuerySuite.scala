@@ -145,9 +145,43 @@ final class SnapshotQuerySuite extends ServerSuite {
       SnapshotQuery("SELECT count() FROM snapshot_x", List(SnapshotTable("snapshot_x", "job", "")), Nil), SnapshotQuery("SELECT count() FROM jobs", List(SnapshotTable("jobs", "commit", "")), Nil),
       SnapshotQuery("SELECT count() FROM jobs WHERE n1 = {snapshot_head:UInt64}", jobs, List("snapshot_head" -> Parameter.Whole(1))),
       SnapshotQuery("SELECT count() FROM jobs WHERE n1 = {a:Int64}", jobs, List("a" -> Parameter.Whole(1), "a" -> Parameter.Whole(2))),
-      SnapshotQuery("WITH 1 AS one SELECT count() FROM jobs", jobs, Nil), SnapshotQuery("selection FROM jobs", jobs, Nil), SnapshotQuery("SELECT 'lone \ud83d' FROM jobs", jobs, Nil))
+      SnapshotQuery("WITH 1 AS one SELECT count() FROM jobs", jobs, Nil), SnapshotQuery("selection FROM jobs", jobs, Nil), SnapshotQuery("SELECT 'lone \ud83d' FROM jobs", jobs, Nil),
+      // The parameters under which the engine's own checks take their messages, taken by a substitution.
+      SnapshotQuery("SELECT throwIf(count() = 0, {snapshot_expired:String}) FROM jobs", jobs, Nil), SnapshotQuery("SELECT throwIf(count() = 0, {\n snapshot_collected : String }) FROM jobs", jobs, Nil))
       .foreach(query => intercept[IllegalArgumentException](query.validate()))
     SnapshotQuery("  select count() FROM jobs", jobs, List("least" -> Parameter.Whole(1))).validate()
+    // Those names where they are a text of the statement's own, and no parameter: a literal, an alias, the spelling of a substitution in a literal.
+    List("SELECT 'snapshot_expired' FROM jobs", "SELECT count() AS snapshot_collected FROM jobs", "SELECT '{snapshot_expired:String}' FROM jobs").foreach(SnapshotQuery(_, jobs, Nil).validate())
+  }
+
+  // What a parameter is in a statement: a substitution as the server's lexer reads one, and not its name. Each text
+  // here was sent to 26.10.4.207 with the parameter set (probes p03 and p04 of X9-2's repair round, which have the
+  // answers): the first list took the parameter's value, the second answered a text of the statement's own, the
+  // third the server refused as no statement.
+  test("a statement's text takes a parameter by a substitution, in every spelling of one that the server reads and nowhere else: not in a literal, a quoted identifier, a comment or a heredoc, as the server ends each; and not by the name alone") {
+    val S = "{snapshot_expired:String}"
+    def takes(text: String): Boolean = Substitutions.takes(text, Set("snapshot_expired", "snapshot_collected"))
+    val taken = List(s"SELECT $S AS v", "SELECT {\u00a0snapshot_expired\u00a0:\u00a0String} AS v", "SELECT {\u2003snapshot_expired:String} AS v", "SELECT {\u200bsnapshot_expired:String} AS v",
+      "SELECT {\ufeffsnapshot_expired:String} AS v", "SELECT {\f\u000bsnapshot_expired:String} AS v", "SELECT {/* c */snapshot_expired/* d */:String} AS v", "SELECT {/* /* n */ */snapshot_expired:String} AS v",
+      "SELECT {/* } */snapshot_expired:String} AS v", "SELECT {-- c\nsnapshot_expired -- d\n:String} AS v", "SELECT {// c\nsnapshot_expired:String} AS v", "SELECT {# c\nsnapshot_expired:String} AS v",
+      "SELECT {#! c\nsnapshot_expired:String} AS v", "SELECT 1 AS {snapshot_expired:Identifier}", "SELECT {\n snapshot_expired\n:\nString\n} AS v", "SELECT {snapshot_collected:String} AS v",
+      // After what ends where the server ends it.
+      s"SELECT 'a\\\\', $S AS v", s"SELECT 'a''', $S AS v", s"SELECT '-- /* ' AS w, $S AS v", s"SELECT 1 AS \"a' b\", $S AS v, 'c' AS w", s"SELECT \u2018 ' \u2019 AS w, $S AS v, \u2018 ' \u2019 AS x",
+      s"SELECT 1 AS \u201c ' \u201d, $S AS v, 2 AS \u201c '' \u201d", s"SELECT 1 AS w --$S\n, $S AS v", s"SELECT 1 AS w -- '\n, $S AS v -- '\n", s"SELECT 1 AS w // '\n, $S AS v // '\n",
+      s"SELECT 1 AS w # '\n, $S AS v # '\n", s"SELECT 1 AS w #! '\n, $S AS v #! '\n", s"SELECT 1 AS w /* ' */, $S AS v /* ' */", s"SELECT 1 AS w /* /* */ */, $S AS v", s"SELECT 1 AS w -- /*\n, $S AS v -- */\n",
+      s"SELECT $$x$$ ' $$x$$ AS w, $S AS v, $$x$$ ' $$x$$ AS y", s"SELECT $$x$$ AS w, $S AS v", s"SELECT 1 AS a$$x$$, $S AS v, 2 AS b$$x$$", s"SELECT map('a', 1) AS w, $S AS v", s"SELECT '$S' AS w, $S AS v")
+    val own = List("SELECT 'snapshot_expired' AS v", "SELECT count() AS snapshot_expired", "SELECT 1 AS v -- snapshot_collected", s"SELECT '$S' AS v", s"SELECT 'it''s \\' $S' AS v",
+      s"SELECT 'a\\' $S' AS v", s"SELECT 'a'' $S' AS v", s"SELECT 1 AS \"$S\"", s"SELECT 1 AS `$S`", s"SELECT 1 AS \"a\\\" $S\"", s"SELECT 1 AS \"a\"\" $S\"", s"SELECT 1 AS `a\\` $S`", s"SELECT 1 AS `a`` $S`",
+      s"SELECT \u2018 ' $S \u2019 AS v", s"SELECT 1 AS \u201c ' $S \u201d", s"SELECT 1 AS v /* $S */", s"SELECT 1 AS v -- $S\n", s"SELECT 1 AS w /* /* */ $S */, 2 AS v", s"SELECT 1 AS w -- c\r, $S AS v",
+      s"SELECT $$x$$$S$$x$$ AS v", s"SELECT $$$$$S$$$$ AS v",
+      // A brace and the name without the colon are no substitution: the server refuses the statement, which is the adapter's to send.
+      "SELECT {snapshot_expired} AS v", "SELECT {#c\nsnapshot_expired:String} AS v", s"SELECT 1 AS w, $$'$S'$$ AS v")
+    // No statement for the server, and spelled: not sent by the engine either.
+    val refused = List(s"SELECT $S AS v, 'x", s"SELECT $S AS v /* x", s"SELECT 1 AS w #'\n, $S AS v", s"SELECT $$a b$$ $S $$a b$$ AS v", "SELECT {snapshot_expired: 1} AS v", s"SELECT 'x AS w, '$S' AS v, 'y")
+    assertEquals((taken.filterNot(takes), own.filter(takes), refused.filterNot(takes)), (Nil, Nil, Nil))
+    // Each name by itself, and a name that only begins or ends with one.
+    assertEquals((Substitutions.takes(s"SELECT $S", Set("snapshot_collected")), Substitutions.takes("SELECT {snapshot_expired_at:String}, {my_snapshot_expired:String}, {snapshot_expired$:String}", Set("snapshot_expired")),
+      Substitutions.takes(s"SELECT $S", Set.empty)), (false, false, false))
   }
 
   test("a snapshot statement on the wire: its tables as common table expressions, the engine's parameters beside its own, the unit's rows as external tables, read-only") {
@@ -160,12 +194,12 @@ final class SnapshotQuerySuite extends ServerSuite {
         s"FROM (SELECT key, argMax((body, s1, s2, n1, n2, t1, a1, a2, deleted), seq) AS newest FROM ($versions) GROUP BY key) WHERE newest.9 = 0)"
     def committed(index: Int): String = "SELECT seq, key, deleted, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1) AS t1, a1, a2 FROM control " +
       s"WHERE kind = {snapshot_kind_$index:String} AND startsWith(key, {snapshot_prefix_$index:String}) AND seq <= {snapshot_head:UInt64} " +
-      "AND (SELECT throwIf(now64(3) > fromUnixTimestamp64Milli({snapshot_deadline:Int64}), 'snapshot-expired')) = 0"
+      "AND (SELECT throwIf(now64(3) > fromUnixTimestamp64Milli({snapshot_deadline:Int64}), {snapshot_expired:String})) = 0"
     assertEquals(statement.text, "WITH mine AS " + state(0, committed(0) + " UNION ALL SELECT seq, key, deleted, body, s1, s2, n1, n2, t1, a1, a2 FROM snapshot_own_0 WHERE startsWith(key, {snapshot_prefix_0:String})") +
       ", sources AS " + state(1, committed(1)) + " SELECT count() AS c FROM mine, sources WHERE n1 > {least:Int64} FORMAT JSONEachRow")
     assertEquals(statement.parameters, List("least" -> Parameter.Whole(3), "snapshot_kind_0" -> Parameter.Text("job"), "snapshot_prefix_0" -> Parameter.Text("t/"),
       "snapshot_kind_1" -> Parameter.Text("source"), "snapshot_prefix_1" -> Parameter.Text(""), "snapshot_head" -> Parameter.Whole(7), "snapshot_deadline" -> Parameter.Whole(61000)))
-    assertEquals(statement.settings, List("readonly" -> "2", "input_format_json_max_object_size" -> "536870912"))
+    assertEquals(statement.settings, List("readonly" -> "2", "apply_mutations_on_fly" -> "0", "input_format_json_max_object_size" -> "536870912"))
     val Payload.Tables(List(external)) = statement.payload: @unchecked
     assertEquals((external.name, external.structure, new String(external.lines, java.nio.charset.StandardCharsets.UTF_8).linesIterator.size), ("snapshot_own_0", Rows.OverlayStructure, 2))
   }
@@ -186,7 +220,8 @@ final class SnapshotQuerySuite extends ServerSuite {
         }
         own <- engine.write { unit => unit.put(job("u/7", "queued", 8, 10, "x")); unit.delete("job", "t/2"); unit.put(job("w/8", "queued", 2, 10, "x")); list(unit, several) }
       } yield {
-        assertEquals(read, (Vector("t/1" -> 1L, "t/2" -> 3L, "t/4" -> 7L, "u/5" -> 4L), 1, Vector("t/1" -> 1L, "t/2" -> 3L, "t/4" -> 7L, "u/5" -> 4L), Vector("t/1", "t/2", "t/4", "u/5", "v/6")))
+        // One statement, and the floor's after it, as after every statement of an adapter.
+        assertEquals(read, (Vector("t/1" -> 1L, "t/2" -> 3L, "t/4" -> 7L, "u/5" -> 4L), 2, Vector("t/1" -> 1L, "t/2" -> 3L, "t/4" -> 7L, "u/5" -> 4L), Vector("t/1", "t/2", "t/4", "u/5", "v/6")))
         assertEquals(own, Vector("t/1" -> 1L, "t/4" -> 7L, "u/5" -> 4L, "u/7" -> 8L))
         assertEquals(several, SnapshotTable("jobs", "job", "t/", List("u/", "t/2", "none/")))
         intercept[IllegalArgumentException](SnapshotTable.under("jobs", "job", Nil))

@@ -83,6 +83,10 @@ object ClickHouseFixture {
   /** The suites' configuration, for a storage whose case gives none. */
   lazy val config: Config = Fixtures.config()
 
+  /** The engine's statement that follows each statement of the storage's own and each staged read. */
+  val Floor = "floor"
+  /** The engine's read of the server's clock for the stages of a staging call outside a unit, one for the call. */
+  val Clock = "clock"
   /** What a statement of the engine is, by its text and its parameters: the names the cases of a unit's cost use. */
   /** The text of a statement as it was sent. */
   def text(request: WireRequest): String = request.query.toMap.getOrElse("query", new String(request.body, UTF_8))
@@ -95,6 +99,10 @@ object ClickHouseFixture {
     else if (text.startsWith("SELECT ifNull((SELECT seq FROM control")) "opening read"
     else if (text == "INSERT INTO control FORMAT JSONEachRow") "block"
     else if (text.startsWith("SELECT groupArray(commit_id)")) "read-back"
+    // The engine's statement after a staged read and after a statement of the storage's own: the recorded floor
+    // of collection against the unit's head. And the server's clock, read once for the stages of a staging call outside a unit.
+    else if (text.startsWith("SELECT (SELECT throwIf(max(n1) > {head:UInt64}, {snapshot_collected:String})")) Floor
+    else if (text.startsWith("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp")) Clock
     else if (text.startsWith("SELECT arrayMap(link -> link.1, links) AS slots")) "chain page"
     else if (parameters.contains("param_kind") && parameters.contains("param_key")) s"key of ${parameters("param_kind")}"
     else if (parameters.contains("param_kind") && parameters.contains("param_limit")) s"range of ${parameters("param_kind")}"

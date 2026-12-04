@@ -902,8 +902,75 @@ final class EngineSuite extends ServerSuite {
         // The server takes a request of 1 000 fields: the statement's parameters are a kind and a key for each key, four
         // for each range, and the bound, the head and the deadline; the rest is what the engine sends with every statement.
         val fields = requests.head.query
-        assertEquals(fields.count(_._1.startsWith("param_")), 256 + 256 + 4 * 64 + 3)
+        // Its kinds, its keys, its ranges, three of the snapshot and the bound, and the messages of the engine's two checks.
+        assertEquals(fields.count(_._1.startsWith("param_")), 256 + 256 + 4 * 64 + 3 + 2)
         assert(fields.size <= 1000, s"the largest call travels in ${fields.size} fields, more than the server takes")
+      }
+    })
+  }
+
+  // The independent review's finding 8. The head moves by two slots before every reading of it by a writer whose page
+  // is one header: its own wire makes the other writer commit, so nothing is left to time.
+  store.test("closing an engine returns while a unit's opening follows a head that keeps advancing: the unit, whose work has not run, is answered runtime-closed") { db =>
+    val paged = Engines.Units.copy(chainPage = 1)
+    val advancing = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val ran = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val readings = new CountDownLatch(4)
+    run(Engines.engine(db, Engines.Units).use { other =>
+      val inner = db.wire()
+      val wire: Wire = request => {
+        if (advancing.get && Sent.of(request) == Sent.Open) {
+          (1 to 2).foreach(_ => run(other.write(_.put(row("item", "a", "of the other writer")))))
+          readings.countDown()
+        }
+        inner.send(request)
+      }
+      for {
+        _ <- other.write(_.put(row("item", "a", "base")))
+        allocated <- Engines.over(db, paged, wire, Pace.system).allocated
+        (engine, close) = allocated
+        _ <- IO(advancing.set(true))
+        unit <- engine.write { unit => ran.set(true); unit.put(row("item", "b", "of a unit whose opening does not end")) }.attempt.start
+        // The opening has read the head four times and follows it still.
+        _ <- IO.blocking(await(readings))
+        closing <- close.start
+        closed <- IO.race(closing.joinWithNever, IO.sleep(10.seconds))
+        // Whatever became of the close: the head stands still from here on, and everything ends.
+        _ <- IO(advancing.set(false))
+        answer <- unit.joinWithNever
+        _ <- closing.joinWithNever
+      } yield {
+        assertEquals(closed, Left(()), "10 s after it was asked, the engine's close had not returned: the unit's opening followed the head")
+        assertEquals((answer.left.map { case failure: ponygirls.runtime.RuntimeFailure => failure.code; case other => throw other }, ran.get), (Left("runtime-closed"), false))
+      }
+    })
+  }
+
+  // Real time: the unit's duration, given short through the engine's configuration (and the table's bound with it).
+  store.test("a unit that outlived its duration reads neither the store nor its own writes: both reads fail unit-too-long, and nothing of the unit is written") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    def passed(instant: Long): Unit = while (db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS now").head.whole("now") <= instant) Thread.sleep(20)
+    val seen = new CopyOnWriteArrayList[Either[String, String]]
+    /** A unit that writes a row, outlives its duration and then reads: what the read said is kept beside the unit's answer. */
+    def late(read: WriteView => Option[Row])(unit: WriteView): Unit = {
+      unit.put(row("item", "own", "the unit's own row"))
+      val started = System.nanoTime()
+      passed(unit.stamp + short.duration.toMillis)
+      // The engine's own clock has passed the unit's duration too.
+      while (System.nanoTime() - started < short.duration.toNanos) Thread.sleep(20)
+      seen.add(scala.util.Try(read(unit)).toEither.map(_.fold("no row")(_.body)).left.map(error => Engines.storeCode(error).getOrElse(throw error)))
+      ()
+    }
+    run(Engines.engine(db, short).use { engine =>
+      for {
+        _ <- engine.write(_.put(row("item", "kept", "base")))
+        own <- Engines.code(engine.write(late(_.get("item", "own"))))
+        several <- Engines.code(engine.write(late(_.getAll(List("item" -> "own"), Nil).rows.head)))
+        stored <- Engines.code(engine.write(late(_.get("item", "kept"))))
+        after <- engine.read(unit => (unit.head, unit.get("item", "own")))
+      } yield {
+        assertEquals(seen.asScala.toList, List.fill(3)(Left("unit-too-long")), "the unit's own row was read after the unit's deadline, where a read of the store is refused")
+        assertEquals((List(own, several, stored), after), (List.fill(3)(Left("unit-too-long")), (1L, None)))
       }
     })
   }
