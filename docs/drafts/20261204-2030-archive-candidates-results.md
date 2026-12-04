@@ -126,9 +126,14 @@ deferred), then a behaviour pilot like the earlier ones.
   shipped planner.
 - All 9,027 archive batches found in the corpus consist of targets that the shipped planner offers at the state
   before the batch: 0 of 60,578 targets missing. The states are therefore reconstructed as the extension saw them.
-- The aggregates were recomputed from the per-file outputs by a separate script and are equal. For the smallest
-  session the final state (branch, projection, protected suffix, content by category, calls by tool, `edit`
-  strings) was rebuilt in a second language from the session file and is equal.
+- A second implementation in another language, sharing no code with the instrument (`check.py`), recomputes the
+  aggregates from the per-file outputs: equal. It also rebuilds the last state of each of the 28 sessions without
+  compaction from the session file: what the shipped policy could still release and the gain of all seven
+  variants are equal in 28 of 28. With a class rule or the token floor of the protected suffix altered in it, the
+  agreement breaks (4 of 4 alterations); rules that never bind in these 28 sessions (the six-turn count, edits by
+  another party) are covered by the scripted cases only.
+- For the smallest session the content by category, the calls by tool and the `edit` strings were also rebuilt
+  from the file and are equal (a one-off script, not kept).
 - No state was refused by the shipped planner.
 
 Three runs. The first (instrument `bfd15da3e`, live files) decides the three classes. The second (amended
@@ -159,6 +164,9 @@ A=nix/pkg/pi-extensions/ponygirls-context-archive/src/archive.ts
 node scripts/experiments/archive-candidates/census.mjs selftest $A
 node scripts/experiments/archive-candidates/census.mjs run $A SESSION.jsonl OUT/NAME.json ~/.pi/agent/models-store.json nix/pkg/pi-coding-agent/model-data/*.json
 node scripts/experiments/archive-candidates/census.mjs report OUT
+python3 scripts/experiments/archive-candidates/check.py aggregate OUT
+python3 scripts/experiments/archive-candidates/check.py state SESSION.jsonl OUT/NAME.json    # sessions without compaction
+python3 scripts/experiments/archive-candidates/check.py compare OUT_OF_ONE_RUN OUT_OF_ANOTHER
 ```
 
 `run` reads one session file and writes numbers, entry ids, tool and model names; no message text. The largest
