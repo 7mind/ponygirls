@@ -48,13 +48,20 @@ export class PanelLayout extends VStack {
       },
       invalidate() {},
     });
-    this.bodyScroll = new PanelScrollView(section("body"), () => { this.allocated = true; });
+    this.bodyScroll = new PanelScrollView(section("body"), () => { this.allocated = true; this.viewportChanged(); });
     this.addChild(section("header"), { shrink: 0 });
     this.addChild(this.bodyScroll, { grow: 1, shrink: 1, minSize: 0 });
     this.addChild(section("footer"), { shrink: 0 });
   }
 
   get hasAllocatedHeight(): boolean { return this.allocated; }
+
+  /**
+   * Pi's layout gave the body another height than the one the current frame was drawn for (the first
+   * allocation, a resize). The frame that the layout asks for next is drawn from this frame's output, so a pane
+   * whose content depends on its height asks its TUI for a frame here.
+   */
+  protected viewportChanged(): void {}
 
   /** Intrinsic sizing uses natural height; callbacks must not clamp navigation to that preview. */
   get isMeasuring(): boolean { return this.measuring; }

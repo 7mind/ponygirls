@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { fork } from 'node:child_process';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream, getCurrentTools } from '@earendil-works/pi-ai';
-import { resolveProject } from '../../ponygirls-decisions/src/project.ts';
+import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { digest } from '../src/evidence.ts';
 import { JournalStore } from '../src/store.ts';
 

@@ -2,7 +2,7 @@ import { dirname, join } from 'node:path';
 import { existsSync, realpathSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { resolveProject } from '../../ponygirls-decisions/src/project.ts';
+import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { digest, evidenceFromEntry } from './evidence.ts';
 import { HISTORY_CHANNEL, type HistoryFeed } from './feed.ts';
 import { MAX_PENDING_EVENTS, type Evidence, type SourceCursor } from './model.ts';
