@@ -16,8 +16,8 @@ if (address === null || typeof address === 'string') throw new Error('No fixture
 const origin = `http://127.0.0.1:${address.port}`, PAGE = 'tests-browser/goal50.html';
 const browser = await chromium.launch({ headless: true }), errors = [];
 const DESKTOP = { width: 1440, height: 900 }, WIDE = { width: 1280, height: 900 }, LAPTOP = { width: 1024, height: 700 }, PHONE = { width: 390, height: 844 };
-// Application constants the cases depend on (Archive.tsx, ExpressionInput.tsx) and the shared token heights (tokens.css).
-const PAGE_SIZE = 50, DEBOUNCE_MS = 350, REFRESH_MS = 20_000, HINT_DEBOUNCE_MS = 180, MASTHEAD_H = 48, VIEWBAR_H = 56;
+// Application constants the cases depend on (Archive.tsx, archive-refresh.ts, ExpressionInput.tsx) and the shared token heights (tokens.css).
+const PAGE_SIZE = 50, DEBOUNCE_MS = 350, REFRESH_MS = 20_000, REFRESH_READ_MULTIPLE = 9, HINT_DEBOUNCE_MS = 180, MASTHEAD_H = 48, VIEWBAR_H = 56;
 const SCROLL_TOLERANCE = 2, MAX_APPENDS = 20, QUIESCE_TASKS = 20;
 
 async function sceneAt(viewport, scheme, configure) {
@@ -212,6 +212,23 @@ try {
     fixture.archiveExcluded.add(removed); reads = archiveQueries(fixture).length; await advanceClock(page, REFRESH_MS);
     await table(page).locator(`tr[data-row-id="${removed}"]`).waitFor({ state: 'detached' });
     assert.equal(await node.evaluate(element => element.isConnected), true); assert.ok(archiveQueries(fixture).length > reads);
+    await context.close();
+  });
+
+  await run('the periodic refresh follows a slow read after nine times its duration, counted from its end, and a fast read after the refresh interval', async () => {
+    const { context, page, fixture } = await scene(fixture => { fixture.archiveRowCount = 3; });
+    const SLOW_READ_MS = 3_000, busy = main(page).locator('table[data-list="archive"][aria-busy="true"]');
+    // The page is settled and its clock paused: the next periodic read is sent when `wait` has passed, and not before.
+    async function periodicReadAfter(wait, message) {
+      const reads = archiveQueries(fixture).length;
+      await advanceClock(page, wait - 1); await quiesce(page); assert.equal(archiveQueries(fixture).length, reads, `${message}: a periodic read came before its time`);
+      await advanceClock(page, 1); await fixture.waitUntil(() => archiveQueries(fixture).length === reads + 1, `${message}: the periodic read did not come at its time`);
+    }
+    await quiesce(page); fixture.holdArchive = true; await periodicReadAfter(REFRESH_MS, 'after the first read, which took no page time');
+    await busy.waitFor(); await quiesce(page); await advanceClock(page, SLOW_READ_MS);
+    fixture.holdArchive = false; fixture.releaseArchive(); await idle(page); await quiesce(page);
+    await periodicReadAfter(REFRESH_READ_MULTIPLE * SLOW_READ_MS, `after a read of ${SLOW_READ_MS} ms`); await idle(page); await quiesce(page);
+    await periodicReadAfter(REFRESH_MS, 'after a read that took no page time again'); await idle(page);
     await context.close();
   });
 
