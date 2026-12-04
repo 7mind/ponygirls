@@ -134,8 +134,8 @@ function controllerFixture(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const preferences = new PreferenceStore(join(dir, 'historian.json'));
   preferences.write({ enabled: true, model, approvedModel: model, focus: DEFAULT_FOCUS });
-  const entries = [];
-  const ctx = { cwd: dir, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getEntries: () => entries },
+  const entries = [], header = {};
+  const ctx = { cwd: dir, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getHeader: () => header, getEntryCount: () => entries.length, getEntries: () => entries },
     modelRegistry: { find: () => undefined }, ui: { notify() {} } };
   const pi = { events: { emit() {} }, appendEntry() {} };
   return { dir, entries, preferences, make: () => new HistorianController(pi, preferences, ctx, () => {}) };

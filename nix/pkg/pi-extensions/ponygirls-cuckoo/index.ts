@@ -15,13 +15,14 @@ import { CuckooVectors } from './src/vector-runtime.ts';
 import { CuckooCritic } from './src/critic-runtime.ts';
 import { nativeNetworkServices, type CuckooNetworkServices } from './src/network-services.ts';
 import { growthTokens, policyText, validatePolicy } from './src/policy.ts';
-import { REPORT_TYPE, cancelledCheckpoint, capturedCheckpoint, checkpointRequestIds, checkpoints, closedCheckpoints, lastCheckpointTime, rejectedCheckpoint, type Checkpoint } from './src/report.ts';
-import { EMPTY_SET, currentSet, inquiryRecord, knownIds, nextNumbers, unnumberedCompleted, type CurrentSet } from './src/current.ts';
+import { REPORT_TYPE, cancelledCheckpoint, capturedCheckpoint, lastCheckpointTime, rejectedCheckpoint, type Checkpoint } from './src/report.ts';
+import { EMPTY_SET, inquiryRecord, knownIds, nextNumbers, unnumberedCompleted, type CurrentSet } from './src/current.ts';
+import type { CuckooBranch } from './src/branch.ts';
 import { createUpdateTool } from './src/update.ts';
-import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, commentDelivery, commentRecord, savedComments, undeliveredComments, type CommentDelivery } from './src/comments.ts';
+import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, commentDelivery, commentRecord, savedComments, type CommentDelivery } from './src/comments.ts';
 import { BUILT_IN_QUESTIONS, FileQuestionStore, QUESTIONS_FILE, SessionQuestionStore, StandingQuestions, questionsText, resolveQuestions, type AskedQuestion, type BuiltInQuestion, type QuestionScope, type QuestionStore, type VisibleQuestion } from './src/questions.ts';
 import { RECALL_TOOL, RECALL_NOTICE, CURRENT_NOTICE, MODEL_GUIDANCE, DEFAULT_LIST_ITEMS, MAX_LIST_ITEMS, DEFAULT_READ_CHARS, MAX_READ_CHARS, MAX_RESPONSE_BYTES, recallRounds, type RecallRequest } from './src/recall.ts';
-import { INQUIRY_TYPE, RESUME, RESUME_TYPE, STATE_TYPE, closedInquiryText, inquiryDue, inquiryText, observe, stateOnBranch, type State } from './src/state.ts';
+import { INQUIRY_TYPE, RESUME, RESUME_TYPE, STATE_TYPE, closedInquiryText, inquiryDue, inquiryText, observe, type State } from './src/state.ts';
 import { BADGE_GLYPH, CuckooView, REPORTS_SHORTCUT, cuckooOverview, type CommentHost, type CuckooOverviewStatus } from './src/view.ts';
 import { CuckooSettingsView, bindSettingsCallbacks } from './src/settings-view.ts';
 import { QuestionsController, type QuestionsHost } from './src/questions-controller.ts';
@@ -30,12 +31,15 @@ import { reportContent, terminalText, type CuckooContent } from './src/presentat
 
 const QUESTIONS_USAGE = 'Usage: /cuckoo [session|project|default] questions [list | add TEXT | remove ID | on ID | off ID | inherit ID]';
 
+/** Returns the reader of the session's branch that the handlers registered here share, for the caller's own handlers. */
 export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, questions: QuestionStore, builtInQuestions: readonly BuiltInQuestion[],
-  networkServices: CuckooNetworkServices, display = { showJson: false }): void {
+  networkServices: CuckooNetworkServices, display = { showJson: false }): CuckooBranch {
   const configuration = new CuckooPreferences(pi, preferences, path => new FilePreferenceStore(path));
-  const standing = new StandingQuestions(builtInQuestions, questions, path => new FileQuestionStore(path),
-    ctx => new SessionQuestionStore(pi, ctx.sessionManager), () => networkServices.ids.nextId());
   const features = new CuckooFeatures(pi, configuration, randomUUID());
+  const branch = features.branch;
+  const standing = new StandingQuestions(builtInQuestions, questions, path => new FileQuestionStore(path),
+    ctx => new SessionQuestionStore(pi, { getSessionId: () => ctx.sessionManager.getSessionId(), getBranch: () => branch.questionRecords(ctx.sessionManager) }),
+    () => networkServices.ids.nextId());
   const transferDependencies = nativeTransferDependencies();
   const transfer = new CuckooTransfer(features, transferDependencies);
   const taskConsents = new CuckooTaskConsents(pi, features,
@@ -47,24 +51,22 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
   features.registerEnabledTool(createUpdateTool({ pi, assertAllowed: ctx => { features.requireEnabled(ctx, 'cuckoo_update is unavailable'); } }));
   /** The checkpoint request for the branch as it stands: the questions asked, the record to restate, and what was completed before numbering. */
   function inquiryFor(ctx: ExtensionContext, asked: readonly AskedQuestion[]): string {
-    const branch = ctx.sessionManager.getBranch();
-    const set = currentSet(branch);
+    const set = branch.currentSet(ctx.sessionManager);
     // Its reply will need numbers from the whole session: a session that cannot be numbered gets no inquiry.
     nextNumbers(ctx.sessionManager.getEntries());
-    return inquiryText(asked, unnumberedCompleted(checkpoints(branch), set), inquiryRecord(set));
+    return inquiryText(asked, unnumberedCompleted(branch.checkpoints(ctx.sessionManager), set), inquiryRecord(set));
   }
   /** The current set of the branch; when its saved data cannot be read, the empty set and the reason, so that reports stay viewable. */
   function recordOf(ctx: ExtensionContext): { readonly set: CurrentSet; readonly fault: string | null } {
-    try { return { set: currentSet(ctx.sessionManager.getBranch()), fault: null }; }
+    try { return { set: branch.currentSet(ctx.sessionManager), fault: null }; }
     catch (error) { return { set: EMPTY_SET, fault: String(error) }; }
   }
   let deliveryFault: string | null = null;
   /** The message carrying this branch's undelivered comments, or null when there are none. */
   function pendingDelivery(ctx: ExtensionContext): CommentDelivery | null {
-    const branch = ctx.sessionManager.getBranch();
-    const pending = undeliveredComments(branch);
+    const pending = branch.undeliveredComments(ctx.sessionManager);
     deliveryFault = null;
-    return pending.length === 0 ? null : commentDelivery(pending, checkpointRequestIds(branch));
+    return pending.length === 0 ? null : commentDelivery(pending, branch.checkpointRequestIds(ctx.sessionManager));
   }
   /** Append undelivered comments to the conversation now; only an idle session can take them without a turn boundary. */
   function deliverComments(ctx: ExtensionContext): boolean {
@@ -81,7 +83,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
     deliveryFault = message;
   }
   const commentHost: CommentHost = {
-    saved: (ctx, scope) => savedComments(scope === 'branch' ? ctx.sessionManager.getBranch() : ctx.sessionManager.getEntries()),
+    saved: (ctx, scope) => scope === 'branch' ? branch.savedComments(ctx.sessionManager) : savedComments(ctx.sessionManager.getEntries()),
     save(ctx, drafts, reason) {
       const createdAt = new Date(networkServices.clock.civilNowMs()).toISOString();
       const records = drafts.map(draft => commentRecord(draft, networkServices.ids.nextId(), createdAt));
@@ -122,9 +124,9 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
     try {
       const config = features.refresh(ctx);
       display.showJson = config.showJson;
-      const reports = checkpoints(ctx.sessionManager.getBranch());
+      const reports = branch.checkpoints(ctx.sessionManager);
       const current = recordOf(ctx);
-      stateOnBranch(ctx.sessionManager.getBranch());
+      branch.stateOnBranch(ctx.sessionManager);
       // Unreadable standing questions, or an unreadable record, stop inquiries but must not hide the saved reports.
       let problem: unknown = current.fault;
       try { standing.read(ctx); } catch (error) { problem = error; }
@@ -138,7 +140,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
     features.refresh(ctx);
     const settings = configuration.read(ctx);
     const config = settings.effective;
-    const state = stateOnBranch(ctx.sessionManager.getBranch());
+    const state = branch.stateOnBranch(ctx.sessionManager);
     const usage = ctx.getContextUsage();
     const growth = state === null ? null : growthTokens(config.policy, state.baseline, usage === undefined ? null : usage.contextWindow);
     const next = state === null ? 'waiting for first known context usage' : growth === null ? 'waiting for known context-window capacity' : `${state.baseline + growth} tokens (baseline ${state.baseline})`;
@@ -155,13 +157,12 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
       `Use /cuckoo history for saved answers across all session branches.`;
   }
   function status(ctx: ExtensionContext): CuckooContent {
-    const branch = ctx.sessionManager.getBranch();
     const current = recordOf(ctx);
-    return reportContent(checkpoints(branch), statusIntro(ctx, current.fault), savedComments(branch), current.set, now());
+    return reportContent(branch.checkpoints(ctx.sessionManager), statusIntro(ctx, current.fault), branch.savedComments(ctx.sessionManager), current.set, now());
   }
   function cancel(ctx: ExtensionContext, reason: string): void {
     manualRequested = false;
-    const state = stateOnBranch(ctx.sessionManager.getBranch());
+    const state = branch.stateOnBranch(ctx.sessionManager);
     if (state === null || (state.pending === null && !state.resuming)) return;
     if (state.pending !== null) {
       pi.appendEntry(REPORT_TYPE, cancelledCheckpoint(state.pending.requestId, state.pending.questions, reason));
@@ -170,7 +171,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
   }
   function inquire(ctx: ExtensionContext): void {
     try {
-      const state = stateOnBranch(ctx.sessionManager.getBranch());
+      const state = branch.stateOnBranch(ctx.sessionManager);
       if (manualRequested || (state !== null && (state.pending !== null || state.resuming))) {
         ctx.ui.notify('Cuckoo: an inquiry is already queued or running', 'info'); return;
       }
@@ -331,7 +332,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
         if (trimmed.split(/\s+/).join(' ') === 'inquire now') { inquire(ctx); return; }
         if (trimmed === '' || trimmed === 'reports' || trimmed === 'status') {
           const current = recordOf(ctx);
-          await view.showReports(ctx, checkpoints(ctx.sessionManager.getBranch()), statusIntro(ctx, current.fault), current.set); return;
+          await view.showReports(ctx, branch.checkpoints(ctx.sessionManager), statusIntro(ctx, current.fault), current.set); return;
         }
         if (trimmed === 'history') { await view.showHistory(ctx, ctx.sessionManager.getEntries(), ctx.sessionManager.getBranch()); return; }
         const signal = ctx.signal ?? new AbortController().signal;
@@ -372,7 +373,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
   pi.registerShortcut(REPORTS_SHORTCUT.key, { description: 'View Cuckoo objectives and progress', handler: async ctx => {
     try {
       const current = recordOf(ctx);
-      await view.showReports(ctx, checkpoints(ctx.sessionManager.getBranch()), statusIntro(ctx, current.fault), current.set);
+      await view.showReports(ctx, branch.checkpoints(ctx.sessionManager), statusIntro(ctx, current.fault), current.set);
     } catch (error) { warn(ctx, error); }
   } });
   pi.on('session_start', (_event, ctx) => {
@@ -414,7 +415,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
     }
   });
   pi.on('context', (event, ctx) => {
-    const closed = closedCheckpoints(ctx.sessionManager.getBranch());
+    const closed = branch.closedCheckpoints(ctx.sessionManager);
     return { messages: event.messages.map(message => {
       if (message.role !== 'custom' || message.customType !== INQUIRY_TYPE) return message;
       const details: unknown = message.details;
@@ -424,13 +425,12 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
     }) };
   });
   pi.on('tool_call', (_event, ctx) => {
-    const state = stateOnBranch(ctx.sessionManager.getBranch());
+    const state = branch.stateOnBranch(ctx.sessionManager);
     if (state !== null && state.pending !== null) return { block: true, reason: 'Tool execution is not permitted during a Cuckoo checkpoint.' };
   });
   /** Checkpoint capture, resumption and scheduling at one turn boundary; `base` is the drafts every result starts with. */
   function cadenceBoundary(event: TurnEndEvent, ctx: ExtensionContext, completed: boolean, base: readonly SessionBoundaryDraft[]): BoundaryResult | undefined {
-    const branch = ctx.sessionManager.getBranch();
-    const previous = stateOnBranch(branch);
+    const previous = branch.stateOnBranch(ctx.sessionManager);
     if (previous !== null && previous.pending !== null) {
       const message = event.message;
       if (message.role !== 'assistant') throw new Error('Cuckoo turn boundary must carry an assistant response');
@@ -441,7 +441,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
       if (!completed || message.stopReason !== 'stop' || message.content.some(part => part.type === 'toolCall')) {
         result = rejectedCheckpoint(previous.pending.requestId, raw, previous.pending.questions, 'Checkpoint response interrupted, failed, or attempted tool use; no retry');
       } else try {
-        const known = knownIds(currentSet(branch)); const next = nextNumbers(ctx.sessionManager.getEntries());
+        const known = knownIds(branch.currentSet(ctx.sessionManager)); const next = nextNumbers(ctx.sessionManager.getEntries());
         result = capturedCheckpoint(previous.pending.requestId, raw, previous.pending.questions, known, next);
       } catch (error) {
         result = rejectedCheckpoint(previous.pending.requestId, raw, previous.pending.questions, `The record of this session cannot be read, so the reply was not numbered: ${String(error)}`);
@@ -502,6 +502,7 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
   pi.on('turn_start', (_event, ctx) => refresh(ctx));
   // Closing the report panel saves its comments; that must not depend on the other disposals succeeding.
   pi.on('session_shutdown', (_event, ctx) => { try { view.dispose(ctx); } finally { settingsView.dispose(); questionsView.dispose(); features.shutdown(); } });
+  return branch;
 }
 export default function (pi: ExtensionAPI): void {
   const display = { showJson: false };
@@ -520,14 +521,12 @@ export default function (pi: ExtensionAPI): void {
   });
   pi.on('message_start', (event, ctx) => {
     if (event.message.role !== 'assistant') return;
-    const branch = ctx.sessionManager.getBranch();
     // Pi can append auxiliary custom context after the inquiry in the same dispatch.
-    const input = branch.findLast(entry => entry.type === 'custom_message' ? entry.customType === INQUIRY_TYPE :
-      entry.type === 'message' && entry.message.role !== 'system');
+    const input = branch.lastInput(ctx.sessionManager);
     const details = input?.type === 'custom_message' && input.customType === INQUIRY_TYPE ? input.details : undefined;
     registerDisplay(typeof details === 'object' && details !== null && 'requestId' in details &&
-      typeof details.requestId === 'string' && details.requestId === stateOnBranch(branch)?.pending?.requestId);
+      typeof details.requestId === 'string' && details.requestId === branch.stateOnBranch(ctx.sessionManager)?.pending?.requestId);
   });
   const agentDir = getAgentDir();
-  registerCuckoo(pi, new FilePreferenceStore(join(agentDir, 'cuckoo.json')), new FileQuestionStore(join(agentDir, QUESTIONS_FILE)), BUILT_IN_QUESTIONS, nativeNetworkServices(agentDir), display);
+  const branch = registerCuckoo(pi, new FilePreferenceStore(join(agentDir, 'cuckoo.json')), new FileQuestionStore(join(agentDir, QUESTIONS_FILE)), BUILT_IN_QUESTIONS, nativeNetworkServices(agentDir), display);
 }

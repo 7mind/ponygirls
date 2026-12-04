@@ -286,6 +286,12 @@ revocation or provider-side erasure guarantee. A provider that has not drained
 retains ownership and blocks overlapping retries. Projection recovery can run while OFF without
 another model request. Global changes are observed at reconciliation boundaries.
 
+Reconciliation runs every 10 seconds, ON or OFF. The session's settings and the
+entries to capture are read from what was appended to the journal since the
+previous read (`SessionSettingsReader`, `JournalEntries`), with the result of a
+scan of the whole journal: a reconciliation over an unchanged journal copies none
+of it.
+
 Restored native histories retain predecessor identity but exclude their entire
 reconstructed prefix, measured after SDK migration and confirmed mailbox replay.
 Unknown replay outcomes fail the reload before source publication/new task
