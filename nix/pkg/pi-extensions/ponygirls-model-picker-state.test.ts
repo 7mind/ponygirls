@@ -674,7 +674,13 @@ test("drift: simple-options budgets and the shared-ceiling clamp match pi-ai", a
 	}
 });
 
-test("drift: the completions budget field matches pi-ai's resolveThinkingTokenBudgetField", () => {
+test("drift: the anthropic and completions call sites still use those rules", () => {
+	const anthropic = readFileSync(piAiDist("api/anthropic-messages.js"), "utf-8");
+	assert.ok(anthropic.includes("model.compat?.forceAdaptiveThinking === true"));
+	assert.ok(anthropic.includes("adjustMaxTokensForThinking(base.maxTokens, model.maxTokens, options.reasoning, options.thinkingBudgets)"));
+	assert.ok(anthropic.includes("thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024))"));
+	const completions = readFileSync(piAiDist("api/openai-completions.js"), "utf-8");
+	assert.ok(completions.includes("clampThinkingBudgetToAnswerRoom(thinkingBudgetForLevel(options.reasoningEffort, options.thinkingBudgets), ceiling)"));
 	const field = distFunction<(compat: object) => string | undefined>("api/openai-completions.js", "resolveThinkingTokenBudgetField");
 	for (const compat of [{}, { supportsThinkingTokenBudget: true }, { thinkingTokenBudgetField: "thinking_budget", supportsThinkingTokenBudget: true }]) {
 		const api = thinkingApi(model({ api: "openai-completions", compat }));
