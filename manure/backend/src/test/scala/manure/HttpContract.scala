@@ -2108,5 +2108,31 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     yield ()
   }}.unsafeRunSync() }
 
+  test("a request that offers a password beside its grant is authorised with it once more before its file is opened: an external password that is rotated before that authorisation is refused by it, 401 password-required in two units of work with no file opened, and is not answered the unlock page") { leg.resource.use { f => fileRoutes(f).flatMap { routes => for
+    artifact <- uploaded(f,Exact.utf8("0123456789"),Visibility.External)
+    id = artifact.artifact.id
+    password <- IO.fromOption(artifact.externalPassword)(new IllegalStateException("an external artifact without a password"))
+    grant <- f.artifacts.unlock(id,password)
+    asked = request(Method.GET,s"/view/$id/").putHeaders(Header.Raw(CIString("Cookie"),s"mgrant-dev-$id=${grant._1}"),Header.Raw(CIString("X-Manure-Password"),password))
+    // Beside it, the same request with no change in between: the file, in three units, the grant's authorisation,
+    // the password's and the open.
+    _ <- routes.units.reset()
+    whole <- routes.http.app.run(asked)
+    body <- whole.body.compile.to(Array)
+    units <- routes.units.count
+    // Rotated when the first authorisation has ended: the second one refuses. The fallbacks follow a refusal of the
+    // first unit only (owner decision Q379), so this refusal is the route's failure answer as the open's is.
+    _ <- routes.units.reset(n => if n == 1 then f.artifacts.rotate(f.identity,id).void else IO.unit)
+    refused <- routes.http.app.run(asked)
+    refusedBody <- refused.body.compile.to(Array)
+    after <- routes.units.count
+    _ <- routes.units.reset()
+    _ <- IO {
+      assertEquals((whole.status.code,Exact.string(body),units),(200,"0123456789",3))
+      assertEquals((refused.status.code,failureCode(refusedBody),headerOf(refused,"Content-Type"),after),(401,Option[wire.ErrorCode](wire.ErrorCode.PasswordRequired),Option("application/json"),2))
+      assertEquals((routes.files.opened,routes.files.stillOpen),(1,0))
+    }
+  yield () }}.unsafeRunSync() }
+
 final class HttpMemorySuite extends HttpContract(MemoryLeg)
 final class HttpPostgresSuite extends HttpContract(PostgresLeg)
