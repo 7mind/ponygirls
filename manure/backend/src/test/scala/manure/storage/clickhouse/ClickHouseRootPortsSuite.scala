@@ -549,7 +549,9 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
     }}.unsafeRunSync()
   }
 
-  test("a store that is laid out and has no number for itself, or a row that holds none, fails every view as the store itself; migrate refuses a row that holds none and writes nothing, and draws a number where the row is absent") {
+  // The first review's finding `identity-reissued`: this case asserted that `migrate` drew another number for a store
+  // that was laid out and had lost its own, by which a plan made for that very store went stale.
+  test("a store that is laid out and has no number for itself, or a row that holds none, fails every view as the store itself, and migrate refuses it and writes nothing: a store that lost its number is given no other") {
     deployed { (files,store) => ports(store,files).use { (root,commands) =>
       val invalid = StoreRefusal(Reason.IdentityInvalid)
       def views: IO[List[Throwable]] = List(commands.snapshot(identity),commands.read(identity),commands.exclusive(_.view)).traverse(failed)
@@ -562,14 +564,16 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
         observed <- root.observe()
         _ <- store.own.write(_.delete("manure.store","identity"))
         absent <- views
-        _ <- root.migrate()
-        drawn <- commands.snapshot(_.database.oid)
-        log <- IO.blocking(versions(store,"manure.store","identity"))
+        before <- IO.blocking(units(store))
+        again <- failed(root.migrate())
+        still <- views
+        after <- root.observe()
+        log <- IO.blocking((versions(store,"manure.store","identity"),versions(store,"manure.layout","version"),units(store)))
       yield
         assertEquals((held,migrating,absent),(List.fill(3)(invalid),invalid,List.fill(3)(invalid)))
-        assertEquals((observed,invalid.getMessage),(empty.copy(binding=Some(own)),"store-identity-invalid"))
-        assert(drawn > 0 && drawn != first,drawn)
-        assertEquals(log,Vector(Option(first.toString),Option("0"),None,Option(drawn.toString)))
+        assertEquals((again,still),(invalid,List.fill(3)(invalid)),"the layout's row is there and the number's is not")
+        assertEquals((observed,after,invalid.getMessage),(empty.copy(binding=Some(own)),observed,"store-identity-invalid"))
+        assertEquals(log,(Vector(Option(first.toString),Option("0"),None),Vector(Option("1")),before),"no number was issued, and the refused migrate wrote nothing")
     }}
   }
 

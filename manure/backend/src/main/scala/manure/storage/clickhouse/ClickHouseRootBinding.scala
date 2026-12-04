@@ -18,11 +18,12 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,WriteView}
   *    judged in that order as PostgreSQL's adapter judges it. The reads run inside `root.run`, and so does the
   *    empty answer.
   *  - '''`migrate`''' makes the engine's tables where they are not there (`engine.createTables`: several statements,
-  *    each repeatable) and then, in one unit, writes the layout's row and the store's number where they are absent
-  *    ([[StoreLayout]]). Made again it writes nothing and takes no slot of the log. A store of another layout is
-  *    refused in that unit, which then wrote nothing ([[StoreRefusal]], `store-layout-unknown`), and tables that are
-  *    not the engine's are refused by the engine before it (`store-layout`). What a refused or failed call had made
-  *    of the tables stays, as the port allows; the store counts as laid out only by the layout's row.
+  *    each repeatable) and then, in one unit, writes the layout's row and the store's number in a store that has
+  *    neither ([[StoreLayout]]). Made again it writes nothing and takes no slot of the log. A store of another
+  *    layout is refused in that unit, which then wrote nothing ([[StoreRefusal]], `store-layout-unknown`), and so is
+  *    a store that is laid out and has no number of its own (`store-identity-invalid`): none is drawn for it. Tables
+  *    that are not the engine's are refused by the engine before the unit (`store-layout`). What a refused or failed
+  *    call had made of the tables stays, as the port allows; the store counts as laid out only by the layout's row.
   *  - '''`initialize`''' is one unit of the engine that may write. It reads the layout's row and the binding by one
   *    statement, then runs `work` inside `root.run`, on the binding as the unit read it; the unit's own write
   *    answers `stored` after `adopt`. When `work` has returned the root is validated once more, and only then is

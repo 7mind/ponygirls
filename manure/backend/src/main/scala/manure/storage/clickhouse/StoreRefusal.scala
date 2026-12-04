@@ -40,6 +40,8 @@ object StoreRefusal:
       * failure instead". */
     case ReceiptAbsent extends Reason("receipt-absent")
     /** A store that is laid out has no number for itself, or its row holds none: `migrate` writes the number with
-      * the layout and nothing changes it. `RootMigrationView`: "the name and the number the store has for itself.
-      * They stay the same for as long as the store exists"; a store that cannot name itself fails as the store. */
+      * the layout and nothing changes it, and `migrate` refuses such a store as every unit of the root commands
+      * does, and draws no other number for it. `RootMigrationView`: "the name and the number the store has for
+      * itself. They stay the same for as long as the store exists"; a store that cannot name itself fails as the
+      * store. */
     case IdentityInvalid extends Reason("store-identity-invalid")
