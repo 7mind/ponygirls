@@ -440,3 +440,83 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         }.onCancel(cleanup)
       }(_ => cleanup)
     }
+  /** The values of the artifact with what the store keeps beside them; an artifact that was never opened for editing
+    * is closed, at revision 0, without values. */
+  private def valuesOf(tx: MetadataReads,a: Artifact): ArtifactValues =
+    val head = tx.editing(a.id).getOrElse(Editing.none(a.id))
+    ArtifactValues(a.id,head.editable,head.revision,head.updatedAt,tx.values(a.id))
+  /** A manager reads the values of any stored, unexpired artifact. */
+  def values(identity: Identity,id: String): IO[ArtifactValues] = reading {
+    read { tx =>
+      Require(auth.live(tx,identity), "unauthorized")
+      valuesOf(tx,live(tx,id))
+    }
+  }
+  /** A reader of the content reads the values with what the request presents for the content: whoever may read the
+    * artifact's files may read its values, whether or not it is open for editing. */
+  def contentValues(id: String,grant: Option[String],password: Option[String]): IO[ArtifactValues] =
+    reading(read(tx => valuesOf(tx,authorized(tx,id,grant,password,None))))
+  /** Opens an artifact for editing, or closes it: any manager for a ready artifact, its owner alone while it is an
+    * upload, as for a patch. An upload that was opened is editable from the moment it is ready; nothing reads or
+    * writes its values before. Closing keeps the values and the edits; while it is closed every write is refused,
+    * a manager's too. */
+  def setEditable(identity: Identity,id: String,editable: Boolean): IO[ArtifactValues] = mutating {
+    metadata.transaction { tx =>
+      Require(auth.live(tx,identity), "unauthorized")
+      val a = live(tx,id)
+      a.requireOwner(identity.userId)
+      val head = tx.editing(id).getOrElse(Editing.none(id))
+      if head.editable != editable then tx.putEditing(head.copy(editable=editable))
+      ArtifactValues(id,editable,head.revision,head.updatedAt,tx.values(id))
+    }
+  }
+  /** One edit of an artifact the caller has authorised, in the caller's unit of work: the keys it sets and removes
+    * change together, under the next revision, and the edit is kept. There is no condition on the revision the writer
+    * saw: of two edits of one key the later one holds. An edit that leaves every value as it is, is not recorded and
+    * answers the values as they are, so a repeated request adds nothing. `not-editable` while the artifact is closed;
+    * `too-large` when the values would exceed their limits; `quota-exceeded` when the history is full, which no
+    * edit is dropped to relieve.
+    */
+  private def edit(tx: MetadataTxn,a: Artifact,author: Option[String],change: ValueChange): ArtifactValues =
+    val head = tx.editing(a.id).getOrElse(Editing.none(a.id))
+    Require(head.editable, "not-editable")
+    val current = tx.values(a.id)
+    val next = EditRules.applied(current,change,limits)
+    if next == current then ArtifactValues(a.id,true,head.revision,head.updatedAt,current)
+    else
+      val stored = Exact.utf8(EditRules.encode(change)).length.toLong
+      Require(head.revision < limits.maxEdits && stored <= limits.maxEditHistoryBytes - head.historyBytes, "quota-exceeded")
+      val now = clock.now
+      val revision = head.revision + 1
+      tx.putEdit(Edit(a.id,revision,now,author,change))
+      tx.putEditing(head.copy(revision=revision,updatedAt=Some(now),historyBytes=head.historyBytes + stored))
+      ArtifactValues(a.id,true,revision,Some(now),next)
+  /** A manager's edit of a ready artifact; its author is the manager. */
+  def putValues(identity: Identity,id: String,change: ValueChange): IO[ArtifactValues] = mutating {
+    IO(EditRules.validate(change,limits)) *> metadata.transaction { tx =>
+      Require(auth.live(tx,identity), "unauthorized")
+      val a = live(tx,id)
+      Require(a.state == UploadState.Ready, "state-conflict")
+      edit(tx,a,Some(identity.userId),change)
+    }
+  }
+  /** An edit by a reader of the content, authorised as a read of the content is. Its author is the signed-in user
+    * whose grant reads an internal artifact; an edit through a public or an external artifact has none. */
+  def putContentValues(id: String,grant: Option[String],password: Option[String],change: ValueChange): IO[ArtifactValues] = mutating {
+    IO(EditRules.validate(change,limits)) *> metadata.transaction { tx =>
+      val a = authorized(tx,id,grant,password,None)
+      val author = if a.visibility != Visibility.Internal then None
+        else grant.filter(SecretCodec.canonical).flatMap(value => tx.content(SecretCodec.sha256(value))).flatMap(_.userId)
+      edit(tx,a,author,change)
+    }
+  }
+  /** A page of the artifact's edits for a manager, the newest first, and the revision below which the next page
+    * continues when older edits are left. */
+  def edits(identity: Identity,id: String,before: Option[Long],limit: Int): IO[(Vector[Edit],Option[Long])] = reading {
+    read { tx =>
+      Require(auth.live(tx,identity), "unauthorized")
+      Require(limit > 0 && limit <= limits.maxListLimit && before.forall(_ > 0), "bad-envelope")
+      val page = tx.edits(live(tx,id).id,before,limit)
+      (page,page.lastOption.map(_.revision).filter(last => page.size == limit && last > 1))
+    }
+  }

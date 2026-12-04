@@ -32,7 +32,8 @@ export enum ErrorCode {
     Unavailable = "Unavailable",
     UnsupportedVersion = "UnsupportedVersion",
     SearchUnavailable = "SearchUnavailable",
-    SearchNotReady = "SearchNotReady"
+    SearchNotReady = "SearchNotReady",
+    NotEditable = "NotEditable"
 }
 
 export const ErrorCode_values: ReadonlyArray<ErrorCode> = [
@@ -67,7 +68,8 @@ export const ErrorCode_values: ReadonlyArray<ErrorCode> = [
     ErrorCode.Unavailable,
     ErrorCode.UnsupportedVersion,
     ErrorCode.SearchUnavailable,
-    ErrorCode.SearchNotReady
+    ErrorCode.SearchNotReady,
+    ErrorCode.NotEditable
 ] as const;
 
 export function ErrorCode_parse(s: string): ErrorCode {
