@@ -97,7 +97,7 @@ the copy's prediction.
   For `edit` strings the mechanism is the one already shipped for `bash.command` and `write.content`. For images
   there is none: recall as an image does not exist yet.
 
-## Amendment 1, 4 December 2026 20:25 UTC, after the first corpus run
+## Amendment 1, 4 December 2026 20:17 UTC, after the first corpus run
 
 Observation. The first run (instrument at `bfd15da3e`, 71 files, 723 states, 489 in P) is complete and decides
 the three classes; its numbers are the ones reported for them. No variant passes. The descriptive tables show
