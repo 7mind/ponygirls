@@ -20,7 +20,7 @@ final class LiveMcpGraphTest extends munit.FunSuite {
       assume(false,"PostgreSQL explicitly skipped")
     }
     val base=Fixtures.config()
-    val config=base.copy(annotation=base.annotation.copy(requestPolicy=AnnotationRequestPolicy.GlmMaxReasoning,timeoutSeconds=900))
+    val config=base.copy(annotation=base.annotation.copy(requestPolicy=AnnotationRequestPolicy("glm-max-reasoning:responseTokens65536",65536,io.circe.Json.obj("chat_template_kwargs"->io.circe.Json.obj("reasoning_effort"->io.circe.Json.fromString("max")))),timeoutSeconds=900))
     (for {
       requests <- Ref.of[IO,Int](0)
       provider: HttpApp[IO]=cats.data.Kleisli(request => request.as[String].flatMap { body =>
