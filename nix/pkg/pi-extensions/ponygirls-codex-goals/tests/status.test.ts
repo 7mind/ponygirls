@@ -3,8 +3,9 @@ import test from "node:test";
 
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { borderBadge, borderBadgeCompact, PLAIN_THEME, type UiTheme } from "@ponygirls/pi-ui";
-import type { GoalRecord } from "../src/goal.ts";
-import { goalBadge } from "../src/status.ts";
+import { GOAL_STATUSES, type GoalRecord } from "../src/goal.ts";
+import type { GoalSnapshotResult } from "../src/pane.ts";
+import { goalBadge, goalOverview, UNSAVED_SESSION_OVERVIEW } from "../src/status.ts";
 
 function goal(status: GoalRecord["status"], tokens: { used: number; budget: number | null }): GoalRecord {
   return {
@@ -79,4 +80,79 @@ test("the badge has no background chip and fits the border width it is given", (
       assert.ok(visibleWidth(borderBadgeCompact(PLAIN_THEME, badge, width)) <= width);
     }
   }
+});
+
+/** What the /goal pane loads for `record`. */
+const loaded = (record: GoalRecord | null): GoalSnapshotResult => ({ ok: true, value: { goal: record, revision: 7 } });
+const OBJECTIVE = { label: "Objective", value: [{ text: "ship it" }] };
+const SPENT = { label: "Budget", value: [{ text: "1.2k tokens used" }] };
+
+test("/pony overview: without a goal it says how to set one; a session without a file cannot hold one", () => {
+  assert.deepEqual(goalOverview(loaded(null)), {
+    state: { text: "no goal", state: "settled" },
+    facts: [[{ label: "State", value: [{ text: "no goal" }, { text: "/goal <objective> sets one" }] }]],
+  });
+  assert.deepEqual(UNSAVED_SESSION_OVERVIEW, {
+    state: { text: "no goal · session not saved", state: "settled" },
+    facts: [[{ label: "State", value: [{ text: "no goal" }, { text: "a goal needs a saved session" }] }]],
+  });
+});
+
+test("/pony overview: a goal at work is running and shows its share of the budget; near and over the budget it asks for attention and fails", () => {
+  assert.deepEqual(goalOverview(loaded(goal("active", UNCAPPED))), { state: { text: "active", state: "running" }, facts: [[OBJECTIVE, SPENT]] });
+  const working = { ...goal("active", { used: 820_000, budget: 2_000_000 }), timeUsedSeconds: 3900 };
+  assert.deepEqual(goalOverview(loaded(working)), {
+    state: { text: "active · 41% of 2M", state: "running" },
+    facts: [[OBJECTIVE, { label: "Budget", value: [{ text: "820k of 2M tokens" }, { text: "1h05m at work" }] }]],
+  });
+  assert.deepEqual(goalOverview(loaded(goal("active", { used: 450_000, budget: 500_000 }))), {
+    state: { text: "active · 90% of 500k", state: "attention" },
+    facts: [[OBJECTIVE, { label: "Budget", value: [{ text: "450k of 500k tokens", state: "attention" }] }]],
+  });
+  assert.deepEqual(goalOverview(loaded(goal("active", { used: 510_000, budget: 500_000 }))), {
+    state: { text: "active · 102% of 500k", state: "error" },
+    facts: [[OBJECTIVE, { label: "Budget", value: [{ text: "510k of 500k tokens", state: "error" }] }]],
+  });
+});
+
+test("/pony overview: a paused goal waits for the user; a blocked or limited one is an error that names the limit; a complete one is settled", () => {
+  assert.deepEqual(goalOverview(loaded(goal("paused", UNCAPPED))), { state: { text: "paused", state: "attention" }, facts: [[OBJECTIVE, SPENT]] });
+  assert.deepEqual(goalOverview(loaded(goal("blocked", UNCAPPED))), { state: { text: "blocked", state: "error" }, facts: [[OBJECTIVE, SPENT]] });
+  assert.deepEqual(goalOverview(loaded(goal("usage_limited", UNCAPPED))), { state: { text: "usage-limited", state: "error" }, facts: [[OBJECTIVE, SPENT]] });
+  assert.deepEqual(goalOverview(loaded(goal("budget_limited", { used: 510_000, budget: 500_000 }))), {
+    state: { text: "budget-limited", state: "error" },
+    facts: [[OBJECTIVE, { label: "Budget", value: [{ text: "510k of 500k tokens", state: "error" }] }]],
+  });
+  assert.deepEqual(goalOverview(loaded(goal("complete", { used: 205_000, budget: 500_000 }))), {
+    state: { text: "complete", state: "settled" },
+    facts: [[OBJECTIVE, { label: "Budget", value: [{ text: "205k of 500k tokens" }] }]],
+  });
+});
+
+test("/pony overview: every status has the state of its badge; a goal at work under its budget is running, a goal without a badge settled", () => {
+  for (const status of GOAL_STATUSES) {
+    for (const tokens of [UNCAPPED, { used: 205_000, budget: 500_000 }, { used: 450_000, budget: 500_000 }, { used: 510_000, budget: 500_000 }]) {
+      const badge = goalBadge(goal(status, tokens));
+      const expected = badge === null ? "settled" : badge.state === "ok" ? "running" : badge.state;
+      assert.equal(goalOverview(loaded(goal(status, tokens))).state.state, expected, `${status}, ${tokens.used} of ${tokens.budget}`);
+    }
+  }
+});
+
+test("/pony overview: an unreadable goal store is an error that says what is wrong", () => {
+  assert.deepEqual(goalOverview({ ok: false, error: "Sidecar contains malformed JSON." }), {
+    state: { text: "unreadable", state: "error" },
+    facts: [[{ label: "State", value: [{ text: "goal state unreadable", state: "error" }, { text: "Sidecar contains malformed JSON." }] }]],
+  });
+  const long = goalOverview({ ok: false, error: `Cannot read sidecar: ${"x".repeat(200)}` });
+  assert.equal(long.facts[0]![0]!.value[1]!.text, `Cannot read sidecar: ${"x".repeat(58)}…`);
+});
+
+test("/pony overview: an objective longer than 80 characters is cut; a goal that has used nothing has no budget fact", () => {
+  const fresh = (objective: string): GoalRecord => ({ ...goal("active", { used: 0, budget: null }), objective });
+  assert.deepEqual(goalOverview(loaded(fresh("x".repeat(80)))), { state: { text: "active", state: "running" }, facts: [[{ label: "Objective", value: [{ text: "x".repeat(80) }] }]] });
+  // Characters, not UTF-16 units: the cut never splits an astral character.
+  assert.deepEqual(goalOverview(loaded(fresh(`${"🎯".repeat(79)}xy`))).facts, [[{ label: "Objective", value: [{ text: `${"🎯".repeat(79)}…` }] }]]);
+  assert.deepEqual(goalOverview(loaded({ ...fresh("ship it"), timeUsedSeconds: 42 })).facts, [[OBJECTIVE, { label: "Budget", value: [{ text: "42s at work" }] }]]);
+  assert.deepEqual(goalOverview(loaded(goal("active", { used: 0, budget: 500_000 }))).facts, [[OBJECTIVE, { label: "Budget", value: [{ text: "0 of 500k tokens" }] }]]);
 });

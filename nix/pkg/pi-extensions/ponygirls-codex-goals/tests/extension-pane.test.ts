@@ -1,12 +1,14 @@
 /** Extension wiring: /goal opens the pane, its keys run the /goal subcommands; transcript renderers collapse and expand. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 import type { GoalRecord } from "../src/goal.ts";
 import { renderContinuation, renderKickoff } from "../src/prompts.ts";
+import { eventBus } from "./fixtures.ts";
 
 interface PaneLike {
   render(width: number): string[];
@@ -50,6 +52,7 @@ async function load(t: test.TestContext) {
   let closes = 0;
   let pane: PaneLike | undefined;
   let closePane: (() => void) | undefined;
+  const bus = eventBus();
   const pi = {
     registerTool: (tool: RegisteredTool) => { tools.set(tool.name, tool); },
     registerCommand: (name: string, cmd: { description: string; handler: Handler }) => { commands.set(name, cmd); },
@@ -60,6 +63,7 @@ async function load(t: test.TestContext) {
     sendMessage: () => {},
     sendUserMessage: (content: string) => { userMessages.push(content); },
     appendEntry: (customType: string, data: Record<string, unknown>) => { entries.push({ customType, data }); },
+    events: bus,
   };
   const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
   mod.default(pi);
@@ -83,9 +87,10 @@ async function load(t: test.TestContext) {
   };
   const ctx = { sessionManager, ui, isIdle: () => true, hasPendingMessages: () => false, mode: "tui", hasUI: true, abort: () => {} };
   await handlers.get("session_start")!({ reason: "startup" } as never, ctx as never);
-  const goal = (): GoalRecord | null => JSON.parse(readFileSync(`${sessionFile}.codex-goals.json`, "utf8")).goal;
+  const sidecar = `${sessionFile}.codex-goals.json`;
+  const goal = (): GoalRecord | null => JSON.parse(readFileSync(sidecar, "utf8")).goal;
   return {
-    ctx, commands, tools, messageRenderers, entryRenderers, entries, userMessages, notices, confirms, goal,
+    ctx, commands, tools, messageRenderers, entryRenderers, entries, userMessages, notices, confirms, goal, bus, sidecar,
     pane: () => pane!,
     badge: () => badge!, opens: () => opens, closes: () => closes, handlers,
     closed: () => closePane === undefined,
@@ -280,4 +285,39 @@ test("goal badge toggles and closes command-opened panes, then ignores shutdown 
   click();
   assert.equal(f.opens(), 3);
   assert.equal(f.closes(), 3);
+});
+
+test("the /pony overview is offered one entry: the goal's state and facts, and the goal pane by this extension's command", async (t) => {
+  const f = await load(t);
+  const entries = collectPonyEntries<unknown>(f.bus);
+  assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
+    id: "goal", title: "Goal", glyph: "🎯", order: PONY_ORDER.goal, actions: [{ key: PONY_ENTER, label: "goal", command: "goal" }],
+  }]);
+  const entry = entries[0]!;
+  for (const action of entry.actions) assert.ok(f.commands.has(action.command.split(" ")[0]!), `${action.command} is a registered command`);
+
+  assert.deepEqual(entry.summary(f.ctx), {
+    state: { text: "no goal", state: "settled" },
+    facts: [[{ label: "State", value: [{ text: "no goal" }, { text: "/goal <objective> sets one" }] }]],
+  });
+  const goal = f.commands.get("goal")!;
+  await goal.handler("--tokens 2000000 -- overview objective" as never, f.ctx as never);
+  assert.deepEqual(entry.summary(f.ctx), {
+    state: { text: "active · 0% of 2M", state: "running" },
+    facts: [[{ label: "Objective", value: [{ text: "overview objective" }] }, { label: "Budget", value: [{ text: "0 of 2M tokens" }] }]],
+  });
+  await goal.handler("pause" as never, f.ctx as never);
+  assert.deepEqual(entry.summary(f.ctx).state, { text: "paused", state: "attention" });
+
+  // A store that cannot be read is the entry's state, as in the pane; it does not read as "no goal".
+  writeFileSync(f.sidecar, "{");
+  assert.deepEqual(entry.summary(f.ctx), {
+    state: { text: "unreadable", state: "error" },
+    facts: [[{ label: "State", value: [{ text: "goal state unreadable", state: "error" }, { text: "Sidecar contains malformed JSON." }] }]],
+  });
+
+  // A session without a file holds no goal; a saved session the extension was not started in cannot be reported.
+  const session = (id: string, file: string | undefined) => ({ ...f.ctx, sessionManager: { ...f.ctx.sessionManager, getSessionId: () => id, getSessionFile: () => file } });
+  assert.deepEqual(entry.summary(session("unsaved", undefined)).state, { text: "no goal · session not saved", state: "settled" });
+  assert.throws(() => entry.summary(session("elsewhere", "/sessions/elsewhere.jsonl")), /^Error: Goal is not initialized for this session$/);
 });
