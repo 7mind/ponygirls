@@ -30,8 +30,9 @@ import ponygirls.auth.{AccountReads,AccountStore}
   *    waits for no unit that writes, nor they for it.
   *  - '''The mutation mutex''' of an owner ([[AccountUnit.mutex]]): two units that take the mutex of one owner never
   *    overlap. One takes effect after the other, and reads after its call what the earlier one left; or one fails
-  *    with the store's `conflict-with-writer`. It excludes no unit that does not take it: a sign-in, a sign-out and
-  *    a renewal are answered while a long mutation of the same owner runs.
+  *    with the store's `conflict-with-writer`. Of a unit that does not take it the port promises nothing: a store
+  *    may run it beside a unit that holds the mutex, and a store that runs one unit at a time runs it after that
+  *    unit.
   *
   * '''The order of what a unit takes''' is the logic's, and one for every unit, so that no two wait for each other
   * on a store that excludes by waiting: the mutation mutex, the library's exclusion of the directory and of the

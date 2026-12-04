@@ -160,8 +160,9 @@ final class Credentials(units: AccountUnits,config: Config,clock: java.time.Cloc
   }
   /** A sign-out by the session's credential: the user's projection row shared, then the library's `endSession`, which
     * takes the session's own exclusion, judges the session under it and removes it. It takes neither the owner's
-    * mutation mutex nor the library's exclusion of the owner, so it is answered while a long mutation of the same owner
-    * runs. */
+    * mutation mutex nor the library's exclusion of the owner: a store that runs units side by side (PostgreSQL)
+    * answers it while a long mutation of the same owner runs, and the port promises that of no store
+    * ([[AccountUnits]], ''The mutation mutex''). */
   private[chronicle] def end(unit: AccountUnit,i: Identity): Unit = {
     i.requireBrowser()
     Check(unit.shared(i.user.id),"unauthorized","session revoked")
