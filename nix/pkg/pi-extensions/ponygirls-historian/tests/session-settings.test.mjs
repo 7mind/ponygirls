@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { sessionEnabled, sessionSetting } from '@ponygirls/pi-settings';
 import { CONSENT_TYPE, DEFAULT_FOCUS, ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, effectivePreferences,
@@ -73,8 +76,11 @@ test('the incremental reader agrees with the scan of the whole journal after eve
 
   const length = j.length();
   j.setting(ENABLED_TYPE, { enabled: false }); j.setting(MODEL_TYPE, { model: b }); agree('before the journal is cut');
-  j.truncate(length); agree('a shorter journal is read again from its start');
-  j.truncate(3); agree('and a much shorter one');
+  j.reload(length, entry => entry); agree('the session loaded again, shorter, is read from its start');
+  j.reload(3, entry => entry); agree('and a much shorter one');
+  j.setting(ENABLED_TYPE, { enabled: true }); j.setting(MODEL_TYPE, { model: a }); j.message('newest'); agree('before the same ids are loaded again');
+  j.reload(j.length(), entry => entry.customType === ENABLED_TYPE ? { ...entry, data: { ...entry.data, enabled: false } } : entry);
+  agree('loaded again with as many entries, the same ids and an earlier setting changed');
   j.replace('other'); agree('another session with an empty journal');
   j.record(ENABLED_TYPE, { version: 1, sessionId: 'root', enabled: true }); agree('the earlier session is foreign to it');
   j.setting(ENABLED_TYPE, { enabled: true }); j.setting(MODEL_TYPE, { model: b }); agree("the other session's own records");
@@ -101,7 +107,8 @@ test('the reader agrees with the scan after every step of a generated journal', 
     else if (kind < 88) j.record(customType, payload);
     else if (kind < 89) j.record(customType, below(2) === 0 ? null : 'text');
     else if (kind < 91) j.record('another.type', { version: 1, sessionId: j.sessionId(), ...payload });
-    else if (kind < 94) { j.truncate(below(j.length() + 1)); restarts++; }
+    else if (kind < 93) { j.reload(below(j.length() + 1), entry => entry); restarts++; }
+    else if (kind < 94) { j.reload(j.length(), entry => entry.customType === customType ? { ...entry, data: { version: 1, sessionId: j.sessionId(), ...payload } } : entry); restarts++; }
     else if (kind < 95) { j.replace(below(2) === 0 ? 'root' : 'other'); restarts++; }
     else if (kind < 97) { reader = new SessionSettingsReader(); restarts++; }
     else { j.message('left unread until the next step'); continue; }
@@ -129,9 +136,43 @@ test('the reader agrees with the scan over a real session manager through naviga
   reader = new SessionSettingsReader(); agree('a reader built anew');
 });
 
-test('the kept journal is what pi returns after every step, and is copied only after the leaf moved', () => {
+// Regression: the reader took an unchanged leaf for an unchanged journal. With the Historian switched off by a
+// record that tree navigation then left behind, it went on resolving the session as enabled.
+test('a setting appended and then left behind by navigation back to the leaf of the previous read counts at the next read', () => {
+  const manager = SessionManager.inMemory(), reader = new SessionSettingsReader();
+  const anchor = manager.appendCustomEntry('fixture.anchor', {});
+  assert.deepEqual(reader.read(manager).revisions, []);
+  manager.appendCustomEntry(ENABLED_TYPE, { version: 1, sessionId: manager.getSessionId(), enabled: false });
+  manager.branch(anchor);
+  assert.equal(manager.getLeafId(), anchor);
+  assert.deepEqual(outcome(() => reader.read(manager)), outcome(() => scanned(manager.getEntries(), manager.getSessionId())));
+  assert.deepEqual([reader.read(manager).enabled, reader.read(manager).revisions], [false, [[ENABLED_TYPE, 2]]]);
+});
+
+// Regression: the same session and leaf ids were taken for the same journal.
+test('a session file loaded again under the same session and leaf ids, with an earlier setting changed, is read from its start', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'historian-session-reload-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const manager = SessionManager.inMemory(dir), reader = new SessionSettingsReader();
+  const set = (customType, data) => manager.appendCustomEntry(customType, { version: 1, sessionId: manager.getSessionId(), ...data });
+  manager.appendMessage({ role: 'user', content: 'anchor', timestamp: 1 });
+  const enabled = set(ENABLED_TYPE, { enabled: true }); const leaf = set(MODEL_TYPE, { model: a });
+  assert.deepEqual([reader.read(manager).enabled, reader.read(manager).revisions], [true, [[ENABLED_TYPE, 2], [MODEL_TYPE, 3]]]);
+  const sessionId = manager.getSessionId(), path = join(dir, 'reloaded.jsonl');
+  const lines = [manager.getHeader(), ...manager.getEntries()].map(entry => entry.id === enabled ? { ...entry, data: { ...entry.data, enabled: false } } : entry);
+  writeFileSync(path, lines.map(line => JSON.stringify(line)).join('\n') + '\n');
+  manager.setSessionFile(path);
+  assert.deepEqual([manager.getSessionId(), manager.getLeafId(), manager.getEntries().length], [sessionId, leaf, 3]);
+  assert.deepEqual(outcome(() => reader.read(manager)), outcome(() => scanned(manager.getEntries(), manager.getSessionId())));
+  assert.deepEqual([reader.read(manager).enabled, reader.read(manager).revisions], [false, [[ENABLED_TYPE, 2], [MODEL_TYPE, 3]]]);
+});
+
+test('the kept journal holds the entries pi returns after every step, and is copied only after the journal changed', () => {
   const j = countedJournal('root'), kept = new JournalEntries();
-  const agree = step => assert.deepEqual(kept.read(j.source).map(entry => entry.id), j.entries().map(entry => entry.id), step);
+  const agree = step => {
+    const read = kept.read(j.source), held = j.presented();
+    assert.ok(read.length === held.length && read.every((entry, index) => entry === held[index]), step);
+  };
   agree('empty journal');
   j.message('one'); j.message('two'); agree('two entries appended between two reads');
   const copies = j.copies();
@@ -139,8 +180,9 @@ test('the kept journal is what pi returns after every step, and is copied only a
   assert.equal(j.copies(), copies);
   j.setting(ENABLED_TYPE, { enabled: true }); agree('one more');
   assert.equal(j.copies(), copies + 1);
-  j.truncate(1); agree('a shorter journal');
+  j.reload(1, entry => entry); agree('the session loaded again, shorter');
   j.message('after the cut'); j.message('and more'); agree('grown again past its earlier length');
+  j.reload(j.length(), entry => entry); agree('loaded again with as many entries and the same ids: other entry objects');
   j.replace('other'); agree('another session');
   j.message('its first entry'); agree("the other session's entry");
 });

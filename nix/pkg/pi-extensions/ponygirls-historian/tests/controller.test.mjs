@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { ModelRuntime, ModelRegistry } from '@earendil-works/pi-coding-agent';
+import { ModelRuntime, ModelRegistry, SessionManager } from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { HistorianWorker } from '../src/worker.ts';
 import { HistorianController } from '../src/controller.ts';
@@ -22,8 +22,8 @@ function fixture(t) {
   const model = { provider: 'fixture', id: 'scripted', thinking: 'off' };
   const defaults = { enabled: true, model, approvedModel: model, focus: DEFAULT_FOCUS };
   preferences.write(defaults);
-  const entries = [];
-  const ctx = { cwd: dir, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getLeafId: () => entries.at(-1)?.id ?? null, getEntries: () => entries },
+  const entries = [], header = {};
+  const ctx = { cwd: dir, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getHeader: () => header, getEntryCount: () => entries.length, getEntries: () => entries },
     modelRegistry: { find: () => undefined }, ui: { notify() {} } };
   const events = { emit() {} };
   const pi = { events, appendEntry(customType, data) { entries.push({ type: 'custom', id: `entry-${entries.length}`, parentId: null, timestamp: new Date().toISOString(), customType, data }); } };
@@ -457,6 +457,7 @@ function countJournalCopies(ctx) {
   return () => copies;
 }
 const userEntry = id => ({ type: 'message', id, parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic task', timestamp: 1 } });
+const scripted = { proposals: [], metrics: { responseChars: 2, usage: null }, meta: { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null } };
 
 test('a reconcile at rest copies no journal and writes no file or database row, on and idle and switched off', async t => {
   const { make, preferences, entries, defaults, dir, ctx } = fixture(t);
@@ -511,4 +512,22 @@ test('an entry appended after a restart over an unchanged journal is captured', 
   const second = make(); t.after(() => second.dispose()); await second.reconcile(); await second.reconcile();
   entries.push(userEntry('after-restart')); await second.reconcile(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(sent, ['after-restart']);
+});
+
+// Regression: the kept journal was taken for current while the leaf was the one of its last read. Navigation back
+// to that leaf hid what was said while off; the capture then started before it and sent it to the provider.
+test('what was said while off and then left behind by tree navigation is not captured after switching on again', async t => {
+  const { make, preferences, defaults, dir, ctx } = fixture(t); const sent = [];
+  t.mock.method(HistorianWorker.prototype, 'run', async batch => { sent.push(...batch.evidence.map(evidence => evidence.entryId)); return scripted; });
+  const manager = SessionManager.inMemory(dir); ctx.sessionManager = manager;
+  const user = content => manager.appendMessage({ role: 'user', content, timestamp: 1 });
+  const anchor = user('Said before switching off');
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  preferences.write({ ...defaults, enabled: false }); await controller.settingsChanged();
+  user('Said while off'); manager.branch(anchor);
+  preferences.write(defaults); await controller.settingsChanged();
+  const store = new JournalStore(join(controller.directory, 'journal.sqlite'), dir); t.after(() => store.close());
+  const captureStart = store.state(manager.getSessionId()).cursors.find(cursor => cursor.sourceId === 'main').offset;
+  const next = user('Said after switching on again'); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual({ captureStart, sent }, { captureStart: 2, sent: [next] });
 });
