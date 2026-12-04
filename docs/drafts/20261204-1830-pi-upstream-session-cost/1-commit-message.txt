@@ -1,25 +1,24 @@
-fix(coding-agent): copy the context event's messages only for handlers, without serializing them
+fix(coding-agent): preview a boundary without drafts from the session's own projection
 
-ExtensionRunner.emitContext() deep-copied the whole message list with
-structuredClone() before every provider request, also when no extension
-handles the request. The copy grows with the context: with 1,700 messages
-it took 140 to 180 ms per request.
+`turn_end` and `agent_before_settle` build event.context once before the
+handlers and once more after each handler. Every build created an
+in-memory SessionManager from the leaf's branch, indexed it and projected
+it, also when no handler had proposed an entry. With eight handlers and
+30,000 entries on the branch that is nine managers and 270,000 index
+insertions per turn.
 
-The copy exists so that a `context` handler can edit event.messages
-without changing the agent's messages or the session entries they belong
-to. That guarantee is kept. Handlers still receive a deep copy, made by
-cloneData(): it returns what structuredClone() returns (values,
-prototypes, shared references, cycles) and copies plain objects and dense
-arrays itself instead of serializing them. Any other value (Date, Map,
-typed array, class instance, function) sends the whole list to
-structuredClone(), which copies or rejects it as before. Two inputs that
-structuredClone() rejects are copied instead: a Proxy of a plain object
-or array, and nesting deeper than its recursion limit.
+The scratch manager exists so that proposed entries can be applied and
+validated without touching the session. That is unchanged. It is skipped
+only when no entry is proposed and the session's leaf is either absent
+(null) or an entry in the index. The scratch manager is built from that
+leaf's branch and ends on that leaf, so its projection is the session's
+projection, and the session is asked directly. A missing header still
+throws.
 
-Without a `context`, `context_with_system` or `before_provider_request`
-handler no extension receives the list or a provider payload built from
-it, so the list is passed on as it is, as it already is when no
-extension runner is bound. `before_provider_request` counts because a
-payload may hold objects of the messages it was built from (a tool
-call's arguments; the whole context for a pi-messages backend).
+The scratch manager is still built when entries are proposed, and when
+the leaf id is neither null nor an indexed entry's (a session file whose
+last entry has an empty or missing id): there the leaf's branch is empty
+while the session's projection falls back to the last entry. The preview
+is still rebuilt after every handler, the behaviour #10515 describes,
+because a handler may change event.entries in place.
 

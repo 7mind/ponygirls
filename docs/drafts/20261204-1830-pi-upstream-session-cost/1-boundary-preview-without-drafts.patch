@@ -1,14 +1,20 @@
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index d4c371c75..f615584dd 100644
+index d4c371c75..cfdc6b5b3 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
-@@ -1079,6 +1079,13 @@ export class AgentSession {
+@@ -1079,6 +1079,19 @@ export class AgentSession {
  		return manager;
  	}
  
 +	private _buildBoundaryProjection(drafts: SessionBoundaryDraft[]): SessionProjection {
-+		if (drafts.length > 0) return this._createBoundaryPreviewManager(drafts).buildSessionProjection();
-+		// Without drafts the scratch manager would hold the session's own branch and leaf.
++		// Without drafts, and with no leaf or a leaf that is an indexed entry, the scratch manager
++		// would hold the session's own branch and leaf. With any other leaf id (a journal entry
++		// without an id) it holds no entry, while the session's projection falls back to the last one.
++		const leafId = this.sessionManager.getLeafId();
++		const scratchHoldsSessionBranch = leafId ? this.sessionManager.getEntry(leafId) !== undefined : leafId === null;
++		if (drafts.length > 0 || !scratchHoldsSessionBranch) {
++			return this._createBoundaryPreviewManager(drafts).buildSessionProjection();
++		}
 +		if (!this.sessionManager.getHeader()) throw new Error("Session header is missing");
 +		return this.sessionManager.buildSessionProjection();
 +	}
@@ -16,7 +22,7 @@ index d4c371c75..f615584dd 100644
  	private _getPendingBoundaryMessages(): AgentMessage[] {
  		return [...this.agent.peekQueuedMessages(), ...this._pendingCustomMessages];
  	}
-@@ -1087,7 +1094,7 @@ export class AgentSession {
+@@ -1087,7 +1100,7 @@ export class AgentSession {
  		drafts: SessionBoundaryDraft[],
  		boundary: "turn_end" | "agent_before_settle",
  	): BoundaryContextPreview {
@@ -27,10 +33,13 @@ index d4c371c75..f615584dd 100644
  		const finalRole = llmMessages[llmMessages.length - 1]?.role;
 diff --git a/packages/coding-agent/test/suite/agent-session-boundary-preview.test.ts b/packages/coding-agent/test/suite/agent-session-boundary-preview.test.ts
 new file mode 100644
-index 000000000..c58c1ae8c
+index 000000000..12aed51e5
 --- /dev/null
 +++ b/packages/coding-agent/test/suite/agent-session-boundary-preview.test.ts
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,244 @@
++import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
 +import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 +import { afterEach, describe, expect, it, vi } from "vitest";
 +import type { BoundaryContextPreview, SessionBoundaryDraft } from "../../src/core/extensions/types.ts";
@@ -111,10 +120,12 @@ index 000000000..c58c1ae8c
 +
 +describe("AgentSession boundary preview without drafts", () => {
 +	const harnesses: Harness[] = [];
++	const tempDirs: string[] = [];
 +
 +	afterEach(() => {
 +		vi.restoreAllMocks();
 +		while (harnesses.length > 0) harnesses.pop()?.cleanup();
++		while (tempDirs.length > 0) rmSync(tempDirs.pop() as string, { recursive: true, force: true });
 +	});
 +
 +	const cases = Object.keys(sessions).flatMap((name) =>
@@ -156,6 +167,48 @@ index 000000000..c58c1ae8c
 +		},
 +	);
 +
++	it.each([
++		{ name: "an empty id", id: "" },
++		{ name: "no id", id: undefined },
++	])(
++		"previews a journal whose only message has $name through the scratch manager: nothing to continue from",
++		async ({ id }) => {
++			// The leaf id of such a journal is not an entry's: the leaf's branch is empty, while the
++			// session's own projection falls back to the last entry.
++			const dir = mkdtempSync(join(tmpdir(), "pi-boundary-preview-test-"));
++			tempDirs.push(dir);
++			const file = join(dir, "malformed.jsonl");
++			const at = new Date(0).toISOString();
++			const header = { type: "session", version: 3, id: "malformed-session", timestamp: at, cwd: dir };
++			const message = {
++				type: "message",
++				id,
++				parentId: null,
++				timestamp: at,
++				message: userMsg("malformed-id message"),
++			};
++			writeFileSync(file, `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`);
++			const harness = await createHarness({ sessionManager: SessionManager.open(file, dir) });
++			harnesses.push(harness);
++			expect(harness.sessionManager.getEntryCount()).toBe(1);
++			expect(harness.sessionManager.getBranch()).toEqual([]);
++			const scratchManagers = vi.spyOn(SessionManager, "inMemory");
++
++			for (const boundary of ["turn_end", "agent_before_settle"] as const) {
++				const preview = buildPreview(harness, [], boundary);
++				const viaScratchManager = buildPreview(harness, [probe], boundary);
++
++				expect(preview.contextEntries).toEqual([]);
++				expect(preview.contextMessages).toEqual([]);
++				expect(preview.canContinue).toBe(false);
++				expect(viaScratchManager.contextEntries.slice(0, -1)).toEqual([]);
++				expect(viaScratchManager.contextMessages).toEqual([]);
++				expect(viaScratchManager.canContinue).toBe(false);
++			}
++			expect(scratchManagers.mock.calls.length).toBe(4);
++		},
++	);
++
 +	it("gives a new list on every call, so one handler's edit of the preview does not reach the next", async () => {
 +		const harness = await createHarness({ sessionManager: sessions["a compaction"]() });
 +		harnesses.push(harness);
@@ -194,6 +247,7 @@ index 000000000..c58c1ae8c
 +		expect(withoutDrafts).toEqual(withDrafts);
 +	});
 +
++	// Related to #10515: the preview is still rebuilt after each handler, without a scratch manager.
 +	it("builds no scratch session manager during a turn whose boundary handlers propose nothing", async () => {
 +		const seen: Array<{ boundary: Boundary; messages: unknown; session: unknown }> = [];
 +		const sessionManager = SessionManager.inMemory();

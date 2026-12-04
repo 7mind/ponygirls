@@ -1,16 +1,26 @@
-fix(coding-agent): preview a boundary without drafts from the session's own projection
+fix(coding-agent): keep the path from the root to the session's leaf
 
-`turn_end` and `agent_before_settle` build event.context once before the
-handlers and once more after each handler. Every build created an
-in-memory SessionManager from the whole branch, indexed it, and projected
-it, also when no handler had proposed an entry: with eight handlers and
-30,000 entries on the branch, nine managers and 270,000 index insertions
-per turn.
+SessionManager.getBranch() walked from the leaf to the root by id on
+every call. buildSessionProjection() copied all entries, walked the same
+path twice and scanned it twice. Both run many times per turn (compaction
+checks, context usage, boundary previews, extensions). With 30,000
+entries on the branch a projection took 12 to 15 ms and a branch 3 to
+4 ms.
 
-The scratch manager exists so that proposed entries can be applied and
-validated without touching the session. Without proposed entries it holds
-the session's own branch and leaf, so its projection is the session's
-projection; the session is now asked directly. Each call still returns
-new lists, a session without a header still fails with the same error,
-and a preview with drafts is built as before.
+SessionManager now keeps the entries from a root to its current leaf.
+Entries appended to the leaf extend the kept path. Any other move of the
+leaf walks the tree again, and rebuilding the index or starting a new
+session drops the path. getBranch() returns a copy, so the array is still
+the caller's own. The exported buildSessionProjection() and
+buildContextEntries() walk once instead of twice.
+
+The results are those of the walk because an entry and its parent do not
+change once appended. Two cases where that does not suffice take the old
+path:
+- A path whose first entry names a parent that is not in the index is
+  returned and not kept, so the next call walks again and finds a parent
+  appended since.
+- When the leaf id is neither null nor an indexed entry's (a session file
+  whose last entry has an empty or missing id), buildSessionProjection()
+  calls the original function, which falls back to the last entry.
 
