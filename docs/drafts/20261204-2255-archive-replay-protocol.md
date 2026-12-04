@@ -142,3 +142,35 @@ does not survive all three is reported as depending on the model.
 - One owner, one host, six weeks.
 - Stock and flow, not behaviour: nothing here says how a model works with more pointers. That is what the
   pilot would have to show.
+
+## Amendment 1, 4 December 2026 23:20 UTC, after the first grid run
+
+Observation. The first grid run (instrument `43d7f8bee`; 852 runs, none failed) is complete. Checks 1 and 2
+hold: on the real stream the shipped planner reproduces 9,027 of 9,027 batches entry for entry and plans one
+batch the session did not make; Pi's estimate equals `tokensBefore` and Pi's preparation cuts where the session
+cut at 653 of 653 compactions. Check 3 does not hold exactly: the shipped cell, free-running, makes 9,031
+batches where the sessions made 9,027, and 16 of the 653 compactions at another request than the session. Cause:
+the floor of point 4 applied to 320 requests of the shipped cell. Those are requests whose real provider figure
+is itself below 0.9 of Pi's character estimate; the floor rewrote real figures.
+
+Fix. The floor is 0.9 of the character estimate, or the share that the session's own figure for that request
+has of the session's own context where that is lower. A branch that holds what the session held is then never
+changed by it.
+
+Additions to what is reported, with no change to the replay: the release of every batch (for a median), and
+overflow compactions, requests above 95% of the window and compactions at another request counted separately
+inside the stretches in which the session itself ran more than 6,000 tokens above its compaction level. Six
+sessions have such a stretch; Pi was not compacting there.
+
+Batches. Grid 1 is kept and labelled as hit by the floor defect; its verdict by the rule is reported beside the
+second's. Grid 2 is the amended instrument on the same corpus and the same twelve cells; the rule is applied to
+grid 2.
+
+Sensitivity cells, chosen from grid 1 as the protocol says (nearest to passing): 2,048 / 256, 1,024 / 256 and
+2,048 / 64, and 4,096 / 256 for the effect of the cap alone. The shipped cell is the same under all three
+settings, because its branch holds what the session held.
+
+An observation on the rule itself, from grid 1: criterion 4 compares a cell's overflow compactions with the
+shipped cell's, and the shipped cell has none by construction, because an overflow recovery of the session is
+a compaction given to every cell. The criterion stays as registered; the results give its counts and where
+they fall.
