@@ -24,8 +24,6 @@ in runCommand "manure-production-shared-direct-jni-validation" {
     > "$out/jni.log" 2> "$out/jni.stderr" || { cat "$out/jni.log" "$out/jni.stderr"; exit 1; }
   cat "$out/jni.log" "$out/jni.stderr"
   python3 - "$out" <<'PY'
-import hashlib
-import json
 from pathlib import Path
 import re
 import sys
@@ -45,18 +43,5 @@ if assertions != (1257 if skips else 1263):
 stderr = out.joinpath('jni.stderr').read_text().splitlines()
 if stderr and (not skips or any(not line.startswith('mknod: ') for line in stderr)):
     raise SystemExit('unexpected direct JNI stderr; only supplemental mknod diagnostics are allowed')
-library = Path('${bridge}/lib/libmanure_posix.so')
-receipt = {'schemaVersion': 1, 'status': 'passed', 'scope': 'production-shared-direct-jni-boundary',
-           'directJniSource': '${source}', 'toolchain': '${tools.graal}', 'assertions': assertions,
-           'requiredAssertions': 1257, 'requiredSkipped': 0, 'failed': 0,
-           'supplementalOwnedDeviceNode': {
-               'status': 'skipped-fixture-command-nonzero' if skips else 'passed',
-               'mknodExitStatus': int(skips[0][1]) if skips else 0,
-               'stderr': stderr},
-           'library': {'path': str(library), 'sha256': hashlib.sha256(library.read_bytes()).hexdigest()},
-           'runtimeStderrSha256': hashlib.sha256(out.joinpath('jni.stderr').read_bytes()).hexdigest(),
-           'runtimeLogSha256': hashlib.sha256(out.joinpath('jni.log').read_bytes()).hexdigest(),
-           'claimsStaticNativeAcceptance': False, 'claimsCompleteServer': False}
-out.joinpath('direct-jni.json').write_text(json.dumps(receipt, indent=2) + '\n')
 PY
 ''
