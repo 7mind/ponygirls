@@ -60,17 +60,19 @@ object PostgresAdapter extends StoreAdapter {
     "ponygirls_imperative_users" -> "id","ponygirls_indexing_preferences" -> "service||' '||owner_key")
   /** The rows the database held in [[accountTables]] at one moment, by their keys: a JSON array for each table. */
   final class AccountsHeld private[PostgresAdapter] (private[PostgresAdapter] val keys: List[String])
-  /** What the database holds in [[accountTables]] now: read once for a case, when it first asks its store for the
-    * account units or for an `Auth`. */
+  /** What the database holds in [[accountTables]] now: read once for a case, before it does anything to the
+    * accounts (PostgresStore: at its first declaration to start, or its first use of the account units or of an
+    * `Auth`). */
   private[chronicle] def accountsHeld(db: Database): AccountsHeld =
     new AccountsHeld(db.transaction(c => accountTables.map((table,key) => Sql.one(c,s"SELECT coalesce(jsonb_agg($key),'[]'::jsonb)::text FROM $table")(_.getString(1)).get)))
   /** Takes back what a case that asked for the account units or for an `Auth` (ContractStore.accounts, auth) may have
     * left, so that the next case and the next suite in the database, whatever its fixture, find what a case without
     * accounts leaves. Everything the case made through the account units is deleted, whichever `Auth` it made it
     * through (the store's own, or one the case built over the units) and also what it made by the units' own
-    * members: every row of [[accountTables]] that was not there when the case first asked (`held`), so an imperative
-    * account with its projection row and its target, an invitation, a projection row a unit activated, a
-    * fingerprint, an indexing preference. The store is emptied first (the sessions, the tokens and the receipts the
+    * members, and what its own starts made before it asked: every row of [[accountTables]] that was not there
+    * before the case did anything to the accounts (`held`), so an imperative account with its projection row and its
+    * target, an invitation, a projection row a unit activated, a fingerprint (of a user the case declared, too: a
+    * retained name), an indexing preference. The store is emptied first (the sessions, the tokens and the receipts the
     * case made, and every row that refers to a user), and its own declaration is started again afterwards (its users
     * as its configuration has them, whatever the case wrote of them or a start of it declared), when no row of the
     * case is left to collide with it; then emptied again, so that no configured token is left either. A case that
@@ -159,6 +161,8 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   private val beyond=scala.collection.mutable.Set.empty[String]
   def declaredBeyond: Set[String] = synchronized(beyond.toSet)
   def declaration(declared: Config): ArchiveDeclaration = synchronized {
+    // Before the case's first start of a declaration of its own: what the accounts' tables hold now is not the case's.
+    baseline()
     beyond++=declared.users.map(_.id).filterNot(config.users.map(_.id).toSet)
     ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   }
@@ -176,17 +180,23 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   def revokeSharing(owner: String,reader: String): Unit = db.transaction { c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group(owner,reader),reader); () }
   def disable(user: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",user); () }
-  /** What the database held of the accounts when the case first asked for the account units or for an `Auth`
-    * (PostgresAdapter.accountsHeld); none while it asked for neither. A case that asked leaves sessions and tokens
-    * and users' rows as it wrote them, may have started other declarations and may have made accounts, invitations
-    * and projection rows, through the store's `Auth`, through one it built over the units or through a unit itself:
-    * all of which the fixture then takes back (PostgresAdapter.restore). */
+  /** What the database held of the accounts before the case did anything to them (PostgresAdapter.accountsHeld):
+    * read once, when the case first asks for a declaration to start ([[declaration]]), for the account units or for
+    * an `Auth`, whichever comes first. So a row that the case's own starts made before it asked for the accounts (a
+    * fingerprint of a user it declared and then no longer declared, which is a retained name) is the case's and not
+    * the database's. A case that asks for none of the three is sent nothing. */
   private var held=Option.empty[PostgresAdapter.AccountsHeld]
-  def accountsHeld: Option[PostgresAdapter.AccountsHeld] = synchronized(held)
-  private def asked(): Unit = synchronized { if(held.isEmpty) held=Some(PostgresAdapter.accountsHeld(db)) }
+  private def baseline(): Unit = synchronized { if(held.isEmpty) held=Some(PostgresAdapter.accountsHeld(db)) }
+  /** Whether the case asked for the account units or for an `Auth`. Such a case leaves sessions and tokens and
+    * users' rows as it wrote them, may have started other declarations and may have made accounts, invitations and
+    * projection rows, through the store's `Auth`, through one it built over the units or through a unit itself: all
+    * of which the fixture then takes back (PostgresAdapter.restore), to what the database held before the case. A
+    * case that only started declarations is not taken back so: it is as it was before the accounts had a port. */
+  private var asked=false
+  def accountsHeld: Option[PostgresAdapter.AccountsHeld] = synchronized(held.filter(_ => asked))
   private val units=new PostgresAccountUnits(db)
-  def accounts: AccountUnits = { asked(); units }
-  def auth(declared: Config): Auth = { asked(); new Auth(db,declared) }
+  def accounts: AccountUnits = { synchronized { baseline(); asked=true }; units }
+  def auth(declared: Config): Auth = { synchronized { baseline(); asked=true }; new Auth(db,declared) }
   def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult =
     auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,scopes))) match {
       case Result.Token(minted) => minted
