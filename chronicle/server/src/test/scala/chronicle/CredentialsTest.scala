@@ -253,5 +253,67 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(order.toArray.toList,List[AnyRef]("the first unit ends","the second unit holds the mutex"))
   }}
 }
-final class CredentialsDummyTest extends CredentialsContract(MemoryAdapter)
+/** The in-memory leg, and what only the in-memory store has of its units (MemoryAccountUnits): it runs one unit at a
+  * time and keeps no state of before an open unit, so a unit that the work of an open unit begins is refused, whichever
+  * the two are, where PostgreSQL runs it as a transaction of its own that reads what ended units wrote. */
+final class CredentialsDummyTest extends CredentialsContract(MemoryAdapter) {
+  private def memory(run: ContractStore => Unit): Unit = MemoryAdapter.store(Fixtures.config())(run)
+  /** `unit` was begun inside an open unit: the store's refusal of it. */
+  private def refusedInside(unit: => Any)(using munit.Location): Unit = assertEquals(intercept[IllegalStateException](unit).getMessage,MemoryAccountUnits.nested)
+  private final class Abandoned extends RuntimeException("the unit's work gives up")
+
+  test("in memory a unit begun inside an open unit is refused and answers nothing: a read, a write and the count of the imperative accounts inside a write, a write and a read inside a read; the open unit goes on as it was, and units run again once it has ended, also one that threw") { memory { s =>
+    val security=s.epochs.security()
+    // The work lets the refusal end it: nothing of the unit exists. (PostgreSQL would answer this read true, the row
+    // as ended units left it; the in-memory store has only the unfinished unit's row to answer from.)
+    refusedInside(s.accounts.write { unit =>
+      assert(unit.updated("b",unit.taken("b").getOrElse(fail("the user has a projection row")),false))
+      s.accounts.read(_.enabled("b"))
+    })
+    assertEquals((s.accounts.read(_.enabled("b")),s.epochs.security()),(true,security))
+    // The work goes on after each refusal: the unit is still the open one, and takes effect when its work returns.
+    s.accounts.write { unit =>
+      assert(unit.updated("b",unit.taken("b").getOrElse(fail("the user has a projection row")),false))
+      refusedInside(s.accounts.read(_.enabled("b")))
+      refusedInside(s.accounts.write(_.enabled("b")))
+      refusedInside(s.lifecycle.activeImperativeAccounts())
+      assert(!unit.enabled("b") && unit.enabled("a"),"the open unit reads what it wrote")
+    }
+    assert(!s.accounts.read(_.enabled("b")) && s.epochs.security()>security,"the unit took effect once its work returned")
+    s.accounts.read { view =>
+      refusedInside(s.accounts.write(_.mutex("a")))
+      refusedInside(s.accounts.read(_.enabled("a")))
+      assert(view.enabled("a") && !view.enabled("b"))
+    }
+    // A unit that threw is no longer open.
+    intercept[Abandoned](s.accounts.read(_ => throw new Abandoned))
+    intercept[Abandoned](s.accounts.write(_ => throw new Abandoned))
+    assertEquals((s.accounts.write(_.enabled("a")),s.accounts.read(_.enabled("a")),s.lifecycle.activeImperativeAccounts()),(true,true,0))
+  }}
+  test("in memory a start begun inside an open unit is refused and leaves nothing: no job ended superseded, no user's row, no epoch; nor does anything exist of the open unit when its work then throws; the same start is taken once no unit is open") { memory { s =>
+    import ArchiveStateFixtures.*
+    val archive=s.archive
+    // A job of an older revision, Running under its lease, which a start ends superseded; a declaration that disables
+    // a user, whose row and whose epoch a start writes.
+    val identity=source(); val older=archive.ingest("a",revision(identity,0,question))
+    val attempt=claim(s,"a")
+    archive.ingest("a",revision(identity,1,answered))
+    val disabling=s.config.copy(users=s.config.users.map(user => if(user.id=="c") user.copy(enabled=false) else user))
+    def state()=(s.queueRow(older.jobId),s.job(older.jobId),List("a","b","c").map(s.queue.owners(_).enabled),s.epochs.security(),s.epochs.indexing())
+    val before=state()
+    assertEquals((before._2.state,before._3),(JobState.Running,List(true,true,true)))
+    var refusal=Option.empty[Throwable]
+    intercept[Abandoned](s.accounts.write { unit =>
+      assert(unit.updated("b",unit.taken("b").getOrElse(fail("the user has a projection row")),false))
+      refusal=scala.util.Try(s.lifecycle.start(s.declaration(disabling),line => fail(s"a refused start reported $line"))).failed.toOption
+      throw new Abandoned
+    })
+    assertEquals(state(),before,"nothing exists of the start, nor of the unit whose work threw")
+    assert(archive.renew(attempt,300),"the claim of the older revision's job is still current")
+    assertEquals(refusal.map(failure => (failure.getClass.getName,failure.getMessage)),Some((classOf[IllegalStateException].getName,MemoryAccountUnits.nested)))
+    s.lifecycle.start(s.declaration(disabling),_ => ())
+    assertEquals((s.job(older.jobId).state,s.job(older.jobId).error,List("a","b","c").map(s.queue.owners(_).enabled)),(JobState.Failed,Some(Jobs.supersededRevision),List(true,true,false)))
+    assert(!archive.renew(attempt,300) && s.epochs.security()>before._4)
+  }}
+}
 final class CredentialsPostgresTest extends CredentialsContract(PostgresAdapter)

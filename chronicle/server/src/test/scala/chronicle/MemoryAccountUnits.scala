@@ -19,6 +19,13 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   * `MemoryAccountRows.store` under Chronicle's rules, told to advance the security epoch for each session the unit
   * removes, as PostgreSQL's triggers do. A user row that a write changes advances it too; a new row does not.
   *
+  * No unit inside a unit. A unit that the work of an open unit begins is refused ([[MemoryAccountUnits.nested]]),
+  * whichever the two are: a unit that may write, one that only reads, the accounts' part of a start, the count of
+  * the imperative accounts. The archive keeps no state of before the open unit, so it could answer such a unit only
+  * from the unfinished unit's rows, and it answers nothing instead; PostgreSQL runs it as a transaction of its own,
+  * which reads what ended units wrote. What the library tells of a unit (`installing`, each session's end) runs
+  * inside the unit that raised it and begins none.
+  *
   * Strict: it answers nothing it does not keep. The owners' indexing preferences are the archive's own
   * (`indexingChoices`, which its claims and reads judge by), not the library's rows: the store of a unit refuses
   * them. The archive keeps no key of a second factor: the diagnostic that counts by one is refused. */
@@ -26,7 +33,18 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   import MemoryAccountUnits.*
   private val rows=new MemoryAccountRows(clock)
   private def users: mutable.LinkedHashMap[String,User] = archive.users
+  /** Whether a unit is open on the archive: begun and not ended. Read and written under the archive's lock. */
   private var open=false
+  /** One unit at a time, and none inside another: every kind of unit runs through here (a unit that may write, one
+    * that only reads, the accounts' part of a start, the count of the imperative accounts). Under the archive's lock
+    * a unit of another thread waits for the open one; the lock is reentrant, so a unit that the open unit's own
+    * thread begins would run inside it, and is refused instead ([[MemoryAccountUnits.nested]]). The refusal leaves
+    * the open unit open; a unit is no longer open once its work returned or threw. */
+  private def alone[A](unit: => A): A = archive.monitor.synchronized {
+    if(open) throw new IllegalStateException(nested)
+    open=true
+    try unit finally open=false
+  }
   /** What the library is told in a unit: each session the unit removes advances the security epoch. */
   private def effects(installation: () => Unit): AccountEffects = new AccountEffects {
     def installing(): Unit = installation()
@@ -55,17 +73,16 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def updated(user: String,credential: String,enabled: Boolean): Boolean = users.get(user).fold(false) { known => changed(user,known.copy(credential=credential,enabled=enabled)); true }
     def retained(name: String): Boolean = users.exists((id,row) => ImperativePolicy.fold(id)==name || ImperativePolicy.fold(row.login)==name)
   }
-  def write[A](work: AccountUnit => A): A = archive.monitor.synchronized {
-    if(open) throw new IllegalStateException("the in-memory archive runs one account unit at a time: a unit inside a unit")
-    open=true
+  def write[A](work: AccountUnit => A): A = alone {
     val before=archive.kept()
-    try rows.unit(work(new Writing)) catch { case failure: Throwable => before(); throw failure } finally open=false
+    try rows.unit(work(new Writing)) catch { case failure: Throwable => before(); throw failure }
   }
-  def read[A](work: AccountReading => A): A = archive.monitor.synchronized(work(new Reading))
+  def read[A](work: AccountReading => A): A = alone(work(new Reading))
 
-  /** The accounts' part of a start's first phase, inside the phase and under the archive's lock: `phase` with the
-    * library's rows as it found them when it throws. The archive puts back what is its own. */
-  def phase[A](work: => A): A = rows.unit(work)
+  /** The accounts' part of a start's first phase, inside the phase and under the archive's lock: `phase` as one
+    * unit, with the library's rows as it found them when it throws. The archive puts back what is its own. A start
+    * that the work of an open unit begins is refused here, before its phase changed anything. */
+  def phase[A](work: => A): A = alone(rows.unit(work))
   /** A start's installation of the declared users and of the configured tokens, the library's, as
     * PostgresLifecycle makes it: the switch of the imperative accounts and the tokens are read here, before a user
     * is written; the installation refuses what it refuses with the start's one text; in its `installing` the
@@ -95,10 +112,12 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       active.foreach(user => changed(user.id,users(user.id).copy(enabled=true,credential=user.passwordHash.getOrElse(throw AccountFailure("unavailable")))))
     }
   }
-  /** The first diagnostic: the library's count. */
-  def activeImperative(): Int = archive.monitor.synchronized(rows.reads(ChronicleAccounts.rules).activeImperativeUsers())
+  /** The first diagnostic: the library's count, a unit that only reads. */
+  def activeImperative(): Int = alone(rows.reads(ChronicleAccounts.rules).activeImperativeUsers())
 }
 object MemoryAccountUnits {
+  /** The refusal of a unit that the work of an open unit begins. */
+  val nested = "the in-memory archive runs one account unit at a time: a unit inside a unit"
   /** A row of the projection (`ch_users`): what the last start declared, what earlier starts left, disabled, and the
     * imperative accounts that have been active. */
   final case class User(login: String,enabled: Boolean,credential: String)
