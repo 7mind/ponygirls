@@ -673,11 +673,12 @@ slot was read says nothing of that read. Where each ending reads the slot:
 | the restart exit (the server no longer knows the writer: no attempt can land) | the one with the floor, and the only read of the slot | 1 |
 | the close, after the head has moved past the slot | the one with the floor, and the only read after the head moved | 1 |
 | the close, after its void header was acknowledged | the one with the floor, and the only read after the void header | 1 |
+| a repeat, or a void header, that the server refused by its check of the head | the one with the floor, and the only read after the refusal | 1 |
 | an acknowledged block (the hot path) | the read-back by itself, which nearly always finds the unit's header; only a slot it found empty is read once more, with the floor, before the unit goes on to the next slot | 1, or 2 for an empty slot |
 
-At the first three an empty slot leads to the report that nothing of the unit exists, so the reading with the
+At the first four an empty slot leads to the report that nothing of the unit exists, so the reading with the
 floor is the first read of the slot there: nothing can pass between two statements, there being one. (Each of
-them read the slot by a statement of its own first and with the floor afterwards, and only the second decided: a
+the first three read the slot by a statement of its own first and with the floor afterwards, and only the second decided: a
 floor that passed the slot between the two made a unit unknown that was absent when the first ran. The reviewer's
 schedule: a restart has fenced the writer; its read of the slot is answered empty while no floor is above it; the
 process is suspended before its next statement; another writer takes the slot, the log goes on, a pass collects
@@ -694,7 +695,7 @@ reading. The read-back stays a statement of its own because it is every commit's
 all but a store that lost a token.
 
 *No caller, no floor.* For a caller that was told `outcome-unknown` at its deadline nothing is read for the floor's
-sake, also where the deadline passes while the wait for that statement is computed: at the three endings the slot is
+sake, also where the deadline passes while the wait for that statement is computed: at these endings the slot is
 then read by itself, as before a floor existed, for what the writer needs of it, and after an empty read-back nothing
 more is read and the slot is taken as it was read. So such a unit's block goes on to the next slot also past a slot
 that a pass emptied; the server keeps it from being published there, by its check of the head, and the engine
@@ -1697,7 +1698,9 @@ Owner decision Q317 ("the server checks the head at every commit"). `control` ha
 void or not, read by the end of the headers' keys as the opening read of a unit reads it, and 0 where the table
 holds no header. A slot whose token was used up holds none, so the block for the next slot, with the same `prev`,
 is taken. Header rows alone are judged: a block's other rows repeat their header's `prev` and are not asked
-(`HeadCheckSuite`, with blocks sent straight to the server).
+(`HeadCheckSuite`, with blocks sent straight to the server). A collection pass meets the check as a writer does
+and nowhere else: its floor's unit is a unit, whose block is judged like any other, and its deletes rewrite
+parts, which no constraint judges (`CollectionSuite`, and `RandomisedSuite`'s run with passes).
 
 **Why this form** (26.10.4.207; `.local/storage-ports/evidence/engine-head-check/probes/`, `p01` and `p05`). A
 scalar subquery over the table itself is refused where the table is created (code 60); a subquery of `IN` is
@@ -1767,7 +1770,7 @@ each row against scripted answers, `FaultSuite` through a proxy before the serve
 | 469, `registered` | the server restarted since the writer registered | the only attempt: `store-unavailable`, and the next unit registers anew; after an attempt in doubt: the restart exit |
 | 469, `follows_head` | the head was not the unit's `prev` when the server judged the block; every later attempt is refused the same way | the only attempt: `conflict-with-writer`, and nothing is read; after an attempt in doubt: one read of the slot with the recorded floor, where the unit's own commit id is the unit committed (the attempt in doubt had landed, and itself moved the head), another's and an empty slot are `conflict-with-writer`, and an empty slot below a recorded floor is `outcome-unknown` |
 | 469, `not_stale` or `lease` | the block was judged while its `prev` was the head, and is too old or its lease has ended | the only attempt: `unit-too-long`, `lease-ended`; after an attempt in doubt: the close |
-| anything else, or no answer: a lost answer, another error ("Open points" has those that never change), an answer that does not name the statement's query id | nothing of the block's outcome | the same block again after a pause; the caller is told `outcome-unknown` at the unit's deadline |
+| anything else, or no answer: a lost answer; an answer that does not name the statement's query id; any other error, those that the server answers at every attempt among them (403, code 497: the user's `INSERT` revoked; 500, code 241: a memory limit below the block; 500, code 469 under the name of a constraint that is none of the engine's; 404, code 60: `control` renamed away; a profile under which the check's read fails: "Open points") | nothing of the block's outcome | the same block again after a pause; the caller is told `outcome-unknown` at the unit's deadline |
 
 | The server's answer to a void header | What the engine does |
 |---|---|
