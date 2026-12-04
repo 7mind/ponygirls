@@ -637,6 +637,9 @@ try {
       assert.deepEqual(await fragments(), ["ty"], "only one hint request may be in flight");
     } finally { release(); }
     await page.getByRole("option", { name: "type:", exact: true }).waitFor();
+    // The caret is inside the token: the suggestion would replace all of it, so it is not preselected and the reader chooses it.
+    assert.equal(await query(page).getAttribute("aria-activedescendant"), null);
+    await query(page).press("ArrowDown");
     await query(page).press("Enter");
     assert.equal(await query(page).inputValue(), "type:");
     assert.equal(await query(page).evaluate((element) => element.selectionStart), 5);
@@ -646,19 +649,183 @@ try {
 
   await check("dismissed query completions do not reopen after a delayed response", async () => {
     const { page, done } = await open();
-    let resolveRequest;
-    const pending = new Promise((resolve) => { resolveRequest = resolve; });
-    await page.route("**/api/v1/complete", (route) => resolveRequest(route));
     const input = query(page);
-    await input.fill("ty");
-    const route = await pending;
+    const listbox = page.getByRole("listbox", { name: "Query suggestions" });
+    await input.fill("t");
+    await page.getByRole("option", { name: "type:", exact: true }).waitFor();
+    // From here the answers are held: the reader acts while the suggestions for the text as it is now are under way.
+    const held = [];
+    let arrived = () => {};
+    await page.route("**/api/v1/complete", (route) => { held.push(route); arrived(); });
+    const nextHeld = () => held.length > 0 ? Promise.resolve(held.shift()) : new Promise((resolve) => { arrived = () => resolve(held.shift()); });
+    const answer = async (route, suggestions) => {
+      const response = page.waitForResponse((value) => value.url().endsWith("/api/v1/complete"));
+      await route.fulfill({ json: { suggestions } });
+      await (await response).finished();
+      await frames(page);
+    };
+    // Escape dismisses the suggestions still shown for the earlier text; the late answer does not bring them back.
+    await input.press("y");
+    let route = await nextHeld();
+    assert.equal(await listbox.count(), 1);
     await input.press("Escape");
-    const response = page.waitForResponse((value) => value.url().endsWith("/api/v1/complete"));
-    await route.fulfill({ json: { suggestions: ["type:"] } });
-    await (await response).finished();
-    await frames(page);
-    assert.equal(await page.getByRole("listbox", { name: "Query suggestions" }).count(), 0);
+    assert.equal(await listbox.count(), 0);
+    await answer(route, ["type:"]);
+    assert.equal(await listbox.count(), 0);
     assert.equal(await input.inputValue(), "ty");
+    // A search submitted before its suggestions arrive: they do not open over the results.
+    await input.fill("hello");
+    route = await nextHeld();
+    const submitted = page.waitForRequest((request) => request.url().endsWith("/api/v1/query/analyze") && request.postDataJSON().query === "hello");
+    await input.press("Enter");
+    await submitted;
+    await answer(route, ['id:"ui:note"']);
+    assert.equal(await listbox.count(), 0);
+    assert.equal(await input.inputValue(), "hello");
+    await done();
+  });
+
+  await check("a suggestion is preselected only when it completes the typed term: Enter searches plain text and a term complete as typed", async () => {
+    const { page, done } = await open();
+    const input = query(page);
+    const listbox = page.getByRole("listbox", { name: "Query suggestions" });
+    const options = listbox.getByRole("option");
+    const selected = () => listbox.locator('[role="option"][aria-selected="true"]').allTextContents();
+    /** What the popup's key legend says Enter does. */
+    const enterDoes = () => list(page).locator(".query-suggest footer > span").nth(1).textContent();
+    const analyzed = (text) => page.waitForRequest((request) => request.url().endsWith("/api/v1/query/analyze") && request.postDataJSON().query === text);
+    // "ui" begins no field and no operator: the keys that contain it are offered and none of them is preselected.
+    await input.fill("ui");
+    await page.getByRole("option", { name: 'id:"ui:note"', exact: true }).waitFor();
+    assert.equal(await input.getAttribute("aria-activedescendant"), null, "plain text preselects nothing");
+    assert.deepEqual(await selected(), []);
+    assert.equal(await enterDoes(), "Enter search");
+    let submitted = analyzed("ui");
+    await input.press("Enter");
+    await submitted;
+    assert.equal(await input.inputValue(), "ui", "Enter searches the text as typed");
+    await listbox.waitFor({ state: "detached" });
+    // After a space nothing of the next term is typed: the fields and operators are offered, none is preselected.
+    await input.fill("hello ");
+    await page.getByRole("option", { name: "project:", exact: true }).waitFor();
+    assert.equal(await input.getAttribute("aria-activedescendant"), null, "an empty term preselects nothing");
+    submitted = analyzed("hello ");
+    await input.press("Enter");
+    await submitted;
+    await counter(page).getByText("All 1 record loaded", { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), "hello ");
+    assert.equal(await listbox.count(), 0, "the submission closes the suggestions");
+    // The arrows choose among suggestions that are not preselected: down from the top, up from the bottom.
+    await input.fill("ui");
+    await page.getByRole("option", { name: 'id:"ui:note"', exact: true }).waitFor();
+    await input.press("ArrowUp");
+    assert.equal(await input.getAttribute("aria-activedescendant"), await options.last().getAttribute("id"));
+    await input.press("ArrowDown");
+    assert.equal(await input.getAttribute("aria-activedescendant"), await options.first().getAttribute("id"));
+    assert.equal(await enterDoes(), "Enter insert");
+    const first = await options.first().textContent();
+    await input.press("Enter");
+    assert.equal(await input.inputValue(), `${first} `, "Enter inserts the suggestion the reader chose");
+    // A term that is complete as typed is searched, although other values of its field are offered.
+    await input.fill("type:todo");
+    await page.getByRole("option", { name: "type:fact", exact: true }).waitFor();
+    assert.equal(await input.getAttribute("aria-activedescendant"), null, "a complete term preselects nothing");
+    submitted = analyzed("type:todo");
+    await input.press("Enter");
+    await submitted;
+    await list(page).getByRole("button", { name: "ui:todo", exact: true }).waitFor();
+    assert.equal(await input.inputValue(), "type:todo");
+    // The beginning of a field or of a value preselects the suggestion that continues it, wherever it is in the list.
+    await input.fill("ty");
+    await page.getByRole("option", { name: "type:", exact: true }).waitFor();
+    assert.deepEqual(await selected(), ["type:"]);
+    await input.fill("type:t");
+    await page.getByRole("option", { name: "type:todo", exact: true }).waitFor();
+    assert.deepEqual(await options.allTextContents(), ["type:fact", "type:todo"], "the server offers every value of the field");
+    assert.deepEqual(await selected(), ["type:todo"]);
+    await input.press("Enter");
+    assert.equal(await input.inputValue(), "type:todo ");
+    // A field prefix offers its values, not itself, and preselects the first of them.
+    await input.fill("type:");
+    await page.getByRole("option", { name: "type:fact", exact: true }).waitFor();
+    assert.deepEqual(await options.allTextContents(), ["type:fact", "type:todo"]);
+    assert.deepEqual(await selected(), ["type:fact"]);
+    // The caret inside a term: the field's own prefix is offered and would replace the whole term. Enter searches the term.
+    await input.fill("type:fact");
+    await input.evaluate((element) => element.setSelectionRange(2, 2));
+    await input.press("Control+Space");
+    await page.getByRole("option", { name: "type:", exact: true }).waitFor();
+    assert.equal(await input.getAttribute("aria-activedescendant"), null, "a term that goes on after the caret preselects nothing");
+    submitted = analyzed("type:fact");
+    await input.press("Enter");
+    await submitted;
+    assert.equal(await input.inputValue(), "type:fact");
+    await done();
+  });
+
+  await check("the suggestions stay while the reader types: the earlier ones are shown, and cannot be inserted, until the next ones replace them", async () => {
+    const { page, done } = await open({ clock: true });
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 1000));
+    const input = query(page);
+    const listbox = page.getByRole("listbox", { name: "Query suggestions" });
+    const options = listbox.getByRole("option");
+    const shown = (texts) => page.waitForFunction((expected) => JSON.stringify([...document.querySelectorAll('[role="listbox"][aria-label="Query suggestions"] [role="option"]')]
+      .map((option) => option.textContent)) === JSON.stringify(expected), texts);
+    await input.fill("t");
+    await page.clock.runFor(250);
+    await shown(["type:", "tag:", "tags:"]);
+    assert.equal(await input.getAttribute("aria-activedescendant"), await options.first().getAttribute("id"));
+    // The next key: no time has passed and no answer has come, and the list has not gone.
+    await input.press("a");
+    assert.equal(await input.inputValue(), "ta");
+    assert.deepEqual(await options.allTextContents(), ["type:", "tag:", "tags:"], "the earlier suggestions stay in place");
+    assert.equal(await listbox.getAttribute("aria-busy"), "true");
+    assert.equal(await input.getAttribute("aria-activedescendant"), null, "a suggestion for an earlier text is not preselected");
+    await input.press("ArrowDown");
+    assert.equal(await input.getAttribute("aria-activedescendant"), null, "nor chosen with the arrows");
+    await options.first().click();
+    assert.equal(await input.inputValue(), "ta", "nor inserted with the pointer");
+    // The pointer leaves the list: a suggestion under it becomes the active one when the pointer moves.
+    await page.mouse.move(0, 0);
+    await page.clock.runFor(250);
+    await shown(["tag:", "tags:"]);
+    assert.equal(await listbox.getAttribute("aria-busy"), "false");
+    assert.equal(await input.getAttribute("aria-activedescendant"), await options.first().getAttribute("id"));
+    // A choice belongs to the state it was made in: a text typed and deleted again starts from the preselected suggestion.
+    await input.press("ArrowDown");
+    assert.equal(await input.getAttribute("aria-activedescendant"), await options.last().getAttribute("id"));
+    await input.press("z");
+    await input.press("Backspace");
+    assert.equal(await input.inputValue(), "ta");
+    assert.deepEqual(await options.allTextContents(), ["tag:", "tags:"]);
+    assert.equal(await input.getAttribute("aria-activedescendant"), null, "the earlier choice does not come back with the earlier text");
+    assert.equal(await listbox.getAttribute("aria-busy"), "true");
+    await page.clock.runFor(250);
+    await page.waitForFunction(() => document.querySelector('[role="listbox"][aria-label="Query suggestions"]')?.getAttribute("aria-busy") === "false");
+    assert.equal(await input.getAttribute("aria-activedescendant"), await options.first().getAttribute("id"));
+    // Text with no suggestion: the list goes when that answer has come, not at the key.
+    await input.fill("tazzz");
+    assert.equal(await listbox.count(), 1);
+    await page.clock.runFor(250);
+    await listbox.waitFor({ state: "detached" });
+    // Enter while the list is that of an earlier text searches what is typed.
+    await input.fill("t");
+    await page.clock.runFor(250);
+    await shown(["type:", "tag:", "tags:"]);
+    await input.press("z");
+    const submitted = page.waitForRequest((request) => request.url().endsWith("/api/v1/query/analyze") && request.postDataJSON().query === "tz");
+    await input.press("Enter");
+    await submitted;
+    assert.equal(await input.inputValue(), "tz");
+    await listbox.waitFor({ state: "detached" });
+    // An error of the suggestions goes with the next key: it is not left over another draft.
+    await page.route("**/api/v1/complete", (route) => route.fulfill({ status: 500, body: "unavailable" }));
+    const unavailable = list(page).getByText("Query suggestions unavailable.", { exact: true });
+    await input.fill("ty");
+    await page.clock.runFor(250);
+    await unavailable.waitFor();
+    await input.press("p");
+    await unavailable.waitFor({ state: "detached" });
     await done();
   });
 

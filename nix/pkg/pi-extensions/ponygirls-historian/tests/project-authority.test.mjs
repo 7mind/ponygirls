@@ -52,6 +52,7 @@ function fixture(t) {
   }));
 
   const entries = [];
+  const header = {};
   let trusted = true;
   let auditHook = () => {};
   const pi = {
@@ -84,6 +85,8 @@ function fixture(t) {
       isProjectTrusted: () => trusted,
       sessionManager: {
         getSessionId: () => 'same-root',
+        getHeader: () => header,
+        getEntryCount: () => entries.length,
         getEntries: () => entries,
       },
     };
