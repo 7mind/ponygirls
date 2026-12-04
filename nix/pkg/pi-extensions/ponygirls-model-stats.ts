@@ -40,9 +40,9 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { TableViewport } from "./table-viewport.ts";
-import { readStatsRecords, registerStatsCollector } from "./ponygirls-model-stats-collector.ts";
+import { createStatsCollector, readStatsRecords } from "./ponygirls-model-stats-collector.ts";
 
-import { getSelectListTheme, type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
+import { getSelectListTheme, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import {
 	matchesKey,
 	parseKey,
@@ -56,12 +56,13 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 
-import { frameTitle, hintAt, KEY, keyHints, type InlinePane, type KeyHint, type Span } from "@ponygirls/pi-ui";
+import { frameTitle, hintAt, KEY, keyHints, PONY_ENTER, PONY_ORDER, providePonyEntry, type InlinePane, type KeyHint, type Span } from "@ponygirls/pi-ui";
 
 import {
 	type BreakdownSummaries,
 	type ColumnSet,
 	DEFAULT_SORT,
+	performanceOverview,
 	renderStatsScreen,
 	shownColumns,
 	shownSort,
@@ -72,6 +73,7 @@ import {
 	WINDOWS,
 } from "./ponygirls-model-stats-state.ts";
 
+const PERFORMANCE_GLYPH = "📈";
 const SORT_PICKER_TITLE = "Sort by";
 const SORT_PICKER_HINTS: readonly KeyHint[] = [
 	{ key: KEY.enter, action: "select" },
@@ -272,7 +274,7 @@ function fitLine(line: string, width: number): string {
 }
 
 export default function (pi: ExtensionAPI): void {
-	registerStatsCollector(pi, process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"));
+	const collector = createStatsCollector(pi, process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"));
 
 	pi.registerCommand("perf", {
 		description: "Per-model response time and throughput",
@@ -287,5 +289,15 @@ export default function (pi: ExtensionAPI): void {
 			// In place, replacing the editor, as /usage does. An overlay is a popup.
 			await ctx.ui.custom<void>((tui, theme, _kb, done): InlinePane => new StatsView(theme, tui, summaries, () => done(), () => tui.requestRender()));
 		},
+	});
+
+	// The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
+	providePonyEntry<ExtensionContext>(pi.events, {
+		id: "performance",
+		title: "Performance",
+		glyph: PERFORMANCE_GLYPH,
+		order: PONY_ORDER.performance,
+		actions: [{ key: PONY_ENTER, label: "perf", command: "perf" }],
+		summary: () => performanceOverview(collector.lastSample()),
 	});
 }
