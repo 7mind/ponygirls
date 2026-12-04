@@ -120,7 +120,7 @@ abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
     yield () }
   }
 
-  test("start-up refuses, as migration-required, a binding another start stored between its observation and its adoption, and never overwrites it") {
+  if leg.offers(LegOffer.Backend) then test("start-up refuses, as migration-required, a binding another start stored between its observation and its adoption, and never overwrites it") {
     leg.resource.use { fixture =>
       val store = fixture.backend.binding(fixture.config)
       val files = RootDirectories(fixture.root,fixture.lease,None,None)
@@ -156,7 +156,7 @@ abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
     yield () }
   }
 
-  test("every unit of work finds the same view, whose store identity is fixed for the store and differs from another store's") {
+  if leg.offers(LegOffer.Start) then test("every unit of work finds the same view, whose store identity is fixed for the store and differs from another store's") {
     bound { (deployment,migration,own) => leg.deployment.use { elsewhere => for
       first <- migration.snapshot(identity)
       second <- migration.read(identity)
@@ -253,7 +253,7 @@ abstract class RootBindingContract(leg: StoreLeg) extends munit.FunSuite:
     yield () }
   }
 
-  test("every unit of work refuses while another client of the store is connected, a start that uses the store included, and writes nothing") {
+  if leg.offers(LegOffer.ClientSample) then test("every unit of work refuses while another client of the store is connected, a start that uses the store included, and writes nothing") {
     deployed { (deployment,files) =>
       val own = RootBinding.physical(files.payload)
       def refusedBeside(port: RootMigrationStore,first: RootMigrationPlan): IO[Unit] =
