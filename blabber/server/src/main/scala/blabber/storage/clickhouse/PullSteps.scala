@@ -1,0 +1,286 @@
+package blabber.storage.clickhouse
+
+import blabber.domain.CallerStanding
+import blabber.storage.{ChatTransaction, Pending, PullRule, SessionPull}
+import cats.effect.{Deferred, IO}
+import cats.effect.kernel.Outcome.{Canceled, Errored, Succeeded}
+import cats.syntax.all.*
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import ponygirls.clickhouse.ReadLimits
+import ponygirls.runtime.RuntimeFailure
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.collection.mutable
+import scala.util.control.{NoStackTrace, NonFatal}
+
+/** What a suite puts into the steps in which a storage writes the acknowledgements of its pulls ([[PullSteps]]): a
+  * constructor value of the storage, and no part of the port. A serving process has [[StepHook.None]].
+  *
+  * '''What it holds.''' [[unit]] runs the unit of work of one step. A suite waits there for a gate of its own before
+  * it runs the unit: a step is then held before its unit arrives in the engine's queue of units that may write,
+  * outside every unit of the engine and after the step before it has ended, since steps run one at a time. While it
+  * is held, no pull that has read its answer is taken, recorded or answered; pulls go on reading their answers and
+  * wait for the step; and every other unit of work, one that only reads or one that may write, runs and takes effect,
+  * because nothing of the engine is held. When the suite lets the unit run, that one step takes what waits, in the
+  * order in which it came, as far as a step reaches ([[PullSteps.reach]]). That is what the held cases need: a
+  * pull's answer and its step apart, with whatever the case places between the two.
+  *
+  * '''What it does not hold.''' Nothing inside a step: not the time between its read and its writes, nor that between
+  * its block and the block's read-back. What falls there is the engine's to show, by its own fixtures: a second
+  * engine over the database, a server that is killed, a unit that waits in the queue.
+  *
+  * The same member is where a suite puts a store that fails between the steps and the storage's own units, so that a
+  * failure it is armed with is the failure of a step: refused, so that nothing of the step exists, or lost after the
+  * step's unit took effect. */
+trait StepHook {
+  /** Runs the unit of work of one step: `work` once, in one unit of work of the storage that may write, which
+    * `transaction` begins, or in what a suite puts around that. What it fails with is the step's failure, and that of
+    * every pull the step took. Where its effect is cancelled, by itself or by anything it runs, the step is over as
+    * one of whose unit the storage does not know the outcome: every pull it took fails `outcome-unknown`, and so does
+    * what waits for it where its work had not begun; the unit, where it runs on, runs to its end, and the work of a
+    * step that is over takes no pull. */
+  def unit[A](transaction: (ChatTransaction => A) => IO[A])(work: ChatTransaction => A): IO[A]
+  /** Told how many pulls a step took, once its unit has ended well and before any of those pulls is answered: every
+    * pull the step took counts, also one that came out empty there or that its judgement refused there, of which
+    * the step wrote nothing. A step whose unit failed or was cancelled is not told. Whatever this ends with, a
+    * value, what it throws or a cancellation, the pulls are answered as the unit recorded them. */
+  def taken(pulls: Int): IO[Unit]
+}
+object StepHook {
+  /** A serving process: the unit of a step is the storage's own, as it comes, and nobody is told. */
+  val None: StepHook = new StepHook {
+    def unit[A](transaction: (ChatTransaction => A) => IO[A])(work: ChatTransaction => A): IO[A] = transaction(work)
+    def taken(pulls: Int): IO[Unit] = IO.unit
+  }
+}
+
+/** The pulls of a storage, each in two parts, as [[blabber.storage.ChatStore.pull]] lets a store run one for which a
+  * unit of work that may write is dear (the design's 2.3; owner decision Q271).
+  *
+  *  1. '''The answer''' is read in a unit that only reads ([[PullRule.atSnapshot]]): the participant, the judgement
+  *     of the caller, the head of the room and the messages are of one state, the snapshot's, which holds what every
+  *     unit and every pull that ended before the pull began wrote. It waits for no unit that writes. With the answer
+  *     the storage keeps the participant's mark as that state has it ([[ChatUnit.mark]]). A pull that answers empty,
+  *     or whose judgement throws, ends here and has written nothing.
+  *  2. '''The queue.''' What the pull decided waits here for a step. A storage holds at most `most` pulls between
+  *     the beginning of a pull and the end of its step; one beyond them fails `admission-full` before it reads.
+  *  3. '''A step''' is one unit of work that may write, and steps run one at a time, one after another without a
+  *     pause while pulls wait. When its work begins, a step takes what waits, in the order in which it came, as far
+  *     as a step reaches ([[PullSteps.reach]]: the rows it decides from are the keys of one call of several reads,
+  *     and it takes [[PullSteps.StepPulls]] pulls at the most). It reads, in one statement and before it decides anything, the description
+  *     and the acknowledged state of the participant of every pull it took and the two rows of each of their rooms.
+  *     Then it records the pulls one after another, each inside a scope of the unit, by
+  *     [[PullRule.Decided.written]]:
+  *      - where the participant's mark is the one the answer's state had, no unit has written the participant
+  *        otherwise than by an acknowledgement since, the answer stands whatever the head of the room has become,
+  *        and the acknowledgement is written as the answer's state decided it: the smaller of the cursor and the
+  *        answer's head, never the cursor ([[PullRule.Since.OnlyAcknowledgements]]);
+  *      - otherwise (the mark is another, or the participant is gone, or another participant has the session) the
+  *        pull is decided again in the step's state, its caller judged again ([[PullRule.Since.Written]]): it
+  *        answers empty and writes nothing where the participant is no longer active. A pull that is decided again
+  *        reads its messages inside the queue of units that write; where more than a page of messages lies above
+  *        its cursor the step does not read them and fails that pull `conflict-with-writer`, which the port allows
+  *        in place of deciding again: made again, the pull reads outside the queue.
+  *     Pulls of one participant that one step took are written in the order in which they came, each over what
+  *     the one before it left in the unit; the block holds the last. What the work of one pull throws (its
+  *     judgement; a row the store refuses) is that pull's alone: its scope is dropped and the step goes on. A read
+  *     that fails ends the unit, and then every pull of the step.
+  *  4. '''The end.''' A pull is answered when the unit of its step has ended: its block acknowledged and read back,
+  *     so that every unit that begins afterwards reads the acknowledgement. A step that fails, whatever the failure,
+  *     fails every pull it took with that failure. Whatever a step ends with, every pull it took is told an outcome.
+  *
+  * '''A step that cannot begin.''' A step takes its pulls when its work begins, so a step whose unit ends before
+  * that has taken none: one that the engine's queue of units that write refused or kept waiting too long, one whose
+  * engine is closing. Such a step then takes what waits at that moment, as a step that began would have (from the
+  * first on, as far as a step reaches), and fails each of those pulls with its failure. So every step, begun or not,
+  * ends by answering or failing what it took, and takes one pull at least while one waits: no pull is taken by two
+  * steps, the steps do not go on while nothing waits, and a pull that came when `n` waited before it is taken, and
+  * then answered or failed, by the `n + 1`-th step after its arrival at the latest.
+  *
+  * '''Cancellation.''' A pull is cancelable while it reads its answer, which leaves nothing, and not from the moment
+  * its answer is read to the end of its step: what it decided is written, and no answer is given without it. So
+  * nothing may leave a pull waiting for ever, and nothing does: the two paragraphs that follow.
+  *
+  * '''A step that is cancelled.''' The effect of a step's unit can end by a cancellation raised inside it (a suite's
+  * hook does that; nothing of a serving process does). The engine lets a unit that runs run to its end whatever
+  * becomes of its caller, so of such a step the storage does not know whether its block is written: every pull the
+  * step took fails `outcome-unknown`, at once, and the unit may take effect after that, as that class says of a
+  * read made right after the failure. Such a step is over when the steps mark it over, not at the cancellation
+  * (`over`): work that begins before the mark takes and writes what waits; work that begins after takes nothing;
+  * where none had begun, what waits is taken in its place, as with a step that cannot begin.
+  *
+  * '''Who runs the steps.''' The first pull that waits starts them, and they go on, in a fiber of their own, until
+  * nothing waits: no pull's caller runs a step, so none is delayed by a step that took others' pulls after its own was
+  * recorded, and a caller that goes away ends no step. Nothing holds that fiber, so nothing outside it cancels it;
+  * and it runs neither of a step's two effects itself, the unit's and the hook's hearing of what was taken, each of
+  * which runs in a fiber of its own whose end the steps read: so nothing inside them ends it either, an error or a
+  * cancellation. While a pull waits, a step follows. When the engine is closed, each step fails as the engine
+  * refuses a unit from then on (`runtime-closed`), and step by step every pull that waits fails with that.
+  *
+  * `store`: the storage's units of work. `most`: how many pulls the storage holds at once. `hook`: [[StepHook]]. */
+private[clickhouse] final class PullSteps(store: ClickHouseChatStore, most: Int, hook: StepHook) {
+  import PullSteps.{Outcome, State, Waiting}
+  private val state = new AtomicReference(State(Vector.empty, stepping = false, step = 0L, taken = None))
+  private val admitted = new AtomicInteger(0)
+
+  /** How many pulls have read their answer and wait for a step to take them. */
+  def waiting: IO[Int] = IO(state.get.queue.size)
+
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = IO.uncancelable { poll =>
+    IO(if (admitted.incrementAndGet() > most) { admitted.decrementAndGet(); throw RuntimeFailure(Places.Full) }) *>
+      // Cancelable while it reads: a unit that only reads leaves nothing. From its answer on it is not.
+      poll(store.reading((reads, unit) => PullRule.atSnapshot(reads, pull, judge).map(decided => (decided, unit.mark(decided.found))))).flatMap {
+        case None => IO.pure(Option.empty[Pending])
+        case Some((decided, mark)) => Deferred[IO, Outcome].flatMap { written =>
+          queued(Waiting(decided, judge, mark, written)) *> written.get.rethrow
+        }
+      }.guarantee(IO(admitted.decrementAndGet()).void)
+  }
+  /** The pull waits; where no step runs, the steps begin, in a fiber of their own. */
+  private def queued(pull: Waiting): IO[Unit] =
+    IO(state.getAndUpdate(now => now.copy(queue = now.queue :+ pull, stepping = true)).stepping).flatMap(stepping => if (stepping) IO.unit else steps.start.void)
+  /** Step after step until nothing waits: that nothing waits and that the steps have ended are decided together.
+    * Nothing that a step ends with ends them while a pull waits. */
+  private def steps: IO[Unit] = step.attempt *> IO {
+    var more = false
+    state.updateAndGet { now => more = now.queue.nonEmpty; if (more) now else now.copy(stepping = false) }
+    more
+  }.flatMap(more => if (more) steps else IO.unit)
+  /** `effect` in a fiber of its own, and what it ended with: its value, what it failed with, or nothing where it was
+    * cancelled. The fiber of the steps runs none of a step's two effects itself, the unit's and the hook's hearing
+    * of what was taken: an error is caught where it is raised, also where the effect is made, and a cancellation
+    * that is raised inside an effect, by the hook or by anything below it, ends that effect's fiber alone. */
+  private def ended[A](effect: => IO[A]): IO[Option[Either[Throwable, A]]] = IO.defer(effect).attempt.start.flatMap(_.join).flatMap {
+    case Succeeded(ended) => ended.map(Option(_))
+    case Errored(error) => IO.pure(Some(Left(error)))
+    case Canceled() => IO.pure(None)
+  }
+  /** One step, which fails with nothing and is ended by nothing: whatever its unit's effect ended with, every pull
+    * it took is told an outcome.
+    *  - The unit ended well: the hook is told what the step took, and whatever that hearing ends with (a value, what
+    *    it threw, a cancellation) each pull is answered as the unit recorded it.
+    *  - The unit failed: every pull the step took fails with that failure.
+    *  - The unit's effect was cancelled: every pull the step took fails `outcome-unknown`.
+    * A step whose work has not begun when it is marked over (`over`) takes then what waits, as far as a step
+    * reaches, in the work's place, and fails those pulls. */
+  private def step: IO[Unit] = IO(state.get.step).flatMap { number =>
+    ended(hook.unit(store.transaction[Vector[Outcome]]) { unit => val own = store.running; written(unit, own, begun(number)) }).flatMap { unit =>
+      IO(over(number)).flatMap { took =>
+        def fail(error: Throwable): IO[Unit] = took.merge.traverse_(_.written.complete(Left(error)))
+        (unit, took) match {
+          case (Some(Right(outcomes)), Right(pulls)) => ended(hook.taken(pulls.size)) *> pulls.zip(outcomes).traverse_((pull, outcome) => pull.written.complete(outcome))
+          case (Some(Right(_)), Left(_)) => fail(new IllegalStateException("store invariant: a step's unit ended without its work"))
+          case (Some(Left(error)), _) => fail(error)
+          // The engine lets a unit that runs run to its end whatever becomes of its caller, so the block of a step
+          // that was cancelled may yet be written: the storage does not know its outcome, and says so. What `over`
+          // took in the work's place is not written and is told the same: less than is known, and safe.
+          case (None, _) => fail(StorageFailure(StorageFailureClass.OutcomeUnknown, None))
+        }
+      }
+    }
+  }
+  /** The work of the step `number` begins, on the engine's thread of the units that may write: it takes what waits,
+    * in the order in which it came, as far as a step reaches; what came while its unit waited for its turn is in it.
+    * A step marked over (`over`) takes nothing: work that begins after that mark fails here, before it reads or
+    * writes; until the mark it takes, also where its unit's effect was cancelled. */
+  private def begun(number: Long): Vector[Waiting] = {
+    var took = Option.empty[Vector[Waiting]]
+    state.updateAndGet { now =>
+      if (now.step != number || now.taken.nonEmpty) { took = None; now }
+      else { val pulls = now.queue.take(PullSteps.reach(now.queue)); took = Some(pulls); now.copy(queue = now.queue.drop(pulls.size), taken = Some(pulls)) }
+    }
+    took.getOrElse(throw new PullSteps.Over)
+  }
+  /** The step `number` is over, and from this instant its work takes nothing: that, and what the step took, are
+    * decided together. What its work took (right); or, where it has not begun, what waits at this instant, as far
+    * as a step reaches, taken in the work's place (left). */
+  private def over(number: Long): Either[Vector[Waiting], Vector[Waiting]] = {
+    var took: Either[Vector[Waiting], Vector[Waiting]] = Left(Vector.empty)
+    state.updateAndGet { now =>
+      now.taken match {
+        case Some(pulls) => took = Right(pulls); now.copy(step = number + 1, taken = None)
+        case None => val pulls = now.queue.take(PullSteps.reach(now.queue)); took = Left(pulls); now.copy(queue = now.queue.drop(pulls.size), step = number + 1)
+      }
+    }
+    took
+  }
+  /** The work of a step in `unit`, whose rows `own` holds: the outcome of each pull, at its place. */
+  private def written(unit: ChatTransaction, own: ChatUnit, pulls: Vector[Waiting]): Vector[Outcome] = {
+    // One statement for every row the step decides from, before it decides anything.
+    own.read(pulls.flatMap(_.rows).distinct, Vector.empty)
+    pulls.map { waiting =>
+      val pull = waiting.decided.pull
+      val now = own.participantAt(pull.room, waiting.key)
+      val since = if (now.exists(own.mark(_) == waiting.mark)) PullRule.Since.OnlyAcknowledgements else PullRule.Since.Written
+      // Decided again, an active participant's pull reads what lies above its cursor: not beyond a page, in the queue.
+      def beyond: Boolean = now.exists(_.active) && own.room(pull.room).exists(_.lastSeq.toLong - pull.after.max(0) > own.messagePage)
+      if (since == PullRule.Since.Written && beyond) Left(StorageFailure(StorageFailureClass.ConflictWithWriter, None))
+      else try own.attempt(waiting.decided.written(unit, waiting.judge, since)) catch { case NonFatal(error) => Left(error) }
+    }
+  }
+}
+private[clickhouse] object PullSteps {
+  /** What a pull is answered: its answer, nothing for a pull that came out empty, or what failed it. */
+  type Outcome = Either[Throwable, Option[Pending]]
+  /** A pull whose answer is read and that waits for a step: what it decided, the judgement of its caller, the mark
+    * of its participant in the answer's state, and where its outcome is told. */
+  final case class Waiting(decided: PullRule.Decided, judge: CallerStanding => Unit, mark: ChatUnit.Mark, written: Deferred[IO, Outcome]) {
+    /** The key of the pull's participant, which its answer's state held. */
+    val key: String = Keys.participant(decided.pull.room, decided.pull.owner, Some(decided.pull.sessionKey))
+    /** The rows a step decides the pull from: its participant's description and acknowledged state, its room and
+      * the room's head. */
+    val rows: Vector[(String, String)] =
+      Vector(BlabberKinds.Participant -> key, BlabberKinds.Seen -> key, BlabberKinds.Room -> decided.pull.room, BlabberKinds.Head -> decided.pull.room)
+  }
+  /** The pulls that wait, in the order in which they came; whether the steps run; the number of the step that is
+    * not over yet, or of the next where none runs; and what that step's work took when it began: nothing while it
+    * has not begun. */
+  final case class State(queue: Vector[Waiting], stepping: Boolean, step: Long, taken: Option[Vector[Waiting]])
+  /** What the work of a step fails with where it begins when its step is over: its unit writes nothing. */
+  final class Over extends RuntimeException("a step's work began when the step was over") with NoStackTrace
+  /** How far a step reaches: the rows it decides its pulls from are the keys of one call of several reads of the
+    * engine (`ReadLimits.MaxKeys`, 256: the server refuses a request of more fields). A pull is decided from four
+    * rows, two of its participant and two of its room, and pulls share the rows they have in common: a step takes
+    * 127 pulls of the sessions of one room, 64 of sessions of 64 rooms. So a step's reads are one statement at its
+    * beginning, whatever it takes, and that statement is what a commit of several units together can declare for
+    * it. Pulls of one session share all four rows, so the rows bound none of them: the pulls a step takes are
+    * bounded beside ([[StepPulls]]).
+    *
+    * Chosen against a step of 256 pulls whose rows are read in three calls, by measurement (`blabber/README.md`,
+    * "The pull, in steps, and the admissions"; `ClickHousePullMeasurements`), at a load of 25 to 32: the pulls of
+    * 127 sessions of one room are one step of four statements, 66 ms from its beginning to the last answer; through
+    * the engine alone a unit that reads those rows in one call and puts 127 is 60 ms, and one that reads the rows
+    * of 256 in three calls and puts 256 is 118 ms. A step of 256 would record 2 170 pulls a second against 2 120 in
+    * steps of 127, and hold the queue of units that write twice as long before a post has its turn. */
+  val StepKeys: Int = ReadLimits.MaxKeys
+  /** How many pulls a step takes at the most, whatever rows they are decided from. The rows bound the pulls of
+    * different sessions and not those of one, which share all four; and a pull that is decided again in a step costs
+    * the unit its caller's judgement and a range of messages by itself, one pull after another. So a step is
+    * bounded by its pulls too, and what waits beyond is the next step's: between two steps the units that may write
+    * which arrived meanwhile have their turn.
+    *
+    * Chosen from the worst step that was measured (`blabber/README.md`, "The pull, in steps, and the admissions";
+    * `ClickHousePullMeasurements`, the part `worst`): 127 pulls of one session whose caller's credential is a row of
+    * the accounts, 200 messages above their cursor, each of about 30 bytes and without recipients or outlooks, every
+    * pull decided again after an attach of the session, at a load of 28: one step of 381 statements of the account
+    * adapter and 127 ranges, and a post that arrived as it began was answered 4.7 s later, 37 ms a pull. At those
+    * rows a unit that may write waited behind the step a sixth of the 30 s it may wait for its turn, and the step
+    * lasted a thirteenth of the 60 s a unit may last. Twice as many would be 9.5 s there and, three times slower on
+    * a loaded host, the whole of the 30 s. It is also the most a step takes of one room's sessions by its rows, so
+    * a room's wake loses nothing by it.
+    *
+    * '''What the number does not bound.''' That figure is of the lightest rows. A pull that is decided again reads
+    * a range of messages that costs what a page weighs, and a page is bounded by weight, up to one answer of the
+    * engine. A step of many such pulls over heavy pages can last longer than a unit that may write waits for its
+    * turn (the units that arrived as it began are then answered `admission-timeout`) and longer than a unit may last
+    * (the step then fails `unit-too-long`, and every pull it took with it: nothing of them exists, and made again
+    * they read outside the queue). Nothing bounds what a step spends on the pulls it decides again, and no step
+    * over heavy pages was measured (`blabber/README.md`, "What is not there yet"). */
+  val StepPulls: Int = 127
+  /** How many of `queue`, from its first on, one step takes: as many as [[StepKeys]] hold the rows of and no more
+    * than [[StepPulls]]; one at least. What waits beyond is the next step's, in the order in which it came. */
+  def reach(queue: Vector[Waiting]): Int = {
+    val rows = mutable.HashSet.empty[(String, String)]
+    val beyond = queue.indexWhere { pull => rows ++= pull.rows; rows.size > StepKeys }
+    (if (beyond < 0) queue.size else beyond).min(StepPulls)
+  }
+}
