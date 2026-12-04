@@ -60,12 +60,25 @@ final class HeldContentSuite extends munit.FunSuite:
     * It rests on how cats-effect 3.7.1 runs fibers: with a `cancelationCheckThreshold` of 1 and an
     * `autoYieldThreshold` of 2 a fiber takes one step of its run loop a turn and then hands itself, the same object
     * every time, back to the executor, which is how this runtime knows the fibers apart and takes them in the order
-    * it saw them. A case on it asserts first where it stands, before it asserts what follows from standing there:
-    * that assertion is what fails when a later version runs fibers otherwise, so no such case passes for want of
-    * its order. It is test code of this suite and of nothing else. */
+    * it saw them. A case on it asserts first where it stands, before it asserts what follows from standing there,
+    * and says in its own comment how much that first assertion establishes; a mutation of the main source is the
+    * guard of each case beside it. It is test code of this suite and of nothing else. */
   private final class Stepwise:
     private val seen = new java.util.IdentityHashMap[Runnable,Integer]
     private val ready = new java.util.ArrayList[Runnable]
+    /** Which fiber took each turn so far, each as the number under which this runtime first saw it: the fiber of
+      * the case is 0. The runtime's own record, for a case that says where it stands. */
+    private val turns = new scala.collection.mutable.ArrayBuffer[Int]
+    /** The number of the turn in progress, the turns counted from 1; and the fiber that is taking it. For an effect
+      * of a case to note where it runs. */
+    def taken: Int = turns.size
+    def running: Int = turns.last
+    /** The fiber that took turn `turn`. */
+    def tookTurn(turn: Int): Int = turns(turn-1)
+    /** The first turn after turn `after` that fiber `of` took, if it took one. */
+    def firstTurn(of: Int,after: Int): Option[Int] = (after+1 to turns.size).find(turn => tookTurn(turn) == of)
+    /** The fibers that took the turns from turn `from` on, the one in progress included. */
+    def since(from: Int): Vector[Int] = (from to turns.size).map(tookTurn).toVector
     private val steps = new ExecutionContext:
       def execute(fiber: Runnable): Unit = Stepwise.this.synchronized { seen.putIfAbsent(fiber,seen.size); ready.add(fiber); () }
       def reportFailure(cause: Throwable): Unit = throw cause
@@ -78,6 +91,7 @@ final class HeldContentSuite extends munit.FunSuite:
     private def next(): Runnable = synchronized {
       if ready.isEmpty then throw new IllegalStateException("no fiber can take a step")
       val first = (0 until ready.size).minBy(index => seen.get(ready.get(index)).intValue)
+      turns += seen.get(ready.get(first)).intValue
       ready.remove(first)
     }
     /** Runs `body` to its end on this runtime, which is given up afterwards: one case, one runtime. */
@@ -94,6 +108,21 @@ final class HeldContentSuite extends munit.FunSuite:
       finally runtime.shutdown()
   private object Stepwise:
     val Most = 100000
+  /** Whether, on [[Stepwise]], a fiber that has just told something to an older fiber takes its next step, into an
+    * uncancelable region, before the older fiber has ended it. The fiber of this question has the shape the owner's
+    * line had while its guarantee stood after the telling: tell, then enter a guarantee. As cats-effect 3.7.1 runs
+    * fibers the answer is no: the teller gives way after the step of the telling, and the older fiber's
+    * cancellation finds it before its next. A runtime on which the answer is yes does not hold an owner in the gap
+    * between its telling and its guarantee, whatever its record of turns says. */
+  private def aTellerGoesOn: Boolean =
+    val entered = new AtomicBoolean(false)
+    new Stepwise().run { for
+      told <- Deferred[IO,Unit]
+      teller <- (told.complete(()) *> IO.uncancelable(_ => IO(entered.set(true)))).start
+      _ <- told.get
+      _ <- teller.cancel
+    yield () }
+    entered.get
 
   test("a body that is read to its end closes its content, and has closed it when its run ends; nothing is held afterwards") { run { for
     (_,held) <- patient
@@ -271,16 +300,32 @@ final class HeldContentSuite extends munit.FunSuite:
     // The order of the steps holds it: the request was begun before its owner, so from the step in which the owner
     // tells it the content the owner takes no step until the request waits again, and the request, which has its
     // answer by then, waits next for the end of the service, which waits for the owner.
+    //
+    // Where the case stands is asserted first, from three things the runtime itself shows. (1) On this runtime a
+    // fiber that has told an older one takes no step into a guarantee before the older one ends it
+    // (`aTellerGoesOn`): a turn is one step, also at a telling. (2) By the runtime's record of turns, the turn
+    // before the request went on was its owner's, the telling, and every turn from there until the end was asked
+    // was the request's own: the owner took none. (3) The request has the open content, and the owner's wait was
+    // not begun. A schedule that lets the owner past its telling before the end is asked fails (1) or (2), and so
+    // fails the case before the outcome is looked at. What these do not show is the owner's place inside its own
+    // step; the mutation that moves the guarantee back behind the telling is the guard of that.
     val waiting = new AtomicBoolean(false)
     val held = new HeldContent(IO(waiting.set(true)) *> IO.never)
     val probe = new Probe
-    val (told,late) = new Stepwise().run { for
-      body <- held.open(probe.resource)(opened => opened.body(opened.value.blocks(1)))
-      told <- IO((waiting.get,probe.counts))
+    val steps = new Stepwise
+    var owner = (-1,0)
+    val (stood,late) = steps.run { for
+      // The owner is the fiber that opens the content: its number, and the turn in which it opened.
+      body <- held.open(Resource.eval(IO { owner = (steps.running,steps.taken) }).flatMap(_ => probe.resource))(opened => opened.body(opened.value.blocks(1)))
+      stood <- IO {
+        val resumed = steps.firstTurn(of = 0,after = owner._2).getOrElse(fail("the request took no turn after the open"))
+        (steps.tookTurn(resumed-1) == owner._1,steps.since(resumed).distinct,waiting.get,probe.counts)
+      }
       _ <- held.end
       late <- body.compile.drain.attempt
-    yield (told,late) }
-    assertEquals(told,(false,(1,0,0,0)),"where the case stands when it ends the service: the request has the open content, and the owner has not begun its wait")
+    yield (stood,late) }
+    assert(!aTellerGoesOn,"on this runtime a fiber that told an older one went on into a guarantee before it was ended: the case does not stand in the gap")
+    assertEquals(stood,(true,Vector(0),false,(1,0,0,0)),"where the case stands when it ends the service: the turn before the request went on was the owner's, every turn since was the request's, the owner's wait is not begun, and the request has the open content")
     assert(unavailable(late),late.toString)
     assertEquals(probe.counts,(1,1,0,0),"opened and closed once, never read, and no read refused")
   }
@@ -288,6 +333,11 @@ final class HeldContentSuite extends munit.FunSuite:
     // The first end is held inside the close of a content. What lets that close go is begun last of all, so on this
     // runtime it takes its step when no fiber begun before it can take one: when the second end, the case's own,
     // waits as well. A second end that returned at once would find the content open.
+    //
+    // The first assertion says that the content is open, in the first end's close, when the second end is begun. It
+    // does not say that what lets the close go waits for the second end: that is the runtime's order, which the
+    // case of the telling checks on this same runtime, and the mutation that makes a second end return at once is
+    // the guard of this case.
     val held = new HeldContent(IO.never)
     val probe = new Probe
     val (beside,after) = new Stepwise().run { for
