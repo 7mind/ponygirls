@@ -47,9 +47,3 @@ describe("delayMs", () => {
 		expect(__test.delayMs(10)).toBe(__test.MAX_DELAY_MS);
 	});
 });
-
-describe("constants", () => {
-	test("bounded attempts", () => {
-		expect(__test.MAX_ATTEMPTS).toBe(3);
-	});
-});

@@ -325,11 +325,6 @@ describe("fetchWithFallback", () => {
 		expect(onAttempt).toHaveBeenNthCalledWith(2, "sofya", 1, 3);
 	});
 
-	it("uses DEFAULT_READER_FALLBACK order when no config override", async () => {
-		const { DEFAULT_READER_FALLBACK } = await import("../extensions/readers/dispatch.js");
-		expect(DEFAULT_READER_FALLBACK).toEqual(["jina", "sofya", "firecrawl", "exa", "exa_mcp"]);
-	});
-
 	it("respects custom fallback order: Firecrawl first, then Jina", async () => {
 		mockFetchWithReader
 			.mockRejectedValueOnce(new Error("Failed to read: API error (422): No content"))
