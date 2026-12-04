@@ -205,6 +205,26 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
     s.enable("b")
     assertEquals(row("b"),(true,Some("b"),true))
   }}
+  on(StorePart.Accounts)("a unit that only reads is given a view that cannot write: the view is no unit that may write and its reads of the library are no store, whatever its work tests them for; it answers the projection row and the library's reads as a unit that may write answers them") { store { s =>
+    val auth=s.auth(s.config)
+    val (cookie,identity)=session(auth,"a")
+    def answers(unit: AccountReading)=(unit.enabled("a"),unit.login("a"),unit.credential("a").nonEmpty,unit.enabled("nobody"),
+      unit.accounts.browser(unit.accounts.directory(None,auth.declared),cookie).map(session => (session.userId,session.tokenId)),unit.accounts.tokens("a"))
+    val read=s.accounts.read { view =>
+      // What the work of a unit that only reads could reach by testing what it is given.
+      view match {
+        case unit: AccountUnit => fail(s"the view of a unit that only reads is a unit that may write: ${unit.getClass.getName}")
+        case _ => ()
+      }
+      view.accounts match {
+        case store: ponygirls.auth.AccountStore => fail(s"the library's reads of a unit that only reads are a store that writes: ${store.getClass.getName}")
+        case _ => ()
+      }
+      answers(view)
+    }
+    assertEquals(read,(true,Some("a"),true,false,Some(("a",identity.session.get)),Vector.empty))
+    assertEquals(s.accounts.write(answers),read)
+  }}
   on(StorePart.Accounts)("a unit that may write is atomic: of work that disabled a user's row, ended a session and then threw, nothing exists, the row, the session and the security epoch are as they were; of the same work that returned, all of it exists") { store { s =>
     val auth=s.auth(s.config)
     val (cookie,identity)=session(auth,"b"); val (other,another)=session(auth,"a")
