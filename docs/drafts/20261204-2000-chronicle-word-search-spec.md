@@ -1008,11 +1008,11 @@ quoted phrase (from a `"` to the next `"` or the end), or a run of characters th
   `words` of the rest joined by single spaces, `"`.
 - A phrase is emitted as `"`, its `words` joined by single spaces, `"`.
 - The items are joined by single spaces.
-- Items are separated by exactly six characters, U+0009 to U+000D and U+0020: the ones that separate items in
-  PostgreSQL's parser. Every other character, a no-break or an ideographic space included, belongs to its run or its
-  phrase and is cut by `words`, as PostgreSQL reads such a run as one item today **[O
-  `…/out/76-websearch-spaces.txt`, `77-websearch-ascii-spaces.txt`, `79-websearch-more.txt`: production's server, own
-  strings]**.
+- *Whitespace* in this requirement is exactly six characters, U+0009 to U+000D and U+0020: the ones that separate
+  items in PostgreSQL's parser. Every other character, a no-break or an ideographic space included, belongs to its run
+  or its phrase and is cut by `words`, as PostgreSQL reads such a run as one item today **[O
+  `…/out/76-websearch-spaces.txt`, `77-websearch-ascii-spaces.txt`, `79-websearch-more.txt`: the six and 23 other space
+  and control characters, on production's server, own strings; that no further character separates is inferred, I]**.
 
 So `gateway_deploy.py` becomes `"gateway deploy py"`, `-flake.lock terraform` becomes `-"flake lock" "terraform"`,
 `statement_timeout OR lock_timeout` becomes `"statement timeout" or "lock timeout"`, and an item without a word
@@ -1036,13 +1036,14 @@ search finds the word in paths, file names, dotted names and URLs, where today i
 that the whole-word rule lost for `terraform` and 3 of 1,051 for `gateway` **[F7, `…/out/72-mcp-lexical-totals.txt`]**.
 The parts of a camel-case name in a passage are found when typed as words. Scores change (a list holds each word
 twice); scores are the store's (Q254). A run that is exactly `or`, between whitespace or quotes and in any
-ASCII case, is the operator, as today (`"a"or"b"`); `or` with punctuation attached (`or.`), which PostgreSQL reads as
-the operator today when a term follows, is an operand and a stop word **[O `…/out/79-websearch-more.txt`]**.
+ASCII case, is the operator, as today (`"a"or"b"`); `or.`, which PostgreSQL reads as the operator today when a term
+follows, is an operand, and its word a stop word **[O `…/out/79-websearch-more.txt`]**.
 
 Words joined inside one run by `!`, `&`, `|`, `(`, `)` or `:` are a phrase. PostgreSQL's parser ends an item at each
-of these characters, so today `fn(arg)`, `a|b` and `key:value` are two terms joined by AND; rewritten they are
-`"fn arg"`, `"a b"` and `"key value"`, and a leading dash negates the whole run (`-fn(arg) x`: today
-`!fn & arg & x`, rewritten `!(fn <-> arg) & x`) **[O `…/out/78-websearch-operator-characters.txt`]**. It is the
+of these characters, so today `fn(arg)`, `alpha|beta` and `key:value` are two terms joined by AND; rewritten they are
+`"fn arg"`, `"alpha beta"` and `"key value"`, and a leading dash negates the whole run (`-fn(arg) xray`: today
+`!fn & arg & xray`, rewritten `!(fn <-> arg) & xray`) **[O `…/out/78-websearch-operator-characters.txt`,
+`80-websearch-closing-parenthesis.txt`: each of the six between two words that are no stop words]**. It is the
 hyphen's case again (R63): the run is cut as stored text is. The generator of R63 has none of these characters. A
 passage that holds the two words apart is found today and not afterwards. (Ruling of the campaign's coordinator,
 2026-12-04, which the owner may strike; the alternative is to end a run at these characters as PostgreSQL does.)
@@ -1247,3 +1248,9 @@ the coordinator's.
 | U1-C | An operand without a word has no place; an unpaired surrogate counts three bytes | R59 | the author's choices, as `TextFold.occurrence`; accepted |
 | U1-D | Words joined in one run by an operator character of a tsquery or by a colon were joined by AND and are a phrase; U4's case for it | R64, tests of section 11 | found by the coordinator while checking U1-A; measured; R62 itself is unchanged |
 | U1-E | Which `or` is the operator | R64 | U1's reader, not blocking; measured |
+
+U1's reader checked the author's correction and these texts (`…/campaign/review-u1/REVIEW-2.md`). The correction passed.
+Of the texts one sentence of R64 blocked: its example `a|b` holds a stop word, and the closing parenthesis had been
+measured only at the end of a run. Both are corrected here, the second by a further measurement
+(`…/out/80-websearch-closing-parenthesis.txt`); the sentence on `or.` and the word "whitespace" in R62 were made
+exact as the reader noted. These last corrections were not reviewed again.
