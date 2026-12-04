@@ -3958,8 +3958,9 @@ or in another order as in the base's own control, but "files of text types are s
 more (16.5; Q355, Q371) and three cases that differ by run: the deletion beside readers (identical to the base's
 second trace, not to its first) and two cases of `PostgresAdmissionSuite` that poll `pg_stat_activity` until a wait
 is seen, "runtime role is least privilege …" (which differs between the base's own two traces) and "real PG sweep
-revalidates stale idle page …", which made one poll in the seven traces of the day before and two in every trace
-of this day, the control of the first round's code among them. Twenty cases are only in the slice. No unit of an
+revalidates stale idle page …", which made one poll in the seven traces of the day before and two in this trace and
+in the control of the first round's code; a later trace of the round made one again, so its count is the run's and
+no code's. Twenty cases are only in the slice. No unit of an
 existing case changed: of the round's changes of main code only the fallbacks' (item 2) can change which units a
 request takes, and only for a request that is refused after its first unit, which no earlier case makes.
 
