@@ -689,8 +689,6 @@
               disabledMod = linuxMod.extendModules {
                 modules = [ { smind.hm.dev.llm.haystack.enable = nixpkgs.lib.mkForce false; } ];
               };
-              linuxCfg = linuxMod.config.smind.hm.dev.llm.haystack;
-              darwinCfg = darwinMod.config.smind.hm.dev.llm.haystack;
               # NixOS-mapped account: no explicit url/tokenFile; resolved
               # from osConfig service + clients mapping.
               mappedMod = (nixpkgs.lib.evalModules {
@@ -735,8 +733,6 @@
             in
             assert nixpkgs.lib.all (a: a.assertion) runtimeMod.config.assertions;
             assert runtimeMod.config.smind.hm.dev.llm.yolo.validatedSessionVariables.HAYSTACK_TOKEN == "";
-            assert linuxCfg.url == "http://127.0.0.1:47328";
-            assert darwinCfg.url == "http://127.0.0.1:47328";
             # One logical entry; literal placeholder (no secret) for Claude/Pi.
             assert linuxMod.config.programs.mcp.servers.haystack.url == "http://127.0.0.1:47328/mcp";
             assert linuxMod.config.programs.mcp.servers.haystack.headers.Authorization == "Bearer \${HAYSTACK_TOKEN}";
