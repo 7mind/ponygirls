@@ -49,8 +49,15 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
     List(Wire.secret(),"","not a secret",cookie).foreach(presented => assertEquals(refusal(auth.bearer(presented)),bearerRefused,s"a bearer of ${presented.length} characters"))
     assertEquals(List(Wire.secret(),"",tokenSecret).map(auth.accountSession),List(None,None,None))
     assertEquals(refusal(auth.refreshBrowser(tokenSecret)),sessionRefused)
-    // A wrong password and an unknown login are one refusal.
-    List("a" -> "another synthetic","nobody" -> password).foreach((login,offered) => assertEquals(refusal(signIn(auth,login,offered)),Some(DomainError("unauthorized","invalid credentials")),login))
+    // A wrong password and an unknown login are one refusal, by the legacy route's sign-in and by the account route's.
+    List("a" -> "another synthetic","nobody" -> password).foreach { (login,offered) =>
+      assertEquals(refusal(signIn(auth,login,offered)),Some(DomainError("unauthorized","invalid credentials")),login)
+      assertEquals(refusal(routeSignIn(auth,login,offered)),Some(DomainError("unauthorized","invalid credentials")),login)
+    }
+    // The account route's sign-in establishes a session of its own beside the first.
+    val (answered,routed)=routeSignIn(auth,"a")
+    assertEquals((answered.id,answered.login,auth.browser(routed).user,auth.browser(cookie)),("a",Some("a"),user("a"),session))
+    assert(auth.browser(routed).session!=session.session)
   }}
   on(StorePart.Accounts)("a user whose projection row any writer disabled is refused at once, its session and its token, at a resolution, at a re-check, at a renewal, at a sign-out and at a sign-in, and nothing of the user is ended: once the row is enabled each is accepted as it was; another user is not touched") { store { s =>
     val (token,tokenSecret)=configured("a")
@@ -178,6 +185,11 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(s.queue.owners(name),QueueSnapshot.Owner(name,true,s.catalog.preferred.profile,0L,base.indexingPolicy.defaultEnabled,0L))
     assertEquals(auth.account(identity,false)._1.origin,AccountOrigin.Imperative)
     assertEquals(auth.browser(signIn(auth,name,imperativePassword)).user,user(name))
+    // The dispatcher's sign-in, the account route's while the accounts are on: a configured login is handed back to
+    // the configured sign-in, any other is the imperative core's; a wrong password is one refusal for both.
+    assertEquals(List("a" -> password,name -> imperativePassword).map((login,offered) => auth.browser(accounts.signIn(login,offered)).user),List(user("a"),user(name)))
+    assertEquals(List("a",name,"nobody").map(login => accounts.signInReply(login,"another synthetic password").status),List(401,401,401))
+    assertEquals(auth.browser(cookie),identity)
     List(name,"former-user","former-login").foreach { taken =>
       val reply=accounts.signUpReply(taken)
       assertEquals((reply.status,reply.body.hcursor.downField("error").get[String]("code").toOption),(409,Some("username-unavailable")),taken)
