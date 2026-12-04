@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean
   * window and the server holds one window per download; at most `maxStreams` downloads run at once and the next one is
   * refused before any byte. The session's judgement is `auth`'s re-check of the reader's browser session, which the
   * store runs in the unit of each read; a window is of the size its pin states. */
-final class RawStream(db: Database,store: RawStore,auth: Auth,logger: logstage.IzLogger,policy: RawStream.Policy) {
+final class RawStream(store: RawStore,auth: Auth,logger: logstage.IzLogger,policy: RawStream.Policy) {
   import RawStream.*
   private val permits=new Semaphore(policy.maxStreams)
   /** The judgement of the reader's browser session that every read of the store runs first, in its own unit. */
