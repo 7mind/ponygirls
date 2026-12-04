@@ -101,7 +101,8 @@ trait AccountUnit extends AccountReading {
     * refused `username-unavailable` (a ponygirls.auth.AccountFailure), so that nothing is ever adopted. That refusal
     * ends the unit, whether or not its work catches it, and three things then hold. Nothing of the unit exists, of
     * what the work did before the refusal or does after it. A later use of the unit by that work fails, with a
-    * failure of the store's own. And the unit's call answers what the work returned, exactly as it answers for a
+    * failure of the store's own: a use of this view, and of the library's store and sessions that the view gave the
+    * work before the refusal. And the unit's call answers what the work returned, exactly as it answers for a
     * unit that took effect, or throws what the work threw: nothing in the answer tells that the unit was not kept,
     * so work that catches this refusal must not go on, and must not answer, as if it were. It is the one refusal of
     * this view: a store may learn of the held id or login only as it writes the row (on PostgreSQL the statement
