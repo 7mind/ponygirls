@@ -341,6 +341,14 @@ object ClickHouseAdapter extends StoreAdapter {
     * restart), flag off". */
   override def caseLease(own: Int, declared: Option[FiniteDuration]): Int =
     declared.fold(own)(bound => Math.toIntExact(Math.ceilDiv(caseBound(bound).toNanos, java.util.concurrent.TimeUnit.SECONDS.toNanos(1))))
+  /** The longest wait of a contract case for what its own run does, on this leg (decided by the integrator under the
+    * owner's decision Q394, as the lease above is by his Q387): the bound that the leg declares for the case, as
+    * [[caseBound]] gives it here; the case's own wait where the leg declares none. So such a wait is not shorter than
+    * the bound declared for the case, and a wait that ends by its time has outlasted the bound (it began after the
+    * case did): a run that is only slow is failed by the case's bound on this leg, and by no wait inside it. Asked by
+    * `ClaimOrderLargeContract`, "T5 worker run". */
+  override def caseWait(own: FiniteDuration, declared: Option[FiniteDuration]): FiniteDuration =
+    declared.fold(own)(bound => FiniteDuration(caseBound(bound).toNanos, java.util.concurrent.TimeUnit.NANOSECONDS).toCoarsest)
 }
 
 /** One started store for one case. What a case arranges or observes beside the ports is read and written through the
