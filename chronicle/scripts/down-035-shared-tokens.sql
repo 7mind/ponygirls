@@ -61,8 +61,12 @@
 -- It addresses every object in the schema public, as the other down scripts do. A dry run and an apply read the tokens
 -- from the table that their lock holds under the library's name, ponygirls_account_tokens: were that table renamed
 -- and another put under its name while the script waited for its locks, the script would judge, copy and empty the
--- table under the name, and an apply whose plan was made of other tokens than that table holds would be refused
--- (`refused-unconfirmed`).
+-- table under the name. An apply is refused (`refused-unconfirmed`) when the rows under its locks give another plan
+-- than the one it was told to expect, and for nothing else about them. A plan is made of each held token's id, of how
+-- the token is judged, of whether it is revoked and whether it is configured, of the counts and of the ledger's row:
+-- not of a token's digest, name, scopes, owner or time of creation, and not of the table. A plan that matches
+-- therefore does not show that the table, or a token's digest in it, is the one that the preflight read: where the
+-- table may have been changed since the preflight, look at its rows before the apply.
 --   psql -X -q -v ON_ERROR_STOP=1 [-v mode=preflight] -f chronicle/scripts/down-035-shared-tokens.sql    (changes nothing; prints the plan)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=dry-run -f …    (every change, then ROLLBACK)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> -v expect_plan=<token> -f …
