@@ -4299,3 +4299,42 @@ was. The second is the deletion beside readers, which differs by run (16.5). Not
 
 **Not built in this round**, by the governor's ruling, and on the follow-up list: the two mutations of 16.9 that
 move a fallback back behind the open name texts that 16.10 rewrote; given the new texts they are to be run again.
+
+## 17. Chronicle's search on a third store, first part (slice A4b-1, 2026-12-04)
+
+Branch `agent/chronicle-clickhouse-search`, base `6081211b2`; evidence
+`.local/storage-ports/evidence/chronicle-clickhouse-search/`. The design's slice A4b
+(`20261201-1717-chronicle-clickhouse-design.md`, section 7) is cut in two. This is the first part: the rows a
+published generation contributes to search, the lexical rule `words` and its column, the port `SearchIndex` under a
+`SessionScope`, and the published tags in the expression hints. The port `ArchiveIndex` (`browse`, `sourceSearch`,
+`producerSessions`, `ranking`) and what `ch.srcby` holds beyond today are the second part, A4b-2, and are not touched.
+**No statement of PostgreSQL is changed, and no case's body, name, assertion or bound.**
+
+### 17.1 The sentences of `SearchIndex` (the design's S2-PC2, for this port alone)
+
+The design planned a slice S2-PC2 that restates the ports of F5, F6 and F8 for a second store; it was never made.
+This slice does it for `SearchIndex` only (`Search.scala`, the trait's Scaladoc), before any code: comments, no
+statement and no case. The rule is this file's: a sentence may become weaker than PostgreSQL gives and never
+stronger. "Memory": `MemorySearch`; "PG": `PostgresSearch`; "here": the storage on ClickHouse as this slice builds
+it.
+
+| Where | Before | Now | Read in the three stores |
+|---|---|---|---|
+| ''What a backend defines'' | "which pieces a non-empty text matches (the lexical query language) and every score. So two backends may answer one text with different sessions in a different order" | ''What the port fixes, and what a backend defines'': the port's are the identities (a session's and a piece's id, a generation and its revision, a tag as stored), the limits (`SearchPolicy`, `TagSearchPolicy`, `SessionScopePolicy`), the stored data a read returns, and the rules in the port's own terms (corpus, filters and times, scope, the tag catalog's match and order, the order of facet values, the order of hits given their scores, the charges); a backend's own are the lexical language and every score. No value of the port carries a backend's ranking from one read to the next: a page of `search` is an offset into the order of the backend that answers, in that read's state; the cursor of `tags` is a tag, which every backend reads alike | All three page `search` by `offset` and `tags` by the last tag. Q254's "a cursor of another backend is refused, never read" has nothing to refuse in this port: its only cursor is a value of the port. The cursors that name a ranking are `ArchiveIndex`'s (`ArchiveRanking`): A4b-2 |
+| `search`, a semantic leg | "a backend that cannot give a leg its nearest pieces fails `unavailable` and returns no partial window" | the same, and: "A backend whose leg is exact (it compares every piece of the filtered corpus with the vector) is complete by construction and never fails so" | Memory: exact. PG: the vector index, then the second pass or `unavailable`. Here: exact, no vector index (Q261) |
+| `search`, under a scope | "its window is the nearest pieces of the scope's sessions, each compared exactly, and no read is refused for a leg that could not reach them" | the same, and: the comparison is linear in the scope's pieces; a store may end it at the read's statement deadline, and the read then fails and returns no partial window (`unavailable` on PostgreSQL; `DeadlineExceeded` on a store that classifies the ended statement as its own failure) | PG: `SemanticLeg.scoped` answers its cancelled statement `unavailable`, which the old sentence did not say. Memory has no deadline. Here: an admitted read's statement is ended after 5 s and the read fails `DeadlineExceeded`, `ReadBudget`'s class |
+| `search`, a hit | "A hit is the session as its published view shows it" | the same, and: the view is selected as a session read selects a view it is given, so what that read refuses of it fails the search that would return the hit (`indexed-view-retired`, `unavailable`), and a page without that hit is answered | Memory: `readable` of each hit of the page. PG: `archive.selectView` of each reference of the page. The contract case "a published leftover in an old format…" already asserted it |
+| `facets` (and `tags`, which "fails `unavailable` as `facets` does") | "Fails `unavailable` while a publication of the reader's corpus is not in the current passage format" | the same, "whatever `f` and `scope` leave of the corpus; a publication that an explicit rebuild retired does not count for this" | Memory: `requireCurrent` over the whole corpus, `retired || current`. PG: `PassageStorage.requireCurrentPublications`, `NOT g.retired` |
+
+**Found while restating, and not changed** (each is a sentence that holds of all three as it stands, or a
+difference that the port allows):
+
+- The order of a read's refusals is the port's and is kept here as the two stores keep it: `facets`: the corpus's
+  `unavailable`, then a malformed scope, then a malformed filter, then the scope's bound; `tags`: the query, the
+  filter and the scope are validated first, then the corpus's `unavailable`, then the bound; `search`: the page and
+  the text's length, then for a semantic leg `unauthorized` and `unavailable`, then scope and filter, then the
+  bound, then the vector.
+- "Charged before delivery" (`ReadBudget`) is kept by each store in its own way for the rows of `facets` and of a
+  tag page, which are aggregates and no stored rows: PostgreSQL measures them by a statement and selects them by a
+  second; the in-memory index and this storage measure the at most 300, or 100, values in the process, after the
+  statement that aggregated them and before the port returns one.
