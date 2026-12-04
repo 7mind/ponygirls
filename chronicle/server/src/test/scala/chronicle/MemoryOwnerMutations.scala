@@ -57,6 +57,8 @@ final class MemoryOwnerRows(clock: Clock,secured: () => Unit) {
     if(!groups.contains(group)) refused("holds no invitation to a group it does not keep")
     invites=invites.updated(invitation,Invite(group,target,clock.instant().truncatedTo(ChronoUnit.MICROS).plus(OwnerMutations.invitationHours.toLong,ChronoUnit.HOURS),false))
   }
+  /** The end of the invitation `invitation`, open or not (ContractStore.endInvitation). */
+  def end(invitation: UUID): Instant = invites.getOrElse(invitation,refused("holds no such invitation")).expires
   /** The group of the open invitation `invitation` to `target`. */
   def invitation(invitation: UUID,target: String): Option[UUID] = invites.get(invitation).filter(invite => invite.target==target && open(invite)).map(_.group)
   def accept(invitation: UUID,group: UUID,user: String): Unit = {

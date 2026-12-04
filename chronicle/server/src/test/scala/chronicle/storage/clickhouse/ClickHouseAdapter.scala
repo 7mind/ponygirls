@@ -536,6 +536,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def auth(declared: Config, jobs: JobBudget): Auth = later("the account units", "A5")
   def mutations: OwnerMutations = later("OwnerMutations", "A5")
   def receipts(owner: String): Int = later("OwnerMutations", "A5")
+  def endInvitation(invitation: UUID): Unit = later("OwnerMutations", "A5")
   // Uploads (A6).
   def uploads(config: Config, policy: UploadPolicy): UploadStore = later("UploadStore", "A6")
   def uploadRecord(upload: UUID): Option[UploadRecord] = later("UploadStore", "A6")

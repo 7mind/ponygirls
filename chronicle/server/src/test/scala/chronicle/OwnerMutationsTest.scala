@@ -13,7 +13,8 @@ import ponygirls.auth.{AccountFailure,AccountJson}
   * end; a request id is bound to the digest of its operation, a repeat is answered the stored result and no stored
   * result holds a secret; a step that is refused is undone and its refusal recorded in the same unit. Of the logic,
   * through a process's `Auth` (ContractStore.auth): receipts; groups, invitations and the sharing they give, with
-  * their refusals and limits; a mint and a revocation by the WebSocket's mutation and by the account plane, neither
+  * their refusals and limits, and an invitation's end by the store's clock (ContractStore.endInvitation makes it
+  * pass); a mint and a revocation by the WebSocket's mutation and by the account plane, neither
   * of which advances an epoch and of which the account plane's keep no receipt; the WebSocket's sign-out; that nine
   * operations judge no browser's session in their unit and five do; a token's job mutation, which is refused for a
   * process whose declaration is older than the last start's (design amendment A4) and holds its owner's projection
@@ -29,8 +30,8 @@ import ponygirls.auth.{AccountFailure,AccountJson}
   * empties the store's sharing whole, which removes the members of the owners' groups as well. Not here,
   * PostgreSQL's alone: the profile switch (OwnerProfileSwitchHttpTest); the rows a mutation holds, shown by a lock
   * that does not wait (JobOperationsHttpTest); the replies of the routes (JobOperationsHttpTest,
-  * AccountHttpCharacterisationTest, DashboardOperationsTest); the limit of a group's members, which takes a hundred
-  * users; and an invitation's end by time, which no hook of the stores moves on PostgreSQL. */
+  * AccountHttpCharacterisationTest, DashboardOperationsTest). Held by no suite, on either store: the limit of a
+  * group's members, which takes a hundred users. */
 abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import AccountFixtures.*
@@ -158,6 +159,23 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     secures("a deleted group, by its memberships")(assertEquals(made(auth,a,Operation.DeleteGroup(group)),group))
     assertEquals((shared,auth.groups(a),auth.groups(b),auth.groups(c)),((false,false),GroupsResult(Nil,Nil),GroupsResult(Nil,Nil),GroupsResult(Nil,Nil)))
     assertEquals(refusal(auth.mutate(c,asked(Operation.AcceptInvite(pending,true)))),Some(DomainError("not-found","invitation not found")))
+  }}
+  on(StorePart.Accounts)("an invitation is open until its end has passed by the store's clock: after its end it is no longer listed to its target, is refused not-found when its target accepts it, which gives no membership and keeps no receipt, and is not counted among its group's open invitations; an invitation made after that end is open, and is accepted") { store { s =>
+    val auth=s.auth(s.config)
+    val (_,a)=session(auth,"a"); val (_,b)=session(auth,"b")
+    val group=made(auth,a,Operation.CreateGroup("readers"))
+    val ended=made(auth,a,Operation.Invite(group,"b"))
+    /** The open invitations to the group as a unit of its owner counts them, and those listed to `b`. */
+    def open=(s.mutations.mutate("a")(_.invitations(group)),auth.groups(b).invitations.map(_.id))
+    assertEquals(open,(1,List(ended)))
+    s.endInvitation(ended)
+    assertEquals((open,s.mutations.mutate("b")(_.invitation(ended))),((0,Nil),None))
+    assertEquals(refusal(auth.mutate(b,asked(Operation.AcceptInvite(ended,true)))),Some(DomainError("not-found","invitation not found")))
+    assertEquals((auth.groups(b),auth.groups(a).groups.map(_.members),s.receipts("b")),(GroupsResult(Nil,Nil),List(List("a")),0))
+    // An invitation that is made after that end is open.
+    val fresh=made(auth,a,Operation.Invite(group,"b"))
+    assertEquals(open,(1,List(fresh)))
+    assertEquals((made(auth,b,Operation.AcceptInvite(fresh,true)),auth.groups(b).groups.map(_.members),open),(group,List(List("a","b")),(0,Nil)))
   }}
   on(StorePart.Accounts)("a user is a member of at most a hundred groups, by a group of its own and by an invitation it accepts, and a group has at most a hundred open invitations; the list of a user's groups and of the invitations to it is in the order of their ids, and cut at a hundred") { store { s =>
     val auth=s.auth(s.config)

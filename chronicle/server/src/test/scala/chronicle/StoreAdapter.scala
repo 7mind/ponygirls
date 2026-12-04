@@ -223,6 +223,13 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def mutations: OwnerMutations
   /** How many receipts the store keeps of the owner's requests. */
   def receipts(owner: String): Int
+  /** Makes the end of the invitation `invitation` pass: from then on the store's clock is past the end the
+    * invitation was given, so that it is open no longer ([[OwnerMutations.groups]]). The in-memory store's clock is
+    * moved to that end, as [[advance]] moves it: everything else the store judges by its clock is that much later
+    * too, the end of every invitation made before among it. PostgreSQL's clock cannot be moved: there the end that
+    * the row of this one invitation holds is moved back to the present, by a statement of the fixture's own, and
+    * nothing else is touched; no statement of production moves an invitation's end. */
+  def endInvitation(invitation: UUID): Unit
   /** An issued token, arranged: minted by the browser session `session` of `auth` with these scopes and without the
     * job-operation right, by `Auth`'s mutation on every store (Auth.mutate, Operation.MintToken, under a request id
     * of its own). The mint itself is OwnerMutationsContract's: here it is how a case comes to hold an issued
@@ -418,6 +425,10 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def authorization(auth: Auth,epochs: AccessEpochs): RunAuthorization = new MemoryRunAuthorization(value,auth,epochs)
   def mutations: OwnerMutations = value.accounts
   def receipts(owner: String): Int = value.receiptsOf(owner)
+  def endInvitation(invitation: UUID): Unit = {
+    val left=java.time.Duration.between(clock.instant(),value.invitationEnd(invitation))
+    if(!left.isNegative) clock.advance(FiniteDuration(left.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS))
+  }
   def now: Instant = clock.instant()
   def advance(duration: FiniteDuration): Unit = clock.advance(duration)
   def retry(job: UUID): Unit = value.retryJob(job)
