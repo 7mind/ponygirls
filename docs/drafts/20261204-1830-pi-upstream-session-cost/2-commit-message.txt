@@ -1,0 +1,16 @@
+fix(coding-agent): preview a boundary without drafts from the session's own projection
+
+`turn_end` and `agent_before_settle` build event.context once before the
+handlers and once more after each handler. Every build created an
+in-memory SessionManager from the whole branch, indexed it, and projected
+it, also when no handler had proposed an entry: with eight handlers and
+30,000 entries on the branch, nine managers and 270,000 index insertions
+per turn.
+
+The scratch manager exists so that proposed entries can be applied and
+validated without touching the session. Without proposed entries it holds
+the session's own branch and leaf, so its projection is the session's
+projection; the session is now asked directly. Each call still returns
+new lists, a session without a header still fails with the same error,
+and a preview with drafts is built as before.
+

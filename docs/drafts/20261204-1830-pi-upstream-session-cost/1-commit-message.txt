@@ -1,0 +1,25 @@
+fix(coding-agent): copy the context event's messages only for handlers, without serializing them
+
+ExtensionRunner.emitContext() deep-copied the whole message list with
+structuredClone() before every provider request, also when no extension
+handles the request. The copy grows with the context: with 1,700 messages
+it took 140 to 180 ms per request.
+
+The copy exists so that a `context` handler can edit event.messages
+without changing the agent's messages or the session entries they belong
+to. That guarantee is kept. Handlers still receive a deep copy, made by
+cloneData(): it returns what structuredClone() returns (values,
+prototypes, shared references, cycles) and copies plain objects and dense
+arrays itself instead of serializing them. Any other value (Date, Map,
+typed array, class instance, function) sends the whole list to
+structuredClone(), which copies or rejects it as before. Two inputs that
+structuredClone() rejects are copied instead: a Proxy of a plain object
+or array, and nesting deeper than its recursion limit.
+
+Without a `context`, `context_with_system` or `before_provider_request`
+handler no extension receives the list or a provider payload built from
+it, so the list is passed on as it is, as it already is when no
+extension runner is bound. `before_provider_request` counts because a
+payload may hold objects of the messages it was built from (a tool
+call's arguments; the whole context for a pi-messages backend).
+

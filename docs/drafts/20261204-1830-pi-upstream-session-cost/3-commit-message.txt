@@ -1,0 +1,17 @@
+fix(coding-agent): keep the root-to-leaf path of the session's leaf
+
+SessionManager.getBranch() walked from the leaf to the root by id on
+every call. buildSessionProjection() copied all entries, walked the same
+path twice and scanned it twice. Both are called many times per turn (by
+compaction checks, context usage, boundary previews and extensions): with
+30,000 entries on the branch a projection took 12 to 15 ms and a branch
+3 to 4 ms, about 100 and 140 times per turn of six requests.
+
+SessionManager now keeps the path of its current leaf. Entries appended
+to the leaf extend it; any other move of the leaf walks the tree again;
+rebuilding the index or starting a new session drops it. Both methods
+return what the walk returned, because an entry and its parent never
+change once appended, and getBranch() still returns a new array. The
+exported buildSessionProjection() and buildContextEntries() walk the path
+once instead of twice.
+
