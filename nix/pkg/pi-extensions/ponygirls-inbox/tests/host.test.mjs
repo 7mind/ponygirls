@@ -3,6 +3,7 @@ import test from "node:test";
 import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { SESSION_SETTING_TYPE } from "../index.ts";
 import { sessionEnabled } from "@ponygirls/pi-settings";
+import { collectPonyEntries } from "@ponygirls/pi-ui";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -19,8 +20,8 @@ const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2
 
 const hold = { type: "toolCall", id: "hold-1", name: "hold", arguments: {} };
 
-// `hold` blocks until released; `inputDelayMs` models an asynchronous input handler of another extension.
-async function fixture(t, replies, { dir = mkdtempSync(join(tmpdir(), "inbox-host-")), sessionFile, inputDelayMs = 0, compaction } = {}) {
+// `hold` blocks until released; `inputDelayMs` models an asynchronous input handler of another extension; `beside` are extensions loaded with the inbox.
+async function fixture(t, replies, { dir = mkdtempSync(join(tmpdir(), "inbox-host-")), sessionFile, inputDelayMs = 0, compaction, beside = [] } = {}) {
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
   const settingsManager = sdk.SettingsManager.inMemory({ compaction: compaction === undefined ? { enabled: false } : compaction, retry: { enabled: false } });
@@ -36,7 +37,7 @@ async function fixture(t, replies, { dir = mkdtempSync(join(tmpdir(), "inbox-hos
           await held.promise;
           return { content: [{ type: "text", text: "held work finished" }], details: undefined };
         } });
-    }] });
+    }, ...beside] });
   await loader.reload();
   assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await sdk.ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
@@ -432,6 +433,47 @@ test("real Pi: global OFF is inert at startup; session settings survive reload/r
   await f.session.prompt("/inbox inherit");
   assert.ok(f.session.getActiveToolNames().includes("inbox"));
   assert.equal(f.calls(), 1);
+  assert.deepEqual(f.errors, []);
+});
+
+/** An extension that reads the /pony entries as the overview does: on its own command, with that command's context. */
+function overviewExtension(seen) {
+  return (pi) => {
+    pi.registerCommand("overview", { description: "Collect the entries", handler: async (_args, ctx) => {
+      const commands = new Set(pi.getCommands().filter((command) => command.source === "extension").map((command) => command.name));
+      for (const entry of collectPonyEntries(pi.events)) {
+        seen.push({ id: entry.id, unregistered: entry.actions.filter((action) => !commands.has(action.command.split(" ")[0])), summary: entry.summary(ctx) });
+      }
+    } });
+  };
+}
+
+test("real Pi: an overview extension loaded beside it collects the entry; its actions are commands of the session", { timeout: 15000 }, async (t) => {
+  const seen = [];
+  const f = await fixture(t, [[ask], "Continuing independent work"], { beside: [overviewExtension(seen)] });
+  await f.session.prompt("/overview");
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(seen.map(({ id, unregistered }) => ({ id, unregistered })), [{ id: "inbox", unregistered: [] }]);
+  assert.deepEqual(seen[0].summary, { state: { text: "nothing pending", state: "settled" },
+    facts: [[{ label: "Automation", value: [{ text: "on", state: "ok" }, { text: "inherited global default" }] }]] });
+  await f.session.prompt("Ask which storage, then continue independent work");
+  seen.length = 0;
+  await f.session.prompt("/overview");
+  assert.deepEqual(seen[0].summary.state, { text: "1 pending · 1 from this session", state: "attention" });
+  assert.deepEqual(seen[0].summary.facts.map((group) => group.map((fact) => fact.label)), [["Here", "Automation"]]);
+  assert.deepEqual(seen[0].summary.facts[0][0].value, [{ text: "Q1 Which storage?" }]);
+  assert.equal(f.calls(), 2, "reading the entry makes no inference");
+  assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: with the inbox off from the start, the overview's read initializes no question storage", { timeout: 15000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "inbox-host-"));
+  writeFileSync(join(dir, "decisions.json"), '{"version":1,"enabled":false}\n');
+  const seen = [];
+  const f = await fixture(t, [], { dir, beside: [overviewExtension(seen)] });
+  await f.session.prompt("/overview");
+  assert.deepEqual(seen.map(({ id, summary }) => ({ id, state: summary.state })), [{ id: "inbox", state: { text: "not read · automation off", state: "settled" } }]);
+  assert.equal(existsSync(join(dir, "decisions", "questions.sqlite")), false, "the overview must not initialize question storage either");
   assert.deepEqual(f.errors, []);
 });
 
