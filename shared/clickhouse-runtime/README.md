@@ -1947,14 +1947,19 @@ the engine also raises its fault when it sees the server's clock go back").
   server's; an engine opened anew reads the clock as it is and serves. A unit whose block was sent when a round of
   its close reads the earlier stamp is told `outcome-unknown`, as for everything that goes wrong then.
 - *What the fault does to a unit that is open: it fences its sending.* The latch is asked where a unit starts,
-  and before every block that a writer sends: the first of a unit, a repeat of one in doubt, a block for the
-  next slot and a void header. A unit that was open when another reading raised the fault goes on with its
-  `work`, and its reads are answered; it sends no block from then on. Where none of its blocks was sent it fails
-  `store-fault`, as every unit after the fault. Where one was, the unit is not resolved and this engine resolves
-  it no further: its caller is told `outcome-unknown`, and never that the unit is absent (`UnitMachineSuite`: a
-  reader's reading raises the fault inside a writer's `work`, in the pause between two attempts of a block in
-  doubt, and between a close's read of the head and its void header). A block that was sent before the fault is
-  the server's to judge: by its check of the head, and by `not_stale` on a clock that has gone back by the step.
+  and where a writer hands the request of a block to the wire: the first block of a unit, a repeat of one in
+  doubt, a block for the next slot and a void header. It is asked there last, when the block is encoded, the wait
+  for its answer computed and the request built, so a fault raised while a block is prepared keeps that block
+  from the wire. A unit that was open when another reading raised the fault goes on with its `work`, and its
+  reads are answered; no block of it passes that look from then on. Where it comes to hand over its first block
+  it fails `store-fault`, as every unit after the fault. Where a block of it was sent before, the unit is not
+  resolved and this engine resolves it no further: its caller is told `outcome-unknown`, and never that the unit
+  is absent (`UnitMachineSuite`: a reader's reading raises the fault inside a writer's `work`, in the pause
+  between two attempts of a block in doubt, and between a close's read of the head and its void header; and while
+  the request is built of a first block, of a repeat, of a block for the next slot and of a void header, none of
+  which reaches the wire). A fault raised after that last look does not call the request back: it is the wire's,
+  and its block is the server's to judge, by its check of the head, and by `not_stale` on a clock that has gone
+  back by the step.
 - *What compares.* A stamp with the baseline of its own reading: the greatest of the stamps of one engine, whichever
   of its threads and connections read them, that were accepted before the reading sampled it. A statement that is
   sent after the sample is read by the server after the statements of those stamps, so on a clock that does not go
@@ -2571,7 +2576,9 @@ adapter's statement, the refusal by each read with no fault raised and no row gi
 fault against a scripted server: a stamp 101 ms earlier and not one 100 ms earlier, a later one, the same one; the
 latest stamp and not the last; a reader's, a stage's and a close's reading; and an answer that arrives after a
 later stamp; a fault raised by another reading while a writer's unit is open, which fences that unit's sending
-(before its first block, between two attempts of a block in doubt, before a void header); and the two schedules that its cases of the close had before the clock was watched, a unit
+(before its first block, between two attempts of a block in doubt, before a void header; and raised while the
+request of a first block, of a repeat, of a block for the next slot and of a void header is built, which then does
+not reach the wire); and the two schedules that its cases of the close had before the clock was watched, a unit
 that opens seven seconds earlier than the close's own read, as cases of the fault. `CollectionSuite` also holds a
 unit that reads only what it wrote itself below a floor (answered its own put and delete, `conflict-with-writer`
 at its commit, nothing of it in the log). `ProfileSuite` sets the two settings of the check otherwise in a

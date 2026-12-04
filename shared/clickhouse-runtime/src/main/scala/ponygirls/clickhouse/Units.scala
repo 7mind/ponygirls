@@ -508,11 +508,13 @@ private[clickhouse] final class FaultLatch {
   * reads the earlier stamp is told `outcome-unknown`, as for everything that goes wrong after a block was sent.
   *
   * What the fault does to a unit that is open: it fences its sending. The latch is asked where a unit starts
-  * ([[Writer.run]], [[Reader.run]]) and before every block that a writer sends, the first of a unit, a repeat, a
+  * ([[Writer.run]], [[Reader.run]]) and where a writer hands the request of a block to the wire, when the block
+  * is encoded, the wait for its answer computed and the request built: the first block of a unit, a repeat, a
   * block for the next slot and a void header. A unit that was open when another reading raised it goes on with its
-  * `work` and its reads and sends no block from then on: where none of its blocks was sent it fails `store-fault`,
-  * and where one was its caller is told `outcome-unknown`, never that the unit is absent. A block that was sent
-  * before the fault is the server's to judge, by its check of the head and by `not_stale`.
+  * `work` and its reads, and no block of it passes that look from then on: where it comes to hand over its first
+  * it fails `store-fault`, and where a block of it was sent before, its caller is told `outcome-unknown`, never
+  * that the unit is absent. A fault raised after that look stops nothing of that block: its request is the wire's,
+  * and the block the server's to judge, by its check of the head and by `not_stale`.
   *
   * What it does not see: a step while the engine reads nothing (between two units, or under units that send no
   * opening read meanwhile: a step back that the clock has made up for at the next reading shows no earlier stamp);
@@ -1639,14 +1641,25 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     }
     private def unavailable: RuntimeException = ClickHouseFailure(ClickHouseFailure.Kind.Unavailable)
     private def conflict: RuntimeException = ClickHouseFailure.common(StorageFailureClass.ConflictWithWriter)
-    /** The engine's fault fences its sending: once the latch is raised ([[FaultLatch]]), no block of a unit is sent,
-      * its first no more than a repeat, a block for the next slot or a void header. Whether this is the case, asked
-      * before each block. Where nothing of the unit was sent, the unit fails `store-fault`, as every unit after the
-      * fault does. Where a block was sent the unit is not resolved, and this engine resolves it no further: its
-      * caller is told `outcome-unknown`, and never that the unit is absent. */
+    /** The engine's fault fences its sending: the request of a block is handed to the wire only where the latch is
+      * not raised ([[FaultLatch]]) when this asks, for a unit's first block as for a repeat, a block for the next
+      * slot and a void header. It is asked at the handoff: when the block is encoded, the wait for its answer
+      * computed and the request built ([[ClickHouseClient.prepared]]), with nothing after it but the handoff itself
+      * ([[handed]]). (It was asked before the block was encoded: a fault that another reading raised during that
+      * preparation went unseen, and the block was sent. The first review of the server's check of the head.)
+      * Where the latch is raised and nothing of the unit was sent, the unit fails `store-fault`, as every unit after
+      * the fault does. Where a block was sent the unit is not resolved, and this engine resolves it no further: its
+      * caller is told `outcome-unknown`, and never that the unit is absent. A fault raised after this look does not
+      * stop the block: its request is the wire's, and is not called back ([[ServerClock]]). */
     private def fenced(): Boolean =
       try { fault.check(); false }
       catch { case _: ClickHouseFailure if sent => unknown(); true }
+    /** The handoff of a block's request to the wire, which prepares nothing ([[ClickHouseClient.Prepared.send]]):
+      * from here on a block of the unit was sent. */
+    private def handed(request: ClickHouseClient.Prepared[Nothing]): Answer[Nothing] = {
+      sent = true
+      request.send()
+    }
     /** What a block refused by `lease` or by `not_stale` is told as. */
     private def refusal(constraint: String): RuntimeException =
       if (constraint == ControlTable.Lease) ClickHouseFailure(ClickHouseFailure.Kind.LeaseEnded) else ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
@@ -1688,11 +1701,10 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       *    points". */
     private def attempts(): Unit = {
       var resolved = false
-      while (!resolved) if (fenced()) resolved = true else {
+      while (!resolved) {
         val block = Rows.block(header(commitId, void = false, at.stamp, validUntil), changes, limits.rowJson)
-        val wait = within()
-        sent = true
-        client.command(Statements.commit(slot, block, limits), wait) match {
+        val request = client.prepared(Statements.commit(slot, block, limits), within())
+        if (fenced()) resolved = true else handed(request) match {
           case Answer.Done(_) =>
             // Step 4. At most one of the attempts landed; the slot says whose block holds it.
             holder() match {
@@ -1830,7 +1842,8 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
             clock.headAndStamp(Some(within())) match {
               case Answer.Done(Vector((head, fresh))) if head == at.head =>
                 val void = Rows.block(header(Rows.voidId(commitId), void = true, fresh, Rows.Forever), Nil)
-                if (fenced()) resolved = true else client.command(Statements.commit(slot, void, limits), within()) match {
+                val request = client.prepared(Statements.commit(slot, void, limits), within())
+                if (fenced()) resolved = true else handed(request) match {
                   case Answer.Done(_) =>
                     decisive() match {
                       case Commit.Held.Header(id) if id == commitId => committed()

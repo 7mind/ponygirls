@@ -66,6 +66,18 @@ final class ClientSuite extends munit.FunSuite {
     assertEquals(wire.requests.map(_.within), List(40.millis))
   }
 
+  test("a statement that is prepared reaches the wire only when its sender hands it over: nothing is sent before, the request is then the one a command sends, and it is handed over once") {
+    val wire = new ScriptedWire(_ => answer(200, None, ""))
+    val insert = Statement("INSERT INTO t FORMAT JSONEachRow", Nil, List("insert_deduplication_token" -> "slot-1"), Payload.Rows("{\"x\":1}\n".getBytes(StandardCharsets.UTF_8)))
+    val prepared = client(wire).prepared(insert, 40.millis)
+    assertEquals(wire.requests, Nil, "a request reached the wire before it was handed over")
+    assertEquals(prepared.send(), Answer.Done(Vector.empty))
+    def shape(request: WireRequest): (List[(String, String)], String) = (request.query, new String(request.body, StandardCharsets.UTF_8))
+    assertEquals((wire.requests.map(shape), wire.requests.map(_.within)), (List(shape(sent(insert))), List(40.millis)))
+    intercept[IllegalStateException](prepared.send())
+    assertEquals(wire.requests.size, 1, "the statement was sent a second time")
+  }
+
   test("a wire that loses the request is an answer, not an exception") {
     val lossy = client(new ScriptedWire(_ => throw WireLost(WireLost.Reason.Deadline)))
     assertEquals(lossy.execute(Statement("SELECT 1", Nil, Nil, Payload.Alone)), Answer.Lost(WireLost.Reason.Deadline))

@@ -495,8 +495,14 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
   /** A statement that returns no rows (an `INSERT`, a `CREATE`): [[Answer.Done]] only for a 200 with an empty body. */
   def command(statement: Statement): Answer[Nothing] = command(statement, limits.deadline)
   /** `within` replaces the client's deadline for this statement. */
-  def command(statement: Statement, within: FiniteDuration): Answer[Nothing] =
-    send(statement, within)(text => if (text.isEmpty) Vector.empty else throw new UnreadableAnswer("rows where none belong"))
+  def command(statement: Statement, within: FiniteDuration): Answer[Nothing] = prepared(statement, within).send()
+  /** A [[command]] in its two steps, for a sender that has something to ask between them (a writer asks whether its
+    * engine's fault is raised: [[Writer]]). This is the first: everything that prepares the request, which is its
+    * query id, its line and the server's limits held against it. Nothing is sent by it. The second is
+    * [[ClickHouseClient.Prepared.send]], which hands the request to the wire and prepares nothing.
+    * @throws IllegalArgumentException when the server would refuse the statement's request ([[RequestLimits]]) */
+  private[clickhouse] def prepared(statement: Statement, within: FiniteDuration): ClickHouseClient.Prepared[Nothing] =
+    prepare(statement, within)(text => if (text.isEmpty) Vector.empty else throw new UnreadableAnswer("rows where none belong"))
 
   /** A `SELECT … FORMAT JSONEachRow` whose rows `decode` reads: [[Answer.Done]] only if every row could be read. A
     * [[Record]] is read inside `decode`: what `decode` throws besides [[UnreadableAnswer]] is passed on. */
@@ -522,7 +528,12 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
 
   /** @throws IllegalArgumentException when the server would refuse the statement's request ([[RequestLimits]]): it is
     *   not sent */
-  private def send[A](statement: Statement, within: FiniteDuration, most: Option[Long] = None)(read: String => Vector[A]): Answer[A] = {
+  private def send[A](statement: Statement, within: FiniteDuration, most: Option[Long] = None)(read: String => Vector[A]): Answer[A] = prepare(statement, within, most)(read).send()
+
+  /** The request of a statement, built and held against the server's limits; handed to the wire by the `send` of
+    * what this returns, and not before.
+    * @throws IllegalArgumentException when the server would refuse the statement's request ([[RequestLimits]]) */
+  private def prepare[A](statement: Statement, within: FiniteDuration, most: Option[Long] = None)(read: String => Vector[A]): ClickHouseClient.Prepared[A] = {
     val id = ids()
     // The engine's checks that the statement carries, each with its message for this sending: a parameter of the
     // request, and what alone the answer may be refused by.
@@ -535,11 +546,25 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
       case Payload.Alone => request.body.length
       case _ => sent.text.getBytes(StandardCharsets.UTF_8).length
     })
-    val answer = try wire.send(request) catch { case lost: WireLost => return Answer.Lost(lost.reason) }
-    Answer.of(answer, id, refusals.map(_._2))(read)
+    new ClickHouseClient.Prepared[A] {
+      private var handed = false
+      def send(): Answer[A] = {
+        if (handed) throw new IllegalStateException("a statement is sent once")
+        handed = true
+        val answer = try wire.send(request) catch { case lost: WireLost => return Answer.Lost(lost.reason) }
+        Answer.of(answer, id, refusals.map(_._2))(read)
+      }
+    }
   }
 }
 object ClickHouseClient {
+  /** A statement whose request is built and has not been handed to the wire ([[ClickHouseClient.prepared]]). */
+  private[clickhouse] trait Prepared[+A] {
+    /** Hands the request to the wire and reads the answer to it: between this call and the wire's `send` nothing is
+      * prepared, so what its sender asked just before it was asked after everything that prepares the request.
+      * Once: the client sends a statement once, and a second call is refused with an `IllegalStateException`. */
+    def send(): Answer[A]
+  }
   /** The marks of a client's sendings ([[Answer.Expired]]): each drawn at random, so that no text written before
     * the sending holds it. */
   private[clickhouse] val Marks: () => String = () => java.util.UUID.randomUUID().toString
