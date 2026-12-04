@@ -379,9 +379,22 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   private final case class Rebuild(hash: String,result: OwnerReindexOutcome,epoch: Long,members: Vector[Member],completed: mutable.Set[UUID],retirement: mutable.Set[UUID])
   private val rebuilds=mutable.LinkedHashMap.empty[(String,UUID),Rebuild]
   private val removed=mutable.Set.empty[UUID]
-  /** The users the store knows (`ch_users`): what the last start declared and what earlier starts left, disabled. */
-  private final case class User(login: String,enabled: Boolean,credential: String)
-  private val users=mutable.LinkedHashMap.from(config.users.map(u => u.id -> User(u.login,u.enabled,"")))
+  /** The users the store knows (`ch_users`, the projection of the directory): what the last start declared, what
+    * earlier starts left, disabled, and the imperative accounts that have been active. The first start, which the
+    * archive runs as it is made (below), writes the users `config` declares. */
+  private val users=mutable.LinkedHashMap.empty[String,MemoryAccountUnits.User]
+  /** The account units over this archive's state and under its lock, with the rows of the shared account library:
+    * the sessions, the tokens, the fingerprints and the imperative accounts (MemoryAccountUnits). */
+  val accounts: MemoryAccountUnits = new MemoryAccountUnits(new MemoryAccountUnits.Archive {
+    def monitor: AnyRef = DummyArchive.this
+    def users: mutable.LinkedHashMap[String,MemoryAccountUnits.User] = DummyArchive.this.users
+    def secured(): Unit = DummyArchive.this.secured()
+    def targeted(owner: String): Unit = { target(owner); () }
+    def kept(): () => Unit = {
+      val (rows,epoch,held)=(DummyArchive.this.users.toList,securityEpoch,targets.toMap)
+      () => { DummyArchive.this.users.clear(); DummyArchive.this.users++=rows; securityEpoch=epoch; targets.clear(); targets++=held }
+    }
+  },clock)
   private val sharing=mutable.Set.empty[(String,String)]
   private def enabled(owner: String): Boolean = users.get(owner).exists(_.enabled)
   def leftover(generation: UUID)(body: => Unit): Unit = {
@@ -392,6 +405,10 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   // A membership added or removed, and a user row that changes, advance the security epoch; one that is as it was does not.
   def share(owner: String,reader: String): Unit = synchronized { if(sharing.add((owner,reader))) secured() }
   def revokeSharing(owner: String,reader: String): Unit = synchronized { if(sharing.remove((owner,reader))) secured() }
+  /** Every membership removed at once. Each one removed advances the security epoch, as its revocation does; where
+    * there is none, nothing advances. (PostgreSQL's leg of the run authority empties its table of members by one
+    * TRUNCATE, whose trigger advances the epoch once for the statement, whatever the table held.) */
+  def revokeAllSharing(): Unit = synchronized { val held=sharing.size; sharing.clear(); secured(held) }
   def setEnabled(owner: String,value: Boolean): Unit = synchronized { users.get(owner).filter(_.enabled!=value).foreach { user => users(owner)=user.copy(enabled=value); secured() } }
   /** What a purge leaves for the maintenance: the stored content of the purged sources' revisions, by source, as the
     * number of epochs that held it (`ch_epochs` and their rows; none for a revision outside the epoch layout). */
@@ -820,8 +837,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def retire: cats.effect.IO[Unit] = step(sources.values.foreach(h => retireSource(h.id)))
 
   // ArchiveLifecycle. The first phase of PostgresLifecycle.start, statement for statement where a port can tell; the
-  // later phases are PostgreSQL's own. Not kept here until the accounts are (slice F5): credentials' sessions, tokens,
-  // imperative accounts.
+  // later phases are PostgreSQL's own. The users, the sessions, the configured tokens and the imperative accounts are
+  // reconciled by the shared account library's installation over its in-memory rows (MemoryAccountUnits.install).
   private def unfinished(j: Job): Boolean = j.state==JobState.Queued || j.state==JobState.Running
   /** ClaimOrderSeed.bulkSql (D-i): a member of its owner's current rebuild cohort, with the member's run and the owner's
     * target epoch, or a job that was retried. */
@@ -831,9 +848,10 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = {
     val line=synchronized {
       // One atomic phase: a refusal at any point of it leaves the archive as it was. What the phase changes before its
-      // last point of refusal (the tokens' reading) is put back; the registry and the targets are written after it.
+      // last point of refusal (the installation) is put back, the library's rows by `accounts.phase`; the registry and
+      // the targets are written after it.
       val before=(jobs.toList.map((id,job) => id -> job.copy()),waiting.toMap,partials.toMap,activeChains.toMap,users.toList,securityEpoch,failedStages.toMap)
-      try {
+      try accounts.phase {
         // 001.sql: the unfinished jobs of older revisions end superseded, whatever their lease. 010_index_checkpoints.sql,
         // at every start: a job that ended so has no stage of a last failure (every other supersession here removes it
         // as it ends the job).
@@ -849,22 +867,17 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         partials.filterInPlace((slot,_) => !superseded(slot._1)); activeChains.filterInPlace((slot,_) => !superseded(slot._1))
         // The declaration's profiles, checked against the registry here and registered when the phase ends.
         val registering=declaration.profiles.profiles.foldLeft(registry)(registered)
-        // The users: all disabled, then the declared ones written; a row that a write changes advances the security
-        // epoch, at either of the two writes (a new row does not: it is no change of a user). A login is unique among
-        // the users (`ch_users.login`): the store refuses a second one.
         val declared=declaration.users
         // The declaration's rule, before a user is written: as PostgresLifecycle applies it.
         DeclaredDirectoryRule(declared.map(user => user.id -> user.login))
-        users.keys.toList.foreach(id => if(users(id).enabled) { users(id)=users(id).copy(enabled=false); secured() })
-        declared.foreach { user =>
-          if(users.exists((id,known) => id!=user.id && known.login==user.login)) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException("the in-memory archive holds each login once"))
-          val written=User(user.login,user.enabled,user.credential)
-          users.get(user.id).foreach(known => if(known!=written) secured())
-          users(user.id)=written
-        }
-        declaration.accountsEnabled
-        // The tokens are read (a declaration that cannot be read refuses the start here) and not kept.
-        declaration.tokens
+        // The installation, the library's: it reads the switch of the imperative accounts and the tokens (a
+        // declaration that cannot be read refuses the start there, before a user is written), refuses what it
+        // refuses, and in its `installing` writes the users: all disabled, then the declared ones written, then,
+        // with the imperative accounts on, the active ones enabled again; a row that a write changes advances the
+        // security epoch, at each of the writes (a new row does not: it is no change of a user), and so does each
+        // session the installation removes. A login is unique among the users (`ch_users.login`): the store refuses
+        // a second one.
+        accounts.install(declared,declaration.accountsEnabled,declaration.tokens)
         // Nothing refuses the phase from here on.
         registry=registering
         users.keys.foreach(owner => targets.getOrElseUpdate(owner,OwnerTarget(declaration.profiles.preferred.profile,0)))
@@ -887,9 +900,14 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     seeded.foreach(j => waiting(j.claim.jobId)=(Some(at),Some(bulkWork(j))))
     ClaimOrderReseed(seeded.size,seeded.count(j => waiting(j.claim.jobId)._2.contains(true)))
   }
-  /** No imperative accounts are kept here (slice F5). */
-  def activeImperativeAccounts(): Int = 0
-  def imperativeAccountsSealedByAnotherKey(keyId: String): Int = 0
+  /** The imperative accounts are the shared account library's rows: its count of the active ones. */
+  def activeImperativeAccounts(): Int = accounts.activeImperative()
+  /** Refused: the library reads no account's second-factor key for a caller, and this archive keeps none. */
+  def imperativeAccountsSealedByAnotherKey(keyId: String): Int =
+    throw new UnsupportedOperationException("the in-memory archive keeps no key of an imperative account's second factor: the accounts sealed by another key are not counted here")
+  // The first start of `config`, as the class states: the declared users with their fingerprints, the configured
+  // tokens, the targets. Last in the class: every part of the archive's state is made by now.
+  start(ArchiveDeclaration.of(config,catalog),_ => ())
 }
 abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)

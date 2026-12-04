@@ -154,6 +154,26 @@ credentials, `/ping`, `/replicas_status` and the built-in static pages `/play`, 
 `/jemalloc`, none of which reads the store), its memory bound (0.9 of the memory it finds), its caches and thread
 pools.
 
+## The server's clock
+
+**The clock of a host that runs this server is slewed and never stepped while the server runs.** Its time service
+corrects the clock by changing its rate (chrony's default, without a `makestep` that applies after the start;
+ntpd's `-x`; no `systemd-timesyncd`, which steps beyond 0.4 s), a leap second is smeared, and nobody sets the time by
+hand on a running host. A correction that needs a step is made with the server stopped. Nothing in this module
+configures a time service: the rule is the operator's, as the host's is.
+
+Why. The storage engine reads one clock, the server's, and bounds by it how long a snapshot may be read, how long a
+block may still land, how long a lease lasts and how old a stage may be recorded
+(`shared/clickhouse-runtime/README.md`, "The server's clock"). What the engine does itself: every read that the store
+answers checks the recorded floor of collection, so a reader whose snapshot collection has passed is refused
+whatever the clock says; and an engine that reads a stamp of this server more than a tenth of a second earlier
+than one it read before raises its fault, which fails its later units until its service has stopped and started
+again (a unit that was open goes on to its end). What still depends on the rule: where a block lands, and with it
+what a reader at or above the floor is answered, until the server checks the head at every commit (the same
+decision of the owner, Q317; not built in the engine yet); and, as bounds on resources only, a
+snapshot's deadline, a stage's age and a lease's length. A step that no engine sees (while no service reads, or
+forward) is not noticed by anything.
+
 ## Accounts
 
 **The administrator**, `ponygirls_provider`, is defined in the written configuration, reachable from `127.0.0.1` only,

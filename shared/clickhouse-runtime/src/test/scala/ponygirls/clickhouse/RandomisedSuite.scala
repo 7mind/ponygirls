@@ -356,6 +356,165 @@ final class RandomisedSuite extends ServerSuite {
     assert(reads >= 120 && model.nonEmpty, s"$reads comparisons over ${model.size} rows")
   }
 
+  // The kill case once more, with collection: beside the two writers and the reader an engine runs pass after pass, over
+  // a store whose horizon is seconds, so that the floor moves while the run lasts and deletes are under way when the
+  // server is killed. The protocol's audit holds from the recorded floor on; every snapshot of the reader is whole.
+  store.test("two writers, a reader, an engine that runs collection passes, and several SIGKILLs: every snapshot is whole, every acknowledged unit is there, the log is one chain from its floor, and nothing a pass may remove is left below the floor") { db =>
+    val total = Accounts.toLong * Start
+    val log = new ConcurrentHashMap[String, Outcome]
+    val totals = new CopyOnWriteArrayList[Long]
+    val committed = new Semaphore(0)
+    val stop = new AtomicBoolean(false)
+    val random = new Random(12)
+    val passes = new CopyOnWriteArrayList[Collected]
+    val config = Engines.collecting(db, 2.seconds, 4.seconds, 4.seconds)
+
+    def balances(unit: ReadView): Map[Int, Long] = unit.range(KeyRange("acct", "", None, Accounts + 1, reverse = false)).map(found => found.key.toInt -> found.body.toLong).toMap
+
+    def writer(name: String, engine: ClickHouseEngine, seed: Int): IO[Unit] = {
+      val choice = new Random(seed)
+      def unit(number: Int): IO[Unit] = {
+        val id = s"$name-$number"
+        engine.write { view =>
+          val held = balances(view)
+          val List(from, to) = choice.shuffle((0 until Accounts).toList).take(2)
+          val amount = choice.between(1, 51)
+          if (held(from) < amount) false
+          else {
+            view.put(row("acct", from.toString, (held(from) - amount).toString))
+            view.put(row("acct", to.toString, (held(to) + amount).toString))
+            view.put(row("xfer", id, s"$from $to $amount"))
+            // A marker of the writer's last transfer, in place of the one before it, which the unit reads and
+            // deletes: deletes that are left alone below a floor, and one marker a writer at every head.
+            view.range(KeyRange("mark", s"$name-", None, 100, reverse = false)).foreach(found => view.delete("mark", found.key))
+            view.put(row("mark", id, ""))
+            true
+          }
+        }.attempt.flatMap {
+          case Right(true) => IO { log.put(id, Outcome.Committed); committed.release() }
+          case Right(false) => IO.unit
+          case Left(StorageFailure(StorageFailureClass.OutcomeUnknown, _)) => IO { log.put(id, Outcome.Unknown); () }
+          case Left(_: StorageFailure) => IO { log.put(id, Outcome.Absent); () }
+          case Left(failure: ClickHouseFailure) if failure.kind == ClickHouseFailure.Kind.Unavailable || failure.kind == ClickHouseFailure.Kind.LeaseEnded =>
+            IO { log.put(id, Outcome.Absent); () } *> IO.sleep(Outage).whenA(failure.kind == ClickHouseFailure.Kind.Unavailable)
+          case Left(other) => IO.raiseError(other)
+        }
+      }
+      def loop(number: Int): IO[Unit] = IO(stop.get).ifM(IO.unit, unit(number) *> loop(number + 1))
+      loop(1)
+    }
+
+    /** The reading units that were refused `unit-too-long` while their deadline had not passed, by the server's clock
+      * read after the refusal: such a unit was refused for a floor (every read checks it: owner decision Q317). Each
+      * with its head and the floor the store recorded, read after the refusal as well. */
+    val refusedForAFloor = new CopyOnWriteArrayList[(Long, Long)]
+    /** Those refused after their deadline, or that could not be told apart because the server was not there to ask. */
+    val expired = new java.util.concurrent.atomic.AtomicInteger
+    def reader(engine: ClickHouseEngine): IO[Unit] = {
+      val opened = new java.util.concurrent.atomic.AtomicReference(Option.empty[(Long, Long)])
+      val snapshot = IO(opened.set(None)) *> engine.read { view =>
+        opened.set(Some((view.head, view.stamp)))
+        val first = balances(view)
+        val again = (0 until Accounts).map(account => account -> view.get("acct", account.toString).fold(0L)(_.body.toLong)).toMap
+        assertEquals(again, first, s"a reading unit saw two states at head ${view.head}")
+        first.values.sum
+      }.attempt.flatMap {
+        case Right(sum) => IO { totals.add(sum); () }
+        case Left(failure: ClickHouseFailure) if failure.kind == ClickHouseFailure.Kind.Unavailable => IO.sleep(Outage)
+        case Left(StorageFailure(StorageFailureClass.UnitTooLong, _)) => IO.blocking {
+          val told = opened.get.flatMap((head, stamp) => scala.util.Try((Planted.now(db), Planted.floor(db).fold(0L)(_._1))).toOption.map((clock, floor) => (head, stamp, clock, floor)))
+          told match {
+            case Some((head, stamp, clock, floor)) if clock < stamp + config.units.duration.toMillis => refusedForAFloor.add(head -> floor)
+            case _ => expired.incrementAndGet()
+          }
+          ()
+        }
+        case Left(other) => IO.raiseError(other)
+      }
+      def loop: IO[Unit] = IO(stop.get).ifM(IO.unit, snapshot *> loop)
+      loop
+    }
+
+    /** Pass after pass. One that the server's death or another writer's commit ended is made again; nothing else may
+      * end one. */
+    def collector(engine: ClickHouseEngine): IO[Unit] = {
+      val pass = engine.collect(Nil).attempt.flatMap {
+        case Right(done) => IO { passes.add(done); () }
+        case Left(failure: ClickHouseFailure) if failure.kind == ClickHouseFailure.Kind.Unavailable => IO.sleep(Outage)
+        case Left(_: StorageFailure) => IO.unit
+        case Left(other) => IO.raiseError(other)
+      }
+      def loop: IO[Unit] = IO(stop.get).ifM(IO.unit, pass *> IO.sleep(150.millis) *> loop)
+      loop
+    }
+
+    /** The protocol's audit on a log that begins at its recorded floor. */
+    def audit(label: String): Unit = {
+      val answered = log.asScala.toMap
+      val floor = Planted.floor(db).fold(0L)(_._1)
+      val headers = db.rows(s"SELECT seq, prev, void FROM control WHERE kind = 'commit' AND seq >= $floor ORDER BY seq").map(r => (r.whole("seq"), r.whole("prev"), r.whole("void")))
+      assertEquals(headers.map(_._1).distinct.size, headers.size, s"$label: a slot holds more than one header")
+      assertEquals(Chain.check(None, headers.map((slot, prev, _) => Chain.Link(slot, prev))), Right(headers.lastOption.map(_._1)), s"$label: the headers from the floor $floor on are not one chain")
+      if (floor > 0) assertEquals(headers.head._1, floor, s"$label: the floor's own header")
+      val head = headers.last._1
+      assertEquals(db.rows("SELECT seq FROM control GROUP BY seq HAVING uniqExact(_block_number) > 1").size, 0, s"$label: a unit's rows are in more than one block")
+      val present = db.rows("SELECT key FROM control WHERE kind = 'xfer'").map(_.text("key")).toSet
+      assertEquals(answered.collect { case (id, Outcome.Committed) if !present(id) => id }, Nil, s"$label: units answered as committed are missing")
+      assertEquals(answered.collect { case (id, Outcome.Absent) if present(id) => id }, Nil, s"$label: units answered as not committed are present")
+      val held = db.rows(s"SELECT key, argMax(body, seq) AS balance FROM control WHERE kind = 'acct' AND seq <= $head GROUP BY key").map(r => r.text("key").toInt -> r.text("balance").toLong).toMap
+      assertEquals(held.values.sum, total, s"$label: the balances at the head")
+      // No transfer's row is ever superseded or deleted: the journal is whole, and replaying it gives the balances.
+      val replayed = db.rows(s"SELECT body FROM control WHERE kind = 'xfer' AND seq <= $head ORDER BY seq").foldLeft((0 until Accounts).map(_ -> Start.toLong).toMap) { (state, journal) =>
+        val Array(from, to, amount) = journal.text("body").split(' ').map(_.toInt)
+        state.updated(from, state(from) - amount).updated(to, state(to) + amount)
+      }
+      assertEquals(replayed, held, s"$label: replaying the journal rows does not give the balances")
+      // One marker of a writer at the most is there at the head: the one its last transfer put.
+      val marks = db.rows(s"SELECT key, argMax(deleted, seq) AS gone FROM control WHERE kind = 'mark' AND seq <= $head GROUP BY key HAVING gone = 0").map(_.text("key").take(2)).sorted
+      assertEquals(marks, marks.distinct, s"$label: a marker that its writer deleted is read")
+    }
+
+    run({
+      val engines = (ClickHouseEngine.resource(config).evalTap(_.createTables(Nil)), ClickHouseEngine.resource(config), ClickHouseEngine.resource(config), ClickHouseEngine.resource(config)).tupled
+      engines.use { (first, second, reading, collecting) =>
+        for {
+          _ <- first.write(view => (0 until Accounts).foreach(account => view.put(row("acct", account.toString, Start.toString))))
+          fibers <- List(writer("w0", first, 0), writer("w1", second, 1), reader(reading), collector(collecting)).traverse(_.start)
+          _ <- (1 to Kills).toList.traverse_ { kill =>
+            IO.interruptible(committed.acquire(random.between(Between.start, Between.end + 1))) *>
+              IO.blocking { db.server.kill(); db.server.start(); audit(s"after restart $kill") }
+          }
+          _ <- IO.interruptible(committed.acquire(random.between(Between.start, Between.end + 1)))
+          _ <- IO(stop.set(true))
+          _ <- fibers.traverse_(_.joinWithNever)
+          // The writers have stopped: once their last units are older than the horizon, a pass removes all but the state.
+          last <- IO.sleep(4500.millis) *> collecting.collect(Nil)
+        } yield last
+      }.flatMap { last => IO.blocking {
+        audit("writers stopped")
+        val outcomes = log.asScala.values.groupBy(identity).view.mapValues(_.size).toMap.withDefaultValue(0)
+        assertEquals(totals.asScala.toSet, Set(total), "a reader's snapshot did not sum to the constant total")
+        assert(outcomes(Outcome.Committed) >= (Kills + 1) * Between.start && !totals.isEmpty)
+        val done = passes.asScala.toVector :+ last
+        assertEquals((last.ended, last.unfinished), (Nil, Nil))
+        assert(done.count(pass => pass.floorAfter > pass.floorBefore) >= 2 && done.map(_.superseded.getOrElse("acct", 0L)).sum > 0 && done.map(_.tombstones.getOrElse("mark", 0L)).sum > 0,
+          s"the passes moved no floor or removed nothing: ${done.map(_.line)}")
+        // At the last floor each key has one version at the most at or below it, and no delete is left there.
+        assertEquals(db.rows(s"SELECT toString(kind) AS kind, key, count() AS versions, max(deleted) AS gone FROM control WHERE kind NOT IN ('commit', '${Rows.FloorKind}') AND seq <= ${last.floorAfter} " +
+          "GROUP BY kind, key HAVING versions > 1 OR gone = 1").map(found => (found.text("kind"), found.text("key"))), Vector.empty)
+        assertEquals(db.rows(s"SELECT count() AS below FROM control WHERE kind = 'commit' AND seq < ${last.floorAfter}").map(_.whole("below")), Vector(0L))
+        // A reader at or above the floor is never refused: whichever reading unit was refused before its deadline had its head below a floor.
+        assertEquals(refusedForAFloor.asScala.toList.filter((head, floor) => head >= floor), Nil, "reading units refused before their deadline whose head no floor had passed (head, the recorded floor)")
+        println(s"RandomisedSuite with passes: reading units answered ${totals.size}; refused before their deadline, each below a floor: ${refusedForAFloor.size}; " +
+          s"refused after their deadline, or with the server away: ${expired.get}")
+        println(s"RandomisedSuite with passes: $Kills kills; units committed ${outcomes(Outcome.Committed)}, not committed ${outcomes(Outcome.Absent)}, outcome unknown ${outcomes(Outcome.Unknown)}; " +
+          s"reader snapshots ${totals.size}; passes ${done.size}, of which ${done.count(pass => pass.floorAfter > pass.floorBefore)} moved the floor, the last to ${last.floorAfter}; " +
+          s"removed: superseded ${done.map(_.superseded.values.sum).sum}, deletes left alone ${done.map(_.tombstones.values.sum).sum}, headers ${done.map(_.headers).sum}; " +
+          s"deletes ended ${done.map(_.ended.size).sum}, left running ${done.map(_.unfinished.size).sum}")
+      } }
+    }.timeout(4.minutes).void)
+  }
+
   override protected def run[A](io: IO[A]): A = {
     import cats.effect.unsafe.implicits.global
     io.unsafeRunSync()

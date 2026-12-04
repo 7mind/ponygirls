@@ -169,13 +169,19 @@ final class FaultSuite extends ServerSuite {
           proxy.arm(FaultProxy.commit, Fault.DropRequest)
           proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate))
           proxy.arm(FaultProxy.slotRead, Fault.Replace(FaultProxy.Foreign))
-          proxy.arm(FaultProxy.stampRead, Fault.Garble("{\"stamp\":"))
-          // And each once more as the server's own answer without any row.
+          // And once more as the server's own answer without any row.
           proxy.arm(FaultProxy.slotRead, Fault.Garble(""))
-          proxy.arm(FaultProxy.stampRead, Fault.Garble(""))
         }
         unit <- Engines.code(engine.write { unit => unit.relyOnLease(unit.stamp + 1500); unit.put(row("item", "a", "lost")) }).start
-        _ <- IO.blocking { await(parked); passed(db, now(db) + 1500); gate.countDown() }
+        // The close reads the head and the stamp by the statement of the opening read: its two faults are armed once the
+        // unit has opened and its repeat waits, cut short and then as the server's own answer without any row.
+        _ <- IO.blocking {
+          await(parked)
+          proxy.arm(FaultProxy.headRead, Fault.Garble("{\"head\":1,\"stamp\":"))
+          proxy.arm(FaultProxy.headRead, Fault.Garble(""))
+          passed(db, now(db) + 1500)
+          gate.countDown()
+        }
         lost <- unit.joinWithNever
         next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
       } yield {
@@ -351,6 +357,37 @@ final class FaultSuite extends ServerSuite {
     })
   }
 
+  // Real time: the unit's duration, given short through the engine's configuration (and the table's bound with it).
+  store.test("the restart exit keeps the caller's deadline: while its registration is not answered the caller is told outcome-unknown at the unit's deadline, and the unit is resolved once the server answers") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    def registration(call: WireCall): Boolean = call.parameter("query").contains("INSERT INTO incarnation FORMAT JSONEachRow")
+    run(proxied(db, short).use { (engine, proxy) =>
+      val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
+      val (registering, answered) = (new CountDownLatch(1), new CountDownLatch(1))
+      (for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        // The first attempt is lost. The repeat waits in the proxy until the server has forgotten the writer, which is
+        // what a restart leaves of `incarnation`, and is then refused `registered`. The registration of the restart
+        // exit waits in the proxy as well.
+        _ <- IO { proxy.arm(FaultProxy.commit, Fault.DropRequest); proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate)); proxy.arm(registration, Fault.Pause(registering, answered)) }
+        started <- IO.monotonic
+        unit <- Engines.code(engine.write(_.put(row("item", "a", "in doubt")))).start
+        _ <- IO.blocking { await(parked); db.command("TRUNCATE TABLE incarnation"); gate.countDown(); await(registering) }
+        // The caller is answered while that registration is still held.
+        told <- unit.joinWithNever.timeout(short.duration + 8.seconds)
+        waited <- IO.monotonic.map(_ - started)
+        held <- IO(answered.getCount)
+        _ <- IO(answered.countDown())
+        next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
+      } yield {
+        assertEquals((told, held), (Left("outcome-unknown"), 1L))
+        assert(waited >= short.duration, s"answered after $waited, before the unit's deadline")
+        assertEquals((next, headers(db), proxy.unused), (1L, Vector((1L, 0L, 0L), (2L, 1L, 0L)), 0))
+        assertEquals(db.rows("SELECT count() AS rows FROM control WHERE body = 'in doubt'").map(_.whole("rows")), Vector(0L))
+      }).guarantee(IO(answered.countDown()))
+    })
+  }
+
   // A unit with a dropped scope (WriteView.attempt) under the faults of a commit: it is a unit like any other.
 
   private final class Refusal extends RuntimeException("refused by the operation")
@@ -494,5 +531,149 @@ final class FaultSuite extends ServerSuite {
       "one key with two values" -> Fault.Garble(held(List("a" -> "base", "a" -> "other"))),
       "arrays of several lengths" -> Fault.Garble(held("a", "base").replace("""["a"]""", """["a","p/a"]""")),
       "rows that measure otherwise" -> Fault.Garble(held(List("a" -> "base"), weight = Some(Rows.measure(Change.Put(row("item", "a", "base"))) - 1))))
+  }
+
+  // A void header and a slot that other writers passed (the independent review's finding 1). A void header carries a
+  // fresh stamp. Sent without regard to the head, in any round of a close however late, it met nothing but the token
+  // of its slot, and a token lasts for a count of blocks: the first two cases, which the head read of the close makes
+  // pass. Sent only on a read that shows its slot to follow the head, it lives as long as any block does after the
+  // reading of its head, and is kept out of a passed slot by what keeps every block out: the token, while the window
+  // covers that life. The last two cases hold that: the token decides within the window, and beyond it nothing does.
+
+  private val Window = 3
+  /** Two engines over a `control` with a deduplication window of [[Window]] blocks, where the token of a slot leaves
+    * the window once that many later blocks have landed: the first behind a proxy, the second straight to the server.
+    * The window is the engines' own (`Engines.narrow`): production's is no configuration. */
+  private def narrowed(db: TestDatabase, units: UnitLimits): Resource[IO, ((ClickHouseEngine, FaultProxy), ClickHouseEngine)] = for {
+    proxy <- Resource.fromAutoCloseable(IO(new FaultProxy(db.server.uri)))
+    first <- Engines.narrow(db, units, db.wire(proxy.uri), Window)
+    second <- Engines.narrow(db, units, db.wire(), Window)
+  } yield ((first, proxy), second)
+  /** What a server killed between the token's record and the part leaves in `slot` (design 2.2, 11 a): its token used
+    * up and no block. Made by a block under the slot's token whose rows are then removed. */
+  private def ghost(db: TestDatabase, slot: Long): Unit = {
+    ServerSuite.done(db.direct.execute(Statements.register("burner")))
+    ServerSuite.done(db.direct.execute(Statements.commit(slot, Rows.block(Header(slot, slot - 1, "burnt", void = false, "burner", now(db), Rows.Forever), Nil))))
+    db.command(s"DELETE FROM control WHERE seq = $slot")
+    assertEquals(this.slot(db, slot), Vector.empty)
+  }
+  /** Whether the token of `slot` has left the window: a block sent under it now lands. The last thing a case does
+    * with its log, since that block is a header outside the chain. */
+  private def tokenLeft(db: TestDatabase, slot: Long): Boolean = {
+    ServerSuite.done(db.direct.execute(Statements.commit(slot, Rows.block(Header(slot, slot - 1, "probe", void = false, "burner", now(db), Rows.Forever), Nil))))
+    this.slot(db, slot).nonEmpty
+  }
+  private def voidHeader(call: WireCall): Boolean = FaultProxy.commit(call) && call.text.contains("\"void\":1")
+  private def unitBlock(call: WireCall): Boolean = FaultProxy.commit(call) && !voidHeader(call)
+  /** The second writer passes slot 2, whose token is used up, and commits until that token has left the window. */
+  private def passes(second: ClickHouseEngine): IO[Unit] = (1 to Window + 3).toList.traverse_(n => second.write(_.put(row("item", "b", s"of the second, $n"))))
+  private val skipped = Vector((1L, 0L, 0L), (3L, 1L, 0L), (4L, 3L, 0L), (5L, 4L, 0L), (6L, 5L, 0L), (7L, 6L, 0L), (8L, 7L, 0L))
+
+  // Real time against the server's clock: the table's `not_stale` bound, given short through the engine's configuration.
+  store.test("a commit in doubt whose slot other writers passed meanwhile is closed without a void header: nothing lands in the slot they skipped, and the chain holds for this writer and for a fresh one") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    run(narrowed(db, short).use { case ((first, proxy), second) =>
+      val (parked, gate) = (new CountDownLatch(2), new CountDownLatch(1))
+      @volatile var stamp = 0L
+      for {
+        _ <- first.write(_.put(row("item", "a", "base")))
+        _ <- IO.blocking(ghost(db, 2))
+        // The first writer opens at head 1. Its first attempt for slot 2 is lost; the second waits in the proxy and is
+        // given up at the unit's deadline; the third waits there too.
+        _ <- IO { proxy.arm(unitBlock, Fault.DropRequest); (1 to 2).foreach(_ => proxy.arm(unitBlock, Fault.Pause(parked, gate))) }
+        unknown <- Engines.code(first.write { unit => stamp = unit.stamp; unit.put(row("item", "a", "in doubt")) })
+        _ <- IO.blocking { await(parked); passed(db, stamp + short.duration.toMillis) }
+        // Meanwhile the second writer, which opens at head 1 as well, finds the token of slot 2 used up, commits in
+        // slot 3 with the same prev and goes on. Then the first writer's attempts arrive: `not_stale` refuses them.
+        _ <- passes(second)
+        _ <- IO(gate.countDown())
+        // The first writer's next unit runs once the unit in doubt is resolved.
+        next <- Engines.code(first.write(_.put(row("item", "a", "next of the first"))))
+        fresh <- Engines.narrow(db, short, db.wire(), Window).use(third => Engines.code(third.write(_.put(row("item", "c", "of a fresh writer")))))
+      } yield {
+        assertEquals((unknown, slot(db, 2), headers(db), next, fresh), (Left("outcome-unknown"), Vector.empty, skipped ++ Vector((9L, 8L, 0L), (10L, 9L, 0L)), Right(()), Right(())),
+          "a void header landed in the slot the second writer had passed, with a prev that the header after it does not name")
+        assertEquals((proxy.calls.count(voidHeader), proxy.unused, db.rows("SELECT count() AS rows FROM control WHERE body = 'in doubt'").map(_.whole("rows"))), (0, 0, Vector(0L)))
+        assert(tokenLeft(db, 2), "the arrangement: the token of slot 2 had not left the window, so a void header could not have landed")
+      }
+    })
+  }
+
+  // Real time against the server's clock: the table's `not_stale` bound, given short through the engine's configuration.
+  store.test("the head is read anew with the stamp of every void header: after a void header that did not arrive, the slot that other writers passed meanwhile gets none") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    run(narrowed(db, short).use { case ((first, proxy), second) =>
+      val (parked, gate) = (new CountDownLatch(2), new CountDownLatch(1))
+      val (read, again) = (new CountDownLatch(1), new CountDownLatch(1))
+      val lost = new java.util.concurrent.atomic.AtomicBoolean(false)
+      @volatile var stamp = 0L
+      for {
+        _ <- first.write(_.put(row("item", "a", "base")))
+        _ <- IO.blocking(ghost(db, 2))
+        _ <- IO {
+          proxy.arm(unitBlock, Fault.DropRequest)
+          (1 to 2).foreach(_ => proxy.arm(unitBlock, Fault.Pause(parked, gate)))
+          // The close's first void header, sent while slot 2 is the one after the head, does not reach the server; the
+          // slot read that follows waits in the proxy.
+          proxy.arm(call => voidHeader(call) && { lost.set(true); true }, Fault.DropRequest)
+          proxy.arm(call => FaultProxy.slotRead(call) && lost.get, Fault.Pause(read, again))
+        }
+        unknown <- Engines.code(first.write { unit => stamp = unit.stamp; unit.put(row("item", "a", "in doubt")) })
+        _ <- IO.blocking { await(parked); passed(db, stamp + short.duration.toMillis); gate.countDown(); await(read) }
+        // Between two rounds of the close the second writer passes slot 2 and commits until its token has left the window.
+        _ <- passes(second)
+        _ <- IO(again.countDown())
+        next <- Engines.code(first.write(_.put(row("item", "a", "next of the first"))))
+        fresh <- Engines.narrow(db, short, db.wire(), Window).use(third => Engines.code(third.write(_.put(row("item", "c", "of a fresh writer")))))
+      } yield {
+        assertEquals((unknown, slot(db, 2), headers(db), next, fresh), (Left("outcome-unknown"), Vector.empty, skipped ++ Vector((9L, 8L, 0L), (10L, 9L, 0L)), Right(()), Right(())),
+          "a void header landed in the slot the second writer had passed between two rounds of the close")
+        assertEquals((proxy.calls.count(voidHeader), proxy.unused), (1, 0), "the one void header that was sent while slot 2 followed the head, and none after the head had moved")
+        assert(tokenLeft(db, 2), "the arrangement: the token of slot 2 had not left the window, so a void header could not have landed")
+      }
+    })
+  }
+
+  /** A void header on its way while other writers pass its slot: the first writer, at head 1 with a lease of 1.5 s,
+    * loses its first attempt for slot 2, whose token is used up, and is refused `lease` at its repeat; its close
+    * reads head 1 with its stamp and sends the void header, which waits in the proxy; the second writer passes slot 2
+    * and commits `blocks` units; then the void header travels on, long before `not_stale` would refuse it. What the
+    * first writer's caller was told, and what its next unit and a fresh writer are told. */
+  private def voidOnItsWay(db: TestDatabase, blocks: Int): (Either[String, Unit], Either[String, Unit], Either[String, Unit]) =
+    run(narrowed(db, Engines.Units).use { case ((first, proxy), second) =>
+      val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
+      val (onItsWay, forward) = (new CountDownLatch(1), new CountDownLatch(1))
+      (for {
+        _ <- first.write(_.put(row("item", "a", "base")))
+        _ <- IO.blocking(ghost(db, 2))
+        _ <- IO { proxy.arm(unitBlock, Fault.DropRequest); proxy.arm(unitBlock, Fault.Pause(parked, gate)); proxy.arm(voidHeader, Fault.Pause(onItsWay, forward)) }
+        unit <- Engines.code(first.write { unit => unit.relyOnLease(unit.stamp + 1500); unit.put(row("item", "a", "in doubt")) }).start
+        _ <- IO.blocking { await(parked); passed(db, now(db) + 1500); gate.countDown(); await(onItsWay) }
+        _ <- (1 to blocks).toList.traverse_(n => second.write(_.put(row("item", "b", s"of the second, $n"))))
+        _ <- IO(forward.countDown())
+        told <- unit.joinWithNever
+        next <- Engines.code(first.write(_.put(row("item", "a", "next of the first"))))
+        fresh <- Engines.narrow(db, Engines.Units, db.wire(), Window).use(third => Engines.code(third.write(_.put(row("item", "c", "of a fresh writer")))))
+      } yield {
+        assertEquals((proxy.calls.count(voidHeader), proxy.unused), (1, 0))
+        (told, next, fresh)
+      }).guarantee(IO { gate.countDown(); forward.countDown() })
+    })
+
+  // Real time against the server's clock: the lease is an instant of that clock.
+  store.test("within the window the token of its slot decides a void header on its way: one that arrives after another writer passed the slot is dropped, nothing lands there, and the chain holds") { db =>
+    // One block of the second writer: the token of slot 2 is the third newest of a window of three.
+    assertEquals(voidOnItsWay(db, 1), (Left("lease-ended"), Right(()), Right(())))
+    assertEquals((slot(db, 2), headers(db)), (Vector.empty, Vector((1L, 0L, 0L), (3L, 1L, 0L), (4L, 3L, 0L), (5L, 4L, 0L))))
+  }
+
+  // What the relation of `ControlTable.covers` is for, shown where it is broken: a window of three blocks beside a
+  // bound of 60 s. No case of a correction: the read of the head cannot fence a block that is already on its way.
+  // Real time against the server's clock: the lease is an instant of that clock.
+  store.test("the window must cover a block's life: on a `control` whose window is exhausted within it, a void header on its way since the read that admitted it lands in the slot that other writers passed meanwhile, and a fresh writer fails store-fault") { db =>
+    assertEquals(voidOnItsWay(db, Window + 3), (Left("lease-ended"), Left("store-fault"), Left("store-fault")))
+    assertEquals(slot(db, 2), Vector(header(2, 1)), "the void header is in the passed slot")
+    assertEquals(headers(db).take(3), Vector((1L, 0L, 0L), (2L, 1L, 1L), (3L, 1L, 0L)), "two headers name one prev")
+    assertEquals(ControlTable.covers(Engines.Units.duration.toSeconds, Window), false)
   }
 }

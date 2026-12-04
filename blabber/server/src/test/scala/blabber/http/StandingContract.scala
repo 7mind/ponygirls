@@ -214,10 +214,16 @@ abstract class StandingContract(leg: StorageLeg) extends ChatSuite {
     })
   }
 
-  /** How many sign-ups run beside the chat requests. */
+  /** How many pulls and how many history reads have to end beside the sign-ups before the sign-ups end, and how many
+    * sign-ups are made at the least. */
   private val SignUps = 12
-  /** How long the sign-ups and the chat requests may take together before the case reports that they wait for each
-    * other: units that wait for each other never end, so only how long a failure takes depends on it. */
+  /** The most sign-ups this fixture answers as the case expects. The account library admits 20 successful sign-ups an
+    * hour for the whole service (`AttemptLimiter.SignupsGlobal`), by the routes' clock, which this case does not move:
+    * the 20th fresh name is the 39th sign-up; the 40th would be refused 429 `rate-limited` before any unit of work. */
+  private val MostSignUps = 2 * ponygirls.auth.AttemptLimiter.SignupsGlobal - 1
+  /** How long the sign-ups and the chat requests may take together before the case ends as failed. Units that wait
+    * for each other never end, and neither does a pull that starves; requests that are all served, but too slowly for
+    * [[SignUps]] of each kind beside the sign-ups in this time, end the case here too, and it says what was reached. */
   private val Together = 30.seconds
 
   // A chat unit reads account rows (it judges a caller whose credential is a row) and an account unit reads chat data
@@ -232,6 +238,13 @@ abstract class StandingContract(leg: StorageLeg) extends ChatSuite {
         case true => IO.pure((count, refused))
         case false => request.flatMap(reply => requests(done, request, count + 1, if (reply.status == 200) refused else refused :+ reply.status))
       }
+      /** Sign-ups from the `n`-th on, one after the other, a fresh name and the taken one in turn, until `last` gives
+        * for the one just answered what ends them: `answers` with the name, the status and the code of each, and that. */
+      def signUpsFrom[A](n: Int, answers: Vector[(String, Int, Option[String])], last: Int => IO[Option[A]]): IO[(Vector[(String, Int, Option[String])], A)] = {
+        val name = if (n % 2 == 0) "taken" else s"fresh$n"
+        routes.signUp(name, s"198.51.100.$n").map(reply => answers :+ (name, reply.status, reply.code))
+          .flatMap(answered => last(n).flatMap(_.fold(signUpsFrom(n + 1, answered, last))(ended => IO.pure((answered, ended)))))
+      }
       val together = for {
         _ <- routes.reload(Accounts.imperative(Accounts.config(Accounts.users))).map(result => assert(result.isRight, "the configuration with imperative accounts is installed"))
         // Chat data names `taken`: a room it created, made through the chat store.
@@ -240,24 +253,31 @@ abstract class StandingContract(leg: StorageLeg) extends ChatSuite {
         (_, secret) <- issue(routes, alice)
         _ <- routes.attach(secret, "pi:i1", "issued", room = Room).map(ok("attach"))
         done <- IO.ref(false)
-        // Each sign-up is two units of work of the accounts; the second asks whether chat data names the name.
-        signUps = (1 to SignUps).toVector.traverse { n =>
-          val name = if (n % 2 == 0) "taken" else s"fresh$n"
-          routes.signUp(name, s"198.51.100.$n").map(reply => (name, reply.status, reply.code))
-        }.guarantee(done.set(true))
+        // How many sign-ups, pulls and history reads have ended so far.
+        (signedUp, pulled, read) <- (IO.ref(0), IO.ref(0), IO.ref(0)).tupled
+        // Each sign-up is two units of work of the accounts; the second asks whether chat data names the name. They go
+        // on until `SignUps` pulls and `SignUps` history reads have ended beside them, `SignUps` of them at the least
+        // and `MostSignUps` at the most: up to there the case compares no speed of the chat requests with the sign-ups'.
+        // What ends them is read once, and is what the case asserts of: the requests that had ended by then, and none
+        // that was answered afterwards.
+        signUps = signUpsFrom(1, Vector.empty, n => signedUp.set(n) *> (pulled.get, read.get).mapN((pulls, histories) =>
+          Option.when(n == MostSignUps || (n >= SignUps && pulls >= SignUps && histories >= SignUps))((pulls, histories)))).guarantee(done.set(true))
         // Chat units that judge an issued token: one that writes (a pull) and one that only reads (history).
-        running <- (signUps, requests(done.get, routes.pull(secret, "pi:i1", after = 0, room = Room), 0, Vector.empty),
-          requests(done.get, history(secret), 0, Vector.empty)).parTupled.start
+        running <- (signUps, requests(done.get, routes.pull(secret, "pi:i1", after = 0, room = Room).flatTap(_ => pulled.update(_ + 1)), 0, Vector.empty),
+          requests(done.get, history(secret).flatTap(_ => read.update(_ + 1)), 0, Vector.empty)).parTupled.start
         ended <- IO.race(running.joinWithNever, IO.sleep(Together))
-        (answers, pulls, histories) <- ended match {
+        ((answers, beside), pulls, histories) <- ended match {
           case Left(results) => IO.pure(results)
-          case Right(_) => running.cancel.start *> IO.raiseError(new AssertionError(
-            s"sign-ups beside chat requests did not end within $Together: a unit of the accounts and a unit of the chat wait for each other"))
+          case Right(_) => running.cancel.start *> (signedUp.get, pulled.get, read.get).flatMapN((made, pulls, histories) => IO.raiseError(new AssertionError(
+            s"sign-ups beside chat requests did not end within $Together, at $made sign-ups, $pulls pulls and $histories history reads: a unit of the " +
+              s"accounts and a unit of the chat wait for each other, or the requests are too slow for $SignUps of each kind in that time")))
         }
-        expected = (1 to SignUps).toVector.map(n => if (n % 2 == 0) ("taken", 409, Some("username-unavailable")) else (s"fresh$n", 200, None))
+        expected = (1 to answers.size).toVector.map(n => if (n % 2 == 0) ("taken", 409, Some("username-unavailable")) else (s"fresh$n", 200, None))
         _ = assertEquals(answers, expected)
+        _ = assert(answers.size >= SignUps, s"${answers.size} sign-ups were made, fewer than $SignUps")
         _ = assertEquals((pulls._2, histories._2), (Vector.empty[Int], Vector.empty[Int]), "every chat request beside the sign-ups was served")
-        _ = assert(pulls._1 >= SignUps && histories._1 >= SignUps, s"${pulls._1} pulls and ${histories._1} history reads ran beside $SignUps sign-ups")
+        _ = assert(beside._1 >= SignUps && beside._2 >= SignUps,
+          s"${beside._1} pulls and ${beside._2} history reads had ended beside ${answers.size} sign-ups, the most this fixture admits")
       } yield ()
       together.attempt.flatMap {
         case Right(_) => release
