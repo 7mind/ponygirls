@@ -352,7 +352,9 @@ abstract class RawStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
 
   // ---- RawStream over the port: a raw download as the routes answer it, without the routes ----
 
-  private def stream(s: ContractStore,auth: Auth,logger: logstage.IzLogger,maxStreams: Int): RawStream = new RawStream(s.raws(window),auth,logger,RawStream.Policy(window,window,maxStreams))
+  /** A stream over the store's port. Its policy names other sizes of a window than the store's on purpose: the chunks
+    * of a download are of the size that the pin states, whatever the stream's own policy holds. */
+  private def stream(s: ContractStore,auth: Auth,logger: logstage.IzLogger,maxStreams: Int): RawStream = new RawStream(s.raws(window),auth,logger,RawStream.Policy(window+5,window+11,maxStreams))
   private def response(answer: RawStream.Answer): org.http4s.Response[IO] = answer match {
     case RawStream.Answer.Bytes(response) => response
     case RawStream.Answer.Unsatisfiable(total) => fail(s"no byte of the range lies within the file of $total bytes")
