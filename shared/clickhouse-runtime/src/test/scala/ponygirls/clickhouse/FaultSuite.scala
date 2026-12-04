@@ -554,12 +554,24 @@ final class FaultSuite extends ServerSuite {
   private val Window = 3
   /** Two engines over a `control` with a deduplication window of [[Window]] blocks, where the token of a slot leaves
     * the window once that many later blocks have landed: the first behind a proxy, the second straight to the server.
-    * The window is the engines' own (`Engines.narrow`): production's is no configuration. */
-  private def narrowed(db: TestDatabase, units: UnitLimits): Resource[IO, ((ClickHouseEngine, FaultProxy), ClickHouseEngine)] = for {
+    * The window is the engines' own (`Engines.narrow`): production's is no configuration. `through`: what the first
+    * engine's wire to the proxy is wrapped in, for a case that keeps what that wire was answered. */
+  private def narrowed(db: TestDatabase, units: UnitLimits, through: Wire => Wire = identity): Resource[IO, ((ClickHouseEngine, FaultProxy), ClickHouseEngine)] = for {
     proxy <- Resource.fromAutoCloseable(IO(new FaultProxy(db.server.uri)))
-    first <- Engines.narrow(db, units, db.wire(proxy.uri), Window)
+    first <- Engines.narrow(db, units, through(db.wire(proxy.uri)), Window)
     second <- Engines.narrow(db, units, db.wire(), Window)
   } yield ((first, proxy), second)
+  /** The answers to the blocks into `control` that an engine sent over a wire, each with its block's request. */
+  private final class BlockAnswers {
+    private val kept = new java.util.concurrent.CopyOnWriteArrayList[(WireRequest, WireAnswer)]
+    def all: List[(WireRequest, WireAnswer)] = { import scala.jdk.CollectionConverters.*; kept.asScala.toList }
+    /** `inner`, with the answer to every block it sends kept here. */
+    def over(inner: Wire): Wire = request => {
+      val answer = inner.send(request)
+      if (request.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow")) kept.add((request, answer))
+      answer
+    }
+  }
   /** What a server killed between the token's record and the part leaves in `slot` (design 2.2, 11 a): its token used
     * up and no block. Made by a block under the slot's token whose rows are then removed. */
   private def ghost(db: TestDatabase, slot: Long): Unit = {
@@ -652,9 +664,16 @@ final class FaultSuite extends ServerSuite {
     * loses its first attempt for slot 2, whose token is used up, and is refused `lease` at its repeat; its close
     * reads head 1 with its stamp and sends the void header, which waits in the proxy; the second writer passes slot 2
     * and commits `blocks` units; then the void header travels on, long before `not_stale` would refuse it. What the
-    * first writer's caller was told, and what its next unit and a fresh writer are told. */
-  private def voidOnItsWay(db: TestDatabase, blocks: Int): (Either[String, Unit], Either[String, Unit], Either[String, Unit]) =
-    run(narrowed(db, Engines.Units).use { case ((first, proxy), second) =>
+    * first writer's caller was told, and what its next unit and a fresh writer are told.
+    *
+    * What the server answered to the void header is held here, in both cases: the refusal by its check of the head,
+    * by the constraint's name. (It was not: while the slot's token is retained, a 200 under which the server had
+    * dropped the void header leaves the same caller and the same log. The first review of the server's check of the
+    * head.) */
+  private def voidOnItsWay(db: TestDatabase, blocks: Int): (Either[String, Unit], Either[String, Unit], Either[String, Unit]) = {
+    val answers = new BlockAnswers
+    def text(bytes: Array[Byte]): String = new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
+    run(narrowed(db, Engines.Units, answers.over).use { case ((first, proxy), second) =>
       val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
       val (onItsWay, forward) = (new CountDownLatch(1), new CountDownLatch(1))
       (for {
@@ -670,9 +689,13 @@ final class FaultSuite extends ServerSuite {
         fresh <- Engines.narrow(db, Engines.Units, db.wire(), Window).use(third => Engines.code(third.write(_.put(row("item", "c", "of a fresh writer")))))
       } yield {
         assertEquals((proxy.calls.count(voidHeader), proxy.unused), (1, 0))
+        assertEquals(answers.all.collect { case (request, answer) if text(request.body).contains("\"void\":1") =>
+          (answer.status, answer.exceptionCode, text(answer.body).contains(s"Constraint `${ControlTable.FollowsHead}`"))
+        }, List((500, Some("469"), true)), "what the server answered to the void header that had waited on its way")
         (told, next, fresh)
       }).guarantee(IO { gate.countDown(); forward.countDown() })
     })
+  }
 
   // Real time against the server's clock: the lease is an instant of that clock.
   store.test("a void header on its way since the read that admitted it is refused by the server's check of the head once another writer has passed its slot, while the slot's token is in the window: nothing lands there, and the chain holds") { db =>
