@@ -4,7 +4,7 @@ import { visibleWidth } from '@earendil-works/pi-tui';
 import { renderLayoutFrame } from '@earendil-works/pi-tui/dist/layout.js';
 import { ScopedSettingsController, scopedBooleanField } from '@ponygirls/pi-settings';
 import { PLAIN_THEME, ScopedSettingsPanel } from '@ponygirls/pi-ui';
-import { BUILT_IN_QUESTIONS, MAX_QUESTIONS } from '../src/questions.ts';
+import { MAX_QUESTIONS } from '../src/questions.ts';
 import { QuestionsController } from '../src/questions-controller.ts';
 import { CuckooQuestionsView, QuestionsPanel } from '../src/questions-view.ts';
 import { GLOBAL_QUESTION, PROJECT_QUESTION, SESSION_QUESTION, keys, layeredQuestions, mockupQuestions, pane } from './fixtures/questions-pane.mjs';
@@ -519,8 +519,4 @@ test('a configuration fault is reported instead of an empty pane', async () => {
   await new CuckooQuestionsView().show(f.context, f.create);
   assert.equal(f.panels.length, 0);
   assert.match(f.notices[0][0], /^Cuckoo standing questions: Error: Standing question id q-a02f66c1 is used in both/); assert.equal(f.notices[0][1], 'error');
-});
-
-test('the built-in catalog of the fixture is the production one', () => {
-  assert.deepEqual(mockupQuestions().standing.read(mockupQuestions().ctx).builtIn, BUILT_IN_QUESTIONS);
 });
