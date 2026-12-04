@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readStatsRecords, registerStatsCollector } from "./ponygirls-model-stats-collector.ts";
+import { createStatsCollector, readStatsRecords, registerStatsCollector, type StatsCollector } from "./ponygirls-model-stats-collector.ts";
 import { DAY_MS, HOUR_MS, summarize, WEEK_MS } from "./ponygirls-model-stats-state.ts";
 
 function session(dir: string): (name: string, event: unknown) => void {
@@ -14,6 +14,20 @@ function session(dir: string): (name: string, event: unknown) => void {
 		const handler = handlers.get(name);
 		assert.ok(handler, `missing handler: ${name}`);
 		handler(event);
+	};
+}
+
+/** A collector with the function that sends it an event: the collector of a session that reads it. */
+function reading(dir: string): { collector: StatsCollector; emit: (name: string, event: unknown) => void } {
+	const handlers = new Map<string, (event: unknown) => void>();
+	const collector = createStatsCollector({ on: (name: string, handler: (event: unknown) => void) => { handlers.set(name, handler); } } as ExtensionAPI, dir);
+	return {
+		collector,
+		emit: (name, event) => {
+			const handler = handlers.get(name);
+			assert.ok(handler, `missing handler: ${name}`);
+			handler(event);
+		},
 	};
 }
 
@@ -92,4 +106,49 @@ test("the stats file is rewritten only once its oldest record is a day past rete
 	respond(session(dir), 64);
 	assert.equal(timestamps().length, 65);
 	assert.equal(timestamps()[0], now - DAY_MS);
+});
+
+// Behavioral / Effectual / Atomic: what a session reads of its collector without the file.
+test("a collector holds the last response it sampled: a failed or unmeasured response leaves it, another collector has its own", (ctx) => {
+	const dir = mkdtempSync(join(tmpdir(), "perf-collectors-"));
+	ctx.after(() => rmSync(dir, { recursive: true, force: true }));
+	ctx.mock.timers.enable({ apis: ["Date"], now: 1_000 });
+	const { collector, emit } = reading(dir);
+	const other = reading(dir);
+	const message = { role: "assistant", provider: "provider", model: "model", thinkingLevel: "high", stopReason: "stop", usage: { output: 10 } };
+	const respond = (ttftMs: number | undefined, totalMs: number, sent: object) => {
+		emit("before_provider_headers", {});
+		if (ttftMs !== undefined) { ctx.mock.timers.tick(ttftMs); emit("provider_stream_event", {}); }
+		ctx.mock.timers.tick(totalMs - (ttftMs ?? 0));
+		emit("message_end", { message: sent });
+	};
+	assert.equal(collector.lastSample(), undefined);
+
+	respond(100, 300, message);
+	const first = { type: "ok", ts: 1300, key: "provider/model", ttftMs: 100, totalMs: 300, outputTokens: 10, effort: "high" };
+	assert.deepEqual(collector.lastSample(), first);
+	assert.deepEqual(readStatsRecords(join(dir, "model-stats.jsonl")), [first], "the record that was stored");
+
+	respond(100, 300, { ...message, stopReason: "aborted" });
+	respond(100, 300, { ...message, stopReason: "error", errorMessage: "timed out" });
+	// The first stream event arrived 10 ms before the end: a buffered dump, which is not stored either.
+	respond(290, 300, message);
+	assert.deepEqual(collector.lastSample(), first);
+
+	respond(undefined, 400, { ...message, model: "other" });
+	assert.deepEqual(collector.lastSample(), { type: "ok", ts: 2600, key: "provider/other", ttftMs: 400, totalMs: 400, outputTokens: 10, effort: "high" });
+	assert.equal(other.collector.lastSample(), undefined);
+});
+
+test("a collector that cannot store a response still holds it", (ctx) => {
+	const dir = mkdtempSync(join(tmpdir(), "perf-collectors-"));
+	ctx.after(() => rmSync(dir, { recursive: true, force: true }));
+	ctx.mock.timers.enable({ apis: ["Date"], now: 1_000 });
+	writeFileSync(join(dir, "occupied"), "not a directory");
+	const { collector, emit } = reading(join(dir, "occupied"));
+	emit("before_provider_headers", {});
+	ctx.mock.timers.tick(200);
+	emit("message_end", { message: { role: "assistant", provider: "provider", model: "model", stopReason: "stop", usage: { output: 10 } } });
+	assert.deepEqual(collector.lastSample(), { type: "ok", ts: 1200, key: "provider/model", ttftMs: 200, totalMs: 200, outputTokens: 10 });
+	assert.deepEqual(readStatsRecords(join(dir, "occupied", "model-stats.jsonl")), []);
 });
