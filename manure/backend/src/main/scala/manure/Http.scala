@@ -510,6 +510,13 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     * `Retry-After`, and no head with a `Content-Length` of which nothing arrives is sent. A file that was opened is
     * sent whole, also when its artifact is deleted meanwhile: the open file stays the file it was.
     *
+    * An authorisation that the artifact gave the first unit and gives no more (it was made internal, or its external
+    * password was rotated, between the two) is the open's refusal like any other, `401` with its code,
+    * `grant-required` or `password-required` (owner decision Q379). What leads a refused request on, the unlock
+    * page and the exchange of a session for a grant ([[content]], [[contentNavigation]]), follows a refusal of the
+    * request's first unit only: after a refusal of the open nothing is asked for, no grant is written and no
+    * further unit is taken.
+    *
     * A path the manifest lacks and a range that is refused (`416`) are answered before the open: neither opens.
     *
     * The open file is owned by [[HeldContent]] from before it is open, and is closed when the body ends, however it
@@ -858,35 +865,38 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       artifacts.externalInfo(id).flatMap(_ => unlockPage(ctx))
     else if req.method == Method.GET && !path.startsWith("/__manure/") then
       val (file,trailing) = decoded(if path.isEmpty then "/" else path)
-      navigated.fold(artifacts.contentInfo(id,presented(req,ctx,id),None,None))(IO.pure).flatMap { a =>
-        val isDirectory = a.kind == ArtifactKind.Directory && (file.isEmpty ||
-          a.manifest.exists(e => e.path.startsWith(file + "/") || e.directory && e.path == file))
-        if isDirectory && file.nonEmpty && !trailing then
-          IO.pure(Response[IO](Status.SeeOther).putHeaders(raw("Location",ctx.mount + "/" + encoded(file) + "/")))
-        else
-          val prefix = if file.isEmpty then "" else file + "/"
-          val index = Vector("index.html","index.htm").map(prefix + _).find(p => a.manifest.exists(e => !e.directory && e.path == p))
-          if isDirectory && index.isEmpty then directoryPage(ctx,a,file)
+      // The unlock page's policy answers a refusal of this first authorisation alone (owner decision Q379). What a
+      // later unit of the request refuses, the open of the file above all, is the route's failure answer as it is,
+      // `401` with the refusal's code: no page, and no `404` in its place.
+      navigated.fold(artifacts.contentInfo(id,presented(req,ctx,id),None,None))(IO.pure).attempt.flatMap {
+        case Right(a) =>
+          val isDirectory = a.kind == ArtifactKind.Directory && (file.isEmpty ||
+            a.manifest.exists(e => e.path.startsWith(file + "/") || e.directory && e.path == file))
+          if isDirectory && file.nonEmpty && !trailing then
+            IO.pure(Response[IO](Status.SeeOther).putHeaders(raw("Location",ctx.mount + "/" + encoded(file) + "/")))
           else
-            val target = if isDirectory then index.get
-              else if file.isEmpty && a.kind == ArtifactKind.File then a.manifest.find(!_.directory).map(_.path).getOrElse("")
-              else if trailing then file + "/index.html" else file
-            val negotiates = file.isEmpty && a.kind == ArtifactKind.File && viewerKind(target).nonEmpty && config.viewerDir.nonEmpty
-            val response = if negotiates && header(req,"Range").isEmpty && acceptsViewer(req) then
-              viewerShell(ctx,a,target)
-            // `a` was authorised by the grant alone: a file request that offers a password is authorised with it.
-            else if filePassword(req,ctx).isEmpty then serveFile(req,ctx,a,target,false,None)
-            else serveFile(req,ctx,id,target,false,None)
-            response.map(r => if negotiates then r.putHeaders(raw("Vary","Accept")) else r)
-      }.handleErrorWith {
-        case d: DomainError if d.code == "password-required" =>
+            val prefix = if file.isEmpty then "" else file + "/"
+            val index = Vector("index.html","index.htm").map(prefix + _).find(p => a.manifest.exists(e => !e.directory && e.path == p))
+            if isDirectory && index.isEmpty then directoryPage(ctx,a,file)
+            else
+              val target = if isDirectory then index.get
+                else if file.isEmpty && a.kind == ArtifactKind.File then a.manifest.find(!_.directory).map(_.path).getOrElse("")
+                else if trailing then file + "/index.html" else file
+              val negotiates = file.isEmpty && a.kind == ArtifactKind.File && viewerKind(target).nonEmpty && config.viewerDir.nonEmpty
+              val response = if negotiates && header(req,"Range").isEmpty && acceptsViewer(req) then
+                viewerShell(ctx,a,target)
+              // `a` was authorised by the grant alone: a file request that offers a password is authorised with it.
+              else if filePassword(req,ctx).isEmpty then serveFile(req,ctx,a,target,false,None)
+              else serveFile(req,ctx,id,target,false,None)
+              response.map(r => if negotiates then r.putHeaders(raw("Vary","Accept")) else r)
+        case Left(d: DomainError) if d.code == "password-required" =>
           // Only the external entry point is a password page. Preserve the
           // locked-path contract: trusted shell siblings or 404 JSON, never
           // turn an unknown file or revoked file grant into a 200 HTML body.
           if file.isEmpty then unlockPage(ctx)
           else if !trailing && Set("styles.css","unlock.js","index.html")(file) then asset(config.unlockShellDir,file,ctx,false)
           else IO.raiseError(DomainError("not-found"))
-        case error => IO.raiseError(error)
+        case Left(error) => IO.raiseError(error)
       }
     else IO.raiseError(DomainError("not-found"))
   /** Path hosting shares the management host by explicit low-security opt-in.
@@ -902,11 +912,16 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     val target = !path.startsWith("/api/") && (!path.startsWith("/__manure/") || path.startsWith("/__manure/view/"))
     if config.contentMode != "path" || !document || !target then content(req,ctx,id,None)
     else
-      artifacts.contentInfo(id,presented(req,ctx,id),None,None).flatMap(a => content(req,ctx,id,Some(a))).handleErrorWith {
+      // What a refusal leads on to, the unlock page's policy or the exchange of the session for a grant, is decided
+      // by this first authorisation alone (owner decision Q379). What a later unit of the request refuses, the open
+      // of the file above all, which authorises again, is the route's failure answer as it is: it asks for no
+      // credential, writes no grant and takes no further unit.
+      artifacts.contentInfo(id,presented(req,ctx,id),None,None).attempt.flatMap {
+        case Right(a) => content(req,ctx,id,Some(a))
         // External navigation belongs to the existing unlock-page/path policy,
         // not to the internal management-session exchange.
-        case d: DomainError if d.code == "password-required" => content(req,ctx,id,None)
-        case d: DomainError if d.code == "grant-required" =>
+        case Left(d: DomainError) if d.code == "password-required" => content(req,ctx,id,None)
+        case Left(d: DomainError) if d.code == "grant-required" =>
           IO {
             // Validate before either the inert continuation or grant effects.
             Require(originHeader(req).forall(_ == ctx.origin.value), "forbidden")
@@ -946,7 +961,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
                 }
               }
           }}
-        case error => IO.raiseError(error)
+        case Left(error) => IO.raiseError(error)
       }
   val app: HttpApp[IO] = org.http4s.HttpApp[IO] { req =>
     IO(context(req)).attempt.flatMap {
