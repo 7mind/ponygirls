@@ -13,23 +13,17 @@ import {
   type ExtensionContext,
   type SessionEntry,
 } from '@earendil-works/pi-coding-agent';
-import {
-  sessionEnabled,
-  sessionSetting,
-} from '@ponygirls/pi-settings';
+import { sessionSetting } from '@ponygirls/pi-settings';
 import { object, text } from './model.ts';
 import {
-  CONSENT_TYPE,
-  ENABLED_TYPE,
-  FOCUS_TYPE,
-  MODEL_TYPE,
-  effectivePreferences,
+  mergedPreferences,
   modelKey,
   parseModel,
   type EffectivePreferences,
   type StoredPreferences,
   type UnmergedPreferenceSnapshot,
 } from './preferences.ts';
+import type { SessionSettings } from './session-settings.ts';
 import type { WorkerModel } from './worker.ts';
 
 export const PROJECT_CONSENT_TYPE = 'historian.project-consent';
@@ -431,80 +425,18 @@ export function projectConsent(
   };
 }
 
-function settingRevisions(
-  entries: readonly SessionEntry[],
-  sessionId: string,
-): readonly [string, number][] {
-  const relevant = new Set([
-    ENABLED_TYPE,
-    MODEL_TYPE,
-    FOCUS_TYPE,
-    CONSENT_TYPE,
-  ]);
-  const revisions = new Map<string, number>();
-
-  entries.forEach((entry, index) => {
-    if (
-      entry.type !== 'custom' ||
-      !relevant.has(entry.customType)
-    ) {
-      return;
-    }
-    const data: unknown = entry.data;
-    if (
-      typeof data === 'object' &&
-      data !== null &&
-      'sessionId' in data &&
-      data.sessionId === sessionId
-    ) {
-      revisions.set(entry.customType, index + 1);
-    }
-  });
-
-  return [...revisions].sort(([a], [b]) =>
-    a.localeCompare(b),
-  );
-}
-
 export function scopedConfiguration(
-  ctx: ConfigurationContext,
+  sessionId: string,
+  session: SessionSettings,
   projectSnapshot: ProjectSnapshot,
   defaults: StoredPreferences,
   files: UnmergedPreferenceSnapshot,
 ): ScopedConfiguration {
-  const entries = ctx.sessionManager.getEntries();
-  const sessionId = ctx.sessionManager.getSessionId();
-  const legacy = effectivePreferences(
-    defaults,
-    entries,
-    sessionId,
-  );
+  const legacy = mergedPreferences(defaults, session);
 
-  const localEnabled = sessionEnabled(
-    entries,
-    sessionId,
-    ENABLED_TYPE,
-  );
-  const localModel = sessionSetting(
-    entries,
-    sessionId,
-    MODEL_TYPE,
-    raw => {
-      const p = object(raw);
-      return p.model === null ? null : parseModel(p.model);
-    },
-  );
-  const localFocus = sessionSetting(
-    entries,
-    sessionId,
-    FOCUS_TYPE,
-    raw => {
-      const p = object(raw);
-      return p.focus === null
-        ? null
-        : text(p.focus, 'focus', 4000);
-    },
-  );
+  const localEnabled = session.enabled;
+  const localModel = session.model;
+  const localFocus = session.focus;
 
   const project = projectSnapshot.trusted
     ? projectOverrides(projectSnapshot.document)
@@ -560,7 +492,7 @@ export function scopedConfiguration(
       ? defaults.enabledGeneration
       : null;
 
-  const revisions = settingRevisions(entries, sessionId);
+  const revisions = session.revisions;
 
   const configurationKey = JSON.stringify([
     sessionId,

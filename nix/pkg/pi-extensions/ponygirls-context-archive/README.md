@@ -181,10 +181,30 @@ catalog. OFF cannot undo independent compaction or unsend provider data. Disable
 before removing the extension; removing it alone leaves native edits in place,
 without the recovery tool. Keep the original session files with their manifests.
 
-Missing/changed/malformed archive evidence aborts the affected operation visibly
-before sending unverifiable stubs; it is not replaced by an invented summary or a
-fresh file read. Enablement and threshold commands change **settings only**, not
-corrupt archive evidence.
+Verification runs at every `context` event (Pi emits one before a model
+request) and at a boundary where the extension plans or restores archives. When
+it finds there a malformed manifest, a stub without its manifest, a missing or
+duplicated original, or an original whose digest, as the running extension
+instance took it, differs from its manifest, the request or boundary is aborted
+visibly; the evidence is not replaced by an invented summary or a fresh file
+read. Enablement and threshold commands change **settings only**, not corrupt
+archive evidence.
+
+A running extension instance keeps the digest it takes of a message (when it
+plans the message's archival or meets its manifest) for that message object, and
+does not take it again at every request and boundary. Whatever hands an
+original's content out (`read`, `find`, restoration) hashes it at that moment,
+every time. What an instance keeps is dropped when its session shuts down. A
+session read from its file again brings new message objects, whose digests are
+taken anew; another branch, or a fork that does not shut the session down
+(`createBranchedSession`: new entry objects around the same message objects),
+does not make verification take again a digest the instance keeps. An entry
+changed in place after verification read it (Pi documents session entries as
+never modified), or a message that serialises differently from when its digest
+was taken, can pass later requests and boundaries unnoticed. A hand-out that
+cannot serialise the original, or finds another digest than its manifest's, is
+refused with an error and makes the instance drop what it kept; the next
+verification starts with nothing kept.
 For session corruption, retain the file, investigate, or navigate to an intact
 branch; do not hand-delete manifests/edits as an automatic recovery policy.
 
@@ -193,6 +213,10 @@ branch; do not hand-delete manifests/edits as an automatic recovery policy.
 `node --test tests/*.test.mjs` and `tsc -p tsconfig.json`, with peers linked to the
 pinned Pi package; Nix: `nix build .#checks.x86_64-linux.ponygirls-context-archive`.
 
+The cost of an event is tested by counting its work (hashes, serialisations,
+copies, entries and branches read), not by timing it, and what an extension
+instance remembers is compared with a scan that remembers nothing, entry by
+entry and over damaged variants of a branch.
 Behavioral blackbox tests cover policy, branch/protocol/hash/paging invariants;
 preference/controller tests run against both a manual in-memory port and the real
 filesystem. Real SDK tests exercise the loader, native boundaries/JSONL, provider

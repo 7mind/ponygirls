@@ -1,11 +1,12 @@
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { TSchema } from 'typebox';
 import { featureActivation, type FeatureId } from './features.ts';
-import { CuckooPreferences, type EffectivePreferences } from './preferences.ts';
+import { journalOf } from '@ponygirls/pi-settings';
+import { CuckooPreferences, SessionPreferenceReader, type EffectivePreferences } from './preferences.ts';
 import { createBuiltinCheckerRegistry } from './memory-checks.ts';
 import { createMemoryTool, type MemoryToolInput } from './memory-tools.ts';
 import { MemoryScopeEpoch, nativeMemoryRuntime } from './memory-runtime.ts';
-import { stateOnBranch } from './state.ts';
+import { CuckooBranch } from './branch.ts';
 
 /** A tool Cuckoo declares to the model only while the settings allow it. */
 interface FeatureTool { readonly name: string; readonly allowed: (settings: EffectivePreferences) => boolean }
@@ -21,6 +22,9 @@ export class CuckooFeatures {
   private ownerSession: string | null = null;
   private alive = false;
   private abort = new AbortController();
+  /** What this binding derived from the session's branch; dropped with the binding, like the session's preferences read from its journal. */
+  readonly branch = new CuckooBranch();
+  private readonly sessionPreferences = new SessionPreferenceReader();
 
   constructor(pi: ExtensionAPI, preferences: CuckooPreferences, nonce: string) {
     this.pi = pi; this.preferences = preferences; this.epoch = new MemoryScopeEpoch(nonce);
@@ -57,7 +61,13 @@ export class CuckooFeatures {
     this.abort = new AbortController();
   }
 
+  private forgetJournal(): void {
+    this.branch.forget();
+    this.sessionPreferences.forget();
+  }
+
   start(ctx: ExtensionContext): void {
+    this.forgetJournal();
     this.ownerEpoch.advance();
     this.invalidate();
     this.ownerSession = ctx.sessionManager.getSessionId();
@@ -73,6 +83,7 @@ export class CuckooFeatures {
   }
 
   shutdown(): void {
+    this.forgetJournal();
     this.ownerEpoch.advance();
     this.invalidate();
     this.alive = false;
@@ -85,7 +96,7 @@ export class CuckooFeatures {
   }
 
   inquiryActive(ctx: ExtensionContext): boolean {
-    const state = stateOnBranch(ctx.sessionManager.getBranch());
+    const state = this.branch.stateOnBranch(ctx.sessionManager);
     return state !== null && state.pending !== null;
   }
 
@@ -97,7 +108,7 @@ export class CuckooFeatures {
   refresh(ctx: ExtensionContext): EffectivePreferences {
     this.requireOwner(ctx);
     let settings: EffectivePreferences;
-    try { settings = this.preferences.read(ctx).effective; }
+    try { settings = this.preferences.readWith(ctx, () => this.sessionPreferences.read(journalOf(ctx.sessionManager))).effective; }
     catch (error) { this.invalidate(); this.configurationIdentity = null; this.select(new Set()); throw error; }
     const identity = JSON.stringify([settings.enabled, settings.features]);
     if (this.configurationIdentity !== null && identity !== this.configurationIdentity) this.invalidate();

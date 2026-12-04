@@ -99,7 +99,7 @@ try {
     indexing: { allowOptOut: true },
     accounts: { enabled: true, keyFile: path.join(dir, 'accounts.key'), signup: { enabled: true }, enrollment: { enabled: true }, issuer: 'Chronicle (127.0.0.1)' },
     maxBodyBytes: 8388608, maxFiles: 16, maxFileBytes: 4194304, maxMessages: 10000, sessionTtlSeconds: 2592000,
-    annotation: { requestPolicy: 'strict-json-schema', endpoint: UNUSED_MODEL_ENDPOINT, model: 'unused', revision: 'unused', credentialFile: path.join(dir, 'model-credential'), timeoutSeconds: 60, maxResponseBytes: 65536 },
+    annotation: { requestPolicy: { identity: 'strict-json-schema:responseTokens2048', responseTokens: 2048, body: {} }, endpoint: UNUSED_MODEL_ENDPOINT, model: 'unused', revision: 'unused', credentialFile: path.join(dir, 'model-credential'), timeoutSeconds: 60, maxResponseBytes: 65536 },
     embedding: { endpoint: UNUSED_MODEL_ENDPOINT, model: 'unused', revision: 'unused', credentialFile: path.join(dir, 'model-credential'), timeoutSeconds: 60, maxResponseBytes: 1048576, dimensions: 1024, queryPrefix: 'query: ', documentPrefix: 'passage: ' }
   }), { mode: 0o600 });
   server = await startServer(executable, webRoot, configFile, base, path.join(dir, 'server.log'));
