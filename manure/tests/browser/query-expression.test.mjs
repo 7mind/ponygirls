@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import { parseExpression, serializeExpression, completeExpression, acceptCompletion, QUERY_LIMIT, retrievalRequest, fallsBack, fallbackNotice, pendingNote } from '../../web/dashboard/current-protocol.js';
+import { parseExpression, serializeExpression, completeExpression, acceptCompletion, preselectedCompletion, QUERY_LIMIT, retrievalRequest, fallsBack, fallbackNotice, pendingNote } from '../../web/dashboard/current-protocol.js';
 const defaults = {q:'',mode:'catalogue',modeExplicit:false,visibility:null,itemState:null,includeExpired:false,kind:null,createdByUser:null,sort:'created_at',direction:'desc',tags:[],hostname:null,projectPath:null};
 test('expression defaults, metadata and raw retrieval phrases', () => {
   assert.deepEqual(parseExpression(''), defaults);
@@ -48,6 +48,35 @@ test('closed values, mode applicability, and completed token boundaries guide hi
   assert.ok(completeExpression('ac',2).some(h=>h.label==='access:'));
   assert.deepEqual(completeExpression('text:"unfinished',16),[]);
   assert.deepEqual(completeExpression('text:x',-1),[]);
+});
+test('a hint is preselected only when it continues what is typed of the term at the caret', () => {
+  // The label of the hint Enter inserts unasked for `query` with the caret at `caret` (its end when omitted), or null.
+  const preselected = (query, caret = query.length) => { const hints = completeExpression(query,caret), index = preselectedCompletion(caret,hints); return index === null ? null : hints[index].label; };
+  for (const query of ['', 'report ', 'mode:catalogue ux-record- ', 'access:public ']) {
+    assert.ok(completeExpression(query,query.length).length > 0, query);
+    assert.equal(preselected(query), null, 'nothing of the next term is typed: '+JSON.stringify(query));
+  }
+  assert.equal(preselected('ac'), 'access:');
+  assert.equal(preselected('AC'), 'access:', 'field names ignore case');
+  assert.equal(preselected('report s'), 'state:', 'the first field the typed word begins');
+  assert.equal(preselected('tag'), 'tag:', 'the colon continues a whole field name');
+  assert.equal(preselected('access:'), 'internal', 'a colon preselects the first value of its field');
+  assert.equal(preselected('access:p'), 'public');
+  assert.equal(preselected('report'), null, 'plain text has no hints');
+  // The caret inside a term: a hint replaces the field name up to its colon, or the whole value, so none is inserted unasked.
+  assert.deepEqual(completeExpression('sort:name',1).map(h=>h.label), ['state:','sort:']);
+  assert.equal(preselected('sort:name',1), null);
+  assert.equal(preselected('aczzz',2), null);
+  assert.deepEqual(completeExpression('access:public',7).map(h=>h.label), ['internal','external']);
+  assert.equal(preselected('access:public',7), null, 'Enter does not replace a value that follows the caret');
+  assert.equal(preselected('access:pubzzz sort:name',10), null);
+  // A closed value that is complete as typed has no hints, so Enter applies it: no value of a field begins another.
+  const fields = completeExpression('',0).map(h=>h.label);
+  assert.ok(fields.includes('sort:') && fields.includes('access:'));
+  for (const field of fields) for (const value of completeExpression(field,field.length).map(h=>h.label)) {
+    assert.deepEqual(completeExpression(field+value,(field+value).length), [], field+value);
+  }
+  assert.equal(preselectedCompletion(0,[]), null);
 });
 
 test('shared Python/browser expression contract fixtures', () => {
