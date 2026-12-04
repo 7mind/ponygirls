@@ -750,39 +750,73 @@ final class FaultSuite extends ServerSuite {
     })
   }
 
-  /** A wire whose blocks into `control` the server publishes slowly: each travels with a bound on the bytes a second
-    * that its statement may write to the disk (`max_local_write_bandwidth`, a setting of the request and the case's
-    * own arrangement), under which the server takes seconds over the block's part after it has judged the block
-    * (observed on 26.10.4.207: a block of a header and a row of 2 000 bytes was answered after 2.1 s at 2 000 bytes a
-    * second). The answers to those blocks are kept. */
+  private val SlowKey = "slow"
+  /** A wire under which the server publishes a block of [[slowRow]] slowly: such a block into `control` travels with
+    * a bound on the bytes a second that its statement may write to the disk (`max_local_write_bandwidth`, a setting
+    * of the request and the case's own arrangement), under which the server takes seconds over the block's part
+    * after it has judged the block (observed on 26.10.4.207: a block of a header and a row of 2 000 bytes was
+    * answered after 2.1 s at 2 000 bytes a second, and after 10.4 s at 550). Every other block travels as it is.
+    * (Each block was bounded so, and a later unit of the same engine, of one small row, was held as long as the
+    * block the case holds.) The answers to the blocks into `control`, bounded or not, are kept. */
   private final class SlowBlocks(inner: Wire, bytesPerSecond: Int) extends Wire {
     private val answered = new java.util.concurrent.CopyOnWriteArrayList[WireAnswer]
     def blocks: List[WireAnswer] = { import scala.jdk.CollectionConverters.*; answered.asScala.toList }
     def send(request: WireRequest): WireAnswer =
       if (!request.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow")) inner.send(request)
-      else { val answer = inner.send(request.copy(query = request.query :+ ("max_local_write_bandwidth" -> bytesPerSecond.toString))); answered.add(answer); answer }
+      else {
+        val slow = new String(request.body, java.nio.charset.StandardCharsets.UTF_8).contains(s"\"key\":\"$SlowKey\"")
+        val answer = inner.send(if (slow) request.copy(query = request.query :+ ("max_local_write_bandwidth" -> bytesPerSecond.toString)) else request)
+        answered.add(answer)
+        answer
+      }
   }
-  /** Waits until the server has judged a block into `control` that it has not published yet: its list of running
-    * statements shows the block's `INSERT` with more rows read than the block holds, which are the rows that the
-    * check of the head read. (The suites' administrator reads that list.) */
+  /** The bound under which the two cases below have the server hold a block ([[SlowBlocks]]): the hold, which no case
+    * releases, and its margin. Measured on 26.10.4.207 (2026-12-04; the runs, and the host's load beside them, are
+    * under `.local/storage-ports/evidence/engine-head-check/round-2/item-2`). At this bound the server answered the
+    * block 10.4 s after the case had seen it judged, in each of twelve trials. The second writer's commits meanwhile
+    * took, at a quiet host, 22 to 40 ms where the case has one and 142 to 249 ms where it has six (eighteen trials of
+    * each): the hold is 260 and 41 times as long. In the six trials of each during which the host's disk took up to
+    * 169 MiB a second, they took up to 146 ms and 352 ms: 71 and 29 times. (At 2 000 bytes a second the hold was
+    * 2.1 s, six times those 352 ms: the first review of the server's check of the head.) */
+  private val HeldBytesASecond = 550
+  /** The blocks into `control`, in the test's database, that the server has judged and not answered: its list of
+    * running statements shows such a block's `INSERT` with more rows read than the block holds, which are the rows
+    * that the check of the head read. (The suites' administrator reads that list.) */
+  private def heldBlocks(db: TestDatabase): Long =
+    db.rows("SELECT count() AS held FROM system.processes WHERE current_database = currentDatabase() AND query LIKE 'INSERT INTO control%' AND written_rows > 0 AND read_rows > written_rows").head.whole("held")
+  /** Waits until the server has judged a block into `control` that it has not published yet ([[heldBlocks]]). */
   private def judged(db: TestDatabase): Unit = {
     val until = System.nanoTime() + 20.seconds.toNanos
-    def held: Long = db.rows("SELECT count() AS held FROM system.processes WHERE current_database = currentDatabase() AND query LIKE 'INSERT INTO control%' AND written_rows > 0 AND read_rows > written_rows").head.whole("held")
-    while (held == 0L) { if (System.nanoTime() > until) throw new AssertionError("the server did not judge and hold a block"); Thread.sleep(5) }
+    while (heldBlocks(db) == 0L) { if (System.nanoTime() > until) throw new AssertionError("the server did not judge and hold a block"); Thread.sleep(5) }
   }
-  /** A row that takes the server a second or more to write under [[SlowBlocks]]. */
-  private def slowRow(body: String): Row = row("item", "slow", body + " " + "x" * 2000)
+  /** A row that takes the server a second or more to write under [[SlowBlocks]], which knows its block by its key. */
+  private def slowRow(body: String): Row = row("item", SlowKey, body + " " + "x" * 2000)
+  /** `competing`, which a case runs while the server holds the block of [[slowRow]], and then the case's schedule,
+    * verified whatever became of `competing`: when it has ended the block is still held, judged and not answered
+    * ([[heldBlocks]]), and `control` does not show its row. A hold that ran out first is the arrangement's failure
+    * and is told as that, by this message; what `competing` failed with is the case's only where the schedule held. */
+  private def whileHeld[A](db: TestDatabase, what: String)(competing: IO[A]): IO[A] = competing.attempt.flatMap { ended =>
+    IO.blocking {
+      val (held, published) = (heldBlocks(db), db.rows(s"SELECT count() AS published FROM control WHERE kind = 'item' AND key = '$SlowKey'").head.whole("published"))
+      if (held == 0L || published != 0L) fail(s"the schedule was missed: when $what had ended, the server no longer held the first writer's block between its judgement and its " +
+        s"publication (blocks judged and not answered: $held; rows of the block in control: $published). The hold is the server's own, a bound on its writing " +
+        s"($HeldBytesASecond bytes a second), and it ran out before the competing commits did: the case has shown nothing of the protocol" + ended.fold(error => s" (they ended with $error)", _ => ""))
+    } *> IO.fromEither(ended)
+  }
 
   // What does not change (the options paper's "a check before the publication, not a fence at it"): the server reads
   // the head when it judges a block, and adds the block's part later. Real time: the server's own, over that part.
+  // The schedule: the server holds the first writer's block for 10.4 s, and the second writer's commit takes 22 to
+  // 40 ms at a quiet host ([[HeldBytesASecond]] has both as measured); that the block is still held when that commit
+  // has ended is verified ([[whileHeld]]).
   store.test("two blocks that the server judges against one head both pass its check, and the token of their slot decides between them: a block that the server holds after its judgement, while another writer commits in its slot, is answered 200 and dropped, and its unit fails conflict-with-writer") { db =>
-    val slow = new SlowBlocks(db.wire(), 2000)
+    val slow = new SlowBlocks(db.wire(), HeldBytesASecond)
     run((Engines.over(db, Engines.Units, slow), Engines.engine(db, Engines.Units)).tupled.use { (first, second) =>
       for {
         _ <- second.write(_.put(row("item", "a", "base")))
         unit <- Engines.code(first.write(_.put(slowRow("of the first")))).start
         _ <- IO.blocking(judged(db))
-        _ <- second.write(_.put(row("item", "a", "of the second")))
+        _ <- whileHeld(db, "the second writer's commit")(second.write(_.put(row("item", "a", "of the second"))))
         told <- unit.joinWithNever
         next <- Engines.code(first.write(_.put(row("item", "a", "next of the first"))))
       } yield {
@@ -798,15 +832,18 @@ final class FaultSuite extends ServerSuite {
   // case of a correction, and what the server's check of the head does not close: it is a check when a block is
   // judged, and the token of the block's slot is all that the server asks when it publishes the block.
   // Real time: the server's own, over the held block's part.
+  // The schedule: the server holds the first writer's block for 10.4 s, and the second writer's six commits take 142
+  // to 249 ms at a quiet host ([[HeldBytesASecond]] has both as measured); that the block is still held when they
+  // have ended is verified ([[whileHeld]]).
   store.test("the window must cover the server's delay between a block's judgement and its publication: on a `control` whose window is exhausted within it, a block that was judged while its prev was the head is published in the slot that other writers took meanwhile, and a fresh writer fails store-fault") { db =>
-    val slow = new SlowBlocks(db.wire(), 2000)
+    val slow = new SlowBlocks(db.wire(), HeldBytesASecond)
     run((Engines.narrow(db, Engines.Units, slow, Window), Engines.narrow(db, Engines.Units, db.wire(), Window)).tupled.use { (first, second) =>
       for {
         _ <- second.write(_.put(row("item", "a", "base")))
         unit <- Engines.code(first.write(_.put(slowRow("of the first")))).start
         _ <- IO.blocking(judged(db))
         // The second writer commits in slot 2 and until the token of that slot has left the window.
-        _ <- (1 to Window + 3).toList.traverse_(n => second.write(_.put(row("item", "b", s"of the second, $n"))))
+        _ <- whileHeld(db, "the second writer's six commits")((1 to Window + 3).toList.traverse_(n => second.write(_.put(row("item", "b", s"of the second, $n")))))
         told <- unit.joinWithNever
         fresh <- Engines.narrow(db, Engines.Units, db.wire(), Window).use(third => Engines.code(third.write(_.put(row("item", "c", "of a fresh writer")))))
       } yield {
