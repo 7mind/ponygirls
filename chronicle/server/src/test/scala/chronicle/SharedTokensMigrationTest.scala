@@ -195,8 +195,9 @@ FOR EACH ROW WHEN (
   /** The way back, started with `variables` (a dry run or an apply) and made to wait for its first lock. A barrier in
     * PostgreSQL, no timing: a holder has the view under the name shared, the script's first check passes beside it
     * and its transaction waits behind that lock; only then does the holder do `during` and commit. `released` is given
-    * the running script after that commit, before its end is awaited. */
-  private def behindItsLock(config: Config,db: Database,variables: List[(String,String)],environment: Map[String,String]=Map.empty,released: Future[CheckChild.Result] => Unit = _ => ())(during: Connection => Unit): CheckChild.Result = {
+    * the running script after that commit, before its end is awaited. With `keeps` the holder does not commit: it
+    * has the view until the script has ended. */
+  private def behindItsLock(config: Config,db: Database,variables: List[(String,String)],environment: Map[String,String]=Map.empty,released: Future[CheckChild.Result] => Unit = _ => (),keeps: Boolean=false)(during: Connection => Unit): CheckChild.Result = {
     val holder=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
     try {
       holder.setAutoCommit(false)
@@ -205,7 +206,7 @@ FOR EACH ROW WHEN (
       val running=Future(child(script,config,environment,variables*))(scala.concurrent.ExecutionContext.global)
       McpTestFixtures.await(IO.blocking(waitingFor(db,pid)))(_>=1).unsafeRunSync()
       during(holder)
-      holder.commit()
+      if(!keeps) holder.commit()
       released(running)
       Await.result(running,30.seconds)
     } finally { try holder.rollback() finally holder.close() }
@@ -775,9 +776,10 @@ FOR EACH ROW WHEN (
   // which the script takes from that error's detail and not from the name: the refused relation is not held, and the
   // name can hold another thing a statement later. Each of PostgreSQL's six texts is met here, so a server that
   // words one otherwise fails this case (the script would print `?` for it). Without its lock the script goes no
-  // further, whatever the name holds afterwards. A name that holds nothing when the lock is taken is PostgreSQL's own
-  // error, 42P01, and no refusal of the script's. Either way nothing has changed.
-  test("down-035 refuses, in every mode and before a plan, a relation under the name that is neither a table nor a view: a partitioned table, a materialized view, a sequence, a composite type, a foreign table, an index and a partitioned index, each named by its kind in DOWN035.relation, with DOWN035.result|refused-another-relation and exit 3, and nothing changes; one put there while the apply or the dry run waits for its lock is refused with the same lines, whether LOCK TABLE takes it or refuses it, and stays refused, under the kind that was refused, when the view of 035 is under the name again as soon as another session can know of the refusal; a name that holds nothing by then ends the script with PostgreSQL's own error") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+  // further, whatever the name holds afterwards. A name that holds nothing when the lock is taken, and a lock that is
+  // not granted, are PostgreSQL's own errors, 42P01 and 55P03, and no refusal of the script's. Either way nothing has
+  // changed.
+  test("down-035 refuses, in every mode and before a plan, a relation under the name that is neither a table nor a view: a partitioned table, a materialized view, a sequence, a composite type, a foreign table, an index and a partitioned index, each named by its kind in DOWN035.relation, with DOWN035.result|refused-another-relation and exit 3, and nothing changes; one put there while the apply or the dry run waits for its lock is refused with the same lines, whether LOCK TABLE takes it or refuses it, and stays refused, under the kind that was refused, when the view of 035 is under the name again as soon as another session can know of the refusal; a name that holds nothing by then, and a lock that is not granted within the script's 5 s, end the script with PostgreSQL's own error") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
     db.initialize()
     val auth=new Auth(db,config)
     assert(mint(auth,session(auth,"a"),"kept").secret.nonEmpty)
@@ -808,12 +810,12 @@ FOR EACH ROW WHEN (
     /** The view of 035 again and its preflight; then the apply with that preflight's plan, or the dry run, which waits
       * for its lock while the holder does `during` (`behindItsLock`). The script's exit, its lines, and the SQLSTATE
       * of each error that it ended with. */
-    def waiting(dryRun: Boolean,released: Future[CheckChild.Result] => Unit = _ => ())(during: Connection => Unit): (Int,List[String],List[String]) = {
+    def waiting(dryRun: Boolean,released: Future[CheckChild.Result] => Unit = _ => (),keeps: Boolean=false)(during: Connection => Unit): (Int,List[String],List[String]) = {
       db.transaction { c => clear(c); migrate(c) }
       val (preflightExit,preflight)=down(config)
       assertEquals((preflightExit,preflight.last,db.transaction(under)),(0,"DOWN035.result|preflight-complete",(Some("v"),Some(view))),preflight.mkString("\n"))
       val variables=if(dryRun) List("mode"->"dry-run") else List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN035.plan"))
-      val ran=behindItsLock(config,db,("VERBOSITY"->"sqlstate")::variables,released=released)(during)
+      val ran=behindItsLock(config,db,("VERBOSITY"->"sqlstate")::variables,released=released,keeps=keeps)(during)
       (ran.exit,ran.out.linesIterator.toList,states(ran))
     }
     /** The refusal of a relation of `kind`: its two lines and no other, so that no plan was offered, and the script's
@@ -853,6 +855,10 @@ FOR EACH ROW WHEN (
         assertEquals((ran,db.transaction(under),state()),(refused("m"),(Some("v"),Some(view)),(Some("v"),true,tokens)),s"the view of 035 under the name again after the refused lock, dry run $dryRun")
       } finally let(writer,witness)
     }
+    // The lock not granted: the holder keeps the view until the apply has ended. PostgreSQL's own error, 55P03, and no
+    // refusal of the script's; nothing has changed. This part waits 5 s of real time: the time is the script's own
+    // lock_timeout, which the script sets for itself and takes from no caller, so the case cannot give it a shorter one.
+    assertEquals((waiting(dryRun=false,keeps=true)(_ => ()),db.transaction(under),state()),((3,List(s"DOWN035.database|$database"),List("55P03")),(Some("v"),Some(view)),(Some("v"),true,tokens)),"the lock not granted")
   }}}
 
   // The rows that the way back judges, copies and deletes are those of the table that its third lock holds: its view
