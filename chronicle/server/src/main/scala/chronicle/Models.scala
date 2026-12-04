@@ -117,10 +117,25 @@ final class ModelHttp(client: Client[IO],telemetry: ModelTelemetry,admission: Mo
 object ModelOutput {
   def parse(text: String): Json = io.circe.parser.parse(text).fold(_ => throw ModelRejection.from(ModelRejectionReason.ModelJsonInvalid),identity)
 }
-enum AnnotationRequestPolicy(val identity: String,val responseTokens: Int) {
-  case StrictJsonSchema extends AnnotationRequestPolicy("strict-json-schema:responseTokens2048",2048)
-  case StrictJsonSchema32k extends AnnotationRequestPolicy("strict-json-schema:responseTokens32768",32768)
-  case GlmMaxReasoning extends AnnotationRequestPolicy("glm-max-reasoning:responseTokens65536",65536)
+/** `identity` and `responseTokens` define the annotation index profile; `body` is merged verbatim into every
+  * annotation request, so provider-specific shaping stays in configuration rather than in this codebase. */
+final case class AnnotationRequestPolicy(identity: String,responseTokens: Int,body: Json) {
+  def applyTo(payload: Json): Json = body.asObject.fold(payload)(fields => fields.toList.foldLeft(payload)((json,field) => json.mapObject(_.add(field._1,field._2))))
+}
+object AnnotationRequestPolicy {
+  private val ownedRequestFields = Set("model","messages","max_tokens","temperature","response_format","stream")
+  private val maximumResponseTokens = 131072
+  private val maximumIdentityLength = 200
+  def validate(identity: String,responseTokens: Int,body: Json): Either[String,AnnotationRequestPolicy] =
+    if identity.trim.isEmpty || identity.length > maximumIdentityLength then Left(s"annotation policy identity is 1 to $maximumIdentityLength characters without blank-only text")
+    else if responseTokens <= 0 || responseTokens > maximumResponseTokens then Left(s"annotation policy responseTokens is 1 to $maximumResponseTokens")
+    else body.asObject match {
+      case None => Left("annotation policy body is a JSON object")
+      case Some(fields) => fields.keys.find(ownedRequestFields) match {
+        case Some(key) => Left(s"annotation policy body may not set the Chronicle-owned request field $key")
+        case None => Right(AnnotationRequestPolicy(identity,responseTokens,body))
+      }
+    }
 }
 final class OpenAIEmbedder(http: ModelHttp,config: Config) extends Embedder {
   def documents(owner: String,text: List[String]): IO[List[List[Double]]] = documentsGuarded(owner,text,IO.unit)

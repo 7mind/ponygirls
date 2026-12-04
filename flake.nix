@@ -228,7 +228,7 @@
             }).config;
             evalPi = evalPiWithModules [ ];
             evalWorktree = piExtra: evalPi piExtra { };
-            historianDefaultModel = { provider = "openai-codex"; id = (import ./nix/lib/pi-catalog.nix).latestCodexSolModel; thinking = "medium"; };
+            historianDefaultModel = { provider = "openai-codex"; id = (import ./nix/lib/pi-catalog.nix).latestCodexLunaModel; thinking = "medium"; };
             historianOptions = { journalRoot = "/srv/pi-journals"; model = { provider = "fixture"; id = "custom"; thinking = "high"; }; };
             historianConfigured = evalPi { } historianOptions;
             historianUnconfigured = evalPi { } { model = null; };

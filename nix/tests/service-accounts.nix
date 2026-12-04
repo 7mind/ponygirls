@@ -34,7 +34,7 @@ let
           publicUrl = "https://chronicle.example.test";
           users.alice = { login = "alice"; passwordHashFile = "/run/secrets/alice-pbkdf2"; };
           database = { passwordFile = "/run/secrets/chronicle-database"; jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/chronicle"; };
-          annotation = { requestPolicy = "strict-json-schema"; endpoint = "http://127.0.0.1:8000/v1/chat/completions"; model = "annotation"; revision = "v1"; credentialFile = "/run/secrets/annotation-key"; };
+          annotation = { requestPolicy = { identity = "strict-json-schema:responseTokens2048"; responseTokens = 2048; body = { }; }; endpoint = "http://127.0.0.1:8000/v1/chat/completions"; model = "annotation"; revision = "v1"; credentialFile = "/run/secrets/annotation-key"; };
           embedding = { endpoint = "http://127.0.0.1:8001/v1/embeddings"; model = "embedding"; revision = "v1"; credentialFile = "/run/secrets/embedding-key"; dimensions = 768; queryPrefix = ""; documentPrefix = ""; };
         };
       }
