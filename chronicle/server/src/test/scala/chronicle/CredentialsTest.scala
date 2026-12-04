@@ -8,17 +8,18 @@ import ponygirls.auth.{AccountFailure,AccountJson,AccountOrigin}
   * library's answer and by its user's projection row; a user whose row any writer disabled is refused at once, at a
   * resolution, at a re-check and at a renewal, and accepted again once the row is enabled; a sign-out ends its
   * session and no other; a unit that is refused leaves nothing, of the library's rows, of the projection or of the
-  * security epoch; the token list's order and cut; a process whose declaration is older than the last start's is
-  * fenced by the projection row (design amendment A4, at a resolution); and of the units themselves, the view of a
-  * unit that only reads, which cannot write whatever its work tests it for, and the shared projection row and the
-  * mutation mutex, each stated as its effect. The cases go through a process's `Auth` (ContractStore.auth) and, for
-  * the units, through the port (ContractStore.accounts). The in-memory leg has two cases of its own, of a unit begun
-  * inside an open unit, which that store refuses (CredentialsDummyTest). An issued token is arranged by a hook of
-  * the store (ContractStore.mint, revoke): the mint and the revocation themselves, with every other mutation of an
-  * owner, have their cases when they have their port (slice C3c). Not here, PostgreSQL's alone: a session's end set,
-  * moved or passed (no port writes one; PersistentBrowserSessionTest, RunAuthorizationTest), the waits behind a row
-  * or a table that a case holds (AccountHttpTest, PersistentBrowserSessionTest), the indexing dispatcher (the
-  * in-memory store keeps the owners' indexing choices itself) and the replies of the routes
+  * security epoch, and an activation that is refused ends its unit whether or not the work catches the refusal; the
+  * token list's order and cut; a process whose declaration is older than the last start's is fenced by the projection
+  * row (design amendment A4, at a resolution); and of the units themselves, the view of a unit that only reads, which
+  * cannot write whatever its work tests it for, and the shared projection row and the mutation mutex, each stated as
+  * its effect. The cases go through a process's `Auth` (ContractStore.auth) and, for the units, through the port
+  * (ContractStore.accounts). The in-memory leg has three cases of its own, of a unit begun inside an open unit and of
+  * a view used after its unit has ended, both of which that store refuses (CredentialsDummyTest). An issued token is
+  * arranged by a hook of the store (ContractStore.mint, revoke): the mint and the revocation themselves, with every
+  * other mutation of an owner, have their cases when they have their port (slice C3c). Not here, PostgreSQL's alone:
+  * a session's end set, moved or passed (no port writes one; PersistentBrowserSessionTest, RunAuthorizationTest), the
+  * waits behind a row or a table that a case holds (AccountHttpTest, PersistentBrowserSessionTest), the indexing
+  * dispatcher (the in-memory store keeps the owners' indexing choices itself) and the replies of the routes
   * (AccountHttpCharacterisationTest). */
 abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)

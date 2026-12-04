@@ -11,7 +11,8 @@ import ponygirls.auth.{AccountFailure,AccountJson}
   * made through the stores' hooks. Since the credentials have their port (slice C3a), through a process's `Auth`
   * (ContractStore.auth): each way a session ends advances the security epoch in its unit (a sign-out by either route,
   * an imperative account's sign-in that replaces the presented session, the imperative core's revocation of an
-  * account's sessions at a password change and at an administrator's disabling, a start that ends sessions), and a
+  * account's sessions at a password change, when the account begins to require its second factor and at an
+  * administrator's disabling, a start that ends sessions, also one that changes no user's row), and a
   * sign-in, a resolution, a re-check, a renewal and a token list advance neither. Not here: a session's update (an
   * end set, moved earlier or passed), because no port writes a session's end and so only rows written by SQL have
   * one, which PostgresRunAuthorizationTest and PersistentBrowserSessionTest hold on PostgreSQL; that a mint and a
