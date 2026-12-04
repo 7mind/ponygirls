@@ -90,10 +90,13 @@ trait AccountUnit extends AccountReading {
   /** A newly active imperative account: its projection row, enabled, with this login and credential, and its owner
     * target at the profile the deployment prefers. Insert only: an id or a login that a projection row holds is
     * refused `username-unavailable` (a ponygirls.auth.AccountFailure), so that nothing is ever adopted. That refusal
-    * ends the unit, whether or not its work catches it: nothing of the unit exists, whatever the work did before it
-    * or does after it, and the unit's call answers what the work returned or throws what it threw. It is the one
-    * refusal of this view that does so: a store may learn of the held id or login only as it writes the row (on
-    * PostgreSQL the failed statement has ended the transaction). No other member of the view refuses. */
+    * ends the unit, whether or not its work catches it, and three things then hold. Nothing of the unit exists, of
+    * what the work did before the refusal or does after it. A later use of the unit by that work fails, with a
+    * failure of the store's own. And the unit's call answers what the work returned, exactly as it answers for a
+    * unit that took effect, or throws what the work threw: nothing in the answer tells that the unit was not kept,
+    * so work that catches this refusal must not go on, and must not answer, as if it were. It is the one refusal of
+    * this view: a store may learn of the held id or login only as it writes the row (on PostgreSQL the statement
+    * that failed has ended the transaction). No other member of the view refuses. */
   def activated(user: String,login: String,credential: String): Unit
   /** Writes the credential of the user's projection row and whether it is enabled; answers whether the store has a
     * row of the user (false: nothing was written). A row that this changes advances the security epoch in the

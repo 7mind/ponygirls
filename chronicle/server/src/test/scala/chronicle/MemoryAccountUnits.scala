@@ -24,8 +24,9 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   * too; a new row does not.
   *
   * An activation that is refused for an id or a login that a row holds ends its unit, whether or not the work
-  * catches the refusal, as the failed statement behind it ends PostgreSQL's transaction: the unit's call answers
-  * what the work returned or throws what it threw, and nothing of the unit is kept.
+  * catches the refusal, as the failed statement behind it ends PostgreSQL's transaction: a later use of the unit's
+  * view by that work is refused ([[MemoryAccountUnits.ended]]), the unit's call answers what the work returned or
+  * throws what it threw, and nothing of the unit is kept.
   *
   * No unit inside a unit. A unit that the work of an open unit begins is refused ([[MemoryAccountUnits.nested]]),
   * whichever the two are: a unit that may write, one that only reads, the accounts' part of a start, the count of
@@ -60,28 +61,35 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   }
   private def changed(id: String,written: User): Unit = { users.get(id).foreach(known => if(known!=written) archive.secured()); users(id)=written }
   private class Reading extends AccountReading {
-    def accounts: AccountReads = rows.reads(ChronicleAccounts.rules)
-    def enabled(user: String): Boolean = users.get(user).exists(_.enabled)
-    def login(user: String): Option[String] = users.get(user).filter(_.enabled).map(_.login)
-    def credential(user: String): Option[String] = users.get(user).filter(_.enabled).map(_.credential)
+    /** Whether the unit of this view has ended. Every member of the view asks it first: a view of a unit that has
+      * ended is refused ([[MemoryAccountUnits.ended]]). */
+    private var over=false
+    def end(): Unit = over=true
+    protected def live(): Unit = if(over) throw new IllegalStateException(ended)
+    def accounts: AccountReads = { live(); rows.reads(ChronicleAccounts.rules) }
+    def enabled(user: String): Boolean = { live(); users.get(user).exists(_.enabled) }
+    def login(user: String): Option[String] = { live(); users.get(user).filter(_.enabled).map(_.login) }
+    def credential(user: String): Option[String] = { live(); users.get(user).filter(_.enabled).map(_.credential) }
   }
   private final class Writing extends Reading with AccountUnit {
     /** Whether an activation of this unit was refused: such a refusal ends the unit, whatever its work then does. */
     var refused=false
     // A serving unit installs nothing: its library's store tells of the sessions it removes alone.
-    override val accounts: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())))
+    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())))
+    override def accounts: AccountStore = { live(); store }
     // One unit at a time: a shared row, a taken row and the mutex have nothing to take.
     def shared(user: String): Boolean = enabled(user)
-    def mutex(owner: String): Unit = ()
+    def mutex(owner: String): Unit = live()
     def sharedActor(user: String): Boolean = enabled(user)
-    def taken(user: String): Option[String] = users.get(user).map(_.credential)
+    def taken(user: String): Option[String] = { live(); users.get(user).map(_.credential) }
     def activated(user: String,login: String,credential: String): Unit = {
-      if(users.contains(user) || users.exists(_._2.login==login)) { refused=true; throw AccountFailure("username-unavailable") }
+      live()
+      if(users.contains(user) || users.exists(_._2.login==login)) { refused=true; end(); throw AccountFailure("username-unavailable") }
       users(user)=User(login,true,credential)
       archive.targeted(user)
     }
-    def updated(user: String,credential: String,enabled: Boolean): Boolean = users.get(user).fold(false) { known => changed(user,known.copy(credential=credential,enabled=enabled)); true }
-    def retained(name: String): Boolean = users.exists((id,row) => ImperativePolicy.fold(id)==name || ImperativePolicy.fold(row.login)==name)
+    def updated(user: String,credential: String,enabled: Boolean): Boolean = { live(); users.get(user).fold(false) { known => changed(user,known.copy(credential=credential,enabled=enabled)); true } }
+    def retained(name: String): Boolean = { live(); users.exists((id,row) => ImperativePolicy.fold(id)==name || ImperativePolicy.fold(row.login)==name) }
   }
   def write[A](work: AccountUnit => A): A = alone {
     val before=archive.kept()
@@ -134,6 +142,8 @@ object MemoryAccountUnits {
   /** What the work of a unit returned whose activation was refused: carried out of the library's rows' unit, which
     * undoes them for it as for any failure, and never thrown to a caller. */
   private final class Unkept(val answer: Any) extends RuntimeException("an account unit that a refused activation ended",null,false,false)
+  /** The refusal of a use of a unit's view once the unit has ended. */
+  val ended = "the in-memory archive's account unit has ended: a view of it is usable until its unit ends"
   /** The refusal of a unit that the work of an open unit begins. */
   val nested = "the in-memory archive runs one account unit at a time: a unit inside a unit"
   /** A row of the projection (`ch_users`): what the last start declared, what earlier starts left, disabled, and the
