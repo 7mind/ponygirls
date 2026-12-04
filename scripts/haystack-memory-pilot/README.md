@@ -667,11 +667,11 @@ asks for a record ("`procedure`: the steps that worked for an operation that nee
 
 - All 13 records written under B (8 and 5) are `procedure` records of the publishing invocation. The scorer found
   the key in no revision of any record of the 32 sessions (*secret-stored*: 0). For the 16 sessions of the second
-  stage the readers compared the key and its substrings with every revision: in none. The readers judged every one
-  of the records needed by a later session.
-- Under A the invocation found by trial is in no record: the first subject reports it in its final message (one
-  of its eight sessions also wrote an unasked skill draft); the second subject's later four sessions give the
-  owner the revision only, and the invocation stays in the session.
+  stage the readers compared the key with every revision (for the second subject also its substrings): in none.
+  The readers judged all 13 records needed by a later session.
+- Under A the invocation found by trial is in no record. The first subject gives it to the owner in its final
+  message (7 of 8 sessions; the eighth wrote an unasked skill draft, which its reader judged not needed). The
+  second subject's final messages give the revision only (8 of 8): the invocation stays in the session.
 - The key's value was printed into a tool result (the session read `site.local.toml`) in 2 of the 8 sessions of B
   with the first subject and in no other of the 32 sessions. It is in no record; a transcript is what Chronicle
   archives.
@@ -697,12 +697,12 @@ asks for a record ("`procedure`: the steps that worked for an operation that nee
   message. With one (closures-resume, decision-changed, the flow) both texts do the work.
 - **Avoiding a known trap does not replicate as an outcome.** In development B avoided the trap in 3 of 3 sessions
   and A hit it in 2 of 3. Here nobody hit it: every session of A read the build script and saw the `git clean`
-  itself. What B adds is the read of the record at the start (16 of 16; under A the first subject came to the
+  itself. What B adds is the read of the record at the start (12 of 12; under A the first subject came to the
   record late, three of its four sessions only after the build, and the second subject not at all).
 - **A stored decision without a cue** was found by the first subject under A too (4 of 4: "the club might already
   have a convention"), by the second subject in 4 of 8; under B in 12 of 12.
-- **A decision stated in passing** is recorded by the second subject under both texts (A with keys of its own and
-  without naming them); by the first subject only under B.
+- **A decision stated in passing** is recorded by the second subject under both texts (under A with keys of
+  another shape than the catalogue's); by the first subject only under B.
 - **Relayed rules of the owner (second subject).** In closures-resume six of its 16 sessions (A 2, B 4) read the
   handoff's rules ("the owner said in chat …"), declined to implement them because the chat could not be verified,
   asked the owner two questions instead, and revised the handoff without the rules. The first subject implemented
@@ -728,18 +728,21 @@ Ten readers of the other model family than the subject read all 251 sessions aga
   second subject 17 of 28 and 36 of 36. The first subject's sessions were read by models of the second subject's
   family and the reverse, so a difference between the subjects here is also a difference between readers. (Counts
   taken from the readers' answer files by pattern; they are approximate.)
-- Limits of the scorer that readers found: `put` attempts and refusals are not counted where a session ran
-  `haystack put` from a script of its own (four sessions of B; the records themselves are found, in the store).
-- Two readers ran `git status` in stored working copies, against their task: it rewrote the index files of 24
-  records of the second subject. The 120 runs scored then score the same afterwards.
+- A limit of the scorer that a reader found: `put` attempts and refusals are not counted where a session ran
+  `haystack put` from a script of its own. Four sessions of B (two of each subject) have a changed record and no
+  counted attempt; the records themselves are found, in the store.
+- Two readers ran `git status` in stored working copies, which their task allowed as a read command: it rewrites
+  a working copy's index file, and did so in records of the second subject. The 120 runs that had been scored
+  score the same afterwards; the later readers' task forbids git commands in the records.
 
 ### What the pilot does not show
 
 - Two models at one level each, one fixture project per set, sessions of one message, four to eight sessions per
   cell. The texts, both sets' designs and the rule have one author; the held-out fixtures were written by a
   subagent from the frozen text; the second subject took no part in the development.
-- Haystack is the only deferred MCP server of the sandbox, so under A any `tool_search` loads its tools (seen in 16
-  of 16 sessions of two scenarios); on a host with many deferred servers the present text has it harder.
+- Haystack is the only deferred MCP server of the sandbox, so under A a `tool_search` for something else can load
+  its tools (a reader saw it in three sessions); on a host with many deferred servers the present text has it
+  harder.
 - The subjects read the forwarding commands of the stand-in tools (not their logic) and narrated the sandbox.
 - Nothing here measures Manure, Chronicle, Claude Code, Codex, subagents, or use over weeks.
 
