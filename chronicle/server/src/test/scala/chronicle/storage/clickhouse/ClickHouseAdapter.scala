@@ -122,7 +122,19 @@ object ClickHouseFixture {
       if (table.startsWith("ch_vectors")) "vectors of pieces" else if (table == "ch_spans") "spans of a passage" else if (table == "ch_passages") (if (selected.contains("r.passage_id = ")) "a passage by its id" else "passages")
       else if (table == "ch_pieces") (if (selected.contains("toUInt64(r.cost)")) "costs of chunks" else if (selected.contains("r.link AS link")) "pieces" else "chunks") else table
     }
-    val what = if (held.nonEmpty) held.get else if (selected.contains(" FROM segs WHERE n2 = ")) "open segments" else if (selected.contains(" FROM revs WHERE position(")) "extents of revisions"
+    // The statements of the search index (`SearchStatements`), and what a publication reads for it.
+    def search: Option[String] =
+      if (selected.contains("JSONExtract(r.value, 'tags', 'Array(String)') AS tags")) Some("tags of pieces")
+      else if (selected.startsWith("SELECT p.s1 AS stage, p.s2 AS vectors, greatest(")) Some("runs of pieces")
+      else if (selected.contains(" AS named, ") && selected.contains("SELECT named AS ids")) Some(if (selected.contains("FROM heads") || selected.contains("FROM producers")) "sessions of a scope" else "facts of the corpus")
+      else if (selected.contains("{wanted:Array(Float32)}")) Some(if (selected.contains(" AS lexical")) "hybrid search" else if (selected.contains(" AS ordered")) "hybrid search without words" else "semantic search")
+      else if (selected.contains(" AS matched,") && selected.contains(" AS page,")) Some("lexical search")
+      else if (selected.startsWith("SELECT source, toUInt64(ordinal) AS ordinal, value FROM ch_pieces")) Some("chunks of hits")
+      else if (selected.contains(" AS tagged")) Some("facets")
+      else if (selected.contains(" AS listed")) Some("tag page")
+      else if (selected.contains(" AS fitting")) Some("published tags")
+      else None
+    val what = if (search.nonEmpty) search.get else if (held.nonEmpty) held.get else if (selected.contains(" FROM segs WHERE n2 = ")) "open segments" else if (selected.contains(" FROM revs WHERE position(")) "extents of revisions"
       else if (selected.contains(" FROM vers WHERE ")) "runs of the lineage's versions" else if (selected.contains(" FROM parts WHERE s2 != ''")) "parts that name vectors"
       else if (selected.startsWith("SELECT count() AS collectors FROM c")) "collectors of an owner" else if (selected.contains("count() OVER () AS seen")) "a page of rows" else if (selected.contains("position(fold, {needle:String})")) "find" else if (selected.startsWith("SELECT ordinal, message_id FROM ch_messages WHERE")) "ids of a page"
       else if (selected.contains(" AS valid, ")) "the anchor's message" else if (selected.contains(" AS remaining ")) "messages beside the anchor"
