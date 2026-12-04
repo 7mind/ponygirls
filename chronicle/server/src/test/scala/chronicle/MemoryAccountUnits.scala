@@ -28,12 +28,19 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   * view by that work is refused ([[MemoryAccountUnits.ended]]), the unit's call answers what the work returned or
   * throws what it threw, and nothing of the unit is kept.
   *
-  * No unit inside a unit. A unit that the work of an open unit begins is refused ([[MemoryAccountUnits.nested]]),
-  * whichever the two are: a unit that may write, one that only reads, the accounts' part of a start, the count of
-  * the imperative accounts. The archive keeps no state of before the open unit, so it could answer such a unit only
-  * from the unfinished unit's rows, and it answers nothing instead; PostgreSQL runs it as a transaction of its own,
-  * which reads what ended units wrote. What the library tells of a unit (`installing`, each session's end) runs
-  * inside the unit that raised it and begins none.
+  * No unit inside a unit, which the port does not offer ([[AccountUnits]], ''No unit inside a unit''). A unit that
+  * the work of an open unit begins is refused ([[MemoryAccountUnits.nested]]), whichever the two are: a unit that
+  * may write, one that only reads, the accounts' part of a start, the count of the imperative accounts. The archive
+  * keeps no state of before the open unit, so it could answer such a unit only from the unfinished unit's rows, and
+  * it answers nothing instead; PostgreSQL runs it as a transaction of its own, which reads what ended units wrote.
+  * What the library tells of a unit (`installing`, each session's end) runs inside the unit that raised it and
+  * begins none. The archive's hooks (`disable`, `enable`, and any other that writes a user's row) are no units:
+  * called by the thread of an open unit they act inside it, so a case does not call them from a unit's work.
+  *
+  * A view of a unit is the unit's ([[AccountUnits]], ''The views of a unit''): once the unit has ended, because its
+  * work returned or threw or because an activation of it was refused, every member of the view is refused
+  * ([[MemoryAccountUnits.ended]]). The view alone asks: what the library gave through it while the unit was open
+  * (its store, its sessions, its core) is not guarded here.
   *
   * Strict: it answers nothing it does not keep. The owners' indexing preferences are the archive's own
   * (`indexingChoices`, which its claims and reads judge by), not the library's rows: the store of a unit refuses
@@ -98,9 +105,9 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     try rows.unit { val answer=work(unit); if(unit.refused) throw new Unkept(answer) else answer } catch {
       case unkept: Unkept => before(); unkept.answer.asInstanceOf[A]
       case failure: Throwable => before(); throw failure
-    }
+    } finally unit.end()
   }
-  def read[A](work: AccountReading => A): A = alone(work(new Reading))
+  def read[A](work: AccountReading => A): A = alone { val view=new Reading; try work(view) finally view.end() }
 
   /** The accounts' part of a start's first phase, inside the phase and under the archive's lock: `phase` as one
     * unit, with the library's rows as it found them when it throws. The archive puts back what is its own. A start
