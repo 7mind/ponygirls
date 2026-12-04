@@ -15,9 +15,18 @@ final case class RunAuthority(identity: Identity,revision: Long) {
   *  - '''[[capture]]''' takes the identity of a browser session that has the scope Read; any other is refused
   *    `forbidden`, and the store is not asked. It answers the caller's identity as its session is judged now, by the
   *    re-check of the credentials ([[Credentials]]: the session is live by the shared account library's answer and
-  *    its user's projection row is enabled, or the capture is refused `unauthorized`), and the security epoch, both
-  *    of one state of the store: the epoch it answers is the epoch of the state in which it judged the session, so
-  *    that no end of the session and no change that the epoch counts lies between the two.
+  *    its user's projection row is enabled, or the capture is refused `unauthorized`), and the security epoch.
+  *  - '''The rows are of one snapshot.''' The rows by which the session is judged (the session's own row, the
+  *    directory's rows, the projection row of its user) and the epoch that a capture answers come from one snapshot
+  *    of the store. So a change of those rows that the epoch counts, the removal of the session for one, shows in
+  *    the rows and in the epoch, or in neither.
+  *  - '''The clock is not.''' Whether a session that has an end has reached it is judged at the moment the re-check
+  *    reads the store's clock, which the snapshot does not fix. A session that is live when the snapshot is taken is
+  *    refused `unauthorized` when its end comes before that reading; one whose end comes after the reading is judged
+  *    live, also when the end comes before the epoch is read or before the capture returns.
+  *  - '''A capture prevents nothing.''' The port promises no exclusion and no hold: another unit may change what a
+  *    capture read, and the session's end may come, while the capture runs and as soon as it has answered. What it
+  *    answers is the authority of its snapshot and of its reading of the clock, which may be superseded already.
   *  - '''[[verify]]''' judges a captured authority now, as a capture of its identity does, the session first. It
   *    refuses `unauthorized` when the session is no longer live, also while the epoch stands: a session that has an
   *    end ends by time alone, which advances no epoch. Of a session that is live it refuses `authorization-changed`
@@ -27,8 +36,12 @@ final case class RunAuthority(identity: Identity,revision: Long) {
   * A [[RunAuthority]] holds the identity as `capture` answered it, which names the digest of the session's secret and
   * never the secret, and the epoch; it prints neither.
   *
-  * PostgreSQL ([[PostgresRunAuthorization]]) keeps the one state by one transaction at REPEATABLE READ: the
-  * statements of the re-check and the reading of the epoch all answer from the state at its first statement. */
+  * PostgreSQL ([[PostgresRunAuthorization]]): one transaction at REPEATABLE READ, which only reads. Its snapshot is
+  * taken by its first statement that reads, the first of the re-check; the re-check's rows and the epoch are read
+  * from it. The clock is the database's at the statement that asks it (`clock_timestamp()`, which the re-check sends
+  * only for a session that has an end, and before the epoch is read): no snapshot fixes it. The transaction holds
+  * no row: a unit that changes one of them does not wait for it, and is not in its snapshot when it commits after
+  * the snapshot was taken. */
 trait RunAuthorization {
   def capture(identity: Identity): IO[RunAuthority]
   def verify(authority: RunAuthority): IO[Identity]
