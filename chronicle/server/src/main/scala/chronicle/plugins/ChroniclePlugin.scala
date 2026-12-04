@@ -18,6 +18,7 @@ object ChroniclePlugin extends PluginDef {
   make[PostgresArchive]
   make[SessionArchive].from[PostgresArchive]
   make[SessionReads].from { (archive: PostgresArchive) => archive }
+  make[RawStore].from { (archive: PostgresArchive) => archive }
   make[SearchIndex].from[PostgresSearch]
   make[ArchiveIndex].from[PostgresArchiveIndex]
   make[SemanticLegBudget].fromValue(SemanticLegBudget.production)
