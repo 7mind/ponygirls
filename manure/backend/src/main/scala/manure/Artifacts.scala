@@ -250,8 +250,11 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     *  - '''What the recovery failed with, as it was raised''', when the recovery could not be made now
     *    ([[handedOn]]): a failure of the store, of any of its classes or of the failure type the wiring names, and
     *    a refusal of the store's admission. A route answers it `503 unavailable` with `Retry-After` (owner
-    *    decisions Q354 and Q373): the store refused, and nothing the caller sent is in conflict with anything. The
-    *    artifact is still `publishing`, and a finish made again recovers it.
+    *    decisions Q354 and Q373): the store refused, and nothing the caller sent is in conflict with anything.
+    *    After it the artifact is `publishing` when the store refused the recovery's unit, and may be `ready` when
+    *    the unit committed and its answer was lost (owner decision Q378): the caller cannot tell, and makes the
+    *    finish again, which answers the ready artifact or recovers it. Nothing is retried or undone in place. (A
+    *    recovery that takes the artifact back to `uploading` leaves it `uploading` behind a lost answer likewise.)
     *  - `state-conflict` when the recovery failed otherwise, with a file error or a refusal that is neither the
     *    store's nor its admission's, as it always did. The artifact is still `publishing`; what it lacks is not a
     *    later moment.
