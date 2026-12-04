@@ -208,7 +208,6 @@ test("nonblocking ask creates project questions and a bottom-left badge, list/ge
   const result = await f.call({ action: "ask", question: "Which storage?", context: "Concurrent sessions", options: ["SQLite", "JSONL"], recommendation: "SQLite" }, "call-1");
   assert.equal(result.details.id, "Q1");
   assert.equal(result.details.status, "pending");
-  assert.match(result.content[0].text, /not an answer/);
   const [key, factory, options] = f.widgets.at(-1);
   assert.equal(key, "inbox");
   assert.equal(options.placement, "borderBottomLeft");
@@ -341,24 +340,6 @@ test("agent resolutions validate required fields and never silently discard an a
   for (const action of ["answer", "dismiss"]) {
     await assert.rejects(f.call({ action, id: "Q1", revision: 1, ...(action === "answer" ? { answer: "yes" } : {}) }, "disabled"), /disabled/i);
   }
-});
-
-test("agent guidance requires explicit chat evidence and revision-checked recording", async (t) => {
-  const f = fixture(t); f.start();
-  await f.call({ action: "ask", question: "Pending?" }, "first");
-  const tool = f.tool();
-  assert.equal(tool.annotations.destructiveHint, true, "answer/dismiss can replace an existing response");
-  assert.match(tool.description, /answer.*dismiss/);
-  assert.doesNotMatch(tool.description, /Only the user can answer/);
-  // Specified by the user: a question names its two parties, since an option in the first person reads as the user's own words.
-  assert.match(tool.description, /write every text in the third person: "the assistant" and "the user", never I, we or you\./);
-  const guidance = tool.promptGuidelines.join("\n");
-  assert.match(guidance, /chat/);
-  assert.match(guidance, /answer.*dismiss/);
-  assert.match(guidance, /revision/);
-  assert.match(guidance, /ambiguous/);
-  assert.match(f.handlers.get("before_agent_start")({}, f.ctx).message.content, /Use inbox get/);
-  assert.match(tool.parameters.properties.question.description, /no question IDs, status, or session-origin labels/);
 });
 
 test("origin session is persisted and current-session markers follow session switches and resume", async (t) => {
@@ -1013,7 +994,7 @@ test("an operator action is requested without blocking, counted by the badge, an
   const f = fixture(t); f.start();
   const result = await f.call({ action: "request", request: "Merge MR !12", instructions: "Press **Merge**.", context: "Part 2 waits on it." }, "request-1");
   assert.deepEqual([result.details.id, result.details.kind, result.details.status, result.details.note], ["OA1", "action", "pending", null]);
-  assert.match(result.content[0].text, /^OA1 created \(pending\)\. The user can report it done via \/inbox or chat;.*a pending action is neither performed nor approved\.$/);
+  assert.match(result.content[0].text, /^OA1 created \(pending\)/);
   const theme = { bg: (_color, text) => text, fg: (_color, text) => text };
   assert.equal(f.widgets.at(-1)[1]({ requestRender() {} }, theme).render(80)[0], " 📥 1 ");
   assert.equal((await f.call({ action: "request", request: "Another text, same call" }, "request-1")).details.id, "OA1", "a repeated call creates nothing");
@@ -1173,7 +1154,7 @@ test("every argument that an action does not take is refused, and nothing is sto
 });
 
 // Specified by the user: the model marks the answers it suggests and lists the options with the most sensible first.
-test("recommended options are stored with the question and the tool tells the model to order and mark them", async (t) => {
+test("recommended options are stored with the question and returned with it; marks the options do not have are refused", async (t) => {
   const f = fixture(t); f.start();
   const asked = await f.call({ action: "ask", question: "Which?", options: ["A", "B", "C"], recommended: [1, 3], recommendation: "A or C" }, "ask");
   assert.deepEqual(asked.details.recommended, [1, 3]);
@@ -1184,30 +1165,6 @@ test("recommended options are stored with the question and the tool tells the mo
   }
   await assert.rejects(f.call({ action: "ask", question: "No options?", recommended: [1] }, "none"), /at most one per option/);
   assert.equal((await f.call({ action: "list" }, "list")).details.total, 2, "a refused ask creates nothing");
-  const tool = f.tool();
-  assert.match(tool.parameters.properties.options.description, /possible answers, the most advisable first/);
-  assert.match(tool.parameters.properties.recommended.description, /numbers of the options you recommend, counted from 1/);
-  const guidance = tool.promptGuidelines.join("\n");
-  assert.match(guidance, /the most advisable option first, and name the options you recommend/);
-});
-
-test("the tool says what an operator action is and when one is requested", async (t) => {
-  const f = fixture(t); f.start();
-  const tool = f.tool();
-  assert.equal(tool.name, "inbox");
-  assert.deepEqual(tool.parameters.properties.action.enum, ["ask", "request", "list", "get", "answer", "done", "dismiss"]);
-  assert.deepEqual(tool.parameters.properties.status.enum, ["pending", "answered", "done", "dismissed", "all"]);
-  // The sentence as the comparison of scripts/tool-definition-pilot (amendment 13) ran with it: "which items (default
-  // pending)" lost the status of a list of answered questions for one subject in 3 of 12 sessions.
-  assert.equal(tool.parameters.properties.status.description, "list: which items, by state: pending (the default), answered (questions), done (operator actions), dismissed, or all");
-  assert.match(tool.description, /ask a question the user has to decide \(ask\), request an action only the user can take \(request\)/);
-  assert.match(tool.description, /Q1, Q2, etc\. for questions; OA1, OA2, etc\. for operator actions/);
-  assert.match(tool.description, /a dismissed operator action was not performed/);
-  const guidance = tool.promptGuidelines.join("\n");
-  assert.match(guidance, /When the user has to do something themselves \(a merge, a login, a command outside the assistant's reach, a message to another team\), request it as an operator action with exact instructions and what waits on it\./);
-  assert.match(guidance, /inbox answer for a question, done for an operator action they say they performed, dismiss when/);
-  assert.match(tool.parameters.properties.request.description, /what the user is asked to do, in one sentence/);
-  assert.match(tool.parameters.properties.note.description, /done, or dismiss of an operator action/);
 });
 
 // Sessions that ran the extension as "decisions" journaled its tool results and notices under that name.

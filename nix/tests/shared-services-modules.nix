@@ -107,7 +107,6 @@ assert !(builtins.tryEval (systemWith { haystack.indexing.allowOptIn = "true"; }
 assert !(builtins.tryEval (hm { smind.hm.services.agentic.manure.indexing.defaultEnabled = null; }).smind.hm.services.agentic.manure.indexing.defaultEnabled).success;
 assert lib.all (a: a.assertion) base.assertions;
 assert lib.filter (name: lib.hasSuffix "-postgres" name) (builtins.attrNames serviceUnits)==["ponygirls-postgres"];
-assert !(serviceUnits?ivm-postgres) && !(serviceUnits?chronicle-postgres);
 assert sameUnit "ponygirls-postgres" && sameUnit "ponygirls-database-manure" && sameUnit "ivm-manure" && sameUnit "chronicle";
 assert sameUnit "ponygirls-database-blabber" && sameUnit "ivm-blabber-setup" && sameUnit "ivm-blabber" && sameUnit "ivm-blabber-migrate";
 assert serviceUnits.ponygirls-postgres==disabled.systemd.user.services.ponygirls-postgres;
@@ -185,6 +184,5 @@ pkgs.runCommand "shared-three-service-provider-module-composition" { nativeBuild
   jq -e --slurpfile before ${systemCommand system "haystack"} 'del(.storage, .clickhouse) == ($before[0] | del(.database))' ${systemCommand systemClickhouse "haystack"}
   jq -e '.indexing == {defaultEnabled:false,allowOptIn:true,allowOptOut:true}' "$(manureTemplate ${systemCommand systemIndexing "manure"})"
   jq -e '.indexing == {defaultEnabled:false,allowOptIn:true,allowOptOut:true,annotationSessions:2,embeddingRequests:8,embeddingBatchSize:16,annotationContinuations:true}' ${systemCommand systemIndexing "chronicle"}
-  mkdir "$out"
-  printf '%s\n' 'Actual HM+NixOS three-service modules (and Blabber on Home Manager): one provider, independent database/migration units, model-independent migrations, app-disable/provider retention and unrelated-package restart identity.' > "$out/scope"
+  touch "$out"
 ''

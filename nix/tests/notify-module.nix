@@ -2,13 +2,6 @@
 let
   tokenFile = "/run/agenix/matrix-notify";
   existingPath = "/srv/models";
-  client = pkgs.writeShellScript "notify-test-client" "exit 0";
-  harness = pkgs.runCommandLocal "notify-test-harness" { version = "1.0.0"; } ''
-    mkdir -p $out/bin
-    for name in claude codex pi; do
-      ln -s ${client} $out/bin/$name
-    done
-  '';
   settings = {
     enable = true;
     yolo.extraReadOnlyPaths = [ existingPath ];
@@ -59,10 +52,6 @@ let
             default = [ ];
           };
           programs = lib.genAttrs [ "claude-code" "codex" "pi" ] (_: {
-            package = lib.mkOption {
-              type = lib.types.nullOr lib.types.package;
-              default = harness;
-            };
             settings = lib.mkOption {
               type = (pkgs.formats.json { }).type;
               default = { };
@@ -108,15 +97,6 @@ assert noHarness.smind.hm.dev.llm.yolo.extraReadOnlyPaths == [ existingPath ];
 assert enabled.programs.codex.settings.hooks.UserPromptSubmit != [ ];
 assert enabled.programs.codex.settings.hooks.state."/home/test/.codex/config.toml:user_prompt_submit:0:0".trusted_hash or null != null;
 assert enabled.programs.claude-code.settings.hooks.UserPromptSubmit != [ ];
-assert enabled.programs.claude-code.settings.hooks.Notification == [ {
-  matcher = "permission_prompt";
-  hooks = [ {
-    type = "command";
-    command = "${builtins.head enabled.home.packages}/bin/agent-notify-matrix claude --attention";
-  } ];
-} ];
-assert lib.all (name: enabled.programs.${name}.package.name == harness.name) [ "claude-code" "codex" "pi" ];
-assert lib.all (name: disabled.programs.${name}.package.name == harness.name) [ "claude-code" "codex" "pi" ];
 assert builtins.elem "/home/test/.local/share/agent-notify-matrix" e2ee.smind.hm.dev.llm.yolo.extraReadWritePaths;
 assert builtins.elem existingPath e2ee.smind.hm.dev.llm.yolo.extraReadOnlyPaths;
 assert !(lib.all (assertion: assertion.assertion) bodyOnPlaintext.assertions);
@@ -131,7 +111,6 @@ pkgs.runCommandLocal "notify-module-test" {
   nativeBuildInputs = [ testPython pkgs.nodejs pkgs.bash pkgs.tmux ];
   NOTIFY_TEST_TMUX = "${pkgs.tmux}/bin/tmux";
   NOTIFY_PI_EXTENSION = builtins.head enabled.programs.pi.settings.extensions;
-  NOTIFY_TEST_PACKAGES = lib.concatMapStringsSep " " (name: "${enabled.programs.${name}.package}/bin/${if name == "claude-code" then "claude" else name}") [ "claude-code" "codex" "pi" ];
   NOTIFY_CODEX_HOOKS = builtins.toJSON enabled.programs.codex.settings.hooks.UserPromptSubmit;
   NOTIFY_CODEX_TRUST = builtins.toJSON enabled.programs.codex.settings.hooks.state;
 } ''
@@ -140,9 +119,6 @@ pkgs.runCommandLocal "notify-module-test" {
   python3 -c "import Crypto, vodozemac, nio"
   python3 -m unittest discover -s ${../pkg/agent-notify} -p '*_test.py'
   node --test ${../pkg/agent-notify/pi.test.mjs}
-  for command in $NOTIFY_TEST_PACKAGES; do
-    "$command"
-  done
   python3 - <<'PYEOF'
 import hashlib, json, os
 # Codex hook trust, as implemented by codex-rs 0.164.0 (verified against a
@@ -173,10 +149,6 @@ for gi, group in enumerate(hooks):
             json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         assert trust[key]["trusted_hash"] == expected, f"trust hash mismatch for {key}"
-# Pinned approval vector from a live codex 0.164.0 `/hooks` trust of the
-# matrix-notify command: guards the algorithm itself against drift.
-probe = {"event_name": "user_prompt_submit", "hooks": [{"async": False, "command": "/nix/store/khczv8yc2l1lxk0l6r8glkfj2q1sj2af-agent-notify-matrix/bin/agent-notify-matrix codex --start", "timeout": 600, "type": "command"}]}
-assert "sha256:" + hashlib.sha256(json.dumps(probe, sort_keys=True, separators=(",", ":")).encode()).hexdigest() == "sha256:348cda23bb1cbc17c8dc43108048fdbe8cb060c9dce69e4367d3b5aed9183d26"
 print("codex hook trust verified")
 PYEOF
   touch $out

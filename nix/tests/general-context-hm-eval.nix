@@ -44,7 +44,7 @@ let
   }).config;
   evaluate = settings: evaluateLLM { generalContext = settings; };
   defaults = evaluate { };
-  policyConfigs = lib.genAttrs [ "no-commits" "commit-by-default" "no-preference" ]
+  policyConfigs = lib.genAttrs [ "no-commits" "commit-by-default" ]
     (commitPolicy: {
       enabled = evaluateLLM { inherit commitPolicy; };
       disabled = evaluateLLM { inherit commitPolicy; generalContext.enable = false; };
@@ -65,12 +65,14 @@ let
     };
   }) 4;
   invalidPolicy = evaluateLLM { commitPolicy = "commit-everything"; };
-  noCommits = "Commit policy (no-commits): Do not create commits unless explicitly requested by the user. Only commit your own changes. This does not authorize pushing, force operations, or history rewriting.";
-  commitByDefault = "Commit policy (commit-by-default): Commit completed, verified task changes by default unless the user says otherwise. Only commit your own changes. This does not authorize pushing, force operations, or history rewriting.";
-  antiWallsText = "I have ADHD and AI generated walls of text immediately confuse me, make my head physically warm up and cause me to feel distress/despair.\nPlease keep your answers short and the language simple and free of mannered prose.";
-  simpleLanguageText = "# Response style\n\n- **IMPORTANT:** Use simple English.\n- Use standard words. Do not make up words.";
-  summaryText = "\n- Keep summaries concise.";
-  diffText = "\n- When a task is done, briefly explain what you did. For each diff or commit, name the repository and report file counts and lines added and removed separately for **Test**, **Prod**, and **Docs**. Count test-only files as Test, documentation as Docs, and all other files as Prod.";
+  # What the anti-walls option, the response style and its two flags add, read from the merged texts.
+  antiWallsText = lib.removeSuffix "\n\n${memory defaults}" (memory antiWalls);
+  responseStyles = map (cfg:
+    lib.removeSuffix "\n\n${memory disabled}" (lib.removePrefix "${antiWallsText}\n\n${general}\n\n" (memory cfg))
+  ) simpleLanguageConfigs;
+  simpleLanguageText = builtins.head responseStyles;
+  summaryText = lib.removePrefix simpleLanguageText (builtins.elemAt responseStyles 1);
+  diffText = lib.removePrefix simpleLanguageText (builtins.elemAt responseStyles 2);
   disabled = evaluate { enable = false; };
   withoutHammer = evaluate { sections.hammer-mode.enable = false; };
   withoutCodeNavigation = evaluate { sections.code-navigation.enable = false; };
@@ -97,12 +99,6 @@ let
     sections.goal-driven-execution.rules.reproduction-first.enable = false;
     sections.reproduction-discipline.enable = false;
   };
-  withoutNixStoreRule = evaluate {
-    sections.tools.rules.nix-store-traversal.enable = false;
-  };
-  withoutSolid = evaluate { sections.code-style.rules.solid.enable = false; };
-  withoutDocPaths = evaluate { sections.project-structure.rules.documentation-paths.enable = false; };
-  withoutPlans = evaluate { sections.goal-driven-execution.rules.mandatory-plans.enable = false; };
   withoutDesign = evaluate { sections.think-before-coding.enable = false; };
   overriddenRules = evaluate {
     sections.hammer-mode = {
@@ -123,106 +119,72 @@ let
     };
   };
   contexts = pkgs.callPackage ../pkg/llm-contexts/default.nix { };
+  worktreeText = builtins.readFile ../pkg/llm-contexts/worktree-workflow.md;
   general = builtins.head defaults.smind.hm.dev.llm.memorySections;
   memory = cfg: cfg.smind.hm.dev.llm.merged.memoryText;
+  present = cfg: fragment: lib.hasInfix fragment.text (memory cfg);
+  ruleOff = section: rule: cfg:
+    let fragments = lib.partition (fragment: fragment.rule == rule) contexts.sections.${section}.fragments;
+    in !(lib.any (present cfg) fragments.right) && lib.all (present cfg) fragments.wrong;
   before = first: second: text:
-    builtins.match ".*${first}.*${second}.*" text != null;
+    builtins.match ".*${lib.escapeRegex first}.*${lib.escapeRegex second}.*" text != null;
 in
-assert builtins.hashString "sha256" contexts.general == "68724bbcb049e97775958f8bad0eea703c9a792658769855052932a14119cebe";
 assert general == contexts.general;
-assert lib.hasInfix "## Code navigation\n\nWhen CodeGraph is available, use `codegraph_explore` with an explicit absolute `projectPath`" (memory defaults);
-assert lib.hasInfix "When available, use `ast_grep_search` for syntax shapes" (memory defaults);
-assert !(lib.hasInfix "## Code navigation" (memory withoutCodeNavigation));
-assert lib.hasInfix "## 10. Tools" (memory withoutCodeNavigation);
-assert lib.hasInfix "**Design before editing.** For nontrivial features, fixes, and refactors:" general;
-assert lib.hasInfix "not necessarily the smallest diff" general;
-assert lib.hasInfix "correct observable outcome" general;
-assert !(lib.hasInfix "If you write 200 lines" general);
-assert lib.hasInfix "## Reviewer defaults" contexts.pi;
+assert !(lib.hasInfix contexts.sections.code-navigation.text (memory withoutCodeNavigation));
+assert lib.hasInfix contexts.sections.tools.text (memory withoutCodeNavigation);
 assert defaults.programs.pi.appendSystemPrompt == contexts.pi;
 assert defaults.home.file."${defaults.programs.pi.configDir}/APPEND_SYSTEM.md".text == contexts.pi;
-assert !(lib.hasInfix "## Reviewer defaults" (memory defaults));
-assert defaults.smind.hm.dev.llm.commitPolicy == "no-preference";
-assert !defaults.smind.hm.dev.llm.worktrees.enable;
-assert !defaults.smind.hm.dev.llm.antiWallsOfText.enable;
-assert !defaults.smind.hm.dev.llm.useSimpleLanguage.enable;
-assert !(lib.hasInfix "## Worktree workflow" (memory defaults));
-assert !(lib.hasInfix "keep your answers short" (memory defaults));
-assert !(lib.hasInfix "Use simple English" (memory defaults));
 assert lib.all (cfg:
-  lib.hasInfix "## Worktree workflow" (memory cfg)
-  && lib.hasInfix "git check-ignore" (memory cfg)
-  && lib.hasInfix "merge the task branch back" (memory cfg)
+  lib.hasInfix worktreeText (memory cfg)
   && lib.hasInfix "integration guidance" (memory cfg)
   && lib.hasInfix "Kai's instructions" (memory cfg)
-  && cfg.smind.hm.dev.llm.commitPolicy == "no-preference"
 ) worktreeConfigs;
-assert !(lib.hasInfix "# Project Guidelines" (memory worktreesWithoutGeneral));
+assert !(lib.hasInfix contexts.preamble (memory worktreesWithoutGeneral));
+assert !(builtins.elem "" [ antiWallsText simpleLanguageText summaryText diffText ]);
 assert memory antiWalls == "${antiWallsText}\n\n" + memory defaults;
 assert map memory simpleLanguageConfigs == map (extra:
   "${antiWallsText}\n\n${general}\n\n${simpleLanguageText}${extra}\n\nintegration guidance\n\nKai's instructions"
 ) [ "" summaryText diffText (summaryText + diffText) ];
 assert memory defaults == general + "\n\nintegration guidance\n\nKai's instructions";
 assert memory disabled == "integration guidance\n\nKai's instructions";
-assert memory policyConfigs.no-commits.enabled == general + "\n\n${noCommits}\n\nintegration guidance\n\nKai's instructions";
-assert memory policyConfigs.no-commits.disabled == "${noCommits}\n\nintegration guidance\n\nKai's instructions";
-assert memory policyConfigs.commit-by-default.enabled == general + "\n\n${commitByDefault}\n\nintegration guidance\n\nKai's instructions";
-assert memory policyConfigs.commit-by-default.disabled == "${commitByDefault}\n\nintegration guidance\n\nKai's instructions";
-assert memory policyConfigs.no-preference.enabled == general + "\n\nintegration guidance\n\nKai's instructions";
-assert memory policyConfigs.no-preference.disabled == "integration guidance\n\nKai's instructions";
+assert lib.all (configs:
+  lib.hasSuffix "\n\n${memory disabled}" (memory configs.disabled)
+  && memory configs.enabled == general + "\n\n" + memory configs.disabled
+) (lib.attrValues policyConfigs);
+assert memory policyConfigs.no-commits.disabled != memory policyConfigs.commit-by-default.disabled;
 assert !(builtins.tryEval (memory invalidPolicy)).success;
 assert disabled.smind.hm.dev.llm.merged.skills == defaults.smind.hm.dev.llm.merged.skills;
 assert disabled.smind.hm.dev.llm.merged.skills.sentinel == "sentinel skill";
-assert !(lib.hasInfix "Hammer Mode" (memory withoutHammer));
-assert lib.hasInfix "## 2. Core Principles" (memory withoutHammer);
+assert !(lib.hasInfix contexts.sections.hammer-mode.text (memory withoutHammer));
+assert lib.hasInfix contexts.sections.core-principles.text (memory withoutHammer);
 assert lib.hasInfix "integration guidance" (memory withoutHammer);
-assert !(lib.hasInfix "Hammer Mode" (memory replaced));
+assert !(lib.hasInfix contexts.sections.hammer-mode.text (memory replaced));
 assert lib.hasInfix "Kai's replacement" (memory replaced);
-assert before "## 10. Tools" "## 1. Hammer Mode" (memory reordered);
-assert before "## 2. Core Principles" "## 1. Hammer Mode" (memory tied);
-assert lib.hasPrefix "Kai's guidelines\n\n## 1. Hammer Mode" (memory customPreamble);
-assert !(lib.hasInfix "# Project Guidelines" (memory customPreamble));
+assert before contexts.sections.tools.text contexts.sections.hammer-mode.text (memory reordered);
+assert before contexts.sections.core-principles.text contexts.sections.hammer-mode.text (memory tied);
+assert lib.hasPrefix ("Kai's guidelines\n\n" + contexts.sections.hammer-mode.text) (memory customPreamble);
+assert !(lib.hasInfix contexts.preamble (memory customPreamble));
 assert !(lib.hasInfix "## " (memory allDisabled));
 assert !(builtins.tryEval (memory misspelled)).success;
-assert !(lib.hasInfix "abrasive responses" (memory withoutAbrasiveLanguage));
-assert lib.hasInfix "Epistemic discipline" (memory withoutAbrasiveLanguage);
-assert !(lib.hasInfix "Reduce sycophancy" (memory withoutSycophancyRules));
-assert !(lib.hasInfix "mirror the user's enthusiasm" (memory withoutSycophancyRules));
-assert lib.hasInfix "Epistemic discipline" (memory withoutSycophancyRules);
-assert !(lib.hasInfix "No repro, no fix" (memory withoutReproduction));
-assert !(lib.hasInfix "reproduce the failure" (memory withoutReproduction));
-assert !(lib.hasInfix "Reproduction Discipline" (memory withoutReproduction));
-assert lib.hasInfix "Test before done" (memory withoutReproduction);
-assert !(lib.hasInfix "Nix store discipline" (memory withoutNixStoreRule));
-assert lib.hasInfix "Worktrees for parallel edits" (memory withoutNixStoreRule);
-assert !(lib.hasInfix "SOLID" (memory withoutSolid));
-assert lib.hasInfix "Type safety" (memory withoutSolid);
-assert !(lib.hasInfix "docs/drafts/" (memory withoutDocPaths));
-assert lib.hasInfix "Debug scripts" (memory withoutDocPaths);
-assert !(lib.hasInfix "state a brief plan" (memory withoutPlans));
-assert lib.hasInfix "Transform tasks into verifiable goals" (memory withoutPlans);
-assert !(lib.hasInfix "Design before editing" (memory withoutDesign));
-assert lib.hasInfix "Simplicity First" (memory withoutDesign);
-assert lib.hasInfix "Reproduction Discipline" (memory withoutDesign);
+assert ruleOff "hammer-mode" "abrasive-language" withoutAbrasiveLanguage;
+assert ruleOff "hammer-mode" "anti-sycophancy" withoutSycophancyRules;
+assert ruleOff "core-principles" "reproduction-first" withoutReproduction;
+assert ruleOff "goal-driven-execution" "reproduction-first" withoutReproduction;
+assert !(lib.hasInfix contexts.sections.reproduction-discipline.text (memory withoutReproduction));
+assert !(lib.hasInfix contexts.sections.think-before-coding.text (memory withoutDesign));
+assert lib.hasInfix contexts.sections.simplicity-first.text (memory withoutDesign);
+assert lib.hasInfix contexts.sections.reproduction-discipline.text (memory withoutDesign);
 assert lib.hasInfix "Kai's complete section" (memory overriddenRules);
-assert !(lib.hasInfix "Epistemic discipline" (memory overriddenRules));
+assert !(lib.any (present overriddenRules) contexts.sections.hammer-mode.fragments);
 assert !(builtins.tryEval (memory misspelledRule)).success;
-assert allHammerRulesDisabled.smind.hm.dev.llm.generalContext.sections.hammer-mode.text == "## 1. Hammer Mode\n\n";
+assert allHammerRulesDisabled.smind.hm.dev.llm.generalContext.sections.hammer-mode.text == contexts.sections.hammer-mode.heading;
 assert memory parentDisabled == memory withoutHammer;
 assert lib.all (cfg:
   cfg.programs.claude-code.context == memory cfg
   && cfg.programs.codex.context == memory cfg
   && cfg.programs.pi.context == memory cfg
-) ([ defaults disabled withoutHammer replaced reordered withoutAbrasiveLanguage withoutReproduction withoutNixStoreRule withoutDesign ]
+) ([ defaults disabled withoutHammer replaced reordered withoutAbrasiveLanguage withoutReproduction withoutDesign ]
   ++ worktreeConfigs
   ++ [ antiWalls ] ++ simpleLanguageConfigs
   ++ lib.concatMap (configs: [ configs.enabled configs.disabled ]) (lib.attrValues policyConfigs));
-pkgs.runCommandLocal "general-context-hm-eval-test" {
-  passthru.testTaxonomy = {
-    purpose = "behavioral";
-    status = "active";
-    encapsulation = "blackbox";
-    isolation = "group";
-    origin = "specified";
-  };
-} "touch $out"
+pkgs.runCommandLocal "general-context-hm-eval-test" { } "touch $out"

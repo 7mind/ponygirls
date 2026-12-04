@@ -15,8 +15,7 @@ in pkgs.runCommand "haystack-rendered-proxy-current-codec" {
   nativeBuildInputs=[pkgs.python3 pkgs.nodejs];
   NGINX="${pkgs.nginx}/bin/nginx";
 } ''
-  mkdir "$out"
-  python3 ${./haystack-proxy-test.py} ${cfg.lib.ponygirls.agenticServices.proxyConfig} ${failure} "$out/proxy.json" ${haystackPackage}/share/haystack/web
+  python3 ${./haystack-proxy-test.py} ${cfg.lib.ponygirls.agenticServices.proxyConfig} ${failure} ${haystackPackage}/share/haystack/web
   cp -r ${sources.haystackTests} source
   chmod -R u+w source
   cd source/haystack
@@ -32,5 +31,5 @@ in pkgs.runCommand "haystack-rendered-proxy-current-codec" {
   assert.equal(current.code,'unavailable');assert.deepEqual(current.spans,[]);
   assert.throws(()=>codec.decode(ctx,{error:{code:'unavailable',message:'service unavailable'}}));
   JS
-  printf '%s\n' 'Current generated Failure codec accepted; retired Node envelope rejected. Actual rendered HM nginx /api/ and /mcp unavailable/private-log cases executed.' > "$out/codec-scope"
+  touch "$out"
 ''

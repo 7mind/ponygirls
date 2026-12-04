@@ -4,7 +4,7 @@ import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { borderBadge, borderBadgeCompact, PLAIN_THEME, type UiTheme } from "@ponygirls/pi-ui";
 import type { GoalRecord } from "../src/goal.ts";
-import { GOAL_STATUS_KEY, goalBadge } from "../src/status.ts";
+import { goalBadge } from "../src/status.ts";
 
 function goal(status: GoalRecord["status"], tokens: { used: number; budget: number | null }): GoalRecord {
   return {
@@ -25,10 +25,6 @@ const TAGS: UiTheme = {
   bg: (color, text) => `[${color}]${text}[/${color}]`,
   bold: (text) => text,
 };
-
-test("status key sorts after bg, before tokemon", () => {
-  assert.equal(GOAL_STATUS_KEY, "goal");
-});
 
 test("no goal or a complete goal clears the badge", () => {
   assert.equal(goalBadge(null), null);

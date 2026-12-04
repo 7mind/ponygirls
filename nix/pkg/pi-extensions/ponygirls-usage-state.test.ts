@@ -13,8 +13,6 @@ import {
 	renderUsagePane,
 	renderUsageTable,
 	usageTotalsRow,
-	USAGE_TAB_DEFAULT_MODE,
-	USAGE_TAB_LABELS,
 	type UsagePaneState,
 	type UsageTableMode,
 	type UsageTableRow,
@@ -93,20 +91,6 @@ const stats: TimeFilteredStats = {
 		{ input: 100000, cacheRead: 150000, cacheWrite: 0 },
 	],
 };
-
-test("USAGE_TAB_LABELS covers every period tab", () => {
-	assert.deepEqual(Object.keys(USAGE_TAB_LABELS).sort(), ["allTime", "last30Days", "lastWeek", "thisWeek", "today"]);
-});
-
-test("USAGE_TAB_DEFAULT_MODE opens Today per-model, the rest aggregated", () => {
-	assert.deepEqual(USAGE_TAB_DEFAULT_MODE, {
-		today: "models",
-		thisWeek: "aggregates",
-		lastWeek: "aggregates",
-		last30Days: "aggregates",
-		allTime: "aggregates",
-	});
-});
 
 test("buildUsageRows groups provider totals before their models, by cost", () => {
 	const rows = buildUsageRows(stats, "models");

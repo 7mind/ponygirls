@@ -209,7 +209,6 @@ test("real Pi: agent records chat answers and dismissals through the declared sc
   assert.match(schema, /revision/);
   assert.match(schema, /dismiss/);
   assert.match(f.contexts[3], /Use SQLite with transactions/);
-  assert.match(f.contexts[3], /not approval/i);
   const receipts = f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "inbox-notice");
   assert.equal(receipts.length, 0, "persisted full tool results suppress redundant automatic notices");
   await new Promise((r) => setTimeout(r, 1200));

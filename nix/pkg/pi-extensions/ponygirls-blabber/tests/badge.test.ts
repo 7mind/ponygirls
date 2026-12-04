@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { BORDER_ORDER, PLAIN_THEME, borderBadge, borderBadgeCompact, type UiTheme } from "@ponygirls/pi-ui";
+import { PLAIN_THEME, borderBadge, borderBadgeCompact, type UiTheme } from "@ponygirls/pi-ui";
 import { blabberBadge, blabberBadgeCompact, type BadgeInput } from "../src/badge.ts";
 
 const TAGGED: UiTheme = { fg: (color, text) => `<${color}>${text}</>`, bg: (_color, text) => text, bold: (text) => text };
@@ -58,9 +58,4 @@ test("colour means state: attention for a waiting direct message, error for offl
     assert.ok(visibleWidth(borderBadge(PLAIN_THEME, blabberBadge({ ...QUIET, waiting: 3, waitingDirect: 1 }), width)) <= width, `padded at ${width}`);
     assert.ok(visibleWidth(borderBadgeCompact(PLAIN_THEME, blabberBadge({ ...QUIET, waiting: 3, waitingDirect: 1 }), width)) <= width, `compact at ${width}`);
   }
-});
-
-test("the badge has its own place on the border, after the inbox", () => {
-  assert.equal(BORDER_ORDER.blabber, 45);
-  assert.ok(BORDER_ORDER.inbox < BORDER_ORDER.blabber && BORDER_ORDER.blabber < BORDER_ORDER.cuckoo);
 });

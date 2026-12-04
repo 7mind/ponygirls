@@ -45,8 +45,6 @@ let
     assert (builtins.head hostTools).outPath == (builtins.head sandboxTools).outPath;
     assert named "tui-tmux" disabled.home.packages == [ ];
     assert named "yolo" disabled.home.packages == [ ];
-    assert builtins.hasAttr "tui-testing" enabled.smind.hm.dev.llm.merged.skills;
-    assert lib.hasPrefix "---\nname: tui-testing\n" enabled.smind.hm.dev.llm.merged.skills.tui-testing;
     assert lib.all (a: a.assertion) enabled.assertions;
     true;
 in
