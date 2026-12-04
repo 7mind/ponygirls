@@ -259,6 +259,51 @@ test("round-2 revision reserving repair 3 races a cap decrease to 2: one side re
   }
 });
 
+test("the controller knows whether the root holds a gated or reviewed run, also when a later process replays the journal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "subagents-gate-known-"));
+  const policy = defaultSupervisorPolicy();
+  policy.maxDepth = 1;
+  policy.allowedModels = [{ provider: "p", id: "m" }];
+  const open = (store: InMemoryRunStore): Supervisor => new Supervisor({
+    rootId: "root-1",
+    governor: testGovernor,
+    rootDir: dir,
+    store,
+    policy,
+    schedulerLimits: { maxRunnable: 4, maxResidentWorkers: 8, maxOpenAgents: 32 },
+    executors: bothExecutors(new DummyToolExecutor()),
+    workspace: new DummyWorkspaceManager(),
+    workerFactory: (): WorkerPort => new FakeWorker("hang"),
+  });
+  const { model, thinkingLevel, prompt } = gateSpec();
+  try {
+    for (const [kind, specification] of [["gate", { gate: gateSpec() }], ["review", { review: { model, thinkingLevel, prompt } }]] as const) {
+      const store = new InMemoryRunStore("root-1");
+      const sup = open(store);
+      assert.equal(sup.gateController.hasTasks(), false, "a new root");
+      await sup.spawn("governor", { taskName: "plain", message: "do work", profile: "reader" }, "plain");
+      assert.equal(sup.gateController.hasTasks(), false, "after an ordinary spawn");
+      await assert.rejects(sup.spawn("governor", { taskName: "refused", message: "do work", profile: "reader", gate: gateSpec(0) }, "refused"), /INVALID/);
+      assert.equal(sup.gateController.hasTasks(), false, "after a spawn whose gate was refused");
+      await sup.spawn("governor", { taskName: kind, message: "do work", profile: "reader", ...specification }, kind);
+      assert.equal(sup.gateController.hasTasks(), true, `after a spawn with a ${kind}`);
+      await sup.shutdown();
+      const later = open(store);
+      assert.equal(later.gateController.hasTasks(), true, `a later process, the journal holding a ${kind}`);
+      await later.shutdown();
+    }
+    const plain = new InMemoryRunStore("root-1");
+    const sup = open(plain);
+    await sup.spawn("governor", { taskName: "plain", message: "do work", profile: "reader" }, "plain");
+    await sup.shutdown();
+    const later = open(plain);
+    assert.equal(later.gateController.hasTasks(), false, "a later process, the journal holding ordinary runs only");
+    await later.shutdown();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("recovery marks running reviews interrupted; resume_review continues without resetting counters", async () => {
   const dir = mkdtempSync(join(tmpdir(), "subagents-gaterec-"));
   const policy = defaultSupervisorPolicy();

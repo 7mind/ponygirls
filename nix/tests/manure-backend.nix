@@ -24,14 +24,39 @@ in pkgs.runCommand "manure-complete-jvm-backend-filesystem" {
   export JAVA_TOOL_OPTIONS="''${JAVA_TOOL_OPTIONS:-} -Xmx4g -XX:ActiveProcessorCount=4"
   export MANURE_SOURCE_ROOT="$PWD"
   # Suites run in groups: one forked test JVM and one owned PostgreSQL cluster per group, one group per
-  # NIX_BUILD_CORES core (at most 16). Measured under load 150-190 (sbt start and compile aside): serial tests
-  # 163 s; grouped, the slowest suite (HttpPostgresSuite, ~30 s) plus the CheckConfigSuite group, which runs alone after
-  # the others (~20 s). Deadline: 2.5x (sbt start and compile 80 s + max(slowest suite 30 s, 165 s serial work /
-  # groups) + that tail 20 s); the serial case (1 core) gets ~660 s.
+  # NIX_BUILD_CORES core (at most 16).
+  # Deadline: 2.5 x (first number 145 s + max(slowest suite 50 s, serial work 375 s / groups) + tail 20 s): 537 s at 16
+  # groups, 1350 s at 1 group. The four numbers:
+  # - slowest suite: the largest own time of a suite (a suite's own time is what ends its line "Test run ... finished");
+  # - serial work: the sum of all suites' own times;
+  # - tail: from the end of the last group that runs beside others to the end of CheckConfigSuite, whose group runs
+  #   alone after them;
+  # - first number: the whole sbt command less the slowest suite less the tail. It holds sbt's start, the compile and
+  #   manureStorage's one suite (76 to 83 s, from the command's start to the start of the first test JVM of
+  #   manureServer's groups), the time for which those groups run beyond the slowest suite (46 to 59 s) and 0.3 to
+  #   0.4 s after CheckConfigSuite's end. Only four groups run at a time, the others wait for a task slot: sbt admits
+  #   as many tasks at once as its JVM sees processors (Tags.limitAll(EvaluateTask.SystemProcessors) in
+  #   project/TestGroups.scala), and the -XX:ActiveProcessorCount=4 above reaches sbt's own JVM too. run.log shows it:
+  #   a JVM writes a line "Picked up JAVA_TOOL_OPTIONS" when it starts; four such lines follow the list of
+  #   manureServer's groups, and each further one follows the last suite of a group that has ended.
+  # Measured on 2026-12-04 by two builds of each of two trees, each build begun when the host's last minute had shown a
+  # 1-minute load below 64, less than 50 MiB/s written to the system disk and iowait below 3 %; over the four builds
+  # the load was 11.5 to 37.0, a build's median written rate 15.5 to 40.0 MiB/s and its median iowait 0.3 to 1.0 %.
+  # Measured at 16 groups only; with fewer groups nothing was measured. In seconds, first and second build:
+  # - commit 6b982f335 (46 suites, 857 cases): whole 168.7 and 187.5; slowest suite 30.5 and 32.5; serial work 308 and
+  #   328; tail 15.3 and 15.4; first number 122.9 and 139.6;
+  # - that commit with the next change of Manure's suites merged (47 suites, 928 cases): whole 191.3 and 205.7; slowest
+  #   suite 49.998 and 48.4; serial work 370 and 373; tail 15.1 and 14.8; first number 126.2 and 142.5.
+  # Each number of the formula is the largest of its four measurements, rounded up to a multiple of 5 s. The deadline
+  # at 16 groups is 2.6 times the largest whole measured.
+  # How they were taken: from builds of this check in which every line of sbt's output was stamped with the time at
+  # which it was written, between a stamped line at the command's start and one at its end. sbt writes a suite's lines
+  # together when the suite has ended, so the stamp of its "finished" line is the suite's end and the stamp of its
+  # "started" line is not its begin.
   cores=''${NIX_BUILD_CORES:-0}; (( cores > 0 )) || cores=$(nproc)
   groups=$(( cores < 16 ? cores : 16 ))
-  tests=$(( 165 / groups )); (( tests > 30 )) || tests=30
-  deadline=$(( (80 + tests + 20) * 5 / 2 ))
+  tests=$(( 375 / groups )); (( tests > 50 )) || tests=50
+  deadline=$(( (145 + tests + 20) * 5 / 2 ))
   base=$(mktemp -d "$TMPDIR/manure-jvm-owned.XXXXXXXX")
   read -r -a ports <<<"$(python3 -c 'import socket,sys
   s=[socket.socket() for _ in range(int(sys.argv[1]))]

@@ -77,3 +77,48 @@ final class PoolWiringSuite extends FunSuite:
       }
     }.unsafeRunSync()
   }
+
+  test("a saturated request admission answers a route of the account plane 503 with the plane's Retry-After: the account read and a sign-out of a live session, refused by the pool itself, and the session is live afterwards (owner decision Q373)") {
+    BackendFixture.resource(true).use { f =>
+      // The pool of the case above: 3 request connections, and a 1 s wait for one.
+      val limits = f.config.database.limits.copy(maxConnections=8,queueTimeout=1.second)
+      val origin = "http://127.0.0.1:47329"
+      val config = f.config.copy(apiOrigin=ApiOrigin.parse(origin),port=47329,database=f.config.database.copy(limits=limits),
+        databasePool=JdbcPoolSizing.partitioned(limits,None,None,0).toOption.get)
+      def account(method: Method,path: String): Request[IO] = Request[IO](method,Uri.unsafeFromString("/api/account/v1" + path))
+        .putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
+      def json(r: Request[IO],body: String): Request[IO] =
+        r.withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Origin"),origin))
+      (JdbcDatabase.resource(config.database,config.databasePool),CredentialGate.resource,cats.effect.Resource.eval(Semaphore[IO](1L))).tupled.use { (pool,credentials,gate) =>
+        CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
+          include(ManurePlugin)
+          make[Config].fromValue(config)
+          make[ConfinedDirectory].fromValue(f.root)
+          make[RootLease].fromValue(f.lease)
+          make[JdbcDatabase].fromValue(pool)
+          make[Option[EmbeddingClient]].fromValue(None)
+          make[Semaphore[IO]].fromValue(gate)
+          make[CredentialGate].fromValue(credentials)
+        }).use { services =>
+          /** The status, the body and the Retry-After of an answer. */
+          def answered(r: Request[IO]): IO[(Status,String,Option[String])] = services.http.app.run(r).flatMap(response =>
+            response.as[String].map(body => (response.status,body,response.headers.get(CIString("Retry-After")).map(_.head.value))))
+          for
+            signedIn <- services.http.app.run(json(account(Method.POST,"/login"),"""{"login":"owner","password":"fixture-password"}"""))
+            cookie = Header.Raw(CIString("Cookie"),signedIn.headers.get(CIString("Set-Cookie")).map(_.head.value.takeWhile(_ != ';')).getOrElse(""))
+            read = account(Method.GET,"").putHeaders(cookie)
+            out = json(account(Method.POST,"/logout"),"{}").putHeaders(cookie,Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor(f.identity.userId)))
+            releaseRequests <- held(3)(f => pool.transaction(f))
+            refused <- (answered(read),answered(out)).tupled.guarantee(releaseRequests)
+            after <- answered(read)
+            _ <- IO {
+              val unavailable = (Status.ServiceUnavailable,"""{"error":{"code":"unavailable","message":"unavailable"}}""",Some("5"))
+              assertEquals(signedIn.status,Status.Ok)
+              assertEquals(refused,(unavailable,unavailable))
+              assertEquals(after._1,Status.Ok)
+            }
+          yield ()
+        }
+      }
+    }.unsafeRunSync()
+  }

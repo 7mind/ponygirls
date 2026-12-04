@@ -12,10 +12,12 @@ import java.util.UUID
   * with plain SQL, since most of them no release writes. Every expected count is derived from the planted rows, each
   * of which says what it is.
   *
-  * Two states. `earlier`: the database as the release before migration 034 leaves it, on which the script counts the
-  * sessions of `ch_sessions`; no such release can be run here, so this release starts the database and the case puts
-  * that release's table in the place of the view and empties what that release never writes. `started`: the database
-  * as this release's start leaves it, the sessions moved (the view under the name), the tokens not. */
+  * Three states. `earlier`: the database as the release before migration 034 leaves it, on which the script counts the
+  * sessions of `ch_sessions` and the tokens of `ch_tokens`; no such release can be run here, so this release starts
+  * the database and the case puts that release's tables in the place of the views and empties what that release never
+  * writes. `between`: the database as the release before migration 035 leaves it, the sessions moved (the view under
+  * their name), the tokens in that release's `ch_tokens` (`beforeTokens`, the tokens' half of both). `started`: the
+  * database as this release's start leaves it, both moved: the script has nothing left to count there and refuses. */
 final class SharedCredentialsCheckTest extends munit.FunSuite {
   import OwnedDatabase.{connected,service}
   private val check=Path.of("scripts","check-shared-credentials.sql")
@@ -37,9 +39,28 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
   }
   /** A database of the case's own, started by this release. */
   private def started(run: (Config,Database) => Unit): Unit = OwnedDatabase.created("shared_credentials")(config => service(config) { db => db.initialize(); run(config,db) })
+  /** The tokens' half of an earlier release's state, on a database that this release started: that release's table of
+    * tokens under the name (001.sql with the columns of 005 and 030) in place of the view that migration 035 leaves,
+    * no ledger row 35, and the shared token table empty, as that release makes it and never writes it. A token that
+    * this release's server wrote meanwhile becomes that release's row, as its server writes one: `info` with the id,
+    * the name, the typed scopes, the time of creation and `revoked` false; the job-operation right and the mark of a
+    * configured token in their columns. */
+  private def beforeTokens(db: Database): Unit = db.transaction { c =>
+    Sql.exec(c,"DROP VIEW ch_tokens")
+    Sql.exec(c,"CREATE TABLE ch_tokens(id uuid PRIMARY KEY, owner text NOT NULL REFERENCES ch_users(id), hash text UNIQUE NOT NULL, info jsonb NOT NULL, revoked boolean NOT NULL DEFAULT false, static_config boolean NOT NULL DEFAULT false, operate_jobs boolean NOT NULL DEFAULT false)")
+    Sql.exec(c,"""INSERT INTO ch_tokens(id,owner,hash,info,revoked,static_config,operate_jobs)
+      SELECT id::uuid,owner,digest,jsonb_build_object('id',id,'name',name,'scopes',to_jsonb(array_remove(scopes,'OperateJobs')),
+        'createdAt',to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),'revoked',false),revoked,managed,'OperateJobs'=ANY(scopes)
+      FROM ponygirls_account_tokens""")
+    Sql.exec(c,"DELETE FROM ponygirls_account_tokens")
+    Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=35"); ()
+  }
+  /** A database of the case's own as the release before migration 035 leaves it: the sessions moved, the tokens in
+    * its table. */
+  private def between(run: (Config,Database) => Unit): Unit = started { (config,db) => beforeTokens(db); run(config,db) }
   /** A database of the case's own as the release before migration 034 leaves it: its table of sessions under the name
-    * (001.sql with the end nullable, 020), no ledger row 34, and the shared account tables empty, as that release
-    * makes them and never writes them. */
+    * (001.sql with the end nullable, 020), no ledger row 34, its table of tokens (`beforeTokens`), and the shared
+    * account tables empty, as that release makes them and never writes them. */
   private def earlier(run: (Config,Database) => Unit): Unit = started { (config,db) =>
     db.transaction { c =>
       Sql.exec(c,"DROP VIEW ch_sessions")
@@ -47,6 +68,7 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
       Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=34")
       Sql.exec(c,"DELETE FROM ponygirls_account_users"); ()
     }
+    beforeTokens(db)
     run(config,db)
   }
   private val counts=List("CSC.sessions.total","CSC.sessions.owners","CSC.sessions.with_an_end","CSC.sessions.not_carried","CSC.sessions.past_their_end","CSC.sessions.of_disabled_owners",
@@ -224,6 +246,8 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
   // account plane (Auth.issueAccountToken); two configured ones written by a start (StaticTokens.reconcile), one with
   // the right. Since migration 034 a sign-in's session is no row of `ch_sessions` to carry: this release writes it into
   // the shared table, where the script counts it (`shared.sessions`) beside the line that says the sessions have moved.
+  // Since migration 035 the server writes its tokens into the shared table too: what it wrote is put into the earlier
+  // release's table as that release's server writes those tokens (`beforeTokens`), and counted there.
   test("the rows that the server writes can all be carried: an issued token, a revoked one, one issued with the job-operation right through the account plane and two configured ones are counted, none under tokens.not_carriable or a part of it, and mode=list names none; a sign-in's session is a row of the shared table") {
     OwnedDatabase.created("shared_credentials") { base =>
       def configured(name: String,scopes: List[Scope],jobs: Boolean): StaticTokenConfig = {
@@ -241,6 +265,7 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
         val revoked=auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("revoked",List(Scope.Ingest)))).asInstanceOf[Result.Token].result
         auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(revoked.token.id)))
         auth.issueAccountToken(session,"operator",Vector("Read","OperateJobs"),Vector(ponygirls.auth.AccountJson.actor("a")),true)
+        beforeTokens(db)
         val ran=checked(config)
         val tokenCounts=counts.filterNot(_.startsWith("CSC.sessions."))
         assertEquals((ran.exit,ran.keys,ran.lines.last),(0,("CSC.database"::"CSC.sessions.moved"::tokenCounts)++shared:+"CSC.result","CSC.result|complete"),ran.err)
@@ -289,14 +314,17 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
   // release starts on it, and the script is run on what that start left (the view under the name, the carried
   // sessions in the shared table, the fingerprints of the declared users, the ledger row).
   test("sessions moved, tokens not: the view that the session move leaves under ch_sessions is no refusal; CSC.sessions.moved|1 stands for the seven session counts, and the tokens, receipts, users and shared tables are counted, and the rows that cannot be carried listed, as before the move") { earlier { (config,db) =>
-    val (carried,refused)=db.transaction { c =>
+    db.transaction { c =>
       List.fill(2)(Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) VALUES(?,'a')",digest()))
-      Sql.exec(c,"INSERT INTO ch_sessions(hash,owner,expires) VALUES(?,'b',clock_timestamp()-interval '1 hour')",digest())
-      (plant(c),List(plant(c,name="null"),plant(c,hash="not-a-digest")))
+      Sql.exec(c,"INSERT INTO ch_sessions(hash,owner,expires) VALUES(?,'b',clock_timestamp()-interval '1 hour')",digest()); ()
     }
     db.initialize()
     assertEquals(db.transaction(c => (Sql.one(c,"SELECT c.relkind::text FROM pg_class c WHERE c.oid=to_regclass('public.ch_sessions')")(_.getString(1)),
       Sql.one(c,"SELECT count(*) FROM ch_schema_migrations WHERE version=34")(_.getInt(1)))),(Some("v"),Some(1)),"the state is the one migration 034 leaves")
+    // That start moved the tokens too (migration 035), and would have refused the rows below: the release in question
+    // has them in its own table, which is put back under the name here, after the start, with its three tokens.
+    beforeTokens(db)
+    val (carried,refused)=db.transaction(c => (plant(c),List(plant(c,name="null"),plant(c,hash="not-a-digest"))))
     val ran=checked(config)
     val tokenCounts=counts.filterNot(_.startsWith("CSC.sessions."))
     assertEquals((ran.exit,ran.keys,ran.lines.last),(0,("CSC.database"::"CSC.sessions.moved"::tokenCounts)++shared:+"CSC.result","CSC.result|complete"),ran.err)
@@ -322,7 +350,7 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
     }
     val base=Fixtures.config()
     refusal(base.copy(jdbcUrl=base.jdbcUrl.take(base.jdbcUrl.lastIndexOf('/')+1)+"postgres"),"public.ch_mutations,public.ch_sessions,public.ch_tokens,public.ch_users")
-    started { (config,db) =>
+    between { (config,db) =>
       // Neither the sessions' table nor the view that their move leaves under its name (the case above), but another
       // view; and a token's id is a uuid column, so an id that is no UUID cannot be listed: a table of another layout is
       // refused.
@@ -337,15 +365,16 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
 
   // The sessions have moved (the view is the one migration 034 left, by this release's start) and the tokens do not
   // resolve: the run is refused for the tokens alone, in both modes, and counts nothing. A script that skipped the
-  // whole resolution once the sessions have moved would count here.
-  test("sessions moved and the tokens do not resolve: a token id of another type, and a view under the tokens' name as their move will leave one, are refused with the tokens named alone; CSC.result|refused-missing-objects, exit 3, in both modes") {
+  // whole resolution once the sessions have moved would count here. The view under the tokens' name is the one that
+  // migration 035 itself leaves, by this release's start: after both moves the script has nothing left to count.
+  test("sessions moved and the tokens do not resolve: a token id of another type, and the view that their move leaves under the tokens' name, are refused with the tokens named alone; CSC.result|refused-missing-objects, exit 3, in both modes") {
     def refusal(config: Config,missing: String): Unit = List(None,Some("list")).foreach { mode =>
       val ran=checked(config,mode)
       assertEquals((ran.exit,ran.lines),(3,List(s"CSC.missing|$missing","CSC.result|refused-missing-objects")),s"mode=$mode: ${ran.err}")
       assert(ran.err.contains("expected tables or columns do not resolve"),ran.err)
     }
     def moved(db: Database): Unit = assertEquals(db.transaction(c => Sql.one(c,"SELECT a.attname::text FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 WHERE c.oid=to_regclass('public.ch_sessions') AND c.relkind='v'")(_.getString(1))),Some("moved"))
-    started { (config,db) =>
+    between { (config,db) =>
       moved(db)
       assertEquals(checked(config).lines.last,"CSC.result|complete","before the tokens are changed the run completes")
       db.transaction { c => Sql.exec(c,"ALTER TABLE ch_tokens ALTER COLUMN id TYPE text"); () }
@@ -353,10 +382,9 @@ final class SharedCredentialsCheckTest extends munit.FunSuite {
     }
     started { (config,db) =>
       moved(db)
-      db.transaction { c =>
-        Sql.exec(c,"DROP TABLE ch_tokens")
-        Sql.exec(c,"CREATE VIEW ch_tokens AS SELECT 'moved to ponygirls_account_tokens'::text AS moved"); ()
-      }
+      assertEquals(db.transaction(c => (Sql.one(c,"SELECT c.relkind::text FROM pg_class c WHERE c.oid=to_regclass('public.ch_tokens')")(_.getString(1)),Sql.one(c,"SELECT moved FROM ch_tokens")(_.getString(1)),
+        Sql.one(c,"SELECT count(*) FROM ch_schema_migrations WHERE version=35")(_.getInt(1)))),
+        (Some("v"),Some("moved to ponygirls_account_tokens by migration 035; before an older release starts, run chronicle/scripts/down-035-shared-tokens.sql"),Some(1)),"the state is the one migration 035 leaves")
       refusal(config,"public.ch_tokens")
     }
   }

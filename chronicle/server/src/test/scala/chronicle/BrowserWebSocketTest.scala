@@ -78,14 +78,14 @@ class BrowserWebSocketTest extends munit.FunSuite {
           Check(stream!=null,"test","security migration missing")
           Using.resource(c.createStatement())(_.execute(Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString)))
         }
-        Sql.exec(c,"TRUNCATE ch_sources,ponygirls_account_sessions,ch_groups,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
+        Sql.exec(c,"TRUNCATE ch_sources,ponygirls_account_sessions,ch_groups,ponygirls_account_tokens,ch_mutations,ch_collector_progress CASCADE")
         Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       }
       db
     })(db => IO.blocking(db.close()))
     auth=new Auth(db,config)
     archive=new PostgresArchive(db,config)
-    app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,db,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,java.time.Clock.systemUTC()),ModelFixtures.usage(config))
+    app=new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,auth,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,java.time.Clock.systemUTC()),ModelFixtures.usage(config))
     protocol=new VersionedWire
     wire=new McpTestWire(protocol)
     runs <- McpTestRuns.resource(tools,model,wrap(new PostgresRunAuthorization(db,auth)),new SystemMcpRunClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))

@@ -57,13 +57,14 @@ async function eventually(check) {
 }
 
 // Behavioral-active good-communication: real Pi loader, runtime, JSONL, boundaries, tool loop.
-test("real Pi: default off -> archive -> bounded exact tool recovery -> immediate disable -> reload", { timeout: 20000 }, async (t) => {
+test("real Pi: explicit off -> inherit -> archive -> bounded exact tool recovery -> disable -> reload", { timeout: 20000 }, async (t) => {
   const f = await fixture(t, 80000);
-  f.replies.push("No reduction by default"); await f.session.prompt("Continue with full history");
+  await f.session.prompt("/context-archive off");
+  f.replies.push("No reduction while off"); await f.session.prompt("Continue with full history");
   assert.equal(f.manager.getEntries().some((e) => e.type === "context_edit"), false);
   assert.ok(!f.contexts[0].messages.filter((m) => m.role === "system").flatMap((m) => m.toolsAdded ?? []).some((tool) => tool.name === RECALL_TOOL));
   const original = readFileSync(f.manager.getSessionFile(), "utf8");
-  await f.session.prompt("/context-archive on");
+  await f.session.prompt("/context-archive inherit");
   assert.equal(f.contexts.length, 1, "command never makes inference");
   f.replies.push("Boundary ready"); await f.session.prompt("Continue work, then manage old context");
   assert.equal(f.contexts.length, 2);
@@ -132,9 +133,8 @@ test("real Pi: find rejects a non-string literal and fractional cursor rather th
   assert.deepEqual(results.map(e => e.message.isError), [true, true]);
 });
 
-test("real Pi: cached provider usage triggers archival and is invalidated after edits and compaction", { timeout: 15000 }, async (t) => {
+test("real Pi: archive is on by default, counts cached provider usage, and invalidates usage after edits and compaction", { timeout: 15000 }, async (t) => {
   const f = await fixture(t, 1000000);
-  await f.session.prompt("/context-archive on");
   const before = readFileSync(f.manager.getSessionFile(), "utf8");
   f.usages.push({ ...usage, input: 2, output: 391, cacheRead: 802001, cacheWrite: 4490, totalTokens: 806884 });
   f.replies.push("Boundary with provider accounting"); await f.session.prompt("Continue");

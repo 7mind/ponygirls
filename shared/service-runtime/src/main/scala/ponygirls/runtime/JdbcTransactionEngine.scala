@@ -397,6 +397,11 @@ private[runtime] object JdbcTransactionEngine {
     c.setMaxLifetime(maximumLifetime.toMillis)
     c.setKeepaliveTime(keepaliveTime.toMillis)
     c.setValidationTimeout(timing.validation.toMillis)
+    // The pool reads its isolation level in its look at a new connection, which it repeats until one completes; a read that
+    // fails with a connection error (as when the validation timeout cuts it) completes it without a level, and the pool,
+    // untold, then sets up no connection again. Told the level, it sends it in a set-up (one SET SESSION CHARACTERISTICS)
+    // only when it did not read that level; the reset's DISCARD ALL undoes it: transactions run at the session's default.
+    c.setTransactionIsolation("TRANSACTION_READ_COMMITTED")
     // Unused by borrows, which pass their own timeout; the pool requires one.
     c.setConnectionTimeout(timing.budget.max(WaitFloor).toMillis)
     c.setLeakDetectionThreshold(0)

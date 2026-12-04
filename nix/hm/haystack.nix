@@ -45,6 +45,20 @@ let
   # (Claude/Pi header expansion) or read natively (Codex bearer_token_env_var).
   authHeader = "Bearer \${HAYSTACK_TOKEN}";
 
+  # The agents' texts: the AGENTS.md section (with the activity project filled in), the line Pi lists the server
+  # by, and the skills (whole SKILL.md texts, named by their files).
+  activityProjectPlaceholder = "\${activityProjectId}";
+  section = builtins.replaceStrings [ activityProjectPlaceholder ] [ activityProjectId ] (builtins.readFile ./haystack/context.md);
+  listing = lib.removeSuffix "\n" (builtins.readFile ./haystack/listing.txt);
+  skillFileSuffix = ".md";
+  skillFiles = lib.filterAttrs (file: kind: kind == "regular" && lib.hasSuffix skillFileSuffix file) (builtins.readDir ./haystack/skills);
+  skills = lib.mapAttrs'
+    (file: _: lib.nameValuePair (lib.removeSuffix skillFileSuffix file) (builtins.readFile (./haystack/skills + "/${file}")))
+    skillFiles;
+  # The tools that only read. Pi declares them to the model without `tool_search`, and pi.nix grants the same three
+  # to subagents by default; `put` stays behind `tool_search`, and the governing session stays the writer.
+  readTools = [ "get" "search" "retrieve" ];
+
   runtimeToken = import ../lib/runtime-token.nix { inherit pkgs; };
   haystackRun = pkgs.writeShellScriptBin "haystack-run" ''
     if [[ $# == 0 ]]; then
@@ -52,6 +66,28 @@ let
       exit 2
     fi
     exec ${runtimeToken} HAYSTACK_TOKEN ${lib.escapeShellArg (if tokenFile == null then "" else toString tokenFile)} "$@"
+  '';
+
+  # The CLI refuses an http: URL without --allow-http, and the URL of a host that runs the service is a loopback
+  # http: one. The wrapper passes the flag for such a configured URL while that URL is the one in effect: not beside
+  # a nonempty HAYSTACK_URL that is another string or beside any --url (cleartext elsewhere stays the caller's explicit
+  # choice), and not a second time (the CLI refuses a repeated option). The flag goes first, so that a literal
+  # `--` does not swallow it.
+  loopbackHttpUrl = "http://(127\\.0\\.0\\.1|localhost|\\[::1])(:[0-9]+)?/?";
+  allowLoopbackHttp = lib.optionalString (url != null && builtins.match loopbackHttpUrl url != null) ''
+    allow_http=false
+    if [[ "$HAYSTACK_URL" == ${lib.escapeShellArg url} ]]; then
+      allow_http=true
+    fi
+    for argument in "$@"; do
+      case "$argument" in
+        --) break ;;
+        --url|--url=*|--allow-http) allow_http=false; break ;;
+      esac
+    done
+    if [[ "$allow_http" == true ]]; then
+      set -- --allow-http "$@"
+    fi
   '';
 
   cliPackage = pkgs.callPackage ../pkg/haystack/client.nix { };
@@ -65,7 +101,7 @@ let
     if [[ -z "''${HAYSTACK_TOKEN:-}" && -z "''${HAYSTACK_TOKEN_FILE:-}" ]]; then
       export HAYSTACK_TOKEN_FILE=${lib.escapeShellArg (if tokenFile == null then "" else toString tokenFile)}
     fi
-    exec ${cliPackage}/bin/haystack "$@"
+    ${allowLoopbackHttp}exec ${cliPackage}/bin/haystack "$@"
     SCRIPT
     chmod +x "$out/bin/haystack"
   '';
@@ -89,6 +125,10 @@ in
       description = ''
         Haystack server base URL (native Streamable HTTP at /mcp).
         Defaults to the NixOS service loopback URL when enabled there.
+        Only for a value spelled `http://127.0.0.1`, `http://localhost` or
+        `http://[::1]` (lower case), with or without a port and with or
+        without a trailing slash, does the generated `haystack` wrapper pass
+        `--allow-http`, which the CLI requires for an `http:` URL.
       '';
     };
     tokenFile = lib.mkOption {
@@ -118,9 +158,10 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        Authoritative shared namespace for GitHub accounting and skill
-        drafts. Must match the server's whoami; propagated into agent
-        policy by the Step 10 integration.
+        Authoritative shared namespace for GitHub accounting, skill
+        drafts and knowledge that spans repositories. Must match the
+        server's whoami; propagated into agent policy by the Step 10
+        integration.
       '';
     };
   };
@@ -166,16 +207,26 @@ in
       bearer_token_env_var = "HAYSTACK_TOKEN";
     };
 
-    # Pi expands `Bearer ${HAYSTACK_TOKEN}` from its process env, which
-    # bare launches (outside yolo validatedSessionVariables / haystack-run)
-    # do not carry. Pi-native `!command` headers resolve at connect time
-    # through the same exact-byte-validated runtime-token transport: a
-    # runtime literal HAYSTACK_TOKEN still wins, the configured file is the
-    # fallback, and no secret material enters the store (paths only).
-    smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkIf (tokenFile != null) {
-      haystack.headers.Authorization =
-        "!printf 'Bearer %s' \"$(${runtimeToken} HAYSTACK_TOKEN ${lib.escapeShellArg (toString tokenFile)})\"";
-    };
+    smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkMerge [
+      # The line Pi lists the server by and the tools it declares to the
+      # model, whatever the credential source; the server stays deferred.
+      {
+        haystack = {
+          description = listing;
+          toolExposure = lib.genAttrs readTools (_: "direct");
+        };
+      }
+      # Pi expands `Bearer ${HAYSTACK_TOKEN}` from its process env, which
+      # bare launches (outside yolo validatedSessionVariables / haystack-run)
+      # do not carry. Pi-native `!command` headers resolve at connect time
+      # through the same exact-byte-validated runtime-token transport: a
+      # runtime literal HAYSTACK_TOKEN still wins, the configured file is the
+      # fallback, and no secret material enters the store (paths only).
+      (lib.mkIf (tokenFile != null) {
+        haystack.headers.Authorization =
+          "!printf 'Bearer %s' \"$(${runtimeToken} HAYSTACK_TOKEN ${lib.escapeShellArg (toString tokenFile)})\"";
+      })
+    ];
 
     # Exact-byte-validated credential transport (fail-closed launches).
     smind.hm.dev.llm.yolo.validatedSessionVariables = {
@@ -185,149 +236,15 @@ in
     home.packages = [ haystackRun cli ];
 
     # Shared agent policy (Step 10): one bundle fanned out to Claude, Codex,
-    # and Pi by the existing asset-bundle machinery. Active only with the
-    # client enabled; skill drafts defined here stay inert until a separate
+    # and Pi by the existing asset-bundle machinery: the section and the
+    # skills of ./haystack. Active only with the client enabled; the skill
+    # drafts that agents store by it stay inert until a separate
     # explicit installation. Existing issue-filing policy stands unchanged:
     # this accounts filed artifacts, it never files them.
     smind.hm.dev.llm.assetBundles = [
       {
-        context = [''
-          ## Haystack structured memory (persistent service, not conversation memory)
-
-          Model conversation memory is ephemeral. Haystack is a separate
-          persistent service (get/put/search/retrieve over `project:item` documents);
-          writing it is deliberate accounting, not thinking out loud. Memory
-          may be absent: launches are not gated on the service, so if MCP
-          calls fail, say so plainly and do not hallucinate recorded writes.
-
-          Tool mechanics (read before the first write). The Haystack MCP
-          server exposes exactly four TOOLS (`get`, `put`, `search`,
-          `retrieve`) and zero RESOURCES: `list_mcp_resources` correctly
-          returns nothing for it — that is not a failure. In Pi the server
-          is deferred, so discover the tools with `tool_search` (e.g.
-          "haystack put get search retrieve") before calling them. `search`
-          is the exact Boolean browse (filters such as `project:p
-          type:todo`, `tag:x`, fields); `retrieve` ranks items by words or
-          meaning over title, description and tags only, runs hybrid when
-          no `mode` is given and the server offers it (otherwise lexical,
-          with a `notice` saying why), and reports items not yet indexed
-          for semantic search as `pending`. `put` takes all four arguments:
-          `key` ("project:item"), `document_json` (the document as a JSON
-          *string* — stringify first, never pass a nested object — holding
-          title, description, fields, type, status, importance,
-          human-attention, links, tags), `expected_revision` (0 creates
-          only; n > 0 replaces revision n exactly; on `conflict` re-read
-          with `get` and make a deliberate edit), and `request_id` (a
-          FRESH UUIDv7 per operation, never reused across different
-          operations). A UUIDv7 third group starts with `7` (e.g.
-          `0193e8d5-6f5c-7a1b-8c2d-…`); `crypto.randomUUID()` makes v4
-          (third group `4xxx`) and is rejected with `bad-envelope`. Mint v7
-          with `python3 -c 'import time,os,uuid;print(uuid.UUID(int=(int(time.time()*1000)<<80)|int.from_bytes(os.urandom(10),"big"),version=7))'`.
-          Minimal valid `document_json` (a *string* holding this object):
-          `{"title":"t","description":"d","fields":{},"type":"fact","status":"actual","importance":"low","human-attention":"cleared","links":[]}`
-          (`human-attention` is only `required`|`cleared`; `status:archived` hides from search).
-          Tool faults
-          return a stable `code` plus a detail `message` — read it (e.g.
-          `error bad-envelope: request_id must be a UUIDv7` tells you the
-          id version was wrong). Never retry an uncertain write with a
-          fresh id: re-read, or replay the original `request_id` (which
-          returns the original outcome with `replayed:true`).
-
-          Authoritative activity namespace: `${activityProjectId}`. GitHub
-          accounting and reusable skill drafts live there under deterministic
-          keys; use cross-project links for originating project context,
-          never a second accounting copy.
-
-          Use Haystack to account for upstream bug reports and pull requests
-          created with the GitHub account authenticated for this session.
-          Verify the active account with `gh api user` (or the trusted GitHub
-          API viewer) and retain its login and opaque identity in the record;
-          do not infer authorship from git author configuration. Account for
-          artifacts created during this work and relevant existing artifacts
-          you encounter from that account. Verify their author before marking
-          them agent-filed; distinguish discovered/referenced artifacts.
-          A matching account alone does not establish agent provenance:
-          mark agent-filed only when the filing action was observed or
-          retained evidence establishes that an agent filed it.
-
-          After successfully filing a GitHub issue or pull request, record
-          its canonical URL and sanitized summary in haystack with
-          `human-attention:required`. Resolve identity through GitHub
-          GraphQL on the trusted api.github.com endpoint with header
-          `X-Github-Next-Global-ID: 1`; use the returned opaque `id`
-          exactly plus `__typename` (`Issue` -> issue, `PullRequest` -> pr).
-          The item component is `github-issue-<digest>` or
-          `github-pr-<digest>` where digest is the full 64-char lowercase
-          hex SHA-256 of the UTF-8 canonical JSON array
-          `["github-artifact-v1", "github.com", kind, node_id]` (no
-          truncation). Memory status stays `actual` (or `archived` when
-          hiding); GitHub open/closed state belongs in fields, never in
-          status. Different URL spellings resolving to the same node
-          MUST yield the same key. On an existing key, verify stored
-          kind/node identity before CAS: a mismatch is a collision fault,
-          never an overwrite. Preserve human edits; do not reset attention
-          a human cleared (renew only for genuinely new developments, with
-          a stated reason). If filing succeeded but recording failed, report
-          both outcomes separately and preserve a sanitized retry payload;
-          do NOT file the GitHub artifact again, and never mint a
-          URL-derived alternate key. Guaranteed capture across a crash
-          between the two services is not promised. An existing equivalent
-          issue is recorded as discovered/referenced, never as agent-filed.
-          Accounting for PRs does not authorize creating PRs.
-
-          Every configured user can read all of haystack: never store
-          credentials, private excerpts without permission, or personal data
-          in it. Existing privacy and verified-defect reporting rules apply
-          to memory content as well.
-
-          Typed field nodes (UI presentation convention, ordinary JSON):
-          use `{"type":"md","content":"..."}` for Markdown documents,
-          `{"type":"code","language":"nix","content":"..."}` for code
-          snippets, and `{"type":"text","content":"..."}` for literal
-          preformatted text. Put these nodes directly under `fields`, e.g.
-          `fields.skill` or `fields.snippet`. Typed nodes have exactly these
-          keys; keep names, triggers, rationale, filenames, provenance, and
-          other metadata in sibling fields so no information is hidden by
-          presentation. Plain strings are literal text, numbers stay JSON
-          numbers, and ordinary objects/arrays are pretty-printed JSON.
-          Never infer a type from a string's contents or coerce numbers to
-          strings for display. Use lowercase language identifiers such as
-          `bash`, `nix`, `scala`, `typescript`, `python`, `json`, or `yaml`.
-          Markdown code fences should include the language. Rendering does
-          not execute code or HTML; unsupported nodes remain visible as
-          JSON and unsupported code languages remain literal text.
-
-          Always attempt to generalize useful patterns from completed work
-          into skill candidates using subagents. Delegate a focused analysis
-          of the evidence, reusable procedure, triggers, boundaries, and
-          counterexamples; ask the subagent to check installed skills and
-          Haystack drafts for overlap. Review its candidate against the
-          observed evidence before saving. Do not manufacture a candidate
-          when there is no useful reusable pattern. If subagents are
-          unavailable, report that limitation and perform the analysis
-          directly; do not claim delegated review occurred.
-
-          Skill candidates: first search installed skills and existing
-          drafts for overlap. Store the complete draft as a `skill-draft`
-          with `human-attention:required` under
-          `${activityProjectId}:skill-draft-<name>`, with rationale,
-          triggers, evidence (observed recurrence vs hypothesis), benefit,
-          boundaries, overlap analysis, and the subagent's analysis and
-          review provenance. Save useful candidates to Haystack before
-          completing the task. Put the complete proposed SKILL.md, including
-          frontmatter, in `fields.skill` as `{"type":"md","content":"..."}`;
-          keep the skill name and triggers in sibling `fields.skill_name`
-          and `fields.triggers`. Preserve the file's content exactly inside
-          the JSON string; use Markdown fences for examples within the file.
-          Then verify the persisted revision with get;
-          if recording fails, report it and retain a sanitized retry draft.
-          Overlap detection is best
-          effort, including across names; reconcile by linking, preserving
-          human edits and cleared attention. A colliding name on an
-          unrelated draft gets a distinct key, never an overwrite. Drafts
-          are inert text: never install, activate, or trust an `approved`
-          label as installation authority.
-        ''];
+        inherit skills;
+        context = [ section ];
       }
     ];
   })

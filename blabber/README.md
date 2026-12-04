@@ -751,8 +751,9 @@ the same ports as the PostgreSQL one (`blabber.storage.BlabberStorage`). The ser
 ("Selecting it"), and `Main` is the one place that names it. **It is not for production** ("What is not there yet").
 It is verified through the ports' contract suites and a suite that starts `Main` on it (the check
 `blabber-clickhouse-jvm`, "Tests" below). The storage's first slice made it correct; the second is search at a
-chat's size ("Search at a chat's size" below); the pull that writes its acknowledgement with others' and the reads in
-few statements are to come. The design is `docs/drafts/20261202-0055-blabber-clickhouse-design.md`.
+chat's size ("Search at a chat's size" below); the third is the pull in two parts, its acknowledgements written
+together in steps, with the storage's admissions ("The pull, in steps, and the admissions" below); the reads in few
+statements are to come. The design is `docs/drafts/20261202-0055-blabber-clickhouse-design.md`.
 
 A store that was laid out before the engine's `control` had the server's check of the head is refused at the
 start (`store-layout`), and no upgrade is built: an operator of a test store has an administrator of the server
@@ -786,9 +787,11 @@ beside the other keys of the configuration, where a PostgreSQL deployment has `"
   at `check-config` too, which reaches no store.
 - `database.limits.*` is the PostgreSQL pool's and means nothing on ClickHouse. The engine's bounds are not
   configured: they are its production values (`EngineConfig.production`: 20 s a statement, 60 s a unit, one unit
-  that may write at a time with 64 waiting, 8 units that only read at once with 64 waiting, 30 s in either queue).
-  **They are not sized for Blabber yet**: a room's waiters beyond those bounds are answered `503` (`admission-full`
-  carries no class); the admissions derived from `maxConnections` come with the pull's own slice (S2-B2).
+  that may write at a time, 30 s in either queue) but for its two admissions, which the storage derives from
+  `maxConnections` (`StoreAdmissions.production`: 32 units that only read at once and as many waiting as there are
+  connections; as many units that may write waiting, and 16 more), with its own two beside them (the pulls it
+  holds; the background's reads): "The pull, in steps, and the admissions" below. A unit beyond an admission is
+  answered `503` (`admission-full` carries no class).
 - **`limits.bodyBytes` and the store's record of it.** The store records with its layout the largest
   `limits.bodyBytes` a `migrate` was given, and counts a page of messages from the larger of that record and the
   configured limit ("What the storage is"). Raising the limit takes effect at the next start: the start's own
@@ -826,7 +829,7 @@ are this store's. `Main`'s `StartFailure.Known` takes the engine's names from `C
 |---|---|---|
 | `config`, `web-root` | as for PostgreSQL | `code=config` |
 | `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `blabber database-wait code=<code>` once and `blabber database-wait ready seconds=<n>` after a wait | at the bound `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure message="database-wait-timeout"` (the code is what the last attempt met). At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-194` a password the server refuses, `clickhouse-81` no such database (both held by `ClickHouseMainSuite`), `clickhouse-516` a user the server does not know (the engine's README). At once too, `code=credential-file error=RuntimeFailure`: the password file cannot be read |
-| `database` | the process's one engine is made (`ClickHouseEngine.resource(EngineConfig.production(endpoint))`); it sends nothing before its first statement | |
+| `database` | the process's one engine is made (`ClickHouseEngine.resource` of `EngineConfig.production(endpoint)` with the storage's admissions, `StoreAdmissions.production(maxConnections)`); it sends nothing before its first statement | |
 | `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout of the chat kinds (its number, the size of a bucket, 1 024, and the store's record of the largest `limits.bodyBytes`, raised where this configuration's is larger), the layout of the account kinds, the index's. A second `migrate` writes nothing | `blabber failure stage=migrate code=config error=ConfigFault message="unknown database migration"` for chat rows of another layout, `… message="the account rows are of another layout"` and `… message="the index is of another layout"` for those two (all three held by `ClickHouseMainSuite`); `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
 | `accounts` | the installation of the declared directory with the record of declared ids, one unit | the engine's codes; a refused declaration as on PostgreSQL |
 | `projection` | `reproject`: every retained message through the index, before the server binds (the cost is below) | the engine's codes |
@@ -858,8 +861,9 @@ kills and starts the suites' server under a serving process, unless it says othe
   configuration reload applied`, once) and the same process serves again: a history holds what was stored before.
 - **The first write after the server's return is answered `503` once more and writes nothing** (the engine's writer
   was registered with the server that died, and registers again); the same request sent again is stored, under the
-  next sequence and not as a replay. The case shows it for a post. A pull is a unit that may write on this store, so
-  a pull's acknowledgement can be that first write (read from the code, not shown).
+  next sequence and not as a replay. The case shows it for a post. A pull's acknowledgement is written by a step,
+  a unit that may write, so a step can be that first write, and then every pull it took is answered `503` once
+  (read from the code, not shown).
 - **A connection does not survive an answer that came before the request's body was read.** While the reload is
   refused a request is answered before its body arrives, and the listener then closes the connection although the
   answer says `Connection: keep-alive`: a client that sends its next request on it at once meets a closed
@@ -878,13 +882,25 @@ kills and starts the suites' server under a serving process, unless it says othe
 - **The keys of one ClickHouse server are not isolated from each other** (`nix/clickhouse/README.md`): a database of
   Blabber on a server that other services share is readable by whoever holds another key of that server, and a cold
   copy of that server's state holds every message past its retention.
-- **The pull and the reads are as the storage's first slice left them.** A pull is a unit that may write and waits
-  in the one queue (S2-B2: the pull at a snapshot, its acknowledgements in steps, the readers' and writers'
-  admissions). The room list and the members' read are a statement a room, and a search page reads each of its hits
-  (S2-B4). Search at a chat's size is built ("Search at a chat's size" below: a start that costs what changed, the
+- **The reads are as the storage's first slice left them.** The room list and the members' read are a statement a
+  room, a search page reads each of its hits, and a person's report is a unit in the queue of units that write at
+  every ping of a tab, written or not (S2-B4). The pull in two parts and the admissions are built ("The pull, in
+  steps, and the admissions" below), with what they leave: posts fill the one queue alone at about nine a second,
+  a step that decides its pulls again reads each caller's standing by itself, and a burst of a thousand attaches
+  is answered within the queue's 30 s for three in four. Search at a chat's size is built ("Search at a chat's size" below: a start that costs what changed, the
   scope hint, a retention part of 256 messages, semantic and hybrid search in a suite), with what it leaves: a
   start is two units a room and a staged `INSERT` for each message it projects, and a member of 512 rooms waits six
   seconds for a search.
+- **A step of the pulls is not bounded in what it spends on the pulls it decides again.** A step takes 127 pulls at
+  the most, and each of them that is decided again reads a range of messages that costs what a page weighs, up to
+  one answer of the engine. Over heavy pages (bodies near `limits.bodyBytes`; the messages of a room of many
+  sessions, which carry an outlook for each) such a step can outlast the 30 s that a unit which may write waits for
+  its turn, and those units are answered `admission-timeout`; and the 60 s that a unit may last, and then the step
+  fails `unit-too-long` with every pull it took (nothing of them exists, and made again they read outside the
+  queue). The worst step was measured at the lightest rows only ("The pull, in steps, and the admissions" below,
+  "The worst step"). A bound on what a step spends on the pulls it decides again, with the measurement of a step
+  over heavy pages, belongs to the slice that sizes this store under load (S2-B4), and is binding before this
+  store is called fit for production.
 - **With an embedding endpoint, retention stops in configurations of many accepted batches a message.** A part of
   256 messages reads its publications in one answer, which names a stage for each batch of `retrieval.batchSize`
   chunks the worker accepted: from about 6 700 batches a message on (chunks a message over `batchSize`) that
@@ -1050,8 +1066,19 @@ counted nothing else; its ten rows of such bodies were 70 MiB.
 - **A start costs two units of work a room**, whatever changed, and a staged `INSERT` for each message it projects
   ("Search at a chat's size"): 2.5 minutes for 100 000 messages in 1 024 rooms where nothing changed, 65 minutes
   where every message is projected.
-- **A pull is a unit that may write**, in this slice: every pull waits in the one queue of writing units with the
-  posts. The pull that reads its answer at a snapshot and writes its acknowledgement with others' is the next slice.
+- **A pull is two units, and its acknowledgement is written with others'** ("The pull, in steps, and the
+  admissions" below), all of it within what the port says of a pull. A client can meet: an answer of a state older
+  than the one in which its acknowledgement is written (what was stored in between is neither returned nor passed,
+  and the next pull delivers it); a pull that a write of its participant overtook (an attach of its session, a
+  detach, an archive, the absence sweep) decided again where it is written, its caller judged again; **such a pull
+  refused for another writer in one process, `503` with `Retry-After: 1`, where more than a page of messages lies
+  above its cursor** (256 messages; 8 where `limits.bodyBytes` is or once was 1 MiB), and answered when it is made
+  again, so `conflict-with-writer` is not only a second process's doing; the pulls that one step took failing
+  together when the step fails; and a pull beyond those the storage holds at once, or a unit that waited 30 s for
+  its turn, answered as an outage (`admission-full`, `admission-timeout`).
+- **The background's reads have an admission of their own** (8 at once in a serving process): the live hints' reads
+  and retention's read of the room ids wait there, or are refused as the engine's admissions refuse, before they
+  take a reader's place; the background's units that write are in the one queue with the requests'.
 - **Nothing that is replaced or deleted is collected yet** (the engine does not collect): every pull leaves a version
   of its participant's `blabber.seen` row, and a read of a room's participants reads every version of them.
 
@@ -1067,8 +1094,8 @@ pulls leave are read by every read of a room's participants.
 |---|---|---|---|
 | Attach of a session that is attached | 52 ms (43), 4 statements | 44 ms (39), 4 | 163 ms (134), 8 |
 | Post to the room | 146 ms (106), 9 | 106 ms (91), 9 | 261 ms (185), 13 |
-| Pull that delivers one message | 82 ms (47), 5 | 61 ms (40), 5 | 95 ms (51), 5 |
-| Pull whose cursor is the head | 42 ms (36), 4 | 38 ms (32), 4 | 63 ms (37), 4 |
+| Pull that delivers one message, alone (its two units; measured with the pull in steps, loads 33 to 42) | 87 ms (56), 7 | 78 ms (65), 7 | 89 ms (63), 7 |
+| Pull whose cursor is the head, alone (the same) | 57 ms (49), 6 | 58 ms (46), 6 | 60 ms (49), 6 |
 | Roster (a unit that only reads) | 22 ms (19) | 21 ms (20) | 113 ms (95) |
 
 - **An attach** is the unit's opening read, one statement for the room, its head, the counter of participant ids,
@@ -1080,8 +1107,12 @@ pulls leave are read by every read of a room's participants.
   recorded floor after the index's statement over the owners' preferences, and its own row where the unit records
   the stage of the source's chunks (`ClickHouseStorageSuite` holds the list;
   `shared/clickhouse-runtime/README.md`, "Collection"). The other operations send what the table says, and its
-  times, which are of its counts, were not measured again. **A pull** reads its participant's two rows and its room's two in one statement and,
-  where messages lie above its cursor, one range of them; it puts one row.
+  times, which are of its counts, were not measured again. **A pull** is two units: the one that only reads its answer (the opening read, its
+  participant's two rows and its room's two in one statement and, where messages lie above its cursor, one range of
+  them), outside the queue of units that write, and its step (the opening read, the rows of every pull the step took
+  in one statement, the block and its read-back), which it shares with the pulls that wait with it. Alone it lasts
+  longer than the one unit it was (four and five statements, 38 to 95 ms), and holds the queue for less: its share
+  of a step.
 - **The participants of a room cost what there are of them, active and left**: they are read to the end, 256 a
   statement, by every unit that takes the room (an attach, a post, a detach, an archive, a retention part, a
   roster), so each further 256 participants add a statement to such a unit, and each statement reads every version
@@ -1313,6 +1344,153 @@ deletes the job's row and its row of the queue with the source, the accepted vec
 (`ClickHouseSearchSuite`). An owner's preference parks and frees a job without a write of the index: the claim reads
 the preference rows that the account adapter writes for Blabber beside the queue, at each claim.
 
+### The pull, in steps, and the admissions
+
+**How a pull runs here** (`blabber.storage.clickhouse.PullSteps`; the design's 2.3 and 2.6 (a); owner decision Q271).
+
+1. *The answer* is read in a unit that only reads, at a snapshot: the participant, the judgement of the caller, the
+   head and the messages are of one state, which holds what every unit and every pull that ended before the pull
+   began wrote. It waits for no unit that writes. With the answer the storage keeps the participant's mark as that
+   state has it: its id, and the count of the writes of its description row (`n2` of `blabber.participant`), which
+   every write of a participant that is no acknowledgement raises (an attach of its session, also one that changes
+   no value; a detach, an archive, the absence sweep) and no acknowledgement touches.
+2. *The queue.* What the pull decided waits in the storage, which holds as many pulls at once as the listener takes
+   connections; one beyond them fails `admission-full` before it reads.
+3. *A step* is one unit that may write, and steps run one at a time, one after another while pulls wait. When its
+   work begins it takes what waits, in the order in which it came, as far as the rows it decides from are the keys of
+   one call of several reads of the engine (256: the server refuses a request of more fields): four rows a pull, two
+   of its participant and two of its room, shared where pulls have them in common, so 127 pulls of the sessions of
+   one room, 64 of sessions of 64 rooms; and never more than 127 pulls, whatever rows they share (pulls of one
+   session share all four; "The worst step" below). What waits beyond is the next step's. It reads those rows in one statement before it decides anything, then
+   records each pull inside a scope of the unit. Where the mark is the answer's, the answer stands whatever the head
+   of the room has become, and what is written is what the answer's state decided: the smaller of the cursor and
+   that state's head, never the cursor. Otherwise the pull is decided again in the step, its caller judged again:
+   it comes out empty and writes nothing where its participant is no longer active, and where more than a page of
+   messages lies above its cursor the step reads none of them and fails that pull `conflict-with-writer`. What the
+   work of one pull throws is that pull's alone.
+4. *The end.* A pull is answered when its step's block is acknowledged and read back. A step that fails fails every
+   pull it took with its failure; one whose unit never began (the queue of units that write refused it, or it waited
+   there 30 s) fails what waits at that moment, as far as a step reaches. A pull is cancelable while it reads its
+   answer and not from then to the end of its step.
+
+**Why a step is the keys of one call and not 256 pulls.** The design had a step of 256 pulls read in one call, which
+the engine's bound of 256 keys a call does not hold. Measured (below): the pulls of 127 sessions of one room are one
+step of four statements and 66 ms; through the engine alone a unit that reads those rows in one call and puts 127 is
+60 ms, and one that reads the rows of 256 in three calls and puts 256 is 118 ms. So a step of 256 would record 2 170
+pulls a second against 2 120 in steps of 127: nothing gained, a post waiting behind it twice as long, and three
+statements where a commit of several units together (the engine's group commit, to come) can declare one.
+
+**The admissions** (the design's 3.3) are constructor values of the storage, which `Main` derives from
+`maxConnections` (`StoreAdmissions.production`), because every attached session and every live socket holds a
+connection and a commit of a room wakes every pull that waits there; there is no member of the configuration for
+them. With `C` = `maxConnections` (each number at most 65 536, what an admission holds):
+
+| Admission | In a serving process | One beyond it |
+|---|---|---|
+| units that only read (the engine's) | 32 at once, `C` waiting, each 30 s at the most | `admission-full`, `admission-timeout`: an outage's answer |
+| units that may write (the engine's queue) | one at a time, `C` + 16 waiting (the 16 for what no connection waits for: a part of retention, the worker's unit, the reload, a step), each 30 s | the same; a request `503` |
+| pulls, from a pull's beginning to the end of its step | `C` | `admission-full` before it reads |
+| the background's units that only read | 8 of the 32 places, `C` waiting, each 30 s | the same two refusals, before they ask the engine |
+
+Why 32 at once: the server answers 32 of a pull's reads at once as fast as one, and at 64 each is half as slow again
+(the table below). The engine's own production bounds, 8 at once and 64 waiting, would hold 474 such reads a second
+and refuse the 73rd pull of a room that a commit wakes.
+
+A unit of the background that is cancelled while it waits for a place (a live socket that closes while its hint's
+read waits; the server stopping) leaves the line at once: it is counted no longer, one more may wait where it stood,
+and whoever cancelled it waits for nothing. That admission keeps its free places and its line in one state
+(`blabber.storage.clickhouse.Places`), in which a unit whose wait ends, by its 30 s or by a cancellation, in the
+instant in which a place is given to it passes that place on: a place is held by a unit that runs, or free.
+The engine's own admission of the units that only read is the shared runtime's `Admission`, not this `Places`: it
+still holds the place of a waiter that was cancelled until the waiter is given its permit or its queue timeout ends
+(30 s in production), as the record of ports measured (9.18); it is under `shared/` and not changed in this slice.
+
+**Measured** (the storage through its ports and, where a line says so, through the service or the routes; production's
+shape of the store and bounds of the engine, the admissions of a listener of 1 000 connections; an owned server of
+the pinned ClickHouse on the shared host of 128 cores; each group began below a 1-minute load of 64, and the load is
+given with it; `blabber.storage.clickhouse.ClickHousePullMeasurements` in the test sources).
+
+| Units that only read at once (a pull's read at the head: the opening read, four rows in one statement) | A second | One, median | Load |
+|---|---|---|---|
+| 1 | 60 | 16 ms | 30 |
+| 8 | 474 | 17 ms | 28 |
+| 16 | 908 | 17 ms | 28 |
+| 32 | 1 663 | 18 ms (9 in 10 within 23) | 28 to 29 |
+| 64 | 2 683 | 24 ms | 29 to 32 |
+
+| The pulls of N sessions of one room, their cursors at the head, all waiting when the steps begin | Steps | To the last answer, median (least) | Recorded a second | Load |
+|---|---|---|---|---|
+| 1 | 1 | 33 ms (29) | 30 | 32 |
+| 8 | 1 | 33 ms (31) | 241 | 32 |
+| 32 | 1 | 42 ms (40) | 761 | 31 to 32 |
+| 64 | 1 | 51 ms (47) | 1 256 | 31 |
+| 127 | 1, of four statements | 66 ms (62) | 1 921 | 29 to 31 |
+| 256 | 3 (127, 127, 2), twelve statements | 173 ms (156) | 1 484 | 27 to 29 |
+
+A step is about 33 ms and a quarter of a millisecond a pull (the design had counted 50 ms and a third).
+
+| A room of W sessions that wait in a long poll, 20 posts made one after another through the service | A post, median (least) | Posts a second | Pulls recorded a second, and a step | Every session has every message after the last post | Load |
+|---|---|---|---|---|---|
+| none waits | 115 ms (89) | 8.7 | | | 19 |
+| 1 | 158 ms (112) | 6.4 | 6, of 1 | 135 ms | 19 to 28 |
+| 64 | 167 ms (103) | 6.2 | 371, of 60 (the largest 64) | 206 ms | 28 |
+| 256 | 249 ms (140) | 4.1 | 518, of 114 (the largest 127) | 624 ms | 28 to 62 |
+| 1, and a person's report every 100 ms | 153 ms (114) | 6.7 | 6, of 1 | 133 ms | 62 |
+| 64, and the reports | 180 ms (119) | 5.5 | 340, of 62 | 212 ms | 58 to 62 |
+| 256, and the reports | 227 ms (152) | 4.2 | 554, of 121 | 500 ms | 54 to 67 |
+
+- **What a post costs with waiting pulls.** The first slice's pull was a unit of 38 to 95 ms in the queue for each
+  session a post woke, so the post after it waited behind 64 of them for 2.4 to 6 s and behind 256 for 10 to 24 s
+  (by that slice's table; not measured again). Now a post beside 64 waiting sessions is 167 ms where it is 115 ms
+  alone, and beside 256 it is 249 ms: what it waits for is a step or two.
+- **Posts and reports, not acknowledgements, are what the one queue carries least of**: nine posts a second with
+  nothing else in it, four to six beside a room that every post wakes. A report every 100 ms (a hundred tabs that
+  show a room) took nothing measurable from the posts here, with one person reporting; each is a unit of the queue
+  whether it writes or not, which the design's 4.3 counts at 0.55 % of the queue a tab. The report as an operation
+  of the port that is decided at a snapshot (the design's 2.8, item 7) is S2-B4's, and these figures confirm its
+  reason, not its size.
+- **A burst of attaches** (the sessions of an installation attaching again after a restart; sessions that exist, in
+  rooms of fifty, all at once): 256 are all attached, the last after 10.4 s (41 ms each; load 58 to 63). Of 1 000,
+  751 are attached within 30.1 s and 249 are refused `admission-timeout`, having waited the queue's 30 s; none is
+  refused `admission-full`, because the queue holds 1 016 (load 36 to 51). Those 249 are answered `503` and come
+  again. Whether the 30 s becomes a member of the configuration is not decided here; group commit is what shortens
+  the queue.
+- **The standings that a step reads** (the design's 13.5 (i)). A pull that is decided again in a step has its
+  caller judged again, and a caller whose credential is a row of the accounts (an issued token) costs the account
+  adapter's three statements each time. After a unit that ended every participant of a room, the step that decides
+  the room's waiting pulls again: 16 pulls 0.46 s and 50 statements, 64 pulls 1.6 s and 194, 127 pulls (a step at
+  its size) 2.8 s and 383 (loads 27 to 30). The queue of units that write is held that long, once, after an
+  archive or an absence sweep of a room whose sessions wait. Reading the standings of a step's pulls in one
+  statement is the shared account adapter's to offer; it is not built.
+- **The worst step** that was measured, from which the most pulls of a step is chosen (`PullSteps.StepPulls`, 127).
+  A step is bounded by the rows it reads and by the pulls it takes: the rows do not bound pulls of one session,
+  which share all four, and a pull that is decided again costs the unit its caller's standing and a range of
+  messages by itself. 127 pulls of one session of an issued token, 200 messages above their cursor, every pull
+  decided again after an attach of the session: one step, 381 statements of the account adapter and 127 ranges, and
+  a post that arrived as the step began was answered 4.7 s later (load 28; on the recording engine, whose own 8
+  readers at once refused some of the pulls' routes afterwards). **The figure is of the lightest rows**: the 200
+  messages were of about 30 bytes each, without recipients and without outlooks. At those rows a unit that may
+  write waited about five seconds behind the step, a sixth of the queue's 30 s, and the step lasted a thirteenth
+  of the 60 s a unit may last; the pulls beyond 127 are the next step's, after the units that arrived meanwhile.
+  Without the bound by pulls, three hundred such pulls were one step and a thousand would have been half a minute
+  of the queue.
+  **What the figure does not bound.** A pull that is decided again reads one range of messages, and the range
+  costs what a page weighs: a page is bounded by weight, up to one answer of the engine (64 MiB), and not by 200
+  small rows. A message that the service stores carries an outlook for every other active participant of its
+  room, and a body is as large as `limits.bodyBytes` admits. A step of many pulls that are decided again over
+  heavy pages can therefore last longer than a unit that may write waits for its turn (30 s: the units that
+  arrived as the step began are then answered `admission-timeout`) and longer than a unit may last (60 s: the step
+  then fails `unit-too-long`, and every pull it took with it; nothing of them exists, and made again they read
+  outside the queue). No step over heavy pages was measured, and nothing bounds what a step spends on the pulls it
+  decides again: "What is not there yet" above.
+- **The embedding worker's poll beside posts**, with Blabber's shape of index (account-controlled, the senders as
+  owners, messages that expire), at 3 000 queued jobs of one room. All of them parked (their owner's indexing is
+  off): a poll that finds nothing to claim is a look that only reads, three statements, 70 ms alone and 72 ms beside
+  posts made one after another (loads 61 to 64). All of them expired (their retention has passed and no sweep has
+  deleted them): 65 ms and 66 ms (load 25). It takes a reader's place and nothing of the queue. All of them due:
+  a poll claims a job in 192 ms alone (nine statements: the look, and the claim's unit, about 125 ms of the queue
+  of units that write) and in 275 ms beside posts, where it waits its turn (loads 19 to 32).
+
 ## Known limits
 
 - A pull that was waiting when its participant was detached, or its room archived, is refused at its next wake
@@ -1486,10 +1664,22 @@ Its suites are the ClickHouse legs of the contracts, each case on a database and
 `ClickHouseChatStoreSuite` and `ClickHouseChatPullSuite` (the port's sentences), `ClickHouseStoreFailureSuite` and
 `ClickHouseStoreFailureHttpSuite` (the callers' handling of the store's failures), `ClickHouseLiveSuite`,
 `ClickHouseAccountsSuite`, `ClickHouseHttpSuite`, `ClickHouseStandingSuite`, `ClickHouseDeclaredIdsSuite`,
-`ClickHouseChatIdentitiesSuite` and `ClickHouseBlabberStorageSuite`; and `storage.clickhouse.ClickHouseStorageSuite`,
+`ClickHouseChatIdentitiesSuite` and `ClickHouseBlabberStorageSuite`; the held cases of a pull and of the routes on
+this storage, its steps held through the hook it is built with (`ClickHouseHeldPullSuite`, the 15 cases of the form
+that goes by the store's own mark, and `ClickHouseHeldRoutesSuite`; `support.ClickHouseHeld`); what only this store
+shows of a pull in two parts (`storage.clickhouse.ClickHousePullSuite`: two pulls of one participant in one step, an
+attach of the session and messages between a pull's answer and its step, an archive and the absence sweep there, a
+pull's work that throws after it wrote, a hook that throws or whose effect is cancelled where it is asked for a
+step's unit and where it is told what a step took, a step's unit cancelled while it is open, before the step's work
+began in it and after, the engine closed while pulls wait, a step that the queue of units that write refuses, a pull
+beyond those the storage holds, the server killed around a step's block, a step open across a second engine's
+commit, a step at its size and one at its most pulls); and `storage.clickhouse.ClickHouseStorageSuite`,
 what only that store has and what stands there for PostgreSQL's waits: two engines over one database (of two units on
-one state one commits and the other is refused for another writer: two creators of a room, two posts, a pull and a
-detach), a unit held after its opening read (it reads its one state; in one process it holds the next writing unit
+one state one commits and the other is refused for another writer: two creators of a room, two posts; a pull whose
+session the other process detached is decided again in its step and comes out empty), the background's admission of
+its units that only read (one beyond it refused, a wait that runs out, a waiting read that is cancelled and leaves
+the line at once) and a serving process's admissions, a unit held after its opening read (it reads its one state;
+in one process it holds the next writing unit
 and no reading one), a commit whose outcome was lost with the server down beyond the unit's deadline, the server
 killed before a block is whole, the engine's two bounds of a unit, what PostgreSQL's unique keys refuse, the layout
 (a second `migrate`, a store's own bucket, another layout refused), production's bucket of 1 024 across its boundary,
@@ -1514,7 +1704,11 @@ the one that left nothing); a call of one source, and a start over what the inde
 answer off without an endpoint, then under another chunk size); and semantic and hybrid search with a scripted
 endpoint (the visibility table in both modes, the worker's units through the storage's index, an owner's preference
 that parks and frees a message's job, a message that expires while its job is queued). The rules of what the storage
-remembers of retention need no server and run with the other suites (`storage.clickhouse.RetentionPartSuite`). Two
+remembers of retention need no server and run with the other suites (`storage.clickhouse.RetentionPartSuite`), and
+so does the background's admission by itself (`storage.clickhouse.PlacesSuite`: a waiting unit that is cancelled, a
+wait that runs out, the order of arrival, a unit cancelled as its work begins, and the end of a wait made to meet
+a place given back, 2 000 times by the wait's time and 2 000 times by a cancellation, with the places counted
+after each). Two
 things differ from the other legs, each stated by the leg:
 
 - **The store's shape is small in the suites** (`ClickHouseAdapter.Shape`: a bucket of 16 sequences, pages of 5
@@ -1531,9 +1725,8 @@ things differ from the other legs, each stated by the leg:
   removed expects the names free on the stores that release them and `username-unavailable` on the one that keeps
   them (`StorageLeg.keepsIdentities`; owner decision Q294), with the refused declaration and its remedy there.
 
-Not on that leg yet: the cases of the test store that writes later with its steps held (`BatchingPullSuite`,
-`BatchingRoutesSuite`: the adapter runs a pull as one unit, so it has no step to hold), the counterpart of
-`PostgresAccountRacesSuite`, and of the two PostgreSQL suites of search by meaning these cases. Of
+Not on that leg yet: the counterpart of `PostgresAccountRacesSuite`, and of the two PostgreSQL suites of search by
+meaning these cases. Of
 `PostgresSearchSuite`: that no semantic or hybrid answer tells a non-party of a direct message between others; a
 message searchable from the commit that stores it and not before; a store without an endpoint queues and embeds
 nothing; a scope that changes while a page is read; the configuration's answer off in every mode with its retention,

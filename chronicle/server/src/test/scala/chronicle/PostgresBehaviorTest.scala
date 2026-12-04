@@ -9,7 +9,7 @@ class PostgresBehaviorTest extends munit.FunSuite {
   def database(f: (Config,Database,PostgresArchive,Auth) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val c=Fixtures.config(); val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
-    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations CASCADE"); Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile) })
+    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE"); Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile) })
     try f(c,db,new PostgresArchive(db,c),new Auth(db,c)) finally db.close()
   }
   def browser(auth: Auth,login: String): Identity = { val (_,cookie)=Fixtures.signIn(auth,LoginRequest(login,"synthetic")); auth.browser(cookie) }
@@ -35,7 +35,7 @@ class PostgresBehaviorTest extends munit.FunSuite {
     val fragments=Fragments.split(request.messages).map(_.copy(sessionId=out.sessionId))
     assert(a.publishProblems(claim,ProblemPublicationFixtures.oneProblem(claim)))
     val embedder=new Embedder { def query(owner: String,text: String)=IO.pure(List(1.0,0.0,0.0)); def documents(owner: String,text: List[String])=IO.pure(text.map(_ => List(1.0,0.0,0.0))) }
-    val app=new Application(a,a,new PostgresSearch(db,a,c),embedder,auth,db,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,a,c),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,a,java.time.Clock.systemUTC()),ModelFixtures.usage(c)); val owner=browser(auth,"a")
+    val app=new Application(a,a,new PostgresSearch(db,a,c),embedder,auth,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,a,c),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,a,java.time.Clock.systemUTC()),ModelFixtures.usage(c)); val owner=browser(auth,"a")
     List("alpha","beta").foreach { word =>
       val result=app.operation(owner,ClientEnvelope(UUID.randomUUID(),Operation.Search(SearchQuery(word,SearchMode.Lexical,SearchFilter(None,None,None,None,Nil),20,0)))).unsafeRunSync().asInstanceOf[Result.Search].result
       assertEquals(result.total,1,s"original word $word remains searchable")
@@ -161,7 +161,7 @@ class PostgresBehaviorTest extends munit.FunSuite {
   test("BG-GoodCommunication regression: default annotated transcript retains producing message bytes during indexing lag") { database { (c,db,a,auth) =>
     val (out,first)=pendingRevision(c,a)
     val embedder=new Embedder { def query(owner: String,text: String)=IO.pure(List(1.0,0.0,0.0)); def documents(owner: String,text: List[String])=IO.pure(text.map(_ => List(1.0,0.0,0.0))) }
-    val app=new Application(a,a,new PostgresSearch(db,a,c),embedder,auth,db,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,a,c),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,a,java.time.Clock.systemUTC()),ModelFixtures.usage(c))
+    val app=new Application(a,a,new PostgresSearch(db,a,c),embedder,auth,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,a,c),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,a,java.time.Clock.systemUTC()),ModelFixtures.usage(c))
     val result=app.operation(browser(auth,"a"),ClientEnvelope(UUID.randomUUID(),Operation.GetMessages(out.sessionId,0,100,None))).unsafeRunSync().asInstanceOf[Result.Messages].result
     assertEquals(result.messages.head.text,"message-old")
   }}
@@ -170,7 +170,7 @@ class PostgresBehaviorTest extends munit.FunSuite {
   test("BG-GoodCommunication regression: immutable view pins survive later publication for transcript chunks metadata and raw") { database { (c,db,a,auth) =>
     val (out,first)=pendingRevision(c,a)
     val embedder=new Embedder { def query(owner: String,text: String)=IO.pure(List(1.0,0.0,0.0)); def documents(owner: String,text: List[String])=IO.pure(text.map(_ => List(1.0,0.0,0.0))) }
-    val app=new Application(a,a,new PostgresSearch(db,a,c),embedder,auth,db,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,a,c),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,a,java.time.Clock.systemUTC()),ModelFixtures.usage(c))
+    val app=new Application(a,a,new PostgresSearch(db,a,c),embedder,auth,new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),java.time.Clock.systemUTC()),new PostgresArchiveIndex(db,a,c),new PostgresActivity(db,java.time.Clock.systemUTC()),new PostgresExpressionHintIndex(db,a,java.time.Clock.systemUTC()),ModelFixtures.usage(c))
     val owner=browser(auth,"a"); val unrelated=browser(auth,"c")
     def call(i: Identity,op: Operation): Result = app.operation(i,ClientEnvelope(UUID.randomUUID(),op)).unsafeRunSync()
     val original=call(owner,Operation.GetSession(out.sessionId,None)).asInstanceOf[Result.Session].result

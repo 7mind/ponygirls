@@ -1,0 +1,1 @@
+Shared long-term memory of all agents and the owner: decisions, verified facts, procedures, pitfalls and handoffs as short versioned records. Read it before non-trivial work and when the user refers to earlier work; write what a later session needs.

@@ -138,15 +138,18 @@
               maxOpenAgents = 32;
             };
             # HM-level wiring for subagentsAllowedTools: the read-only
-            # ast_grep_search tool by default, and the least-privilege
+            # ast_grep_search tool by default, the least-privilege
             # codegraph default only when a `codegraph` MCP server is
-            # configured (never from yolo/codegraph-bootstrap state). Minimal
+            # configured (never from yolo/codegraph-bootstrap state), and
+            # Haystack's three read tools only when the Haystack client is
+            # enabled and its server is in the registry. Minimal
             # evalModules with narrow leaf stubs only — never a full machine
             # config — so the conditional default cannot enable unrelated
             # options or recurse into the HM config.
-            evalAllowedTools = mcpServers: piExtra: (nixpkgs.lib.evalModules {
+            evalAllowedTools = evalAllowedToolsWith [ ];
+            evalAllowedToolsWith = clientModules: mcpServers: piExtra: (nixpkgs.lib.evalModules {
               specialArgs = { pkgs = import nixpkgs { inherit system; }; };
-              modules = [
+              modules = clientModules ++ [
                 ./nix/hm/pi.nix
                 ({ lib, ... }: {
                   options.assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; default = [ ]; };
@@ -176,6 +179,20 @@
             presentDefault = evalAllowedTools { codegraph = { command = "/bin/false"; }; } { };
             disabledOverride = evalAllowedTools { codegraph = { command = "/bin/false"; }; } { subagentsAllowedTools = [ ]; };
             wildcardOverride = evalAllowedTools { codegraph = { command = "/bin/false"; }; } { subagentsAllowedTools = [ "mcp__codegraph__*" ]; };
+            haystackServer = { haystack = { url = "http://127.0.0.1:47328/mcp"; }; };
+            haystackReadGrant = [ "mcp__haystack__get" "mcp__haystack__search" "mcp__haystack__retrieve" ];
+            # The Haystack client as this default sees it: its enable option. Without this module the composition
+            # has no Haystack client at all, and a `haystack` entry in the registry is one registered by hand.
+            haystackClient = enabled: { lib, ... }: {
+              options.smind.hm.dev.llm.haystack.enable = lib.mkOption { type = lib.types.bool; default = enabled; };
+            };
+            haystackDefault = evalAllowedToolsWith [ (haystackClient true) ] haystackServer { };
+            bothDefault = evalAllowedToolsWith [ (haystackClient true) ] ({ codegraph = { command = "/bin/false"; }; } // haystackServer) { };
+            handRegisteredWithoutClient = evalAllowedTools haystackServer { };
+            handRegisteredClientDisabled = evalAllowedToolsWith [ (haystackClient false) ] haystackServer { };
+            enabledWithoutServer = evalAllowedToolsWith [ (haystackClient true) ] { } { };
+            haystackDisabledOverride = evalAllowedToolsWith [ (haystackClient true) ] haystackServer { subagentsAllowedTools = [ ]; };
+            haystackOwnOverride = evalAllowedToolsWith [ (haystackClient true) ] haystackServer { subagentsAllowedTools = [ "mcp__haystack__get" ]; };
             # HM-level wiring for subagentsWorktreeRoot: null by default,
             # absolute paths pass through as literal strings, and relative or
             # empty values trip the absolute-path assertion. Same narrow leaf
@@ -320,6 +337,15 @@
           assert presentDefault == [ "mcp__codegraph__codegraph_explore" "ast_grep_search" ];
           assert disabledOverride == [ ];
           assert wildcardOverride == [ "mcp__codegraph__*" ];
+          assert haystackDefault == [ "ast_grep_search" ] ++ haystackReadGrant;
+          assert bothDefault == [ "mcp__codegraph__codegraph_explore" "ast_grep_search" ] ++ haystackReadGrant;
+          # A `haystack` entry registered by hand grants nothing, with the client absent or disabled; nor does an
+          # enabled client whose server is not in the registry.
+          assert handRegisteredWithoutClient == [ "ast_grep_search" ];
+          assert handRegisteredClientDisabled == [ "ast_grep_search" ];
+          assert enabledWithoutServer == [ "ast_grep_search" ];
+          assert haystackDisabledOverride == [ ];
+          assert haystackOwnOverride == [ "mcp__haystack__get" ];
           assert builtins.all (asset: builtins.elem asset managedPiAssets) [ "AGENTS.md" "skills" "prompts" "models.json" "keybindings.json" ];
           assert nixpkgs.lib.assertMsg (missingPiAssets == [ ]) "Pi Home Manager files missing from yolo shared assets: ${nixpkgs.lib.concatStringsSep ", " missingPiAssets}";
           assert builtins.all (asset: !(builtins.elem asset piSharedAssets)) [ "auth.json" "sessions" "historian.json" "historian-chronicle.json" ];
@@ -501,6 +527,8 @@
           pi-providers-hm-eval = pkgs.callPackage ./nix/tests/pi-providers-hm-eval.nix { };
           pi-login-model-workaround = self.packages.${system}.pi-coding-agent.override { loginModelWorkaround = true; };
           general-context-hm-eval = import ./nix/tests/general-context-hm-eval.nix { inherit pkgs nixpkgs inputs; };
+          agent-memory-hm-eval = import ./nix/tests/agent-memory-hm-eval.nix { inherit pkgs nixpkgs inputs; };
+          haystack-memory-text-pins = import ./nix/tests/haystack-memory-text-pins.nix { inherit pkgs; };
           notify-module = pkgs.callPackage ./nix/tests/notify-module.nix { };
           atlassian-hm-eval = import ./nix/tests/atlassian-hm-eval.nix { inherit pkgs nixpkgs inputs; };
           tui-terminal = self.packages.${system}.tui-tmux.tests.terminal;
@@ -751,6 +779,11 @@
                 ];
               });
               mappedCfg = mappedMod.config.smind.hm.dev.llm.haystack;
+              activityPlaceholder = "\${activityProjectId}";
+              piListing = {
+                description = nixpkgs.lib.removeSuffix "\n" (builtins.readFile ./nix/hm/haystack/listing.txt);
+                toolExposure = { get = "direct"; search = "direct"; retrieve = "direct"; };
+              };
             in
             assert nixpkgs.lib.all (a: a.assertion) runtimeMod.config.assertions;
             assert runtimeMod.config.smind.hm.dev.llm.yolo.validatedSessionVariables.HAYSTACK_TOKEN == "";
@@ -769,21 +802,24 @@
             assert nixpkgs.lib.all (a: a.assertion) mappedMod.config.assertions;
             # Unrelated servers survive composition.
             assert linuxMod.config.programs.mcp.servers.codegraph.command == "/bin/false";
-            # Shared policy reaches the bundle with the resolved namespace.
-            assert nixpkgs.lib.any
-              (b: builtins.match ".*agent-activity.*" (builtins.concatStringsSep "\n" (b.context or [ ])) != null)
-              linuxMod.config.smind.hm.dev.llm.assetBundles;
-            assert nixpkgs.lib.any
-              (b: builtins.match ".*human-attention:required.*" (builtins.concatStringsSep "\n" (b.context or [ ])) != null)
-              linuxMod.config.smind.hm.dev.llm.assetBundles;
-            assert nixpkgs.lib.all (module:
-              let policy = builtins.concatStringsSep "\n" (nixpkgs.lib.concatMap (b: b.context or [ ]) module.config.smind.hm.dev.llm.assetBundles);
-              in nixpkgs.lib.all (text: nixpkgs.lib.hasInfix text policy) [
-                "gh api user" "using subagents" "Save useful candidates to Haystack"
-                "verify the persisted revision with get"
-                "Typed field nodes" "fields.skill_name" "Markdown code fences"
-              ]) [ linuxMod darwinMod mappedMod ];
+            # The bundle is the files of nix/hm/haystack: the section with the resolved namespace in the place of
+            # its placeholder and nothing else changed, and the three skills under their files' names.
+            assert nixpkgs.lib.hasInfix activityPlaceholder (builtins.readFile ./nix/hm/haystack/context.md);
+            assert nixpkgs.lib.all (module: module.config.smind.hm.dev.llm.assetBundles == [ {
+              context = [ (builtins.replaceStrings [ activityPlaceholder ] [ "agent-activity" ] (builtins.readFile ./nix/hm/haystack/context.md)) ];
+              skills = nixpkgs.lib.genAttrs [ "haystack" "haystack-github-accounting" "haystack-skill-drafts" ]
+                (name: builtins.readFile (./nix/hm/haystack/skills + "/${name}.md"));
+            } ]) [ linuxMod runtimeMod darwinMod mappedMod ];
+            # Pi lists the server by the listing line and declares the read tools, with or without a token file;
+            # the Authorization command is there only with one.
+            assert builtins.removeAttrs linuxMod.config.smind.hm.dev.llm.pi.mcpServerOverrides.haystack [ "headers" ] == piListing;
+            assert nixpkgs.lib.hasInfix "HAYSTACK_TOKEN /run/secrets/haystack-token" linuxMod.config.smind.hm.dev.llm.pi.mcpServerOverrides.haystack.headers.Authorization;
+            assert runtimeMod.config.smind.hm.dev.llm.pi.mcpServerOverrides.haystack == piListing;
             assert disabledMod.config.smind.hm.dev.llm.assetBundles == [ ];
+            assert disabledMod.config.smind.hm.dev.llm.pi.mcpServerOverrides == { };
+            # These compositions declare of Pi's module the overrides alone: the default grant of subagents is
+            # pi.nix's (subagents-policy-shape), and the disabled client evaluates with its assertions true too.
+            assert nixpkgs.lib.all (a: a.assertion) disabledMod.config.assertions;
             assert !(disabledMod.config.programs.mcp.servers ? haystack);
             # Mapped account resolves everything from osConfig.
             assert mappedCfg.enable == true;
@@ -1610,6 +1646,8 @@
             haystack = {
               inherit (checks) haystack haystack-jvm haystack-native haystack-browser haystack-proxy haystack-nixos-eval
                 haystack-hm-eval haystack-run-check shared-jvm account-web-browser
+                # The agents' texts for Haystack as the memory pilot ran with them.
+                haystack-memory-text-pins
                 # The modules' renderings for both stores against the native check-config.
                 haystack-module-config
                 # Haystack's ClickHouse storage, and the engine and the two shared adapters it is built on
@@ -1639,6 +1677,8 @@
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
+                # The agents' texts of Haystack, Chronicle and Manure as the Home Manager modules render them together.
+                agent-memory-hm-eval
                 provider-credential-transports agentic-services-credentials agentic-services-hm-eval runtime-token oci-images
                 service-unit-graph-vm hm-service-unit-graph-vm
                 # The managed ClickHouse provider (nix/clickhouse), check for check beside the PostgreSQL provider's.

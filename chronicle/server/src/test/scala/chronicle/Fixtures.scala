@@ -46,6 +46,16 @@ object Fixtures {
     Sql.exec(c,s"INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity,expires_at) VALUES(?,?,?,?,$expires)",id,owner,digest,Wire.hash(syntheticPasswordHash))
     id
   }
+  /** A token planted by SQL in the shared account table (`ponygirls_account_tokens`), as a mint by `owner` leaves the
+    * token `info` describes, for the secret of `digest`: its id in the canonical text, its name, its typed scopes in
+    * their order with the job-operation right after them as the scope `OperateJobs`, its time of creation and whether
+    * it is revoked; `managed` for a token that configuration manages. */
+  def plantToken(c: java.sql.Connection,info: TokenInfo,owner: String,digest: String,operateJobs: Boolean=false,managed: Boolean=false): Unit = {
+    val scopes=(info.scopes.map(_.toString)++Option.when(operateJobs)(JobOperations.scope)).mkString("{",",","}")
+    Sql.exec(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,revoked,scopes,managed) VALUES(?,?,?,?,?::timestamptz,?,?::text[],?)",
+      info.id.toString,owner,digest,info.name,info.createdAt,info.revoked,scopes,managed)
+    ()
+  }
   def rebuild(db: Database,owner: String): OwnerReindexOutcome = {
     val service=new PostgresOwnerReindex(db); val plan=service.preview(owner)
     service(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true)

@@ -52,7 +52,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
       assertEquals(issued.status,Status.Ok,issued.body)
       (issued.json.hcursor.get[String]("secret").toOption.get,UUID.fromString(issued.json.hcursor.downField("token").get[String]("id").toOption.get))
     }
-    def operateJobs(id: UUID): Boolean = services.database.transaction(c => Sql.one(c,"SELECT operate_jobs FROM ch_tokens WHERE id=?",id)(_.getBoolean(1)).get)
+    def operateJobs(id: UUID): Boolean = services.database.transaction(c => Sql.one(c,"SELECT 'OperateJobs'=ANY(scopes) FROM ponygirls_account_tokens WHERE id=?",id.toString)(_.getBoolean(1)).get)
     def token(owner: String,scopes: String): String = {
       val issued=issue(owner,login(owner),scopes,List(allScopes)); assertEquals(issued.status,Status.Ok,issued.body)
       issued.json.hcursor.get[String]("secret").toOption.get
@@ -122,7 +122,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
     try {
       services.database.initialize()
       services.database.transaction { c =>
-        Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ch_tokens,ponygirls_account_sessions,ch_mutations,ch_collector_progress CASCADE")
+        Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations,ch_collector_progress CASCADE")
         Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
         Sql.exec(c,"UPDATE ch_users SET enabled=true")
       }
@@ -154,7 +154,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
       assertEquals(f.settings("a",cookie,header).status,Status.BadRequest)
       assertEquals(f.issue("a",cookie,"""["Read"]""",header).status,Status.BadRequest)
     }
-    assertEquals(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_tokens")(_.getInt(1)).get),1)
+    assertEquals(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ponygirls_account_tokens")(_.getInt(1)).get),1)
   }}
 
   test("R-f S1: a token with OperateJobs lists its owner's jobs, retries one and retries failed, under the request-id receipts") { withFixture { f =>
@@ -194,7 +194,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
 
   test("R-f S3: with every scope and OperateJobs exactly the four job operations are admitted; every other Operation variant is refused before dispatch") { withFixture { f =>
     val secret=f.token("a","""["Ingest","Read","Raw","OperateJobs"]""")
-    def tables: List[String] = List("ch_mutations","ch_groups","ch_invites","ch_tokens","ch_sources").map { table =>
+    def tables: List[String] = List("ch_mutations","ch_groups","ch_invites","ponygirls_account_tokens","ch_sources").map { table =>
       f.services.database.transaction(c => Sql.one(c,s"SELECT coalesce(md5(string_agg(x::text,',' ORDER BY x::text)),'') FROM $table x")(_.getString(1)).get)
     }
     val before=tables
@@ -242,6 +242,83 @@ class JobOperationsHttpTest extends munit.FunSuite {
     f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='a'"))
     operations(job).foreach(operation => assertEquals(f.operate(other,operation).status,Status.Unauthorized))
     assertEquals(f.job(job),("Failed",7L)); assertEquals(f.receipts,0)
+  }}
+
+  // Design amendment A4 of the credential store's move, on PostgreSQL. Nothing revokes a token for its owner's state
+  // (OwnerTokens.Gated), and the shared account library judges a token's owner by the directory of the process that
+  // checks, without the owner's fingerprint: a process whose declaration is older than the last start's, and still
+  // has the owner enabled, is not fenced by the library. Chronicle's gate fences it: the owner's projection row, which
+  // the installing start writes for every process and every check reads (Auth.bearer, Auth.currentToken).
+  test("after a start with another declaration disabled the owner, a process that still declares the owner enabled refuses the owner's token at its resolution, at every job operation and at a job mutation authenticated before that start, and nothing is revoked; after a start that declares the owner enabled again the same token operates") { withFixture { f =>
+    val job=f.failed("a","a1")
+    val (secret,id)=f.operator("a")
+    val authenticated=f.auth.bearer(secret)
+    def stored: Option[String] = f.services.database.transaction(c => Sql.one(c,"SELECT owner||' '||revoked||' '||array_to_string(scopes,',') FROM ponygirls_account_tokens WHERE id=?",id.toString)(_.getString(1)))
+    assertEquals(stored,Some("a false Read,OperateJobs"))
+    // Another process's start, whose declaration has `a` disabled. This process, the fixture's routes and its Auth,
+    // keeps the declaration it began with, in which `a` is enabled.
+    Fixtures.initialize(f.config.copy(users=f.config.users.map(user => if(user.id=="a") user.copy(enabled=false) else user)))
+    assert(f.config.users.exists(user => user.id=="a" && user.enabled))
+    assertEquals(intercept[DomainError](f.auth.bearer(secret)),DomainError("unauthorized","invalid agent credential"))
+    assertEquals(intercept[DomainError](f.auth.mutate(authenticated,ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job)))),DomainError("unauthorized","invalid agent credential"))
+    operations(job).foreach(operation => assertEquals(f.operate(secret,operation).status,Status.Unauthorized))
+    assertEquals((f.job(job),f.receipts,stored),(("Failed",7L),0,Some("a false Read,OperateJobs")))
+    // A start that declares the owner enabled again: the token is as it was.
+    Fixtures.initialize(f.config)
+    val retry=ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job))
+    assertEquals(f.result(f.post(secret,retry)),Result.Mutation(MutationReceipt(retry.requestId,"RetryJob",Some(job))))
+    assertEquals((f.job(job),f.actor(retry.requestId)),(("Queued",8L),Some(id)))
+  }}
+
+  // A token's job mutation is judged again inside its unit, after the owner's mutation mutex, by the token's row as it
+  // is then: the right it acts by is read there, not taken from the resolution that came before (Auth.currentToken).
+  // Configuration alone gives and clears a configured token's right (StaticTokenTest), by a start.
+  test("a job mutation authenticated before a start cleared its configured token's job-operation right is refused, unauthorized, and changes nothing; with the right given again by a start the same identity operates") { withFixture { f =>
+    val job=f.failed("a","a1")
+    val file=java.nio.file.Files.createTempFile("chronicle-job-operations-",".secret")
+    java.nio.file.Files.setPosixFilePermissions(file,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+    val secret=Wire.secret(); java.nio.file.Files.writeString(file,secret)
+    val operator=StaticTokenConfig(UUID.randomUUID(),"a","configured operator",List(Scope.Read),file.toString,true)
+    try {
+      Fixtures.initialize(f.config.copy(staticTokens=List(operator)))
+      val authenticated=f.auth.bearer(secret)
+      authenticated.requireJobOperator()
+      Fixtures.initialize(f.config.copy(staticTokens=List(operator.copy(operateJobs=false))))
+      assertEquals(intercept[DomainError](f.auth.mutate(authenticated,ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job)))),DomainError("unauthorized","invalid agent credential"))
+      assertEquals((f.job(job),f.receipts),(("Failed",7L),0))
+      Fixtures.initialize(f.config.copy(staticTokens=List(operator)))
+      val retry=ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job))
+      assertEquals(f.auth.mutate(authenticated,retry),Result.Mutation(MutationReceipt(retry.requestId,"RetryJob",Some(job))))
+      assertEquals((f.job(job),f.actor(retry.requestId)),(("Queued",8L),Some(operator.id)))
+    } finally Fixtures.initialize(f.config)
+  }}
+
+  // The token a job mutation acts by is held until the mutation's unit ends (the shared account library's `pin`: the
+  // token's row, shared; before the tokens moved, `FOR SHARE` on the row of ch_tokens): nothing revokes, rewrites or
+  // removes it meanwhile, whoever tries. The mutation is held behind a lock on the jobs' table, which it reaches after
+  // it has judged its token; a barrier in PostgreSQL, no timing.
+  test("a job mutation holds its token's row until it ends: while the mutation waits behind a lock on the jobs' table the row cannot be taken for writing, and once the mutation has ended it can") { withFixture { f =>
+    val job=f.failed("a","a1")
+    val (secret,id)=f.operator("a")
+    val authenticated=f.auth.bearer(secret)
+    def taken(): Option[String] = f.services.database.transaction { c =>
+      try { Sql.rows(c,"SELECT 1 FROM ponygirls_account_tokens WHERE id=? FOR UPDATE NOWAIT",id.toString)(_ => ()); None } catch { case failure: java.sql.SQLException => Some(failure.getSQLState) }
+    }
+    assertEquals(taken(),None,"nothing holds the row before the mutation")
+    val holder=java.sql.DriverManager.getConnection(f.config.jdbcUrl,f.config.databaseUser,Config.credential(f.config.databasePasswordFile))
+    try {
+      holder.setAutoCommit(false)
+      Sql.exec(holder,"LOCK TABLE ch_jobs IN ACCESS EXCLUSIVE MODE")
+      val pid=Sql.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
+      val retry=ClientEnvelope(UUID.randomUUID(),Operation.RetryJob(job))
+      val mutation=scala.concurrent.Future(f.auth.operateJob(authenticated,retry))(scala.concurrent.ExecutionContext.global)
+      McpTestFixtures.await(IO.blocking(f.services.database.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",pid)(_.getInt(1)).get)))(_>=1).unsafeRunSync()
+      assertEquals(taken(),Some("55P03"),"the token's row is held by the mutation that waits")
+      holder.commit()
+      val receipted=scala.concurrent.Await.result(mutation,scala.concurrent.duration.Duration(30,"s"))
+      assertEquals((receipted.result,receipted.actor),(Result.Mutation(MutationReceipt(retry.requestId,"RetryJob",Some(job))),Some(id)))
+      assertEquals((taken(),f.job(job)),(None,("Queued",8L)))
+    } finally { try holder.rollback() finally holder.close() }
   }}
 
   test("R-f S6: each operation's budget per owner and window is charged before any effect, replays are free, browser sessions are not counted") { withFixture { f =>
