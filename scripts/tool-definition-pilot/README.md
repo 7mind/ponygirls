@@ -991,6 +991,20 @@ they show that the action is reached when asked for, not that a subject thinks o
 the requesting session is told afterwards (the notice texts) is not exercised by one-response sessions; a session
 resumed from before the rename, whose history holds calls of `decisions`, is not exercised.
 
+### Correction of the runner and the built requests (amendment 13; 2026-12-04, before any session)
+
+Main no longer declares the protocol's list of tools at the start of a session: `manage_gate` is declared with a
+session's first gated run (amendment 11), and `cuckoo_update` is declared. The runner is told so
+(`UNDECLARED=manage_gate ALSO_DECLARED=cuckoo_update`; a tool named by `ALSO_DECLARED` is declared and never
+graded), in both arms alike. `ONE_EACH=1` runs one session per scenario, for the fixture check.
+
+Requests built and stopped, `claude-fable-5-2` at `high`, 16 in arm A and 20 in arm I: every one passes the checks
+of the request. Between the arms the system text differs in two lines, the inbox tool's two prompt lines (10,892
+and 11,208 characters; hashes `e129e24cc846` and `a0d0bed2c8ef`), and of the 21 declared tools 19 are identical;
+the two others are `decisions` (2,039 characters as declared to this subject) and `inbox` (2,974). The packages
+differ outside the inbox extension only in the name of the badge's place on the border and in the historian's
+import path of the project resolver, neither of which a model reads.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
