@@ -1,6 +1,9 @@
 # Search unification: one query string, two presentations
 
-Status: **plan for review; nothing is implemented.** Base commit `bcf3ffee9` (main, 2026-12-04).
+Status: **approved by the owner on 2026-12-04 with every recommended option of §8 (D1 to D10) and with the
+mockups as shown; nothing is implemented.** Implementation is on hold: the owner asked to wait until the
+session named "chronicle-perf" has finished its work (§7 says what that session changes). Base commit
+`bcf3ffee9` (main, 2026-12-04).
 
 Mockups of every interface change (twelve static pages, synthetic data, light theme): Manure artifact
 `651c4cf2992fe9107c58935210bc108a` ("Search unification mockups: Haystack, Manure, Blabber, Chronicle"); a
@@ -235,9 +238,19 @@ the applied expression (mockup page 12, `chronicle-archive-switch.html`). Chroni
 (no lexical fallback for a defaulted hybrid; every bare word its own search text; `NOT` excluding the
 retrieved set) are left as they are; D8 asks whether to align them later.
 
+Added on 2026-12-04, after the approval. Another session ("chronicle-perf") is changing how Chronicle matches
+text. By its own reports the owner chose there, on the same day, whole-word matching by a word rule for
+technical text (cut at every character that is neither a letter nor a digit and at case changes, then stem)
+in place of the substring rule, and its specification was being written. What §2 and §4.2 say about
+Chronicle's text matching is the state at the base commit. That work changes none of this plan's units. It
+is why the units wait (the owner's hold), and unit C1 edits the same dashboard. Whether Haystack should
+follow that word rule is not decided by this plan: D5 stands as approved (exact words and phrases).
+
 ## 8. Decisions
 
 Recommended options first. Saying "go" takes the recommendations.
+
+**Outcome: on 2026-12-04 the owner approved the recommended option of every decision.**
 
 | | Decision | Recommended | Alternative and its cost |
 |---|---|---|---|
