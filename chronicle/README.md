@@ -210,8 +210,12 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   suites). A store of layout 4 holds users, sources, revisions, jobs and accepted work, which this
   code would read as they are, no generation, and those three staged tables without the columns, which a start does
   not add (its statements leave an existing table as it is). No ClickHouse store of Chronicle exists outside the
-  suites (nothing selects the store), so no upgrade is built: a start refuses a store of layout 2, 3 or 4,
-  `migration-required`, as it refuses any other layout, and writes nothing.
+  suites (nothing selects the store), so no upgrade is built: a start refuses a store of layout 2, 3, 4 or 5,
+  `migration-required`, as it refuses any other layout, and writes nothing. Since 6 (slice A4b-1) a switch writes
+  the scope row and the tags' row of a search (`ch.pub`, `ch.pubtag`), the two kinds that count the pieces of a tag
+  are keyed by a digest of the tag (`ch.ltag`, `ch.gcount`; `ch.gtag` is gone), an ingest writes a source under its
+  producer's session id (`ch.producer`), and the pieces' column `words` holds the words of the lexical rule: a
+  store of layout 5 has none of these rows and other words.
 - `ChronicleTables`: the staged tables of the design's 2.3 (`ch_messages`, `ch_raw`, `ch_records`, `ch_fragments`,
   `ch_passages`, `ch_spans`, `ch_context`, `ch_pieces`, `ch_values`, and `ch_vectors_<d>` for each dimension of a
   declared embedding space). A start creates them; an ingest stages rows of the first four; `ch_values` takes the
@@ -654,7 +658,9 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
       before a revision's row or a chunk is fetched. `facets` and `tags` are one statement each; a publication of
       the corpus that is not in a current format (and not retired) fails them `unavailable`, which the same
       statement tells; their at most 300 and 100 values are measured in the process before one is returned.
-      Every statement of an admitted read is ended after 5 seconds (`DeadlineExceeded`).
+      Every statement of the storage's own in an admitted read is ended after 5 seconds (`DeadlineExceeded`); the
+      reads by key that the engine makes for it (the reader's row, the rows of the page's sources, the revisions)
+      run under the engine's bound of a statement, 20 seconds in production, and fail `Unavailable`.
 
 **What an operation costs** (statements on the engine's wire, each row held by one of the nine suites that
 "Tests." below names for it: `ClickHouseStartTest`, `ClickHouseIngestTest`, `ClickHouseSessionReadsTest`,
