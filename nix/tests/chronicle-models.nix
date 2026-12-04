@@ -43,7 +43,7 @@ let
   badDevice = invalid { smind.services.chronicle.models.embedding.cudaVisibleDevices = [ ]; };
   external = invalid {
     smind.services.chronicle.annotation = {
-      requestPolicy = "strict-json-schema";
+      requestPolicy = { identity = "strict-json-schema:responseTokens2048"; responseTokens = 2048; body = { }; };
       endpoint = "https://provider.example/v1/chat/completions";
       model = "external";
       revision = "external-v1";

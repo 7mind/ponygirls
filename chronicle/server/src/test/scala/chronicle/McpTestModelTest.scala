@@ -198,7 +198,7 @@ class McpTestModelTest extends munit.FunSuite {
   }
 
   test("BA: strict-json configured policy is preserved without annotation schema or implicit model substitution") {
-    val cfg=config.copy(requestPolicy=AnnotationRequestPolicy.StrictJsonSchema)
+    val cfg=config.copy(requestPolicy=AnnotationRequestPolicy("strict-json-schema:responseTokens2048",2048,io.circe.Json.obj()))
     val payload=McpToolModelCodec.request(cfg,initial,definitions)
     assertEquals(payload.hcursor.get[Int]("max_tokens").toOption,Some(2048))
     assert(payload.hcursor.downField("chat_template_kwargs").focus.isEmpty)

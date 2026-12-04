@@ -74,7 +74,7 @@ let
       smind.services.haystack = { enable = true; database = connections "haystack"; users.operator = { type = "human"; tokens.main.tokenHashFile = "/run/secrets/haystack-sha256"; }; proxy.enable = false; };
       smind.services.manure = { enable = true; database = connections "manure"; users.operator = { type = "human"; tokens.main.tokenHashFile = "/run/secrets/manure-sha256"; }; apiOrigin = "https://manure.example.net"; contentSuffix = "files.example.net"; proxy.enable = false; };
       smind.services.chronicle = { enable = true; database = connections "chronicle"; publicUrl = "https://chronicle.example.net"; users.operator = { login = "operator"; passwordHashFile = "/run/secrets/chronicle-user"; }; proxy.enable = false;
-        annotation = { endpoint = "http://127.0.0.1:8080/chat"; model = "annotation"; revision = "fixture-v1"; credentialFile = "/run/secrets/annotation"; requestPolicy = "strict-json-schema"; };
+        annotation = { endpoint = "http://127.0.0.1:8080/chat"; model = "annotation"; revision = "fixture-v1"; credentialFile = "/run/secrets/annotation"; requestPolicy = { identity = "strict-json-schema:responseTokens2048"; responseTokens = 2048; body = { }; }; };
         embedding = { endpoint = "http://127.0.0.1:8081/embed"; model = "embedding"; revision = "fixture-v1"; credentialFile = "/run/secrets/embedding"; dimensions = 384; queryPrefix = ""; documentPrefix = ""; };
       };
     }

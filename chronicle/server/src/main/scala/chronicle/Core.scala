@@ -221,12 +221,11 @@ object Config {
     scopes <- cursor.get[List[String]]("scopes").flatMap(xs => JobOperations.scopes(xs).toRight(io.circe.DecodingFailure("invalid static token scopes",cursor.history)))
     file <- cursor.get[String]("tokenFile")
   } yield StaticTokenConfig(id,owner,name,scopes._1,file,scopes._2) }
-  given Decoder[AnnotationRequestPolicy] = Decoder.decodeString.emap {
-    case "strict-json-schema" => Right(AnnotationRequestPolicy.StrictJsonSchema)
-    case "strict-json-schema-32k" => Right(AnnotationRequestPolicy.StrictJsonSchema32k)
-    case "glm-max-reasoning" => Right(AnnotationRequestPolicy.GlmMaxReasoning)
-    case _ => Left("invalid annotation request policy")
-  }
+  given Decoder[AnnotationRequestPolicy] = Decoder.instance { cursor => for {
+    identity <- cursor.get[String]("identity")
+    responseTokens <- cursor.get[Int]("responseTokens")
+    body <- cursor.get[Option[Json]]("body").map(_.getOrElse(Json.obj()))
+  } yield (identity,responseTokens,body) }.emap((identity,responseTokens,body) => AnnotationRequestPolicy.validate(identity,responseTokens,body))
   given Decoder[ModelConfig] = Decoder.forProduct7("endpoint","model","revision","credentialFile","timeoutSeconds","maxResponseBytes","requestPolicy")(ModelConfig.apply)
   private val omittedSendDimensions = false
   given Decoder[EmbeddingConfig] = Decoder.instance { cursor => for {
