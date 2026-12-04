@@ -23,14 +23,13 @@ export function nearest(node, selector) { return node instanceof Element ? Eleme
 /**
  * The controls of a form before the values of its artifact are known. `controls`: `{ key, element }` of the document,
  * in its order (`key`: null for a control that has none); the form is these controls, whatever the page adds later.
- * From here on radios of one key are one choice, a form of the page is not sent to its address, and the page asks
- * before it is left while a control shows what nobody saved (before the values are known: what the document does not
- * declare). `start` makes it a form over the values; `cancel` takes it off the page again.
+ * From here on a form of the page is not sent to its address, and the page asks before it is left while a control
+ * shows what nobody saved (before the values are known: what the document does not declare). Nothing of a control is
+ * changed. `start` makes it a form over the values; `cancel` takes it off the page again.
  */
 export function prepareForm({ root, controls }) {
   const dom = domFields(controls);
   let session = null;
-  const choice = event => dom.chosen(event.target);
   // Enter in a field of a form of the page saves instead.
   const submit = event => { event.preventDefault(); if (session !== null) session.save(); };
   // Also when nothing more can be saved (the artifact was closed meanwhile): what was entered is in this page only.
@@ -39,13 +38,11 @@ export function prepareForm({ root, controls }) {
       : dom.fields.keys.some(key => entered(dom.fields, key, dom.fields.declared(key)));
     if (unsaved) event.preventDefault();
   };
-  listen(root, 'change', choice);
   listen(root, 'submit', submit);
   listen(window, 'beforeunload', leave);
   return {
     /** For a form that was not started: nothing of it stays on the page. */
     cancel() {
-      unlisten(root, 'change', choice);
       unlisten(root, 'submit', submit);
       unlisten(window, 'beforeunload', leave);
     },

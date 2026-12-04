@@ -138,8 +138,10 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
 | `- [ ] item`, `- [x] item` | `task-1`, `task-2`, … in the order of the document | `true` or `false` |
 
 - The key of a control is its `name` without surrounding whitespace. A name that is no key (§1; the empty name
-  too) leaves the control out: it is disabled and says so. A control that the document itself disables
-  (`disabled`) is bound and stays disabled: it shows the stored value.
+  too) leaves the control out: it is disabled and says so.
+- The form itself sets whether its controls accept input, whatever the document declares (`disabled`): all of them
+  do while the artifact is editable, except the buttons while a save is on its way. A field that readers should
+  only read is `readonly`.
 - **A key exists only after a reader changed its control.** What the document declares (`checked`, `selected`,
   `value="…"`, `[x]`) is shown until then and is never written by itself. A missing key means "left as declared".
 - A change is **unsaved** until the reader saves: the Save button of the editing toolbar or Ctrl+S (⌘S). A save
@@ -152,9 +154,8 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
   entered meanwhile. Open pages do not follow each other otherwise.
 - The first control of a name decides its kind. Radios, checkboxes with a `value` and buttons share a name; any
   other second control of a name, and a control of another kind than its name's first, takes no part: it is
-  disabled and says so. So does a radio or a checkbox whose `value` an earlier one of its name has: what the
-  document declares on such a copy (`checked`) is shown on the first. Options of one select with one value are one
-  choice, shown on the option that the document declares selected, or else on the first.
+  disabled and says so. Radios or checkboxes of one name with one `value`, and options of one select with one
+  value, are one choice shown more than once: which of them shows it is not specified.
 - Radios of one name of which none is chosen have no value: nothing is written for them.
 - A stored value that a control cannot show is not overwritten unless the reader chooses: a value that is no option
   of a select leaves it as declared, a value that is no `value` of the radios leaves them unchosen, and of a stored
@@ -175,8 +176,9 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
   is filled in.
 - Leaving a page with unsaved changes asks first. A refused save keeps what was entered and says why; when the
   artifact was closed meanwhile the form becomes read only, and leaving it still asks. A save that got no answer,
-  or the answer that the service is unavailable, is said to be unconfirmed: whether it was stored is not known, and
-  saving again is safe (§1: an edit that changes nothing is not recorded).
+  or the answer that the service is unavailable, is said to be unconfirmed: whether it was stored is not known.
+  Saving again writes the same keys once more, as any save does: it adds no edit where the values are still what
+  it writes (§1), and it holds over what another reader wrote to those keys in between.
 - Raw view, section and table copy and Download original work on the source as before. Download PDF renders what
   the controls show at that moment (☑/☐, ◉/○, the text of fields, the labels of the chosen options, the label of
   a button in brackets), in preformatted text too. As for all text of the export, what the document marks `hidden`
@@ -220,8 +222,8 @@ Without code of the page's own, a form:
 ```
 
 - Under the first element marked `data-manure-bind`, every control with a `name` that exists when the script runs
-  is bound by the table and the rules of §5 (task lists are Markdown's). Radios of one name are one choice
-  wherever they stand under that element. A change is unsaved until an element marked `data-manure-save` is
+  is bound by the table and the rules of §5 (task lists are Markdown's). Radios of one name are one choice within
+  one form of the page, as the browser groups them. A change is unsaved until an element marked `data-manure-save` is
   clicked, Ctrl+S is pressed, or a form inside the bound element is submitted; such a form is never sent to its
   address, while the values are still being read either. An element marked `data-manure-save` only saves: neither
   its own `name` nor that of a button around it is a key.
@@ -231,17 +233,19 @@ Without code of the page's own, a form:
   what its controls start with sets it as what it declares (`defaultValue`, `defaultChecked`, `defaultSelected`).
 - From the moment the script runs the page asks before it is left while a control shows what nobody saved: until
   the values are read (`loading`) that is whatever the page does not declare.
-- A control that the page disables stays disabled; it shows the stored value.
+- The script itself sets `disabled` of the bound controls and of the save elements, whatever the page declares: the
+  bound controls are disabled while the artifact is closed, the bound buttons while a save is on its way, a save
+  element unless something is unsaved. A field that readers should only read is `readonly`. When the values cannot
+  be read, nothing of the page's controls is changed.
 - The page can style and follow the form: the bound element carries `data-manure-state` (`loading` until the
   values are read, then `saved`, `unsaved`, `saving`, `failed` or `closed`; `unavailable` when the values could not
   be read), `data-manure-revision` and, after a refusal, `data-manure-error`; an unsaved control carries
   `data-unsaved`; a button whose value is stored has `aria-pressed="true"`; elements marked `data-manure-status`
   receive the state in words; a `manure:state` event with the state as its detail (`phase`: `ready`, `saving`,
-  `failed` or `unavailable`) is dispatched on the bound element after every change. While the artifact is closed
-  the bound controls are disabled; while a save is on its way the bound buttons and the save elements are.
+  `failed` or `unavailable`) is dispatched on the bound element after every change.
 - **Not bound**: inputs of other types (`number`, `date`, `file`, …), a second control of a name that is no group,
-  a radio or checkbox whose `value` an earlier one of its name has, a control whose name is no key, and controls
-  that the page adds after the script ran. Those that exist when the script runs carry `data-manure-unbound` and a
+  a radio in another form than the first radio of its name, a control whose name is no key, and controls that the
+  page adds after the script ran. Those that exist when the script runs carry `data-manure-unbound` and a
   console warning names them; they stay as the page made them (a page's control is disabled only by the page).
   Their values are the page's to save with `save`.
 - `await bind(element)` binds another element of the page's own document, with the controls it has when `bind` is

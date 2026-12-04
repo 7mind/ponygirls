@@ -37,18 +37,20 @@
  * until an element marked `data-manure-save` is clicked, Ctrl+S is pressed or a form is submitted; then every unsaved
  * key is written as one edit. A `<button name="decision" value="approve">` writes its own value at once, with
  * whatever is unsaved. An element marked `data-manure-save` only saves: neither its own name nor that of a button
- * around it is a key. A control that the page disables stays disabled and shows the stored value.
+ * around it is a key. Radios of one name are one choice within one form, as the browser groups them.
  *
  * The page can style and follow the form: the bound element carries `data-manure-state` (`loading` until the values
  * are read, then `saved`, `unsaved`, `saving`, `failed` or `closed`; `unavailable` when the values could not be
  * read) and `data-manure-revision`, an unsaved control carries `data-unsaved`, a button whose value is stored has
  * `aria-pressed="true"`, elements marked `data-manure-status` receive the state in words, and a `manure:state`
  * event is dispatched on the bound element after every change, with the state as its detail (`phase`: `ready`,
- * `saving`, `failed` or `unavailable`). While the artifact is closed the bound controls are disabled; while a save is
- * on its way the bound buttons are.
+ * `saving`, `failed` or `unavailable`). The script sets `disabled` of the bound controls and of the save elements
+ * itself, whatever the page declares: all bound controls while the artifact is closed, the bound buttons while a
+ * save is on its way, a save element unless something is unsaved. A field that readers should only read is
+ * `readonly`.
  *
  * Not bound: inputs of other types (number, date, file, …), a second control of a name that is no group, a radio
- * or checkbox whose `value` an earlier one of its name has, a control whose name is no key (empty, longer than 128
+ * in another form than the first radio of its name, a control whose name is no key (empty, longer than 128
  * characters, or with control characters), and controls that the page adds after this script ran. Those that exist
  * when the script runs carry `data-manure-unbound`, and a warning in the console names them. Their values are the
  * page's to save with `save`.
@@ -102,9 +104,10 @@ function announce(root, state) { EventTarget.prototype.dispatchEvent.call(root, 
 export async function bind(root) {
   mark(root, 'data-manure-state', 'loading');
   words(root, LOADING);
-  // The controls of the form are those that exist now. A save element only saves: a control that is one, stands in
-  // one or holds one is no control of the form.
-  const controls = elementsUnder(root, NAMED_CONTROLS).filter(element => nearest(element, SAVE) === null && elementsUnder(element, SAVE).length === 0)
+  // The controls of the form are those that exist now. A save element only saves: a control that is one, and a
+  // button that holds one, are no controls of the form.
+  const saves = element => element.matches(SAVE) || (element.tagName === 'BUTTON' && elementsUnder(element, SAVE).length > 0);
+  const controls = elementsUnder(root, NAMED_CONTROLS).filter(element => !saves(element))
     .map(element => ({ key: controlKey(element.getAttribute('name')), element }));
   const prepared = prepareForm({ root, controls });
   let loaded;
@@ -140,7 +143,7 @@ export async function bind(root) {
   if (unbound.length > 0) {
     const named = unbound.map(element => `<${element.tagName.toLowerCase()}${element.tagName === 'INPUT' ? ` type="${element.type}"` : ''} name="${element.getAttribute('name')}">`);
     console.warn(`Manure does not save ${named.join(', ')}: bound are text inputs, textareas, selects, radios, checkboxes and buttons, ` +
-      'a name belongs to one control or to one group of radios, valued checkboxes or buttons with different values, ' +
+      'a name belongs to one control or to one group of radios (of one form), valued checkboxes or buttons, ' +
       'and is at most 128 characters without control characters. Use load() and save() for anything else.');
   }
   return session;

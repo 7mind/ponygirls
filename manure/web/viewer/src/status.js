@@ -22,7 +22,7 @@ const REFUSALS = new Map([
   ['not-found', 'Not saved: the document no longer exists'],
 ]);
 // No answer, or the service's answer that it is unavailable: whether the edit was stored is not known. Saving again
-// is safe, since an edit that changes nothing is not recorded.
+// writes the same keys once more, as any save does.
 const UNCONFIRMED = 'The save was not confirmed: Manure is unavailable, try again';
 const UNCONFIRMED_CODE = 'unavailable';
 const refused = code => `Not saved: Manure refused the change (${code})`;

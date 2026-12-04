@@ -168,10 +168,12 @@ class ValuesClientTests(unittest.TestCase):
         for bad in (JsonText('{'), JsonText('NaN'), object()):
             with self.assertRaises(TypeError):
                 dumps_json({'k': bad})
-        # A float that is not finite is no JSON either, whatever stands beside it.
+        # A float that is not finite is no JSON either, whatever stands beside it, and nothing asks for it.
         for bad in (float('nan'), float('inf'), float('-inf')):
             with self.assertRaises(ValueError):
                 dumps_json({'n': bad, 'stored': JsonText('1')})
+            with self.assertRaises(TypeError):
+                dumps_json({'n': bad}, allow_nan=True)
 
     def test_a_text_that_is_not_one_json_value_is_never_sent_and_never_taken_from_a_response(self):
         self.client.set_editable(AID, True)

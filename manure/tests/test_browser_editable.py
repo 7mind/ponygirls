@@ -84,7 +84,11 @@ Spaced: <input type="text" name=" spaced ">
 
 <input type="radio" name="twice" value="s" checked> <input type="radio" name="twice" value="s" checked>
 
-Fixed: <input type="text" name="fixed" value="shown" disabled>
+Fixed: <input type="text" name="fixed" value="shown" readonly> <input type="text" name="off" value="declared off" disabled>
+
+<select name="none" size="2"><option>Q</option><option>A</option></select>
+
+<select name="multi" multiple><option value="a">A1</option><option value="b">B</option><option value="a" selected>A2</option></select>
 """.replace(b"LONGNAME", b"x" * 129)
 
 # A field of one line and a text area, for stored values that they show differently from how they are stored.
@@ -176,29 +180,45 @@ EARLY = b"""<!doctype html><meta charset="utf-8"><title>Early</title>
 <script type="module" src="__manure/editable.js"></script>
 """
 
-# Radios of one name in two forms of one bound element; the page declares the second chosen.
+# Radios of one name in two forms of one bound element: the browser makes two groups of them, and the form is the
+# first one's. The page declares the radio of the second form chosen.
 GROUPS = b"""<!doctype html><meta charset="utf-8"><title>Groups</title>
 <body data-manure-bind>
-<form><label><input type="radio" name="r" value="a"> A</label></form>
+<form><label><input type="radio" name="r" value="a"> A</label> <label><input type="radio" name="r" value="c"> C</label></form>
 <form><label><input type="radio" name="r" value="b" checked> B</label></form>
 <button id="save" data-manure-save>Save</button>
 <script type="module" src="__manure/editable.js"></script>
 </body>
 """
 
-# What takes no part in a form of a page, and what the page itself decides: a radio whose value another of its name
-# has, a control the page disables, a control without a usable name, a button around a save element, and a control
-# that the page adds after the script ran (the second module runs once the first has started to read the values).
+# What takes no part in a form of a page, and what the page decides before the values are read: two radios of one
+# value, a name that is no key, a button around a save element, a control inside a save element, a control that the
+# page adds after the script ran, and a start value that the page computes while the values are read (the second
+# module runs once the first has started to read them).
 RULES = b"""<!doctype html><meta charset="utf-8"><title>Rules</title>
 <body data-manure-bind>
 <input type="radio" name="twice" value="s" checked> <input type="radio" name="twice" value="s" checked>
-<input type="text" name="fixed" value="shown" disabled>
+<input type="text" name="fixed" value="shown" readonly>
 <input type="text" name="k">
+<input type="text" name="computed">
 <input type="text" name="">
 <button id="around" name="d" value="yes"><span id="inner" data-manure-save>Save</span></button>
+<div data-manure-save><input type="text" name="inside"></div>
 <span id="status" data-manure-status></span>
 <script type="module" src="__manure/editable.js"></script>
-<script type="module">document.body.append(Object.assign(document.createElement('input'), { type: 'text', name: 'late' }));</script>
+<script type="module">
+  document.body.append(Object.assign(document.createElement('input'), { type: 'text', name: 'late' }));
+  document.querySelector('[name=computed]').defaultValue = 'computed by the page';
+</script>
+</body>
+"""
+
+# A page whose values cannot be read: its controls stay as the page made them.
+FAILING = b"""<!doctype html><meta charset="utf-8"><title>Failing</title>
+<body data-manure-bind>
+<input type="checkbox" name="c" value="v"> <input type="checkbox" name="c" value="v" checked>
+<input type="text" name="t" value="as written" disabled>
+<script type="module" src="__manure/editable.js"></script>
 </body>
 """
 
@@ -260,7 +280,7 @@ class EditableBrowserTests(unittest.TestCase):
         current(bf.cp.Command_SetEditable(records["emptied"]["artifact_id"], False))
         upload("pdf", {"controls.md": PDF_FORM})
         current(bf.cp.Command_PutValues(records["pdf"]["artifact_id"], bf.cp.ValueChange([bf.cp.ValueEntry("k", '"Alice"')], [])))
-        upload("forms", {"early.html": EARLY, "groups.html": GROUPS, "following.html": FOLLOWING, "rules.html": RULES}, kind="dir")
+        upload("forms", {"early.html": EARLY, "groups.html": GROUPS, "following.html": FOLLOWING, "rules.html": RULES, "failing.html": FAILING}, kind="dir")
         # Stored as an agent may store them: an object written over several lines, and a string with a carriage return.
         upload("lines", {"lines.md": LINES})
         current(bf.cp.Command_PutValues(records["lines"]["artifact_id"], bf.cp.ValueChange(
@@ -275,7 +295,7 @@ class EditableBrowserTests(unittest.TestCase):
             output = output.replace(secret, "[REDACTED]")
         self.assertEqual(result.returncode, 0, output[-12000:])
         report = json.loads(result.stdout)
-        self.assertEqual(len(report), 20, report)
+        self.assertEqual(len(report), 21, report)
         self.assertTrue(all(item["ok"] for item in report), report)
         for item in report:
             print("ok - " + mode + " editable: " + item["name"])

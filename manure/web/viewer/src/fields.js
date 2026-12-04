@@ -54,30 +54,23 @@ export function controlKind({ tag, type, valued, multiple }) {
   return null;
 }
 
-/** The kinds whose controls are told apart by their `value`: two of one value would be one choice shown twice. */
-const CHOICES = new Set([RADIO, SET]);
-
 /**
- * The controls of a document, in its order (`{ key, kind, value }`; `value`: of a radio or a checkbox with one), as
- * groups by key, in the order in which keys first occur. A group has its `kind`, its `members` (the indices of the
- * controls that take part) and its `copies`: `[index, member]` for a radio or checkbox whose value the earlier
- * control `member` of its key has. `unbound` are the indices of the controls that take no part: those without a key
- * or a kind, a second control of a kind that admits one, a control of another kind than its key's, and the copies.
+ * The controls of a document, in its order (`{ key, kind, scope }`; `scope`: of a radio, what the browser groups it
+ * by beside its name: the form it belongs to), as groups by key: `groups` maps a key to its kind and to the indices
+ * of its controls, in the order in which keys first occur; `unbound` are the indices of the controls that take no
+ * part (no key, no kind, a second control of a kind that admits one, a kind other than its key's, a radio in another
+ * scope than the first radio of its key). Controls of one key with one value are one choice shown more than once.
  */
 export function groupControls(controls) {
   const groups = new Map();
-  const first = new Map();
+  const scopes = new Map();
   const unbound = [];
-  controls.forEach(({ key, kind, value }, index) => {
+  controls.forEach(({ key, kind, scope }, index) => {
     const group = groups.get(key);
     if (key === null || kind === null) unbound.push(index);
-    else if (!group) {
-      groups.set(key, { kind, members: [index], copies: [] });
-      first.set(key, new Map([[value, index]]));
-    }
-    else if (group.kind !== kind || !SEVERAL.has(kind)) unbound.push(index);
-    else if (CHOICES.has(kind) && first.get(key).has(value)) { group.copies.push([index, first.get(key).get(value)]); unbound.push(index); }
-    else { group.members.push(index); first.get(key).set(value, index); }
+    else if (!group) { groups.set(key, { kind, members: [index] }); scopes.set(key, scope); }
+    else if (group.kind !== kind || !SEVERAL.has(kind) || (kind === RADIO && scopes.get(key) !== scope)) unbound.push(index);
+    else group.members.push(index);
   });
   return { groups, unbound };
 }

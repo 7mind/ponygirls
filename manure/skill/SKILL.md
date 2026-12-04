@@ -255,7 +255,8 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
   input needs a `name`; `<form>`, scripts, styles and other input types are
   removed. Put each radio or checkbox inside its `<label>`; a blank line
   separates HTML from Markdown. Give every radio of a group a different
-  `value`.
+  `value`. Use `readonly`, not `disabled`, for a field the reader should only
+  read: the form enables its controls itself.
 - The reader's changes are saved when they press **Save** (or Ctrl+S), all
   together as one edit; a `<button name=… value=…>` saves at once with its own
   value, so give the form such a button when you need to know that the reader

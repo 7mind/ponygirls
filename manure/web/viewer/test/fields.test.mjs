@@ -29,29 +29,25 @@ test('the key of a control is its name without surrounding whitespace, and only 
   for (const name of ['', '   ', '𐐀'.repeat(129), 'a\u0000b', 'a\nb', 'a\u007fb', 'a\u0085b', 'a\u009fb', '\ud800', null, undefined, 5]) assert.equal(controlKey(name), null, String(name));
 });
 
-test('a control without a key takes no part, and of radios or checkboxes of one key with one value the first does', () => {
+test('a control without a key takes no part; radios of one key are those of one form; controls of one key with one value all take part', () => {
+  const first = {}, second = {};
   const { groups, unbound } = groupControls([
-    { key: null, kind: TEXT }, { key: 'r', kind: RADIO, value: 'a' }, { key: 'r', kind: RADIO, value: 'b' }, { key: 'r', kind: RADIO, value: 'a' },
-    { key: 'c', kind: SET, value: 'v' }, { key: 'c', kind: SET, value: 'v' }, { key: 'c', kind: SET, value: 'w' },
-    // Buttons of one value are the same act twice: both take part.
-    { key: 'go', kind: ACTION, value: undefined }, { key: 'go', kind: ACTION, value: undefined }]);
-  // A copy is named with the control whose value it has.
-  assert.deepEqual([...groups], [['r', { kind: RADIO, members: [1, 2], copies: [[3, 1]] }], ['c', { kind: SET, members: [4, 6], copies: [[5, 4]] }],
-    ['go', { kind: ACTION, members: [7, 8], copies: [] }]]);
-  assert.deepEqual(unbound, [0, 3, 5]);
-  // Very many choices of one key are grouped as they come, each looked up once.
-  const many = groupControls(Array.from({ length: 30000 }, (_, index) => ({ key: 'c', kind: SET, value: `v${index % 20000}` })));
-  assert.deepEqual([many.groups.get('c').members.length, many.groups.get('c').copies.length, many.groups.get('c').copies.at(-1), many.unbound.length],
-    [20000, 10000, [29999, 9999], 10000]);
+    { key: null, kind: TEXT }, { key: 'r', kind: RADIO, scope: first }, { key: 'r', kind: RADIO, scope: first }, { key: 'r', kind: RADIO, scope: second },
+    { key: 'r', kind: RADIO, scope: null }, { key: 'c', kind: SET }, { key: 'c', kind: SET }, { key: 'free', kind: RADIO, scope: null }, { key: 'free', kind: RADIO, scope: null }]);
+  assert.deepEqual([...groups], [['r', { kind: RADIO, members: [1, 2] }], ['c', { kind: SET, members: [5, 6] }], ['free', { kind: RADIO, members: [7, 8] }]]);
+  assert.deepEqual(unbound, [0, 3, 4]);
+  // Very many controls of one key are grouped as they come.
+  const many = groupControls(Array.from({ length: 30000 }, () => ({ key: 'c', kind: SET })));
+  assert.deepEqual([many.groups.get('c').members.length, many.unbound.length], [30000, 0]);
 });
 
 test('the first control of a key decides its kind; radios, valued checkboxes and buttons share a key, every other second control takes no part', () => {
   const { groups, unbound } = groupControls([
-    { key: 'window', kind: RADIO, value: 'a' }, { key: 'reviewer', kind: TEXT }, { key: 'window', kind: RADIO, value: 'b' }, { key: 'reviewer', kind: TEXT },
-    { key: 'window', kind: TEXT }, { key: 'tags', kind: SET, value: 'x' }, { key: 'tags', kind: SET, value: 'y' }, { key: 'done', kind: FLAG }, { key: 'done', kind: FLAG },
+    { key: 'window', kind: RADIO }, { key: 'reviewer', kind: TEXT }, { key: 'window', kind: RADIO }, { key: 'reviewer', kind: TEXT },
+    { key: 'window', kind: TEXT }, { key: 'tags', kind: SET }, { key: 'tags', kind: SET }, { key: 'done', kind: FLAG }, { key: 'done', kind: FLAG },
     { key: 'decision', kind: ACTION }, { key: 'decision', kind: ACTION }, { key: 'upload', kind: null }, { key: 'shards', kind: OPTION }, { key: 'shards', kind: OPTION }]);
-  assert.deepEqual([...groups].map(([key, { kind, members, copies }]) => [key, kind, members, copies]), [['window', RADIO, [0, 2], []], ['reviewer', TEXT, [1], []],
-    ['tags', SET, [5, 6], []], ['done', FLAG, [7], []], ['decision', ACTION, [9, 10], []], ['shards', OPTION, [12], []]]);
+  assert.deepEqual([...groups], [['window', { kind: RADIO, members: [0, 2] }], ['reviewer', { kind: TEXT, members: [1] }], ['tags', { kind: SET, members: [5, 6] }],
+    ['done', { kind: FLAG, members: [7] }], ['decision', { kind: ACTION, members: [9, 10] }], ['shards', { kind: OPTION, members: [12] }]]);
   assert.deepEqual(unbound, [3, 4, 8, 11, 13]);
   // A key that a control without a kind had first is still free for the next control.
   assert.deepEqual([...groupControls([{ key: 'k', kind: null }, { key: 'k', kind: TEXT }]).groups.keys()], ['k']);
