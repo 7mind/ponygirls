@@ -71,7 +71,7 @@ assert cfg.systemd.user.timers.custom-archive-backup.Timer.Persistent;
 assert builtins.elem "/fixture/revision" services.custom-archive.Unit.X-Restart-Triggers;
 assert builtins.elem cfg.xdg.configFile."systemd/user/embedding.service".source services.custom-archive.Unit.X-Restart-Triggers;
 pkgs.runCommand "chronicle-hm-server" {
-  nativeBuildInputs = [ cfg.smind.hm.services.chronicle.database.package pkgs.bash pkgs.coreutils pkgs.gnused ];
+  nativeBuildInputs = [ pkgs.bash pkgs.coreutils ];
 } ''
   set -euo pipefail
   mkdir -p "$TMPDIR/fixture"
