@@ -353,6 +353,15 @@ trait StoreAdapter {
     * for the case, a lease the case gives is not shorter than that bound, so that no lease can end before the case's
     * bound does. */
   def caseLease(own: Int,declared: Option[FiniteDuration]): Int = own
+  /** How long a contract case waits, at most, for what its own run does on this backend (the bound of a wait that only
+    * ends a hung run), given the case's own and the bound that the case's leg declares for the case (None: the leg
+    * declares none). Such a wait is a value of the leg, as the lease of [[caseLease]] is (decided by the integrator
+    * under the owner's decision Q394, for a fixture value of a contract case that is not the case's subject and that
+    * only removes a race with real time): the case's own, unless the backend says otherwise, and the in-memory and
+    * the PostgreSQL backend give it as it is. A backend that says otherwise guarantees this: on a leg that declares
+    * a bound for the case, the wait is not shorter than that bound, so that a run which is only slow is failed by the
+    * case's bound and by no wait inside it. */
+  def caseWait(own: FiniteDuration,declared: Option[FiniteDuration]): FiniteDuration = own
   /** Whether a publication on this backend has a last phase, which makes the staged pieces searchable part by part
     * and whose stopping part a job's resume hint names (SessionArchive, ''Publications''). A store that makes a piece
     * searchable as it stages it has none: the cases of that phase (a fault of StoreOperation.SearchEntries, the
@@ -393,9 +402,20 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
+  /** Ends every sharing the store holds, at once: each membership is removed as [[revokeSharing]] removes it and
+    * advances the security epoch. This store's alone, and no member of [[ContractStore]]: for the run authority's
+    * case of a sharing that is emptied whole, which PostgreSQL's leg arranges by a statement of its own
+    * (RunAuthorizationTest). */
+  def revokeAllSharing(): Unit = value.revokeAllSharing()
   def disable(user: String): Unit = value.setEnabled(user,false)
   def accounts: AccountUnits = value.accounts
   def auth(declared: Config): Auth = Auth.over(value.accounts,declared,new JobBudget(JobLimits.production,clock),clock)
+  /** The run authority of a process on this store ([[MemoryRunAuthorization]]): `auth` is that process's `Auth`
+    * over this store ([[auth]]). This store's alone: PostgreSQL's is production's (PostgresRunAuthorization). */
+  def authorization(auth: Auth): RunAuthorization = new MemoryRunAuthorization(value,auth,value)
+  /** [[authorization]], with the security epoch read through `epochs`: a view of this store's epochs ([[epochs]])
+    * through which a case observes the reading. */
+  def authorization(auth: Auth,epochs: AccessEpochs): RunAuthorization = new MemoryRunAuthorization(value,auth,epochs)
   /** The directory of a unit as `auth` reads it. */
   private def directory(auth: Auth,unit: AccountUnit): Vector[ponygirls.auth.AccountUser] = unit.accounts.directory(auth.accounts.map(_.settings),auth.declared)
   def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult = value.accounts.write { unit =>

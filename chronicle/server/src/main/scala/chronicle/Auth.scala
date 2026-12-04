@@ -232,6 +232,10 @@ final class Auth private (units: AccountUnits, postgres: Option[PostgresAccountU
   def accountLogout(i: Identity,actors: Vector[String]): Unit = credentials.accountLogout(i,actors)
   def tokens(i: Identity): TokensResult = credentials.tokens(i)
   def account(i: Identity,all: Boolean): (AccountUser,Vector[AccountToken]) = credentials.account(i,all)
+  /** The re-check of a browser session (Credentials.current) in a unit of its own that only reads: for a caller that
+    * runs no unit, the context reads of `Application`. It answers the identity as the session is judged in that
+    * unit; a session that is not live there is refused `unauthorized`. */
+  def currentBrowser(identity: Identity): Identity = units.read(unit => credentials.current(unit,identity))
   /** The re-check of a browser session (Credentials.current) in the transaction its caller runs on `c`. */
   private[chronicle] def currentBrowser(c: Connection,identity: Identity): Identity = credentials.current(joined(c),identity)
   /** A sign-out (Credentials.end) in the transaction its caller runs on `c`: the WebSocket's `Logout`, an owner's
