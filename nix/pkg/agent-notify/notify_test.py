@@ -373,7 +373,6 @@ class E2EESelectionTests(unittest.TestCase):
             "roomId": "!room:test",
             "tokenFile": "/tmp/test-token",
             "minTurnSeconds": 0,
-            "onlyWhenUnfocused": False,
         }
 
     def test_plaintext_stays_default_without_transport_key(self):
