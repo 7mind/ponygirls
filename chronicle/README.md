@@ -177,6 +177,11 @@ does not name it**: PostgreSQL is the
 only store a deployment can run on until the design's slice A7. Its code names no PostgreSQL class, `java.sql` type
 or SQL of PostgreSQL.
 
+A store that was laid out before the engine's `control` had the server's check of the head is refused where it
+is opened (`store-layout`), and no upgrade is built: an operator of a test store has an administrator of the
+server drop the store's tables and opens the store again, which lays it out; nothing of the old store is carried
+over (`shared/clickhouse-runtime/README.md`, "The tables it starts on").
+
 ```scala
 val engineConfig = EngineConfig.production(Endpoint(uri, database, user, passwordFile))
 ClickHouseEngine.resource(engineConfig)                                                    // one for a process and a database
