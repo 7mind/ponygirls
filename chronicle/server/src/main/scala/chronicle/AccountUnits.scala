@@ -34,6 +34,15 @@ import ponygirls.auth.{AccountReads,AccountStore}
   *    may run it beside a unit that holds the mutex, and a store that runs one unit at a time runs it after that
   *    unit.
   *
+  * '''The views of a unit''' ([[AccountReading]], [[AccountUnit]]) and what the library gives through them (its
+  * store or its reads, and its sessions and its imperative core over them) are the unit's alone: usable on the thread
+  * that runs the unit's work, and until that work returns. A use after that is not offered. A store may refuse it
+  * (the in-memory store refuses a use of its own views) and need not notice it.
+  *
+  * '''No unit inside a unit.''' The work of a unit begins no other unit of the same units. A store may refuse one
+  * (the in-memory store does) or run it as a unit of its own, which sees nothing of the open one and can wait for it
+  * until the store's lock bound (PostgreSQL does).
+  *
   * '''The order of what a unit takes''' is the logic's, and one for every unit, so that no two wait for each other
   * on a store that excludes by waiting: the mutation mutex, the library's exclusion of the directory and of the
   * owners, the projection row, the credential's row (the library's `pin`).

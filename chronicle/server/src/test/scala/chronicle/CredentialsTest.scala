@@ -308,7 +308,8 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
 }
 /** The in-memory leg, and what only the in-memory store has of its units (MemoryAccountUnits): it runs one unit at a
   * time and keeps no state of before an open unit, so a unit that the work of an open unit begins is refused, whichever
-  * the two are, where PostgreSQL runs it as a transaction of its own that reads what ended units wrote. */
+  * the two are, where PostgreSQL runs it as a transaction of its own that reads what ended units wrote; and it refuses
+  * a use of a unit's view after the unit has ended, which the port forbids and no store need notice. */
 final class CredentialsDummyTest extends CredentialsContract(MemoryAdapter) {
   private def memory(run: ContractStore => Unit): Unit = MemoryAdapter.store(Fixtures.config())(run)
   /** `unit` was begun inside an open unit: the store's refusal of it. */
@@ -342,6 +343,23 @@ final class CredentialsDummyTest extends CredentialsContract(MemoryAdapter) {
     intercept[Abandoned](s.accounts.read(_ => throw new Abandoned))
     intercept[Abandoned](s.accounts.write(_ => throw new Abandoned))
     assertEquals((s.accounts.write(_.enabled("a")),s.accounts.read(_.enabled("a")),s.lifecycle.activeImperativeAccounts()),(true,true,0))
+  }}
+  test("in memory a use of a unit's view after its unit has ended is refused and changes nothing: of a unit that only reads and of one that may write, whether its work returned or threw, every member of the view, also from the work of a later unit") { memory { s =>
+    def afterItsUnit(use: => Any)(using munit.Location): Unit = assertEquals(intercept[IllegalStateException](use).getMessage,MemoryAccountUnits.ended)
+    val security=s.epochs.security()
+    val reading=s.accounts.read(view => view)
+    val returned=s.accounts.write(unit => unit)
+    var thrown=Option.empty[AccountUnit]
+    intercept[Abandoned](s.accounts.write { unit => thrown=Some(unit); throw new Abandoned })
+    List[() => Any](() => reading.enabled("a"),() => reading.login("a"),() => reading.credential("a"),() => reading.accounts).foreach(use => afterItsUnit(use()))
+    List(returned,thrown.getOrElse(fail("the unit's work ran"))).foreach { unit =>
+      List[() => Any](() => unit.enabled("a"),() => unit.login("a"),() => unit.credential("a"),() => unit.accounts,() => unit.shared("a"),() => unit.sharedActor("a"),() => unit.mutex("a"),
+        () => unit.taken("a"),() => unit.retained("a"),() => unit.updated("b","no hash",false),() => unit.activated("nobody-yet","nobody-yet","no hash")).foreach(use => afterItsUnit(use()))
+    }
+    // Inside a later unit the earlier one's view is as dead: it does not write into the open unit.
+    s.accounts.read(_ => afterItsUnit(returned.updated("b","no hash",false)))
+    s.accounts.write(_ => afterItsUnit(returned.updated("b","no hash",false)))
+    assertEquals((s.accounts.read(view => (view.enabled("a"),view.enabled("b"),view.credential("b").exists(_!="no hash"),view.login("nobody-yet"))),s.epochs.security()),((true,true,true,None),security))
   }}
   test("in memory a start begun inside an open unit is refused and leaves nothing: no job ended superseded, no user's row, no epoch; nor does anything exist of the open unit when its work then throws; the same start is taken once no unit is open") { memory { s =>
     import ArchiveStateFixtures.*
