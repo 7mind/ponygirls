@@ -393,6 +393,18 @@ describe("resolveConfigValue", async () => {
 		expect(warnSpy).toHaveBeenCalled();
 		warnSpy.mockRestore();
 	});
+
+	it("warns only once per unset ALL_CAPS reference", async () => {
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			await resolveConfigValue("DEFINITELY_NOT_SET_XYZ_ONCE");
+			await resolveConfigValue("DEFINITELY_NOT_SET_XYZ_ONCE");
+			await resolveConfigValue("DEFINITELY_NOT_SET_XYZ_ONCE");
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			warnSpy.mockRestore();
+		}
+	});
 });
 
 // ---------------------------------------------------------------------------
