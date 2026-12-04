@@ -63,7 +63,7 @@ def bootstrap():
         base=server.succeed('readlink -f /run/current-system').strip()
         initial=snapshot()
         print('UNIT_GRAPH_BOOTSTRAP_STATE '+json.dumps(initial,sort_keys=True),flush=True)
-        assert not any(initial[u]['ActiveState']=='failed' for u in DATABASES+MIGRATIONS),'database/readiness/migration bootstrap failed; inspect safe provider observer milestones'
+        assert not any(initial[u]['ActiveState']=='failed' for u in DATABASES+MIGRATIONS),'database/readiness/migration bootstrap failed'
         ready();probes()
     except Exception:
         try:print('UNIT_GRAPH_BOOTSTRAP_FAILURE_STATE '+json.dumps(snapshot(),sort_keys=True),flush=True)
