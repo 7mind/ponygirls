@@ -123,18 +123,27 @@ buildNpmPackage (finalAttrs: {
     # docs/drafts/20261204-1830-pi-upstream-session-cost.md. Each can be dropped
     # on its own when a released pi version has its equivalent:
     # - context-event-copy: every `context` event deep-copied the whole message
-    #   list with structuredClone(), also when no extension handled it. No copy
-    #   without a `context`, `context_with_system` or `before_provider_request`
-    #   handler; otherwise cloneData(), which gives the result of
-    #   structuredClone() and copies JSON-shaped data without serializing it.
+    #   list with structuredClone(). It still copies at every event, with
+    #   cloneData(): for a value made of ordinary objects with data properties,
+    #   dense arrays and primitives (what JSON.parse and literals give, shared
+    #   references and cycles included) the result is structuredClone()'s, made
+    #   without serializing strings; anything else sends the whole list to
+    #   structuredClone(). An object is taken for ordinary by its prototype
+    #   alone; the differences that follow (a Proxy, an `arguments` object, a
+    #   built-in with its prototype replaced, accessors, nesting beyond
+    #   structuredClone()'s limit) are listed in the doc comment of cloneData()
+    #   and pinned by its tests.
     # - boundary-preview-without-drafts: `turn_end` and `agent_before_settle`
     #   built a second SessionManager from the whole branch for every handler,
-    #   also when no entry was proposed. Without proposed entries the preview is
-    #   the session's own projection.
+    #   also when no entry was proposed. Without proposed entries, and with no
+    #   leaf or a leaf that is an indexed entry, the preview is the session's own
+    #   projection; in every other case the second manager is built as before.
     # - session-leaf-path: getBranch() and buildSessionProjection() walked the
     #   tree from the leaf by id on every call (the projection twice, after
-    #   copying the journal). SessionManager keeps the root-to-leaf path of its
-    #   leaf and extends it on append.
+    #   copying the journal). SessionManager keeps the path from a root to its
+    #   leaf and extends it on append; a path that does not start at a root is
+    #   not kept, and a leaf id that is not an indexed entry's is projected by
+    #   the original code.
     ./patches/context-event-copy.patch
     ./patches/boundary-preview-without-drafts.patch
     ./patches/session-leaf-path.patch

@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 86a079a..8166d75 100644
+index 86a079a..c484952 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -481,7 +481,11 @@ export function buildContextEntries(
@@ -31,16 +31,19 @@ index 86a079a..8166d75 100644
  	const edits = new Map<string, ContextEditEntry>();
  	for (const entry of contextEntries) {
  		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
-@@ -1012,6 +1020,8 @@ export class SessionManager {
+@@ -1012,6 +1020,11 @@ export class SessionManager {
  	private labelsById: Map<string, string> = new Map();
  	private labelTimestampsById: Map<string, string> = new Map();
  	private leafId: string | null = null;
-+	/** Root-to-leaf entries of `leafId`, kept between calls: an entry and its parent never change once appended. */
++	/**
++	 * Root-to-leaf entries of `leafId`, kept between calls. A kept path starts at an entry without a
++	 * parent, and an entry and its parent do not change once appended.
++	 */
 +	private leafPath: { leafId: string | null; entries: SessionEntry[] } | undefined;
  
  	private constructor(
  		cwd: string,
-@@ -1089,6 +1099,7 @@ export class SessionManager {
+@@ -1089,6 +1102,7 @@ export class SessionManager {
  		this.labelsById.clear();
  		this.labelTimestampsById.clear();
  		this.leafId = null;
@@ -48,7 +51,7 @@ index 86a079a..8166d75 100644
  		this.flushed = false;
  
  		if (this.persist) {
-@@ -1121,6 +1132,7 @@ export class SessionManager {
+@@ -1121,6 +1135,7 @@ export class SessionManager {
  		this.labelsById.clear();
  		this.labelTimestampsById.clear();
  		this.leafId = null;
@@ -56,7 +59,7 @@ index 86a079a..8166d75 100644
  		for (const entry of this.fileEntries) {
  			if (entry.type === "session") continue;
  			this.byId.set(entry.id, entry);
-@@ -1522,6 +1534,7 @@ export class SessionManager {
+@@ -1522,6 +1537,7 @@ export class SessionManager {
  	 * Use buildSessionContext() to get the resolved messages for the LLM.
  	 */
  	getBranch(fromId?: string): SessionEntry[] {
@@ -64,14 +67,16 @@ index 86a079a..8166d75 100644
  		const path: SessionEntry[] = [];
  		const startId = fromId ?? this.leafId;
  		let current = startId ? this.byId.get(startId) : undefined;
-@@ -1533,6 +1546,28 @@ export class SessionManager {
+@@ -1533,6 +1549,31 @@ export class SessionManager {
  		return path;
  	}
  
 +	/**
 +	 * The entries from the root to the current leaf, without walking the tree on every call.
 +	 * Entries appended to the leaf extend the kept path; any other move of the leaf walks the
-+	 * tree again. The array is shared between calls: copy it before handing it out.
++	 * tree again. A path whose first entry names a parent that is not in the index is not kept:
++	 * the parent may be appended later. The array is shared between calls: copy it before
++	 * handing it out.
 +	 */
 +	private _getLeafPath(): SessionEntry[] {
 +		const kept = this.leafPath;
@@ -86,6 +91,7 @@ index 86a079a..8166d75 100644
 +		// The walk stopped at the kept leaf, so the kept path is the start of the new one.
 +		const entries = current && kept ? kept.entries : added;
 +		if (entries !== added) for (const entry of added) entries.push(entry);
++		else if (added[0]?.parentId) return added;
 +		this.leafPath = { leafId: this.leafId, entries };
 +		return entries;
 +	}
@@ -93,22 +99,30 @@ index 86a079a..8166d75 100644
  	/**
  	 * Build the active, compaction-aware entry list for context/rendering.
  	 * Uses tree traversal from current leaf.
-@@ -1546,7 +1581,7 @@ export class SessionManager {
+@@ -1546,7 +1587,13 @@ export class SessionManager {
  	 * Uses tree traversal from current leaf.
  	 */
  	buildSessionProjection(): SessionProjection {
 -		return buildSessionProjection(this.getEntries(), this.leafId, this.byId);
++		// The kept path answers for no leaf and for a leaf that is an indexed entry. With any other
++		// leaf id (a journal entry without an id) the walk from the leaf is empty and the projection
++		// falls back to the last entry.
++		if (this.leafId !== null && !(this.leafId && this.byId.has(this.leafId))) {
++			return buildSessionProjection(this.getEntries(), this.leafId, this.byId);
++		}
 +		return projectionFromPath(this._getLeafPath());
  	}
  
  	buildSessionContext(): SessionContext {
 diff --git a/packages/coding-agent/test/session-manager/leaf-path.test.ts b/packages/coding-agent/test/session-manager/leaf-path.test.ts
 new file mode 100644
-index 0000000..3e08cb1
+index 0000000..7dfcae9
 --- /dev/null
 +++ b/packages/coding-agent/test/session-manager/leaf-path.test.ts
-@@ -0,0 +1,351 @@
-+import { mkdtempSync, rmSync } from "node:fs";
+@@ -0,0 +1,451 @@
++import crypto from "node:crypto";
++import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { syncBuiltinESMExports } from "node:module";
 +import { tmpdir } from "node:os";
 +import { join } from "node:path";
 +import { afterEach, describe, expect, it, vi } from "vitest";
@@ -162,10 +176,9 @@ index 0000000..3e08cb1
 +
 +/**
 + * `getBranch()` and `buildSessionProjection()` return what the walk from the leaf and the free
-+ * function over `getEntries()` return; asking again reads nothing; and the returned branch is
-+ * the caller's own.
++ * function over `getEntries()` return, and the returned branch is the caller's own.
 + */
-+function expectLeafPath(session: SessionManager): void {
++function expectSameAsWalk(session: SessionManager): void {
 +	const leafId = session.getLeafId();
 +	const expectedBranch = walk(session, leafId);
 +	const expectedProjection = buildSessionProjection(session.getEntries(), leafId);
@@ -175,24 +188,55 @@ index 0000000..3e08cb1
 +	expect(session.buildSessionProjection()).toEqual(expectedProjection);
 +	if (leafId !== null) expectSameEntries(session.getBranch(leafId), expectedBranch);
 +
-+	let again: SessionEntry[] = [];
-+	let projectionAgain: unknown;
-+	expect(
-+		workDuring(session, () => {
-+			again = session.getBranch();
-+			projectionAgain = session.buildSessionProjection();
-+		}),
-+	).toEqual({ lookups: 0, journalCopies: 0 });
-+	expectSameEntries(again, expectedBranch);
-+	expect(projectionAgain).toEqual(expectedProjection);
++	const again = session.getBranch();
 +	expect(again).not.toBe(branch);
-+
 +	branch.reverse();
 +	branch.push(...again);
 +	branch.length = 1;
 +	again.length = 0;
 +	expectSameEntries(session.getBranch(), expectedBranch);
 +	expect(session.buildSessionProjection()).toEqual(expectedProjection);
++}
++
++/** As `expectSameAsWalk()`, and asking again reads nothing: the path of a leaf that hangs off a root is kept. */
++function expectLeafPath(session: SessionManager): void {
++	expectSameAsWalk(session);
++	const expectedBranch = walk(session, session.getLeafId());
++	let again: SessionEntry[] = [];
++	expect(
++		workDuring(session, () => {
++			again = session.getBranch();
++			session.buildSessionProjection();
++		}),
++	).toEqual({ lookups: 0, journalCopies: 0 });
++	expectSameEntries(again, expectedBranch);
++}
++
++/** Runs `call` with the ids that the next appended entries get, as their first eight characters. */
++function withNextIds(ids: string[], call: () => void): void {
++	const pending = [...ids];
++	const randomUUID = vi.spyOn(crypto, "randomUUID").mockImplementation(() => {
++		const id = pending.shift();
++		if (id === undefined) throw new Error("more ids were generated than supplied");
++		return `${id}-0000-4000-8000-000000000000`;
++	});
++	syncBuiltinESMExports();
++	try {
++		call();
++	} finally {
++		randomUUID.mockRestore();
++		syncBuiltinESMExports();
++	}
++}
++
++const epoch = new Date(0).toISOString();
++
++function loadedHeader(): FileEntry {
++	return { type: "session", version: 3, id: "loaded-session", timestamp: epoch, cwd: "/tmp" };
++}
++
++function loadedMessage(id: string, parentId: string | null, text: string): FileEntry {
++	return { type: "message", id, parentId, timestamp: epoch, message: userMsg(text) };
 +}
 +
 +function conversation(session: SessionManager, turns: number): string[] {
@@ -373,30 +417,98 @@ index 0000000..3e08cb1
 +		expectLeafPath(session);
 +	});
 +
-+	it("reads a loaded journal with a second root and an entry whose parent is missing", () => {
-+		const at = new Date(0).toISOString();
-+		const message = (id: string, parentId: string | null): FileEntry => ({
-+			type: "message",
-+			id,
-+			parentId,
-+			timestamp: at,
-+			message: userMsg(id),
-+		});
-+		const header: FileEntry = { type: "session", version: 3, id: "loaded-session", timestamp: at, cwd: "/tmp" };
++	it("reads a loaded journal with a second root, and does not keep the path of an entry whose parent is missing", () => {
 +		const session = SessionManager.inMemory("/tmp", undefined, [
-+			header,
-+			message("a1", null),
-+			message("a2", "a1"),
-+			message("b1", null),
-+			message("b2", "b1"),
-+			message("orphan", "missing"),
++			loadedHeader(),
++			loadedMessage("a1", null, "a1"),
++			loadedMessage("a2", "a1", "a2"),
++			loadedMessage("b1", null, "b1"),
++			loadedMessage("b2", "b1", "b2"),
++			loadedMessage("orphan", "missing", "orphan"),
 +		]);
-+		expectLeafPath(session);
++		expectSameAsWalk(session);
 +		expect(session.getBranch().map((entry) => entry.id)).toEqual(["orphan"]);
++		expect(workDuring(session, () => session.getBranch()).lookups).toBeGreaterThan(0);
 +
 +		session.branch("a2");
 +		expectLeafPath(session);
 +		session.branch("b2");
++		expectLeafPath(session);
++	});
++
++	it("finds the parent of an orphan that is appended after the orphan's path was read", () => {
++		const session = SessionManager.inMemory("/tmp", undefined, [
++			loadedHeader(),
++			loadedMessage("orphan", "12345678", "orphan"),
++		]);
++		expect(session.getBranch().map((entry) => entry.id)).toEqual(["orphan"]);
++
++		session.resetLeaf();
++		withNextIds(["12345678"], () => session.appendMessage(userMsg("restored parent")));
++		session.branch("orphan");
++
++		expect(session.getBranch().map((entry) => entry.id)).toEqual(["12345678", "orphan"]);
++		expect(session.buildSessionProjection().messages).toMatchObject([
++			{ content: "restored parent" },
++			{ content: "orphan" },
++		]);
++		expectSameAsWalk(session);
++	});
++
++	it.each([
++		{ name: "an empty id", id: "" },
++		{ name: "no id", id: undefined },
++	])("projects a journal whose only message has $name as the free function does: no branch, one message", ({ id }) => {
++		const dir = tempDir();
++		const file = join(dir, "malformed.jsonl");
++		const message = { ...loadedMessage("unused", null, "malformed-id message"), id };
++		writeFileSync(file, `${[loadedHeader(), message].map((entry) => JSON.stringify(entry)).join("\n")}\n`);
++
++		const session = SessionManager.open(file, dir);
++
++		expect(session.getEntryCount()).toBe(1);
++		expect(session.getBranch()).toEqual([]);
++		expect(session.buildSessionProjection().messages).toMatchObject([{ content: "malformed-id message" }]);
++		expect(session.buildSessionProjection()).toEqual(
++			buildSessionProjection(session.getEntries(), session.getLeafId()),
++		);
++	});
++
++	it("reads the entries of a session file again after it was rewritten under the same ids", () => {
++		const dir = tempDir();
++		const session = SessionManager.create(dir, dir);
++		conversation(session, 2);
++		const file = session.getSessionFile() as string;
++		const before = session.getBranch();
++		const rewritten = readFileSync(file, "utf8").replaceAll("question", "rewritten question");
++		expect(rewritten).not.toBe(readFileSync(file, "utf8"));
++		writeFileSync(file, rewritten);
++
++		session.setSessionFile(file);
++
++		const after = session.getBranch();
++		expect(after.map((entry) => entry.id)).toEqual(before.map((entry) => entry.id));
++		expect(after.some((entry, index) => entry === before[index])).toBe(false);
++		expectSameEntries(after, session.getEntries());
++		expect(session.buildSessionProjection().messages).toMatchObject([
++			{ content: "rewritten question 0" },
++			{ content: [{ type: "text", text: "answer 0" }] },
++			{ content: "rewritten question 1" },
++			{ content: [{ type: "text", text: "answer 1" }] },
++		]);
++		expectLeafPath(session);
++	});
++
++	it("gives a path of the new entry alone when it gets the id of the leaf of the session before newSession", () => {
++		const session = SessionManager.inMemory();
++		withNextIds(["aaaaaaaa", "bbbbbbbb"], () => conversation(session, 1));
++		expect(session.getBranch().map((entry) => entry.id)).toEqual(["aaaaaaaa", "bbbbbbbb"]);
++
++		session.newSession();
++		withNextIds(["bbbbbbbb"], () => session.appendMessage(userMsg("first of the new session")));
++
++		expect(session.getBranch().map((entry) => entry.id)).toEqual(["bbbbbbbb"]);
++		expect(session.buildSessionProjection().messages).toMatchObject([{ content: "first of the new session" }]);
 +		expectLeafPath(session);
 +	});
 +
