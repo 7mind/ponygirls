@@ -1,7 +1,7 @@
 import { completeArchiveArguments } from "./src/complete.ts";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
-import { parseScopedToggleCommand, parseToggleCommand, resolveScopedSetting, sessionEnabledData, type ScopedSettingsOrigin } from "@ponygirls/pi-settings";
+import { SessionMemo, journalOf, parseScopedToggleCommand, parseToggleCommand, resolveScopedSetting, sessionEnabledData, type ScopedSettingsOrigin } from "@ponygirls/pi-settings";
 import { BORDER_ORDER, CustomViewToggle, FactsView, PONY_ENTER, PONY_ORDER, borderBadge, borderBadgeCompact, formatCompact, formatCount, homeRelative, providePonyEntry, type BorderBadge, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions, type PonySummary } from "@ponygirls/pi-ui";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
@@ -236,13 +236,20 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
     }
   }
 
-  /** What both status presentations read from the session: branch archive count and Pi's context usage. */
+  /**
+   * What both status presentations read from the session: branch archive count and Pi's context usage. Each walks
+   * a copy of the branch, and the /pony overview reads the status every second: they are derived once per state
+   * of the session and model.
+   */
+  const observed = new SessionMemo<{ archived: number; tokens: number | null; contextWindow: number }>();
   function observe(ctx: ExtensionContext): { archived: number; tokens: number | null; contextWindow: number } {
-    const catalog = recallArchive(ctx.sessionManager.getBranch(), { action: "list", offset: 0, limit: 1 });
-    if (!("total" in catalog)) throw new Error("Archive catalog invariant violated");
-    const usage = ctx.getContextUsage();
-    const contextWindow = usage === undefined ? ctx.model === undefined ? 0 : ctx.model.contextWindow : usage.contextWindow;
-    return { archived: catalog.total, tokens: usage === undefined ? null : usage.tokens, contextWindow };
+    return observed.read(journalOf(ctx.sessionManager), ctx.model, () => {
+      const catalog = recallArchive(ctx.sessionManager.getBranch(), { action: "list", offset: 0, limit: 1 });
+      if (!("total" in catalog)) throw new Error("Archive catalog invariant violated");
+      const usage = ctx.getContextUsage();
+      const contextWindow = usage === undefined ? ctx.model === undefined ? 0 : ctx.model.contextWindow : usage.contextWindow;
+      return { archived: catalog.total, tokens: usage === undefined ? null : usage.tokens, contextWindow };
+    });
   }
   function status(ctx: ExtensionContext): ArchiveStatus {
     if (mode.kind === "fault") return { kind: "fault", message: mode.message, globalPath: preferences.path };

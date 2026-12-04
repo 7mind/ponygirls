@@ -90,6 +90,10 @@ overview lists what answers; neither side imports the other.
   overview is open. It is synchronous and reports what the extension holds in
   memory, or what its status command already reads from small files. It starts
   no process, makes no request, arms no timer and reads no log or session file.
+  The session in memory counts too: `getEntries()`, `getBranch()` and pi's
+  `getContextUsage()` copy tens of thousands of entries in a long session. A
+  value derived from them is kept in a `SessionMemo` of `@ponygirls/pi-settings`
+  and derived again only after the session changed.
 - **A condition is a state, not a throw**: off, not configured and nothing yet
   are states. `summary` throws only when the extension cannot report at all;
   the overview then shows `status unavailable` with the message.

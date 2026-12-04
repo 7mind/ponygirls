@@ -8,10 +8,11 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionMemo, journalOf } from "@ponygirls/pi-settings";
 import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, ScopedSettingsView, borderBadge, borderBadgeCompact, providePonyEntry, type BorderBadge } from "@ponygirls/pi-ui";
 import { USAGE, completeCompactionArguments, parseCompactionCommand } from "./src/complete.ts";
 import { ATTEMPT_TYPE, branchStatistics, cutErrorText, lastAutomaticFailure, newestCompactionEntry, summarySizes, usageFacts,
-  type AttemptRecord, type ModelRecord, type SettingsRecord, type Trigger } from "./src/records.ts";
+  type AttemptRecord, type BranchStatistics, type ModelRecord, type SettingsRecord, type Trigger } from "./src/records.ts";
 import { resolveCompaction, settingsOverride, type BaseSettings, type ModelFacts, type Resolution, type SettingsOverride } from "./src/resolve.ts";
 import { CompactionSettings, createCompactionSettingsController, projectSettingsPath, type CompactionStores } from "./src/settings.ts";
 import { DEFAULTS_FILENAME, FileDefaultsStore, FileOverrideStore, GLOBAL_FILENAME } from "./src/stores.ts";
@@ -58,6 +59,12 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
   let resumeAtTokens: number | null = null;
   let badge: Badge | null = null;
   let lastWarning: string | null = null;
+  /**
+   * What a status shows of the session itself. Pi's context usage and the statistics each walk a copy of the
+   * branch, and the /pony overview reads the status every second: they are derived once per state of the session
+   * and model.
+   */
+  const sessionFacts = new SessionMemo<{ tokens: number | null; statistics: BranchStatistics }>();
 
   function warn(ctx: ExtensionContext, message: string): void {
     if (lastWarning !== message) ctx.ui.notify(`Compaction: ${message}`, "error");
@@ -111,11 +118,14 @@ export function registerCompaction(pi: ExtensionAPI, options: CompactionOptions)
   function status(ctx: ExtensionContext): CompactionStatus {
     const base = ctx.getCompactionSettings();
     const resolution = resolve(ctx, base, modelFacts(ctx));
-    const usage = ctx.getContextUsage();
+    const session = sessionFacts.read(journalOf(ctx.sessionManager), ctx.model, () => {
+      const usage = ctx.getContextUsage();
+      return { tokens: usage === undefined ? null : usage.tokens, statistics: branchStatistics(ctx.sessionManager.getBranch()) };
+    });
     return {
-      fault, enabled: base.enabled, tokens: usage === undefined ? null : usage.tokens,
+      fault, enabled: base.enabled, tokens: session.tokens,
       model: ctx.model === undefined ? null : { id: ctx.model.id, contextWindow: ctx.model.contextWindow, maxTokens: ctx.model.maxTokens },
-      resolution, sessionLevel: pi.getThinkingLevel(), statistics: branchStatistics(ctx.sessionManager.getBranch()), resumeAtTokens,
+      resolution, sessionLevel: pi.getThinkingLevel(), statistics: session.statistics, resumeAtTokens,
       now: clock(), timeZone: options.timeZone, home: options.home, cwd: ctx.cwd, globalPath: stores.global.path,
       projectPath: projectSettingsPath(ctx.cwd), defaultsPath: stores.defaults.path, projectTrusted: ctx.isProjectTrusted() === true,
     };
