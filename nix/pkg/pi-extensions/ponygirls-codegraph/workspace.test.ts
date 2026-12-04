@@ -526,3 +526,27 @@ test("the status snapshot carries what the pane shows and renders to the same te
   assert.deepEqual((await workspace.snapshot("b")).scopes.map((scope) => scope.root), ["/workspace/b"]);
   await workspace.shutdown();
 });
+
+test("the default scope and the number of scopes are read from memory, without a probe", async () => {
+  const f = fixture();
+  f.initialized.add("/workspace/a");
+  f.lockedElsewhere.add("/workspace/a");
+  const workspace = new CodegraphWorkspace(f.catalog, f.boundary, "/workspace", () => {}, () => "2026-11-17T20:58:47.541Z");
+  assert.equal(workspace.scopeCount, 0);
+  assert.equal(workspace.defaultScope, null);
+  await workspace.start(true);
+  assert.equal(workspace.scopeCount, 2);
+  assert.equal(workspace.defaultScope, null, "several scopes and none selected");
+  await workspace.use("b");
+  assert.deepEqual(workspace.defaultScope, { root: "/workspace/b", phase: "idle", busyElsewhere: null });
+  await workspace.query(undefined);
+  assert.deepEqual(workspace.defaultScope, { root: "/workspace/b", phase: "ready", busyElsewhere: null });
+  await workspace.use("a");
+  await assert.rejects(workspace.query(undefined), /Codegraph index busy at \/workspace\/a/);
+  const probes = f.probes();
+  assert.deepEqual(workspace.defaultScope, { root: "/workspace/a", phase: "idle",
+    busyElsewhere: { at: "2026-11-17T20:58:47.541Z", detail: `Error: ${LOCKED_ELSEWHERE}` } });
+  assert.equal(workspace.scopeCount, 2);
+  assert.equal(f.probes(), probes);
+  await workspace.shutdown();
+});
