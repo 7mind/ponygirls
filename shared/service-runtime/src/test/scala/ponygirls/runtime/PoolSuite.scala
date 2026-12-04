@@ -83,6 +83,59 @@ final class PoolSuite extends FunSuite {
     val limits = config.limits.copy(maxConnections = 1, connectTimeout = connectTimeout)
     new JdbcTransactionEngine(config.copy(limits = limits), factory, JdbcPoolSizing.compatible(limits), watchdog, nanoTime, trace)
   }
+  /** A relay on loopback between a pool and PostgreSQL that holds, once, one of the pool's two looks at its first
+    * connection, so that it reaches the server `hold` later. The first look is the first message of six bytes from the
+    * client on the first connection accepted (the driver's empty statement, by which the pool validates a connection);
+    * the second (`second`) is the client's next message after it (the driver's `SHOW TRANSACTION ISOLATION LEVEL`, by
+    * which the pool learns the default isolation). Everything else passes at once. Closing it ends a hold in progress,
+    * closes every socket and waits until its threads have ended: nothing of the relay outlives it. */
+  private final class HeldLook(config: JdbcConfig, hold: FiniteDuration, second: Boolean) extends AutoCloseable {
+    private val target = java.net.URI.create(config.jdbcUrl.stripPrefix("jdbc:"))
+    private val port = if (target.getPort < 0) 5432 else target.getPort
+    private val listener = new java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+    private val sockets = new ConcurrentLinkedQueue[java.net.Socket]
+    private val pumps = new ConcurrentLinkedQueue[Thread]
+    val accepted = new AtomicInteger
+    val held = new AtomicInteger
+    private val looks = new AtomicInteger
+    val relayed: JdbcConfig = config.copy(jdbcUrl = s"jdbc:postgresql://127.0.0.1:${listener.getLocalPort}${target.getPath}")
+    private def quietly(close: => Unit): Unit = try close catch { case _: java.io.IOException => () }
+    private def pump(from: java.net.Socket, to: java.net.Socket, first: Boolean): Unit = { pumps.add(Thread.ofPlatform().daemon().start { () =>
+      val buffer = new Array[Byte](65536)
+      try {
+        var read = from.getInputStream.read(buffer)
+        while (read >= 0) {
+          // The looks are counted from the empty statement on: 1 is it, 2 the message after it.
+          val look = if (first && (read == 6 || looks.get > 0)) looks.incrementAndGet() else 0
+          if (look == (if (second) 2 else 1) && held.compareAndSet(0, 1)) Thread.sleep(hold.toMillis)
+          to.getOutputStream.write(buffer, 0, read)
+          to.getOutputStream.flush()
+          read = from.getInputStream.read(buffer)
+        }
+      } catch { case _: java.io.IOException | _: InterruptedException => () } finally { quietly(to.close()); quietly(from.close()) }
+    }); () }
+    // Started last: it uses everything above. A socket is kept from the moment it exists, so that `close` finds it.
+    private val acceptor = Thread.ofPlatform().daemon().start { () =>
+      try while (true) {
+        val client = listener.accept()
+        sockets.add(client)
+        val server = new java.net.Socket(target.getHost, port)
+        sockets.add(server)
+        pump(client, server, first = accepted.incrementAndGet() == 1)
+        pump(server, client, first = false)
+      } catch { case _: java.io.IOException => () }
+    }
+    /** The listener and its thread first: after them no socket and no pump is added. A closed socket ends a pump's read
+      * or write, the interrupt its hold. The bound only keeps a broken run from hanging. */
+    def close(): Unit = {
+      val bound = 10.seconds.toMillis
+      quietly(listener.close())
+      acceptor.join(bound)
+      sockets.forEach(socket => quietly(socket.close()))
+      pumps.forEach(_.interrupt())
+      (acceptor :: pumps.asScala.toList).foreach { thread => thread.join(bound); assert(!thread.isAlive, "a thread of the relay outlives it") }
+    }
+  }
   /** Waits (no fixed time) until `condition` holds; the bound only keeps a broken run from hanging. */
   private def eventually(what: String)(condition: => Boolean): Unit = {
     val bound = System.nanoTime() + 10.seconds.toNanos
@@ -506,6 +559,28 @@ final class PoolSuite extends FunSuite {
     assertEquals(JdbcDatabase.service(config, sizing).use(db => db.transaction(c => integer(c, "SELECT 1"))).unsafeRunSync(), 1)
     Using.resource(BlockingJdbcDatabase.service(config, sizing, 0))(db => assertEquals(db.transaction(c => integer(c, "SELECT 1")), 1))
   } }
+
+  // The pool looks at the first connection it ever makes (an empty statement, then SHOW TRANSACTION ISOLATION LEVEL)
+  // under its validation bound V. A relay holds one of the two past V, once: the driver's read times out, the driver
+  // closes the connection, and the look is lost. Nothing else is held: the database answers at once.
+  List(false -> "first look (the empty statement)", true -> "second look (the default isolation)").foreach { (second, look) =>
+  test(s"a pool whose $look at its first connection is cut serves on the connections it makes afterwards") { configured { config =>
+    import JdbcTransactionEngine.{Acquisition, acquisitionBudget}
+    val bound = Acquisition(acquisitionBudget(2.seconds)).validation
+    Using.resource(new HeldLook(config, bound + 200.millis, second)) { relay =>
+      val factory = new Counting()
+      Using.resource(engine(relay.relayed, 2.seconds, factory)) { pool =>
+        // The first try has the cut look inside its budget: whether it is served on a second connection or ends
+        // `connection-unavailable` is not what is asserted here.
+        val first = scala.util.Try(pool.transaction(c => integer(c, "SELECT 1")))
+        eventually("the relay holds the look")(relay.held.get == 1)
+        // From here on nothing is held. A pool that can still be used serves this, on a connection made after the cut.
+        val later = scala.util.Try(pool.transaction(c => integer(c, "SELECT 1")))
+        assertEquals(later.toEither.left.map(_.toString), Right(1), s"the first try: $first; logins: ${factory.logins.get}; through the relay: ${relay.accepted.get}")
+      }
+    }
+  }}
+  }
 
   test("D10 a compatible pool opens no connection before its first transaction") { configured { config =>
     val factory = new Counting()
