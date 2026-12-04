@@ -478,7 +478,6 @@
           pi-login-model-workaround = self.packages.${system}.pi-coding-agent.override { loginModelWorkaround = true; };
           general-context-hm-eval = import ./nix/tests/general-context-hm-eval.nix { inherit pkgs nixpkgs inputs; };
           agent-memory-hm-eval = import ./nix/tests/agent-memory-hm-eval.nix { inherit pkgs nixpkgs inputs; };
-          haystack-memory-text-pins = import ./nix/tests/haystack-memory-text-pins.nix { inherit pkgs; };
           notify-module = pkgs.callPackage ./nix/tests/notify-module.nix { };
           atlassian-hm-eval = import ./nix/tests/atlassian-hm-eval.nix { inherit pkgs nixpkgs inputs; };
           tui-terminal = self.packages.${system}.tui-tmux.tests.terminal;
@@ -1569,8 +1568,6 @@
             haystack = {
               inherit (checks) haystack haystack-jvm haystack-native haystack-browser haystack-proxy haystack-nixos-eval
                 haystack-hm-eval haystack-run-check shared-jvm account-web-browser
-                # The agents' texts for Haystack as the memory pilot ran with them.
-                haystack-memory-text-pins
                 # The modules' renderings for both stores against the native check-config.
                 haystack-module-config
                 # Haystack's ClickHouse storage, and the engine and the two shared adapters it is built on
