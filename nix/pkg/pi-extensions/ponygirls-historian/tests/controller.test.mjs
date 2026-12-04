@@ -459,32 +459,27 @@ function countJournalCopies(ctx) {
 const userEntry = id => ({ type: 'message', id, parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic task', timestamp: 1 } });
 const scripted = { proposals: [], metrics: { responseChars: 2, usage: null }, meta: { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null } };
 
-test('a reconcile at rest copies no journal and writes no file or database row, on and idle and switched off', async t => {
+test('a reconcile at rest copies no journal, on and idle and switched off; switched off it writes no file and no database row', async t => {
   const { make, preferences, entries, defaults, dir, ctx } = fixture(t);
-  t.mock.method(HistorianWorker.prototype, 'run', async () => ({ proposals: [], metrics: { responseChars: 2, usage: null }, meta: { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null } }));
+  t.mock.method(HistorianWorker.prototype, 'run', async () => scripted);
   for (let n = 0; n < 40; n++) entries.push(userEntry(`before-${n}`));
   const copies = countJournalCopies(ctx);
   const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
   entries.push(userEntry('captured')); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve)); await controller.reconcile();
   const probe = new DatabaseSync(join(controller.directory, 'journal.sqlite')); t.after(() => probe.close());
-  const observed = () => ({ copies: copies(), files: stored(dir), database: probe.prepare('PRAGMA data_version').get().data_version });
-  const rest = async () => {
-    const before = observed();
-    for (let pass = 0; pass < 3; pass++) { await controller.reconcile(); controller.badge(); controller.statusSnapshot(); }
-    assert.deepEqual(observed(), before);
-  };
+  const passes = async () => { for (let pass = 0; pass < 3; pass++) { await controller.reconcile(); controller.badge(); controller.statusSnapshot(); } };
   const on = controller.statusSnapshot();
   assert.deepEqual([on.enabled, on.capturing, on.activity, on.pendingEvents, on.error], [true, true, 'idle', 0, null]);
   assert.equal(probe.prepare('SELECT count(*) AS n FROM commits').get().n, 1, 'the entry appended while on was captured and journaled');
-  await rest();
+  const copiesOn = copies(); await passes();
+  assert.equal(copies(), copiesOn, 'journal copies of three passes on and idle');
 
   preferences.write({ ...defaults, enabled: false }); await controller.settingsChanged();
   const off = controller.statusSnapshot();
   assert.deepEqual([off.enabled, off.capturing, off.error], [false, false, null]);
-  await rest();
-  entries.push(userEntry('while-off')); await controller.reconcile();
-  assert.equal(controller.statusSnapshot().pendingEvents, 0);
-  await rest();
+  const observed = () => ({ copies: copies(), files: stored(dir), database: probe.prepare('PRAGMA data_version').get().data_version });
+  const before = observed(); await passes();
+  assert.deepEqual(observed(), before);
 });
 
 test('a Historian that was never switched on reconciles at rest without a journal copy, a file write or a database', async t => {
@@ -499,19 +494,6 @@ test('a Historian that was never switched on reconciles at rest without a journa
   assert.equal(copies(), 1, 'the journal is copied once, at the first read of the settings');
   assert.equal(existsSync(join(controller.directory, 'journal.sqlite')), false);
   assert.equal(controller.badge(), null);
-});
-
-test('an entry appended after a restart over an unchanged journal is captured', async t => {
-  const { make, entries } = fixture(t); const sent = [];
-  t.mock.method(HistorianWorker.prototype, 'run', async batch => {
-    sent.push(...batch.evidence.map(evidence => evidence.entryId));
-    return { proposals: [], metrics: { responseChars: 2, usage: null }, meta: { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null } };
-  });
-  entries.push(userEntry('before-start'));
-  const first = make(); await first.reconcile(); await first.reconcile(); await first.dispose();
-  const second = make(); t.after(() => second.dispose()); await second.reconcile(); await second.reconcile();
-  entries.push(userEntry('after-restart')); await second.reconcile(); await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(sent, ['after-restart']);
 });
 
 // Regression: the kept journal was taken for current while the leaf was the one of its last read. Navigation back
@@ -530,4 +512,31 @@ test('what was said while off and then left behind by tree navigation is not cap
   const captureStart = store.state(manager.getSessionId()).cursors.find(cursor => cursor.sourceId === 'main').offset;
   const next = user('Said after switching on again'); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual({ captureStart, sent }, { captureStart: 2, sent: [next] });
+});
+
+// Regression: a pass that found nothing to record skipped the authorized section. An interval without approval
+// that only that section could observe then left no boundary, and what was said in it was admitted afterwards.
+test('a message appended while the approval was withdrawn during a paused pass is not admitted once the approval is back', async t => {
+  const { make, preferences, defaults, events, dir, ctx } = fixture(t); const admitted = [];
+  t.mock.method(HistorianWorker.prototype, 'run', async batch => { admitted.push(...batch.evidence.map(evidence => evidence.entryId)); return scripted; });
+  const manager = SessionManager.inMemory(dir); ctx.sessionManager = manager;
+  const user = content => manager.appendMessage({ role: 'user', content, timestamp: 1 });
+  const page = { entries: [], nextOffset: 0, eof: true, ready: true, gaps: [] }; let pausing = false, release = null;
+  events.emit = (_channel, request) => request.respond({
+    sources: () => [{ sourceId: 'child', rootSessionId: manager.getSessionId(), sessionId: 'child-native', agentPath: '/root/child', copiedFrom: null, reconstructedPrefixBytes: 0 }],
+    subscribe: () => () => {},
+    read: () => pausing ? new Promise(resolve => { release = resolve; }) : Promise.resolve(page),
+  });
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  pausing = true; const paused = controller.reconcile();
+  assert.equal(typeof release, 'function', 'the pass waits for its feed');
+  preferences.update(() => ({ approvedModel: null }));
+  user('Said without approval');
+  // One turn of the microtask queue runs the rest of the pass; the approval returns before anything else reads it.
+  pausing = false; release(page); await Promise.resolve();
+  preferences.update(() => ({ approvedModel: defaults.approvedModel }));
+  await paused; await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(admitted, []);
+  const approved = user('Said with approval'); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(admitted, [approved]);
 });
