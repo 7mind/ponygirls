@@ -779,7 +779,7 @@ FOR EACH ROW WHEN (
   // further, whatever the name holds afterwards. A name that holds nothing when the lock is taken, and a lock that is
   // not granted, are PostgreSQL's own errors, 42P01 and 55P03, and no refusal of the script's. Either way nothing has
   // changed.
-  test("down-035 refuses, in every mode and before a plan, a relation under the name that is neither a table nor a view: a partitioned table, a materialized view, a sequence, a composite type, a foreign table, an index and a partitioned index, each named by its kind in DOWN035.relation, with DOWN035.result|refused-another-relation and exit 3, and nothing changes; one put there while the apply or the dry run waits for its lock is refused with the same lines, whether LOCK TABLE takes it or refuses it, and stays refused, under the kind that was refused, when the view of 035 is under the name again as soon as another session can know of the refusal; a name that holds nothing by then, and a lock that is not granted within the script's 5 s, end the script with PostgreSQL's own error") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+  test("down-035 refuses, in every mode and before a plan, a relation under the name that is neither a table nor a view: a partitioned table, a materialized view, a sequence, a composite type, a foreign table, an index and a partitioned index, each named by its kind in DOWN035.relation, with DOWN035.result|refused-another-relation and exit 3, and nothing changes; one put there while the apply or the dry run waits for its lock is refused with the same lines, whether LOCK TABLE takes it or refuses it, and stays refused, under the kind that was refused, when the view of 035 is under the name again as soon as another session can know of the refusal; a name that holds nothing by then, and a lock that is not granted within the script's 5 s, end the script with PostgreSQL's own error; the lock that is taken is held by the script's transaction at its next statement") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
     db.initialize()
     val auth=new Auth(db,config)
     assert(mint(auth,session(auth,"a"),"kept").secret.nonEmpty)
@@ -859,6 +859,21 @@ FOR EACH ROW WHEN (
     // refusal of the script's; nothing has changed. This part waits 5 s of real time: the time is the script's own
     // lock_timeout, which the script sets for itself and takes from no caller, so the case cannot give it a shorter one.
     assertEquals((waiting(dryRun=false,keeps=true)(_ => ()),db.transaction(under),state()),((3,List(s"DOWN035.database|$database"),List("55P03")),(Some("v"),Some(view)),(Some("v"),true,tokens)),"the lock not granted")
+    // The lock that the block takes is held by the script's transaction after the block, at its next statement. A
+    // writer holds ch_users: the dry run takes its first lock and is seen waiting for its second, and the locks of
+    // its session on the two relations are then the view exclusively, granted, and ch_users shared, waited for.
+    db.transaction { c => clear(c); migrate(c) }
+    val (writer,writerPid)=barrier(config)
+    try {
+      exec(writer,"LOCK TABLE ch_users IN ROW EXCLUSIVE MODE")
+      val running=Future(child(script,config,Map.empty,"mode"->"dry-run"))(scala.concurrent.ExecutionContext.global)
+      McpTestFixtures.await(IO.blocking(waitingFor(db,writerPid)))(_>=1).unsafeRunSync()
+      assertEquals(db.transaction(c => Sql.rows(c,"SELECT r.relname::text,l.mode,l.granted FROM pg_locks l JOIN pg_class r ON r.oid=l.relation JOIN pg_stat_activity a ON a.pid=l.pid WHERE ?=ANY(pg_blocking_pids(a.pid)) AND l.locktype='relation' AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND r.relname IN('ch_tokens','ch_users') ORDER BY 1,2",writerPid)(r =>
+        (r.getString(1),r.getString(2),r.getBoolean(3)))),List(("ch_tokens","AccessExclusiveLock",true),("ch_users","ShareLock",false)),"the locks of the script's session while it waits for ch_users")
+      writer.commit()
+      val ran=Await.result(running,30.seconds)
+      assertEquals((ran.exit,ran.out.linesIterator.toList.last,db.transaction(under),state()),(0,"DOWN035.result|dry-run-complete",(Some("v"),Some(view)),(Some("v"),true,tokens)))
+    } finally let(writer)
   }}}
 
   // The rows that the way back judges, copies and deletes are those of the table that its third lock holds: its view
