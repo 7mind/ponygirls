@@ -31,7 +31,7 @@ function fixture() {
 }
 
 // Specified Behavioral-Active / Blackbox-Group through public extension events and real session projection.
-test('default-off is inert; 20k to exactly 23k triggers JSON checkpoint at 15% and no extra inquiry', async () => {
+test('explicit off is inert; 20k to exactly 23k triggers JSON checkpoint at 15% and no extra inquiry', async () => {
   const f = fixture(); assert.equal(f.boundary(), undefined);
   await f.command('on'); f.boundary();
   f.tokens(22999); assert.equal(f.boundary().continue, undefined);

@@ -1039,7 +1039,7 @@ in
             # Chat between agent sessions (pilot): /blabber enable <room> opts one session into one room;
             # inert without ~/.pi/agent/blabber.json (or BLABBER_URL and a token) and until enabled.
             "${piExtensions}/ponygirls-blabber"
-            # Automatic reversible context archival; /context-archive on opts in (default off).
+            # Automatic reversible context archival; /context-archive off opts out for the session.
             "${piExtensions}/ponygirls-context-archive"
             # Compaction statistics and compaction settings by session, project and
             # global scope on top of the compaction block above: /compaction. Reads
