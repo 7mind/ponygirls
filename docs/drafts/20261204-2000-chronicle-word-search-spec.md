@@ -57,6 +57,12 @@ word are matched loosely, and names made only of common words are found by meani
   `E/08-plan.txt`).
 - Rejected by the owner: (c) store every word and ask as `english` (the matching of (a) with the list size of (b)).
 
+O2 to O5 were decided by the campaign's coordinator, as was R64's rule that words joined in one MCP term by an operator
+character or a colon are a phrase. The owner keeps all five (decision Q75, 2026-12-04): "Keep all five. Further detail
+choices of this kind are the assistant's: it records each in the specification's change list and files in the inbox
+only what is costly to reverse (anything built into stored data, the API model, or another campaign's contract)." The
+change list is section 14.
+
 **O2. How a word match is shown as evidence (decided: (a)).** The API model has two kinds of evidence, `Literal` and
 `Semantic`.
 - (a) No model change. A word match is evidence of kind `Literal`: the published view, and the bytes of the typed
@@ -737,7 +743,9 @@ timestamp, then id.
 
 **R48. The ranking gets a name.** `PostgresArchiveIndex.ranking = ArchiveRanking.named("postgres-words-1", <the
 present score form>)`. A score now says something else than under the release before, so its relevance cursors
-(version 3, no name) are refused `invalid` once after the upgrade, in every mode; column-ordered cursors are not
+(version 3, no name) are refused `invalid` once after the upgrade, in every mode, `mode:lexical` included: the check
+stands on the order of the page, not on its mode **[C `ArchiveIndex.scala:165`]**, and R40's "unchanged" speaks of a
+request's statement and result, not of a cursor that the release before issued. Column-ordered cursors are not
 affected. `ArchiveRanking.unnamed` stays: `ArchiveIndexContract` forges a foreign cursor with it **[C
 `ArchiveIndexContract.scala:547`]**.
 
@@ -769,8 +777,9 @@ the bitmap of a frequent word exact.
 **[C `ArchiveIndex.scala:292`]**. It carries `i.words AS metadata_words` only when the statement has a text operand in
 hybrid mode that has a word. Every other statement reads neither the metadata lists nor `ch_search_words` and has the
 text it has without this campaign: the list page of the Archive view (no text operand; every open tab polls it), a
-statement of fields only, `mode:lexical`, `mode:semantic`, a hybrid statement whose operands have no word, and the
-count of the visible pieces (`visibleCount`).
+statement of fields only, `mode:lexical`, `mode:semantic`, and the count of the visible pieces (`visibleCount`). A
+hybrid statement whose text operands have no word reads neither list as well, but its text changes: such an operand
+has no lexical part at all (R9, R41, O5 (a)), so the statement names no fragment table either (R40).
 
 *Tests.*
 - `ArchiveWordSearchTest` (PostgreSQL): R7's table and R8's examples through `browse` in hybrid mode with a vector that
@@ -1046,7 +1055,7 @@ of these characters, so today `fn(arg)`, `alpha|beta` and `key:value` are two te
 `80-websearch-closing-parenthesis.txt`: each of the six between two words that are no stop words]**. It is the
 hyphen's case again (R63): the run is cut as stored text is. The generator of R63 has none of these characters. A
 passage that holds the two words apart is found today and not afterwards. (Ruling of the campaign's coordinator,
-2026-12-04, which the owner may strike; the alternative is to end a run at these characters as PostgreSQL does.)
+2026-12-04, kept by the owner (decision Q75); the alternative was to end a run at these characters as PostgreSQL does.)
 
 *What is lost against today.* A hyphenated or dotted term whose words are all stop words: stored `use for-each here`
 holds today the lexeme `for-each`, which typed `for-each` matches; the rewrite gives `"for each"`, an empty query, no
@@ -1057,7 +1066,13 @@ A term with one word that is no stop word still matches (`read-only` is asked as
 need). Hybrid: the nearest pieces as today, joined to their lists by id; the lexical leg takes its best
 `candidatesPerLeg` pieces from `ch_search_words` (profile compatible, list matches, authorized, scope) and joins
 `ch_search_chunks` for the vectors of those. The empty query lists the sessions with a piece, as today (every search
-row has a list, R20). The scope's predicate stands on the list row's `session_id`.
+row has a list, R20). It is the typed text being empty, tested where today's code tests it **[C `Search.scala:322`]**;
+every other typed text is bound rewritten. A text without a lexeme (`->`, blanks only) is no empty query: it matches
+nothing in lexical mode, today and rewritten alike **[O `…/out/81-empty-tsquery.txt`: production's server, own
+strings]**. The scope's predicate stands on the list row's `session_id`. Today's lexical leg tests the vector's
+dimension before its limit **[C `Search.scala:339`]**; the list row has no vector, so the leg selects without that
+test and keeps it where it joins `ch_search_chunks`. The candidates differ from today's only where a piece of a
+compatible profile holds a vector of another dimension **[I]**.
 
 **R66.** `PostgresSearch.searchLegacy` (the suites' oracle) computes `ch_passage_words(ch.value)` in its statement and
 takes the same rewritten text, so that it stays the oracle of the same rule.
@@ -1135,6 +1150,14 @@ the searches); U3 only runs it. U3 and U4 can run at the same time, and the seco
 strings and the
 browser test can be a second agent's work on the same branch; they land with the server change, never before it.
 U1 is small enough to precede everything in one short session; U2 is the largest (three suites and two scripts).
+
+**Rulings for U3 and U4** (2026-12-04, before either was built; section 14). The clause "; Dashboard Hybrid and MCP
+read the same word lists" of `CONTRACT.md`'s item 3 holds only when both units are on `main`: neither writes it, the
+coordinator adds it then. "`SearchIndexTest` (PostgreSQL cases)" in U4's row means what the PostgreSQL leg of
+`SearchIndexContract` needs to store its corpus (a searched word stands in the chunk JSON's `text`); the contract's
+assertions are not edited. Test fixtures that both units need are extended beside what is there; the second unit to
+land rebases. `ArchiveIndexContract` and the port's wording change only as sections 7 and 10 state: what would bind
+another store beyond that goes to the owner first (Q75).
 
 **Files of the plan that other branches changed in the last two days** (`git log --all --since="2 days ago"`, commits
 not on `main` at the base; read 2026-12-04 20:25 UTC):
@@ -1254,3 +1277,16 @@ Of the texts one sentence of R64 blocked: its example `a|b` holds a stop word, a
 measured only at the end of a run. Both are corrected here, the second by a further measurement
 (`…/out/80-websearch-closing-parenthesis.txt`); the sentence on `or.` and the word "whitespace" in R62 were made
 exact as the reader noted. These last corrections were not reviewed again.
+
+**Before U3 and U4 were built (2026-12-04).** A drafting agent wrote their briefs and review material from this document
+and reported where it leaves behaviour open or disagrees with itself. The rulings below are the coordinator's (decision
+Q75).
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| Q75 | The owner keeps O2 to O5 and R64's phrase rule, and says who decides further detail choices | section 1, R64 | decision Q75 |
+| P-A | A hybrid statement whose text operands have no word names no fragment table and reads no list: its text changes | R69 | R69's list against R9, R40, R41 and O5 (a); the drafting agent's report |
+| P-B | An unnamed relevance cursor is refused once in `mode:lexical` too | R48 | R40 against R48; read in the code |
+| P-C | "The empty query" is the typed text; a text without a lexeme matches nothing, today and rewritten | R65 | the drafting agent's report; measured |
+| P-D | The dimension test of the lexical leg stays at its join | R65 | the drafting agent's report; the coordinator's ruling |
+| P-E | Who writes item 3's clause on MCP; what U4's row means by `SearchIndexTest`; shared fixtures; the port's wording | section 12 | the drafting agent's report; the coordinator's rulings |
