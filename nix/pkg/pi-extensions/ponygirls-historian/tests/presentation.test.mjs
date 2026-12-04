@@ -197,17 +197,23 @@ test('a configuration fault shows the error alone and asks for attention', () =>
   assert.ok(view({ kind: 'fault', message: 'Invalid Historian defaults' }, COLORS).render(80)[1].includes(colored('error', 'Invalid Historian defaults')));
 });
 
-test('the /pony overview repeats the pane\'s state with the state and activity facts, and every error first', () => {
+test('the /pony overview repeats the pane\'s state with every error first, then the state and the activity, in at most four facts', () => {
   assert.deepEqual(historianOverview(quiet, HOME, NOW), { state: { text: 'off · global', state: 'settled' }, facts: [[
     { label: 'State', value: [{ text: 'off (global setting)', state: 'settled' }, { text: 'not capturing this session' }] },
     { label: 'Activity', value: [{ text: 'idle' }, { text: 'nothing pending' }, { text: 'no commits this run' }] },
   ]] });
+  // A journal pass in progress is work in progress, as on the border badge; between passes the row is the pane's state.
   const working = historianOverview(busy, HOME, NOW);
-  assert.deepEqual(working.state, { text: 'on · session', state: 'ok' });
+  assert.deepEqual(working.state, { text: 'journaling', state: 'running' });
+  assert.deepEqual(historianOverview({ ...busy, activity: 'idle' }, HOME, NOW).state, { text: 'on · session', state: 'ok' });
   assert.deepEqual(working.facts[0][1], { label: 'Activity', value: [{ text: 'journaling', state: 'running' }, { text: '2 pending' }, { text: 'last commit 2m ago' }] });
   const broken = historianOverview(failing, HOME, NOW);
-  assert.deepEqual(broken.state, { text: 'attention', state: 'attention' });
-  assert.deepEqual(broken.facts[0].map(fact => fact.label), ['Error', 'Markdown error', 'State', 'Chronicle error', 'Activity']);
+  assert.equal(failing.activity, 'journaling');
+  assert.deepEqual(broken.state, { text: 'attention', state: 'attention' }, 'attention outranks work in progress');
+  // Three errors at once: they and the state fill the widget; the activity stays in the pane.
+  assert.deepEqual(broken.facts[0].map(fact => fact.label), ['Error', 'Markdown error', 'Chronicle error', 'State']);
+  const oneError = historianOverview({ ...failing, projectionError: null, chronicle: quiet.chronicle }, HOME, NOW);
+  assert.deepEqual(oneError.facts[0].map(fact => fact.label), ['Error', 'State', 'Activity']);
   assert.deepEqual(historianOverview({ kind: 'fault', message: 'Invalid historian preferences' }, HOME, NOW), { state: { text: 'attention', state: 'attention' },
     facts: [[{ label: 'Error', value: [{ text: 'Invalid historian preferences', state: 'error' }] }]] });
 });
