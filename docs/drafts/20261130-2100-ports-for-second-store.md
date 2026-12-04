@@ -3300,7 +3300,327 @@ The ports' own files no longer name PostgreSQL: `Metadata.scala` and `Auth.scala
 the adapters stand in `JdbcTransactions.scala`, `PostgresMetadata.scala` and `PostgresAuth.scala` (a move of text;
 the statement trace of 14.7's suites is equal: 255 cases, 11,930 units).
 
-## 15. Manure's replies when the store fails, and a file's answer (slice M-R1, 2026-12-03)
+## 15. Chronicle's publications on a third store (slice A3, 2026-12-03)
+
+Branch `agent/chronicle-clickhouse-publication`, base `ad96fc32d`; evidence
+`.local/storage-ports/evidence/chronicle-clickhouse-publication/`. The slice builds the publication of Chronicle's
+storage on ClickHouse (the design `20261201-1717-chronicle-clickhouse-design.md`, slice A3 of its section 7):
+`publishProblems`, `publicationParent` and `retire` of `SessionArchive`, the passages and chunks of `SessionReads`,
+`sweepStaged` and `retire` of `StorageMaintenance`. **No sentence of a port is changed, and no statement of
+PostgreSQL.** What changed beside the storage: the registrations of contract cases, one property of a backend and
+one part of a store (15.2).
+
+### 15.1 The sentences, and what keeps them on this store
+
+| Sentence (`SessionArchive`, ''Publications'' and ''Retirement''; `StorageMaintenance`) | Kept by |
+|---|---|
+| "No reader reads anything of a staged generation … a view that names the staged generation is not found" | a staged row is a generation's only through a `ch.batch` row, which a reader reaches only through a segment of a published version; the generation's row is `staged` until its switch, and a view asks for `published` |
+| "One atomic unit makes the staged generation the source's published one … and its job Complete" | the switch is one unit: one block, or nothing |
+| "The claim must be current when the unit ends: a lease that ends inside it leaves nothing of it" | the unit reads the claim's authority at its head and relies on the lease: the server refuses the block once the lease has ended by its clock |
+| "never by one of an older revision … its job ends superseded" | `PublicationRules.switch` over the source's row as the switch's unit reads it, which names the published generation's revision |
+| "a part is written whole, together with the step at which a repeat starts, or not at all" | the record's unit; a part whose staging or record failed is named by nothing |
+| "a store keeps a row as first written, and a passage's final values when it closes" | a part records the range of points it adds, above the last point a recorded part added; an open passage's row is not staged |
+| "A publication of another run of the job … continues nothing: what the job had staged before is abandoned at its start" | the start's unit deletes every other staged generation of the job, each a step of the security epoch |
+| "Embedding parts of the run that are discarded make its staged pieces be written again from the first step" | `discardCheckpoints` reads the run's staged generation in its unit and marks it; the publication deletes the recorded parts of its pieces in bounded units |
+| "A store that records a part only under a current claim … never raises LeftoverStaging" | so here: a part's record needs the claim's job Running under its fence and run with the lease not ended, at the unit's head and at its commit |
+| "A store that makes a piece searchable as it stages it … has no last phase, and its resume hint names nothing" | so here (`StoreAdapter.lastPhase` is false for this backend) |
+| "At the switch the parent must still be the source's published generation: otherwise nothing is published and the staged generation is abandoned" | the switch's unit; the abandoned one is deleted by the job's next start or by `sweepStaged` |
+| "A version reads as a root of the same revision … reads" | the version's own ranges replace what its parent held there (`PublicationRules.ownRanges`), by segments as PostgreSQL's |
+| `retire`: "It may fail or be interrupted at any step and be repeated; the store's maintenance completes what it leaves" | each unit reads its entry again; an entry is deleted by the unit that finds nothing left of it |
+| `StorageMaintenance`, ''Bounded'' | a unit changes at most 500 recorded parts (`StorageLimits.maintenanceRows`) and one row more |
+| ''The security epoch tells of one step'' | `sweepStaged` advances it in the unit that deletes a staged generation; `retire` puts no counter |
+| ''Safe beside writers'' ("never with a run continuing a generation that is being removed") | the sweep's unit reads the staged generation and its job again at its own head: it and a claim of that job are two units of one queue |
+
+### 15.2 The contract suites
+
+- **A backend's property, `StoreAdapter.lastPhase`** (true unless a backend says otherwise; false for
+  `ClickHouseAdapter`). The cases of a publication's last phase are defined for the stores that have it (the
+  design's C9): in `PublicationContract` the value "search entries" of the two loops ("nothing of a generation is
+  read before its switch…", "a repeat continues and publishes once…"), "the resume hint…", and two cases whose
+  fixture stops a publication between its last part and its switch by a fault of that phase
+  (`StoreOperation.SearchEntries(0)`): "a staged step is progress…" and "discarded embedding parts make a stopped
+  publication write its staged pieces again…". The design had expected the last one on every store (its 2.4, the
+  cases that hold points 3 to 5); `ClickHousePublicationTest` holds both by a stop at the switch.
+- **A part, `StorePart.Uploads`** (A6), for the four upload cases of `StorageMaintenanceContract`: no part named
+  uploads, and the cases fail `NotBuilt` there.
+- **Legs added** (ten): `PublicationContract`, `StorageMaintenanceContract`, `TransientRecordContract`,
+  `ProviderHoldContract`, `ProviderBackoffContract`, `ProviderCoolDownContract`, `AnnotationContinuationContract`
+  (and its rerun under the waiting order), `ClaimOrderLargeContinuationContract`, `ClaimOrderReplayContract`.
+  Their cases were registered by `test`; each is now registered by the parts its body uses (`on(parts)(name)`), a
+  case that needs content, jobs and publications alone with those three. Bodies and assertions are unchanged.
+- **Registrations that name more than those three**, each found by a run of the leg in which the case failed
+  `NotBuilt` for the other part (or, for two, hid it: the stub's callback of "Fenced record: the owner's indexing
+  turned off while the call runs…" calls the owner's choice inside a model call):
+  - `StorePart.Accounts`: of `PublicationContract` "an incremental generation reads as a full one…" (it retries
+    the last job), "the parent of a publication…", "a claim that is no longer current publishes nothing…", "an
+    explicit rebuild's publication retires…", "a claim that its owner's indexing no longer admits…"; of
+    `TransientRecordContract` "a transient failure of the publication holds the job with back-off…"; of
+    `ClaimOrderReplayContract` "T10 (24 Nov shape)…" and both "T10 (25 Nov STARVATION)…"; of
+    `AnnotationContinuationContract` "G2-T5…" and "SWITCH (iii) off then on…"; of `ProviderHoldContract` both
+    "Fenced record: the owner's indexing…" and the three "Retry: …"; of `StorageMaintenanceContract` "a pass
+    changes no answer…", "a second pass right after a pass…" (both also Find and Context), "the loop runs the
+    store's steps…", "what a purge left of a source…", "a staged generation whose job ended is removed by
+    sweepStaged, and the job's retry publishes afresh"; and of `StoreFailureContract` "a maintenance pass whose
+    step the store fails…", which purges a source and reads what the purge left: **it waits for A5**.
+  - `StorePart.Find` and `StorePart.Context`: of `StorageMaintenanceContract` "every step of a store without work
+    succeeds…" and "a retirement that nothing ran after the switch is completed by retire…" (the fixture's reads
+    include Find and the context of a message), and "what ended upload attempts received…" (also Uploads).
+  - `StorePart.Uploads`: the four upload cases of `StorageMaintenanceContract`.
+- **Bounds on the ClickHouse leg** (owner decision Q328; each stated beside its case with the measurement, and
+  each case seen to pass there when run to its end under a scratch bound of 30 minutes): `ClaimOrderLargeContract`
+  "T11 (25 Nov restart), flag on…", 15 minutes (282.6 s at a load of 29 to 58, mean 42; 268.0 s at 27 to 39; its
+  registration gained a tag by which the leg's bound finds it, as the flag-off case has one);
+  `ClaimOrderLargeContinuationContract`'s one case, "U4c large…", 15 minutes (274.0 s at a load of 38 to 87, mean
+  59; the leg's class states the bound of its suite, which is that one case).
+- **Counts** (the lane's run on the merged tree, `legs.txt` and `not-on-clickhouse.txt` of the evidence): 37 suites
+  on the leg; the registrations that waited for `StorePart.Publications` (78 by A2's count, over 16 contracts) run
+  or name the part they still wait for. Waiting now, over 25 contracts: Accounts 67, Find 11, Context 9, Uploads 4.
+
+### 15.3 Where the design and the code differed, and what was built
+
+- **Keys.** `ch.batch` is `<lineage>/<kind of row>/<origin>/<n>` and `ch.lseg`
+  `<lineage>/<kind of row>/<since>/<lo major>/<lo>` (the design: `<generation>/<phase>/<n>` and
+  `<lineage>/<kind>/<origin>/<lo>`): a read's one statement declares the lineage's segments and recorded parts of
+  one kind of row, and a segment that a later version closes and its remaining part have one origin and one lower
+  end. `ch.lver`, `<lineage>/<version>`, is new: the latest version of a lineage, and the run of each version for
+  the reuse of accepted work. `ch.retire` is `<source>/<what>/<id>`.
+- **A stage is one table** (the engine's): a part of the passages names up to three stages and a part of pieces two
+  (pieces, vectors), one `ch.batch` row for each kind of row; the design had one stage a part.
+- **The generation's row** is written with the last part of the passages (staged, with the counts and the cut),
+  not by the start: nothing reads it earlier, and the staged generation's row is rewritten at every part.
+- **An open passage's row is not staged**, as the design read the port; what the design had not seen: the spans
+  that later steps release of it name it by its id alone, and a repeat is not given its row again. The staged
+  generation's row keeps the id and ordinal of the passages open at its step.
+- **The source's row names its published generation with that generation's revision, lineage and version**: the
+  session's view, the switch's monotonic rule, the lineage a root replaces and the published lineage of a reuse
+  are read with the authority and cost no statement.
+- **Retirement on this store** has no search entries to remove (a piece is searchable through the published
+  generation alone). `retire` takes the names of the vectors' stages of a replaced lineage; the design's list
+  (`ch.batch`, `ch.lseg`, `ch.gtag`, `ch.ltag` of what a switch left without a reader) is the retirement of the
+  generations that an explicit rebuild retires, which comes with rebuilds (A5).
+- **Not built, and said so in the README**: the tag counts and the search's scope row (`ch.ltag`, `ch.gcount`,
+  `ch.gtag`, `ch.pub`), which no port reads before search (A4b); in the reuse of accepted work the precedence of a
+  checkpoint that the published lineage's root took by reference, which PostgreSQL has and no contract case holds.
+
+### 15.4 Evidence
+
+`verification.txt` indexes it: the lane's reports with `legs.txt` (every case of the leg with its time) and
+`not-on-clickhouse.txt` (every registration that waits, by part); `bound/` (the two cases run to their end under a
+scratch bound, with the load every 15 s); `mutations/` (15 mutations of the storage, each reverted, each failing a
+case of the leg: among them a part's record that decides from an authority read earlier, a generation visible before
+its switch, rows read of another origin, a stale claim that starts, a retired generation left readable, a sweep
+that deletes a live run's staged generation, a unit of the maintenance beyond its bound, the lineage's precedence
+reversed); the costs printed by `ClickHousePublicationCostsTest`.
+
+### 15.5 Found, and not changed
+
+- `AnnotationContinuationContract`'s rerun under the waiting order had legs on two stores; the third has one now.
+- The paragraph "Tests" of Chronicle's README still stated the legs' counts of slice A1; it states today's.
+- A piece's `words` (the text index of `ch_pieces`) holds the fold of the piece's text, summary and tags, as
+  PostgreSQL's document does: the lexical rule over it is A4b's to settle (Q254), and with it what the column holds.
+- The vectors of the pieces that a later version of a lineage wrote again keep their stage's name until the lineage
+  is replaced: a stage is named whole.
+- A read of what a version holds declares the lineage's segments and recorded parts of one kind of row: it grows
+  with the lineage's versions and parts (the engine reads every version of a declared kind's prefix), not with the
+  archive. A long lineage's reads are for the measurements of A7.
+
+### 15.6 The merges with the integration branch (2026-12-03)
+
+At `d0c47dc4c` (A2-2: the sentence of `JobClaims` on what a claim ends on its way; a start that ends an older
+unfinished job clears the stage of its last failure) nothing met: git merged `ClaimOrderLargeTest.scala`, where A2-2
+had written beside the declared bound of the flag-off case and this slice below it, and Chronicle's README. At
+`069d20b7c` (G3+, S2-B1-3, the provider's notice) the slice met G3+ in this file alone: each had appended a section
+12. Both are kept, G3+'s as 12 and this one after it; the resolution left one line of the conflict's markers in
+this section, which the merge at `0bcdd29d7` found and removed. At `4f8306468` (H12, the collector's spool wait;
+S2-ML; S2-B5) nothing met: nothing of it is under Chronicle's server or `shared/`. At `0bcdd29d7` (R4, the worker's
+poll as a call of the retrieval store; S2-B5-4) the slice met R4 in this file alone, each with a section 13: R4's
+is 13 and this one was 14 from then until the merge at `ae090e53c` (15.7), which made it 15. Chronicle's layout
+number on the integration branch was 4 at the four merges: this slice's is 5.
+
+### 15.7 After the first review, and the merge with A4a and C2a (slice A3-2, 2026-12-03)
+
+The slice's second author; the first one's candidate was `fd86dc4b6`. One review family approved with five
+advisories, the other required five changes; the integrator ruled on all ten. **No sentence of a port is changed.**
+Evidence: `round-2/` under the slice's evidence.
+
+**The merges.** At `21c960fe1` (A4a, C2a, S2-B3) the slice met A4a in its own package and C2a in the start. Four
+files conflicted, and both sides' work stays whole in each:
+
+| File | From this slice | From the integration branch |
+|---|---|---|
+| `UnbuiltPorts.scala` | the publications and the passages taken out | Find and the context of a message taken out; no member is left, and the trait says so |
+| `ClickHouseStorage.scala` | the units of a publication and of the maintenance in `Units`; `paged` answers the generation's row | `Units.CollectorReport`; `paged` takes the bound of the extent's statement (git merged this part of the file, and it did not compile: A4a's two callers take the tuple of five) |
+| `ClickHouseAdapter.scala` (test) | `StorePart.Publications`, `lastPhase`, the names of the statements over a generation | `StorePart.Find`, `StorePart.Context`, the names of A4a's statements |
+| `chronicle/README.md` | "What is not built": the sentences of publications | the same paragraph: Activity's reads, the hints and Find's index |
+
+This file merged without a conflict there. At `096b4a0f1` (A4a-2, S2-B3-2, the ninth
+landing) the README alone conflicted, in four places: the cost table's lead-in, "What is not built", and twice in
+"Tests.", which A4a-2 had given the form of two tables made by `chronicle/scripts/clickhouse-legs.py`. That form is
+kept, with this slice's parts, its sentences of a publication's last phase and of the declared bounds, and its two
+suites in the list; the tables are the script's output over the lanes of the final tree. At `4c840fbd8` (other
+sessions' work on `main`, the plan's Log) nothing met. At `ae090e53c` (S2-PM, Manure's ports for a second store)
+this file conflicted: S2-PM had landed with a section 14 of its own. Both sections are whole, Manure's
+first as 14 and this one after it as 15; its subsections and the references to them inside it follow (15.2 in the
+head of the section and in the paragraph of the registrations below, 15.7 in 15.6), and nothing outside this file
+named them. The layout number is 5 (A4a added no kind).
+
+**Cases that began to run.** One run of the lane on the first merged tree (`b4cc10199`): 46 suites, 447 cases, one
+failure. Eight cases run there because both parts are on the store now. Seven pass: of
+`SessionMessageSearchContract` "historical text pin charges current view metadata without following HEAD",
+"published annotations and generated tags are excluded from selected text find" and "full generation pin echoed,
+old source and indexed pins survive append and replacement"; of `MessageContextContract` "exact old source and
+indexed pins survive append and republication; foreign pins never fall back"; of `SessionReadsContract` "an id the
+reader may not read is answered as an id that names no session, by every read, and nothing is charged for it"; of
+`StorageMaintenanceContract` "every step of a store without work succeeds…" and "a retirement that nothing ran
+after the switch is completed by retire, and the replaced generation's view reads as before". The eighth failed:
+`ExpressionHintsContract` "Archive uses authorized live HEAD metadata plus the published tag union, independent of
+clauses", at `ExpressionHintsTest.scala:75`, `assertEquals(labels(f,"a",archive,"tag:"),List("head-tag",
+"published-tag"))`, with `List("head-tag")`: it needs the tags of a head's published generation, which neither
+slice built (the tag rows of a publication are the search's, A4b; the hints read a head's description alone; the
+fixture plants no such tag). It is no defect of the publication and none of A4a's code.
+
+**Registrations changed (two), and one part added.**
+
+- `StorePart.Search` (A4b: the search index and what it keeps of a published generation, its tag counts and the
+  scope row), which the in-memory and the PostgreSQL store have as they have every part. The hints' case above is
+  registered `on(StorePart.Publications, StorePart.Search)`: it waited before, for publications, and goes on
+  waiting for the part it needs. No other case is under Search.
+- `PublicationContract` "a claim that is no longer current publishes nothing…" (the review's advisory A3) was
+  registered with Accounts alone, and its second half arms a part of a publication's last phase
+  (`StoreOperation.SearchEntries(0)`), which this store's fixture refuses: its registration is guarded by
+  `adapter.lastPhase`, as the three of 15.2 are. It is listed under the last phase and under Accounts.
+
+**The five required changes.**
+
+1. *A record formed before a rewrite passed after it* (`stale-batch-after-rewrite`): **built.** A unit of a
+   publication that writes for a part compares the staged generation's row at its head with the row its call
+   holds, whole, before it records a stage or puts a row (`Publication.held`, `SGenRow.same`); the switch takes the
+   staged generation by the same comparison; the row carries `invalidations`, which every invalidation advances
+   (`Publication.invalidate`). Comparing without the count is not enough: a call that has recorded no piece holds
+   the very row that a removal of no discarded piece leaves. No caller overlaps two publications of one claim
+   today; the unit is where the decision is made, so it is closed there. Cases: `ClickHousePublicationTest`, "a
+   unit of a publication writes only on the staged generation as its call holds it…", in five places of an overlap
+   (the first call held before its record of the passages; before its first record of pieces, the case of the
+   count; before its last, the reviewer's schedule; before a removal of discarded pieces; before its switch). On
+   `fd86dc4b6` all five fail (`round-2/repro-fd86dc4b6/`): the held call answers true, or an `internal` refusal
+   where the passages were recorded under it, and in the reviewer's schedule a page of the published generation
+   reads `projection`. The layout number stays 5: no store of that layout exists outside the slice's suites.
+2. *A switch in doubt is visible* (`ambiguous-switch-visible`): **not a defect; nothing built.** A unit whose
+   outcome is unknown is whole or absent, which is the engine's guarantee and what a commit with a lost answer is on
+   PostgreSQL, and the port says what the call does: "A failure of the store inside a part is a [[StorageFailure]];
+   whatever its class, the parts written before it stay staged." There is no reconciliation inside the call. Held
+   by three cases of `ClickHousePublicationTest`: "a switch whose block landed while its answer was lost, the
+   server away beyond the unit's deadline…" (the caller is told `OutcomeUnknown`; the generation, the view and the
+   job Complete are read through another engine, whole; the claim made again answers false and writes no block),
+   "a switch whose block never reached the server…" (found absent, and the claim made again switches), and, added
+   here, "a switch whose block landed while its answer and the answer to its repeat are withheld, the server there
+   all the time…" (the reviewer's schedule: the other engine's reader reads the generation whole before the caller
+   is told anything; then `OutcomeUnknown`; a further call through either engine answers false and sends no
+   block).
+3. *A lost answer is not recognised* (`lost-answer-not-recognised`): **not a defect; nothing built.** The port:
+   "False as well when an earlier call of the claim already switched (the claim is no longer current then): the
+   answer does not tell these apart." `PublicationContract`'s case "a repeat continues and publishes once: after a
+   failed part of its … a publication's next attempt asks its rows from the step the store kept, writes no
+   finished phase again, calls no model and switches to the staged generation; a further call of the claim
+   publishes nothing" asserts it on every leg (`assert(!store.archive.publishProblems(repeated.claim,
+   repeated.rows))` after the switch).
+4. *A retired generation stays readable* (`retired-generation-remains-readable`): **not a defect; nothing
+   built.** Two things are called retirement, and this is the place of this record that tells them apart. A
+   *retirement* (`retire` of the port, `retire` of the maintenance, `Retiring`, and every sentence of this section
+   that says "retire" of a lineage, of parts or of stages) removes what the switches left without a reader:
+   ''Retirement'' in `Core.scala`, "Neither changes what a read of a session or of a raw file answers, nor a hit of
+   a search". `StorageMaintenanceContract`'s case "a retirement that nothing ran after the switch is completed by
+   retire, and the replaced generation's view reads as before" asserts it, on this leg too since the merge. A
+   generation is *retired*, and unreadable (`indexed-view-retired`), only under the marker `retired` of its row,
+   which the switch of an explicit rebuild's publication sets (A5); a reader's unit reads the marker with the view
+   it selects (`Reads.selected`; "a reader's answer is of one state while a generation is retired beside it").
+5. *The joins take the server's default strictness* (`implicit-join-strictness`): **built.** Both joins of
+   `Generations.Held` state `ALL`. Case: "what a generation holds is read the same whatever strictness the
+   server's profile gives a join that states none…": over a wire that adds `join_default_strictness = ANY` to
+   every request, a page across the boundary of two recorded parts of a root and every page of its passages, spans
+   and chunks read as under the normal profile, also once the root's pieces are held in two segments (the outer
+   join's case: a stage in several ranges). On `fd86dc4b6` it fails: `projection`. The package has no other join.
+   Its `IN` subqueries (a claim's statement, the segments of a revision's content, the stages and the ordinals of
+   a generation's rows) compare columns that hold no `NULL`, and its `UNION`s say `ALL`. A4a's statements have no
+   join, no `IN` subquery and no `UNION`; their windows state their frames. **The engine pins no setting of this
+   kind**: `join_default_strictness`, `join_use_nulls`, `union_default_mode` and `transform_null_in` travel with no
+   request, and its README leaves them to the adapter's statement ("An adapter's own statement"). Nothing under
+   `shared/` is changed; whether the engine should send them for every adapter's statement is for its list.
+
+**The advisories.** A3: the registration above. A4: two cases of `ClickHousePublicationTest` for the answers of
+the switch that no case reached on this leg, arranged through the fixture (`storePublication`, `plant`): "a
+publication that meets a published generation of a newer revision at its switch publishes nothing and its job ends
+superseded…" and "a version whose parent is no longer the source's published generation at its switch publishes
+nothing and its staged generation is abandoned…" (the next attempt deletes it at its start with one step of the
+security epoch and publishes a root). A1 (the reuse's second precedence) and A2 (the tag counts and the scope row):
+no code; the README's "What is not built" names A1 as a precondition of rebuilds on this store (A5) and A2 as work
+of the search's slice (A4b), which changes a part's record and the switch, raises the layout number and moves the
+pinned costs. A5: `PublicationContract`'s "a repeat continues and publishes once: after a failed part of its
+passages…" keeps the leg's 5 minutes: 220.1 s in the lane on the first merged tree (load 16 to 54).
+
+**Mutations.** 24, each failing its cases on the leg and reverted (`round-2/mutations/`): the first candidate's
+fifteen, three of them made again because the text they change was changed (the record's comparison, the join,
+the invalidation), and nine new: the record of the passages, of the pieces, the removal of discarded pieces and the
+switch each taking the staged generation whatever its row; an invalidation that does not advance the count (the
+case of a call that has recorded no piece alone fails of it); each of the two joins without `ALL`; a switch that
+does not see a newer published revision; a replaced parent that leaves the staged generation unmarked.
+
+**Found, and not changed.** `ChronicleHints`' Scaladoc and the fixture of the hints said that the tags of a
+published generation "come with publications (slice A3)"; by the ruling they come with the search's rows (A4b). The
+fixture's comment and the README say so now; the Scaladoc is A4a's main source and is as it was. The lane is one
+runner under the fixture's bound of an hour for its command (`nix/tests/with-owned-clickhouse.py`): 2 711 s on the
+first merged tree.
+
+### 15.8 After the second review (slice A3-2, 2026-12-03)
+
+Candidate `03d1b92b7`. One required change, built; two advisories of text and evidence.
+
+**A parent's rows read after its lineage was retired** (`retirement-breaks-in-flight-parent-read`). An incremental
+publication reads rows of its parent between its units (`ProblemRows.Stored.carried` and `members`). A root of the
+same source that switches meanwhile moves the source's pointer and leaves the parent's lineage to a retirement,
+which takes the names of that lineage's vectors away; the lineage's latest version does not move. The read then
+passed the claim's check and the check of the latest version, found the parent's pieces and no vector, and ended
+`projection`, before the switch could answer false and abandon. **Built**: a read of the parent checks, in its own
+snapshot and beside the latest version, that the parent is still the source's published generation (the source's
+row is read with the claim's authority: no statement more), before it reads a name. A retirement clears a lineage's
+names only in a unit that reads the source's pointer off that lineage (`Retiring.step`), so a snapshot that shows
+cleared names shows the moved pointer. Where the parent is no longer published the read stops the parts
+(`Publication.Replaced`) and the publication goes to its switch, which decides at its own head as for any
+publication: the port's sentence, "otherwise nothing is published and the staged generation is abandoned (the job's
+next attempt asks for its parent again)". There is one implementation of abandonment, the switch's. That path
+cannot publish: a generation is published once, under an id of its own, so the pointer never returns to the parent;
+and the step of the pieces is below the publication's steps, which a completed switch refuses.
+
+Case, `ClickHousePublicationTest`: "a version whose parent a root replaced while its publication was under way
+reads nothing of a retired lineage and publishes nothing…", once with `retire` of the port and once with the
+maintenance's `retire`: the version is paused before its first read of the parent's pieces (the rows it is given
+are wrapped, as the contract's cases wrap them); another job of the source switches to a root by the port's own
+`publishProblems`; the retirement runs; the read goes on with the claim current and the lease intact. The call
+answers false, the staged generation is abandoned, the job is Running under its claim, nothing of the version is
+published or held by a version, and a reader reads the root. On `03d1b92b7` both end `projection`
+(`round-3/repro-03d1b92b7.log`); with the check removed (mutation m25) both end `projection` again.
+
+**How the second job comes to be claimed today.** By no operation of a port on this store: `ClaimRule.blocked`
+keeps one Running job for a source and a profile, and a job of the same source under another profile needs the
+owner's target to change, which is the owner's profile switch (A5); a rebuild's new run makes the old claim's
+reads stale before it could publish. So the case arranges it by the fixture: the first job's row is set Running
+again under the claim it had (`plant`), and that claim's root switch and the retirement are the ports' own. The
+slice that makes the schedule real is A5.
+
+**PostgreSQL in the same schedule** (read, not run; nothing changed): `PassageStorage.retireLineageStep` queues
+the replaced lineage's generations for the retirement of their search rows (`ch_generation_retirements`, `payload`
+false) and deletes `ch_lineage_tags`; `members` and `carried` read `ch_chunks` (`value`, `embedding`) through the
+lineage's segments, which that retirement leaves. The reads go on answering and the publication ends at its
+switch, abandoned, as the port says.
+
+**The first review of this candidate** (lost for its form; its verdicts were read): the README's bullet of
+`SessionReads` said the default view is the head revision and that a view naming a generation is not found "since
+this store has published none": it says what `Reads.selected` does since A3. The evidence's `legs.txt` left out the
+rerun leg `ClaimOrderAnnotationContinuationClickHouseTest` (12 cases): its script lists both legs of the contract.
+`retired-parent-still-readable` (the marker set on a published parent by the tests' hook) is ruled no defect: the
+port sets the marker only in a rebuild's switch, which makes another generation the published one in the same unit.
+
+## 16. Manure's replies when the store fails, and a file's answer (slice M-R1, 2026-12-03)
 
 Record of slice M-R1, branch `agent/manure-store-replies`, from `0c88d6159`. Section 14 pinned what each caller of
 Manure does when a unit of the store fails, changed no reply, and left three replies to the owner (14.1, 14.9). He
@@ -3308,10 +3628,10 @@ decided them: Q354 ("every `503` for a failure of the store carries `Retry-After
 a recovering finish answers `503` with it when the store failed"), Q355 ("open before answering"), and, on what
 the slice found while it built them, Q371 (one line of an existing case) and Q373 (one rule for the account plane,
 and the admission at a recovering finish). This slice builds them and nothing else: no ClickHouse code, no port's
-signature, nothing under `shared/`. On PostgreSQL the units of work and their statements are as they were (15.5).
+signature, nothing under `shared/`. On PostgreSQL the units of work and their statements are as they were (16.5).
 Evidence: `.local/storage-ports/evidence/manure-store-replies/`, with `verification.txt` as its index.
 
-### 15.1 One word for a failure of the store
+### 16.1 One word for a failure of the store
 
 The service already knew a failure of the store from every other failure where a later part of an operation fails
 (`LaterParts`, 14.4): the four classes, and the failure type the wiring names for its store
@@ -3320,7 +3640,7 @@ store's admission (`RuntimeFailure` `admission-full`, `admission-timeout`, `runt
 the engine's writers' queue and readers' admission) is no failure of the store by it, on either store; where it is
 answered like one, it is named beside it (`Artifacts.AdmissionRefusals`).
 
-### 15.2 The account plane's `503` (Q354, Q373)
+### 16.2 The account plane's `503` (Q354, Q373)
 
 Before any line changed, every way in which a route of the account plane answers `503` was listed by cause and
 observed on both stores (`part-a/account-plane-503-by-cause.md`: 14 requests, each unit of work of each failed with
@@ -3345,7 +3665,7 @@ them one. An account path under a content host is no route of the plane and has 
 The probe run again on the slice (`part-a/account-503-before-and-after.tsv`): of the 600 observations 422 changed,
 all from `503` without `Retry-After` to `503` with `5`; no `503` is left without it.
 
-### 15.3 A finish that finds its artifact `publishing` (Q354, Q373)
+### 16.3 A finish that finds its artifact `publishing` (Q354, Q373)
 
 `Artifacts.finish` recovers such an artifact and answers by what became of the recovery. One predicate decides,
 `Artifacts.handedOn`: whether the recovery could not be made now.
@@ -3353,10 +3673,10 @@ all from `503` without `Retry-After` to `503` with `5`; no `503` is left without
 | The recovery | The finish | The artifact |
 |---|---|---|
 | succeeded | `state-conflict`: the conflict is real, this finish completed another publication's work | `ready` (or `uploading`, where no tree was whole) |
-| failed with a failure of the store (15.1), or the store's admission refused its unit | what was raised; a route answers `503 unavailable` with `Retry-After: 5` | `publishing`; a finish made again recovers it. Behind a lost answer it is `ready`, as the unit left it |
+| failed with a failure of the store (16.1), or the store's admission refused its unit | what was raised; a route answers `503 unavailable` with `Retry-After: 5` | `publishing`; a finish made again recovers it. Behind a lost answer it is `ready`, as the unit left it |
 | failed otherwise (a file error, a refusal that is neither the store's nor its admission's, a defect) | `state-conflict`, as before | `publishing` |
 
-### 15.4 A file's answer (Q355)
+### 16.4 A file's answer (Q355)
 
 **The routes.** Every route that answers the bytes of an artifact's file goes through `Http.serveFile`: the
 management download (with a credential after `downloadable`, without one after `contentInfo`), and under the
@@ -3403,9 +3723,9 @@ response's body for every method, `HEAD` included, and, where the response has a
 `ServerHelpers.send` with its failure (`onError`), and the connection with it.
 
 **The fixture's interlock** is as it was: `ConfinedDirectory.close` refuses while a file is open, and the fixture
-closes the root at the end of every case. One existing case took a file's answer and never read it (15.6, Q371).
+closes the root at the end of every case. One existing case took a file's answer and never read it (16.6, Q371).
 
-### 15.5 PostgreSQL: the statement trace
+### 16.5 PostgreSQL: the statement trace
 
 S2-PM's trace (14.7) of the same twelve suites, the base `0c88d6159` twice and the slice twice (the tools copied
 unchanged; the three cases whose names the slice changed are paired under their old names,
@@ -3423,7 +3743,7 @@ transactions, the viewer's and the listing's, the 56 other answers of that case)
 reads takes its second unit where it took one. Fifteen cases are only in the slice at `357aefc2c`. The account plane's
 cases and the recovering finish's are identical: neither decision changes a unit.
 
-### 15.6 Existing cases, new cases, mutations
+### 16.6 Existing cases, new cases, mutations
 
 **The existing cases that changed**, each in a commit of its own that gives the old and the new assertion and the
 decision; before them the untouched cases were run on the new code (`failing-before/`): of 857 cases 12 did not
@@ -3465,7 +3785,7 @@ own suite or the start's: the backstop cutting a body that is being read, a requ
 running, an answer that fails keeping its content, an owner that is never forgotten, a start that does not end its
 answers.
 
-### 15.7 What 14.1's rows and 14.9's items become
+### 16.7 What 14.1's rows and 14.9's items become
 
 - 14.1, "A file's second unit (`Http.serveFile`)": the row is gone. The second unit is the route's last, and its
   failure is the routes' `503 unavailable` with `Retry-After: 5`, as the first row says of every unit (Q355).
@@ -3478,21 +3798,21 @@ answers.
   nor its admission's; when the store failed the recovery (Q354) or its admission refused the recovery's unit
   (Q373), the finish fails with what was raised, which a route answers `503 unavailable` with `Retry-After: 5`. The
   artifact stays `publishing`, and a later finish completes it.
-- 14.9, first and fourth item (the account plane's other routes): decided and built, 15.2.
-- 14.9, second item (the file route answers a file's head before it opens the file): decided and built, 15.4. The
+- 14.9, first and fourth item (the account plane's other routes): decided and built, 16.2.
+- 14.9, second item (the file route answers a file's head before it opens the file): decided and built, 16.4. The
   design's 2.8, "a deletion beside readers of the same artifact answers `200` or `404`, never a failure", is now true
   of the response; the case states two ends.
 
-### 15.8 Found, and not changed
+### 16.8 Found, and not changed
 
-- **The request's time and an answer made in the same instant** (15.4): the answer is discarded by `timeoutTo` and
+- **The request's time and an answer made in the same instant** (16.4): the answer is discarded by `timeoutTo` and
   its file closed by its owner one request's time later, not at once. Closing it at once needs the request's time
   to be raced by the route itself, which is a change of `Http.app` for every route.
-- **A file request whose body nobody reads takes its second unit** (15.5), where at the base it took one.
+- **A file request whose body nobody reads takes its second unit** (16.5), where at the base it took one.
 - **The body's own time ends a body quietly**, as at the base: `interruptAfter(requestTimeout)` ends the stream
   without a failure, so a slow reader has a head whose `Content-Length` is not met and, under Ember, a connection
   that stays open until its idle time. A body that fails ends the connection.
-- **Ember sends a body in answer to a `HEAD`** (15.4). No file route answers one, so Manure's answer to a `HEAD` is
+- **Ember sends a body in answer to a `HEAD`** (16.4). No file route answers one, so Manure's answer to a `HEAD` is
   a `404` envelope with its body; the framing is the server's.
 - **The design's 2.1 names `RuntimeFailure` among the engine wiring's own failures** (`StorageWiring.failure`). The
   admission's refusals are `RuntimeFailure`s on both stores and are no failure of the store by PostgreSQL's wiring;

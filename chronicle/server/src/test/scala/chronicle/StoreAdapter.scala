@@ -292,10 +292,17 @@ enum StorePart {
   /** The account plane and the owner's mutations: sharing, an owner's indexing choice, sessions and tokens, purge,
     * retry, rebuild and the profile switch (A5). */
   case Accounts
+  /** Part uploads: the uploads' port with its hooks (ContractStore.uploads, uploadRecord, stagedMessages, held) and
+    * the maintenance's sweep of ended attempts (A6). */
+  case Uploads
   /** Find within a session: `searchSessionMessages` (A4a). */
   case Find
   /** The context of a message: `readMessageContext` (A4a). */
   case Context
+  /** The search index and what it keeps of a published generation: its tag counts and the scope row (A4b). A case
+    * that reads the tags of a published generation needs it, the hints' union of a head's and its published
+    * generation's tags among them. */
+  case Search
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the
@@ -312,6 +319,11 @@ trait StoreAdapter {
     * `munitTimeout` from here. The suite's own, unless the backend says otherwise: the in-memory and the PostgreSQL
     * backend give it as it is, and no backend gives a shorter one. */
   def caseBound(own: scala.concurrent.duration.Duration): scala.concurrent.duration.Duration = own
+  /** Whether a publication on this backend has a last phase, which makes the staged pieces searchable part by part
+    * and whose stopping part a job's resume hint names (SessionArchive, ''Publications''). A store that makes a piece
+    * searchable as it stages it has none: the cases of that phase (a fault of StoreOperation.SearchEntries, the
+    * resume hint) are defined for the stores that have it, and are no cases of the others. */
+  def lastPhase: Boolean = true
   def store(config: Config)(run: ContractStore => Unit): Unit
   /** An Activity index over `seed`, observed at the seed's instant. */
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit
