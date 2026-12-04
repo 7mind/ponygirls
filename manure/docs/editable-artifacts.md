@@ -137,8 +137,9 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
 | `<button name="k" value="v">` (several share `k`) | `k` | `v`; written at once when clicked |
 | `- [ ] item`, `- [x] item` | `task-1`, `task-2`, … in the order of the document | `true` or `false` |
 
-- The key of a control is its `name` without surrounding whitespace. A name that is no key (§1) leaves the control
-  out: it is disabled and says so.
+- The key of a control is its `name` without surrounding whitespace. A name that is no key (§1; the empty name
+  too) leaves the control out: it is disabled and says so. A control that the document itself disables
+  (`disabled`) is bound and stays disabled: it shows the stored value.
 - **A key exists only after a reader changed its control.** What the document declares (`checked`, `selected`,
   `value="…"`, `[x]`) is shown until then and is never written by itself. A missing key means "left as declared".
 - A change is **unsaved** until the reader saves: the Save button of the editing toolbar or Ctrl+S (⌘S). A save
@@ -151,12 +152,15 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
   entered meanwhile. Open pages do not follow each other otherwise.
 - The first control of a name decides its kind. Radios, checkboxes with a `value` and buttons share a name; any
   other second control of a name, and a control of another kind than its name's first, takes no part: it is
-  disabled and says so. So does a radio or a checkbox whose `value` an earlier one of its name has. Options of one
-  select with one value are one choice.
+  disabled and says so. So does a radio or a checkbox whose `value` an earlier one of its name has: what the
+  document declares on such a copy (`checked`) is shown on the first. Options of one select with one value are one
+  choice, shown on the option that the document declares selected, or else on the first.
+- Radios of one name of which none is chosen have no value: nothing is written for them.
 - A stored value that a control cannot show is not overwritten unless the reader chooses: a value that is no option
   of a select leaves it as declared, a value that is no `value` of the radios leaves them unchosen, and of a stored
   array a select of several options and checkboxes show the values they offer. A text field shows a stored value
-  that is no string as its stored JSON text.
+  that is no string as its stored JSON text. A field is compared with a stored value as it shows it (a field of
+  one line shows no line breaks), so a field that was touched and left as it was is not unsaved.
 - Inputs of any type but `text`, `checkbox` and `radio` are removed, as are inputs without a `name`, `form`
   elements, event handlers, scripts and styles: the viewer's rules for uploaded Markdown are otherwise unchanged.
   The type is judged as the sanitizer leaves it. A bound control does not keep the document's `name` (radios carry
@@ -170,11 +174,13 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
 - A README shown under a directory listing shows its form read only and links to the document's own page, where it
   is filled in.
 - Leaving a page with unsaved changes asks first. A refused save keeps what was entered and says why; when the
-  artifact was closed meanwhile the form becomes read only, and leaving it still asks.
+  artifact was closed meanwhile the form becomes read only, and leaving it still asks. A save that got no answer,
+  or the answer that the service is unavailable, is said to be unconfirmed: whether it was stored is not known, and
+  saving again is safe (§1: an edit that changes nothing is not recorded).
 - Raw view, section and table copy and Download original work on the source as before. Download PDF renders what
-  the controls show at that moment (☑/☐, ◉/○, the text of fields, the labels of the chosen options, the visible
-  label of a button in brackets), in preformatted text too; a character the PDF fonts lack refuses the export, as
-  it does in the document's text.
+  the controls show at that moment (☑/☐, ◉/○, the text of fields, the labels of the chosen options, the label of
+  a button in brackets), in preformatted text too. As for all text of the export, what the document marks `hidden`
+  is left out, and a character the PDF fonts lack refuses the export.
 
 ## 6. An HTML page: `__manure/editable.js`
 
@@ -217,11 +223,15 @@ Without code of the page's own, a form:
   is bound by the table and the rules of §5 (task lists are Markdown's). Radios of one name are one choice
   wherever they stand under that element. A change is unsaved until an element marked `data-manure-save` is
   clicked, Ctrl+S is pressed, or a form inside the bound element is submitted; such a form is never sent to its
-  address, while the values are still being read either. An element marked `data-manure-save` only saves: its own
-  `name` is no key.
+  address, while the values are still being read either. An element marked `data-manure-save` only saves: neither
+  its own `name` nor that of a button around it is a key.
 - What the page's HTML declares (`value`, `checked`, `selected`) is what a control shows until somebody changes it.
-  What a control shows beyond that when the script runs (typed while the page loaded, set by a script of the page,
-  restored by the browser) is such a change: unsaved, and written by the next save.
+  What a control shows beyond that when the values have been read (typed while the page loaded, set by a script of
+  the page, restored by the browser) is such a change: unsaved, and written by the next save. A page that computes
+  what its controls start with sets it as what it declares (`defaultValue`, `defaultChecked`, `defaultSelected`).
+- From the moment the script runs the page asks before it is left while a control shows what nobody saved: until
+  the values are read (`loading`) that is whatever the page does not declare.
+- A control that the page disables stays disabled; it shows the stored value.
 - The page can style and follow the form: the bound element carries `data-manure-state` (`loading` until the
   values are read, then `saved`, `unsaved`, `saving`, `failed` or `closed`; `unavailable` when the values could not
   be read), `data-manure-revision` and, after a refusal, `data-manure-error`; an unsaved control carries
@@ -232,9 +242,11 @@ Without code of the page's own, a form:
 - **Not bound**: inputs of other types (`number`, `date`, `file`, …), a second control of a name that is no group,
   a radio or checkbox whose `value` an earlier one of its name has, a control whose name is no key, and controls
   that the page adds after the script ran. Those that exist when the script runs carry `data-manure-unbound` and a
-  console warning names them. Their values are the page's to save with `save`.
-- `await bind(element)` binds another element and answers the form's session (`save()`, `discard()`,
-  `act(key, value)`, `state`); it rejects with a `ValuesError`, binding nothing, when the values cannot be read.
+  console warning names them; they stay as the page made them (a page's control is disabled only by the page).
+  Their values are the page's to save with `save`.
+- `await bind(element)` binds another element of the page's own document, with the controls it has when `bind` is
+  called, and answers the form's session (`save()`, `discard()`, `act(key, value)`, `state`); it rejects with a
+  `ValuesError`, binding nothing, when the values cannot be read. An element is bound once.
 
 ## 7. Clients
 
@@ -250,16 +262,20 @@ manure editable <id> on|off                             # open or close; closing
   published artifact of that command is closed. Its result carries `editable: true`. Without the flag nothing is
   changed and the result is as it was.
 - `set-values` stores a `key=<json>` operand as it is written, digit for digit, and refuses one that is not one
-  JSON value or names an object key twice. `values` and `edits` print the stored texts; with `--json` they stand in
-  the output as they are stored.
+  JSON value or names an object key twice.
+- `values` and `edits` print each stored value as one line of JSON of the same value: the stored text, in which a
+  line break or tab between tokens is a space and a character that is not printable is its `\u` escape. With
+  `--json` each value stands in the output as JSON of the same value, its numbers digit for digit and, as
+  everywhere in `--json` output, its characters outside ASCII as `\u` escapes.
 - MCP: `upload_artifact` takes `editable`; `get_values` (optionally with the latest `edits`), `set_values`
-  (`set`: object of JSON values, `remove`: keys) and `set_editable`. `get_values` answers the stored texts as they
-  are. What `set_values` writes went through JSON-RPC first: a number is stored as an integer or a double, and of a
-  name given twice in an object the last holds.
+  (`set`: object of JSON values, `remove`: keys) and `set_editable`. `get_values` answers the values as `--json`
+  does. What `set_values` writes went through JSON-RPC first: a number is stored as an integer or a double, and of
+  a name given twice in an object the last holds.
 - Python: `ManureClient.get_values`, `set_values`, `set_editable`, `list_edits`. A value of a result is a
-  `JsonText` (`.text`: the stored JSON; `.value()`: decoded by Python, which cannot hold every JSON number);
-  `set_values` sends a `JsonText` as it is and any other value as `json.dumps` writes it. `dumps_json` writes a
-  result with its texts in place.
+  `JsonText` (`.text`: the stored JSON, character for character; `.value()`: decoded by Python, which refuses a
+  number it cannot hold); `set_values` sends a `JsonText` as it is and any other value as `json.dumps` writes it.
+  `dumps_json` writes a result as JSON with each text standing as JSON of its own (numbers digit for digit;
+  characters outside ASCII as escapes unless `ensure_ascii=False`) and refuses a float that is not finite.
 
 ## 8. Storage and what stays untouched
 

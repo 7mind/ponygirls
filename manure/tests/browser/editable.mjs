@@ -322,6 +322,8 @@ await check("a document that only speaks of the marks of a form asks nothing, an
 
 await check("only text, checkbox and radio inputs become controls; handlers, focus stealing, forms and forged marks do not survive", async (page) => {
   await openForm(page, "hostile");
+  // Whatever the document declares twice or wrongly, nothing of it is somebody's change.
+  assert.equal(await status(page).innerText(), "Nothing saved yet");
   const found = await article(page).evaluate((element) => ({
     types: [...new Set([...element.querySelectorAll("input")].map((box) => box.type))].sort(),
     forms: element.querySelectorAll("form").length,
@@ -333,7 +335,8 @@ await check("only text, checkbox and radio inputs become controls; handlers, foc
     sources: element.querySelectorAll("[src]").length,
   }));
   assert.deepEqual(found, { types: ["checkbox", "radio", "text"], forms: 0, handlers: 0,
-    keys: ["task-1", "handler", "reviewer", "reviewer", "inform", "go", "decision", "spaced", "a", "manure-choice-1", "dup", "dup", "same", "x".repeat(129)],
+    keys: ["task-1", "handler", "reviewer", "reviewer", "inform", "go", "decision", "spaced", "a", "manure-choice-1", "dup", "dup", "same", "x".repeat(129), "",
+      "twice", "twice", "fixed"],
     sameName: [[false, false], [true, true]], forged: 1, focused: true, sources: 0 });
   // What the sanitizer trims into another type, and an input without a name, are gone; every input that is left is a
   // declared one.
@@ -345,8 +348,21 @@ await check("only text, checkbox and radio inputs become controls; handlers, foc
     twice: [...element.querySelectorAll('[data-manure-key="dup"]')].map((box) => [box.checked, box.disabled]),
     // Options of one value are one choice; the one the document selected is shown.
     same: element.querySelector('[data-manure-key="same"]').selectedIndex,
+    // A name that is no key, the empty one included, leaves the control out, and it says so.
     unusable: [...element.querySelectorAll("textarea[data-manure-key]")].map((area) => [area.disabled, area.title !== ""]),
-  })), { undeclared: 0, radios: [[true, "manure-choice-1"], [true, "manure-choice-2"]], twice: [[true, false], [false, true]], same: 1, unusable: [[true, true]] });
+    // A control that the document disables shows its value and stays disabled, without a notice.
+    fixed: [...element.querySelectorAll('[data-manure-key="fixed"]')].map((field) => [field.value, field.disabled, field.title]),
+  })), { undeclared: 0,
+    // Of two radios with one name and one value, both declared chosen, the first shows the choice and the copy is out.
+    radios: [[true, "manure-choice-1"], [true, "manure-choice-2"], [true, "manure-choice-3"], [false, ""]],
+    twice: [[true, false], [false, true]], same: 1, unusable: [[true, true], [true, true]], fixed: [["shown", true, ""]] });
+  // Another option chosen and discarded: the select shows the option that the document declares again, not another
+  // option of the same value.
+  await control(page, "same").selectOption("c");
+  await statusIs(page, /^1 unsaved change$/);
+  await discardButton(page).click();
+  await statusIs(page, /^Nothing saved yet$/);
+  assert.equal(await control(page, "same").evaluate((select) => select.selectedIndex), 1);
   // A name with spaces around it is the key without them.
   await control(page, "spaced").fill("trimmed");
   await control(page, "handler").fill("typed");
@@ -358,6 +374,26 @@ await check("only text, checkbox and radio inputs become controls; handlers, foc
   assert.equal(page.url(), root("hostile") + "/");
   assert.deepEqual((await stored(page, "hostile")).values, { handler: "typed", inform: "in what was a form", go: "1", spaced: "trimmed" });
 }, true);
+
+await check("a field that shows a stored value differently from how it is stored is not unsaved when it is touched and left as it was", async (page) => {
+  await openForm(page, "lines");
+  await statusIs(page, /^Revision 1 · /);
+  // A field of one line shows the stored object on one line; the text area shows the string's line break as its own.
+  assert.deepEqual(await page.evaluate(() => [document.querySelector('[data-manure-key="k"]').value, document.querySelector('[data-manure-key="t"]').value]),
+    ['{"n":1}', "a\nb"]);
+  for (const key of ["k", "t"]) {
+    await control(page, key).click();
+    await page.keyboard.press("Control+End");
+    await page.keyboard.type("x");
+    await statusIs(page, /^1 unsaved change$/);
+    await page.keyboard.press("Backspace");
+    await statusIs(page, /^Revision 1 · /);
+  }
+  assert.equal(await saveButton(page).isVisible(), false);
+  // Nothing is unsaved, so a save writes nothing: the object stays an object.
+  await page.keyboard.press("Control+s");
+  assert.deepEqual(await stored(page, "lines"), { editable: true, revision: 1, values: { k: { n: 1 }, t: "a\r\nb" } });
+});
 
 await check("a closed form shows what was entered, read only, and a form that is closed during the work says so and keeps what was typed", async (page) => {
   await openForm(page, "closed");
@@ -449,6 +485,12 @@ const formState = (page) => page.evaluate(() => {
   return [bound.getAttribute("data-manure-state"), bound.getAttribute("data-manure-revision")];
 });
 const formStateIs = (page, name) => page.waitForFunction((expected) => document.querySelector("[data-manure-bind]").getAttribute("data-manure-state") === expected, name);
+/** Whether the page would ask before it is left: what its listeners make of the event the browser sends then. */
+const wouldAskBeforeLeaving = (page) => page.evaluate(() => {
+  const event = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+});
 
 await check("a form of a page: what was entered before the script bound it is unsaved, the form is never sent to its address, and a control may have the name of a member of the form", async (page, context) => {
   const early = root("forms") + "/early.html";
@@ -462,6 +504,8 @@ await check("a form of a page: what was entered before the script bound it is un
   await page.waitForFunction(() => document.body.dataset.submits !== undefined);
   assert.equal(await submits(), "held ");
   assert.deepEqual([await formState(page), await page.locator("#status").innerText()], [["loading", null], "Loading the saved values…"]);
+  // What the controls show beyond what the page declares is nobody's saved value yet: leaving would ask.
+  assert.equal(await wouldAskBeforeLeaving(page), true);
   release();
   await formStateIs(page, "unsaved");
   assert.equal(await page.locator("#status").innerText(), "2 unsaved changes");
@@ -480,15 +524,57 @@ await check("a form of a page: what was entered before the script bound it is un
   assert.deepEqual(await formState(page), ["saved", "1"]);
 });
 
-await check("radios of one name are one choice wherever they stand under the bound element", async (page) => {
+await check("radios of one name are one choice wherever they stand under the bound element, also for a choice made before the values were read", async (page, context) => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await context.route("**/__manure/current", async (route) => { await held; return route.continue(); });
   await page.goto(root("forms") + "/groups.html", { waitUntil: "domcontentloaded" });
+  await formStateIs(page, "loading");
+  const radios = () => page.evaluate(() => [...document.querySelectorAll('[name="r"]')].map((radio) => radio.checked));
+  // Nothing entered yet: leaving asks nothing. The page declares B; the reader chooses A, in another form.
+  assert.deepEqual([await radios(), await wouldAskBeforeLeaving(page)], [[false, true], false]);
+  await page.locator('[name="r"][value="a"]').check();
+  assert.deepEqual([await radios(), await wouldAskBeforeLeaving(page)], [[true, false], true]);
+  release();
+  await formStateIs(page, "unsaved");
+  assert.deepEqual(await radios(), [true, false]);
+  await page.locator("#save").click();
   await formStateIs(page, "saved");
+  assert.equal((await stored(page, "forms")).values.r, "a");
   await page.locator('[name="r"][value="b"]').check();
   await formStateIs(page, "unsaved");
-  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('[name="r"]')].map((radio) => radio.checked)), [false, true]);
+  assert.deepEqual(await radios(), [false, true]);
   await page.locator("#save").click();
   await formStateIs(page, "saved");
   assert.equal((await stored(page, "forms")).values.r, "b");
+});
+
+await check("what takes no part in a form of a page: a second radio of one value, a control the page disables, a name that is no key, a button around a save element, a control added later", async (page) => {
+  const warnings = [];
+  page.on("console", (message) => { if (message.type() === "warning") warnings.push(message.text()); });
+  await page.goto(root("forms") + "/rules.html", { waitUntil: "domcontentloaded" });
+  // Two radios of one value, both declared chosen: the first shows the choice, and nothing is unsaved.
+  await formStateIs(page, "saved");
+  assert.deepEqual(await page.evaluate(() => ({
+    twice: [...document.querySelectorAll('[name="twice"]')].map((radio) => [radio.checked, radio.hasAttribute("data-manure-unbound")]),
+    fixed: [document.querySelector('[name="fixed"]').value, document.querySelector('[name="fixed"]').disabled],
+    unbound: [...document.querySelectorAll("[data-manure-unbound]")].map((element) => element.getAttribute("name")),
+    late: document.querySelector('[name="late"]') !== null,
+  })), { twice: [[true, false], [false, true]], fixed: ["shown", true], unbound: ["twice", ""], late: true });
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /^Manure does not save <input type="radio" name="twice">, <input type="text" name="">: /);
+  // The control that the page added after the script ran is the page's own: typing into it is no change of the form.
+  const before = await formState(page);
+  await page.locator('[name="late"]').fill("typed");
+  await page.locator('[name=""]').fill("typed");
+  assert.deepEqual([before[0], await formState(page), await wouldAskBeforeLeaving(page)], ["saved", before, false]);
+  // A click on the save element inside a named button saves what is unsaved, and the button's name is no key.
+  await page.locator('[name="k"]').fill("value");
+  await formStateIs(page, "unsaved");
+  await page.locator("#inner").click();
+  await formStateIs(page, "saved");
+  const values = (await stored(page, "forms")).values;
+  assert.deepEqual([values.k, "d" in values, "late" in values, "twice" in values, "fixed" in values, "" in values], ["value", false, false, false, false, false]);
 });
 
 await check("a page learns by the event alone that the values could not be read, and that they were", async (page, context) => {

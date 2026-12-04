@@ -119,8 +119,9 @@ test('the state in words: saved with its age, unsaved with its count, saving, ea
   assert.match(failed('quota-exceeded').text, /^Not saved: the history/);
   assert.equal(failed('password-required').text, failed('grant-required').text);
   assert.match(failed('not-found').text, /no longer exists/);
-  // No answer is said as no answer; a refusal that has no words of its own is said as a refusal, with its code.
-  assert.equal(failed('unavailable').text, 'Not saved: Manure did not answer, try again');
+  // No answer, and the service's answer that it is unavailable, leave open whether the edit was stored; a refusal
+  // that has no words of its own is said as a refusal, with its code.
+  assert.equal(failed('unavailable').text, 'The save was not confirmed: Manure is unavailable, try again');
   for (const code of ['forbidden', 'bad-envelope', 'toString', 'constructor']) assert.equal(failed(code).text, `Not saved: Manure refused the change (${code})`);
 });
 

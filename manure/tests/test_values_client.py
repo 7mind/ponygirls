@@ -168,6 +168,10 @@ class ValuesClientTests(unittest.TestCase):
         for bad in (JsonText('{'), JsonText('NaN'), object()):
             with self.assertRaises(TypeError):
                 dumps_json({'k': bad})
+        # A float that is not finite is no JSON either, whatever stands beside it.
+        for bad in (float('nan'), float('inf'), float('-inf')):
+            with self.assertRaises(ValueError):
+                dumps_json({'n': bad, 'stored': JsonText('1')})
 
     def test_a_text_that_is_not_one_json_value_is_never_sent_and_never_taken_from_a_response(self):
         self.client.set_editable(AID, True)
@@ -329,6 +333,28 @@ class ValuesCliTests(unittest.TestCase):
         self.assertNotIn('Infinity', machine)
         history = self.invoke('edits', AID)
         self.assertIn(f'  set precise: {PRECISE}\n  set huge: {HUGE}\n', history)
+
+    def test_a_stored_value_is_shown_as_one_line_of_json_of_the_same_value_and_as_json_of_the_same_value_with_json(self):
+        # Escapes the text has itself, characters a terminal should not receive (inside strings), and line breaks
+        # between tokens.
+        texts = {'escaped': '"\\u00e9 a\\nb \\"q\\" \\\\"', 'astral': '"é𐐀"', 'hidden': '"x\u202ey\u0085z\u00a0w\u2028"',
+                 'broken': '{"a":\n\t[1,\r\n 2]}', 'number': '1.50'}
+        self.transport.editable = True
+        self.transport.values = dict(texts)
+        self.transport.revision = 1
+        lines = dict(line[2:].split(': ', 1) for line in self.invoke('values', AID).splitlines() if line.startswith('  '))
+        self.assertEqual(lines['escaped'], texts['escaped'])
+        self.assertEqual(lines['astral'], '"é𐐀"')
+        self.assertEqual(lines['hidden'], '"x\\u202ey\\u0085z\\u00a0w\\u2028"')
+        self.assertEqual(lines['broken'], '{"a":  [1,   2]}')
+        self.assertEqual(lines['number'], '1.50')
+        for key, text in texts.items():
+            self.assertEqual(json.loads(lines[key]), json.loads(text), key)
+            self.assertTrue(lines[key].isprintable(), key)
+        machine = self.invoke('values', AID, '--json')
+        self.assertTrue(machine.isascii())
+        self.assertEqual(json.loads(machine)['values'], {key: json.loads(text) for key, text in texts.items()})
+        self.assertIn('"number": 1.50', machine)
 
     def test_an_author_who_is_nobody_is_a_reader_and_no_edit_is_said(self):
         self.assertEqual(self.invoke('edits', AID), 'No edits.\n')

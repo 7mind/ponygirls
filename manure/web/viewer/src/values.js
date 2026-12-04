@@ -7,6 +7,9 @@
 const API_VERSION = '1.0.0';
 const FETCH_DEADLINE_MS = 30000;
 const UNREAD_REQUEST = '00000000-0000-0000-0000-000000000000';
+/** What an answer under the id of zeros can refuse with: made before the request was read, it says why the request
+ * was not read, and nothing about the artifact. */
+const UNREAD_REFUSALS = new Set(['bad-envelope', 'too-large', 'bad-host', 'tls-required', 'unavailable']);
 
 /** A refusal by the server (`code` is its error code in lower case with hyphens: `not-editable`, `too-large`,
  * `quota-exceeded`, `rate-limited`, `password-required`, `grant-required`, `not-found`, …), or `unavailable` when no
@@ -90,10 +93,14 @@ export function valuesClient(endpoint, request) {
     finally { clearTimeout(timer); }
     // An answer is this request's by its id; a request refused before its envelope was read is answered under the
     // id of zeros.
-    if (!isObject(answer) || (answer.requestId !== id && answer.requestId !== UNREAD_REQUEST)) throw new ValuesError('unavailable', response.status);
+    const own = isObject(answer) && answer.requestId === id;
+    if (!own && !(isObject(answer) && answer.requestId === UNREAD_REQUEST)) throw new ValuesError('unavailable', response.status);
     const failure = isObject(answer.result) && isObject(answer.result.Error) ? answer.result.Error.failure : null;
-    if (isObject(failure) && typeof failure.code === 'string') throw new ValuesError(errorCode(failure.code), response.status);
-    if (!response.ok || answer.requestId !== id) throw new ValuesError('unavailable', response.status);
+    if (isObject(failure) && typeof failure.code === 'string') {
+      const code = errorCode(failure.code);
+      throw new ValuesError(own || UNREAD_REFUSALS.has(code) ? code : 'unavailable', response.status);
+    }
+    if (!response.ok || !own) throw new ValuesError('unavailable', response.status);
     return valuesOf(answer.result);
   }
   return {

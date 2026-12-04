@@ -107,10 +107,15 @@ test('what a document declares for editing is marked by the renderer alone: task
     '<input name="">'].join('\n');
   const html = renderMarkdown(text).html;
   assert.deepEqual([...html.matchAll(/data-manure-task="([^"]*)"/g)].map(match => match[1]), ['1', '2', '3']);
+  // A control with a name attribute is declared whatever the name is: whether it is a key is judged where it is bound.
   assert.deepEqual([...html.matchAll(/<(\w+)[^>]*\sdata-manure-key="([^"]*)"/g)].map(match => [match[1], match[2]]),
-    [['input', 'reviewer'], ['input', 'window'], ['input', 'window'], ['textarea', 'notes'], ['select', 'shards'], ['button', 'decision']]);
+    [['input', 'reviewer'], ['input', 'window'], ['input', 'window'], ['textarea', 'notes'], ['select', 'shards'], ['button', 'decision'], ['input', '']]);
   // The name stays for the sanitizer to judge as it always did.
   assert.match(html, /<textarea name="notes" rows="2" data-manure-key="notes">/);
+  // How many it marked: the three task items and the seven controls with a name attribute. Words about the marks
+  // declare nothing.
+  assert.equal(renderMarkdown(text).declared, 10);
+  assert.equal(renderMarkdown('The attribute data-manure-key="k" marks a control.\n\n<div data-manure-key="k" name="k">no control</div>').declared, 0);
 });
 
 test('names that are also properties of a document are keys like any other', () => {

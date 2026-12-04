@@ -97,13 +97,20 @@ test('a refusal is a ValuesError with the server\'s code and status; an edit of 
   assert.equal(calls.length, 0);
 });
 
-test('a refusal is taken from the answer to this request, or from one made before the request was read; a refusal of another request is no answer', async () => {
-  const refusal = { Error: { failure: { code: 'NotEditable', message: 'x', retryAfterSeconds: null } } };
-  const answering = requestId => async (url, init) => ({ ok: false, status: 409, json: async () => ({ requestId: requestId(JSON.parse(init.body).requestId), result: refusal }) });
-  await assert.rejects(valuesClient(ENDPOINT, answering(id => id)).save({ k: 1 }), error => error.code === 'not-editable');
-  await assert.rejects(valuesClient(ENDPOINT, answering(() => '00000000-0000-0000-0000-000000000000')).save({ k: 1 }), error => error.code === 'not-editable');
-  await assert.rejects(valuesClient(ENDPOINT, answering(() => '11111111-1111-4111-8111-111111111111')).save({ k: 1 }), error => error instanceof ValuesError && error.code === 'unavailable');
-  await assert.rejects(valuesClient(ENDPOINT, answering(() => undefined)).save({ k: 1 }), error => error.code === 'unavailable');
+test('a refusal is taken from the answer to this request; an answer made before the request was read can only say why it was not read; a refusal of another request is no answer', async () => {
+  const ZEROS = '00000000-0000-0000-0000-000000000000';
+  const answering = (requestId, code, status) => async (url, init) => ({ ok: false, status,
+    json: async () => ({ requestId: requestId(JSON.parse(init.body).requestId), result: { Error: { failure: { code, message: 'x', retryAfterSeconds: null } } } }) });
+  const refusal = (requestId, code, status = 409) => valuesClient(ENDPOINT, answering(requestId, code, status)).save({ k: 1 }).then(() => 'accepted', error => error.code);
+  assert.equal(await refusal(id => id, 'NotEditable'), 'not-editable');
+  // Under the id of zeros: the request was too large to be read, or the service did not take it.
+  assert.deepEqual(await Promise.all(['TooLarge', 'BadEnvelope', 'Unavailable', 'BadHost', 'TlsRequired'].map(code => refusal(() => ZEROS, code, 413))),
+    ['too-large', 'bad-envelope', 'unavailable', 'bad-host', 'tls-required']);
+  // Such an answer says nothing about the artifact: what only a command can answer is not taken from it.
+  assert.deepEqual(await Promise.all(['NotEditable', 'NotFound', 'QuotaExceeded', 'PasswordRequired', 'RateLimited'].map(code => refusal(() => ZEROS, code))),
+    Array(5).fill('unavailable'));
+  assert.equal(await refusal(() => '11111111-1111-4111-8111-111111111111', 'NotEditable'), 'unavailable');
+  assert.equal(await refusal(() => undefined, 'NotEditable'), 'unavailable');
 });
 
 test('no answer, an answer that is not JSON, an answer to another request and a failure without a code are unavailable', async () => {

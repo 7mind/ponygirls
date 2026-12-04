@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import struct
 from typing import Literal, NotRequired, Protocol, TypedDict, cast
 
 
@@ -316,8 +317,16 @@ def password_rotated(artifact_id: str, result: PasswordReceipt) -> str:
 
 
 def value_text(value: StoredJson) -> str:
-    """A stored value as it is stored, inert for a terminal: nothing of it is parsed or written anew."""
-    return terminal_text(value.text)
+    """A stored value as one line of JSON of the same value, inert for a terminal: the stored text, in which a line
+    break or tab between tokens is a space, and a character that is not printable is its `\\u` escape. JSON has such
+    a character inside strings only, where the escape means the same; what the text escapes itself stays as it is."""
+    def inert(char: str) -> str:
+        if char in '\n\r\t':
+            return ' '
+        if char.isprintable():
+            return char
+        return ''.join(f'\\u{unit:04x}' for (unit,) in struct.iter_unpack('>H', char.encode('utf-16-be', 'surrogatepass')))
+    return ''.join(inert(char) for char in value.text)
 
 
 def _value_lines(result: Values) -> list[str]:

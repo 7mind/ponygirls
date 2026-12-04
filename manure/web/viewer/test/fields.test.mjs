@@ -5,11 +5,11 @@ import { controlKey, controlKind, groupControls, shownValue, FormState, TEXT, OP
 
 /** A form of fields held in memory: what `domFields` is over real controls. `spec`: key → [kind, choices, declared].
  * `shows`: what controls show when the form is made, where that is not what the document declares. */
-function memoryFields(spec, shows = {}) {
+function memoryFields(spec, shows = {}, normal = (key, value) => value) {
   const shown = new Map(Object.entries(spec).map(([key, [, , value]]) => [key, Object.hasOwn(shows, key) ? shows[key] : value]));
   const calls = [];
   const fields = { keys: Object.keys(spec), kind: key => spec[key][0], choices: key => spec[key][1], declared: key => spec[key][2],
-    read: key => shown.get(key), show: (key, value) => { calls.push(key); shown.set(key, value); } };
+    read: key => shown.get(key), show: (key, value) => { calls.push(key); shown.set(key, normal(key, value)); }, normal };
   return { fields, shown, calls, enter(key, value) { shown.set(key, value); } };
 }
 /** The stored JSON texts of values, as an answer of the service carries them beside the values. */
@@ -35,8 +35,14 @@ test('a control without a key takes no part, and of radios or checkboxes of one 
     { key: 'c', kind: SET, value: 'v' }, { key: 'c', kind: SET, value: 'v' }, { key: 'c', kind: SET, value: 'w' },
     // Buttons of one value are the same act twice: both take part.
     { key: 'go', kind: ACTION, value: undefined }, { key: 'go', kind: ACTION, value: undefined }]);
-  assert.deepEqual([...groups], [['r', { kind: RADIO, members: [1, 2] }], ['c', { kind: SET, members: [4, 6] }], ['go', { kind: ACTION, members: [7, 8] }]]);
+  // A copy is named with the control whose value it has.
+  assert.deepEqual([...groups], [['r', { kind: RADIO, members: [1, 2], copies: [[3, 1]] }], ['c', { kind: SET, members: [4, 6], copies: [[5, 4]] }],
+    ['go', { kind: ACTION, members: [7, 8], copies: [] }]]);
   assert.deepEqual(unbound, [0, 3, 5]);
+  // Very many choices of one key are grouped as they come, each looked up once.
+  const many = groupControls(Array.from({ length: 30000 }, (_, index) => ({ key: 'c', kind: SET, value: `v${index % 20000}` })));
+  assert.deepEqual([many.groups.get('c').members.length, many.groups.get('c').copies.length, many.groups.get('c').copies.at(-1), many.unbound.length],
+    [20000, 10000, [29999, 9999], 10000]);
 });
 
 test('the first control of a key decides its kind; radios, valued checkboxes and buttons share a key, every other second control takes no part', () => {
@@ -44,8 +50,8 @@ test('the first control of a key decides its kind; radios, valued checkboxes and
     { key: 'window', kind: RADIO, value: 'a' }, { key: 'reviewer', kind: TEXT }, { key: 'window', kind: RADIO, value: 'b' }, { key: 'reviewer', kind: TEXT },
     { key: 'window', kind: TEXT }, { key: 'tags', kind: SET, value: 'x' }, { key: 'tags', kind: SET, value: 'y' }, { key: 'done', kind: FLAG }, { key: 'done', kind: FLAG },
     { key: 'decision', kind: ACTION }, { key: 'decision', kind: ACTION }, { key: 'upload', kind: null }, { key: 'shards', kind: OPTION }, { key: 'shards', kind: OPTION }]);
-  assert.deepEqual([...groups], [['window', { kind: RADIO, members: [0, 2] }], ['reviewer', { kind: TEXT, members: [1] }], ['tags', { kind: SET, members: [5, 6] }],
-    ['done', { kind: FLAG, members: [7] }], ['decision', { kind: ACTION, members: [9, 10] }], ['shards', { kind: OPTION, members: [12] }]]);
+  assert.deepEqual([...groups].map(([key, { kind, members, copies }]) => [key, kind, members, copies]), [['window', RADIO, [0, 2], []], ['reviewer', TEXT, [1], []],
+    ['tags', SET, [5, 6], []], ['done', FLAG, [7], []], ['decision', ACTION, [9, 10], []], ['shards', OPTION, [12], []]]);
   assert.deepEqual(unbound, [3, 4, 8, 11, 13]);
   // A key that a control without a kind had first is still free for the next control.
   assert.deepEqual([...groupControls([{ key: 'k', kind: null }, { key: 'k', kind: TEXT }]).groups.keys()], ['k']);
@@ -155,6 +161,40 @@ test('what a control shows beyond what the document declares when the form is ma
   assert.deepEqual([[...shown], form.pending()], [[['note', 'typed early'], ['window', 'b'], ['done', true]], { note: 'typed early', window: 'b' }]);
   form.discard();
   assert.deepEqual([[...shown], form.unsaved()], [[['note', 'stored'], ['window', 'a'], ['done', true]], []]);
+});
+
+test('radios of which none is chosen have no value: nothing of them is unsaved, written or kept from what is stored', () => {
+  // None is chosen though the document declares one (a script of the page, or radios the page keeps in several forms).
+  const { fields, shown, enter } = memoryFields({ r: [RADIO, ['a', 'b'], 'a'], t: [TEXT, [], ''] }, { r: null });
+  const form = new FormState(fields);
+  assert.deepEqual([form.unsaved(), form.pending()], [[], {}]);
+  form.touch('r');
+  assert.deepEqual([form.unsaved(), form.pending()], [[], {}]);
+  form.apply({ r: 'b' }, { r: '"b"' });
+  assert.equal(shown.get('r'), 'b');
+  // A reader's choice is a change as ever.
+  enter('r', 'a'); form.touch('r');
+  assert.deepEqual(form.pending(), { r: 'a' });
+});
+
+test('a key is compared with its stored value as the control shows it: a field of one line that was touched and not changed is not unsaved', () => {
+  // A field of one line shows no line breaks.
+  const oneLine = (key, value) => key === 'line' ? value.replaceAll('\n', '') : value;
+  const { fields, shown, enter } = memoryFields({ line: [TEXT, [], ''], area: [TEXT, [], ''] }, {}, oneLine);
+  const form = new FormState(fields);
+  const stored = { line: { n: 1 }, area: 'a\nb' };
+  form.apply(stored, { line: '{\n"n":1\n}', area: '"a\\nb"' });
+  assert.deepEqual([...shown], [['line', '{"n":1}'], ['area', 'a\nb']]);
+  // A character typed and removed again in each.
+  for (const key of ['line', 'area']) { enter(key, shown.get(key) + 'x'); form.touch(key); enter(key, shown.get(key).slice(0, -1)); form.touch(key); }
+  assert.deepEqual([form.unsaved(), form.pending()], [[], {}]);
+  // After another reader's edit the untouched field follows, again as the control shows it.
+  form.apply({ line: 'x\ny', area: 'a\nb' }, { line: '"x\\ny"', area: '"a\\nb"' });
+  assert.deepEqual([shown.get('line'), form.unsaved()], ['xy', []]);
+  // And what the reader entered while a save was on its way is compared with what the control showed, too.
+  enter('line', 'mine'); form.touch('line');
+  form.apply({ line: 'x\ny' }, { line: '"x\\ny"' });
+  assert.deepEqual([shown.get('line'), form.pending()], ['mine', { line: 'mine' }]);
 });
 
 test('a stored value that a control cannot show is not overwritten until its reader chooses', () => {

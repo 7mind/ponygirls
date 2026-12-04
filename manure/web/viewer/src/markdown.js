@@ -5,7 +5,8 @@ import { toHast } from 'mdast-util-to-hast';
 import { raw } from 'hast-util-raw';
 import { toHtml } from 'hast-util-to-html';
 
-/** On a control of the document that has a `name`: that name, the key of the control's value. */
+/** On a control of the document that has a `name` attribute: that name, of which the key of the control's value is
+ * made (`controlKey` in fields.js). */
 export const KEY_ATTRIBUTE = 'data-manure-key';
 /** On the glyph of a task-list item: its number in the document, from 1. */
 export const TASK_ATTRIBUTE = 'data-manure-task';
@@ -95,7 +96,7 @@ export function renderMarkdown(text) {
       delete node.properties.dataManureTask;
       delete node.properties.dataManureKey;
       if (typeof task === 'string' && task.startsWith(`${nonce}-`)) { node.properties.dataManureTask = task.slice(nonce.length + 1); declared++; }
-      else if (NAMED_CONTROLS.has(node.tagName) && typeof node.properties.name === 'string' && node.properties.name !== '') {
+      else if (NAMED_CONTROLS.has(node.tagName) && typeof node.properties.name === 'string') {
         node.properties.dataManureKey = node.properties.name;
         declared++;
       }
