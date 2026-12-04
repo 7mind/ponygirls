@@ -10,7 +10,7 @@ import { InboxPane } from "../src/pane.ts";
 import type { InboxItem, OperatorAction, Question, Resolution } from "../src/store.ts";
 
 const ENTER = "\r", ESC = "\x1b", TAB = "\t", UP = "\x1b[A", DOWN = "\x1b[B";
-const SAVE = "\x13", REBASE = "\x12", PGDOWN = "\x1b[6~", END = "\x1b[F", HOME = "\x1b[H";
+const SAVE = "\x13", REBASE = "\x12", PGUP = "\x1b[5~", PGDOWN = "\x1b[6~", END = "\x1b[F", HOME = "\x1b[H";
 // Each token gets its own 256-colour code so tests can tell which token styled what.
 const TOKENS = ["text", "muted", "dim", "accent", "border", "borderMuted", "success", "warning", "error", "mdHeading", "mdLink",
   "mdLinkUrl", "mdCode", "mdCodeBlock", "mdCodeBlockBorder", "mdQuote", "mdQuoteBorder", "mdHr", "mdListBullet"];
@@ -733,12 +733,54 @@ test("while an option is chosen the list yields lines to it, down to the selecte
   h.resize(23);
   h.press(SAVE);
   assert.equal(h.writes[0]!.answer, long);
+  // Regression (second reading): the chosen option was brought into view when the choice moved, and a resize
+  // that took its line off the screen left it there, with "Option 9 chosen" in the footer.
+  const tall = open([decision(1, { context: `Why it matters: ${"ordinary background. ".repeat(28)}`, options: Array.from({ length: 9 }, (_, i) => `Choice ${i + 1}`) })]);
+  const chosen = () => tall.screen(80).split("\n").some((line) => /^▌\s+9\. Choice 9/.test(line));
+  tall.press("9");
+  assert.ok(chosen());
+  tall.resize(23);
+  assert.ok(chosen(), `after a resize the chosen option is on the screen:\n${tall.screen(80)}`);
+  tall.press(PGUP);
+  assert.ok(!chosen(), "the page keys still scroll away from it");
+  tall.resize(24);
+  assert.ok(chosen(), "and the next resize brings it back");
   // With room for both, a choice moves nothing in the list.
   const roomy = open(Array.from({ length: 10 }, (_, i) => decision(i + 1)));
   const rows = (screen: string) => screen.split("\n").filter((line) => /^[▌ ] Q\d+ /.test(line));
   const before = rows(roomy.screen());
   roomy.press("2");
   assert.deepEqual(rows(roomy.screen()), before);
+});
+
+// Regression, found in a real terminal: Pi's layout learns a pane's new height while it draws the frame for the
+// old one, and the frame it then asks for is drawn from that frame's output. Until a key was pressed the pane
+// stayed as it was drawn for the old height: a body that did not regrow, a chosen option cut off.
+test("after a resize the pane asks for a frame drawn for its new height, and a chosen option is in view in it", () => {
+  const h = open([decision(1, { context: `Why it matters: ${"ordinary background. ".repeat(28)}`, options: Array.from({ length: 9 }, (_, i) => `Choice ${i + 1}`) })]);
+  let rows = 36;
+  const frame = () => renderLayoutFrame(h.pane, 80, rows, () => {}).lines.map(plain);
+  const chosen = (lines: string[]) => lines.some((line) => /^▌\s+9\. Choice 9/.test(line));
+  frame(); frame();
+  h.press("9");
+  assert.ok(chosen(frame()));
+  let before = h.renders();
+  frame();
+  assert.equal(h.renders(), before, "no frame is asked for while the height stays");
+  rows = 20;
+  frame();
+  assert.equal(h.renders(), before + 1, "the pane asks for a frame of its new height");
+  assert.ok(chosen(frame()), `and the chosen option is on the screen in it:\n${frame().join("\n")}`);
+  before = h.renders();
+  frame();
+  assert.equal(h.renders(), before, "once");
+  h.press(ESC);
+  frame();
+  before = h.renders();
+  rows = 36;
+  assert.ok(!frame().some((line) => /^Originating session/.test(line)), "the fixture: the frame at the resize is drawn for twenty rows");
+  assert.equal(h.renders(), before + 1);
+  assert.ok(frame().some((line) => /^Originating session/.test(line)), "the body regrows without a key press");
 });
 
 // Regression: the list moved its highlight to the next question while the option stayed chosen on the first.
@@ -816,6 +858,56 @@ test("an open inbox asks for a frame when what it shows can have changed: an ite
   h.screen();
   h.pane.tick();
   assert.equal(frames(), before + 1, "once");
+});
+
+// Second reading of the review: a frame was asked for when the minute of an age changed and its text did not
+// (an item three days old reads "3d 3h ago" for an hour), and for an age that the frame did not show.
+test("an age asks for a frame when its text changes, for a listed row or the item shown, and only then", (t) => {
+  const start = Date.parse("2026-12-04T00:00:30Z");
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const old = new Date(start - 3 * 86_400_000 - 3 * 3_600_000 - 30_000).toISOString();
+  const h = open([decision(1, { createdAt: old, updatedAt: old })]);
+  assert.match(h.screen(), /created 3d 3h ago/);
+  let before = h.renders();
+  for (let minute = 1; minute < 59; minute++) { t.mock.timers.tick(60_000); h.pane.tick(); }
+  assert.equal(h.renders(), before, "fifty-eight minutes in which the text stays 3d 3h ago");
+  t.mock.timers.tick(90_000);
+  h.pane.tick();
+  assert.equal(h.renders(), before + 1, "the hour turns");
+  assert.match(h.screen(), /created 3d 4h ago/);
+  // The confirmation of a dismissal shows no age: none asks for a frame.
+  const fresh = new Date(Date.now() - 59_000).toISOString();
+  const confirming = open([decision(1, { createdAt: fresh, updatedAt: fresh })]);
+  confirming.press("d");
+  assert.doesNotMatch(confirming.screen(), /ago|just now/);
+  before = confirming.renders();
+  t.mock.timers.tick(2_000);
+  confirming.pane.tick();
+  assert.equal(confirming.renders(), before, "the question turns one minute old behind the confirmation");
+  confirming.press(ESC);
+  assert.match(confirming.screen(), /created 1m ago/);
+});
+
+// Second reading of the review: the ages of a frame were read from the clock one by one and the frame's record
+// of them once more at its end, so a minute that turned in between was recorded as drawn and never asked for.
+test("a frame reads the clock once: what it draws is what the next poll compares with", () => {
+  const boundary = Date.parse("2026-12-04T00:01:00Z");
+  const stamp = new Date(boundary - 60_000).toISOString();
+  const h = open([decision(1, { createdAt: stamp, updatedAt: stamp })]);
+  const clock = Date.now;
+  let reads = 0;
+  try {
+    // The minute turns right after the frame's first look at the clock.
+    Date.now = () => (reads++ === 0 ? boundary - 1 : boundary + 1);
+    const frame = h.screen();
+    assert.match(frame, /created just now · modified just now/, "one frame, one instant");
+    assert.match(frame, /Created\n {2}just now[^\n]*\nModified\n {2}just now/);
+    Date.now = () => boundary + 500;
+    const before = h.renders();
+    h.pane.tick();
+    assert.equal(h.renders(), before + 1, "the poll after the minute turned asks for the frame that shows it");
+    assert.match(h.screen(), /created 1m ago · modified 1m ago/);
+  } finally { Date.now = clock; }
 });
 
 // Regression: to find the tallest row, every frame drew every row of the tab (twice, for measuring and for
