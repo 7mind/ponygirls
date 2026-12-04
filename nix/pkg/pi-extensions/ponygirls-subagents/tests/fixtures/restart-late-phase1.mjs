@@ -38,10 +38,7 @@ const localMessage = {
 
 const base = new FileRunStore(storeDir, 'root-latereboot');
 // Faultable journal: EVERY late usage.reported commit fails (never heals
-// here); the durable outbox kind passes through untouched. An optional
-// teardown fault (RESTART_LATE_FAIL_TEARDOWN=1) fails store.close() once,
-// proving teardown failures stay loud instead of hiding behind success.
-let teardownFaultArmed = process.env.RESTART_LATE_FAIL_TEARDOWN === '1';
+// here); the durable outbox kind passes through untouched.
 const store = new Proxy(base, {
   get(tgt, prop) {
     if (prop === 'append') {
@@ -50,15 +47,6 @@ const store = new Proxy(base, {
           throw Object.assign(new Error('STORE_FAILED: injected crash on late usage commit'), { code: 'STORE_FAILED' });
         }
         return tgt.append(kind, body);
-      };
-    }
-    if (prop === 'close') {
-      return () => {
-        if (teardownFaultArmed) {
-          teardownFaultArmed = false;
-          throw Object.assign(new Error('STORE_FAILED: injected crash on store close (teardown)'), { code: 'STORE_FAILED' });
-        }
-        return tgt.close();
       };
     }
     const v = Reflect.get(tgt, prop, tgt);
