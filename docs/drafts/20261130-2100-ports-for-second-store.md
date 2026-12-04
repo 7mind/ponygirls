@@ -4314,7 +4314,8 @@ mark of a start; the two root ports, `RootBindingStore` and `RootMigrationStore`
 cases of `RootBindingContract` (17.5). On PostgreSQL the units of work and their statements are as they were (17.6).
 Evidence: `.local/storage-ports/evidence/manure-clickhouse-skeleton/`, with `verification.txt` as its index.
 The slice's first review asked for six changes; 17.11 records the round after it (slice S2-M1-2), and the sentences
-of 17.1 to 17.8 that it changed are brought up to it and point there.
+of 17.1 to 17.8 that it changed are brought up to it and point there. 17.12 records the round after the review of
+that one.
 
 ### 17.1 What the storage is
 
@@ -4350,9 +4351,9 @@ of 17.1 to 17.8 that it changed are brought up to it and point there.
   number; nothing reads `Config`.
 - **`engine.laidOut: IO[EngineTables]`** (`shared/clickhouse-runtime`; the design's M-5, which names a Boolean:
   17.11): which of `control` and `incarnation` are in the endpoint's database, by one statement over
-  `system.tables`. It makes nothing and verifies nothing: it goes by the two names. Every operation of the two
-  ports begins with it; what the storage answers in each of the four states is in 17.11. One case of `TablesSuite`
-  holds it.
+  `system.tables`. It makes nothing and goes by the two names; the one table it judges is an `incarnation` that
+  stands alone (17.12). Every operation of the two ports begins with it; what the storage answers in each of the
+  four states is in 17.11. Two cases of `TablesSuite` hold it.
 
 ### 17.2 What keeps each sentence of the two ports, and where the store cannot equal PostgreSQL
 
@@ -4407,6 +4408,7 @@ beside the engine's failures, as `StorageWiring.failure` names `JdbcFailure` for
 |---|---|---|---|
 | `observe` on a store without a schema | the empty state (each read skipped where its table is not there) | the empty state | the empty state (`engine.laidOut` finds no `control`); no table is made |
 | any operation on a database that holds the engine's log and not `incarnation` (17.11) | cannot arise | cannot arise | `StoreRefusal` `store-partly-there`, before any unit; nothing made |
+| any operation on a database whose only table of the engine's names is an `incarnation` that is not the engine's (17.12) | cannot arise | cannot arise | the engine's `store-layout`, from the question, before any unit; nothing made |
 | `initialize` on a store without a schema | `JdbcFailure` with the statement's SQLSTATE (the relation is not there) | `MemoryStoreFailure` | no tables: the engine's `ClickHouseFailure` `store-unavailable` with the server's code 60, nothing made; tables that `migrate` has not laid out: `StoreRefusal` `store-not-laid-out` |
 | `migrate` on a store whose history is not this build's | `RuntimeFailure` `migration-history-mismatch` (the ledger) | cannot arise | `StoreRefusal` `store-layout-unknown`, nothing written; tables that are not the engine's: the engine's `store-layout` |
 | `initialize`, and a unit of the commands, on a store of another layout | not judged: the units do not read the ledger | cannot arise | `StoreRefusal` `store-layout-unknown` |
@@ -4683,7 +4685,8 @@ admission stays the shared runtime's `RuntimeFailure` with its code (`admission-
 admission (`Artifacts.scala:238` and `:478-482`); the root ports hand it on untranslated. One case pins the type and
 the code without a sleep or a wait: with the writers' queue full (one unit inside its `work`, a second arrived behind
 it) `initialize`, `migrate` and `exclusive` each fail `admission-full`, and with the readers full `observe`,
-`snapshot` and `read` do; no `work` ran and nothing was written.
+`snapshot` and `read` do; no `work` ran and nothing was written. (On one other path a `work` has run when the
+refusal is answered: 17.12.)
 
 **No case by real time** (`elapsed-time-test`, `one-case-by-real-time`; entries 9 and 12). The case of the unit's
 bound gave its engine a bound of 2 s through the configuration and slept it out. The engine's controlled pace can be
@@ -4739,11 +4742,60 @@ is "1 write": a unit that writes nothing is followed by one that only reads.
 
 - A store that has a number and no layout's row is still given the layout's row by `migrate` and keeps its number. No
   ruling names that state, no path of the code leaves it (the two rows are one block), and no case pins it.
-- A table named `incarnation` that is not the engine's, alone in a database (read from `createTables`, not exercised):
-  the engine makes the missing `control` before it verifies what was there, so after its refusal (`store-layout`) an
-  observation fails `store-layout` where it answered the empty state before the call. The order in which the engine
-  makes and verifies its tables is not this slice's.
+- A table named `incarnation` that is not the engine's, alone in a database: the engine makes the missing `control`
+  before it verifies what was there, so after its refusal (`store-layout`) an observation failed `store-layout` where
+  it had answered the empty state before the call. It was reported here as read and not exercised; the second review
+  required it, and 17.12 has what was built.
 - `admission-timeout` and `runtime-closed` are not pinned by a case of the root ports: the first is a matter of
   elapsed time, the second of a closed engine.
 - The advisory `start-mark-pre-opening-window` (a receipt that lands between a start's observation and the opening
   read of `initialize`) is carried to the slice that builds a whole start on this store, S2-M3 (entry 10).
+
+### 17.12 After the review of `307110dd4` (slice S2-M1-2, 2026-12-04)
+
+One reviewer required one change, the other advised of the same two places, and the integrator ruled
+(`.local/storage-ports/rulings/s2-m1.md`, entries 15 to 17). No sentence of a port changed and no case of a contract.
+Evidence: `.local/storage-ports/evidence/manure-clickhouse-skeleton/round-3/`, with `verification.txt` as its index.
+
+**An `incarnation` that is not the engine's, alone** (`refused-migrate-changes-observation-on-foreign-incarnation`,
+`foreign-incarnation-alone`; entry 15). In 17.11's second state the storage took every `incarnation` that stood alone
+for what a first start had left. One that is not the engine's (a Join table that keeps its registrations, say) was
+observed as a database without the log; `migrate` then called `createTables`, which makes `control` before it
+verifies, and was refused `store-layout`; the same observation then failed `store-layout`. A refused `migrate` had
+changed what a reader finds. It is built inside the engine's one new question and nowhere else of the engine: where
+`laidOut` finds `incarnation` there and `control` not, it reads that table's definition, one statement more and in
+that state only, compares it as the engine's verification compares it, and fails `store-layout` where the table is not
+the engine's own. Nothing is marked as verified by it: `createTables` and the order of its statements, the
+verification at a start and before a first unit, and the comparison are as they were, and a start sends what it sent.
+The storage's code is unchanged: every operation of the two ports begins with the question, so over such a table each
+fails `store-layout`, `migrate` too, before it makes anything. 17.11's row of `incarnation` alone is the row of the
+engine's own table; for another's every column is `store-layout`, before a refused `migrate` and after it. Cases: in
+`TablesSuite`, five foreign forms of the table, each `store-layout` with nothing made, the engine's own answered as
+there, one read of that one definition a question, the two definitions of a start after it, no read where both tables
+are there, and a table that goes between the two statements (`store-unavailable` with the server's code 60, as a
+verification that does not find its table); in `ClickHouseRootPortsSuite`, two foreign forms: the six operations and
+the fixture's observation fail `store-layout` before a refused `migrate` and after it, and the list of tables is the
+same. On the main sources of `307110dd4` that case failed at the first observation, which answered. The case of an
+`incarnation` alone that is the engine's own is as it was: empty until `migrate`, which completes the tables. The lane
+has 43 cases, 31 of the store alone.
+
+**An exclusive unit that wrote nothing can be refused after its `work`** (`noop-exclusive-can-be-refused-after-work`,
+`second-read-refused-after-work`; entry 16): text. Since 17.11 such a unit is two units of the engine: the writing
+one, admitted by the writers' queue, and, after its `work` has returned, a reading one, admitted by the readers'
+admission. Where the readers refuse the second, the caller of `exclusive` is answered the admission's `RuntimeFailure`
+after its `work` has run, and the result is dropped: only the closing read did not start. Nothing of the unit exists
+either way, since it wrote nothing; the caller of `exclusive`, `RootIdentityMigration.applyPlan`, only validates in
+such a unit, and a command that failed is replayed with the same plan. The type and the codes stay as ruled (entry 7).
+`StoreRefusal`'s Scaladoc said of these failures "Their unit did not start", and 17.11 "no `work` ran" of the pinned
+case: both now say this path, and so does the Scaladoc of `exclusive`. No case holds the path: the case of the
+admission refuses `exclusive` at the writers' queue.
+
+**Mutations** of the question (`round-3/mutations/0109efaaa/`), each alone on a clean clone of the tree at
+`0109efaaa`, run through the engine's `TablesSuite` and through Manure's lane and put back, after a control run
+without one (22 and 43 cases, none failed). Each of the five fails a case and none survives. `laidOut` that does not
+judge an `incarnation` that stands alone, and a judgement that takes any table for the engine's, fail the engine's
+case of the judgement and the storage's case of the foreign table. The other three change nothing that a port answers
+and fail the engine's cases alone: the judgement made in every state (the statements the question sends), the table
+marked as verified for a start (the two definitions a start reads), and a table that went between the two statements
+answered `store-layout` (its code). The 36 mutations of 17.11 are of the storage's main code, of which this round
+changed the Scaladoc alone.
