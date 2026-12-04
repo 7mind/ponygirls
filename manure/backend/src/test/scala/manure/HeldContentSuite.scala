@@ -355,6 +355,38 @@ final class HeldContentSuite extends munit.FunSuite:
     assertEquals(beside,(1,0,0,0),"when the second end is begun the first is closing the content")
     assertEquals(after,(1,1,0,0),"when the second end returned")
   }
+  // An owner that has not taken its first step. A fiber that is ended then runs nothing of itself, so what ends it
+  // has to answer its request and forget it. Each case stands there by the order of turns: the request is the older
+  // side of a pair, it starts its owner, counts it and waits for the open; the other side was begun before the
+  // owner, so it takes its turn first. It asserts first what the runtime's record shows of that: only the case,
+  // the request and the other side have taken a turn, nothing is opened, and one owner is counted.
+  test("a request that is ended while its owner has not taken its first step: the owner is ended, opens nothing and is forgotten") {
+    val held = new HeldContent(IO.never)
+    val probe = new Probe
+    val steps = new Stepwise
+    val (stood,after) = steps.run { for
+      stood <- IO.race(held.open(probe.resource)(_ => ()),for
+        turns <- IO((steps.since(1).distinct.sorted,probe.counts))
+        counted <- held.holding
+      yield (turns,counted))
+      after <- held.holding
+    yield (stood,after) }
+    assertEquals(stood,Right(((Vector(0,1,2),(0,0,0,0)),1)),"where the case stands when the other side ends the request")
+    assertEquals((after,probe.counts),(0,(0,0,0,0)),"the owner is forgotten, and nothing was opened")
+  }
+  test("the end of the service that comes while an owner has not taken its first step: the owner is ended and opens nothing, and its request is answered unavailable") {
+    val held = new HeldContent(IO.never)
+    val probe = new Probe
+    val steps = new Stepwise
+    val (answered,stood) = steps.run(IO.both(held.open(probe.resource)(_ => ()).attempt,for
+      turns <- IO((steps.since(1).distinct.sorted,probe.counts))
+      counted <- held.holding
+      _ <- held.end
+    yield (turns,counted)))
+    assertEquals(stood,((Vector(0,1,2),(0,0,0,0)),1),"where the case stands when the other side ends the service")
+    assert(unavailable(answered),answered.toString)
+    assertEquals(probe.counts,(0,0,0,0),"nothing was opened")
+  }
   test("the request's time, which is how long the service keeps the file of an answer nobody reads, is 30 s where the configuration names none") {
     BackendFixture.resource(false).use(f => IO(assertEquals(f.config.requestTimeout,30.seconds))).unsafeRunSync()
   }
