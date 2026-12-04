@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 86a079a..c484952 100644
+index 86a079a..bc6342b 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -481,7 +481,11 @@ export function buildContextEntries(
@@ -67,7 +67,7 @@ index 86a079a..c484952 100644
  		const path: SessionEntry[] = [];
  		const startId = fromId ?? this.leafId;
  		let current = startId ? this.byId.get(startId) : undefined;
-@@ -1533,6 +1549,31 @@ export class SessionManager {
+@@ -1533,6 +1549,33 @@ export class SessionManager {
  		return path;
  	}
  
@@ -83,15 +83,17 @@ index 86a079a..c484952 100644
 +		if (kept && kept.leafId === this.leafId) return kept.entries;
 +		const added: SessionEntry[] = [];
 +		let current = this.leafId ? this.byId.get(this.leafId) : undefined;
++		let parentId: string | null = null;
 +		while (current && current.id !== kept?.leafId) {
 +			added.push(current);
-+			current = current.parentId ? this.byId.get(current.parentId) : undefined;
++			parentId = current.parentId;
++			current = parentId ? this.byId.get(parentId) : undefined;
 +		}
 +		added.reverse();
 +		// The walk stopped at the kept leaf, so the kept path is the start of the new one.
 +		const entries = current && kept ? kept.entries : added;
 +		if (entries !== added) for (const entry of added) entries.push(entry);
-+		else if (added[0]?.parentId) return added;
++		else if (parentId) return added;
 +		this.leafPath = { leafId: this.leafId, entries };
 +		return entries;
 +	}
@@ -99,7 +101,7 @@ index 86a079a..c484952 100644
  	/**
  	 * Build the active, compaction-aware entry list for context/rendering.
  	 * Uses tree traversal from current leaf.
-@@ -1546,7 +1587,13 @@ export class SessionManager {
+@@ -1546,7 +1589,13 @@ export class SessionManager {
  	 * Uses tree traversal from current leaf.
  	 */
  	buildSessionProjection(): SessionProjection {
@@ -116,10 +118,10 @@ index 86a079a..c484952 100644
  	buildSessionContext(): SessionContext {
 diff --git a/packages/coding-agent/test/session-manager/leaf-path.test.ts b/packages/coding-agent/test/session-manager/leaf-path.test.ts
 new file mode 100644
-index 0000000..7dfcae9
+index 0000000..808845e
 --- /dev/null
 +++ b/packages/coding-agent/test/session-manager/leaf-path.test.ts
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,470 @@
 +import crypto from "node:crypto";
 +import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 +import { syncBuiltinESMExports } from "node:module";
@@ -434,6 +436,25 @@ index 0000000..7dfcae9
 +		expectLeafPath(session);
 +		session.branch("b2");
 +		expectLeafPath(session);
++	});
++
++	it("reads the parent id of an entry once when it walks", () => {
++		let reads = 0;
++		const root = loadedMessage("root", null, "root");
++		Object.defineProperty(root, "parentId", {
++			enumerable: true,
++			get: () => {
++				reads += 1;
++				return null;
++			},
++		});
++		const session = SessionManager.inMemory("/tmp", undefined, [loadedHeader(), root]);
++		const readsBefore = reads;
++
++		const branch = session.getBranch();
++
++		expect(branch.map((entry) => entry.id)).toEqual(["root"]);
++		expect(reads - readsBefore).toBe(1);
 +	});
 +
 +	it("finds the parent of an orphan that is appended after the orphan's path was read", () => {

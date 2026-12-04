@@ -115,36 +115,27 @@ buildNpmPackage (finalAttrs: {
     #   ponygirls-compaction extension no longer needs them or upstream offers
     #   the same.
     ./patches/compaction-summary-bounds.patch
-    # What Pi itself costs per model request on a long session: work that grows
-    # with the journal and was repeated at every request and turn boundary.
-    # Three independent patches with their tests, ours, not upstream; the
-    # measurements (a journal of 29,920 entries), the related upstream issues
-    # and what a submission upstream needs are in
-    # docs/drafts/20261204-1830-pi-upstream-session-cost.md. Each can be dropped
+    # What Pi itself costs per turn boundary and per projection on a long
+    # session: work that grows with the branch and was repeated at every
+    # boundary handler and every projection. Two independent patches with their
+    # tests, ours, not upstream; the measurements (a journal of 29,920 entries),
+    # the related upstream issue and what a submission upstream needs are in
+    # docs/drafts/20261204-1830-pi-upstream-session-cost.md. A third change, a
+    # cheaper copy of the `context` event, is not applied: the draft says why,
+    # and keeps it beside it under not-applied/. Each of the two can be dropped
     # on its own when a released pi version has its equivalent:
-    # - context-event-copy: every `context` event deep-copied the whole message
-    #   list with structuredClone(). It still copies at every event, with
-    #   cloneData(): for a value made of ordinary objects with data properties,
-    #   dense arrays and primitives (what JSON.parse and literals give, shared
-    #   references and cycles included) the result is structuredClone()'s, made
-    #   without serializing strings; anything else sends the whole list to
-    #   structuredClone(). An object is taken for ordinary by its prototype
-    #   alone; the differences that follow (a Proxy, an `arguments` object, a
-    #   built-in with its prototype replaced, accessors, nesting beyond
-    #   structuredClone()'s limit) are listed in the doc comment of cloneData()
-    #   and pinned by its tests.
     # - boundary-preview-without-drafts: `turn_end` and `agent_before_settle`
     #   built a second SessionManager from the whole branch for every handler,
-    #   also when no entry was proposed. Without proposed entries, and with no
-    #   leaf or a leaf that is an indexed entry, the preview is the session's own
-    #   projection; in every other case the second manager is built as before.
+    #   also when no entry was proposed. Without proposed entries, and with a
+    #   leaf id that is null or the non-empty id of an indexed entry, the
+    #   preview is the session's own projection; in every other case the second
+    #   manager is built as before.
     # - session-leaf-path: getBranch() and buildSessionProjection() walked the
     #   tree from the leaf by id on every call (the projection twice, after
     #   copying the journal). SessionManager keeps the path from a root to its
     #   leaf and extends it on append; a path that does not start at a root is
-    #   not kept, and a leaf id that is not an indexed entry's is projected by
-    #   the original code.
-    ./patches/context-event-copy.patch
+    #   not kept, and a leaf id that is neither null nor the non-empty id of an
+    #   indexed entry is projected by the original code.
     ./patches/boundary-preview-without-drafts.patch
     ./patches/session-leaf-path.patch
   ] ++ lib.optional loginModelWorkaround ./patches/startup-model-refresh.patch;
@@ -197,7 +188,7 @@ buildNpmPackage (finalAttrs: {
   __darwinAllowLocalNetworking = true;
   checkPhase = ''
     runHook preCheck
-    printf '%s\n' '{"extends":"./tsconfig.json","include":["packages/*/src/**/*","packages/ai/test/openai-codex-stream.test.ts","packages/ai/test/pi-messages.test.ts","packages/coding-agent/test/captured-terminal-output.test.ts","packages/coding-agent/test/retained-custom-message-ingress.test.ts","packages/coding-agent/test/sdk-stream-options.test.ts",${lib.optionalString loginModelWorkaround ''"packages/coding-agent/test/model-runtime-startup.test.ts",''}"packages/coding-agent/test/compaction-codex-transport.test.ts","packages/coding-agent/test/compaction-codex-transport-wire.test.ts","packages/coding-agent/test/compaction-bounds-backoff.test.ts","packages/coding-agent/test/compaction-bounds-events.test.ts","packages/coding-agent/test/compaction-bounds-interactive.test.ts","packages/coding-agent/test/compaction-bounds-prompts.test.ts","packages/coding-agent/test/compaction-bounds-retry.test.ts","packages/coding-agent/test/compaction-bounds-settings.test.ts","packages/coding-agent/test/clone-data.test.ts","packages/coding-agent/test/extensions-runner-context-copy.test.ts","packages/coding-agent/test/suite/agent-session-boundary-preview.test.ts","packages/coding-agent/test/session-manager/leaf-path.test.ts"]}' > tsconfig.compaction-backport.json
+    printf '%s\n' '{"extends":"./tsconfig.json","include":["packages/*/src/**/*","packages/ai/test/openai-codex-stream.test.ts","packages/ai/test/pi-messages.test.ts","packages/coding-agent/test/captured-terminal-output.test.ts","packages/coding-agent/test/retained-custom-message-ingress.test.ts","packages/coding-agent/test/sdk-stream-options.test.ts",${lib.optionalString loginModelWorkaround ''"packages/coding-agent/test/model-runtime-startup.test.ts",''}"packages/coding-agent/test/compaction-codex-transport.test.ts","packages/coding-agent/test/compaction-codex-transport-wire.test.ts","packages/coding-agent/test/compaction-bounds-backoff.test.ts","packages/coding-agent/test/compaction-bounds-events.test.ts","packages/coding-agent/test/compaction-bounds-interactive.test.ts","packages/coding-agent/test/compaction-bounds-prompts.test.ts","packages/coding-agent/test/compaction-bounds-retry.test.ts","packages/coding-agent/test/compaction-bounds-settings.test.ts","packages/coding-agent/test/suite/agent-session-boundary-preview.test.ts","packages/coding-agent/test/session-manager/leaf-path.test.ts"]}' > tsconfig.compaction-backport.json
     ./node_modules/.bin/tsc --noEmit -p tsconfig.compaction-backport.json
     (cd packages/ai && ../../node_modules/.bin/vitest run \
       test/openai-codex-stream.test.ts \
@@ -234,8 +225,6 @@ buildNpmPackage (finalAttrs: {
       test/settings-manager.test.ts \
       test/interactive-mode-compaction.test.ts \
       test/agent-session-retry.test.ts \
-      test/clone-data.test.ts \
-      test/extensions-runner-context-copy.test.ts \
       test/extensions-runner.test.ts \
       test/suite/agent-session-boundary-preview.test.ts \
       test/suite/regressions/9789-context-handler-system-messages.test.ts \
