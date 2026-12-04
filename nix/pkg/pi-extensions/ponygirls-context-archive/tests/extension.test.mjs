@@ -520,3 +520,29 @@ test('argument completion handles nested defaults and whitespace without numeric
   assert.deepEqual(values('thresholds '), ['thresholds inherit']);
   for (const prefix of ['default thresholds ', 'thresholds 85 ', 'thresholds 85 40 ', 'status ', 'bogus ']) assert.equal(values(prefix), null, prefix);
 });
+
+test("a request loses its stale thinking blocks only while the archive is ON: OFF and a settings fault send them all", async (t) => {
+  const f = fixture(t, "memory");
+  const answer = (timestamp, ...content) => f.manager.appendMessage(assistant(content, { api: "anthropic-messages", timestamp }));
+  f.manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+  answer(2, { type: "toolCall", id: "one", name: "bash", arguments: { command: "ls" } });
+  const result = f.manager.appendMessage({ role: "toolResult", toolCallId: "one", toolName: "bash", content: [{ type: "text", text: "a file" }], isError: false, timestamp: 3 });
+  answer(4, { type: "thinking", thinking: "stale", thinkingSignature: "signature" }, { type: "text", text: "done" });
+  f.manager.appendMessage({ role: "user", content: "second", timestamp: 5 });
+  answer(6, { type: "text", text: "last" });
+  // Another party's edit of an earlier message makes the block stale.
+  f.manager.appendContextEdit(result, { content: [{ type: "text", text: "[replaced]" }] });
+  f.start();
+  /** What the handler returned for a `context` event, and the thinking blocks of the request it leaves. */
+  const request = () => {
+    const messages = structuredClone(f.manager.buildSessionProjection().messages);
+    const returned = f.handlers.get("context")({ messages }, f.ctx);
+    const sent = returned === undefined ? messages : returned.messages;
+    return { returned, thoughts: sent.reduce((n, message) => message.role === "assistant" ? n + message.content.filter((part) => part.type === "thinking").length : n, 0) };
+  };
+  assert.deepEqual(request(), { returned: undefined, thoughts: 0 }, "ON: pi's copies are changed in place, and no list is returned");
+  await f.command("off"); assert.equal(request().thoughts, 1, "OFF");
+  await f.command("on"); assert.equal(request().thoughts, 0);
+  f.preferences.failure = "defaults unreadable"; assert.equal(request().thoughts, 1, "a settings fault");
+  assert.equal(f.aborts(), 0);
+});

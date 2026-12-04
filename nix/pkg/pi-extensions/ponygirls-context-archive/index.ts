@@ -10,6 +10,7 @@ import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX
 import { FileArchiveProjectStore, FilePreferenceStore, validateThresholds, type ArchiveDefaults, type ArchiveThresholds, type PreferenceStore } from "./src/preferences.ts";
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE } from "./src/session-settings.ts";
 import { ArchiveSettings, createArchiveSettingsController, newArchiveSettingsView, type ArchiveSettingsSnapshot } from "./src/settings.ts";
+import { stripStaleThinking } from "./src/stale-thinking.ts";
 
 export const PREFERENCE_FILENAME = "context-archive.json";
 export const BADGE_KEY = "context-archive";
@@ -352,6 +353,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
       const enabled = refreshOn(ctx, branch, false);
       if (!enabled) return { messages: restoreRequestWith(ledger, branch, event.messages) };
       recallArchiveWith(ledger, branch, { action: "list", offset: 0, limit: 1 });
+      stripStaleThinking(branch, event.messages);
     } catch (error) { return fail(ctx, error); }
   });
   pi.on("turn_end", boundary);
