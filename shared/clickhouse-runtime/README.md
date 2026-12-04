@@ -75,8 +75,9 @@ In the design's terms; the Scaladoc of each type says the same at the place of u
   "The commit protocol"). Under that protocol's assumptions (there, and in "Collection", "What remains believed")
   at most one of two units that read the same head, in one process or two, commits. What the caller of
   the other is told depends on what resolved its call while it waited, and is not always `conflict-with-writer`:
-  that, where its block was acknowledged and a read of its slot showed the other unit's header; the class of a
-  constraint's refusal (`lease-ended`, `unit-too-long`, `store-unavailable`), where the server refused its block, at
+  that, where the server refused its block by its check of the head, or acknowledged it and a read of its slot
+  showed the other unit's header; the class of another constraint's refusal (`lease-ended`, `unit-too-long`,
+  `store-unavailable`), where the server refused its block by that one, at
   once or, after an attempt in doubt, once the slot was read with the other header in it; and `outcome-unknown`,
   where the unit was not resolved for it, which alone of these leaves open whether the unit exists.
 - **Ordered.** In one process, units that may write run one at a time in the order they arrived, each after the one
@@ -88,7 +89,8 @@ In the design's terms; the Scaladoc of each type says the same at the place of u
   disk only when the kernel has written them back; and the deduplication window loses its last records, those the
   kernel had not written back (what fences a block across a start is `registered`) [10].
 - **Fenced by the server** (I7): a block lands only if its writer registered with the running incarnation of the server,
-  its opening read is not older than the bound (60 s), and no lease it relied on has ended.
+  its header's `prev` is the head, its opening read is not older than the bound (60 s), and no lease it relied on
+  has ended, each as the server finds it when it judges the block ("The server's check of the head").
 - **Staged rows** [5.7] are visible, to a reader that takes stage ids from the committed rows of its state, only
   through a committed unit that recorded their stage. Recording is not publication: a name that a writing unit has
   put and not committed is in that unit's own writes alone, it keeps no pass from the stage's rows, and a staged
@@ -107,11 +109,12 @@ In the design's terms; the Scaladoc of each type says the same at the place of u
   whose head a floor has passed is refused, `unit-too-long`, at that read, whatever the clock says ("Collection",
   "Every read checks the floor"). What a unit at or above the floor is answered is the state at its head, and no
   row names a stage whose rows a pass removed, **provided no block is published after the server has forgotten
-  the token of the slot it was sent for** ("The stage floor", "What remains believed"). The token is all that
-  keeps a published header's `prev` the newest header below its slot, and its slot from a second header. The
+  the token of the slot it was sent for** ("The stage floor", "What remains believed"). The server's check of the
+  head refuses a header whose `prev` is not the newest header when the server judges it; from that judgement to
+  the publication the token is all that keeps it so, and the slot from a second header. The
   server forgets it when the window has
-  passed it, whatever was collected, and when a pass has deleted the slot's part; and what the table's bound on a
-  block's age adds to it is the server's clock. No fence is built for it: that is what the collection of this
+  passed it, whatever was collected, and when a pass has deleted the slot's part. No fence is built for a block
+  that the server holds so long after it judged it: that is what the collection of this
   engine still believes of the server.
 - **A scope inside a unit** (`view.attempt(work)`; X4 of the Chronicle design's section 7) is for an operation that
   tries a mutation and answers a refusal without failing its unit. `work` runs once, at the call. When it returns,
@@ -151,13 +154,13 @@ readers' admission fail with the runtime's `RuntimeFailure`.
 
 | Failure | Type | When | What the caller may assume |
 |---|---|---|---|
-| `outcome-unknown` | `StorageFailure` | the commit was sent and the unit's deadline passed before it was resolved [5.2 step 6]; the engine closed while a commit was in doubt; a unit found its slot empty beside a recorded floor above it, so that a collection pass may have removed its header ("Collection") | the unit is whole or absent; while it lives the engine goes on resolving it and starts no other writing unit meanwhile (after the third cause there is nothing left to resolve it by: the unit ends so, and the next one runs) |
-| `conflict-with-writer` | `StorageFailure` | another commit holds the slot [5.2 step 4] | nothing of the unit exists; run it again |
+| `outcome-unknown` | `StorageFailure` | the commit was sent and the unit's deadline passed before it was resolved [5.2 step 6]; the engine closed while a commit was in doubt; a unit found its slot empty beside a recorded floor above it, so that a collection pass may have removed its header ("Collection"); the engine's fault was raised while the unit's commit was in doubt ("The server's clock") | the unit is whole or absent; while it lives the engine goes on resolving it and starts no other writing unit meanwhile (after the third cause there is nothing left to resolve it by: the unit ends so, and the next one runs; after the fourth the engine sends nothing more of it, and its service stops) |
+| `conflict-with-writer` | `StorageFailure` | another commit follows the head the unit read: the server's check of the head refused the unit's block, or another commit holds the slot [5.2 step 4] | nothing of the unit exists; run it again |
 | `unit-too-long` | `StorageFailure` | the unit outlived its duration: refused before its block was sent, by `not_stale`, by a snapshot read's deadline, or at a read that its own writes answer; or a collection pass recorded a floor above the head the unit reads at, which every read that the store answers checks | nothing of the unit exists |
 | `unit-too-large` | `StorageFailure` | the block would exceed its rows or bytes, or the JSON form of one of its rows the bound of a row; refused before it was sent, at the commit or, for a row, already at a read beside which the unit's own rows would travel | nothing of the unit exists (rows it staged stay in their table under a stage that no row names, as after any failed unit); large data belongs in a staged table |
 | `lease-ended` | `ClickHouseFailure` | the server's `lease` constraint refused the block | nothing of the unit exists |
 | `store-unavailable` | `ClickHouseFailure` | the server or the network failed while no commit was in doubt, or the server restarted and the unit had not landed | nothing of the unit exists and none of its attempts can land; it may be made again later |
-| `store-fault` | `ClickHouseFailure` | the log contradicts an invariant (a broken chain, a head that moved back, two headers in a slot); or something was thrown inside the engine after a unit's block was sent, so that it cannot say what became of that unit (whose caller is told `outcome-unknown`), and no unit may follow one that is not resolved; or the engine read a stamp of the server's clock more than a tenth of a second earlier than one it had read before: the clock was stepped back under it ("The server's clock") | nothing of the unit exists; every later unit of the engine fails the same way; the service must stop: `engine.faulted` ends then, for a service to race with its serving (the engine ends nothing itself). After the first cause an engine opened anew over the store fails the same way, until the store is repaired; after the second it serves: that unit is whole in the log or absent, as after a crash of the process; after the third it serves as well, by the clock as it is |
+| `store-fault` | `ClickHouseFailure` | the log contradicts an invariant (a broken chain, a head that moved back, two headers in a slot); or something was thrown inside the engine after a unit's block was sent, so that it cannot say what became of that unit (whose caller is told `outcome-unknown`), and no unit may follow one that is not resolved; or the engine read a stamp of the server's clock more than a tenth of a second earlier than one it had read before: the clock was stepped back under it ("The server's clock") | nothing of the unit exists; every later unit of the engine fails the same way, and a unit that is open then sends no block; the service must stop: `engine.faulted` ends then, for a service to race with its serving (the engine ends nothing itself). After the first cause an engine opened anew over the store fails the same way, until the store is repaired; after the second it serves: that unit is whole in the log or absent, as after a crash of the process; after the third it serves as well, by the clock as it is |
 | `store-layout` | `ClickHouseFailure` | `control`, `incarnation` or a declared staged table is not the table the engine's own statement makes: told by `createTables`, and by the first unit of an engine whose `createTables` was not called ("The tables it starts on"). Or the store is collected under rules this engine cannot keep: its floor row names a layout that is not the engine's, or a horizon shorter than twice the engine's unit duration; or a pass's horizon is shorter than twice the stale bound of the `control` the engine started on: told by `createTables`, by a collection pass, and by a writer that found the log's beginning moved; and, of a floor row that names another layout or is longer than this layout writes one, by a unit that records a stage whose age passes (it reads the stage floor in that row; the unit fails, whatever its `work` does with what `record` threw) and by every unit of a writer after its commit met such a row beside a slot it found empty ("Collection", "The layout version") | nothing was written by the unit that is told so (the unit whose commit met the row was told `outcome-unknown`, not this); waiting does not change it: the store, the release or the configuration is the wrong one. A start that meets it ends. A service that is running when a later engine's pass writes such a row is not stopped by the engine: `engine.faulted` does not end, its reads go on, and every unit of its writer and every unit that records a stage whose age passes is refused `store-layout` until the service is replaced by the release that keeps that layout |
 | `admission-full`, `admission-timeout`, `runtime-closed` | `RuntimeFailure` | the writers' queue or the readers' admission did not take the unit | the unit did not start |
 
@@ -387,7 +390,8 @@ slot above its `prev`, and every slot between the two is a used-up hole. Given t
   its stage like any other. So the naming versions that are left protect their stages; not every
   earlier naming block remains, and its stage does not necessarily stay.
 - A block for slot `C` itself, whose `prev` is below `C` with holes alone between, meets the pass's block there:
-  by the premise's second half one of the two lands, and the other is dropped under the slot's token for as long as
+  by the premise's second half one of the two lands, and the other is refused by the server's check of the head
+  or, where the server judged it before the first was published, dropped under the slot's token for as long as
   the server retains it. What
   the caller of the unit whose block was dropped is told is no part of the argument, and is not always a conflict:
   `conflict-with-writer` where the block was acknowledged and a read of the slot showed the other header while the
@@ -426,14 +430,18 @@ it finds a header (its own: the unit committed; another's: a conflict). It goes 
 
 So the engine keeps the premise in what it sends while a caller waits, and not after. A block that goes on by
 the second rule past a slot that a pass emptied is kept from being published by the server, and by nothing of
-the engine's. By the table's bound on a block's age: a pass empties a slot only when a header above it is a
-horizon old, the unit of that header opened after the slot was filled and so after the unit whose block goes
-on, and a block that is a horizon old is refused (`not_stale`) on a clock that keeps time. And by the token of
-each slot the block is sent for, under which the server drops it for as long as it retains that token. Such a
-block is published only where the clock was set back, so that the bound admits it, into a slot whose token the
-server has forgotten: that is the proviso's failure, by the clock's entry of "What remains believed", and nothing
-beside it. Where the server publishes a block, then, the premise is kept by nothing but the token of the slot
-the block was sent for, under which the server drops a second block. The server forgets a token in two ways
+the engine's: a pass empties a slot only below a floor, a floor is a header above the `prev` that the block
+names, and the server refuses a header whose `prev` is not the head when it judges the block ("The server's
+check of the head").
+
+Which of the two keeps the premise where. **For a block that the server judges after the head has moved, the
+server's check of the head keeps it**, whatever the server's clock says and whether or not the server still
+holds the token of the block's slot (`CollectionSuite`: a naming block that is judged after the pass, the token
+of its slot forgotten and the table without its two bounds against the clock, as under a clock set back). **For a
+block that the server judged while the block's `prev` was the head and publishes after the head has moved,
+nothing keeps it but the token of the slot the block was sent for**, under which the server drops a second
+block: that is the proviso, and it stays open until a pass waits for the commits in flight before it reclaims
+(a later slice). The server forgets a token in two ways
 ("The life of a slot's token"), and the two need different things:
 
 - *The token leaves the window*, once the window has taken 100 000 later entries: the blocks that landed after it
@@ -450,16 +458,14 @@ the block was sent for, under which the server drops a second block. The server 
   collected slot. Only this way waits for the collector's horizon: the block's slot has to be taken by another
   unit, and a later header has to become a pass's floor, once its stamp is a horizon old.
 
-`not_stale` does not stand in for the token. It judges a block when the server evaluates its constraints and not
-when it publishes it, so a block that was judged in time and is held afterwards is past it; and it is a bound
-against the server's clock, so a clock that steps forward under a pass and back lets a block that was still on
-its way be judged anew and admitted: the step forward let the pass put its stage floor above the stage and its
-floor above the competing slot, whose emptied part the server dropped, and the step back admits the delayed
-naming block there. In each of these the row that the block wrote names a stage whose rows the pass removed, at
+No constraint stands in for the token. The check of the head and `not_stale` judge a block when the server
+evaluates its constraints and not when it publishes it, so a block that was judged in time, while its `prev` was
+the head, and is held afterwards is past both. In each of the two ways the row that the block wrote names a
+stage whose rows the pass removed, at
 a head where every read sees it. They are beliefs about the server and no property of the chain. Their
-conditions, with the figures, are the first two entries of "What remains believed". **No fence is built in this
-engine**: the one that closes them is the next slice's (the pass waits for the commits in flight before it
-reclaims, with the server's own check of the head where a block lands).
+conditions, with the figures, are the first entry of "What remains believed". **No fence is built for them in
+this engine**: the one that closes them is a later slice's (the pass waits for the commits in flight before it
+reclaims).
 
 *What the stage floor did remove.* A clock's judgement of a stage, at two places. Before it, `record` judged a
 stage by its engine's staging horizon and a pass by its own, each against the clock: two engines whose staging
@@ -542,7 +548,7 @@ one that records at a head which has `T` names a stage whose stamp `record` foun
 pass takes while a version left in `control` names it (a unit whose head is below `C` compares with the stage floor
 of its own head and can record a stage below `T`: its name is in its own writes alone, and its block, whose `prev`
 is below `C`, is not published once the staged delete was evaluated). That holds under
-the proviso above and no further: a block that was on its way when the clock stepped, and is published after the token
+the proviso above and no further: a block that the server had judged when the clock stepped, and publishes after the token
 of its slot was forgotten, names what such a pass removed, and under a stepped clock a pass can take a stage of any age,
 so that the block need not have been held for as long as a stage takes to grow old ("What it rests on"; "What remains
 believed"). What is lost by the step itself is every write that records a stage whose stamp is below `T`, as every
@@ -569,8 +575,9 @@ the server had judged in time and published after the pass named removed rows. T
 cases that failed first: the pass's unit is committed before the pass asks for a staged row, on a store without
 a floor row as well; the writer, which was open before the first pass, is refused the stage; the late block is
 dropped under the token of the slot the pass's unit took, **while that token is retained** (the block is released
-right after the pass: the case does not hold it until the token is forgotten, which is the schedule left as
-believed). A third case is the schedule that needs that unit where no floor moves: an empty log, a unit open at
+right after the pass, while the table is without the constraints it had passed: the case does not hold it until
+the token is forgotten, which is the schedule left as believed; released under the table's own check of the
+head, the block is refused, also where the token is forgotten and the clock's bounds are lifted). A third case is the schedule that needs that unit where no floor moves: an empty log, a unit open at
 head 0 that names a young stage, a clock that steps forward (the pass is answered a stamp three hours ahead), and
 a pass that finds the stage old; its unit takes slot 1, and the open unit's block, which is for slot 1 too, is
 dropped; the pass's engine, which then reads the clock as it is, raises its fault. A fourth is what stays to be
@@ -606,7 +613,8 @@ ways that are not the same thing:
   minute later, and the tokens of the blocks it held come free with it, however full the window is: 35 to 40 s
   after the delete on 26.10.4.207, with the table's `old_parts_lifetime` at one second and at the server's 480 (the
   emptied part goes while the part it replaced is still on the disk: it is not that lifetime). Under such a token
-  an ordinary block of another writer stamped then **landed**, and so did a void header stamped then; while the
+  an ordinary block of another writer stamped then **landed**, and so did a void header stamped then, on a table
+  without the check of the head, which refuses both; while the
   emptied part was still active both were dropped
   (`.local/storage-ports/evidence/engine-collection/round6/token_after_emptied_part.py`, each slot's block a part
   of its own). The token of a slot whose part still holds a row stays used. Only collection empties a part: this
@@ -617,34 +625,17 @@ ways that are not the same thing:
 back, and what keeps a block from landing twice across a start is the constraint `registered`: "Power loss".)
 
 So below a floor a token may be gone half a minute after a pass, and a collected slot is kept empty by the server's
-clock, kind by kind:
+check of the head: the slot is below a floor, the floor is a header above it, and every block for the slot, a
+unit's and a void header alike, names a `prev` below that header, so the server refuses it when it judges it
+(`HeadCheckSuite`: a block stamped then, sent once the server had dropped the emptied part). (The floor's own
+slot keeps its header, hence its part and its token. A slot below the floor that never held a header is a
+used-up hole: no pass frees its token.) What the check does not keep out is a block that the server judged
+before the head moved and publishes only after the token of its slot was forgotten ("What remains believed",
+the first entry).
 
-- *A unit's block* carries the clock of its unit's opening read, which showed the head below the slot: before the
-  slot's header was visible. A collected slot held a header, and the header that became the floor is above it: by
-  the chain that header's `prev` is the slot's header or a later one, and the stamp it carries is of the reading
-  that showed that `prev` as the head (its unit's opening read, or of a void header its close's round), so of a
-  later reading than the block's; and a pass takes a header for its floor only once that stamp is older than the
-  horizon. From the pass's stamp on, a block for a collected slot is therefore older than the horizon, and
-  `not_stale` refuses it if the horizon is at least the table's stale bound: before the pass's delete, and so
-  before any token can come free. Nothing else refuses it. (The floor's own slot keeps its header, hence its part
-  and its token. A slot below the floor that never held a header is a used-up hole: no pass frees its token.)
-- *A void header* is sent by the close only on a read that showed its slot to follow the head, the head and the
-  server's clock in one statement ("A void header only in the slot after the head"). **What that read proves is
-  the head at that read, and no more**: the slot was then the one after the head, so above every recorded floor,
-  which is never above the head. It is no fence at the moment the void header is sent or published: the thread or
-  the request can stall after the read, and the slot can be taken, passed and collected meanwhile. From the read on
-  the void header is a block like any other: it is dropped by the slot's token while the server retains it, and
-  afterwards refused by `not_stale` on the stamp it carries, which is that read's. A pass frees the token only of a
-  slot that held a header and that its floor has passed: the floor's header then carries, as above, the stamp of a
-  later reading than the void header's read, and is the floor only once that stamp is older than the horizon. So by
-  the time a pass can free the token the void header's stamp is older than the horizon as well.
-- *A reading unit* is the third thing a floor should not overtake. The horizon is no fence against that, and it
-  is not what keeps such a reader from a wrong answer. Every read that the store answers checks the recorded
-  floor, and a reader below it is refused ("Every read checks the floor").
-
-So of the three, the first two are kept out of a collected slot by `not_stale` once the token is gone, which
-judges a block when the server evaluates it: a block that was judged in time and is published only after the
-token of its slot was forgotten is kept out by nothing ("What remains believed", the first entry).
+*A reading unit* is the other thing a floor should not overtake. The horizon is no fence against that, and it
+is not what keeps such a reader from a wrong answer. Every read that the store answers checks the recorded
+floor, and a reader below it is refused ("Every read checks the floor").
 
 **The rule, and its grounds: a pass collects only with a horizon of at least twice the stale bound of the table the
 engine verified where it started**, and is refused `store-layout` otherwise, before it records a floor
@@ -706,16 +697,16 @@ all but a store that lost a token.
 sake, also where the deadline passes while the wait for that statement is computed: at the three endings the slot is
 then read by itself, as before a floor existed, for what the writer needs of it, and after an empty read-back nothing
 more is read and the slot is taken as it was read. So such a unit's block goes on to the next slot also past a slot
-that a pass emptied; the server keeps it from being published there, by the table's bound on a block's age and the
-slot's token, and the engine does not ("The stage floor", "What it rests on"). (Before any of this, the caller was
+that a pass emptied; the server keeps it from being published there, by its check of the head, and the engine
+does not ("The stage floor", "What it rests on"). (Before any of this, the caller was
 told `unit-too-long`, `lease-ended`, `store-unavailable` or `conflict-with-writer`, each of which says that nothing of
 the unit exists, of a unit that had committed and been read by others: the first review's advisory A2.
 `UnitMachineSuite` holds every ending by what the reading shows, and the deadline crossed at those boundaries;
 `CollectionSuite` the statement on the server.)
 
-So a committing unit is kept apart from every other by its slot's token only until the emptied part is dropped;
-afterwards by `not_stale` alone, that is by the server's clock and by how soon the server publishes what it judged
-("What remains believed").
+So a committing unit is kept apart from every other by the server's check of the head where the server judges
+its block after the head has moved, and by its slot's token, until the emptied part is dropped, where the server
+judged the block before ("What remains believed").
 
 **A delete that the server cannot finish** (memory for its set, space for the rewrite) stays in the server's list
 with its reason, and every later delete of the table waits behind it (observed: a delete of other rows was answered
@@ -1026,27 +1017,27 @@ it is about to delete at the floor it recorded.
   refused like any other, by the read's own check or by the floor's statement where that follows.
 - *A unit that writes* is refused at its reads in the same way, and at the page of its chain check where the
   floor is above the head it opened at; one that reads nothing of the store is not checked here: its block is
-  another matter ("What remains believed").
+  another matter ("The server's check of the head").
 - *A read that the unit's own writes answer is not checked* (`get` of a key the unit wrote or deleted, `getAll` of
   such keys alone; the governor's ruling on the second review of this slice). It sends no statement, so there is
   none to carry the check, and it is not given one: it answers the unit's own write and nothing of the store's
   history, which is all that a floor can make wrong; and the unit that asked commits nothing, since a floor above
-  its head is a header above its head: a block sent for the slot after its head is dropped under that slot's token
-  while the server retains it, and refused by `not_stale` afterwards (the clock: "What remains believed", as for a
-  unit that reads nothing); what its caller is told depends on what resolved the call ("What it guarantees",
+  its head is a header above its head: a block sent for the slot after its head is refused by the server's check of
+  the head; what its caller is told depends on what resolved the call ("What it guarantees",
   "Isolated").
   `CollectionSuite` holds it: a second engine's pass puts the floor above an open unit's head, the unit
   is answered its own put and its own delete, and nothing of it lands. Such a read is still held to the unit's
   duration by the engine's own clock.
 - *What the check is not: a fence against a write below the floor.* It refuses a snapshot that a floor has passed;
   it does not keep a block out of a collected slot. Where one lands there late ("What remains believed", the first
-  entry: an `INSERT` held in the server from its constraints until the token of its slot is forgotten; or the
-  clock set back under a block on its way), a unit at or above the floor is answered otherwise than before, and
+  entry: an `INSERT` held in the server from its constraints until the token of its slot is forgotten), a unit
+  at or above the floor is answered otherwise than before, and
   rightly by the check: a pass removed the delete of `x` that was alone at the floor, a delayed block that puts
   `x` lands in an earlier slot, and a read of `x` at the same head, which was answered that `x` is absent, is
   answered the row. So what a unit at or above the floor is answered is the state at its head provided no block
-  is published after the server has forgotten the token of the slot it was sent for, which is the next slice's
-  to enforce (the server's check of the head at every commit, X7); no fence is built here. The staged rows have
+  is published after the server has forgotten the token of the slot it was sent for. The server's check of the
+  head keeps out every block that it judges after the head has moved; for one that it judged before, a later
+  slice's wait is to enforce the proviso (the pass waits for the commits in flight before it reclaims). The staged rows have
   the same proviso and no other ("The stage floor"): a row comes to name a stage whose rows a pass has taken
   only by such a block, and that block need not land in a collected slot: where the window has passed the
   token of its slot it is published beside the header that took the slot, and a pass over staged tables alone
@@ -1153,10 +1144,11 @@ belief, and what follows where it fails.
   back empty. While the caller waits, that slot is read once more with the recorded floor, and the block goes on
   only where no floor is above it (a token used up without a block), and to no slot where one is (a pass may
   have emptied it). After the caller was told `outcome-unknown` at its deadline, the block goes on by the empty
-  read-back alone; what then keeps it from being published past a slot that a pass emptied is the table's bound
-  on a block's age and the token of the slot it is sent for (the entry of the clock, below), and not the
+  read-back alone; what then keeps it from being published past a slot that a pass emptied is the server's
+  check of the head, and not the
   engine. Where the server publishes the block, nothing but the token of that slot keeps it out of a slot that
-  another unit took, and `not_stale` and `lease` judged it earlier, when the server evaluated its constraints.
+  another unit took: the check of the head, `not_stale` and `lease` judged it earlier, when the server evaluated
+  its constraints.
   So the belief fails by one thing, **an `INSERT` that the server holds between its constraints and its
   publication until it has forgotten the token of the block's slot**, and the server forgets a token in two ways
   ("The life of a slot's token") that need different things:
@@ -1180,8 +1172,8 @@ belief, and what follows where it fails.
     unit committed, two units have committed from one head (I6), and a unit at or above the floor reads what
     that block put below it. The floor's check does not refuse that reader, whose head is not below the floor
     ("What the check is not"). By the first way, beside the header that took the slot: two headers in one slot
-    (I2), on which a fresh writer's check of the chain fails `store-fault` ("A void header only in the slot
-    after the head" has that with a window of three blocks).
+    (I2), on which a fresh writer's check of the chain fails `store-fault` (`FaultSuite` has that with a window
+    of three blocks).
   - *A committed row that names a stage whose rows a pass removed.* The held block names a stage; a pass found the
     stage unnamed and below its stage floor and removed its rows. By the first way no slot is collected: the
     block's slot is taken by the pass's own unit (a pass over staged tables alone, which empties no part) or by
@@ -1202,13 +1194,15 @@ belief, and what follows where it fails.
   horizon is shorter than the writer's needs no such time. The suites' small engines: a table and units of 1 s under
   horizons of 2 s, where the two are 1 s and 3 s, seconds, before the half minute of an emptied part (the second
   review's schedule of the stage floor: a naming `INSERT` parked after its constraints, its slot taken and its row
-  superseded, a pass after four seconds, the emptied part dropped, and the parked block published). No case of the
-  suites holds an `INSERT` there: a proxy holds a request before the server has it whole, which is before its
+  superseded, a pass after four seconds, the emptied part dropped, and the parked block published). `FaultSuite` holds
+  an `INSERT` there, by a bound on the bytes a second that its statement may write: while the token of its slot
+  is retained the held block is dropped, and on a window of three blocks, which another writer exhausts
+  meanwhile, it is published beside the header that took its slot. The cases of collection hold none there: a
+  proxy holds a request before the server has it whole, which is before its
   constraints, and the cases of a block published late lift the constraints instead; the cases of the slot's token
-  release the block while the token is retained. What closes it is the next slice's fence, to be shown on a server
+  release the block while the token is retained. What closes it is a later slice's, to be shown on a server
   that really holds an `INSERT` between its constraints and its publication: the pass waits for the commits in flight
-  before it reclaims, with the server's own check of the head where a block lands (owner decision Q317's other half;
-  X7). **Nothing in this engine closes it: no margin, no wait, no retained header and no bound is built for it.**
+  before it reclaims. **Nothing in this engine closes it: no margin, no wait, no retained header and no bound is built for it.**
 
   Short of that condition a block that is published late costs no correctness. For as long as the server took
   over the floor's own block a unit can hold a head below a floor, and its reads are refused (the second review's
@@ -1218,30 +1212,6 @@ belief, and what follows where it fails.
   which is accepted and which the short engines of the suites have, leaves none. A margin was not made a rule: the
   allowance of the window's relation (`ControlTable.PublicationSeconds`, 40 s) is no measured bound, and every
   suite that waits for a floor in real time would wait it out as well.
-- *The server's clock does not step back under a block on its way.* Whether a unit below a floor is answered no
-  longer rests on the clock: a read below a recorded floor is refused whatever the clock says (the two readers'
-  schedules that stood here, a clock set back under an open unit and a clock that stepped forward for a pass and
-  back, are cases of `CollectionSuite`, each refused). Where a block lands still does. `not_stale` is a bound
-  against the server's clock: a clock set back after a pass lengthens the life of a block that was on its way, by
-  the step. The schedule: two units read one head; the first commits in the slot after it and a later unit commits
-  in the next, while the second's block is still on its way (an attempt in doubt, repeated). The clock steps
-  forward beyond the horizon: a pass takes the later unit's header for its floor (the newest header whose clock is
-  older than the horizon; a unit that commits only after the step is not that old for another horizon), removes
-  the header and the rows of the first unit's slot below it, and the server drops the emptied part, and the
-  slot's token with it. The clock is set back before the second unit's block is older than the table's bound: the
-  block is judged then, passes, and lands in the collected slot, with the two consequences of the entry above:
-  two units have committed from one head, and where the block names a stage, the pass that ran under the stepped
-  clock put its stage floor above that stage as well and removed its rows, so that the row names a stage without
-  rows. The stage floor does not prevent this, and neither does the floor's check of a read.
-  The same step back admits a block that the engine itself sends late. A unit in doubt whose caller was told
-  `outcome-unknown` at its deadline goes on to the next slot by an empty read-back alone ("The stage floor",
-  "What it rests on"), also where a pass emptied that slot. On a clock that keeps time the table's bound refuses
-  such a block, whose stamp is a horizon old by then; after a step back the bound admits it, and it is dropped
-  under the token of the slot it is sent for or, where the server has forgotten that token, published there.
-  What the engine does of its own: it raises its fault when a reading of its own shows the clock gone back ("The
-  server's clock"), which fails every later unit of that engine and ends nothing that is open, and does not see
-  a step while the engine reads nothing. What closes the schedule is the same fence, the server's check of the
-  head where a block lands (X7).
 - *The server's clock does not step forward under a pass over staged tables by more than that pass's offset* (the
   staging horizon the pass goes by, the longer of the store's and its own, and the longer of that and the table's
   bound: "The stage floor", how `T` is chosen). By the step itself no row is lost and no
@@ -1253,9 +1223,9 @@ belief, and what follows where it fails.
   compares the stamp itself with the stage floor of the unit's head, where an equal stamp passes, and passing one
   says nothing of the other, for the stage of a retry either ("The stage floor": how long, what shows it, what a
   refusal says and does not say, and that an operator has no remedy until the command to lower it exists). This
-  rules out nothing of the two entries above. Under a stepped clock
-  a pass can take a stage of any age, and the newest header there is for its floor: a block that was on its way then needs only
-  to be published after the token of its slot was forgotten, or to be judged again after the clock was set back, to
+  rules out nothing of the entry above. Under a stepped clock
+  a pass can take a stage of any age, and the newest header there is for its floor: a block that the server had judged then needs only
+  to be published after the token of its slot was forgotten to
   name removed rows or to land in a collected slot; it need not have been held for a staging horizon first.
 - *No statement of an adapter's reads the server's list of running statements for the mark of its own sending.*
   The engine's refusal of a snapshot is told from a statement's own error by a mark that the client draws for
@@ -1572,7 +1542,7 @@ that ends the unit.
 
 | Limit (`RequestLimits`) | The server takes | Beyond it the server answers | Its setting, and where the server reads it | What can reach it |
 |---|---|---|---|---|
-| the fields of a request's line | 1 000 | HTTP 500, code 1000, "Too many form fields" | `http_max_fields`, of its configuration | an adapter's own statement, by its parameters and its tables' kinds and prefixes (eight tables of 128 prefixes are 1 071 fields). Several reads in one statement stay below it by their own bounds (810); every other statement of the engine has a number that no caller changes (48 for a commit: the statement and its id, 4 of every statement, 11 overflow modes, 20 settings sent as written and 11 of the commit's own) |
+| the fields of a request's line | 1 000 | HTTP 500, code 1000, "Too many form fields" | `http_max_fields`, of its configuration | an adapter's own statement, by its parameters and its tables' kinds and prefixes (eight tables of 128 prefixes are 1 071 fields). Several reads in one statement stay below it by their own bounds (810); every other statement of the engine has a number that no caller changes (49 for a commit: the statement and its id, 4 of every statement, 11 overflow modes, 20 settings sent as written and 12 of the commit's own) |
 | a field's name as the line holds it | 4 096 bytes | HTTP 500, code 1000, "Field name too long" | `http_max_field_name_size`, of its configuration | nothing the engine sends: its names, and those of an adapter's parameters, are 70 bytes at the most |
 | a field's value as the line holds it | 131 072 bytes | HTTP 500, code 1000, "Field value too long" | `http_max_field_value_size`, of its configuration | a kind, a key, a prefix or a bound of a read; a parameter of an adapter's statement; the namespace, the source and the stage of a staged read; and an adapter's statement itself in a writing unit with rows of its own under a declared table, where the statement is a field of the line |
 | the line of a request (its target: `/?` and the fields) | 1 048 576 bytes | HTTP 400 without a code, "HTTP request URI invalid or too long" | `http_max_uri_size`, of its configuration | several reads in one statement and an adapter's statement, by their keys, prefixes and parameters together |
@@ -1665,23 +1635,25 @@ with the recorded floor: beside no floor above it the token is used up, and the 
 same `prev`; beside a floor above it a pass may have emptied the slot, and the caller is told `outcome-unknown`. Once
 the caller was told at its deadline, the empty read-back alone sends the block to the next slot ("What an empty slot
 behind the head says"; "The stage floor" for what then keeps it from being published past an emptied slot). A refusal
-of its only attempt ends it (`lease`, `not_stale`, `registered`). An attempt of unknown outcome is repeated unchanged
-until the server answers; a repeat refused `registered` is the restart exit (a fresh id, one read of the slot, no void
-header), a repeat refused `lease` or `not_stale` is the close (read the slot and, if it is empty and still the slot
+of its only attempt ends it (`registered`, `follows_head`, `not_stale`, `lease`). An attempt of unknown outcome is
+repeated unchanged until the server answers; a repeat refused `registered` is the restart exit (a fresh id, one read
+of the slot, no void header), a repeat refused `follows_head` is decided by one read of the slot ("The server's
+check of the head", where the engine departs from the design as well), a repeat refused `lease` or `not_stale` is the close (read the slot and, if it is empty and still the slot
 after the head, decide it by a void header under the same token and session id: "A void header only in the slot after
 the head", where the engine departs from the design).
 
 Readings of the text where it leaves a choice, each the more cautious one:
 
-- A unit that was in doubt stays so when it moves to the next slot after an empty read-back; a refusal there runs the
-  close rather than ending the unit at once.
+- A unit that was in doubt stays so when it moves to the next slot after an empty read-back; a refusal there is taken
+  as a repeat's (the close, the restart exit, the read of the slot after a refusal by the check of the head) rather
+  than ending the unit at once.
 - The next slot after an empty read-back (a used-up token while the caller waits; after the caller was told, a slot
   that a pass emptied as well) is taken as a repeat is sent: after the pause between two attempts, with the
   caller told `outcome-unknown` once the unit's deadline has passed, and not at all by a closing engine. Against a
-  server whose answers are true the slots end at the first free token, or when `not_stale` refuses the block. A store
+  server whose answers are true the slots end at the first free token, or when a constraint refuses the block. A store
   that acknowledges every block and shows every slot empty keeps the writer taking slots at that pace until the engine
   is closed, as a store that loses every answer keeps it repeating (the design's section 11, e).
-- "Any other error" [step 6] is taken literally: an answer that is neither 200 nor one of the three refusals, also a 200
+- "Any other error" [step 6] is taken literally: an answer that is neither 200 nor one of the four refusals, also a 200
   that cannot be read (cut short, without its column, an intermediary's page) and an answer that does not name the
   statement's query id, leaves the attempt's outcome unknown. A server that keeps answering a commit so keeps the unit
   in doubt and the writer stopped until the error ends or the bound refuses the repeat (the design's section 11, e).
@@ -1713,6 +1685,117 @@ Readings of the text where it leaves a choice, each the more cautious one:
   at the longest pause the engine admits (`UnitMachineSuite`, with a pause of 20 s).
 - The void header's commit id is `<the unit's>/void`; it relies on no lease.
 
+### The server's check of the head
+
+Owner decision Q317 ("the server checks the head at every commit"). `control` has a fourth constraint, after
+`registered` and before the two bounds against the clock:
+
+    CONSTRAINT follows_head CHECK kind != 'commit' OR
+      prev IN (SELECT max(seq) FROM (SELECT seq FROM <database>.control WHERE kind = 'commit' ORDER BY key DESC LIMIT 1))
+
+**What it decides.** A header is taken only while its `prev` is the head: the newest header that `control` holds,
+void or not, read by the end of the headers' keys as the opening read of a unit reads it, and 0 where the table
+holds no header. A slot whose token was used up holds none, so the block for the next slot, with the same `prev`,
+is taken. Header rows alone are judged: a block's other rows repeat their header's `prev` and are not asked
+(`HeadCheckSuite`, with blocks sent straight to the server).
+
+**Why this form** (26.10.4.207; `.local/storage-ports/evidence/engine-head-check/probes/`, `p01` and `p05`). A
+scalar subquery over the table itself is refused where the table is created (code 60); a subquery of `IN` is
+admitted. The newest header by the key alone answers no row on a log without one, and refused the first block of
+a store: the aggregate over that row is 0 there. `max(seq)` over all headers decides the same and reads every
+header. The other form that the options paper found, a `Join` table that a materialized view keeps at the head,
+read by `joinGet`, is a second account of the head beside `control`, written after the block's part: after a
+view's write that failed, and after a start of the server, it was behind the head, the block that followed the
+head was refused, and a block that named the copy was taken.
+
+**Whose reading it is, and of what** (probes `p02`, `p03`, `p06`).
+
+- *When*: when the block reaches its constraints, which is after the last byte of its request and not when the
+  statement begins. An `INSERT` held without its last bytes while another block moved the head was refused when
+  it was completed.
+- *Of what*: the parts of `control` as they are then. A block that the server has judged and not published is
+  not among them, so two blocks judged against one head both pass ("The relation").
+- *Under which settings*: those of the `INSERT`'s request, whose value holds over a session's.
+- *As whom*: the user that inserts. It needs `SELECT` on `control` for the check, as it needs it for the opening
+  read; without it the `INSERT` is refused with code 497.
+- *In which order*: a block that several constraints refuse is answered by the first of them. A writer that the
+  server does not know is told `registered`; a block whose `prev` the head has passed is told `follows_head`
+  also where it is too old or its lease has ended; and a block that is told `not_stale` or `lease` was judged
+  while its `prev` was the head (`HeadCheckSuite`).
+- A block that was sent again is judged before the token of its slot is asked: sent again after it landed, it is
+  refused, where it used to be dropped and answered 200.
+
+**What it costs.** The latency of a commit's `INSERT` as the engine sends it (one connection, a unit of a header
+and a row; 200 commits each, taking turns commit by commit; the log planted in one merged part, a row beside
+each header), without the constraint and with it (probe `p04`, 2026-12-04 05:04 to 05:06 UTC; the 1-minute load 19
+to 20, 21 to 40 MiB/s written to the system disk and at most 1.6 % of iowait in the monitor's lines of that
+span):
+
+| Headers in `control` | Without the check, ms: p50 (p90, p99) | With it | Rows the `INSERT` read: without / with |
+|---|---|---|---|
+| 10^3 | 13.4 (21.6, 32.9) | 16.7 (26.2, 37.4) | 2 / 2 274 |
+| 10^5 | 13.1 (19.2, 33.2) | 17.7 (26.7, 44.7) | 2 / 8 439 |
+| 10^6 | 13.0 (19.9, 32.3) | 16.7 (24.0, 49.7) | 2 / 8 439 |
+| 10^6, the headers below a floor deleted as a pass deletes them | 13.7 (20.0, 27.5) | 17.1 (24.3, 39.6) | 2 / 8 886 |
+
+So 3.3 to 4.6 ms a commit at the median, whatever the number of headers: the check reads the granule that holds
+the newest header in each part, as the opening read does. A refusal by the check was answered in 5.0 to 5.7 ms
+at the median. In the same run `max(seq)` over all headers cost 3.4, 5.6 and 16.6 ms at 10^3, 10^5 and 10^6
+headers (1 007 837 rows read), and the `Join` table 1.8 to 2.2 ms. The read is what is built: it has one account
+of the head.
+
+**The settings.** The settings of the `INSERT`'s request reach the check's read, so what travels with every
+statement travels with it: the eleven overflow modes at `throw`, under which a limit on a read ends the
+statement and does not cut the read short, and the two settings of an aggregate over nothing, by which the head
+of a log without a header is 0. The commit was scanned as the engine sends it, by the method of the scans below
+(`.local/storage-ports/evidence/engine-head-check/scan/`): the block of a unit and a void header, each with a
+`prev` that is the head and with one that is not, on a log without a header and on one with headers, under each
+of the 1 725 settings that the statement does not send, at 3 269 values, 23 240 blocks. Under no setting was a
+block taken whose `prev` was not the head, and under none was a block whose `prev` was the head refused by the
+check, or answered 200 without its header. One setting travels with the commit for the check's sake, which a
+scan cannot find, since it matters only while a delete waits: `apply_mutations_on_fly = 0` ("Settings it relies
+on"). What a setting can still do to a commit is make the server fail it with an error of its own: "What a
+profile or a session of the server can change" has what the scan found of that.
+
+**What the server answers to a block, and what the engine does** (`Writer`'s attempts; `UnitMachineSuite` holds
+each row against scripted answers, `FaultSuite` through a proxy before the server).
+
+| The server's answer to a unit's block | What it says | What the engine does |
+|---|---|---|
+| 200 | the block was judged while its `prev` was the head; it was then published, or dropped under its slot's token | reads the slot back: its own commit id is the unit committed, another's is `conflict-with-writer`; an empty slot is read once more with the recorded floor ("What an empty slot behind the head says") |
+| 469, `registered` | the server restarted since the writer registered | the only attempt: `store-unavailable`, and the next unit registers anew; after an attempt in doubt: the restart exit |
+| 469, `follows_head` | the head was not the unit's `prev` when the server judged the block; every later attempt is refused the same way | the only attempt: `conflict-with-writer`, and nothing is read; after an attempt in doubt: one read of the slot with the recorded floor, where the unit's own commit id is the unit committed (the attempt in doubt had landed, and itself moved the head), another's and an empty slot are `conflict-with-writer`, and an empty slot below a recorded floor is `outcome-unknown` |
+| 469, `not_stale` or `lease` | the block was judged while its `prev` was the head, and is too old or its lease has ended | the only attempt: `unit-too-long`, `lease-ended`; after an attempt in doubt: the close |
+| anything else, or no answer: a lost answer, another error ("Open points" has those that never change), an answer that does not name the statement's query id | nothing of the block's outcome | the same block again after a pause; the caller is told `outcome-unknown` at the unit's deadline |
+
+| The server's answer to a void header | What the engine does |
+|---|---|
+| 200 | reads the slot with the recorded floor: the unit's own commit id is the unit committed; the void header, another header and an empty slot are the unit absent, by what the refusing constraint means; an empty slot below a recorded floor is `outcome-unknown` |
+| 469, `registered` | the restart exit |
+| 469, `follows_head` | the head moved after the round's read: the slot is read once with the recorded floor, as where that read shows the head moved |
+| anything else, or no answer | the round again: the slot, the head and the clock, and a void header while the head is still the unit's `prev` |
+
+*An empty slot that the head has passed*, met after a refusal by the check: no header is in the unit's slot and
+no recorded floor is above it. The token of the slot was used up without a block, and another writer, which was
+acknowledged under it and read the slot empty, committed in the next slot with the same `prev`. Nothing of the
+unit is in the log. What can still be published is an attempt that the server judged before that writer's block
+was published and has not published yet: it travels under the slot's token, and is dropped for as long as the
+server retains that token, which it need only for its own delay between judging a block and publishing it
+("The relation"). Every attempt that it judges later is refused by the check.
+
+**What the check closes, and what it leaves.** It is a check where a block is judged, and no fence where it is
+published: the token of the block's slot is all that the server asks then.
+
+- *Closed: a block that the server judges after the head has moved.* It is refused, whatever the server's clock
+  says and whether or not the server still holds the token of the block's slot: a block and a void header on
+  their way while other writers pass their slot, a block that names a `prev` the head has passed with a stamp
+  taken now and the token of its slot gone from the window, and a block for a collected slot whose token came
+  free with its emptied part (`FaultSuite`, `CollectionSuite`, `HeadCheckSuite`; each landed before).
+- *Open: a block that the server judged while its `prev` was the head and publishes after the head has moved.*
+  It is dropped under its slot's token while the server retains that, and published where the server has
+  forgotten it ("The relation"; "Collection", "What remains believed"). What closes it for a slot that a pass
+  collects is a later slice's: the pass waits for the commits in flight before it reclaims.
+
 ### A void header only in the slot after the head
 
 The close decides an empty slot by a void header, and a void header carries a fresh stamp. As the design's 5.2 has
@@ -1726,7 +1809,8 @@ window, with a `prev` that the header after it does not name; every writer that 
 **The rule.** Each round of the close reads the head and the server's clock in one statement, the unit's opening
 read sent again, and sends the void header, with that stamp, only if that head is the one the unit read: its `prev`.
 When the head has moved it sends none and reads the slot once more, since a block may have landed there between the
-two reads: the unit's own commit id is the unit committed, anything else is the unit absent, by what the refusing
+two reads (a void header that the server refuses by its check of the head is a head that moved after the round's
+read, and the slot is read in the same way): the unit's own commit id is the unit committed, anything else is the unit absent, by what the refusing
 constraint means (`lease-ended`, `unit-too-long`), an empty slot too, unless a collection pass has recorded a floor
 above the slot: then the header may have been removed, and a caller that is still waiting is told `outcome-unknown`
 ("Collection"). A head below the one the unit read contradicts the log, whose end is never removed: `store-fault`.
@@ -1742,28 +1826,42 @@ ends the life of each the table's bound after that reading:
 Nothing else of the engine writes into `control` (a registration goes to `incarnation`, a staged `INSERT` to its
 table).
 
-**What the rule achieves, and what it does not.** A void header's exposure was unbounded and is an ordinary block's
-now: it can land only for the table's `not_stale` bound after a read that showed its slot to follow the head, and
-for what the server then takes to publish it. Within that life nothing but the token of its slot keeps it out of a
-slot that the head passes meanwhile: no read of a client is a fence at the publication. The finding is thereby
-**reduced to the protocol's base assumption** (the design's I2: a slot's token outlives every attempt for that slot
-that can still arrive), on which every block already rests, and is not closed beyond it. `FaultSuite` holds both
-sides with a void header that waits in the proxy after the read that admitted it, while a second writer passes its
-slot: beside a window that still holds the slot's token the void header is dropped and the chain stands; beside a
-window of three blocks that six later blocks have exhausted it lands in the passed slot, and a fresh writer fails
-`store-fault`.
+**What the rule achieves, and what the server's check adds.** The rule keeps the engine from sending a void
+header into a slot that the head has passed. What it proves is the head at the round's read: no read of a client
+is a fence at the moment at which the void header is judged. That moment is the server's. Its check of the head
+refuses a void header whose slot the head has passed while the void header was on its way, within the window of
+the slot's token and beyond it, and the close then goes on as where its own read shows the head moved
+(`FaultSuite`: a void header that waits in the proxy after the read that admitted it, while a second writer
+passes its slot and commits one block, and six on a window of three blocks; before the check the second landed
+in the passed slot, and a fresh writer failed `store-fault`).
 
-**The relation** (`ControlTable.covers`). The window must exceed the entries that it can take during a block's life,
-an entry being every token that takes a place in it, whether a block was published under it or not:
+**What the void header is still for.** The close meets a slot that is empty and still the one after the head,
+after a repeat that `not_stale` or `lease` refused. The unit cannot be reported absent on that: an earlier
+attempt, which the server judged while the stamp was young and the lease alive, may be published yet. The void
+header decides the slot. Published, it holds the slot's token and is the head: the server drops under the token
+what it judged before, and refuses by its check of the head every attempt of the unit that it judges
+afterwards, whatever its clock says then. Dropped, it leaves the slot to show what took the token. So it stays,
+with the statements it had.
+
+**The relation** (`ControlTable.covers`), and what the window is needed for now. The engine holds the window to
+the entries that it can take during a block's life as that was before the server checked the head, an entry
+being every token that takes a place in the window, whether a block was published under it or not:
 
     window > rate ceiling x (stale bound + publication allowance)        100 000 > 500 x (60 s + 40 s) = 50 000
 
-- *The life of a block*: from the reading of the head whose stamp it carries until `not_stale` refuses it, the
-  table's bound later (60 s), and then what the server may take from the evaluation of its constraints to the
-  addition of its part (`PublicationSeconds`, 40 s: twice the engine's bound on a statement, an allowance and no
-  fence). An `INSERT` that waits in the server for the rest of its body is not ended by that bound (observed: sent
-  with a bound of 3 s and held 8 s, it landed), but its block is checked when it is whole, so its stamp still
-  decides.
+- *What the window is needed for.* A block that the server judged while its `prev` was the head is published
+  later, and where the head has moved meanwhile nothing but the token of its slot keeps it out. That is one of
+  two blocks that the server judged against one head, and an attempt that was judged before the head moved and is
+  held in the server. So a slot's token has to outlive the server's delay between judging a block and publishing
+  it, which is the relation's allowance (`PublicationSeconds`, 40 s: twice the engine's bound on a statement, an
+  allowance and no fence). `FaultSuite` holds a block in the server after its judgement, by a bound on the bytes
+  a second that its statement may write: beside a window that still holds the slot's token the block is dropped
+  and its unit fails `conflict-with-writer`; on a window of three blocks that the other writer exhausts meanwhile
+  it is published in the slot that writer took, and a fresh writer fails `store-fault`.
+- *What it is no longer needed for.* A block that the server judges after the head has moved, however long after
+  the reading whose stamp it carries: the check refuses it, also where the token of its slot has left the
+  window. The stale bound stays in the relation, and the limits that follow from it stand: the relation asks
+  more of the window than the check leaves to it.
 - *The rate* (`BlockRateCeiling`, 500 entries a second) is an allowance that the relation is configured with: the
   engine enforces the window and the bound against it (below), and nothing enforces the rate itself. A block is one
   synced `INSERT` after a reading of the head.
@@ -1775,8 +1873,7 @@ an entry being every token that takes a place in it, whether a block was publish
   on"); and it cannot be configured with a unit duration, which is the bound of the table it makes, beyond what the
   window covers (159 s; an hour was admitted before), nor with a bound on a statement beyond the allowance. The
   window of three blocks that the cases above need is outside the relation by its purpose and is no configuration.
-- *What the relation does not cover*: a server's clock that steps back, which lengthens every block's life by the
-  step (the review's finding 2, "Open points"); a server that holds one `INSERT` between its constraints and its
+- *What the relation does not cover*: a server that holds one `INSERT` between its constraints and its
   part for longer than the allowance while others commit (the gap in which a lease can end before its block is
   visible is the same one); entries faster than the ceiling: from a sender of blocks faster than it, as anything with
   `INSERT` on `control` can be where a sync costs nothing (1 835 blocks a second into a table without the `fsync`
@@ -1789,32 +1886,22 @@ this section adds to it is the distinction it began with: the close's read of th
 head at that read, and no fence at the moment a void header is sent or published. With the stamp read by itself, as
 the design's 5.2 has it, a void header sent long after its slot was collected would have landed there.
 
-**Why no attempt of the unit lands after it was reported absent over a head that has moved.** On a store that no
-pass has collected, the head moves past an empty slot only by a writer that was acknowledged a block under the
-slot's token and then read the slot empty (5.2 step 4): the token is used up and holds no block. Of the unit's
-attempts, those the server evaluates after the refusal that began the close are refused as that one was; those it
-evaluated before and has not published yet meet the used-up token, for as long as the server retains it; and a void
-header of an earlier round was sent on a read that showed the slot to follow the head, so it meets the same token,
-or is refused `not_stale` by its own stamp. (A head in a slot that the unit itself had found used up takes a token
-that the server lost in a restart, after which the unit's session id is unknown and no attempt of it passes, or one
-that left the window.) On a collected store a slot behind the head is empty for a second reason: a pass removed its
-header, with the block that held it, the unit's own perhaps. Such a slot is below a recorded floor; the unit is
-then not reported absent to a caller that still waits, and the slot is kept empty by `not_stale` and the horizon
-and not by its token ("Collection", where a token's life is told). What this rests on, by name:
+**Why no attempt of the unit lands after it was reported absent.** The server refuses every attempt and every
+void header of the unit that it judges after the head has moved past the unit's `prev`. What can still be
+published is an attempt, or a void header of an earlier round, that the server judged before the head moved and
+has not published yet: each is dropped under the token of the unit's slot for as long as the server retains
+it, and where the head moved over the unit's empty slot that token was used up without a block. On a collected
+store a slot behind the head is also empty where a pass removed its header, the unit's own perhaps: such a slot
+is below a recorded floor, and the unit is then not reported absent to a caller that still waits ("Collection",
+where a token's life is told). What this rests on, by name:
 
-- **The relation**, for as long as the token is needed, on a store that no pass collects; below a floor, the
-  horizon against the table's bound ("Collection"). The engine enforces its two sides of the relation and no more.
-- **The server's clock does not step back.** A constraint that refused a block once then refuses it at every later
-  evaluation. Nothing enforces it; the engine raises its fault where a reading of its own shows the clock gone
-  back ("The server's clock"), which fails its later units: a unit that is open then still sends its block, the
-  engine's sending ends when its service stops, and no request that an intermediary kept is reached.
-- **One incarnation.** A block is evaluated by the incarnation of the server that knows its session id, or is
-  refused `registered` (5.2).
+- **The relation**, for the server's delay between judging a block and publishing it. The engine enforces its
+  two sides of the relation and no more.
 - **An acknowledged duplicate shows the block.** An `INSERT` answered under a token implies that the block holding
   the token is visible (5.2, I6: read in the server's source and not proven, the design's section 10), so another
   writer's empty read-back means that no block holds the token.
 - **Every sender into `control` keeps 5.2.** A header put beyond a slot by anything else leaves that slot's token
-  unused, and an attempt still inside the server lands after the report.
+  unused, and an attempt that the server judged before lands after the report.
 
 ## The server's clock
 
@@ -1829,8 +1916,9 @@ the engine also raises its fault when it sees the server's clock go back").
 
 - *Every read that the store answers checks the floor* ("Collection"): whether a unit below a floor is answered
   does not depend on the clock. What a unit at or above it is answered is the state at its head provided no block
-  is published after the server has forgotten the token of the slot it was sent for; whether a block that was
-  on its way is still admitted then, the clock decides (below).
+  is published after the server has forgotten the token of the slot it was sent for.
+- *The server checks the head at every commit* ("The server's check of the head"): a block that it judges after
+  the head has moved is refused, also where a clock set back makes the block's stamp young again.
 - *The engine raises its fault when it sees the clock go back* (`ServerClock`). Every reading of the server's clock
   by an engine is watched: the opening read of every unit, reading or writing, which returns the head and the
   clock in one statement; the same read in each round of a close and in a pass that goes on at the recorded floor;
@@ -1843,15 +1931,15 @@ the engine also raises its fault when it sees the server's clock go back").
   engine's fault and not the store's: the units it has open carry stamps of a clock that is no longer the
   server's; an engine opened anew reads the clock as it is and serves. A unit whose block was sent when a round of
   its close reads the earlier stamp is told `outcome-unknown`, as for everything that goes wrong then.
-- *What the fault does not do: end a unit that is open.* The latch is asked where a unit starts. A unit that was
-  open when another reading raised the fault runs to its end: its reads go on, its block is sent with the stamp of
-  its opening read, and a commit in doubt goes on being sent again (`UnitMachineSuite`: a reader's reading raises
-  the fault inside a writer's `work`, and the writer's block is sent and committed). The engine's sending ends when
-  the service stops, which is what `engine.faulted` is for. What bounds such a block meanwhile is what bounds every
-  block: `not_stale` by its stamp, on a clock that has gone back by the step, so for that much longer; and, once it
-  is built, the server's check of the head at every commit (slice X7). A fence in the commit path, which would end
-  an open unit's sending at the fault and keep apart a block that was not sent from a commit in doubt, belongs to
-  that slice, which rewrites the resending: it is not built here.
+- *What the fault does to a unit that is open: it fences its sending.* The latch is asked where a unit starts,
+  and before every block that a writer sends: the first of a unit, a repeat of one in doubt, a block for the
+  next slot and a void header. A unit that was open when another reading raised the fault goes on with its
+  `work`, and its reads are answered; it sends no block from then on. Where none of its blocks was sent it fails
+  `store-fault`, as every unit after the fault. Where one was, the unit is not resolved and this engine resolves
+  it no further: its caller is told `outcome-unknown`, and never that the unit is absent (`UnitMachineSuite`: a
+  reader's reading raises the fault inside a writer's `work`, in the pause between two attempts of a block in
+  doubt, and between a close's read of the head and its void header). A block that was sent before the fault is
+  the server's to judge: by its check of the head, and by `not_stale` on a clock that has gone back by the step.
 - *What compares.* A stamp with the baseline of its own reading: the greatest of the stamps of one engine, whichever
   of its threads and connections read them, that were accepted before the reading sampled it. A statement that is
   sent after the sample is read by the server after the statements of those stamps, so on a clock that does not go
@@ -1875,20 +1963,16 @@ the engine also raises its fault when it sees the server's clock go back").
   nothing yet. And it reaches nothing outside the engine: a request that an intermediary kept is not taken back.
 
 **What still depends on the clock.** As bounds on resources, and rightly: how long a snapshot may be read (the
-deadline), how old a stage may be when it is recorded, and how long a lease lasts, each as long or as short as the
-clock makes it. Not whether a unit below a floor is answered. Where a block lands still does in this engine, and with
-it what a unit at or above the floor reads: the check of the head by the server at every commit is the decision's
-other half (slice X7) and is not built here; until it is, a clock that steps forward beyond the horizon and back can
-put a block into a collected slot, whose rows the units at or above the floor then read ("What remains believed"). A
-stage is no exception to it: the block that such a step admits into a collected slot may name a stage whose rows the
-pass removed under the stepped clock, and the stage floor, which decides what a unit records at its own head, keeps no
-block out of a slot behind the pass ("The stage floor", what it rests on). What the stage floor itself keeps of a
+deadline), how old a block may be when the server judges it, how old a stage may be when it is recorded, and how
+long a lease lasts, each as long or as short as the clock makes it. Not whether a unit below a floor is
+answered, and not where a block lands: the server refuses a block that it judges after the head has moved,
+whatever its clock says ("The server's check of the head"). What the stage floor keeps of a
 clock that stepped forward under a pass is the instant: while the clock is behind it, no stage whose opening stamp
 is read from the clock is recorded by a unit whose head has it; a stamp
 that an open unit or a staging call kept from the stepped clock can be at or above it and is not guaranteed to be:
 `record` checks the age first and then compares the stamp itself with the stage floor of the unit's head, where an
-equal stamp passes, and passing one says nothing of the other, for the stage of a retry either (the same section,
-with how long, and with what a refusal says and does not say).
+equal stamp passes, and passing one says nothing of the other, for the stage of a retry either ("The stage
+floor", with how long, and with what a refusal says and does not say).
 
 ## The tables it starts on
 
@@ -1904,7 +1988,7 @@ before, and is refused now (`TablesSuite`, the first three reproduced on the eng
   staged and acknowledged in it;
 - and by the same comparison: another window, a setting missing or at another value or one the engine does not make,
   another engine or sorting key, a primary or sampling key of its own, a `TTL`, a column more, less, of another type,
-  with a default or in another place, a constraint missing, changed or added (a fourth constraint that refuses a block
+  with a default or in another place, a constraint missing, changed, in another place or added (a constraint beside the engine's that refuses a block
   left a commit in doubt for good: "Open points"), an index more, a view of the name; an `incarnation` that is
   persistent or no `Join`; a staged table of other columns, another dimension, without its text index.
 
@@ -1962,8 +2046,8 @@ an error, whose code is in a header, and a 200 that does not name the statement'
 Both reads used to go through the bound for an answer of data, and the tables by their number, 256 a statement.
 Under a bound of 512 bytes, a valid configuration under which an engine served small reads before the tables were
 verified, every start then failed `store-unavailable` on a store with nothing wrong in it (the second review of the
-combined slice; `TablesSuite` over HTTP: under that bound an engine starts on a store that it laid out and on one
-that the statements of the release before laid out, commits and reads; a table that differs in a setting, one with
+combined slice; `TablesSuite` over HTTP: under that bound an engine starts on a store that it laid out, commits and
+reads; a store that the statements of the release before laid out, a table that differs in a setting, one with
 a column more and one whose definition is several times the engine's are refused `store-layout`, and so is a floor
 row of 400 bytes). An allowance and no comparison on the server: the statement and the comparison stay the ones
 that were verified (the scan above is of this statement; a statement that normalises and digests the definitions
@@ -2033,8 +2117,13 @@ server. A row policy, a quota and a view over the tables are no part of a defini
 of the server can change"). A store whose tables an earlier release made otherwise (a staged table without the
 `fsync` settings) is refused until an administrator alters the table to the engine's definition
 (`ALTER TABLE … MODIFY SETTING fsync_after_insert = 1, fsync_part_directory = 1`, after which it opens:
-`TablesSuite`); a store laid out by the statements of the release before this one opens (`TablesSuite` holds those
-statements as text). And a table that is not there is made: after `control` was renamed away, a start creates an
+`TablesSuite`). A store whose `control` was made before the server checked the head has no `follows_head`: it
+is refused `store-layout` at every start, also once an administrator has added the constraint, which then
+stands after `lease` and not where the engine's statement has it (`TablesSuite` holds the statements of the
+release before as text). No upgrade is built, and the service's own user could alter nothing: such a store is
+made again. An operator of a test store has an administrator of the server drop the store's tables (`control`,
+`incarnation` and the staged tables) and starts the service, whose start lays the store out; nothing of the old
+store is carried over. And a table that is not there is made: after `control` was renamed away, a start creates an
 empty one, verifies it and serves an empty log. An engine whose `createTables` is not called makes nothing: on a
 database without the tables its units fail `store-unavailable` with the server's code for a table it does not know
 (60), as before the tables were verified, since no layout is wrong where none was made and another process's start
@@ -2054,7 +2143,7 @@ table, as production's engine refuses its.
 | `non_replicated_deduplication_window = 100000` | `control` | the slot's token is a put-if-absent only inside the window [2.2]; I2 for every block that can still arrive [5.2] |
 | `fsync_after_insert = 1`, `fsync_part_directory = 1` | `control` | a new part is not synced by default [2.1]; "durable when the effect ends" (P10) |
 | `enable_block_number_column = 1`, `enable_block_offset_column = 1` | `control` | what lightweight deletes need [5.1, 5.8]; the suites use `_block_number` to check that a unit is one block |
-| `CONSTRAINT registered`, `not_stale` (60 s), `lease` | `control` | the server refuses a stale writer's block itself (I7) [5.1, 5.4] |
+| `CONSTRAINT registered`, `follows_head`, `not_stale` (60 s), `lease` | `control` | the server refuses a stale writer's block itself (I7) [5.1, 5.4], and a header whose `prev` is not the head ("The server's check of the head") |
 | `ENGINE = Join … SETTINGS persistent = 0` | `incarnation` | a registration is lost with the server, so an id is known to exactly one incarnation [5.2] |
 | `non_replicated_deduplication_window = 10000` | staged tables | drops a staged `INSERT` delivered twice under its token; nothing else depends on it [5.1, 5.7] |
 | `fsync_after_insert = 1`, `fsync_part_directory = 1` | staged tables | a durable `control` row must not name staged rows a power loss could take: the design's 5.1 corrected (its "Corrections from the implementation") |
@@ -2075,7 +2164,7 @@ table, as production's engine refuses its.
 | `max_threads = 1`, `max_insert_threads = 1` | the commit, a staged `INSERT`, point reads | thread counts derived from the cores cost milliseconds per small statement [2.7]; 8 to 14 ms per staged `INSERT` on 128 cores [E19] |
 | `max_threads = 1` | several reads in one statement | as a point read: the statement is for the rows a unit compares, not for a scan |
 | `enable_shared_storage_snapshot_in_query = 1` | the reads of `control`'s rows that carry the floor's check (a key, a range, several reads, a page of the chain, a pass's own read, the engine's row at a unit's snapshot) and the floor's statement after a staged read and an adapter's statement | the statement reads its rows and the recorded floor from one set of parts: what the check in the same statement rests on ("Every read checks the floor"). It is the server's default |
-| `apply_mutations_on_fly = 0` | every statement that reads a table of the engine's: those above, the opening read of a unit and of a close's round, the read-back of a slot and the slot with the floor, an adapter's statement, a staged read, the recorded floor as the store holds it now, and a pass's counts over `control` and over a staged table | a row is gone for a read only when a delete has replaced its part. With it on in a session the server applied a delete with a plain condition to what a statement read before the part was replaced, and failed every read of the table with code 36 while a delete with a subquery waited (observed; probe `p02` of slice X8). The checked reads sent it from the first; the others took the profile's value, and a unit failed `store-unavailable` at a retained head while a pass's delete waited: at its opening read, at an adapter's statement, at a staged read beside a delete of its staged table, at its block's read-back, and a start at its read of the recorded floor (`ProfileSuite`, each beside deletes that the server holds back, of `control` and of a staged table). Not sent by the read of the clock alone, which reads no table, nor by a pass's look at the server's list of unfinished deletes |
+| `apply_mutations_on_fly = 0` | every statement that reads a table of the engine's: those above, the opening read of a unit and of a close's round, the read-back of a slot and the slot with the floor, an adapter's statement, a staged read, the recorded floor as the store holds it now, a pass's counts over `control` and over a staged table, and the commit, whose block the server judges by a read of `control` ("The server's check of the head") | a row is gone for a read only when a delete has replaced its part. With it on in a session the server applied a delete with a plain condition to what a statement read before the part was replaced, and failed every read of the table with code 36 while a delete with a subquery waited (observed; probe `p02` of slice X8). The checked reads sent it from the first; the others took the profile's value, and a unit failed `store-unavailable` at a retained head while a pass's delete waited: at its opening read, at an adapter's statement, at a staged read beside a delete of its staged table, at its block's read-back, and a start at its read of the recorded floor; and since the server checks the head, its block was answered code 36 there, which left the unit in doubt (`ProfileSuite`, each beside deletes that the server holds back, of `control` and of a staged table). Not sent by the read of the clock alone, which reads no table, nor by a pass's look at the server's list of unfinished deletes |
 | `input_format_json_max_object_size = 536870912` (the bound of a row and its room) | the commit; a range read and an adapter's statement beside which a unit's own rows travel | the server refuses a JSON object beyond it, and a block so refused is in doubt for good: the engine bounds a row below it and no profile lowers it under that bound ("What one request may hold") |
 | `insert_deduplication_token = <stage>/<n>`, `insert_deduplicate = 1`, `deduplicate_insert = enable` | a staged `INSERT` | a token of its own [5.2 step 2, 5.7]; a staged `INSERT` delivered twice landed twice with `deduplicate_insert = disable` in a session [E21] |
 | `default_format = JSONEachRow` | a pass's first statement (`CHECK GRANT`) | the statement takes no `FORMAT` clause; its one row is read as every answer of the engine is. Never sent with `readonly`: under it the server answers 0 for every `ALTER` (observed) |
@@ -2193,6 +2282,18 @@ read of the engine's is left that takes the profile's value of it. What no setti
 holds for the floor's row as for every row: a row policy or a profile's `filter` that hides it from the engine's
 user hides the floor from every check.
 
+The commit is scanned the same way since the server checks the head, with a block that the server takes and one
+that it refuses ("The server's check of the head", "The settings";
+`.local/storage-ports/evidence/engine-head-check/scan/` has the scan's table). No setting changed what the check
+decides. A block is now judged by a read of `control`, so the settings that limit a read, a subquery or a set
+reach the commit, and some make the server fail, with an error of its own, a block that a table without the
+check takes. At the values of the scan, under six of them the unit's opening read is still answered, and the
+unit's block is then refused at every attempt, which the protocol takes for an attempt of unknown outcome
+("Open points"): `max_bytes_in_set`, `max_subquery_depth`, `max_temporary_non_const_columns`,
+`query_plan_max_optimizations_to_apply`, `max_bytes_ratio_before_external_group_by` and
+`max_bytes_ratio_before_external_set`. Under the others the unit's opening read fails first, and no block is
+sent.
+
 `apply_deleted_mask` is not sent, now that rows are removed: a collection pass removes rows by `ALTER TABLE … DELETE`
 alone, which rewrites parts and masks no row. Observed on 26.10.4.207 (slice X1a's experiment D): the rows a read
 counts with `apply_deleted_mask = 0`, and those with `_row_exists = 0`, were what they are with the mask on before
@@ -2259,9 +2360,9 @@ Facts about ClickHouse 26.10.4.207 that the code depends on and the design does 
   and `stamp`, and one that is false of that read's row leaves it without a row (`store-unavailable` either way,
   [E21]); several reads in one statement are one row as well, and fail without it, where a key read, a range read and
   a declared table read no rows. And the server's own configuration beyond settings (see "What a profile or a session
-  of the server can change"). And two assumptions of the commit protocol that nothing enforces: the server's
-  clock does not step back (the engine notices it only by a reading of its own: "The server's clock"), and a token
-  outlives every attempt ("A void header only in the slot after the head").
+  of the server can change"). And one assumption of the commit protocol that nothing enforces: a slot's token
+  outlives the server's delay between judging a block and publishing it ("A void header only in the slot after
+  the head", "The relation").
 - A unit's byte bound is the engine's own measure of its block (512 bytes per row version plus its text in UTF-8), an
   upper bound of what the server reports as written for the same block. Which measure the server applies at 256 MiB
   was not examined.
@@ -2350,7 +2451,7 @@ was.
 Suites (munit): `WireSuite`, `ClientSuite`, `EncodingSuite`, `UnitMachineSuite` (the protocol's every branch against
 scripted answers and a clock the test moves) run without a server. `OwnedServerSuite`, `ClientServerSuite`,
 `EngineSuite`, `FaultSuite`, `StagedSuite`, `SnapshotQuerySuite`, `ProfileSuite`, `RequestLimitsSuite`, `TablesSuite`,
-`CollectionSuite` and `RandomisedSuite` need the owned server, in a database of their own per case, and fail without the fixture's
+`CollectionSuite`, `HeadCheckSuite` and `RandomisedSuite` need the owned server, in a database of their own per case, and fail without the fixture's
 environment. Before the suites the runner
 runs `nix/tests/with-owned-clickhouse-test.py`, the test of the fixture's own interlock (the native server's process
 group is signalled only while its leader is unreaped).
@@ -2363,7 +2464,8 @@ slot that other writers passed, on a `control` whose window is three blocks: a w
 is used up, cut off while a second writer passes the slot and commits until that token has left the window, sends no
 void header when it is let through, and neither does a close whose first void header was lost and whose slot was
 passed between two of its rounds; nothing lands in the slot, and the writer itself and a fresh one commit afterwards
-(with the head not read, both ended `store-fault` over a void header in the passed slot). `UnitMachineSuite` holds the
+(with the head not read, both ended `store-fault` over a void header in the passed slot). The cases of the server's
+check of the head are below. `UnitMachineSuite` holds the
 statements of the close: the head read with every stamp, no void header after a head that moved, the slot read once
 more. `ProfileSuite` sets, in a session of the
 server, each setting the engine sends with every statement to another value, and the settings of deduplication and of
@@ -2421,7 +2523,7 @@ which did not end the delete fails the case within its bound); the staged rows b
 beside a pass and one refused for its age; a pass as a user without what its deletes need, refused before it writes
 anything, with each missing privilege named; a floor row of another layout; a recorded horizon a unit may outlast; a
 pass whose horizon does not cover the stale bound of its table twice, refused, and a block for a collected slot
-refused by its stamp; a break above the floor; the stage floor a pass chooses; a stage that a pass took and a writer
+refused by the check of the head and, without it, by its stamp; a break above the floor; the stage floor a pass chooses; a stage that a pass took and a writer
 of a longer staging horizon is then refused; a block that names a stage and arrives after the pass; a slot read
 empty and read again with the floor, on the server. `UnitMachineSuite` also holds the close of a unit whose slot a pass has collected (no void header is sent, and
 the caller is told `outcome-unknown` on the recorded floor), and every ending that reports a unit absent on a slot
@@ -2453,14 +2555,30 @@ holds that each had its head below the recorded floor: a unit at or above the fl
 adapter's statement, the refusal by each read with no fault raised and no row given to `decode`, and the clock's
 fault against a scripted server: a stamp 101 ms earlier and not one 100 ms earlier, a later one, the same one; the
 latest stamp and not the last; a reader's, a stage's and a close's reading; and an answer that arrives after a
-later stamp; a fault raised by another reading while a writer's unit is open, which that unit outlives, its block
-sent and committed; and the two schedules that its cases of the close had before the clock was watched, a unit
+later stamp; a fault raised by another reading while a writer's unit is open, which fences that unit's sending
+(before its first block, between two attempts of a block in doubt, before a void header); and the two schedules that its cases of the close had before the clock was watched, a unit
 that opens seven seconds earlier than the close's own read, as cases of the fault. `CollectionSuite` also holds a
 unit that reads only what it wrote itself below a floor (answered its own put and delete, `conflict-with-writer`
 at its commit, nothing of it in the log). `ProfileSuite` sets the two settings of the check otherwise in a
 session, and has every read of the engine beside deletes that the server holds back, of `control` and of a staged
 table: the opening read of a unit, an adapter's statement, a staged read, a block's read-back, a recorded stage
 and a start.
+
+The server's check of the head (owner decision Q317's other half), by suite. `HeadCheckSuite` sends blocks
+straight to the server, on the table an engine makes: what is taken and what is refused, on an empty log, after
+a unit and a void header and after a slot without a header; that header rows alone are judged; the order in
+which the constraints answer; and slice X1a-E's experiment as a case, a block for a collected slot sent once the
+server has dropped the slot's emptied part and its token with it (the case waits for that, half a minute of the
+server's own time). `FaultSuite`: a void header on its way while another writer passes its slot, within the
+window of the slot's token and beyond it; a block whose `prev` the head has passed, with a stamp taken now,
+after the token of its slot left a window of three blocks; a block sent again after another writer took its
+slot, where the first attempt never arrived and where its answer was lost; and two cases that hold the server
+between a block's judgement and its publication, of two blocks judged against one head, with the token of
+their slot retained and with a window of three that the other writer exhausts meanwhile. `CollectionSuite`: a
+block that names a stage and is judged only after a pass took the stage's rows, the token of its slot
+forgotten and the table without its two bounds against the clock. `UnitMachineSuite`: each answer of the
+server to a block and to a void header, and a unit's duration with a part below a millisecond. `TablesSuite`: a
+store laid out before the check.
 
 The two branches as one tree (slice X9), by suite. `CollectionSuite`: an engine bounded at 40 bytes through three
 passes over a staged table and a unit that names a stage; an adapter's statement that the server fails below a
@@ -2654,11 +2772,11 @@ what a cut does to a `CREATE TABLE` was not tested.
 - A schedule for collection passes, an operator's command and a log line: the engine has `collect` and its report,
   and runs nothing by itself (slice X1b of the Chronicle design's X1, Haystack first). A pass over stores of tens of
   GiB was not run.
-- A fence where a block is published. The server's own check of the head at every commit, a pass that waits for
-  the commits in flight before it reclaims, and the fault's latch fencing a unit that is already open, are the next
-  slice's (X7). Until then a block that the server holds from its constraints until the token of its slot is
-  forgotten is published all the same, in a collected slot or beside the header that took its slot, and a clock
-  set back under a block on its way lets it in as well ("Collection", "What remains believed").
+- A fence where a block is published. The server checks the head where it judges a block ("The server's check
+  of the head"), and holds what it publishes later against the token of the block's slot alone. A pass that
+  waits for the commits in flight before it reclaims is a later slice's. Until then a block that the server
+  holds from its constraints until the token of its slot is forgotten is published all the same, in a collected
+  slot or beside the header that took its slot ("Collection", "What remains believed").
 - A command that lowers the stage floor. No pass lowers it and nothing else writes it: where the recorded stage
   floor is ahead of the server's clock, `record` refuses, in every unit whose head has that floor, every stage
   whose opening stamp is below it (by that floor where the stage's age passes, and by its age otherwise), every
@@ -2729,7 +2847,7 @@ Of the engine:
   after a 200 and took the next one). The engine handled it as designed.
 - A block is built in memory before it is sent: a unit near the byte bound needs several times its size.
 - A commit that the server answers with the same error at every attempt is in doubt for good. The protocol takes
-  every answer to a block that is neither a 200 nor one of its three constraints for an attempt of unknown outcome
+  every answer to a block that is neither a 200 nor one of its four constraints for an attempt of unknown outcome
   (5.2 step 6, "any other error") and sends the block again; the caller is told `outcome-unknown` at the unit's
   deadline, and nothing bounds the resending but the engine's close: `not_stale` ends it only if the block reaches
   the table's constraints, and no writing unit runs meanwhile. A row beyond the server's limit for a JSON object was
@@ -2737,29 +2855,26 @@ Of the engine:
   each produced on the owned server with a unit of 2 s
   (`.local/storage-ports/evidence/engine-request-limits/x2c/probes/definite_refusal_probe.txt`): the user's `INSERT`
   on `control` revoked after the unit opened (403, code 497); a memory limit of the user's settings below the block
-  (500, code 241); a constraint on `control` that is none of the protocol's three (500, code 469, another name);
+  (500, code 241); a constraint on `control` that is none of the protocol's own (500, code 469, another name);
   `control` renamed away (404, code 60). In each the caller got `outcome-unknown` after 2 s, the next writing unit
   did not run, and the writer sent the block again until the engine closed. Also, not produced here: a profile's
-  `max_query_size` below the commit's 38 bytes, a quota. Which answers to a commit are definite is a decision about
+  `max_query_size` below the commit's 38 bytes, a quota. The server's check of the head widened what belongs
+  here: a block is judged by a read of `control`, and a profile under which that read fails while the unit's
+  opening read is answered leaves every commit so ("What a profile or a session of the server can change";
+  produced with one such setting at the scan's value: code 162 at every attempt, `outcome-unknown` at the
+  unit's deadline, the next writing unit not run, nothing written). Which answers to a commit are definite is a decision about
   the protocol and not built.
-- The wall clock (the independent review's finding 2; not reproduced: the owned server's clock cannot be stepped
+- The wall clock (the independent review's finding 2; no clock was stepped: the owned server's clock cannot be
   without root, and its binary reads the clock by a function of its own that no preloaded library replaces).
-  `not_stale` and `lease` are bounds against the server's wall clock and nothing else. A clock stepped back
-  lengthens the life of every block by the step, which the relation of the window does not cover ("A void header
-  only in the slot after the head"): stepped back by more than the time in which a slot's token leaves the window
-  (100 000 entries of the window: 31 to 44 min where they come at the rates of blocks that a chain of this engine's
-  writers reached here), while a block of that
-  slot still arrives, it lets the block land in a slot the head has passed. That is the step on a store that no
-  pass collects. On a collected store the window is not what it takes, and the step that matters is a smaller
-  one: "Collection" has the life of a token there, and "What remains believed" the schedule of a writer whose
-  block lands in a collected slot; a reader below a floor is refused since every read checks the floor.
-  The owner decided (Q317): the server checks the head at
-  every commit (slice X7, not in this engine yet), every read checks the floor, and the engine raises its fault
-  when it sees the clock go back ("The server's clock": built, with what it does not see). The options paper is
-  `.local/storage-ports/evidence/engine-protocol-hardening/options.md`.
-- A fence at the publication is not built: the engine's reads of the head narrow when a block is sent, and the token
-  decides whether it lands. What would fence a block where it lands (a constraint that reads the head; a void header
-  that lives seconds whatever the table's bound) is in the same file, for the owner.
+  `not_stale` and `lease` are bounds against the server's wall clock and nothing else: a clock stepped back
+  lengthens the life of a block and of a lease by the step. It no longer lets a block land in a slot that the
+  head has passed. The owner decided (Q317): the server checks the head at every commit ("The server's check of
+  the head": the suites hold the finding's shape without a stepped clock, a block whose `prev` the head has
+  passed, with a stamp that the bound admits and the token of its slot forgotten), every read checks the floor,
+  and the engine raises its fault when it sees the clock go back ("The server's clock", with what it does not
+  see). The options paper is `.local/storage-ports/evidence/engine-protocol-hardening/options.md`.
+- A fence at the publication is not built: the server's check of the head decides when the server judges a
+  block, and the token of the block's slot decides whether what it judged lands ("What remains believed").
 - How long an engine keeps resolving a commit in doubt has no bound but its close (the paragraph above). A bound
   after which the engine faults, and what it depends on, is prepared for the owner in the same file.
 - A unit's own rows that travel beside a read are bounded at the server's gibibyte in their JSON form, by a refusal

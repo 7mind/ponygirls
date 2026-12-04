@@ -359,7 +359,7 @@ final class CollectionSuite extends ServerSuite {
   // later the server drops a part that holds no row, and the tokens of its blocks come free (the README's "What is
   // safe"; .local/storage-ports/evidence/engine-collection/round6/token_after_emptied_part.py). The title says more
   // than the case holds.
-  store.test("a slot's token stays used after a pass removed its header and its rows: a block sent under it afterwards is dropped") { db =>
+  store.test("a block for a slot whose header and rows a pass removed is refused by the server's check of the head; and the slot's token stays used: sent while the table is without the check, the block is dropped") { db =>
     val log = new Planted(db)
     log.unit(put("item", "a", "1"))
     log.unit(put("item", "a", "2"))
@@ -369,8 +369,11 @@ final class CollectionSuite extends ServerSuite {
         done <- engine.collect(Nil)
         _ <- IO.blocking {
           assertEquals((done.floorAfter, count(db, "control WHERE seq = 2")), (3L, 0L))
-          // Another writer's block for the emptied slot, stamped now: nothing but the token stands against it.
-          ServerSuite.done(db.direct.execute(Statements.commit(2, Rows.block(Header(2, 1, "late", void = false, log.writer, Planted.now(db), Rows.Forever), Vector(put("item", "late", "x"))))))
+          // Another writer's block for the emptied slot, stamped now: the check of the head refuses it, and without
+          // the check nothing but the token stands against it. (It was sent to the table as it was, and dropped.)
+          def late: Statement = Statements.commit(2, Rows.block(Header(2, 1, "late", void = false, log.writer, Planted.now(db), Rows.Forever), Vector(put("item", "late", "x"))))
+          assertEquals(db.direct.execute(late), Answer.Refused(ControlTable.FollowsHead))
+          ServerSuite.done(Planted.unchecked(db)(db.direct.execute(late)))
         }
         next <- engine.write { unit => unit.put(row("item", "b", "1")); unit.head }
       } yield assertEquals((count(db, "control WHERE seq = 2"), count(db, "control WHERE key = 'late'"), next), (0L, 0L, 4L))
@@ -403,9 +406,11 @@ final class CollectionSuite extends ServerSuite {
     run((engine(db), engine(db)).tupled.use { (first, fresh) =>
       for {
         done <- first.collect(Nil)
-        // The void header of a close whose slot's token the server no longer holds: stamped now, under a token of its own.
-        _ <- IO.blocking(ServerSuite.done(db.direct.execute(Statements.commit(2, Rows.block(Header(2, 1, "late/void", void = true, log.writer, Planted.now(db), Rows.Forever), Vector.empty))
-          .copy(settings = List("insert_deduplication_token" -> "a-token-the-server-forgot")))))
+        // The void header of a close whose slot's token the server no longer holds: stamped now, under a token of its
+        // own, and sent while the table is without the check of the head, as one that the server had judged while
+        // its slot followed the head and publishes only now (the check refuses one that it judges now).
+        _ <- IO.blocking(Planted.unchecked(db)(ServerSuite.done(db.direct.execute(Statements.commit(2, Rows.block(Header(2, 1, "late/void", void = true, log.writer, Planted.now(db), Rows.Forever), Vector.empty))
+          .copy(settings = List("insert_deduplication_token" -> "a-token-the-server-forgot"))))))
         _ <- IO.blocking(assertEquals(headers(db).map(_._1), Vector(2L, 5L, 6L)))
         one <- first.write { unit => unit.put(row("item", "b", "1")); unit.head }
         other <- fresh.write { unit => unit.put(row("item", "b", "2")); unit.head }
@@ -606,8 +611,8 @@ final class CollectionSuite extends ServerSuite {
 
   // A block that the server judged in time and published late: the stage's unit opened while the stage was young,
   // and its block becomes visible only after a pass has found the stage unnamed and old. The block waits inside the
-  // server without its last bytes, and is completed while the table's bounds on its age are lifted, as one that had
-  // passed them when it was judged.
+  // server without its last bytes, and is completed while the table is without its check of the head and its bounds
+  // on a block's age, as one that had passed them when it was judged.
   store.test("a block that names a stage and becomes visible only after a pass took the stage's rows does not land: the pass's unit holds the slot after the head that the stage's unit read, and the block is dropped under that slot's token") { db =>
     val config = Engines.collecting(db, 1.second, 2.seconds, 2.seconds)
     val (held, parked, gate) = (new Held, new CountDownLatch(1), new CountDownLatch(1))
@@ -625,17 +630,60 @@ final class CollectionSuite extends ServerSuite {
         told <- unit.joinWithNever
         _ <- IO.blocking(while (Planted.now(db) - stage.opened < 4300) Thread.sleep(50))
         done <- ClickHouseEngine.resource(config).use(engine => engine.createTables(List(Staged)) *> engine.collect(List(Staged)))
-        answer <- IO.blocking {
-          db.command(s"ALTER TABLE control DROP CONSTRAINT ${ControlTable.NotStale}, DROP CONSTRAINT ${ControlTable.Lease}")
-          try held.release() finally db.command(s"ALTER TABLE control ADD CONSTRAINT ${ControlTable.NotStale} CHECK issued_at >= now64(3) - INTERVAL 1 SECOND, " +
-            s"ADD CONSTRAINT ${ControlTable.Lease} CHECK valid_until >= now64(3)")
-        }
+        answer <- IO.blocking(Planted.unfenced(db, 1)(held.release()))
         _ <- IO(gate.countDown())
         named <- ClickHouseEngine.resource(config).use(_.read(unit => unit.get("head", "a").map(row => unit.staged(Staged, "ns", "source", row.columns.s1, 0, 10).size)))
       } yield {
         assertEquals((told, answer.takeWhile(_ != '\r')), (Left("outcome-unknown"), "HTTP/1.1 200 OK"), "the server took the block when it was whole")
         assertEquals(done.staged, Map("chunks" -> 1L))
         assertEquals((named, count(db, "control WHERE kind = 'head'"), headers(db).map(_._1)), (None, 0L, Vector(1L)), "the block did not land behind the pass's unit, which holds slot 1")
+      }
+    })
+  }
+
+  // The same block where the server judges it only after the pass (the governor's item B of slice X7). The stage
+  // floor's argument rests on a block landing only directly after the head its unit read. Until the server checked
+  // the head, a block that it judged after the head had moved was kept out by the token of its slot while the server
+  // retained it and by `not_stale` afterwards, which is the clock. Here neither stands: the token of the block's
+  // slot has left a window of three blocks, and the block is judged while the table is without its two bounds
+  // against the clock, as under a clock that was set back far enough for them to admit it. (It landed, and its row
+  // named a stage without rows.) The server's check of the head refuses it at its judgement.
+  store.test("a block that names a stage and is judged only after a pass took the stage's rows is refused by the server's check of the head, also where the server has forgotten the token of its slot and its clock was set back so that the table's bounds admit the block: no row names the removed stage") { db =>
+    val config = Engines.collecting(db, 1.second, 2.seconds, 2.seconds)
+    val window = 3
+    val (held, parked, gate) = (new Held, new CountDownLatch(1), new CountDownLatch(1))
+    run(Resource.fromAutoCloseable(IO(new FaultProxy(db.server.uri))).use { proxy =>
+      for {
+        opened <- ClickHouseEngine.over(db.wire(proxy.uri), config, Pace.system, window).allocated
+        (recording, close) = opened
+        _ <- recording.createTables(List(Staged))
+        stage <- filled(recording)
+        // The unit's block is taken by the server without its end; the repeat waits, and the engine closes: no other is sent.
+        _ <- IO { proxy.arm(FaultProxy.commit, Fault.Hold(held)); proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate)) }
+        unit <- Engines.code(recording.write(unit => unit.put(Row("head", "a", "", Columns.empty.copy(s1 = unit.record(stage)))))).start
+        _ <- IO.blocking { await(held.arrived); await(parked) }
+        _ <- close
+        told <- unit.joinWithNever
+        _ <- IO.blocking(while (Planted.now(db) - stage.opened < 4300) Thread.sleep(50))
+        // The pass's unit takes slot 1, the pass removes the stage's rows, and its engine commits until the token of slot 1 has left the window.
+        done <- ClickHouseEngine.over(db.wire(), config, Pace.system, window).use { engine =>
+          engine.createTables(List(Staged)) *> engine.collect(List(Staged)).flatTap(_ => (1 to window + 3).toList.traverse_(n => engine.write(_.put(row("item", "b", n.toString)))))
+        }
+        answer <- IO.blocking {
+          db.command(s"ALTER TABLE control DROP CONSTRAINT ${ControlTable.NotStale}, DROP CONSTRAINT ${ControlTable.Lease}")
+          try held.release() finally db.command(s"ALTER TABLE control ADD CONSTRAINT ${ControlTable.NotStale} CHECK issued_at >= now64(3) - INTERVAL 1 SECOND, " +
+            s"ADD CONSTRAINT ${ControlTable.Lease} CHECK valid_until >= now64(3)")
+        }
+        _ <- IO(gate.countDown())
+      } yield {
+        assertEquals((told, done.staged), (Left("outcome-unknown"), Map("chunks" -> 1L)))
+        assert(answer.startsWith("HTTP/1.1 500") && answer.contains(s"Constraint `${ControlTable.FollowsHead}`"), s"the block landed: ${answer.take(160)}")
+        assertEquals((count(db, "control WHERE kind = 'head'"), headers(db).map(_._1)), (0L, (1L to window + 4L).toVector))
+        // The arrangement: nothing but the check stood against the block. Without it the same block lands in slot 1,
+        // beside the header of the pass's unit, and its row names the stage whose rows the pass removed.
+        val block = proxy.calls.filter(FaultProxy.commit).head.body
+        assertEquals(Planted.unfenced(db, 1)(db.direct.execute(Statements.commit(1, block, config.units))), Answer.Done(Vector.empty))
+        assertEquals((count(db, "control WHERE kind = 'head'"), count(db, "control WHERE kind = 'commit' AND seq = 1"), count(db, "chunks")), (1L, 2L, 0L))
       }
     })
   }
@@ -771,7 +819,7 @@ final class CollectionSuite extends ServerSuite {
   // stage old and unnamed, and its slot floor does not move, there being no header to move it to. A pass that took
   // the stage's rows without a unit of its own would leave slot 1 to the open unit's block, which names them. The
   // step is planted: the pass's opening read is answered a stamp three hours ahead, under the server's own head.
-  store.test("no stage is removed by a pass that has not committed a unit recording a stage floor above that stage's clock, also where the slot floor does not move: on an empty log, beside a clock that stepped forward, the pass's unit takes slot 1, and the block of the unit that was open at head 0 and names the stage is dropped under that slot's token") { db =>
+  store.test("no stage is removed by a pass that has not committed a unit recording a stage floor above that stage's clock, also where the slot floor does not move: on an empty log, beside a clock that stepped forward, the pass's unit takes slot 1, and the block of the unit that was open at head 0 and names the stage is refused by the server's check of the head") { db =>
     val (held, parked, gate) = (new Held, new CountDownLatch(1), new CountDownLatch(1))
     def through: Resource[IO, (ClickHouseEngine, FaultProxy)] = proxied(db).evalTap((engine, _) => engine.createTables(List(Staged)))
     run((through, through).tupled.use { case ((writer, writing), (collector, passing)) =>
@@ -784,7 +832,9 @@ final class CollectionSuite extends ServerSuite {
         ahead <- IO.blocking(Planted.now(db) + 3 * Staging)
         _ <- IO(passing.arm(FaultProxy.headRead, Fault.Garble(s"""{"head":0,"stamp":$ahead}""" + "\n")))
         done <- collector.collect(List(Staged))
-        // The open unit's block is completed, and its repeat let through: both are for slot 1, which the pass's unit holds.
+        // The open unit's block is completed, and its repeat let through: both are for slot 1, which the pass's unit
+        // holds, and both name head 0, which that unit has moved. (The first was answered 200 and dropped under the
+        // slot's token, until the server checked the head.)
         answer <- IO.blocking(held.release())
         _ <- IO(gate.countDown())
         told <- unit.joinWithNever
@@ -797,8 +847,8 @@ final class CollectionSuite extends ServerSuite {
         assertEquals(stepped, Left("store-fault"), "the engine whose pass read the stepped clock, at its next reading")
         assertEquals((done.floorBefore, done.floorAfter, done.staged, passing.unused), (0L, 0L, Map("chunks" -> 1L), 0))
         assert(stageFloor(db).exists((slot, stages) => slot == 0L && stages.toLongOption.exists(_ > stage.opened)), s"${stageFloor(db)} against ${stage.opened}")
-        assertEquals((answer.takeWhile(_ != '\r'), told, named, headers(db).map(_._1)), ("HTTP/1.1 200 OK", Left("conflict-with-writer"), None, Vector(1L)),
-          "of the two blocks for slot 1 the pass's landed, and no row names the stage")
+        assertEquals((answer.takeWhile(_ != '\r'), answer.contains(s"Constraint `${ControlTable.FollowsHead}`"), told, named, headers(db).map(_._1)),
+          ("HTTP/1.1 500 Internal Server Error", true, Left("conflict-with-writer"), None, Vector(1L)), "of the two blocks for slot 1 the pass's landed, and no row names the stage")
       }
     })
   }
@@ -943,7 +993,7 @@ final class CollectionSuite extends ServerSuite {
   // table's `not_stale` allows, whichever engine sent it, and a slot's token no longer keeps it out once the server
   // has dropped the part that a pass left empty (the README's "The life of a slot's token"). So a pass collects only beside a
   // table whose bound its horizon covers twice (the README's "The rule, and its grounds").
-  store.test("a pass whose horizon is shorter than twice the stale bound of its table is refused before it records a floor; beside a horizon that covers the bound, a block for a collected slot that carries its unit's clock is refused `not_stale`") { db =>
+  store.test("a pass whose horizon is shorter than twice the stale bound of its table is refused before it records a floor; beside a horizon that covers the bound, a block for a collected slot that carries its unit's clock is refused by the check of the head, and `not_stale` where the table is without that check") { db =>
     val log = new Planted(db)
     (1 to 3).foreach(number => log.unit(put("item", "a", number.toString)))
     val floor = log.head
@@ -954,9 +1004,12 @@ final class CollectionSuite extends ServerSuite {
     val done = pass(120.seconds).fold(code => fail(s"the pass failed $code"), identity)
     assertEquals((done.floorAfter, done.horizon, count(db, "control WHERE seq = 2")), (floor, 120.seconds, 0L))
     // Slot 2 is collected. A block for it that carries the clock of its unit's opening read, twenty minutes ago, and
-    // one that is a second beyond the bound: the table refuses both, whatever became of the slot's token.
+    // one that is a second beyond the bound: the table refuses both, whatever became of the slot's token. By its
+    // check of the head, which is asked first; and by `not_stale`, which is what the horizon's rule is held against,
+    // where the table is without that check. (`not_stale` answered both, until the server checked the head.)
     def late(stamp: Long): Answer[Record] = db.direct.execute(Statements.commit(2, Rows.block(Header(2, 1, "late", void = false, log.writer, stamp, Rows.Forever), Vector(put("item", "late", "x")))))
-    assertEquals((late(log.base + 2), late(Planted.now(db) - 61000)), (Answer.Refused(ControlTable.NotStale), Answer.Refused(ControlTable.NotStale)))
+    assertEquals((late(log.base + 2), late(Planted.now(db) - 61000)), (Answer.Refused(ControlTable.FollowsHead), Answer.Refused(ControlTable.FollowsHead)))
+    assertEquals(Planted.unchecked(db)((late(log.base + 2), late(Planted.now(db) - 61000))), (Answer.Refused(ControlTable.NotStale), Answer.Refused(ControlTable.NotStale)))
     assertEquals(count(db, "control WHERE key = 'late'"), 0L)
   }
 
