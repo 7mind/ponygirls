@@ -29,6 +29,7 @@ import {
   type ProjectSnapshot,
   type ScopedConfiguration,
 } from './project-config.ts';
+import { SessionSettingsReader } from './session-settings.ts';
 import { acquireSettingsLock } from './store.ts';
 import type { WorkerModel } from './worker.ts';
 import type { ScopedSettingsScope } from '@ponygirls/pi-settings';
@@ -102,6 +103,7 @@ export class ProjectSettings {
     ctx: ConfigurationContext,
   ) => boolean;
   private readonly clock: ProjectClock;
+  private readonly session = new SessionSettingsReader();
 
   private activeGrant: LiveProjectGrant | null = null;
   private observedConfiguration: string | null = null;
@@ -201,16 +203,24 @@ export class ProjectSettings {
     defaults: StoredPreferences,
   ): ScopedConfiguration {
     this.assertCurrent(ctx);
-    const project = readProjectAt(location);
+    const base = this.resolve(ctx, readProjectAt(location), defaults);
+    this.assertCurrent(ctx);
+    return this.observe(base);
+  }
+
+  private resolve(
+    ctx: ConfigurationContext,
+    project: ProjectSnapshot,
+    defaults: StoredPreferences,
+  ): ScopedConfiguration {
     const files = this.preferences.unmergedSnapshot();
-    const base = scopedConfiguration(
-      ctx,
+    return scopedConfiguration(
+      ctx.sessionManager.getSessionId(),
+      this.session.read(ctx.sessionManager),
       project,
       defaults,
       files,
     );
-    this.assertCurrent(ctx);
-    return this.observe(base);
   }
 
   read(
@@ -300,12 +310,7 @@ export class ProjectSettings {
           changes,
           this.clock,
         );
-        const next = scopedConfiguration(
-          ctx,
-          proposed,
-          defaults,
-          this.preferences.unmergedSnapshot(),
-        );
+        const next = this.resolve(ctx, proposed, defaults);
         return { before, proposed, next };
       },
     );
@@ -366,12 +371,7 @@ export class ProjectSettings {
         );
       }
 
-      const candidate = scopedConfiguration(
-        ctx,
-        prepared.proposed,
-        defaults,
-        this.preferences.unmergedSnapshot(),
-      );
+      const candidate = this.resolve(ctx, prepared.proposed, defaults);
 
       if (
         approvalModel !== null &&
@@ -482,7 +482,7 @@ export class ProjectSettings {
   private scopedSnapshotAt(ctx: ConfigurationContext, configuration: ScopedConfiguration): HistorianSettingsSnapshot {
     this.assertCurrent(ctx);
     const snapshot = historianSettingsSnapshot(ctx, configuration, this.preferences.unmergedSnapshot(),
-      this.preferences.readOverrides(), this.preferences.path, this.preferences.journalRoot());
+      this.preferences.readOverrides(), this.preferences.path, this.preferences.journalRoot(), this.session.read(ctx.sessionManager));
     this.assertCurrent(ctx);
     return snapshot;
   }

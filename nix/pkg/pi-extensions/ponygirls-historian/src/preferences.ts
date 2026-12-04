@@ -177,14 +177,30 @@ export class PreferenceStore {
     });
   }
 }
+/** What the journal records for one session: the newest record of each setting type, null where it records none or an explicit inherit. */
+export interface SessionPreferences {
+  enabled: boolean | null;
+  /** Position in the journal (index + 1) of the record that decides `enabled`; 0 when there is none. */
+  enabledRevision: number;
+  model: WorkerModel | null;
+  focus: string | null;
+  consent: { model: WorkerModel | null } | null;
+}
+export function sessionModel(value: object): WorkerModel | null { const v = object(value); return v.model === null ? null : parseModel(v.model); }
+export function sessionFocus(value: object): string | null { const v = object(value); return v.focus === null ? null : text(v.focus, 'focus', 4000); }
+export function sessionConsent(value: object): { model: WorkerModel | null } { const v = object(value); return { model: v.model === null ? null : parseModel(v.model) }; }
 export function effectivePreferences(defaults: StoredPreferences, entries: readonly SessionEntry[], sessionId: string): EffectivePreferences {
   const enabled = sessionEnabled(entries, sessionId, ENABLED_TYPE);
   const enabledRevision = sessionSetting(entries, sessionId, ENABLED_TYPE, value =>
     entries.findLastIndex(entry => entry.type === 'custom' && entry.customType === ENABLED_TYPE && entry.data === value) + 1);
-  const model = sessionSetting(entries, sessionId, MODEL_TYPE, p => { const v = object(p); return v.model === null ? null : parseModel(v.model); });
-  const focus = sessionSetting(entries, sessionId, FOCUS_TYPE, p => { const v = object(p); return v.focus === null ? null : text(v.focus, 'focus', 4000); });
-  const consent = sessionSetting(entries, sessionId, CONSENT_TYPE, p => { const v = object(p); return { model: v.model === null ? null : parseModel(v.model) }; });
-  return { enabled: enabled === null ? defaults.enabled : enabled, enabledSource: enabled === null ? 'global' : 'session', enabledGeneration: enabled === null ? defaults.enabledGeneration : null, enabledRevision: enabledRevision === null ? 0 : enabledRevision,
+  const model = sessionSetting(entries, sessionId, MODEL_TYPE, sessionModel);
+  const focus = sessionSetting(entries, sessionId, FOCUS_TYPE, sessionFocus);
+  const consent = sessionSetting(entries, sessionId, CONSENT_TYPE, sessionConsent);
+  return mergedPreferences(defaults, { enabled, enabledRevision: enabledRevision === null ? 0 : enabledRevision, model, focus, consent });
+}
+export function mergedPreferences(defaults: StoredPreferences, session: SessionPreferences): EffectivePreferences {
+  const { enabled, enabledRevision, model, focus, consent } = session;
+  return { enabled: enabled === null ? defaults.enabled : enabled, enabledSource: enabled === null ? 'global' : 'session', enabledGeneration: enabled === null ? defaults.enabledGeneration : null, enabledRevision,
     model: model === null ? defaults.model : model, modelSource: model === null ? 'global' : 'session', focus: focus === null ? defaults.focus : focus,
     approvedModel: consent === null ? defaults.approvedModel : consent.model };
 }
