@@ -986,9 +986,9 @@ A case of a publication's last phase (a fault of its search entries, the resume 
 publication between its last part and its switch by such a fault, and the case of a claim that is no longer current,
 whose second half stops a publication so and which waits for accounts as well) is a case of the stores whose
 publications have that phase (`StoreAdapter.lastPhase`); this store has none, and holds what the two cases of a stop
-hold by a stop at the switch (`ClickHousePublicationTest`). A case's bound on this leg is 5 minutes; three cases have
+hold by a stop at the switch (`ClickHousePublicationTest`). A case's bound on this leg is 5 minutes; four cases have
 a declared bound of their own there, each stated beside it with its measurement (owner decision Q328): the two cases
-of the restart's queue of `ClaimOrderLargeContract`, 20 and 15 minutes, and the case of
+of the restart's queue of `ClaimOrderLargeContract`, 20 and 15 minutes, its case "T5 worker run", 10, and the case of
 `ClaimOrderLargeContinuationContract`, 15.
 
 `StoreFailureHttpContract` has no leg here: its routes are built on PostgreSQL's `Auth` (until the credential
