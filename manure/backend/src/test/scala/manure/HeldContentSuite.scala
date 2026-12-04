@@ -148,11 +148,16 @@ final class HeldContentSuite extends munit.FunSuite:
       refused <- held.open(Resource.eval(IO.raiseError[Probe](refusal)))(_ => ()).attempt
       probe = new Probe
       failed <- held.open(probe.resource)(_ => throw failure).attempt
-      after <- (IO(probe.counts),held.holding).tupled
+      closed <- IO(probe.counts)
+      // The owner of an open that was refused tells its request the refusal and is forgotten after that: the request
+      // can go on a step before its owner has left the count. That order is right, so the case waits for the count
+      // and does not ask for it at once: a refused open holds no content that somebody could find open, and the end
+      // of the service waits for every owner that is still counted.
+      _ <- eventually(held.holding.map(_ == 0))
       _ <- IO {
         assertEquals(refused,Left(refusal))
         assertEquals(failed,Left(failure))
-        assertEquals(after,((1,1,0,0),0))
+        assertEquals(closed,(1,1,0,0),"when the answer's failure was raised")
       }
     yield ()
   }}
