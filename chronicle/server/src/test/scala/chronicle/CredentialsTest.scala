@@ -255,6 +255,7 @@ abstract class CredentialsContract(adapter: StoreAdapter) extends munit.FunSuite
     s.enable("b")
     assertEquals(refusal(auth.browser(cookie)),sessionRefused)
   }}
+  // Each use the work makes of its unit after the refusal reaches the store: only such a use is promised to fail.
   on(StorePart.Accounts)("an activation that is refused for an id or a login that a projection row holds ends its unit, whether or not the work catches the refusal: a later use of the unit by that work fails, also of the library's store and sessions that the unit gave it before, the unit's call raises the store's failure where the work caught the refusal and returned, and nothing of the unit exists, not the row it disabled before, not an advance of the security epoch, not a row of the offered id; an activation of a free id and login takes effect with its unit") { store { s =>
     val security=s.epochs.security()
     val (fresh,another,taken)=(username(),username(),username())
