@@ -38,7 +38,9 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
   /** The end of this service's answers: every file that an answer still holds open is closed, whether its body is
     * being read or was never begun, and this waits until it is; a file route asked afterwards answers `503`. Run it
     * when the server that sent the answers has stopped and before the payload root closes: the root refuses to
-    * close while a file of it is open (`OpenFileHandles`). */
+    * close while a file of it is open (`OpenFileHandles`). The service runs it once, in the release of its
+    * services (`Main.buildResources`); it may be run more than once, and beside itself: every call returns when
+    * everything is closed. */
   def end: IO[Unit] = held.end
   private case class Context(origin: ApiOrigin,contentId: Option[String],mount: String):
     def content: Boolean = contentId.nonEmpty
