@@ -115,6 +115,29 @@ buildNpmPackage (finalAttrs: {
     #   ponygirls-compaction extension no longer needs them or upstream offers
     #   the same.
     ./patches/compaction-summary-bounds.patch
+    # What Pi itself costs per model request on a long session: work that grows
+    # with the journal and was repeated at every request and turn boundary.
+    # Three independent patches with their tests, ours, not upstream; the
+    # measurements (a journal of 29,920 entries), the related upstream issues
+    # and what a submission upstream needs are in
+    # docs/drafts/20261204-1830-pi-upstream-session-cost.md. Each can be dropped
+    # on its own when a released pi version has its equivalent:
+    # - context-event-copy: every `context` event deep-copied the whole message
+    #   list with structuredClone(), also when no extension handled it. No copy
+    #   without a `context`, `context_with_system` or `before_provider_request`
+    #   handler; otherwise cloneData(), which gives the result of
+    #   structuredClone() and copies JSON-shaped data without serializing it.
+    # - boundary-preview-without-drafts: `turn_end` and `agent_before_settle`
+    #   built a second SessionManager from the whole branch for every handler,
+    #   also when no entry was proposed. Without proposed entries the preview is
+    #   the session's own projection.
+    # - session-leaf-path: getBranch() and buildSessionProjection() walked the
+    #   tree from the leaf by id on every call (the projection twice, after
+    #   copying the journal). SessionManager keeps the root-to-leaf path of its
+    #   leaf and extends it on append.
+    ./patches/context-event-copy.patch
+    ./patches/boundary-preview-without-drafts.patch
+    ./patches/session-leaf-path.patch
   ] ++ lib.optional loginModelWorkaround ./patches/startup-model-refresh.patch;
 
   npmDepsHash = "sha256-ca1P7AdtYPeJ77N9qjLXCav5ZwcNxrANm+qrybmdtiI=";
@@ -165,7 +188,7 @@ buildNpmPackage (finalAttrs: {
   __darwinAllowLocalNetworking = true;
   checkPhase = ''
     runHook preCheck
-    printf '%s\n' '{"extends":"./tsconfig.json","include":["packages/*/src/**/*","packages/ai/test/openai-codex-stream.test.ts","packages/ai/test/pi-messages.test.ts","packages/coding-agent/test/captured-terminal-output.test.ts","packages/coding-agent/test/retained-custom-message-ingress.test.ts","packages/coding-agent/test/sdk-stream-options.test.ts",${lib.optionalString loginModelWorkaround ''"packages/coding-agent/test/model-runtime-startup.test.ts",''}"packages/coding-agent/test/compaction-codex-transport.test.ts","packages/coding-agent/test/compaction-codex-transport-wire.test.ts","packages/coding-agent/test/compaction-bounds-backoff.test.ts","packages/coding-agent/test/compaction-bounds-events.test.ts","packages/coding-agent/test/compaction-bounds-interactive.test.ts","packages/coding-agent/test/compaction-bounds-prompts.test.ts","packages/coding-agent/test/compaction-bounds-retry.test.ts","packages/coding-agent/test/compaction-bounds-settings.test.ts"]}' > tsconfig.compaction-backport.json
+    printf '%s\n' '{"extends":"./tsconfig.json","include":["packages/*/src/**/*","packages/ai/test/openai-codex-stream.test.ts","packages/ai/test/pi-messages.test.ts","packages/coding-agent/test/captured-terminal-output.test.ts","packages/coding-agent/test/retained-custom-message-ingress.test.ts","packages/coding-agent/test/sdk-stream-options.test.ts",${lib.optionalString loginModelWorkaround ''"packages/coding-agent/test/model-runtime-startup.test.ts",''}"packages/coding-agent/test/compaction-codex-transport.test.ts","packages/coding-agent/test/compaction-codex-transport-wire.test.ts","packages/coding-agent/test/compaction-bounds-backoff.test.ts","packages/coding-agent/test/compaction-bounds-events.test.ts","packages/coding-agent/test/compaction-bounds-interactive.test.ts","packages/coding-agent/test/compaction-bounds-prompts.test.ts","packages/coding-agent/test/compaction-bounds-retry.test.ts","packages/coding-agent/test/compaction-bounds-settings.test.ts","packages/coding-agent/test/clone-data.test.ts","packages/coding-agent/test/extensions-runner-context-copy.test.ts","packages/coding-agent/test/suite/agent-session-boundary-preview.test.ts","packages/coding-agent/test/session-manager/leaf-path.test.ts"]}' > tsconfig.compaction-backport.json
     ./node_modules/.bin/tsc --noEmit -p tsconfig.compaction-backport.json
     (cd packages/ai && ../../node_modules/.bin/vitest run \
       test/openai-codex-stream.test.ts \
@@ -201,7 +224,14 @@ buildNpmPackage (finalAttrs: {
       test/settings-manager-compaction.test.ts \
       test/settings-manager.test.ts \
       test/interactive-mode-compaction.test.ts \
-      test/agent-session-retry.test.ts)
+      test/agent-session-retry.test.ts \
+      test/clone-data.test.ts \
+      test/extensions-runner-context-copy.test.ts \
+      test/extensions-runner.test.ts \
+      test/suite/agent-session-boundary-preview.test.ts \
+      test/suite/regressions/9789-context-handler-system-messages.test.ts \
+      test/session-context-edit.test.ts \
+      test/session-manager/)
     node --test \
       packages/tui/test/bounded-v-stack.test.ts \
       packages/tui/test/tui-alt-screen-capture.test.ts \
