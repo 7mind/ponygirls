@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { Type } from "typebox";
 import { defineTool, getAgentDir, CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScopedToggleConfiguration, ScopedSettingsController, scopedBooleanField, parseScopedToggleCommand, parseToggleCommand, sessionEnabledData, type ScopedToggleSnapshot, type ToggleDefaults, type TogglePreferenceStore } from "@ponygirls/pi-settings";
+import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScopedToggleConfiguration, ScopedSettingsController, journalOf, scopedBooleanField, parseScopedToggleCommand, parseToggleCommand, sessionEnabledData, type ScopedToggleSnapshot, type ToggleDefaults, type TogglePreferenceStore } from "@ponygirls/pi-settings";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, cutText, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
@@ -327,7 +327,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
           b.badge = badge;
         }
       }
-      const delivered = b.ledger.read(b.ctx.sessionManager).full;
+      const delivered = b.ledger.read(journalOf(b.ctx.sessionManager)).full;
       let admitted = 0;
       for (const item of notifyResolutions ? resolved : []) {
         if (admitted >= NOTICE_LIMIT) break;
@@ -390,7 +390,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       const sessionId = ctx.sessionManager.getSessionId();
       const ledger = new DeliveryLedger(project, sessionId);
       // An invalid receipt in the journal fails the start, before anything is published.
-      ledger.read(ctx.sessionManager);
+      ledger.read(journalOf(ctx.sessionManager));
       const b: Binding = { ctx, project, sessionId, store: null, snapshot: null, ledger, admitted: new Set(),
         stop: () => {}, tick: null, pane: new CustomViewToggle(), retainedDrafts: new Map(), badge: null, failure: null };
       binding = b;
@@ -461,7 +461,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     const b = active(ctx);
     const { items } = snapshot(b);
     if (items.length === 0) return;
-    const update = indexMessage(items, b.sessionId, b.ledger.read(ctx.sessionManager));
+    const update = indexMessage(items, b.sessionId, b.ledger.read(journalOf(ctx.sessionManager)));
     if (update === null) return;
     return { message: {
       customType: INDEX_TYPE, display: true, content: update.content,

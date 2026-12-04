@@ -5,7 +5,7 @@ import {
   readJsonPreferences,
   writeJsonPreferences,
 } from "./json-preferences.ts";
-import { SessionSettingReader } from "./journal.ts";
+import { SessionSettingReader, journalOf } from "./journal.ts";
 import {
   enabledSetting,
   sessionEnabledData,
@@ -146,7 +146,7 @@ export class SharedScopedToggleConfiguration {
       ctx.sessionManager.getSessionId();
 
     // Called from poll timers and before every model request: only new journal entries are read.
-    const enabled = this.session.read(ctx.sessionManager);
+    const enabled = this.session.read(journalOf(ctx.sessionManager));
 
     const session: ToggleOverrides =
       enabled === null ? {} : { enabled };
