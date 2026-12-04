@@ -67,6 +67,35 @@ Twice: <input type="text" name="reviewer"> <input type="text" name="reviewer">
 <form action="https://attacker.invalid/submit" method="post"><input type="text" name="inform"> <button name="go" value="1">Go</button></form>
 
 <button name="decision" value="x" formaction="https://attacker.invalid/act">Decide</button>
+
+Padded: <input type=" number " name="padded"> <input type=" IMAGE " name="img2" src="picture.png" alt="x"> <input type="text"> <input>
+
+Spaced: <input type="text" name=" spaced ">
+
+<input type="radio" name="a" value="1" checked> <input type="radio" name="manure-choice-1" value="2" checked>
+
+<input type="checkbox" name="dup" value="v" checked> <input type="checkbox" name="dup" value="v">
+
+<select name="same"><option value="s">first</option><option value="s" selected>second</option></select>
+
+<textarea name="LONGNAME"></textarea>
+""".replace(b"LONGNAME", b"x" * 129)
+
+# Words about the marks of a form, and no control.
+PROSE = b"""# About forms
+
+Explain this attribute: data-manure-key="k" and data-manure-task="1".
+
+<div data-manure-key="k">not a control</div>
+"""
+
+PDF_FORM = b"""# Controls in a PDF
+
+<pre>Name: <input type="text" name="k"></pre>
+
+Day: <select name="day"><option value="f" label="Friday">F</option><option value="s">Sat</option></select>
+
+<button name="go" value="1">Go<span hidden> hidden words</span></button>
 """
 
 INDEX = """<!doctype html><meta charset="utf-8"><title>Board</title>
@@ -112,6 +141,51 @@ BOUND = b"""<!doctype html><meta charset="utf-8"><title>Bound</title>
 """
 
 
+# A form whose root is a form element with a control named as one of its own members, and controls that were changed
+# before the script bound them.
+EARLY = b"""<!doctype html><meta charset="utf-8"><title>Early</title>
+<form data-manure-bind action="https://attacker.invalid/submit">
+<input type="text" name="early"> <input type="text" name="querySelectorAll"> <input type="text" name="addEventListener">
+<select name="tone"><option>low</option><option selected>mid</option><option>high</option></select>
+<label><input type="checkbox" name="kept" checked> Kept</label>
+<button id="send">Send</button> <span id="status" data-manure-status></span>
+</form>
+<script>
+  document.querySelector('[name=early]').value = 'typed early';
+  document.querySelector('[name=tone]').value = 'high';
+  // What became of each submission of the form, read once every listener has had it. On the document: this form
+  // has a control named addEventListener, which stands before the form's own method of that name.
+  document.addEventListener('submit', event => setTimeout(() => {
+    document.body.dataset.submits = (document.body.dataset.submits ?? '') + (event.defaultPrevented ? 'held ' : 'sent ');
+  }));
+</script>
+<script type="module" src="__manure/editable.js"></script>
+"""
+
+# Radios of one name in two forms of one bound element.
+GROUPS = b"""<!doctype html><meta charset="utf-8"><title>Groups</title>
+<body data-manure-bind>
+<form><label><input type="radio" name="r" value="a" checked> A</label></form>
+<form><label><input type="radio" name="r" value="b"> B</label></form>
+<button id="save" data-manure-save>Save</button>
+<script type="module" src="__manure/editable.js"></script>
+</body>
+"""
+
+# A page that follows the state of its form by the event alone.
+FOLLOWING = b"""<!doctype html><meta charset="utf-8"><title>Following</title>
+<body data-manure-bind>
+<input type="text" name="note"> <span id="status" data-manure-status></span>
+<script>
+  document.body.addEventListener('manure:state', event => {
+    document.body.dataset.seen = (document.body.dataset.seen ?? '') + event.detail.phase + ':' + event.detail.error + ' ';
+  });
+</script>
+<script type="module" src="__manure/editable.js"></script>
+</body>
+"""
+
+
 class EditableBrowserTests(unittest.TestCase):
     def run_editable(self, mode):
         viewer_dir = Path(os.environ.get("MANURE_TEST_VIEWER_DIR", str(
@@ -145,8 +219,18 @@ class EditableBrowserTests(unittest.TestCase):
         current(bf.cp.Command_PutValues(records["closed"]["artifact_id"], earlier))
         current(bf.cp.Command_SetEditable(records["closed"]["artifact_id"], False))
         upload("closing", {"form.md": FORM})
+        upload("saving", {"form.md": FORM})
         upload("external", {"form.md": FORM}, visibility="external")
         upload("listing", {"README.md": FORM, "data.txt": b"beside the form\n"}, kind="dir")
+        upload("prose", {"prose.md": PROSE})
+        # A history and no values, closed: the document is no form.
+        upload("emptied", {"form.md": FORM})
+        for change in (bf.cp.ValueChange([bf.cp.ValueEntry("reviewer", '"gone again"')], []), bf.cp.ValueChange([], ["reviewer"])):
+            current(bf.cp.Command_PutValues(records["emptied"]["artifact_id"], change))
+        current(bf.cp.Command_SetEditable(records["emptied"]["artifact_id"], False))
+        upload("pdf", {"controls.md": PDF_FORM})
+        current(bf.cp.Command_PutValues(records["pdf"]["artifact_id"], bf.cp.ValueChange([bf.cp.ValueEntry("k", '"Alice"')], [])))
+        upload("forms", {"early.html": EARLY, "groups.html": GROUPS, "following.html": FOLLOWING}, kind="dir")
         upload("page", {"index.html": INDEX, "sub/page.html": NESTED, "bound.html": BOUND}, kind="dir")
         payload = {"base": fix.api_base, "token": fix.identity.token, "core": bf.playwright_core_path(), "browser": bf.chromium_bin(),
                    "mode": mode, "resolver": bf.HOST_RESOLVER_RULES, "records": records}
@@ -157,7 +241,7 @@ class EditableBrowserTests(unittest.TestCase):
             output = output.replace(secret, "[REDACTED]")
         self.assertEqual(result.returncode, 0, output[-12000:])
         report = json.loads(result.stdout)
-        self.assertEqual(len(report), 12, report)
+        self.assertEqual(len(report), 18, report)
         self.assertTrue(all(item["ok"] for item in report), report)
         for item in report:
             print("ok - " + mode + " editable: " + item["name"])

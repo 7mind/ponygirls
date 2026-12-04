@@ -22,6 +22,8 @@ const REFUSALS = new Map([
   ['not-found', 'Not saved: the document no longer exists'],
 ]);
 const NO_ANSWER = 'Not saved: Manure did not answer, try again';
+const NO_ANSWER_CODE = 'unavailable';
+const refused = code => `Not saved: Manure refused the change (${code})`;
 
 /** "just now", "12 min ago", "3 h ago", "2 d ago": the age of an ISO time at `now` (milliseconds). */
 export function ago(time, now) {
@@ -35,7 +37,7 @@ export function ago(time, now) {
 export function describeState(state, now) {
   const { phase, error, editable, revision, updatedAt, unsaved } = state;
   if (phase === SAVING) return { tone: 'run', text: 'Saving…' };
-  if (phase === FAILED) return { tone: 'danger', text: REFUSALS.get(error) ?? NO_ANSWER };
+  if (phase === FAILED) return { tone: 'danger', text: REFUSALS.get(error) ?? (error === NO_ANSWER_CODE ? NO_ANSWER : refused(error)) };
   if (!editable) return { tone: 'idle', text: revision > 0 ? `Revision ${revision} · the answers can be read, not changed` : 'Nothing was entered' };
   if (unsaved.length > 0) return { tone: 'warn', text: `${unsaved.length} unsaved change${unsaved.length === 1 ? '' : 's'}` };
   if (revision === 0) return { tone: 'idle', text: 'Nothing saved yet' };

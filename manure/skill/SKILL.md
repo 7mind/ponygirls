@@ -251,9 +251,11 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
   checkbox → `true`/`false` (checkboxes of one name with `value`s → array);
   `<button name value>` → its `value`; task items → `task-1`, `task-2`, … in
   document order → `true`/`false`.
-- Only `text`, `checkbox` and `radio` inputs exist in Markdown; `<form>`,
-  scripts, styles and other input types are removed. Put each radio or
-  checkbox inside its `<label>`; a blank line separates HTML from Markdown.
+- Only `text`, `checkbox` and `radio` inputs exist in Markdown, and every
+  input needs a `name`; `<form>`, scripts, styles and other input types are
+  removed. Put each radio or checkbox inside its `<label>`; a blank line
+  separates HTML from Markdown. Give every radio of a group a different
+  `value`.
 - The reader's changes are saved when they press **Save** (or Ctrl+S), all
   together as one edit; a `<button name=… value=…>` saves at once with its own
   value, so give the form such a button when you need to know that the reader
@@ -293,7 +295,7 @@ remember the revision and read again later; a named button's key (`decision`)
 tells you the reader finished. `manure edits <id>` lists every edit with its
 time and author (a signed-in user, or nobody for public and external links).
 `manure set-values <id> key=<json> … [--text key=text] [--remove key]` writes
-from your side. Limits: 256 keys, 64 KiB per value, 1 MiB of values, 20,000
+from your side; a `key=<json>` operand is stored exactly as written. Limits: 256 keys, 64 KiB per value, 1 MiB of values, 20,000
 edits or 16 MiB of history per artifact, after which edits are refused.
 
 Two people editing the same input: the later save holds, the earlier one is in

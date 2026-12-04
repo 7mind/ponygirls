@@ -80,7 +80,7 @@ trait MetadataReads:
     * id. At most `Limits.maxValueKeys` keys and `Limits.maxValuesBytes` bytes, which the writer keeps. */
   def values(id: String): Vector[ValueEntry]
   /** The edits of the artifact whose revision is below `before` (every edit without it), the newest first, at most
-    * `limit`; fewer than `limit` only when none is older. */
+    * `limit`, which is positive; fewer than `limit` only when none is older. */
   def edits(id: String, before: Option[Long], limit: Int): Vector[Edit]
 /** The view of a unit of work of [[Metadata]] that may write: what [[MetadataReads]] reads, and every call that
   * writes. */

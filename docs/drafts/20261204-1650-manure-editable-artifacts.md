@@ -18,6 +18,12 @@ its rationale. What was built differs from it in these points:
   size and upload time in the middle, the section and line counts at the end), not as one sentence as
   the mockup drew them.
 
+- After an independent review (two reviewers, 27 findings): a value is handed to the Python client's
+  caller as its stored JSON text (`JsonText`), since Python cannot hold every JSON number; the key of a
+  control is its name without surrounding whitespace; an input of a Markdown form needs a `name`; one
+  edit may replace every key of a full artifact; while a save is on its way the form's buttons are
+  disabled; an element marked `data-manure-save` only saves.
+
 The assistant's own choices listed in Q410 (the words, who may write, the limits, the Markdown syntax,
 what is not in this version) were built as listed; the owner's answer chose the variant and struck none.
 

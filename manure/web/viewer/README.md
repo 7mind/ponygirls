@@ -160,32 +160,47 @@ Source/copy controls remain usable if Markdown rendering fails after loading.
 
 Normative text: `manure/docs/editable-artifacts.md` §5. A Markdown document that declares a control (an HTML
 control with a `name`, or a task-list item) asks once for the values of its artifact (`GetValues` on
-`<mount>/__manure/current`). When the artifact is open for editing or holds values, the document is a form:
+`<mount>/__manure/current`). When the artifact is open for editing or holds a value, the document is a form:
 
 - `renderMarkdown` marks what a document declares: a named `input`, `textarea`, `select` or `button` carries its
   name as `data-manure-key`, the glyph of a task-list item its number as `data-manure-task` (under a nonce while
-  raw HTML is parsed, so an upload cannot forge either). The sanitizer keeps `text`, `checkbox` and `radio`
-  inputs for a form and removes every input otherwise; `form`, handlers, scripts and styles are removed always.
+  raw HTML is parsed, so an upload cannot forge either), and says how many it marked (`declared`).
+- `sanitizedMarkdown(html, form)` has two modes. For a form it keeps an `input` only when the document declares it
+  by a name and its type, as the sanitizer leaves it, is `text`, `checkbox` or `radio`; `form`, handlers, scripts,
+  styles, `autofocus` and `formaction` are removed. Otherwise it is what it was before there were forms: every
+  input is removed, and so are the two marks. Whether a document declares a control is told on the result of the
+  first mode (`declaresControls`), and only then is the service asked; a document that turns out to be no form is
+  sanitized in the second mode.
 - `markdown-form.js` turns task glyphs into checkboxes of the keys `task-1`, `task-2`, …, gives the controls the
-  design system's look, removes the document's `name`s and builds the editing toolbar in the meta line (chip,
-  status, Discard, Save). `form.js` binds controls to a session: a change is unsaved until Save or Ctrl+S; a named
-  button saves at once; leaving with unsaved changes asks first.
-- The rules of the mapping are free of the DOM and tested as such: `fields.js` (kinds, groups, what a control
-  shows, which keys are unsaved), `session.js` (saving, refusals), `status.js` (the words), `values.js` (the
-  content protocol).
-- Closed with values: the controls show the values, disabled. Not a form (not editable, no values): the document
+  design system's look, removes every `name` of the document (radios then get a generated group name) and builds
+  the editing toolbar in the meta line (chip, status, Discard, Save). The key of a control is its name without
+  surrounding whitespace (`controlKey`); a name that is no key leaves the control out, disabled.
+- `form.js` binds controls to a session: a change is unsaved until Save or Ctrl+S; a named button saves at once;
+  while a save is on its way the buttons are disabled and the fields stay open; leaving with unsaved changes asks
+  first, also after the artifact was closed.
+- The rules of the mapping are free of the DOM and tested as such: `fields.js` (keys, kinds, groups, what a control
+  shows, which keys are unsaved, what was entered while a save was on its way), `session.js` (saving, refusals),
+  `status.js` (the words), `values.js` (the content protocol). `dom-fields.js` reads and writes real controls,
+  including what a control shows as the document declares it.
+- A value that is no string is shown in a text field as its stored JSON text, never as JavaScript would write the
+  parsed number again.
+- Closed with values: the controls show the values, disabled. Not a form (not editable, no value): the document
   renders as before. No answer from the service: the document renders as before under a notice.
 - A README under a directory listing shows its form read only and links to its own viewer page.
-- The exported PDF holds what the controls show (`☑`/`☐`, `◉`/`○`, the text of fields, chosen options, buttons in
-  brackets), each choice with its label on a line of its own.
+- The exported PDF holds what the controls show (`☑`/`☐`, `◉`/`○`, the text of fields, the labels of the chosen
+  options, the visible label of a button in brackets), each choice with its label on a line of its own, in
+  preformatted text too.
 
 ## The script for an artifact's pages
 
 `src/editable.js` is built as `dist/editable.js` and served by the backend at `<mount>/__manure/editable.js`
 (not under `/__manure/viewer/`), to whoever may read the artifact: `load()`, `save(values, {remove})`,
 `bind(element)` and the automatic binding of the first `[data-manure-bind]` element
-(`manure/docs/editable-artifacts.md` §6). It shares `values.js`, `fields.js`, `session.js`, `form.js` and
-`status.js` with the viewer and has no other dependency.
+(`manure/docs/editable-artifacts.md` §6). It shares `values.js`, `fields.js`, `dom-fields.js`, `session.js`,
+`form.js` and `status.js` with the viewer and has no other dependency. The bound element may be a `form`, whose
+controls' names stand before its own members: everything called on it is taken from `Element.prototype` or
+`EventTarget.prototype` (`listen`, `elementsUnder`, `nearest` in `form.js`). It uses no syntax or API newer than
+the viewer's own.
 
 ## Markdown PDF download
 

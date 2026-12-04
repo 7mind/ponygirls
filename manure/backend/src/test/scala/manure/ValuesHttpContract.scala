@@ -227,6 +227,49 @@ abstract class ValuesHttpContract(leg: StoreLeg) extends FunSuite:
     yield ()
   }}
 
+  test("a request with the new commands is bounded in bytes as every request is, at either address") { run { (f,_) =>
+    val h = app(f,c => c.copy(limits=c.limits.copy(maxRequestBodyBytes=2048)))
+    val large = change("k" -> ("\"" + "x"*4096 + "\""))
+    /** The status and the error code of an answer whose request was refused before its envelope was read. */
+    def refused(request: Request[IO]): IO[(Int,Option[wire.ErrorCode])] = h.app.run(request).flatMap { response =>
+      response.as[String].map { text =>
+        val result = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)).result
+        (response.status.code,Some(result).collect { case wire.Result.Error(failure) => failure.code })
+      }
+    }
+    for
+      (id,_) <- open(f,Visibility.Public)
+      byManager <- refused(management(wire.Command.PutValues(id,large),f.token))
+      byReader <- refused(content(id,wire.ContentCommand.PutValues(large),"Origin" -> api))
+      fits <- values(h,content(id,put("k" -> "1"),"Origin" -> api))
+      _ <- IO {
+        assertEquals(Vector(byManager,byReader),Vector.fill(2)((413,Some(wire.ErrorCode.TooLarge))))
+        assertEquals((fits.revision,fits.entries),(1L,List(wire.ValueEntry("k","1"))))
+      }
+    yield ()
+  }}
+
+  test("a manager's writes of values and of the flag count as management mutations of that manager; reads do not") { run { (f,_) =>
+    val allowed = 3
+    val h = app(f,_.copy(rateLimitPerMinute=allowed))
+    for
+      (id,_) <- open(f,Visibility.Internal)
+      writes <- Vector[wire.Command](wire.Command.PutValues(id,change("k" -> "1")),wire.Command.SetEditable(id,true),wire.Command.PutValues(id,change("k" -> "2")),
+        wire.Command.PutValues(id,change("k" -> "3")),wire.Command.SetEditable(id,false)).traverse(c => h.app.run(management(c,f.token)))
+      reads <- Vector[wire.Command](wire.Command.GetValues(id),wire.Command.ListEdits(id,None,10)).traverse(c => refusal(h,management(c,f.token)))
+      held <- values(h,management(wire.Command.GetValues(id),f.token))
+      _ <- IO {
+        assertEquals(writes.map(_.status.code),Vector(200,200,200,429,429))
+        assertEquals(writes.drop(allowed).map(_.headers.headers.find(_.name == CIString("Retry-After")).map(_.value)),Vector.fill(2)(Some("5")))
+        assertEquals(reads,Vector((200,None),(200,None)))
+        assertEquals((held.editable,held.revision,held.entries),(true,2L,List(wire.ValueEntry("k","2"))))
+        f.clock.now += 61
+      }
+      later <- values(h,management(wire.Command.PutValues(id,change("k" -> "3")),f.token))
+      _ <- IO(assertEquals(later.revision,3L))
+    yield ()
+  }}
+
   test("the script for the pages of an editable artifact is served from the viewer directory at one address under the artifact, to whoever reads the artifact, and is absent where viewers are disabled") { run { (f,_) =>
     val script = "export const load = () => fetch(new URL('./current', import.meta.url));\n"
     val directory = java.nio.file.Files.createDirectory(f.rootPath.resolveSibling("viewer-with-script"))

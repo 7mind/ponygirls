@@ -7,16 +7,28 @@
  */
 import { domFields } from './dom-fields.js';
 import { FormState } from './fields.js';
-import { EditSession } from './session.js';
+import { EditSession, SAVING } from './session.js';
 
-/** `controls`: `{ key, element }` of the document, in its order. Answers the session and the controls that take
- * no part. */
+// `root` may be a form of the page, and a form answers the name of one of its controls before a member of its own
+// (a control named `addEventListener`): what is called on it is taken from where no control can stand.
+/** `target.addEventListener(type, listener)`. */
+export function listen(target, type, listener) { EventTarget.prototype.addEventListener.call(target, type, listener); }
+/** `target.removeEventListener(type, listener)`. */
+export function unlisten(target, type, listener) { EventTarget.prototype.removeEventListener.call(target, type, listener); }
+/** The elements under `root` that match `selector`, in the order of the document. */
+export function elementsUnder(root, selector) { return [...Element.prototype.querySelectorAll.call(root, selector)]; }
+/** The nearest element that matches `selector` from `node` up, or null; null for what is no element. */
+export function nearest(node, selector) { return node instanceof Element ? Element.prototype.closest.call(node, selector) : null; }
+
+/** `controls`: `{ key, element }` of the document, in its order (`key`: null for a control that has none). Answers
+ * the session, the key of a control (`keyOf`), whether a key is that of buttons (`isAction`), and the controls that
+ * take no part (`unbound`). */
 export function bindForm({ root, controls, client, loaded, render }) {
   const dom = domFields(controls);
   const form = new FormState(dom.fields);
   const update = state => {
-    dom.setDisabled(!state.editable);
-    dom.markUnsaved(state.editable ? state.unsaved : []);
+    dom.setDisabled(!state.editable, state.phase === SAVING);
+    dom.markUnsaved(state.unsaved);
     dom.press(state.values);
     render(state);
   };
@@ -24,13 +36,14 @@ export function bindForm({ root, controls, client, loaded, render }) {
   const changed = event => {
     const key = dom.keyOf(event.target);
     if (key === undefined || dom.isAction(key)) return;
+    dom.chosen(event.target);
     form.touch(key);
     session.edited();
   };
-  root.addEventListener('input', changed);
-  root.addEventListener('change', changed);
-  root.addEventListener('click', event => {
-    const button = event.target instanceof Element ? event.target.closest('button') : null;
+  listen(root, 'input', changed);
+  listen(root, 'change', changed);
+  listen(root, 'click', event => {
+    const button = nearest(event.target, 'button');
     const key = button === null ? undefined : dom.keyOf(button);
     if (key === undefined || !dom.isAction(key)) return;
     // Inside a form of the page a button would submit it.
@@ -38,17 +51,14 @@ export function bindForm({ root, controls, client, loaded, render }) {
     session.act(key, button.value);
   });
   // A form of the page is never submitted to its address: Enter in a field saves instead.
-  root.addEventListener('submit', event => { event.preventDefault(); session.save(); });
-  const view = root.ownerDocument.defaultView;
-  view.addEventListener('keydown', event => {
+  listen(root, 'submit', event => { event.preventDefault(); session.save(); });
+  listen(window, 'keydown', event => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's' || !session.state.editable) return;
     event.preventDefault();
     session.save();
   });
-  view.addEventListener('beforeunload', event => {
-    const { editable, unsaved } = session.state;
-    if (editable && unsaved.length > 0) event.preventDefault();
-  });
+  // Also when nothing more can be saved (the artifact was closed meanwhile): what was entered is in this page only.
+  listen(window, 'beforeunload', event => { if (session.state.unsaved.length > 0) event.preventDefault(); });
   update(session.state);
-  return { session, unbound: dom.unbound };
+  return { session, keyOf: dom.keyOf, isAction: dom.isAction, unbound: dom.unbound };
 }

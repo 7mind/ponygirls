@@ -6,6 +6,7 @@
  */
 const API_VERSION = '1.0.0';
 const FETCH_DEADLINE_MS = 30000;
+const UNREAD_REQUEST = '00000000-0000-0000-0000-000000000000';
 
 /** A refusal by the server (`code` is its error code in lower case with hyphens: `not-editable`, `too-large`,
  * `quota-exceeded`, `rate-limited`, `password-required`, `grant-required`, `not-found`, …), or `unavailable` when no
@@ -26,11 +27,13 @@ function requestId() {
   const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
-function errorCode(name) { return name.replace(/(?<!^)(?=[A-Z])/g, '-').toLowerCase(); }
+/** `NotEditable` → `not-editable`. */
+function errorCode(name) { return name.replace(/[A-Z]/g, (letter, index) => (index > 0 ? '-' : '') + letter.toLowerCase()); }
 function isObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 
-/** The JSON text of one value; a value JSON cannot express (undefined, a function, a symbol, a BigInt, a cycle)
- * is the caller's error. */
+/** The JSON text of one value, as `JSON.stringify` writes it: a value it cannot write (undefined, a function, a
+ * symbol, a BigInt, a cycle) is the caller's error; inside a value its rules hold (a number that is not finite is
+ * null, as are undefined and functions in an array, which an object leaves out). */
 export function valueText(key, value) {
   let text;
   try { text = JSON.stringify(value); }
@@ -48,8 +51,9 @@ export function valueChange(values, remove) {
   return { set, remove: [...remove] };
 }
 
-/** `{ editable, revision, updatedAt, values }` of a ValuesInfo result; anything else is not an answer of the
- * service. A key becomes an own property whatever its name. */
+/** `{ editable, revision, updatedAt, values, json }` of a ValuesInfo result; anything else is not an answer of the
+ * service. `values` are the values as `JSON.parse` gives them, `json` their texts as they are stored (a number of
+ * more digits than a double holds is exact there only). A key becomes an own property whatever its name. */
 export function valuesOf(result) {
   const info = isObject(result) && isObject(result.ValuesInfo) ? result.ValuesInfo.values : null;
   if (!isObject(info) || typeof info.editable !== 'boolean' || typeof info.revision !== 'string' || !/^(?:0|[1-9][0-9]*)$/.test(info.revision) ||
@@ -58,7 +62,8 @@ export function valuesOf(result) {
     if (!isObject(entry) || typeof entry.key !== 'string' || typeof entry.json !== 'string') throw new ValuesError('unavailable', 0);
     try { return [entry.key, JSON.parse(entry.json)]; } catch { throw new ValuesError('unavailable', 0); }
   });
-  return { editable: info.editable, revision: Number(info.revision), updatedAt: info.updatedAt, values: Object.fromEntries(pairs) };
+  return { editable: info.editable, revision: Number(info.revision), updatedAt: info.updatedAt, values: Object.fromEntries(pairs),
+    json: Object.fromEntries(info.entries.map(entry => [entry.key, entry.json])) };
 }
 
 /**
@@ -69,19 +74,26 @@ export function valuesOf(result) {
 export function valuesClient(endpoint, request) {
   async function command(body) {
     const id = requestId();
+    // As the viewer's other requests: a controller and a timer, which every browser that runs the viewer has.
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), FETCH_DEADLINE_MS);
     let response, answer;
     try {
       response = await request(endpoint, {
         method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ requestId: id, apiVersion: API_VERSION, command: body }),
-        signal: AbortSignal.timeout(FETCH_DEADLINE_MS),
+        signal: deadline.signal,
       });
       answer = await response.json();
     } catch { throw new ValuesError('unavailable', response ? response.status : 0); }
-    const failure = isObject(answer) && isObject(answer.result) && isObject(answer.result.Error) ? answer.result.Error.failure : null;
+    finally { clearTimeout(timer); }
+    // An answer is this request's by its id; a request refused before its envelope was read is answered under the
+    // id of zeros.
+    if (!isObject(answer) || (answer.requestId !== id && answer.requestId !== UNREAD_REQUEST)) throw new ValuesError('unavailable', response.status);
+    const failure = isObject(answer.result) && isObject(answer.result.Error) ? answer.result.Error.failure : null;
     if (isObject(failure) && typeof failure.code === 'string') throw new ValuesError(errorCode(failure.code), response.status);
-    if (!response.ok || !isObject(answer) || answer.requestId !== id) throw new ValuesError('unavailable', response.status);
+    if (!response.ok || answer.requestId !== id) throw new ValuesError('unavailable', response.status);
     return valuesOf(answer.result);
   }
   return {

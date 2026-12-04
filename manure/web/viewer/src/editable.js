@@ -15,8 +15,9 @@
  *     await save({}, { remove: ['draft'] });
  *   </script>
  *
- * `save` fails with a `ValuesError` whose `code` says why (`not-editable`, `too-large`, `quota-exceeded`,
- * `rate-limited`, …).
+ * A value is stored as `JSON.stringify` writes it. `load` also answers `json`, the stored texts by key: a number
+ * of more digits than a JavaScript number holds is exact there only. `save` fails with a `ValuesError` whose `code`
+ * says why (`not-editable`, `too-large`, `quota-exceeded`, `rate-limited`, …).
  *
  * Without code of the page's own, a form:
  *
@@ -27,26 +28,33 @@
  *     <script type="module" src="__manure/editable.js"></script>
  *   </body>
  *
- * Under the element marked `data-manure-bind` every control with a `name` is bound to the key of that name: a text
- * input or textarea (a string), a select (its value; `multiple`: an array), radios of one name (the chosen value),
- * a checkbox (true or false; with a `value`, checkboxes of one name are an array of the checked values). A key is
- * written only after somebody changed its control: what the page declares is shown until then. A change is unsaved
- * until an element marked `data-manure-save` is clicked, Ctrl+S is pressed or a form is submitted; then every
- * unsaved key is written as one edit. A `<button name="decision" value="approve">` writes its own value at once,
- * with whatever is unsaved.
+ * Under the element marked `data-manure-bind` every control with a `name` that exists when this script runs is bound
+ * to the key of that name (without surrounding whitespace): a text input or textarea (a string), a select (its
+ * value; `multiple`: an array), radios of one name (the chosen value), a checkbox (true or false; with a `value`,
+ * checkboxes of one name are an array of the checked values). A key is written only after somebody changed its
+ * control: what the page's HTML declares is shown until then, and what a control shows beyond that when the script
+ * runs (typed while the page loaded, set by a script, restored by the browser) is such a change. A change is unsaved
+ * until an element marked `data-manure-save` is clicked, Ctrl+S is pressed or a form is submitted; then every unsaved
+ * key is written as one edit. A `<button name="decision" value="approve">` writes its own value at once, with
+ * whatever is unsaved. An element marked `data-manure-save` only saves: its own name is no key.
  *
- * The page can style and follow the form: the bound element carries `data-manure-state` (`saved`, `unsaved`,
- * `saving`, `failed`, `closed`; `unavailable` when the values could not be read) and `data-manure-revision`, an
- * unsaved control carries `data-unsaved`, a button whose value is stored has `aria-pressed="true"`, elements marked
- * `data-manure-status` receive the state in words, and a `manure:state` event with the state as its detail is
- * dispatched on the bound element after every change. While the artifact is closed the bound controls are disabled.
+ * The page can style and follow the form: the bound element carries `data-manure-state` (`loading` until the values
+ * are read, then `saved`, `unsaved`, `saving`, `failed` or `closed`; `unavailable` when the values could not be
+ * read) and `data-manure-revision`, an unsaved control carries `data-unsaved`, a button whose value is stored has
+ * `aria-pressed="true"`, elements marked `data-manure-status` receive the state in words, and a `manure:state`
+ * event is dispatched on the bound element after every change, with the state as its detail (`phase`: `ready`,
+ * `saving`, `failed` or `unavailable`). While the artifact is closed the bound controls are disabled; while a save is
+ * on its way the bound buttons are.
  *
- * Inputs of other types (number, date, file, …) and a second control of a name that is no group are not bound: they
- * carry `data-manure-unbound`, and a warning in the console names them. Their values are the page's to save with
- * `save`.
+ * Not bound: inputs of other types (number, date, file, …), a second control of a name that is no group, a radio
+ * or checkbox whose `value` an earlier one of its name has, a control whose name is no key (longer than 128
+ * characters, or with control characters), and controls that the page adds later. Those that exist when the script
+ * runs carry `data-manure-unbound`, and a warning in the console names them. Their values are the page's to save
+ * with `save`.
  */
 import { valuesClient, ValuesError } from './values.js';
-import { bindForm } from './form.js';
+import { bindForm, listen, unlisten, elementsUnder, nearest } from './form.js';
+import { controlKey } from './fields.js';
 import { describeState, WORDS_REFRESH_MS } from './status.js';
 import { SAVING, FAILED } from './session.js';
 
@@ -59,8 +67,12 @@ export { ValuesError };
 const NAMED_CONTROLS = 'input[name], textarea[name], select[name], button[name]';
 const SAVE = '[data-manure-save]';
 const STATUS = '[data-manure-status]';
+const LOADING = 'Loading the saved values…';
 const UNREAD = 'The saved values could not be read. Reload the page to try again.';
 const UNBOUND_ATTRIBUTE = 'data-manure-unbound';
+const STATE_EVENT = 'manure:state';
+/** `phase` of the state of a form whose values could not be read. */
+const UNAVAILABLE = 'unavailable';
 
 function stateName(state) {
   if (state.phase === SAVING) return 'saving';
@@ -68,54 +80,67 @@ function stateName(state) {
   if (!state.editable) return 'closed';
   return state.unsaved.length > 0 ? 'unsaved' : 'saved';
 }
+// The bound element may be a form, whose controls' names stand before its own members: its attributes are set and
+// its events sent by what no control can stand in for (`form.js` has the same for listeners and queries).
+function mark(root, name, value) {
+  if (value === null) Element.prototype.removeAttribute.call(root, name); else Element.prototype.setAttribute.call(root, name, value);
+}
+function words(root, text) {
+  for (const element of elementsUnder(root, STATUS)) if (element.textContent !== text) element.textContent = text;
+}
+function announce(root, state) { EventTarget.prototype.dispatchEvent.call(root, new CustomEvent(STATE_EVENT, { bubbles: true, detail: state })); }
 
 /**
  * Binds the named controls under `root` to the values of the artifact, as the header says. Answers the session of
  * the form: `save()`, `discard()`, `act(key, value)` and `state`. Rejects with a `ValuesError` when the values
- * cannot be read; nothing is bound then.
+ * cannot be read: nothing is bound then, and the element says `unavailable`.
  */
 export async function bind(root) {
-  const loaded = await client.load();
-  const controls = [...root.querySelectorAll(NAMED_CONTROLS)].filter(element => element.name !== '' && !element.matches(SAVE))
-    .map(element => ({ key: element.name, element }));
-  const words = state => {
-    const { text } = describeState(state, Date.now());
-    for (const element of root.querySelectorAll(STATUS)) if (element.textContent !== text) element.textContent = text;
-  };
+  mark(root, 'data-manure-state', 'loading');
+  words(root, LOADING);
+  // Until the values are read, a form of the page is not sent to its address either.
+  const hold = event => event.preventDefault();
+  listen(root, 'submit', hold);
+  let loaded;
+  try { loaded = await client.load(); }
+  catch (error) {
+    const code = error instanceof ValuesError ? error.code : UNAVAILABLE;
+    mark(root, 'data-manure-state', UNAVAILABLE);
+    mark(root, 'data-manure-error', code);
+    words(root, UNREAD);
+    announce(root, { phase: UNAVAILABLE, error: code, editable: false, revision: 0, updatedAt: null, values: {}, unsaved: [] });
+    throw error;
+  } finally { unlisten(root, 'submit', hold); }
+  const controls = elementsUnder(root, NAMED_CONTROLS).filter(element => !element.matches(SAVE))
+    .map(element => ({ key: controlKey(element.getAttribute('name')), element }));
   const render = state => {
-    root.dataset.manureState = stateName(state);
-    root.dataset.manureRevision = String(state.revision);
-    if (state.error === null) delete root.dataset.manureError; else root.dataset.manureError = state.error;
-    words(state);
-    for (const element of root.querySelectorAll(SAVE)) {
+    mark(root, 'data-manure-state', stateName(state));
+    mark(root, 'data-manure-revision', String(state.revision));
+    mark(root, 'data-manure-error', state.error);
+    words(root, describeState(state, Date.now()).text);
+    for (const element of elementsUnder(root, SAVE)) {
       if ('disabled' in element) element.disabled = !state.editable || state.phase === SAVING || state.unsaved.length === 0;
     }
-    root.dispatchEvent(new CustomEvent('manure:state', { bubbles: true, detail: state }));
+    announce(root, state);
   };
   const { session, unbound } = bindForm({ root, controls, client, loaded, render });
-  setInterval(() => words(session.state), WORDS_REFRESH_MS);
-  root.addEventListener('click', event => {
-    if (!(event.target instanceof Element) || event.target.closest(SAVE) === null) return;
+  setInterval(() => words(root, describeState(session.state, Date.now()).text), WORDS_REFRESH_MS);
+  listen(root, 'click', event => {
+    if (nearest(event.target, SAVE) === null) return;
     event.preventDefault();
     session.save();
   });
   // A named control that takes no part looks like one that does: it is marked, and the page's author is told.
   for (const element of unbound) element.setAttribute(UNBOUND_ATTRIBUTE, '');
   if (unbound.length > 0) {
-    const named = unbound.map(element => `<${element.tagName.toLowerCase()}${element.type ? ` type="${element.type}"` : ''} name="${element.name}">`);
+    const named = unbound.map(element => `<${element.tagName.toLowerCase()}${element.tagName === 'INPUT' ? ` type="${element.type}"` : ''} name="${element.getAttribute('name')}">`);
     console.warn(`Manure does not save ${named.join(', ')}: bound are text inputs, textareas, selects, radios, checkboxes and buttons, ` +
-      'and a name belongs to one control or to one group of radios, valued checkboxes or buttons. Use load() and save() for anything else.');
+      'a name belongs to one control or to one group of radios, valued checkboxes or buttons with different values, ' +
+      'and is at most 128 characters without control characters. Use load() and save() for anything else.');
   }
   return session;
 }
 
 const declared = document.querySelector('[data-manure-bind]');
-if (declared !== null) {
-  bind(declared).catch(error => {
-    declared.dataset.manureState = 'unavailable';
-    declared.dataset.manureError = error instanceof ValuesError ? error.code : 'unavailable';
-    for (const element of declared.querySelectorAll(STATUS)) element.textContent = UNREAD;
-    // Anything but a refusal or a missing answer is a defect of this script: it stays visible.
-    if (!(error instanceof ValuesError)) throw error;
-  });
-}
+// A refusal or a missing answer is told on the element; anything else is a defect of this script and stays visible.
+if (declared !== null) bind(declared).catch(error => { if (!(error instanceof ValuesError)) throw error; });

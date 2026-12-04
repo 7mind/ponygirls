@@ -17,12 +17,20 @@ from pathlib import Path
 from uuid import uuid4
 
 from manure import current_protocol as cp
-from manure.client import ManureClient, ManureError
+from manure.client import JsonText, ManureClient, ManureError
 from test_client_realserver import _LocalhostResolver, _make_server
 
 WORKTREE = str(Path(__file__).resolve().parents[2])
 PROJECT = str(Path(__file__).resolve().parents[1])
 BIG = 12345678901234567890
+# JSON numbers that Python's own parser cannot hold, which the server keeps as they were sent.
+HUGE = '9' * 5000
+BEYOND = '1e400'
+PRECISE = '0.1234567890123456789012345'
+
+
+def decoded(texts):
+    return {key: text.value() for key, text in texts.items()}
 
 
 def reader_command(content_url: str, command: cp.ContentCommand, *, origin: str | None) -> tuple[int, cp.Result]:
@@ -86,12 +94,14 @@ class TargetValuesTests(unittest.TestCase):
         self.assertEqual((status, [entry.key for entry in result.values.entries]), (200, ["board", "reviewer", "task-1"]))
 
         read = self.client.get_values(artifact)
-        self.assertEqual((read["revision"], read["values"]), (1, {"reviewer": "Ann", "task-1": True, "board": {"n": BIG, "t": "é𐐀"}}))
+        self.assertEqual((read["revision"], decoded(read["values"])), (1, {"reviewer": "Ann", "task-1": True, "board": {"n": BIG, "t": "é𐐀"}}))
+        # A value is the text that was sent, not a rewriting of it.
+        self.assertEqual(read["values"]["board"], JsonText('{"n":12345678901234567890,"t":"é𐐀"}'))
         # The agent answers in the same store; the later edit of a key holds and every edit is kept.
         written = self.client.set_values(artifact, {"reviewer": "Bea", "verdict": {"ok": True}}, remove=["task-1"])
-        self.assertEqual((written["revision"], written["values"]), (2, {"reviewer": "Bea", "verdict": {"ok": True}, "board": {"n": BIG, "t": "é𐐀"}}))
+        self.assertEqual((written["revision"], decoded(written["values"])), (2, {"reviewer": "Bea", "verdict": {"ok": True}, "board": {"n": BIG, "t": "é𐐀"}}))
         history = self.client.list_edits(artifact)
-        self.assertEqual([(edit["revision"], edit["author"], edit["set"], edit["remove"]) for edit in history["edits"]],
+        self.assertEqual([(edit["revision"], edit["author"], decoded(edit["set"]), edit["remove"]) for edit in history["edits"]],
                          [(2, "u-agent", {"reviewer": "Bea", "verdict": {"ok": True}}, ["task-1"]),
                           (1, None, {"reviewer": "Ann", "task-1": True, "board": {"n": BIG, "t": "é𐐀"}}, [])])
         self.assertIsNone(history["next_before"])
@@ -114,6 +124,34 @@ class TargetValuesTests(unittest.TestCase):
         with self.assertRaises(ManureError) as gone:
             self.client.get_values(artifact)
         self.assertEqual(gone.exception.code, "not-found")
+
+    def test_numbers_that_python_cannot_hold_are_stored_by_a_reader_and_read_by_every_client_as_they_were_sent(self):
+        uploaded = self.client.upload_path(self.form(), access="public", fresh=True, editable=True)
+        artifact, content = uploaded["artifact_id"], uploaded["content_url"]
+        origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(content))
+        texts = {"huge": HUGE, "beyond": BEYOND, "precise": PRECISE}
+        status, _ = reader_command(content, cp.ContentCommand_PutValues(cp.ValueChange(
+            [cp.ValueEntry(key, text) for key, text in texts.items()], [])), origin=origin)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.client.get_values(artifact)["values"], {key: JsonText(text) for key, text in texts.items()})
+        self.assertEqual(self.client.list_edits(artifact)["edits"][0]["set"], {key: JsonText(text) for key, text in texts.items()})
+        # Opening and closing answer the values too.
+        self.assertEqual(self.client.set_editable(artifact, False)["values"]["huge"], JsonText(HUGE))
+        human = self.cli("values", artifact)
+        self.assertEqual(human.returncode, 0, human.stderr)
+        self.assertIn(f"  beyond: {BEYOND}\n  huge: {HUGE}\n  precise: {PRECISE}\n", human.stdout)
+        machine = self.cli("values", artifact, "--json")
+        self.assertEqual(machine.returncode, 0, machine.stderr)
+        self.assertIn(f'"beyond": {BEYOND},\n    "huge": {HUGE},\n    "precise": {PRECISE}\n', machine.stdout)
+        self.assertNotIn("Infinity", machine.stdout)
+        # The CLI stores an operand as it is written, and refuses one in which a name occurs twice.
+        self.assertEqual(self.cli("editable", artifact, "on").returncode, 0)
+        self.assertEqual(self.cli("set-values", artifact, "again=" + PRECISE, "wide=" + HUGE).returncode, 0)
+        stored = self.client.get_values(artifact)["values"]
+        self.assertEqual((stored["again"], stored["wide"]), (JsonText(PRECISE), JsonText(HUGE)))
+        twice = self.cli("set-values", artifact, 'k={"x":1,"x":2}')
+        self.assertEqual((twice.returncode, twice.stdout), (2, ""))
+        self.assertNotIn("k", self.client.get_values(artifact)["values"])
 
     def test_an_upload_without_the_flag_is_closed_and_the_same_file_uploaded_with_it_is_another_artifact_that_is_open(self):
         plain = self.client.upload_path(self.form("plain.md"), access="internal", fresh=True)
@@ -138,7 +176,7 @@ class TargetValuesTests(unittest.TestCase):
         shown = self.cli("values", artifact)
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertIn(f"Artifact: {artifact}\nEditable: yes\nRevision: 2\n", shown.stdout)
-        self.assertIn('Values:\n  board: {"columns": ["todo"]}\n  note: "ship it"\n', shown.stdout)
+        self.assertIn('Values:\n  board: {"columns":["todo"]}\n  note: "ship it"\n', shown.stdout)
         edits = self.cli("edits", artifact, "--limit", "1")
         self.assertEqual(edits.returncode, 0, edits.stderr)
         self.assertRegex(edits.stdout, r"^Revision 2: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ by u-agent\n  removed count\n\nOlder edits: pass --before 2\n$")
@@ -184,7 +222,7 @@ class TargetValuesTests(unittest.TestCase):
         self.assertTrue(refused["result"]["isError"])
         self.assertEqual(text(refused)["code"], "not-editable")
         self.assertEqual(invalid["error"]["code"], -32602)
-        self.assertEqual(self.client.get_values(artifact)["values"], {"decision": "approve"})
+        self.assertEqual(decoded(self.client.get_values(artifact)["values"]), {"decision": "approve"})
 
 
 if __name__ == "__main__":
