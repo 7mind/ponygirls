@@ -4327,7 +4327,7 @@ reply** (17.6). No migration. On ClickHouse the port is not built: its adapter s
 | The raw read bound | `raw` refuses a revision above `Config.maxRawReadBytes`, `too-large` with both sizes, before a byte is read | PG: the revision's size from its columns or its snapshot's sizes. Memory: gained the bound in this slice |
 | The size of a window | a pin states the size of a window in which its store serves the file; a caller asks no larger one, and a store may refuse a larger one | PG: the policy's size for the revision's layout (`RawStream.Policy`), as `RawStream` computed it; a larger window is answered up to 2^31-1 bytes. Memory: the size its hook is given; a larger window is refused |
 | A window | exactly its bytes or the call fails; each is a call of its own that judges the session, the visibility and the pinned revision again; a window that is not within its file is `internal`; a pin of another store is a fault of the caller | PG: the cut is in the statement; a shorter result or a gap fails. Memory: the same refusals |
-| Failures | a `StorageFailure` of its class; a store may bound a unit's time; an inconsistency of what it holds is `internal` | PG: the statement timeout, as every read |
+| Failures | a `StorageFailure` of its class; a store may bound a unit's time; a window that meets an inconsistency of what the store holds of its file fails `internal`, and of `raw` the port says nothing for such a revision (17.11) | PG: the statement timeout, as every read; a window whose slices do not join or whose file ends before it fails `internal`; `raw` of an epoch revision whose segments do not join answers what its statement joins |
 
 **The pin** is the port's type, `RawStore.Pin`: the source, the revision, the file's description and the size of a
 window. Each store has its own class behind it (PostgreSQL's holds where the revision's content is stored, which
@@ -4375,9 +4375,10 @@ commit of their own that lists each line (`f0e254afc`; ruling 3, the owner's dec
 ### 17.5 The contract
 
 `RawStoreContract` (`RawStoreTest.scala`), with `RawStoreDummyTest` (in the fast suites) and `RawStorePostgresTest`:
-eleven cases on each leg, registered with the parts `Accounts` and `Raw` (`StorePart.Raw` is new;
+fourteen cases on each leg (eleven at the slice's first delivery, three more with the review, 17.11), registered with
+the parts `Accounts` and `Raw` (`StorePart.Raw` is new;
 `ContractStore.raws(windowBytes)` is the hook, which takes the size of a window because the cases need small ones on
-both legs). Eight are the port's: windows of every size and order against `raw`'s bytes (one file of lines in each of
+both legs). Eight of the first eleven are the port's: windows of every size and order against `raw`'s bytes (one file of lines in each of
 its revisions, several files, characters that a window cuts), with the manifest and the pin; a pinned file after an
 append and after a replacement; the session and the visibility judged at every call (a sign-out, a disabling of the
 reader and of the owner, a revoked sharing, a purge, while another session's and another source's reads go on); the
@@ -4474,8 +4475,9 @@ visibility before the re-check is reached. No case was invented for it, and the 
 
 - `RawStream.Policy` holds two sizes that are costs of PostgreSQL's store and one number that is the stream's
   (`maxStreams`). The stream reads the third alone; the type stays as it is because `RawStreamTest` constructs it.
-- A window that is not within its file is `internal` (a `500` on a route), and for a legacy revision whose `until`
-  lies beyond the file only after its statement ran: the check is on the statement's result. `RawStream` asks no such
+- A window that is not within its file is `internal` (a `500` on a route). For a legacy revision whose `until` lies
+  beyond the file and within 2^31-1 that is so only after its statement ran: the check is on the statement's result.
+  One that ends beyond 2^31-1 is refused before the statement, since the review (17.11). `RawStream` asks no such
   window.
 - At the port a manifest of a revision below 1 is `not-found` where `raw` is `invalid`; the route refuses such a path
   before the store is asked.
@@ -4509,7 +4511,7 @@ root) and each a commit; and one advisory of the first reviewer.
 | `legacy-offset-overflow` | a legacy window that began at 2^31-1 or beyond passed the check and failed in the cut's cast: a failure of the store where the port says `internal` | the check holds the window's end to 2^31-1, before the statement; the cut's SQL is untouched. Only the stream calls `window`, a client's range is clamped to the file before any window is asked, and a legacy file is below 1 GiB: no request can ask such a window, and before the slice the same call would have failed in the cast. Three such windows in the contract's case (`84f081c12`) |
 | `memory-raw-nested-unit` | the in-memory `raw` took the reentrant monitor alone: begun inside an open unit it answered from that unit's unfinished rows | a reading unit of the archive's account units, refused inside an open unit. A case on both legs (`2f2230b44`) |
 | `memory-bound-materialization` | the in-memory `raw` encodes a revision before the bound refuses it | no code, by ruling: one sentence in the implementation's comment (`7809efb58`) |
-| `same-unit-contract-coverage` | no case would have failed had a store judged the session in a unit of its own before the read's | a case whose judgement, once it has accepted the session, begins a unit that disables the source's owner. PostgreSQL commits it beside the read, which still answers from its state, and the reads after it are refused; the in-memory store refuses it as a unit inside a unit (`bb82042c9`) |
+| `same-unit-contract-coverage` | no case would have failed had a store judged the session in a unit of its own before the read's | a case whose judgement, once it has accepted the session, begins a unit that disables the source's owner. PostgreSQL commits it beside the read, which still answers from its state, and the reads after it are refused; the in-memory store refuses it as a unit inside a unit (`bb82042c9`). What the in-memory form leaves unheld: it shows that the judgement runs inside a unit of the store, not that the unit is the read's. An in-memory store that judged in one unit and read in the next would pass every case of that leg (the evidence's mutation 14, which PostgreSQL's leg fails); no deterministic in-memory form was found for it |
 | `pin-size-contract-coverage` | the contract's stream had the store's size of a window in its own policy | the stream's policy names other sizes; the chunks are asserted of the pin's (`0a7a2b710`) |
 
 The first reviewer's advisory on the sentences: the sentence of an inconsistent revision speaks of a window alone
