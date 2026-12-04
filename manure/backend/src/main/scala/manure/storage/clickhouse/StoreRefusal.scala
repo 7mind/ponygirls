@@ -1,0 +1,45 @@
+package manure.storage.clickhouse
+
+/** The store's own failure where this storage refuses by its own rules: where the ports say "refused by the store's
+  * own failure", and where PostgreSQL fails a statement by a key, a check or a relation that is not there, or its
+  * migration ledger refuses a history. It is never a `manure.DomainError`: where a port names a refusal by a domain
+  * code, that code is raised, as PostgreSQL's adapter raises it.
+  *
+  * It is thrown inside the `work` of a unit of the engine, before the unit wrote anything for the call that is
+  * refused: the unit commits nothing, and nothing of it exists. It has no class of `ponygirls.storage.StorageFailure`;
+  * a caller that goes by the classes takes it for an unknown outcome, which is less than is known and safe.
+  *
+  * The other failures of this store are the engine's and pass through the storage as they are: the four classes
+  * (`ponygirls.storage.StorageFailure`), the engine's own (`ponygirls.clickhouse.ClickHouseFailure`: a database
+  * without the engine's tables fails a unit `store-unavailable`) and those of its queue and its readers' admission.
+  *
+  * The message is the reason's code and holds nothing of a row.
+  */
+final case class StoreRefusal(reason: StoreRefusal.Reason) extends RuntimeException(reason.code):
+  def code: String = reason.code
+
+object StoreRefusal:
+  /** Every reason this storage refuses for, each with the sentence of the port it serves. */
+  enum Reason(val code: String):
+    /** The engine's tables are there and the layout of the store is not recorded: `migrate` has not laid the store
+      * out, or a call of it was refused or failed after it had made the tables. `RootBindingStore.initialize`: "One
+      * unit of work on a store whose schema `migrate` brought up to date"; `RootMigrationStore.exclusive`: "It
+      * fails so, too, on a store that has no schema." */
+    case NotLaidOut extends Reason("store-not-laid-out")
+    /** The store's layout row is not this build's ([[ManureKinds.LayoutVersion]]). `RootBindingStore.migrate`: "A
+      * store whose recorded history is not a prefix of this build's is refused by the store's own failure"; and no
+      * unit of this storage that reads the layout goes on over rows another layout wrote. */
+    case OtherLayout extends Reason("store-layout-unknown")
+    /** `RootMigrationUnit.begin`: "Refused by the store's own failure when the store has a receipt already, whatever
+      * its plan and state". */
+    case ReceiptExists extends Reason("receipt-exists")
+    /** `RootMigrationUnit.begin`: refused by the store's own failure "when the plan is larger than a receipt may
+      * be". */
+    case ReceiptTooLarge extends Reason("receipt-too-large")
+    /** `RootMigrationUnit.finish`: "in a store that never had a receipt the second is refused by the store's own
+      * failure instead". */
+    case ReceiptAbsent extends Reason("receipt-absent")
+    /** A store that is laid out has no number for itself, or its row holds none: `migrate` writes the number with
+      * the layout and nothing changes it. `RootMigrationView`: "the name and the number the store has for itself.
+      * They stay the same for as long as the store exists"; a store that cannot name itself fails as the store. */
+    case IdentityInvalid extends Reason("store-identity-invalid")
