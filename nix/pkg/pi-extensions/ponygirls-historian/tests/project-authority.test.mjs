@@ -84,6 +84,7 @@ function fixture(t) {
       isProjectTrusted: () => trusted,
       sessionManager: {
         getSessionId: () => 'same-root',
+        getLeafId: () => entries.at(-1)?.id ?? null,
         getEntries: () => entries,
       },
     };

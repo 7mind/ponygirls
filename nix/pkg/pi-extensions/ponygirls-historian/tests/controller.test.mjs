@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { writeFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync } from 'node:fs';
+import { writeFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -22,7 +22,7 @@ function fixture(t) {
   const defaults = { enabled: true, model, approvedModel: model, focus: DEFAULT_FOCUS };
   preferences.write(defaults);
   const entries = [];
-  const ctx = { cwd: dir, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getEntries: () => entries },
+  const ctx = { cwd: dir, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getLeafId: () => entries.at(-1)?.id ?? null, getEntries: () => entries },
     modelRegistry: { find: () => undefined }, ui: { notify() {} } };
   const events = { emit() {} };
   const pi = { events, appendEntry(customType, data) { entries.push({ type: 'custom', id: `entry-${entries.length}`, parentId: null, timestamp: new Date().toISOString(), customType, data }); } };
@@ -441,4 +441,32 @@ test('late history service attachment establishes a boundary instead of backfill
   });
   await controller.reconcile();
   assert.match(controller.status(), /pending events: 0/);
+});
+
+/** Inode, size and modification time of everything stored under a directory. */
+function stored(directory) {
+  return readdirSync(directory, { recursive: true }).sort().map(name => {
+    const stat = lstatSync(join(directory, name), { bigint: true });
+    return `${name} ${stat.ino} ${stat.size} ${stat.mtimeNs}`;
+  });
+}
+function countJournalCopies(ctx) {
+  const getEntries = ctx.sessionManager.getEntries; let copies = 0;
+  ctx.sessionManager.getEntries = () => { copies++; return getEntries(); };
+  return () => copies;
+}
+const userEntry = id => ({ type: 'message', id, parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic task', timestamp: 1 } });
+
+test('a Historian that was never switched on reconciles at rest without a journal copy, a file write or a database', async t => {
+  const { make, preferences, entries, defaults, dir, ctx } = fixture(t);
+  preferences.write({ ...defaults, enabled: false });
+  for (let n = 0; n < 40; n++) entries.push(userEntry(`before-${n}`));
+  const copies = countJournalCopies(ctx);
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  const before = { copies: copies(), files: stored(dir) };
+  for (let pass = 0; pass < 3; pass++) { await controller.reconcile(); controller.badge(); controller.statusSnapshot(); }
+  assert.deepEqual({ copies: copies(), files: stored(dir) }, before);
+  assert.equal(copies(), 1, 'the journal is copied once, at the first read of the settings');
+  assert.equal(existsSync(join(controller.directory, 'journal.sqlite')), false);
+  assert.equal(controller.badge(), null);
 });
