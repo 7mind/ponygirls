@@ -424,7 +424,8 @@ final case class UnitLimits(duration: FiniteDuration, rows: Int, bytes: Long, re
   private[clickhouse] def jsonObject: (String, String) = "input_format_json_max_object_size" -> (rowJson.toLong + UnitLimits.RowJsonRoom).toString
   def validate(): Unit = {
     require(rowJson >= 1024 && rowJson <= UnitLimits.MaxRowJson, "invalid row bound")
-    require(duration >= 1.second && duration.toMillis % 1000 == 0, "invalid unit duration")
+    // Whole seconds, by the duration itself: its milliseconds leave out what is below one.
+    require(duration >= 1.second && duration.toNanos % 1000000000L == 0, "invalid unit duration")
     // The unit's duration is the `not_stale` bound of the table the engine makes: no longer than the window covers.
     require(duration.toSeconds <= ControlTable.MaxStaleSeconds && ControlTable.covers(duration.toSeconds, ControlTable.DeduplicationWindow),
       s"a unit's duration is at most ${ControlTable.MaxStaleSeconds} s: the deduplication window covers no longer bound")

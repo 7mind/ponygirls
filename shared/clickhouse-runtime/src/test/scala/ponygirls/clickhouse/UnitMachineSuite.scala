@@ -962,6 +962,16 @@ final class UnitMachineSuite extends munit.FunSuite {
     List(closing, broken, taken, late, stale, expired, large, lease, restarted, unreachable, faulted).foreach(ended)
   }
 
+  // The duration was held to whole seconds through its milliseconds, which leave out what is below one: a unit of
+  // 1 000 500 microseconds was taken, and its table was made and verified with a bound of 1 s (entry 1 of the code
+  // list of slice X9-7's follow-up).
+  test("a unit's duration is a whole number of seconds: one with a part below a millisecond is refused as one with half a second is") {
+    List(1000500.micros, 1000000001.nanos, 60.seconds + 1.nano, 1500.millis, 999999999.nanos).foreach { duration =>
+      intercept[IllegalArgumentException](UnitLimits.production.copy(duration = duration).validate())
+    }
+    List(1.second, 1000000.micros, 60.seconds, 159.seconds).foreach(duration => UnitLimits.production.copy(duration = duration).validate())
+  }
+
   test("the production bounds: 60 s, one block below 1 048 449 rows and 256 MiB, a quarter of a second between repeats") {
     assertEquals(UnitLimits.production, UnitLimits(60.seconds, 1048448, 268402943L, 250.millis, 10000))
     assertEquals(ControlTable.StaleSeconds.seconds, UnitLimits.production.duration)
