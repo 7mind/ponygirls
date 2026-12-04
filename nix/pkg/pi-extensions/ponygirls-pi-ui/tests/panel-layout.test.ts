@@ -38,6 +38,27 @@ test("intrinsic measurement never clamps scrolling with a terminal-sized preview
   assert.equal(resized.lines.at(-1), "esc close");
 });
 
+// Pi's layout asks for a follow-up frame through its own callback, and Pi draws that frame from the output of
+// the frame before: a pane whose content depends on its height never drew for the new one after a resize.
+test("a panel is told when the layout gives its body another height, and not otherwise", () => {
+  let changes = 0;
+  class Counting extends PanelLayout { protected override viewportChanged(): void { changes++; } }
+  const panel = new Counting(() => ({ header: ["title"], body, footer: ["esc close"] }));
+  panel.render(48);
+  assert.equal(changes, 0, "a measurement allocates nothing");
+  renderLayoutFrame(panel, 48, 8, () => {});
+  assert.equal(changes, 1, "the first allocation");
+  renderLayoutFrame(panel, 48, 8, () => {});
+  renderLayoutFrame(panel, 60, 8, () => {});
+  assert.equal(changes, 1, "the same height again, and at another width");
+  renderLayoutFrame(panel, 48, 12, () => {});
+  assert.equal(changes, 2, "a taller body");
+  renderLayoutFrame(panel, 48, 6, () => {});
+  assert.equal(changes, 3, "a shorter one");
+  panel.render(48);
+  assert.equal(changes, 3);
+});
+
 test("a zero-height body is allocated rather than mistaken for regular mode", () => {
   const panel = new PanelLayout(() => ({ header: ["title"], body, footer: ["esc close"] }));
   renderLayoutFrame(panel, 48, 2, () => {});

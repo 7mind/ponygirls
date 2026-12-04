@@ -1,3 +1,7 @@
+// Test fixture: the store of the extension as it was before it held operator actions and recommended options
+// (ponygirls-decisions/src/store.ts at commit 147f7d8f1), kept verbatim below this header. Sessions started before
+// an upgrade keep running this code against the same database file; store.test.ts runs it beside the current store.
+// Do not edit it to follow the current store.
 import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, chmodSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";

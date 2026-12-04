@@ -6,21 +6,21 @@ import { sessionEnabled } from "@ponygirls/pi-settings";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { SqliteDecisionStore } from "../src/store.ts";
+import { SqliteInboxStore } from "../src/store.ts";
 
-const root = process.env.PI_DECISIONS_SDK_ROOT;
-assert.ok(root, "PI_DECISIONS_SDK_ROOT must point to pinned pi-monorepo; host tests may not silently skip");
+const root = process.env.PI_INBOX_SDK_ROOT;
+assert.ok(root, "PI_INBOX_SDK_ROOT must point to pinned pi-monorepo; host tests may not silently skip");
 const sdk = await import(pathToFileURL(join(root, "dist/index.js")));
 const { createAssistantMessageEventStream } = await import(pathToFileURL(join(root, "node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js")));
 const { Type } = await import(pathToFileURL(join(root, "node_modules/typebox/build/index.mjs")));
 const extensionPath = resolve(import.meta.dirname, "../index.ts");
-const ask = { type: "toolCall", id: "ask-1", name: "decisions", arguments: { action: "ask", question: "Which storage?", context: "Concurrent Pi sessions", options: ["SQLite", "JSONL"], recommendation: "SQLite, for atomic IDs" } };
+const ask = { type: "toolCall", id: "ask-1", name: "inbox", arguments: { action: "ask", question: "Which storage?", context: "Concurrent Pi sessions", options: ["SQLite", "JSONL"], recommendation: "SQLite, for atomic IDs" } };
 const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 
 const hold = { type: "toolCall", id: "hold-1", name: "hold", arguments: {} };
 
 // `hold` blocks until released; `inputDelayMs` models an asynchronous input handler of another extension.
-async function fixture(t, replies, { dir = mkdtempSync(join(tmpdir(), "decisions-host-")), sessionFile, inputDelayMs = 0, compaction } = {}) {
+async function fixture(t, replies, { dir = mkdtempSync(join(tmpdir(), "inbox-host-")), sessionFile, inputDelayMs = 0, compaction } = {}) {
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
   const settingsManager = sdk.SettingsManager.inMemory({ compaction: compaction === undefined ? { enabled: false } : compaction, retry: { enabled: false } });
@@ -43,7 +43,7 @@ async function fixture(t, replies, { dir = mkdtempSync(join(tmpdir(), "decisions
   let calls = 0;
   let release = null;
   const contexts = [];
-  runtime.registerProvider("decisions-fixture", { baseUrl: "http://fixture.invalid", apiKey: "fixture-only", api: "openai-completions",
+  runtime.registerProvider("inbox-fixture", { baseUrl: "http://fixture.invalid", apiKey: "fixture-only", api: "openai-completions",
     models: [{ id: "scripted", name: "Scripted", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
     streamSimple(model, context, options) {
       const stream = createAssistantMessageEventStream();
@@ -68,11 +68,11 @@ async function fixture(t, replies, { dir = mkdtempSync(join(tmpdir(), "decisions
     } });
   const manager = sessionFile === undefined ? sdk.SessionManager.create(dir, dir) : sdk.SessionManager.open(sessionFile, dir);
   const { session } = await sdk.createAgentSession({ cwd: dir, agentDir: dir, modelRuntime: runtime,
-    model: runtime.getModel("decisions-fixture", "scripted"), thinkingLevel: "off", settingsManager, resourceLoader: loader,
-    sessionManager: manager, tools: ["decisions", "hold"] });
+    model: runtime.getModel("inbox-fixture", "scripted"), thinkingLevel: "off", settingsManager, resourceLoader: loader,
+    sessionManager: manager, tools: ["inbox", "hold"] });
   const errors = [];
   await session.bindExtensions({ mode: "rpc", onError: (error) => errors.push(error) });
-  session.setActiveToolsByName(["decisions", "hold"]);
+  session.setActiveToolsByName(["inbox", "hold"]);
   t.after(async () => {
     for (const held of holds) held.resolve();
     await session.abort(); session.dispose();
@@ -83,10 +83,10 @@ async function fixture(t, replies, { dir = mkdtempSync(join(tmpdir(), "decisions
 }
 
 function answerExternally(dir, answer) {
-  const store = new SqliteDecisionStore(join(dir, "decisions", "questions.sqlite"));
+  const store = new SqliteInboxStore(join(dir, "decisions", "questions.sqlite"));
   try {
     const q = store.get(dir, "Q1");
-    store.resolve(dir, q.id, q.revision, "answered", answer);
+    store.resolve(dir, q.id, q.revision, { status: "answered", answer });
   } finally {
     store.close();
   }
@@ -116,19 +116,19 @@ async function eventually(check, message) {
 
 test("real Pi: index receipts survive unchanged prompts, abandoned branches, reload and compaction", { timeout: 15000 }, async (t) => {
   const f = await fixture(t, ["one", "two", "branch", "summary", "after"], { compaction: { enabled: false, keepRecentTokens: 50 } });
-  const store = new SqliteDecisionStore(join(f.dir, "decisions", "questions.sqlite"));
-  store.ask(f.dir, { question: "PRIVATE OTHER TITLE", context: "", options: [], recommendation: "", sessionId: "other", toolCallId: "other" });
+  const store = new SqliteInboxStore(join(f.dir, "decisions", "questions.sqlite"));
+  store.ask(f.dir, { question: "PRIVATE OTHER TITLE", context: "", options: [], recommended: [], recommendation: "", sessionId: "other", toolCallId: "other" });
   store.close();
-  const indexes = () => f.manager.getEntries().filter(e => e.type === "custom_message" && e.customType === "decisions-context");
+  const indexes = () => f.manager.getEntries().filter(e => e.type === "custom_message" && e.customType === "inbox-index");
   await f.session.prompt("First " + "padding text ".repeat(1500));
   assert.equal(indexes().length, 1);
-  assert.match(indexes()[0].content, /Unanswered in other sessions: Q1/);
+  assert.match(indexes()[0].content, /Unanswered questions in other sessions: Q1/);
   assert.doesNotMatch(indexes()[0].content, /PRIVATE OTHER TITLE|\[this session\]/);
   await f.session.prompt("Second " + "padding text ".repeat(1500));
   assert.equal(indexes().length, 1);
   const navigation = await f.session.navigateTree(indexes()[0].id, { summarize: false });
   assert.equal(navigation.cancelled, false);
-  assert.equal(f.manager.getBranch().some(e => e.customType === "decisions-context"), false);
+  assert.equal(f.manager.getBranch().some(e => e.customType === "inbox-index"), false);
   await f.session.reload();
   await f.session.prompt("Branched " + "padding text ".repeat(1500));
   assert.equal(indexes().length, 1, "an abandoned-branch receipt still belongs to the session");
@@ -142,14 +142,14 @@ test("real Pi: index receipts survive unchanged prompts, abandoned branches, rel
 
 test("real Pi: changed external answers produce revision-only bounded deltas", { timeout: 15000 }, async (t) => {
   const f = await fixture(t, ["initial", "changed", "unchanged"]);
-  const store = new SqliteDecisionStore(join(f.dir, "decisions", "questions.sqlite"));
-  const q = store.ask(f.dir, { question: "SECRET TITLE", context: "", options: [], recommendation: "", sessionId: "other", toolCallId: "q" });
+  const store = new SqliteInboxStore(join(f.dir, "decisions", "questions.sqlite"));
+  const q = store.ask(f.dir, { question: "SECRET TITLE", context: "", options: [], recommended: [], recommendation: "", sessionId: "other", toolCallId: "q" });
   await f.session.prompt("Initial inventory");
-  store.resolve(f.dir, q.id, 1, "answered", "SECRET ANSWER");
+  store.resolve(f.dir, q.id, 1, { status: "answered", answer: "SECRET ANSWER" });
   await f.session.prompt("Changed inventory");
   await f.session.prompt("Unchanged inventory");
   store.close();
-  const entries = f.manager.getEntries().filter(e => e.type === "custom_message" && e.customType === "decisions-context");
+  const entries = f.manager.getEntries().filter(e => e.type === "custom_message" && e.customType === "inbox-index");
   assert.equal(entries.length, 2);
   assert.match(entries[1].content, /Q1: unanswered → answered \(revision 2/);
   assert.doesNotMatch(entries.map(e => e.content).join("\n"), /SECRET/);
@@ -164,13 +164,13 @@ test("real Pi: async ask returns, answer wakes idle agent, receipt survives relo
   assert.equal(toolResult.message.details.id, "Q1");
   assert.equal(toolResult.message.details.status, "pending");
   assert.equal(toolResult.message.details.sessionId, f.manager.getSessionId());
-  const store = new SqliteDecisionStore(join(f.dir, "decisions", "questions.sqlite"));
+  const store = new SqliteInboxStore(join(f.dir, "decisions", "questions.sqlite"));
   try { assert.equal(store.get(f.dir, "Q1").sessionId, f.manager.getSessionId()); }
   finally { store.close(); }
-  await f.session.prompt("/decisions answer Q1 SQLite with transactions");
+  await f.session.prompt("/inbox answer Q1 SQLite with transactions");
   await eventually(() => f.calls() === 3, "answer must wake idle origin");
   await f.session.waitForIdle();
-  const receipts = () => f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "decisions-answer");
+  const receipts = () => f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "inbox-notice");
   assert.equal(receipts().length, 1);
   assert.match(f.contexts[2], /SQLite with transactions/);
   assert.match(readFileSync(f.manager.getSessionFile(), "utf8"), /SQLite with transactions/);
@@ -187,29 +187,29 @@ test("real Pi: async ask returns, answer wakes idle agent, receipt survives relo
 
 test("real Pi: agent records chat answers and dismissals through the declared schema", { timeout: 15000 }, async (t) => {
   const dismissQuestion = { ...ask, id: "ask-2", arguments: { action: "ask", question: "Superseded question?" } };
-  const resolveCall = (action, id, answer) => ({ type: "toolCall", id: `record-${id}`, name: "decisions",
+  const resolveCall = (action, id, answer) => ({ type: "toolCall", id: `record-${id}`, name: "inbox",
     arguments: { action, id, revision: 1, ...(answer === undefined ? {} : { answer }) } });
   const f = await fixture(t, [[ask, dismissQuestion], "Waiting for your decisions",
     [resolveCall("answer", "Q1", "Use SQLite with transactions"), resolveCall("dismiss", "Q2")], "Chat decisions recorded"]);
   await f.session.prompt("Ask two questions and continue independent work");
   await f.session.prompt("Use SQLite with transactions for Q1. Dismiss Q2; it is superseded.");
   await f.session.waitForIdle();
-  const results = f.manager.getEntries().filter((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "decisions").map((e) => e.message);
+  const results = f.manager.getEntries().filter((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "inbox").map((e) => e.message);
   assert.equal(results.length, 4);
   assert.ok(results.every((r) => !r.isError), JSON.stringify(results));
   assert.equal(results[2].details.status, "answered");
   assert.equal(results[3].details.status, "dismissed");
-  const store = new SqliteDecisionStore(join(f.dir, "decisions", "questions.sqlite"));
+  const store = new SqliteInboxStore(join(f.dir, "decisions", "questions.sqlite"));
   try {
     assert.equal(store.get(f.dir, "Q1").answer, "Use SQLite with transactions");
     assert.equal(store.get(f.dir, "Q2").status, "dismissed");
   } finally { store.close(); }
   const schema = JSON.stringify(JSON.parse(f.contexts[0]).messages.filter((m) => m.role === "system")
-    .flatMap((m) => m.toolsAdded ?? []).find((tool) => tool.name === "decisions"));
+    .flatMap((m) => m.toolsAdded ?? []).find((tool) => tool.name === "inbox"));
   assert.match(schema, /revision/);
   assert.match(schema, /dismiss/);
   assert.match(f.contexts[3], /Use SQLite with transactions/);
-  const receipts = f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "decisions-answer");
+  const receipts = f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "inbox-notice");
   assert.equal(receipts.length, 0, "persisted full tool results suppress redundant automatic notices");
   await new Promise((r) => setTimeout(r, 1200));
   assert.equal(f.calls(), 4, "recording must not cause repeated wake-ups");
@@ -221,11 +221,11 @@ test("real Pi: cancelling busy work retains the admitted answer without restarti
   await f.session.prompt("Ask the storage question");
   const running = f.session.prompt("Start unrelated slow work");
   await eventually(() => f.calls() === 3, "slow request must start");
-  await f.session.prompt("/decisions answer Q1 Keep the accepted answer across cancellation");
+  await f.session.prompt("/inbox answer Q1 Keep the accepted answer across cancellation");
   f.session.clearQueue();
   await f.session.abort();
   await running;
-  const receipts = f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "decisions-answer");
+  const receipts = f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "inbox-notice");
   assert.equal(receipts.length, 1, "an accepted answer must remain in context after clearQueue/abort");
   assert.equal(f.calls(), 3, "cancellation must clear wake intent, not start another model request");
   await f.session.prompt("Continue now");
@@ -243,7 +243,7 @@ for (const dequeue of ["none", "queued input", "nothing queued"]) {
     const running = f.session.prompt("Start final independent work");
     await eventually(() => f.calls() === 3, "final request must start");
     if (dequeue === "queued input") await f.session.prompt("Queued user text", { streamingBehavior: "followUp" });
-    await f.session.prompt("/decisions answer Q1 Answer during the final request");
+    await f.session.prompt("/inbox answer Q1 Answer during the final request");
     if (dequeue !== "none") {
       assert.deepEqual(f.session.clearQueue(), { steering: [], followUp: dequeue === "queued input" ? ["Queued user text"] : [] });
     }
@@ -265,10 +265,10 @@ test("real Pi: queued answer is revalidated when another session withdraws it be
   await f.session.prompt("Ask the storage question");
   const running = f.session.prompt("Start slow independent work");
   await eventually(() => f.calls() === 3, "slow request must start");
-  await f.session.prompt("/decisions answer Q1 OLD APPROVAL");
-  const store = new SqliteDecisionStore(join(f.dir, "decisions", "questions.sqlite"));
+  await f.session.prompt("/inbox answer Q1 OLD APPROVAL");
+  const store = new SqliteInboxStore(join(f.dir, "decisions", "questions.sqlite"));
   const q = store.get(f.dir, "Q1");
-  store.resolve(f.dir, q.id, q.revision, "pending", null);
+  store.resolve(f.dir, q.id, q.revision, { status: "pending" });
   store.close();
   f.release();
   await running;
@@ -280,18 +280,18 @@ test("real Pi: queued answer is revalidated when another session withdraws it be
 });
 
 test("real Pi: a pre-admitted notice does not repeat a later full get in provider context", { timeout: 15000 }, async (t) => {
-  const get = { type: "toolCall", id: "get-current", name: "decisions", arguments: { action: "get", id: "Q1" } };
+  const get = { type: "toolCall", id: "get-current", name: "inbox", arguments: { action: "get", id: "Q1" } };
   const f = await fixture(t, [[ask], "Independent work", { waitForRelease: true, content: [hold, get] }, "Read the current answer once"]);
   await f.session.prompt("Ask the storage question");
   const running = f.session.prompt("Start held work");
   await eventually(() => f.calls() === 3, "provider request must be held before get executes");
-  await f.session.prompt("/decisions answer Q1 PRE_ADMITTED_ANSWER");
+  await f.session.prompt("/inbox answer Q1 PRE_ADMITTED_ANSWER");
   f.release();
   await eventually(() => f.holds.length === 1, "held tool must start");
   f.holds[0].resolve();
   await running; await f.session.waitForIdle();
   assert.equal(f.calls(), 4);
-  const notices = f.manager.getEntries().filter(e => e.type === "custom_message" && e.customType === "decisions-answer");
+  const notices = f.manager.getEntries().filter(e => e.type === "custom_message" && e.customType === "inbox-notice");
   assert.equal(notices.length, 1, "SDK-owned admission cannot be retracted from the journal");
   const visible = JSON.parse(f.contexts[3]).messages.filter(m => JSON.stringify(m).includes("PRE_ADMITTED_ANSWER"));
   assert.equal(visible.length, 1, "only the full get result exposes the answer body");
@@ -302,10 +302,10 @@ test("real Pi: a pre-admitted notice does not repeat a later full get in provide
 test("real Pi: another connection answers while origin remains open; polling delivers full answer", { timeout: 15000 }, async (t) => {
   const f = await fixture(t, [[ask], "Independent work", "External answer received"]);
   await f.session.prompt("Ask the storage question");
-  const store = new SqliteDecisionStore(join(f.dir, "decisions", "questions.sqlite"));
+  const store = new SqliteInboxStore(join(f.dir, "decisions", "questions.sqlite"));
   const q = store.list(f.dir)[0];
   assert.ok(q);
-  store.resolve(f.dir, q.id, q.revision, "answered", "Use SQLite; retain all answers");
+  store.resolve(f.dir, q.id, q.revision, { status: "answered", answer: "Use SQLite; retain all answers" });
   store.close();
   await eventually(() => f.calls() === 3, "polling must observe answers from other sessions");
   await f.session.waitForIdle();
@@ -318,7 +318,7 @@ test("real Pi: an answer during tool execution reaches the next request right af
   await f.session.prompt("Ask the storage question");
   const running = f.session.prompt("Start held independent work");
   await eventually(() => f.holds.length === 1, "held tool must start");
-  await f.session.prompt("/decisions answer Q1 Answer during a tool call");
+  await f.session.prompt("/inbox answer Q1 Answer during a tool call");
   f.holds[0].resolve();
   await running;
   await f.session.waitForIdle();
@@ -340,7 +340,7 @@ test("real Pi: an answer admitted while a prompt is being prepared joins that pr
   await f.session.prompt("Ask the storage question");
   const prompt = f.session.prompt("New user request").then(() => "accepted", (error) => `rejected: ${error.message}`);
   await new Promise((r) => setTimeout(r, 50));
-  await f.session.prompt("/decisions answer Q1 Answer during preparation");
+  await f.session.prompt("/inbox answer Q1 Answer during preparation");
   // Hold the next request past the prompt's preparation, as a real provider would.
   await eventually(() => f.calls() === 3, "a model request must start");
   await new Promise((r) => setTimeout(r, 400));
@@ -356,7 +356,7 @@ test("real Pi: an answer admitted while a prompt is being prepared joins that pr
 });
 
 test("real Pi: resuming with an undelivered answer folds it into an immediate first prompt", { timeout: 15000 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "decisions-host-"));
+  const dir = mkdtempSync(join(tmpdir(), "inbox-host-"));
   const first = await fixture(t, [[ask], "Independent work"], { dir });
   await first.session.prompt("Ask the storage question");
   const sessionFile = first.manager.getSessionFile();
@@ -382,44 +382,44 @@ test("real Pi: resuming with an undelivered answer folds it into an immediate fi
 test("real Pi: OFF suppresses answer admission and automatic context, manual inbox works, ON reconciles", { timeout: 15000 }, async (t) => {
   const f = await fixture(t, [[ask], "Independent work", "Still working independently", "Re-enabled with the saved answer"]);
   await f.session.prompt("Ask the storage question");
-  assert.ok(declaredTools(f.contexts[0]).has("decisions"));
-  await f.session.prompt("/decisions off");
-  f.session.setActiveToolsByName(["decisions", "hold"]);
+  assert.ok(declaredTools(f.contexts[0]).has("inbox"));
+  await f.session.prompt("/inbox off");
+  f.session.setActiveToolsByName(["inbox", "hold"]);
   assert.equal(f.calls(), 2, "control command never makes inference");
-  assert.ok(!f.session.getActiveToolNames().includes("decisions"));
+  assert.ok(!f.session.getActiveToolNames().includes("inbox"));
   assert.equal(existsSync(join(f.dir, "decisions.json")), false, "session controls never write global defaults");
-  await f.session.prompt("/decisions answer Q1 Answer saved while OFF");
+  await f.session.prompt("/inbox answer Q1 Answer saved while OFF");
   await new Promise((r) => setTimeout(r, 1200));
   assert.equal(f.calls(), 2, "disabled polling must not wake the agent");
   await f.session.prompt("Continue independent work while decisions is disabled");
   assert.doesNotMatch(f.contexts[2], /Project decisions:|User answer:|Answer saved while OFF/);
-  assert.ok(!declaredTools(f.contexts[2]).has("decisions"), "explicit activation cannot expose a hidden tool to the provider");
-  await f.session.prompt("/decisions on");
+  assert.ok(!declaredTools(f.contexts[2]).has("inbox"), "explicit activation cannot expose a hidden tool to the provider");
+  await f.session.prompt("/inbox on");
   await eventually(() => f.calls() === 4, "ON must reconcile the outstanding answer");
   await f.session.waitForIdle();
-  assert.ok(f.session.getActiveToolNames().includes("decisions"));
+  assert.ok(f.session.getActiveToolNames().includes("inbox"));
   assert.match(f.contexts[3], /Answer saved while OFF/);
-  assert.ok(declaredTools(f.contexts[3]).has("decisions"));
+  assert.ok(declaredTools(f.contexts[3]).has("inbox"));
   await new Promise((r) => setTimeout(r, 1200));
   assert.equal(f.calls(), 4, "reconciled answer must not repeatedly wake the origin");
   assert.deepEqual(f.errors, []);
 });
 
 test("real Pi: global OFF is inert at startup; session settings survive reload/resume, branches and forks", { timeout: 15000 }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "decisions-host-"));
+  const dir = mkdtempSync(join(tmpdir(), "inbox-host-"));
   const defaults = '{"version":1,"enabled":false}\n';
   writeFileSync(join(dir, "decisions.json"), defaults);
   const f = await fixture(t, ["No automatic decisions"], { dir });
-  assert.ok(!f.session.getActiveToolNames().includes("decisions"));
+  assert.ok(!f.session.getActiveToolNames().includes("inbox"));
   assert.equal(existsSync(join(dir, "decisions", "questions.sqlite")), false, "OFF startup must not initialize question storage");
-  await f.session.prompt("/decisions status");
-  await f.session.prompt("/decisions on");
-  assert.ok(f.session.getActiveToolNames().includes("decisions"));
+  await f.session.prompt("/inbox status");
+  await f.session.prompt("/inbox on");
+  assert.ok(f.session.getActiveToolNames().includes("inbox"));
   assert.equal(readFileSync(join(dir, "decisions.json"), "utf8"), defaults);
-  await f.session.prompt("/decisions default on");
-  await f.session.prompt("/decisions off");
+  await f.session.prompt("/inbox default on");
+  await f.session.prompt("/inbox off");
   await f.session.reload();
-  assert.ok(!f.session.getActiveToolNames().includes("decisions"));
+  assert.ok(!f.session.getActiveToolNames().includes("inbox"));
   await f.session.prompt("Continue without decision automation");
   const resumed = sdk.SessionManager.open(f.manager.getSessionFile());
   assert.equal(sessionEnabled(resumed.getEntries(), resumed.getSessionId(), SESSION_SETTING_TYPE), false);
@@ -429,8 +429,8 @@ test("real Pi: global OFF is inert at startup; session settings survive reload/r
   const fork = sdk.SessionManager.forkFrom(f.manager.getSessionFile(), join(dir, "child"), dir);
   assert.notEqual(fork.getSessionId(), resumed.getSessionId());
   assert.equal(sessionEnabled(fork.getEntries(), fork.getSessionId(), SESSION_SETTING_TYPE), null);
-  await f.session.prompt("/decisions inherit");
-  assert.ok(f.session.getActiveToolNames().includes("decisions"));
+  await f.session.prompt("/inbox inherit");
+  assert.ok(f.session.getActiveToolNames().includes("inbox"));
   assert.equal(f.calls(), 1);
   assert.deepEqual(f.errors, []);
 });
@@ -440,10 +440,47 @@ test("real Pi: OFF filters a previously admitted notice but does not retract its
   await f.session.prompt("Ask the storage question");
   const running = f.session.prompt("Start held model request");
   await eventually(() => f.calls() === 3, "held request must start");
-  await f.session.prompt("/decisions answer Q1 Admitted before OFF");
-  await f.session.prompt("/decisions off");
+  await f.session.prompt("/inbox answer Q1 Admitted before OFF");
+  await f.session.prompt("/inbox off");
   f.release(); await running; await f.session.waitForIdle();
   assert.equal(f.calls(), 4, "the retained ingress owns the already-admitted wake");
   assert.doesNotMatch(f.contexts[3], /Project decisions:|Admitted before OFF/);
+  assert.deepEqual(f.errors, []);
+});
+
+// Specified by the user: an agent that needs the operator to do something posts an operator action into the inbox.
+test("real Pi: an operator action is requested through the declared schema; the user's report wakes the idle agent once", { timeout: 15000 }, async (t) => {
+  const request = { type: "toolCall", id: "request-1", name: "inbox", arguments: { action: "request", request: "Merge MR !12 into trunk",
+    instructions: "1. Open the merge request.\n2. Press Merge.", context: "The assistant may not merge; part 2 waits on it." } };
+  const f = await fixture(t, [[request], "Independent work", "Report received", "Checked the resumed inbox"]);
+  await f.session.prompt("Request the merge and continue independent work");
+  assert.equal(f.calls(), 2);
+  const result = f.manager.getEntries().filter((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "inbox").map((e) => e.message)[0];
+  assert.equal(result.isError, false, JSON.stringify(result));
+  assert.deepEqual([result.details.id, result.details.kind, result.details.status], ["OA1", "action", "pending"]);
+  const schema = JSON.stringify(JSON.parse(f.contexts[0]).messages.filter((m) => m.role === "system")
+    .flatMap((m) => m.toolsAdded ?? []).find((tool) => tool.name === "inbox"));
+  for (const word of ["request", "instructions", "recommended", "done", "note"]) assert.ok(schema.includes(`"${word}"`), `${word} is declared`);
+  await f.session.prompt("/inbox done OA1 Merged; the pipeline on trunk is green");
+  await eventually(() => f.calls() === 3, "the report must wake the idle agent");
+  await f.session.waitForIdle();
+  assert.match(f.contexts[2], /Operator action update/);
+  assert.match(f.contexts[2], /Merge MR !12 into trunk/);
+  assert.match(f.contexts[2], /The user reports this action as done\./);
+  assert.match(f.contexts[2], /Merged; the pipeline on trunk is green/);
+  assert.match(f.contexts[2], /Check the result where it can be observed before relying on it/);
+  const receipts = () => f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "inbox-notice");
+  assert.equal(receipts().length, 1);
+  assert.deepEqual([receipts()[0].details.id, receipts()[0].details.revision, receipts()[0].details.status], ["OA1", 2, "done"]);
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(f.calls(), 3, "a delivered report must not wake the agent again");
+  const store = new SqliteInboxStore(join(f.dir, "decisions", "questions.sqlite"));
+  try {
+    const action = store.get(f.dir, "OA1");
+    assert.deepEqual([action.status, action.note, action.revision], ["done", "Merged; the pipeline on trunk is green", 2]);
+  } finally { store.close(); }
+  await f.session.prompt("Check the resumed inbox");
+  assert.equal(receipts().length, 1);
+  assert.doesNotMatch(f.contexts[3], /Pending operator actions/);
   assert.deepEqual(f.errors, []);
 });
