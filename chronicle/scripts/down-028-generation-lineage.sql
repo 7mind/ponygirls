@@ -1,5 +1,7 @@
 -- Rollback of generation lineage, migration 028 (docs/drafts/20261121-0055-ingest-limits-spec.md §5.6.4). Run by an
 -- operator with the server stopped, before the release before it starts (and before down-027 when rolling back further).
+-- It refuses while the word lists of migration 036 exist (ch_search_words): their rows repeat the generation and the
+-- revision of the search rows that this script relabels. Run chronicle/scripts/down-036-search-words.sql first.
 -- A release before 028 refuses to start while a lineage generation (passage_format ContextAwareProblemsLineage) exists:
 -- its migration 011 re-creates the format check without that value. This script flattens them, one transaction per
 -- source that has one: a published lineage generation G gets the rows it holds of other generations relabeled to G
@@ -45,13 +47,18 @@ SET search_path = pg_catalog, public;
 SET statement_timeout = 0;
 SET lock_timeout = '5s';
 SELECT :'mode' IN ('preflight', 'dry-run', 'apply') AS d_known, :'mode' = 'preflight' AS d_preflight, :'mode' = 'apply' AS d_apply,
-  to_regclass('public.ch_lineage_segments') IS NOT NULL AS d_present, current_database() AS d_database \gset
+  to_regclass('public.ch_lineage_segments') IS NOT NULL AS d_present, current_database() AS d_database,
+  to_regclass('public.ch_search_words') IS NOT NULL AS d_word_lists \gset
 \if :d_known
 \else
 \echo DOWN028.result|refused-unknown-mode
 DO $$ BEGIN RAISE EXCEPTION 'down-028 refused: mode is preflight, dry-run or apply'; END $$;
 \endif
 \echo DOWN028.database|:d_database
+\if :d_word_lists
+\echo DOWN028.result|refused-word-lists
+DO $$ BEGIN RAISE EXCEPTION 'down-028 refused before any change: the word lists of migration 036 exist (ch_search_words); run chronicle/scripts/down-036-search-words.sql first'; END $$;
+\endif
 \if :d_present
 \else
 \echo DOWN028.result|absent

@@ -2,6 +2,7 @@ package chronicle
 
 import chronicle.api.*
 import io.circe.Json
+import java.nio.file.{Files,Path}
 import java.sql.{Connection,ResultSet,SQLException}
 import java.util.UUID
 import scala.concurrent.duration.*
@@ -188,6 +189,13 @@ final class WordRulePostgresTest extends munit.FunSuite {
     val highest=Sql.one(c,"SELECT max(position) FROM unnest(ch_passage_words(?::jsonb)) u,unnest(u.positions) position",bound)(_.getInt(1)).get
     assert(highest<highestPosition,highest)
     assertEquals(highest,7191)
+  }}
+  test("specified: the probe of this database is the script's") { database { c =>
+    // The constant that the operator's script compares its own probe with, before it makes any object.
+    val script=Files.readString(Path.of("scripts","build-036-search-words.sql"))
+    val constants="""(?m)^\\set probe_expected ([0-9a-f]{32})$""".r.findAllMatchIn(script).map(_.group(1)).toList
+    assertEquals(constants.size,1)
+    assertEquals(probe(c),constants.head)
   }}
   test("specified: a database of the production locale gives the same lists") {
     PostgresAdapter.required()

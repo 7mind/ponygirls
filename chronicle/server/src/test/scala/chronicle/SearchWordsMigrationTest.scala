@@ -1,0 +1,461 @@
+package chronicle
+
+import chronicle.api.*
+import java.nio.file.Path
+import java.sql.{Connection,DriverManager,SQLException}
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import scala.concurrent.duration.*
+import scala.util.Using
+
+/** The rebuild of the word lists on an existing archive and the upgrade path (word-search specification, section 6):
+  * the operator's script `scripts/build-036-search-words.sql`, the start's decision between building and refusing, and
+  * the way back `scripts/down-036-search-words.sql`. The scripts run as the operator runs them, through psql.
+  *
+  * Each case has a database of its own in the runner's cluster (OwnedDatabase). No earlier release can be run here, so
+  * the archive of one is made from this release's: its start, and then everything of migration 036 taken away by the
+  * statements of `earlier` (not by the down-script, which has a case of its own). Search rows of that release are
+  * written by its own statement, repeated here.
+  *
+  * The concurrent cases order their sessions by a lock: the script's batch waits at an advisory lock that the case
+  * holds (a trigger of the case on ch_search_words takes it for the script's session alone), or the script's
+  * statement waits for a table lock of the case; the case goes on once pg_locks shows the wait. */
+final class SearchWordsMigrationTest extends munit.FunSuite {
+  import OwnedDatabase.{connected,service}
+  import SearchWordsFixtures.*
+  override val munitTimeout=10.minutes
+  private val build=Path.of("scripts","build-036-search-words.sql")
+  private val down=Path.of("scripts","down-036-search-words.sql")
+  /** A run of a script takes seconds (its probe reads every scalar value); the bound only stops a hung child. */
+  private val childLimit=5.minutes
+  private val scriptSession="build-036-of-the-case"
+  private val gateKey=20261204L
+  private val batchRows=2000
+
+  private def exec(c: Connection,statements: String*): Unit = statements.foreach(sql => Using.resource(c.createStatement())(_.execute(sql)))
+  private def admin(config: Config,statements: String*): Unit = connected(config)(exec(_,statements*))
+  private def one(config: Config,sql: String,args: Sql.Param*): String = connected(config)(c => Sql.one(c,sql,args*)(_.getString(1)).get)
+  private def count(config: Config,sql: String,args: Sql.Param*): Int = connected(config)(c => Sql.one(c,sql,args*)(_.getInt(1)).get)
+
+  /** What migration 036 made, taken away again: the database as the release before it leaves it. */
+  private val earlierStatements=List("DROP TRIGGER ch_search_words_written ON ch_search_chunks","DROP TRIGGER ch_revision_words_written ON ch_revision_info","DROP TABLE ch_search_words",
+    "ALTER TABLE ch_revision_info DROP COLUMN words",
+    "DROP FUNCTION ch_write_search_words(),ch_write_revision_words(),ch_metadata_words(jsonb,jsonb),ch_passage_words(jsonb),ch_word_list(text),ch_words_cased(text),ch_words_plain(text)",
+    "DELETE FROM ch_schema_migrations WHERE version=36")
+  private def earlier(config: Config): Unit = admin(config,earlierStatements*)
+  /** A database of the case's own that this release started. */
+  private def started(run: (Config,Database) => Unit): Unit = OwnedDatabase.created("search_words")(config => service(config) { db => db.initialize(); run(config,db) })
+
+  private final case class Ran(exit: Int,lines: List[String],err: String) {
+    def value(key: String): String = lines.filter(_.startsWith(s"$key|")) match { case List(line) => line.drop(key.length+1); case other => fail(s"$key: $other\n${lines.mkString("\n")}\n$err") }
+    def last: String = lines.lastOption.getOrElse("")
+    def all: String = lines.mkString("\n")+"\n"+err
+  }
+  /** psql as the operator runs it: `before` are the arguments ahead of the file (`-c 'SET ROLE …'`). */
+  private def psql(config: Config,file: Path,before: List[String],variables: (String,String)*): Ran = {
+    val executable=Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString
+    val address=config.jdbcUrl.stripPrefix("jdbc:postgresql://").takeWhile(_!='/')
+    val connection=Map("PGHOST"->address.takeWhile(_!=':'),"PGPORT"->address.dropWhile(_!=':').drop(1),"PGUSER"->config.databaseUser,"PGPASSWORD"->Fixtures.databasePassword,
+      "PGDATABASE"->OwnedDatabase.name(config),"PGAPPNAME"->scriptSession)
+    val ran=CheckChild.run(List(executable,"-X","-q","-v","ON_ERROR_STOP=1")++before++variables.flatMap((key,value) => List("-v",s"$key=$value"))++List("-f",file.toString),sys.env,connection,childLimit)
+    Ran(ran.exit,ran.out.linesIterator.toList,ran.err)
+  }
+  private def script(config: Config,variables: (String,String)*): Ran = psql(config,build,Nil,variables*)
+  private def built(config: Config,variables: (String,String)*): Ran = { val ran=script(config,variables*); assertEquals((ran.exit,ran.last),(0,"BUILD036.result|built"),ran.all); ran }
+  private def downScript(config: Config,variables: (String,String)*): Ran = psql(config,down,Nil,variables*)
+
+  /** The id of a planted search row: they order as their numbers do. */
+  private def id(number: Int): UUID = UUID.fromString(f"00000000-0000-4000-8000-$number%012d")
+  /** A source with one revision and an unpublished generation for planted rows; the generation. */
+  private def generation(config: Config,db: Database): UUID = {
+    val receipt=new PostgresArchive(db,config).ingest("a",request(messages(1,"opening kubectl"),None,0))
+    val generation=UUID.randomUUID()
+    db.transaction(c => Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,passage_count,run_id) VALUES(?,?,?,?,'ContextAwareProblems',0,?)",generation,receipt.sessionId,receipt.revision,config.profile,UUID.randomUUID()))
+    generation
+  }
+  /** The chunks numbered [from, until) and their search rows, the search rows by the statement of the release before
+    * migration 036 (PassageStorage.writeSearchRows at 5ec217235, which this release still has). */
+  private val earlierSearchRows="INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=? AND ch.ordinal>=? AND ch.ordinal<? ON CONFLICT DO NOTHING"
+  private def plant(c: Connection,generation: UUID,from: Int,until: Int): Unit = {
+    Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
+      SELECT ('00000000-0000-4000-8000-'||lpad(i::text,12,'0'))::uuid,?,jsonb_build_object('text','planted finding'||i||' in ArchiveIndex.scala','summary','planted summary','tags',jsonb_build_array('planted')),
+        to_tsvector('english','planted'),('[1,'||(i%97)/100.0||','||(i%89)/100.0||']')::vector,i FROM generate_series(?,?) i""",generation,from,until-1)
+    Sql.exec(c,earlierSearchRows,generation,from,until); ()
+  }
+  private def planted(config: Config,generation: UUID,from: Int,until: Int): Unit = connected(config)(plant(_,generation,from,until))
+  /** Search rows, lists, lists that are their search row's with the list of its stored chunk, lists without a search row. */
+  private def lists(config: Config): (Int,Int,Int,Int) = connected(config)(c => Sql.one(c,"""SELECT (SELECT count(*) FROM ch_search_chunks),(SELECT count(*) FROM ch_search_words),
+    (SELECT count(*) FROM ch_search_chunks s JOIN ch_chunks ch ON ch.id=s.id JOIN ch_search_words w ON w.id=s.id
+      WHERE w.generation=s.generation AND w.session_id=s.session_id AND w.revision=s.revision AND w.profile=s.profile AND w.ordinal=ch.ordinal AND w.words=ch_passage_words(ch.value)),
+    (SELECT count(*) FROM ch_search_words w WHERE NOT EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=w.id))""")(r => (r.getInt(1),r.getInt(2),r.getInt(3),r.getInt(4))).get)
+  private def complete(config: Config,rows: Int): Unit = assertEquals(lists(config),(rows,rows,rows,0))
+  private def ledger(config: Config): Int = count(config,"SELECT count(*) FROM ch_schema_migrations WHERE version=36")
+  private def exists(config: Config,relation: String): Boolean = one(config,"SELECT (to_regclass(?) IS NOT NULL)::text",relation)=="true"
+  private def index(config: Config): String = one(config,"SELECT coalesce((SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index WHERE indexrelid=to_regclass('ch_search_words_fts')),'missing')")
+  private def headsWithoutLists(config: Config): Int = count(config,"SELECT count(*) FROM ch_sources s JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=s.revision WHERE i.words IS NULL")
+
+  /** The case's gate: an insert into ch_search_words by the script's session waits for the advisory lock while the case
+    * holds it, so a batch stands between its snapshot and the check of its foreign key. */
+  private def gate(config: Config): Unit = admin(config,
+    s"CREATE FUNCTION ch_test_gate() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN IF current_setting('application_name')='$scriptSession' THEN PERFORM pg_advisory_xact_lock_shared($gateKey); END IF; RETURN NEW; END $$$$",
+    "CREATE TRIGGER ch_test_gate BEFORE INSERT ON ch_search_words FOR EACH ROW EXECUTE FUNCTION ch_test_gate()")
+  /** Runs the script while the case holds the gate; `meanwhile` runs once the script's batch waits at it, then the gate
+    * opens and the script ends. */
+  private def held(config: Config,variables: (String,String)*)(meanwhile: => Unit): Ran = connected(config) { holder =>
+    Sql.exec(holder,"SELECT pg_advisory_lock(?)",gateKey)
+    val (_,task)=UploadHooks.started("build-036-of-the-case")(script(config,variables*))
+    try {
+      def waiting: Boolean = Sql.one(holder,"SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='advisory' AND NOT l.granted AND a.application_name=?",scriptSession)(_.getInt(1)).get>0
+      while(!waiting && !task.isDone) Thread.sleep(5)
+      assert(!task.isDone,"the script ended without a batch that waits at the gate")
+      meanwhile
+    } finally Sql.exec(holder,"SELECT pg_advisory_unlock(?)",gateKey)
+    task.get(childLimit.toSeconds,TimeUnit.SECONDS)
+  }
+
+  /** What the two ways of building must agree in: the lists with their columns, the metadata lists of every revision,
+    * the objects of migration 036 as the catalog prints them, and the ledger. */
+  private final case class Built(lists: List[String],metadata: List[String],objects: List[String],ledger: List[String])
+  private def state(config: Config): Built = connected(config) { c =>
+    def texts(sql: String): List[String] = Sql.rows(c,sql)(_.getString(1))
+    val functions="('ch_words_plain(text)'),('ch_words_cased(text)'),('ch_word_list(text)'),('ch_passage_words(jsonb)'),('ch_metadata_words(jsonb,jsonb)'),('ch_write_search_words()'),('ch_write_revision_words()')"
+    Built(texts("SELECT concat_ws('|',id,generation,session_id,revision,profile,ordinal,words::text) FROM ch_search_words ORDER BY id"),
+      texts("SELECT concat_ws('|',session_id,revision,coalesce(words::text,'no lists')) FROM ch_revision_info ORDER BY session_id,revision"),
+      texts(s"SELECT pg_get_functiondef(to_regprocedure(signature)) FROM (VALUES $functions) f(signature) ORDER BY signature")++
+      texts("""SELECT concat_ws(' ',c.relname,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,a.attstattarget) FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+        WHERE c.oid IN('ch_search_words'::regclass,'ch_revision_info'::regclass) AND a.attnum>0 AND NOT a.attisdropped ORDER BY c.relname,a.attname""")++
+      texts("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal AND tgname IN('ch_search_words_written','ch_revision_words_written') ORDER BY tgname")++
+      texts("SELECT concat_ws(' ',conname,pg_get_constraintdef(oid)) FROM pg_constraint WHERE conrelid='ch_search_words'::regclass ORDER BY conname")++
+      texts("SELECT concat_ws(' ',x.indexdef,i.indisvalid) FROM pg_indexes x JOIN pg_index i ON i.indexrelid=to_regclass(x.indexname) WHERE x.tablename='ch_search_words' ORDER BY x.indexname"),
+      texts("SELECT version::text FROM ch_schema_migrations ORDER BY version"))
+  }
+
+  test("specified: the script builds what a start builds") { started { (config,db) =>
+    // The archive: a lineage with held rows (a root and an incremental publication), a root of another owner, a head that is not published.
+    val archive=new PostgresArchive(db,config); val steady=worker(archive,config,false)
+    val first=archive.ingest("a",request(messages(130,"opening kubectl"),None,0))
+    val second=archive.ingest("b",request(messages(70,"opening terraform"),None,0))
+    drain(steady)
+    val root=archive.session("a",first.sessionId).view.generationId.get
+    archive.ingest("a",request(messages(200,"opening kubectl"),Some(archive.headSnapshot("a",first.sessionId).source),1))
+    drain(steady)
+    assertEquals(count(config,"SELECT count(*) FROM ch_generation_lineage l JOIN ch_sources s ON s.published=l.generation WHERE s.id=? AND l.parent=?",first.sessionId,root),1)
+    val unpublished=archive.ingest("c",request(messages(3,"opening gateway"),None,0))
+    assertEquals((archive.session("b",second.sessionId).view.generationId.nonEmpty,archive.session("c",unpublished.sessionId).view.generationId),(true,None))
+    complete(config,270)
+    val written=state(config)
+    // The archive as the release before migration 036 leaves it, started by this release below the bounds.
+    earlier(config)
+    assertEquals((exists(config,"ch_search_words"),ledger(config)),(false,0))
+    db.initialize()
+    val byStart=state(config)
+    complete(config,270)
+    assertEquals((index(config),ledger(config),headsWithoutLists(config)),("valid",1,0))
+    // The same archive given the script, and then started.
+    earlier(config)
+    val ran=built(config)
+    assertEquals(List("BUILD036.search_rows","BUILD036.lists","BUILD036.sources","BUILD036.batches","BUILD036.batches.repeated","BUILD036.heads.filled","BUILD036.lock_timeout").map(ran.value),List("270","0","3","1","0","3","5s"))
+    val byScript=state(config)
+    assertEquals(headsWithoutLists(config),0)
+    db.initialize()
+    assertEquals(byScript,byStart)
+    assertEquals(state(config),byStart)
+    // Both are the lists the triggers wrote with the rows; of the metadata lists only the heads' are built again.
+    assertEquals(byStart.lists,written.lists)
+    assertEquals(byStart.objects,written.objects)
+    assertEquals(byStart.ledger,written.ledger)
+    assertEquals(byStart.metadata.size,written.metadata.size)
+    assertEquals(byStart.metadata.zip(written.metadata).filter(_!=_),List(s"${first.sessionId}|1|no lists" -> written.metadata.find(_.startsWith(s"${first.sessionId}|1|")).get))
+    // A second run of the script finds everything and changes nothing.
+    val again=built(config)
+    assertEquals(List("BUILD036.lists","BUILD036.batches","BUILD036.heads.filled").map(again.value),List("270","0","0"))
+    assertEquals(state(config),byStart)
+  }}
+
+  test("specified: the script can be interrupted and run again, and beside inserts") { started { (config,db) =>
+    val rows=4500
+    val planting=generation(config,db)
+    earlier(config)
+    planted(config,planting,1,rows+1)
+    // A run confined to half the ids: the objects and those lists, no index, no ledger row.
+    val half=script(config,"until"->id(rows/2+1).toString)
+    assertEquals((half.exit,half.last,half.value("BUILD036.batches")),(0,"BUILD036.result|range-complete","2"),half.all)
+    assertEquals((count(config,"SELECT count(*) FROM ch_search_words"),index(config),ledger(config)),(rows/2,"missing",0))
+    // Search rows published in between, by the release that serves: the trigger lists them.
+    planted(config,planting,rows+1,rows+101)
+    assertEquals(count(config,"SELECT count(*) FROM ch_search_words"),rows/2+100)
+    // The script again, and search rows published while its first batch runs.
+    gate(config)
+    val whole=held(config) {
+      planted(config,planting,rows+101,rows+201)
+      assertEquals(count(config,"SELECT count(*) FROM ch_search_words"),rows/2+200)
+    }
+    assertEquals((whole.exit,whole.last,whole.value("BUILD036.batches"),whole.value("BUILD036.batches.repeated")),(0,"BUILD036.result|built","2","0"),whole.all)
+    complete(config,rows+200)
+    assertEquals((index(config),ledger(config)),("valid",1))
+    // A range of its own beside the rest: `from` and `until` are both exclusive.
+    admin(config,"DELETE FROM ch_search_words")
+    val middle=script(config,"from"->id(10).toString,"until"->id(21).toString)
+    assertEquals((middle.exit,middle.last),(0,"BUILD036.result|range-complete"),middle.all)
+    assertEquals(connected(config)(c => Sql.rows(c,"SELECT id FROM ch_search_words ORDER BY id")(_.getObject(1,classOf[UUID]))),(11 to 20).map(id).toList)
+  }}
+
+  test("specified: a retirement while a batch runs does not stop the script") { started { (config,db) =>
+    val rows=4500
+    val planting=generation(config,db)
+    earlier(config)
+    planted(config,planting,1,rows+1)
+    // The objects, by a run confined to no id; then the gate.
+    assertEquals(script(config,"until"->id(1).toString).last,"BUILD036.result|range-complete")
+    assertEquals(count(config,"SELECT count(*) FROM ch_search_words"),0)
+    gate(config)
+    val retired=id(1234)
+    val ran=held(config) {
+      // The serving release retires a search row that the waiting batch has selected (the statement of
+      // PassageStorage.retireRangeStep at 5ec217235), and commits.
+      assertEquals(connected(config)(c => Sql.exec(c,"DELETE FROM ch_search_chunks WHERE id IN(SELECT id FROM ch_chunks WHERE generation=? AND ordinal>=? AND ordinal<?)",planting,1234,1235)),1)
+    }
+    // The first batch failed foreign_key_violation and was run again; the batches after it followed.
+    assertEquals((ran.exit,ran.last,ran.value("BUILD036.batches"),ran.value("BUILD036.batches.repeated")),(0,"BUILD036.result|built","3","1"),ran.all)
+    assert(ran.err.contains("a batch failed foreign_key_violation"),ran.err)
+    complete(config,rows-1)
+    assertEquals((count(config,"SELECT count(*) FROM ch_search_words WHERE id=?",retired),index(config),ledger(config)),(0,"valid",1))
+  }}
+
+  test("specified: a batch that fails foreign_key_violation five times in a row stops the script") { started { (config,db) =>
+    val planting=generation(config,db)
+    earlier(config)
+    planted(config,planting,1,batchRows+11)
+    assertEquals(script(config,"until"->id(batchRows+1).toString).value("BUILD036.batches"),"1")
+    // Every insert of the script's session fails as the foreign key's check does.
+    admin(config,s"CREATE FUNCTION ch_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN IF current_setting('application_name')='$scriptSession' THEN RAISE EXCEPTION 'refused by the case' USING ERRCODE='foreign_key_violation'; END IF; RETURN NEW; END $$$$",
+      "CREATE TRIGGER ch_test_refuse BEFORE INSERT ON ch_search_words FOR EACH ROW EXECUTE FUNCTION ch_test_refuse()")
+    val ran=script(config)
+    assertEquals(ran.exit,3,ran.all)
+    assertEquals(("a batch failed foreign_key_violation".r.findAllIn(ran.err).size,ran.err.contains("refused by the case")),(4,true),ran.err)
+    assert(!ran.lines.exists(_.startsWith("BUILD036.result|")),ran.all)
+    assertEquals((count(config,"SELECT count(*) FROM ch_search_words"),index(config),ledger(config)),(batchRows,"missing",0))
+  }}
+
+  test("specified: a chunk outside the domain stops the script with its id") { started { (config,db) =>
+    val rows=4500
+    val planting=generation(config,db)
+    earlier(config)
+    planted(config,planting,1,rows+1)
+    // In the third batch: a chunk without anything, and one without tags, which is inside the domain.
+    val outside=id(4400)
+    admin(config,s"UPDATE ch_chunks SET value='{}' WHERE id='$outside'",s"UPDATE ch_chunks SET value=value-'tags' WHERE id='${id(4300)}'")
+    val ran=script(config)
+    assertEquals(ran.exit,3,ran.all)
+    val named="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}".r.findAllIn(ran.all).toSet
+    assertEquals(named,Set(outside.toString))
+    assert(ran.err.contains("23502") && ran.err.contains(s"outside the domain: $outside"),ran.err)
+    assert(!ran.lines.exists(_.startsWith("BUILD036.result|")),ran.all)
+    // The two batches before it are committed; no index, no ledger row.
+    assertEquals((count(config,"SELECT count(*) FROM ch_search_words"),index(config),ledger(config)),(2*batchRows,"missing",0))
+    // Once the row is as the functions need it, the script goes on from there.
+    admin(config,s"UPDATE ch_chunks SET value=jsonb_build_object('text','repaired','summary','','tags','[]'::jsonb) WHERE id='$outside'")
+    assertEquals(built(config).value("BUILD036.batches"),"1")
+    complete(config,rows)
+  }}
+
+  test("specified: the script refuses another role than the tables' owner") {
+    val owner="search_words_owner_"+UUID.randomUUID().toString.replace("-","")
+    val cluster=Fixtures.config()
+    PostgresAdapter.required()
+    admin(cluster,s"CREATE ROLE $owner NOLOGIN")
+    try started { (config,db) =>
+      val planting=generation(config,db)
+      earlier(config)
+      planted(config,planting,1,31)
+      // The service's tables and its schema are the second role's.
+      admin(config,s"""DO $$$$ DECLARE name text; BEGIN FOR name IN SELECT c.relname FROM pg_class c WHERE c.relnamespace='public'::regnamespace AND c.relkind='r' LOOP
+        EXECUTE format('ALTER TABLE public.%I OWNER TO $owner',name); END LOOP; END $$$$""",s"ALTER SCHEMA public OWNER TO $owner")
+      val refused=script(config)
+      assertEquals((refused.exit,refused.last),(3,"BUILD036.result|refused-another-role"),refused.all)
+      assertEquals(List("BUILD036.role","BUILD036.owner.ch_search_chunks","BUILD036.owner.ch_revision_info","BUILD036.as_owner").map(refused.value),
+        List(config.databaseUser,owner,owner,s"psql -X -q -v ON_ERROR_STOP=1 -c 'SET ROLE $owner' -f chronicle/scripts/build-036-search-words.sql"))
+      // Before any object.
+      assertEquals(count(config,"SELECT count(*) FROM pg_class WHERE relname IN('ch_search_words','ch_search_words_fts')")+
+        count(config,"SELECT count(*) FROM pg_proc WHERE proname IN('ch_words_plain','ch_words_cased','ch_word_list','ch_passage_words','ch_metadata_words','ch_write_search_words','ch_write_revision_words')")+
+        count(config,"SELECT count(*) FROM pg_attribute WHERE attrelid='ch_revision_info'::regclass AND attname='words'")+ledger(config),0)
+      // psql -c 'SET ROLE <owner>' -f <script> runs the whole file as that role: everything it made is the owner's.
+      val ran=psql(config,build,List("-c",s"SET ROLE $owner"))
+      assertEquals((ran.exit,ran.last,ran.value("BUILD036.role")),(0,"BUILD036.result|built",owner),ran.all)
+      complete(config,30)
+      assertEquals(connected(config)(c => Sql.rows(c,"""SELECT pg_get_userbyid(relowner)::text FROM pg_class WHERE relname IN('ch_search_words','ch_search_words_fts','ch_search_words_pkey')
+        UNION ALL SELECT pg_get_userbyid(proowner)::text FROM pg_proc WHERE proname IN('ch_words_plain','ch_words_cased','ch_word_list','ch_passage_words','ch_metadata_words','ch_write_search_words','ch_write_revision_words')""")(_.getString(1))),
+        List.fill(10)(owner))
+      // The owner's own statement, as the service's role runs it: the trigger writes the list.
+      connected(config) { c => exec(c,s"SET ROLE $owner"); plant(c,planting,31,41) }
+      complete(config,40)
+      // The down-script checks the role as well.
+      val downRefused=downScript(config)
+      assertEquals((downRefused.exit,downRefused.last),(3,"DOWN036.result|refused-another-role"),downRefused.all)
+      assertEquals(psql(config,down,List("-c",s"SET ROLE $owner")).last,"DOWN036.result|preflight-complete")
+      assertEquals(exists(config,"ch_search_words"),true)
+    } finally admin(cluster,s"DROP ROLE $owner")
+  }
+
+  test("specified: a lock that is not granted in time leaves nothing") { started { (config,db) =>
+    earlier(config)
+    connected(config) { reader =>
+      // An open transaction that has read the table, as a reader of the serving release holds it.
+      reader.setAutoCommit(false)
+      Sql.one(reader,"SELECT count(*) FROM ch_revision_info")(_.getInt(1))
+      val ran=script(config,"lock_timeout"->"200ms")
+      assertEquals(ran.exit,3,ran.all)
+      assert(ran.err.contains("canceling statement due to lock timeout"),ran.err)
+      assertEquals(ran.value("BUILD036.lock_timeout"),"200ms")
+      assert(!ran.lines.exists(_.startsWith("BUILD036.result|")),ran.all)
+      // The statement that waited changed nothing, and nothing after it ran.
+      assertEquals(count(config,"SELECT count(*) FROM pg_attribute WHERE attrelid='ch_revision_info'::regclass AND attname='words'")+
+        count(config,"SELECT count(*) FROM pg_trigger WHERE tgname='ch_revision_words_written'")+count(config,"SELECT count(*) FROM pg_proc WHERE proname='ch_write_revision_words'")+ledger(config),0)
+      assertEquals(index(config),"missing")
+      reader.rollback()
+    }
+    // The transaction ended: the script again builds, under its own lock timeout.
+    assertEquals(built(config).value("BUILD036.lock_timeout"),"5s")
+    assertEquals((count(config,"SELECT count(*) FROM pg_attribute WHERE attrelid='ch_revision_info'::regclass AND attname='words'"),index(config),ledger(config)),(1,"valid",1))
+  }}
+
+  test("specified: a large archive refuses the start until the lists are built") { started { (config,db) =>
+    assertEquals((Database.startupWordRows,Database.startupWordHeads),(10000,50000))
+    val planting=generation(config,db)
+    earlier(config)
+    planted(config,planting,1,4)
+    def start(rows: Int,heads: Int): Unit = new PostgresLifecycle(db,config,Database.startupCandidateIndexBytes,rows,heads).start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
+    def refused(rows: Int,heads: Int,detail: String): Unit = {
+      val error=intercept[DomainError](start(rows,heads))
+      assertEquals((error.code,error.detail),("migration-required",detail))
+      // The start left nothing.
+      assertEquals((exists(config,"ch_search_words"),ledger(config)),(false,0))
+    }
+    // Three search rows, one source.
+    refused(2,1,"""ch_search_chunks has more than 2 rows and the word lists of this release are not built; before starting this release run chronicle/scripts/build-036-search-words.sql (docs/operations.md, "Word lists")""")
+    refused(3,0,"""ch_sources has more than 0 rows and the word lists of this release are not built; before starting this release run chronicle/scripts/build-036-search-words.sql (docs/operations.md, "Word lists")""")
+    built(config)
+    start(2,0)
+    complete(config,3)
+    // At its bounds a start builds by itself.
+    earlier(config)
+    start(3,1)
+    complete(config,3)
+    assertEquals((index(config),ledger(config),headsWithoutLists(config)),("valid",1,0))
+  }}
+
+  test("specified: an invalid word index refuses the start") { started { (config,db) =>
+    val planting=generation(config,db)
+    planted(config,planting,1,11)
+    /** The operator's psql session: autocommit, as CREATE INDEX CONCURRENTLY requires. */
+    def operator(statements: String*): Unit = Using.resource(DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Fixtures.databasePassword))(exec(_,statements*))
+    def refused(detail: String): Unit = { val error=intercept[DomainError](db.initialize()); assertEquals((error.code,error.detail),("migration-required",detail)) }
+    val invalid="""index ch_search_words_fts is invalid (an interrupted concurrent build); before starting this release, in psql as the table's owner (the serving release may keep running): DROP INDEX CONCURRENTLY ch_search_words_fts; then run chronicle/scripts/build-036-search-words.sql (docs/operations.md, "Word lists") again"""
+    val missing="""index ch_search_words_fts is missing although the word lists are recorded as built; before starting this release run chronicle/scripts/build-036-search-words.sql (docs/operations.md, "Word lists")"""
+    // An interrupted build: it waits for an open writer of the table until its lock timeout ends it.
+    operator("DROP INDEX CONCURRENTLY ch_search_words_fts")
+    refused(missing)
+    connected(config) { writer =>
+      writer.setAutoCommit(false)
+      Sql.exec(writer,"UPDATE ch_search_words SET ordinal=ordinal")
+      intercept[SQLException](operator("SET lock_timeout='100ms'","CREATE INDEX CONCURRENTLY ch_search_words_fts ON ch_search_words USING gin(words)"))
+      writer.rollback()
+    }
+    assertEquals(index(config),"invalid")
+    refused(invalid)
+    // The script's own build passes over the index that is there; its final check fails and names the remedy.
+    val failed=script(config)
+    assertEquals((failed.exit,failed.last,failed.value("BUILD036.check.valid_index")),(3,"BUILD036.result|check-failed","0"),failed.all)
+    // Without the ledger row as well: a start does not build over an invalid index.
+    admin(config,"DELETE FROM ch_schema_migrations WHERE version=36")
+    refused(invalid)
+    assertEquals((index(config),ledger(config)),("invalid",0))
+    operator("DROP INDEX CONCURRENTLY ch_search_words_fts")
+    built(config)
+    db.initialize()
+    assertEquals((index(config),ledger(config)),("valid",1))
+    complete(config,10)
+  }}
+
+  test("specified: the previous release's statements keep the lists complete") { started { (config,db) =>
+    val archive=new PostgresArchive(db,config)
+    val planting=generation(config,db)
+    // PassageStorage.writeSearchRows at 5ec217235, two statements of one publication.
+    planted(config,planting,1,501)
+    planted(config,planting,501,601)
+    complete(config,600)
+    // PassageStorage.retireRangeStep at 5ec217235.
+    assertEquals(connected(config)(c => Sql.exec(c,"DELETE FROM ch_search_chunks WHERE id IN(SELECT id FROM ch_chunks WHERE generation=? AND ordinal>=? AND ordinal<?)",planting,101,301)),200)
+    complete(config,400)
+    // ArchiveProjection.info at 5ec217235: the row of a revision, its columns named.
+    val base=request(messages(2,"opening kubectl"),None,0)
+    val revision=base.copy(metadata=base.metadata.copy(title="Fix gateway_deploy.py",gitBranch=Some("agent/ArchiveIndex")))
+    val stored=archive.ingest("b",revision)
+    val (metadata,source)=connected(config)(c => Sql.one(c,"SELECT metadata::text,source::text FROM ch_revision_info WHERE session_id=? AND revision=1",stored.sessionId)(r => (r.getString(1),r.getString(2))).get)
+    connected(config) { c =>
+      Sql.exec(c,"DELETE FROM ch_revision_info WHERE session_id=? AND revision=1",stored.sessionId)
+      Sql.exec(c,"INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,last_timestamp,last_timestamp_order,message_count,lexical_version) VALUES(?,?,?::jsonb,?::jsonb,?,?,NULL,NULL,?,1)",
+        stored.sessionId,1,metadata,source,"Quiescent",false,2)
+    }
+    assertEquals(one(config,"SELECT (words=ch_metadata_words(metadata,source) AND cardinality(words)=?)::text FROM ch_revision_info WHERE session_id=? AND revision=1",
+      ArchiveProjection.metadataValues(revision.metadata,revision.source).size,stored.sessionId),"true")
+    assertEquals(headsWithoutLists(config),0)
+  }}
+
+  test("specified: the down-script leaves the schema as it was before migration 036") { started { (config,db) =>
+    val archive=new PostgresArchive(db,config)
+    archive.ingest("a",request(messages(130,"opening kubectl"),None,0))
+    drain(worker(archive,config,false))
+    complete(config,130)
+    /** The schema public as the catalog prints it, and the ledger. */
+    def schema(): Map[String,Set[String]] = connected(config) { c =>
+      def texts(sql: String): Set[String] = Sql.rows(c,sql)(_.getString(1)).toSet
+      Map("columns" -> texts("""SELECT concat_ws(' ',c.relname,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull) FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+          WHERE c.relnamespace='public'::regnamespace AND c.relkind IN('r','v') AND a.attnum>0 AND NOT a.attisdropped"""),
+        "indexes" -> texts("SELECT indexdef FROM pg_indexes WHERE schemaname='public'"),
+        "triggers" -> texts("SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE NOT t.tgisinternal AND c.relnamespace='public'::regnamespace"),
+        "constraints" -> texts("SELECT concat_ws(' ',conrelid::regclass,conname,pg_get_constraintdef(oid)) FROM pg_constraint WHERE connamespace='public'::regnamespace"),
+        "functions" -> texts("SELECT p.oid::regprocedure::text FROM pg_proc p WHERE p.pronamespace='public'::regnamespace AND NOT EXISTS(SELECT 1 FROM pg_depend d WHERE d.objid=p.oid AND d.deptype='e')"),
+        "ledger" -> texts("SELECT version::text FROM ch_schema_migrations"))
+    }
+    val before=schema()
+    // What migration 036 and the build of its lists made, by name.
+    val made=Map(
+      "columns" -> Set("ch_search_words id uuid t","ch_search_words generation uuid t","ch_search_words session_id uuid t","ch_search_words revision integer t","ch_search_words profile text t",
+        "ch_search_words ordinal integer t","ch_search_words words tsvector t","ch_revision_info words tsvector[] f"),
+      "indexes" -> Set("CREATE UNIQUE INDEX ch_search_words_pkey ON public.ch_search_words USING btree (id)","CREATE INDEX ch_search_words_fts ON public.ch_search_words USING gin (words)"),
+      "triggers" -> Set("CREATE TRIGGER ch_search_words_written AFTER INSERT ON public.ch_search_chunks REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION ch_write_search_words()",
+        "CREATE TRIGGER ch_revision_words_written BEFORE INSERT ON public.ch_revision_info FOR EACH ROW EXECUTE FUNCTION ch_write_revision_words()"),
+      "constraints" -> Set("ch_search_words ch_search_words_pkey PRIMARY KEY (id)","ch_search_words ch_search_words_id_fkey FOREIGN KEY (id) REFERENCES ch_search_chunks(id) ON DELETE CASCADE",
+        "ch_search_words ch_search_words_generation_not_null NOT NULL generation","ch_search_words ch_search_words_id_not_null NOT NULL id","ch_search_words ch_search_words_ordinal_not_null NOT NULL ordinal",
+        "ch_search_words ch_search_words_profile_not_null NOT NULL profile","ch_search_words ch_search_words_revision_not_null NOT NULL revision","ch_search_words ch_search_words_session_id_not_null NOT NULL session_id",
+        "ch_search_words ch_search_words_words_not_null NOT NULL words"),
+      "functions" -> Set("ch_words_plain(text)","ch_words_cased(text)","ch_word_list(text)","ch_passage_words(jsonb)","ch_metadata_words(jsonb,jsonb)","ch_write_search_words()","ch_write_revision_words()"),
+      "ledger" -> Set("36"))
+    made.foreach((kind,names) => assertEquals(names.diff(before(kind)),Set.empty[String],kind))
+    val without=before.map((kind,names) => kind -> names.diff(made(kind)))
+    val database=OwnedDatabase.name(config)
+    // The preflight and the dry-run change nothing; an apply without the preflight's plan is refused.
+    val plan=downScript(config)
+    assertEquals((plan.exit,plan.last),(0,"DOWN036.result|preflight-complete"),plan.all)
+    assertEquals(List("table","column","index","triggers","functions","ledger","lists","metadata_lists").map(key => plan.value(s"DOWN036.$key")),List("t","t","1","2","7","1","130","1"))
+    val dry=downScript(config,"mode"->"dry-run")
+    assertEquals((dry.exit,dry.last,dry.value("DOWN036.plan")),(0,"DOWN036.result|dry-run-complete",plan.value("DOWN036.plan")),dry.all)
+    val unconfirmed=downScript(config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->"stale")
+    assertEquals((unconfirmed.exit,unconfirmed.last),(3,"DOWN036.result|refused-unconfirmed"),unconfirmed.all)
+    assertEquals(downScript(config,"mode"->"sideways").exit,3)
+    assertEquals(schema(),before)
+    complete(config,130)
+    val applied=downScript(config,"mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->plan.value("DOWN036.plan"))
+    assertEquals((applied.exit,applied.last),(0,"DOWN036.result|applied"),applied.all)
+    assertEquals(schema(),without)
+    assertEquals(downScript(config).last,"DOWN036.result|absent")
+    // The release before migration 036 serves on it: its statement writes search rows, and nothing lists them.
+    planted(config,generation(config,db),1,6)
+    assertEquals(count(config,"SELECT count(*) FROM ch_search_chunks"),135)
+    // This release builds everything again at its next start.
+    db.initialize()
+    assertEquals(schema(),before)
+    complete(config,135)
+  }}
+}
