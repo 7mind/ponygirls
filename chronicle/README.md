@@ -896,12 +896,17 @@ group; the suites of a group run one after the other on its server, the groups s
 One group runs while no other does, after the others have ended: that of `ClaimOrderLargeClickHouseTest`
 (`chronicleClickHouseSerialSuites` in `build.sbt`), whose case "T11 (25 Nov restart), flag off" makes 700 claims
 that must all be made within the 300 s of the leases they give. The servers of the groups that have ended stay,
-idle, beside it (0.2 processor and 285 MiB each). Measured on the 46 suites at a host of 128 processors: 25 to 28
-minutes in 6 groups (1,529 s at a 1-minute load of 17 to 55 and 1,653 s at 22 to 222: the five groups side by side
-751 to 870 s, then that suite alone 763 to 772 s), against 54 minutes serially (3,259 s at a load of 34 to 62). Every
-run of the fixture lasts as long as the lane, so the fixture's bound of an hour on a command bounds the lane, as it
-did the serial one. Every server is removed when the lane ends, whatever ends it: the suites, a server or sbt that
-does not start, SIGTERM or SIGINT to the script, the fixture's bound (the script's head says how).
+idle, beside it: by the lane's own samples the six servers together use 2.2 to 2.4 processors and 2.7 to 3.3 GiB
+then, of which that suite's server takes about 1.4 processors and 0.5 to 1.1 GiB (what it takes in the serial lane),
+so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that nothing uses: 0.2 processor and
+285 MiB). Measured on the 46 suites at a host of 128 processors: 25 to 28 minutes in 6 groups (1,529 s at a
+1-minute load of 17 to 55 and 1,653 s at 22 to 222: the five groups side by side 751 to 870 s, then that suite alone
+763 to 772 s), against 48 minutes serially (2,890 s at a load of 21 to 354). Every run of the fixture lasts as long
+as the lane, so the fixture's bound of an hour on a command bounds the lane, as it did the serial one. Every server
+is removed when the lane ends, whatever ends it: the suites, a server or sbt that does not start, a signal to the
+script (SIGTERM, SIGINT, SIGHUP, SIGQUIT), the fixture's bound. No run of the fixture is signalled while it creates
+its server, so a lane that is told to end while servers start ends when each start has succeeded or failed (the
+script's head says how, and what it cannot guarantee).
 
 The contract suites take a third backend, `ClickHouseAdapter`, beside `MemoryAdapter` and `PostgresAdapter`. A contract case names the
 parts of the archive it needs beside a store's start, users and epochs (`StorePart`: content, jobs, publications,
