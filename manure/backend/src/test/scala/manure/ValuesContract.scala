@@ -274,6 +274,20 @@ abstract class ValuesContract(leg: StoreLeg) extends FunSuite:
     unopened <- uploaded(f)
     (empty,afterEmpty) <- f.artifacts.edits(f.identity,unopened.id,None,10)
     _ <- IO(assertEquals((empty,afterEmpty),(Vector.empty,None)))
+    // A page also ends at its bytes: of three edits of 384 KiB, with a small one after each of the first two, the
+    // newest two and what lies between them and the oldest are one page; the oldest is the next.
+    large <- open(f)
+    blob = "\"" + "x"*(f.config.limits.maxValueBytes-2) + "\""
+    _ <- (1 to 3).toVector.traverse_ { n =>
+      f.artifacts.putContentValues(large.id,None,None,set((0 until 6).map(k => s"k$k" -> blob)*)) *>
+        f.artifacts.putContentValues(large.id,None,None,ValueChange(Vector(ValueEntry("k0","0")),Vector.empty)).whenA(n < 3)
+    }
+    (heavy,afterHeavy) <- f.artifacts.edits(f.identity,large.id,None,50)
+    (rest,afterRest) <- f.artifacts.edits(f.identity,large.id,afterHeavy,50)
+    _ <- IO {
+      assertEquals((heavy.map(_.revision),afterHeavy),(Vector(5L,4L,3L,2L),Some(2L)))
+      assertEquals((rest.map(_.revision),afterRest),(Vector(1L),None))
+    }
   yield () }}
 
   test("an edit takes effect whole or not at all, and the store refuses a revision an artifact already has") { run { f => for

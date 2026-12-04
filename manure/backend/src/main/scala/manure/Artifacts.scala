@@ -511,12 +511,15 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     }
   }
   /** A page of the artifact's edits for a manager, the newest first, and the revision below which the next page
-    * continues when older edits are left. */
+    * continues when older edits are left. A page holds at most `limit` edits and at most [[EditRules.PageBytes]] of
+    * changes ([[EditRules.page]]), so it may hold fewer than `limit` while older edits are left. */
   def edits(identity: Identity,id: String,before: Option[Long],limit: Int): IO[(Vector[Edit],Option[Long])] = reading {
     read { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       Require(limit > 0 && limit <= limits.maxListLimit && before.forall(_ > 0), "bad-envelope")
-      val page = tx.edits(live(tx,id).id,before,limit)
-      (page,page.lastOption.map(_.revision).filter(last => page.size == limit && last > 1))
+      val found = tx.edits(live(tx,id).id,before,limit)
+      val page = EditRules.page(found)
+      // Revisions are 1, 2, …: older edits are left exactly while the last one of the page is not the first.
+      (page,page.lastOption.map(_.revision).filter(last => last > 1 && (page.size < found.size || found.size == limit)))
     }
   }

@@ -60,6 +60,19 @@ final class EditRulesSuite extends FunSuite:
     assertEquals(refused(EditRules.applied(current.take(2),set("c" -> "3"),limits.copy(maxValuesBytes=5))),"too-large")
     assertEquals(EditRules.size(ValueEntry("é","\"𐀀\"")),2L+6L)
   }
+  test("a page of the history holds the leading edits that stay within its bytes, and its first edit whatever its size") {
+    def edit(revision: Long,bytes: Int): Edit = Edit("a"*32,revision,0.0,None,ValueChange(Vector(ValueEntry("k","\"" + "x"*(bytes-3) + "\"")),Vector.empty))
+    val quarter = (EditRules.PageBytes/4).toInt
+    assertEquals(EditRules.size(edit(1,quarter).change),quarter.toLong)
+    assertEquals(EditRules.size(ValueChange(Vector(ValueEntry("é","1")),Vector("𐀀","k"))),3L+4L+1L)
+    val five = (5 to 1 by -1).map(revision => edit(revision,quarter)).toVector
+    assertEquals(EditRules.page(five).map(_.revision),Vector(5L,4L,3L,2L))
+    assertEquals(EditRules.page(five.take(4)).map(_.revision),Vector(5L,4L,3L,2L))
+    // One byte more in the first edit, and the fourth no longer fits.
+    assertEquals(EditRules.page(edit(9,quarter+1) +: five).map(_.revision),Vector(9L,5L,4L))
+    assertEquals(EditRules.page(Vector(edit(2,2*EditRules.PageBytes.toInt),edit(1,10))).map(_.revision),Vector(2L))
+    assertEquals(EditRules.page(Vector.empty),Vector.empty)
+  }
   test("the stored form of a change returns the change, text of keys and values included") {
     val change = ValueChange(Vector(ValueEntry("ключ \"馬\"","{\"n\":12345678901234567890,\"s\":\"é\\ud801\\udc00\"}"),ValueEntry("b"," 1.0 ")),Vector("a","𐀀"))
     assertEquals(EditRules.decode(EditRules.encode(change)),change)

@@ -36,6 +36,26 @@
 > authorization boundary, payload inspection or deployment is implied. Existing
 > artifacts retain empty tags and absent provenance through migration.
 
+> **2026-12-04 editable artifacts amendment (Q410):**
+> [`docs/editable-artifacts.md`](docs/editable-artifacts.md) is normative for the **values** of an artifact and their
+> history. An artifact may be opened for editing (`SetEditable`: its owner while it is an upload, every registered
+> user once it is ready); while it is open, whoever may read its content may write its values, through the content
+> command `PutValues` (exact content `Origin`, 60 writes a minute per artifact and client, the key in the table of
+> §5.8's throttles) or, for registered users, the management command of the same name. A write is an edit of keys
+> set and keys removed together; every edit is kept under the next revision; of two edits of a key the later holds;
+> at a bound of the history further edits are refused and none is dropped. Values are JSON text of at most 64 KiB
+> each, 256 keys and 1 MiB per artifact; a history is at most 20,000 edits and 16 MiB. They live in three PostgreSQL
+> tables of migration 6 that cascade with the artifact, never in its row, manifest, files, catalogue or search, and
+> an edit is no upload activity. New commands `GetValues`, `PutValues`, `SetEditable`, `ListEdits`, content commands
+> `GetValues`, `PutValues`, results `ValuesInfo`, `EditHistory`, and error `not-editable` (409) are additions to the
+> sole current API: no existing type gained a field. The viewer turns the named controls and task lists of a
+> Markdown document of such an artifact into a form saved by an explicit Save action, and serves a script for an
+> artifact's own pages at `<content root>/__manure/editable.js` (viewer assets; reserved namespace of §5.3). CLI
+> `values`, `edits`, `set-values`, `editable` and `upload --editable`, and MCP `get_values`, `set_values`,
+> `set_editable` (twelve tools) extend §9 and §10. This supersedes "uploaded Markdown is never interactive" of
+> §7.3.1 for such artifacts only and no authorization rule: path mode's shared-origin limitation (§0.1) applies to
+> values as to everything else. This is not a deployment authorization.
+
 > **2026-11-15 persistent browser-account amendment:**
 > [`docs/account-auth.md`](docs/account-auth.md) is normative for browser
 > password login, durable independent no-expiry sessions and the separately
@@ -1318,7 +1338,7 @@ release. M1 MUST NOT survive past the skeleton stage.
 | F8b | exact schemas: summary/`files`/`upload-status`/PUT-ack examples validate; Range 206/416; `hash-mismatch` on bad publish; uploading byte reads 409; PATCH/rotate permission matrix (§7.2) | S | protocol unittest |
 | F9 | CLI env precedence: direct+file → exit 2 `ambiguous-credentials` no-network; exact-byte token files | C | unittest |
 | F9b | bounds: oversized JSON body 413; concurrent inits overcommit → quota-respecting subset only; session caps 429 `session-limit`; per-client sign-in window 429 with `Retry-After` (§5.8); idle sessions swept; activity definition | S | unittest |
-| F10 | MCP: initialize negotiation (supported + offered-downgrade), `tools/list` (9 tools+schemas), `tools/call` round-trip, JSON-RPC error shapes, stdout-purity, official-SDK-client lifecycle against the real service (1.32.1 verified; fail without SDK/node, never skip) | C | unittest + SDK (official `@modelcontextprotocol/sdk` + Node; `MANURE_MCP_SDK_PATH` required) |
+| F10 | MCP: initialize negotiation (supported + offered-downgrade), `tools/list` (12 tools+schemas), `tools/call` round-trip, JSON-RPC error shapes, stdout-purity, official-SDK-client lifecycle against the real service (1.32.1 verified; fail without SDK/node, never skip) | C | unittest + SDK (official `@modelcontextprotocol/sdk` + Node; `MANURE_MCP_SDK_PATH` required) |
 | F10b | token-free external `fetch` (password→manifest→ranged files→verify incl. empty dirs); credential isolation: no bearer/session to content hosts, jar exact-host, cross-origin redirect drops credentials (canary asserts) | C | unittest |
 | F9c | CLI resume: proc1 dies mid-upload → `upload --resume`/auto-resume completes; changed source → `source-changed`; cache holds no secrets/passwords; resumed external prints null+note | C | two-process unittest |
 | B1 | dashboard login sets `__Host-`/`-dev` session, NO `Domain` attr; CSRF without `Origin` rejected; login REQUIRES exact Origin | U | browser + HTTP |
