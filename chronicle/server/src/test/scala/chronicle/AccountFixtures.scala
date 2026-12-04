@@ -22,6 +22,9 @@ object AccountFixtures {
     * `presented`: the session the request presents, which an imperative account's sign-in replaces. */
   def signIn(auth: Auth,login: String,password: String = password,presented: Option[String] = None): String =
     Fixtures.admitted(attempt => Auth.established(auth.legacyLogin(attempt,LoginRequest(login,password),presented)))._2
+  /** A sign-in as the account route makes it while the imperative accounts are off (Auth.accountLogin): the user it
+    * answers and the secret of the session, or the sign-in's refusal raised. */
+  def routeSignIn(auth: Auth,login: String,password: String = password): (ponygirls.auth.AccountUser,String) = Fixtures.admitted(attempt => auth.accountLogin(attempt,login,password))
   /** A browser session of `login`, resolved: its secret and its identity. */
   def session(auth: Auth,login: String): (String,Identity) = { val secret=signIn(auth,login); (secret,auth.browser(secret)) }
   /** A file that holds `text`, readable by its owner alone, as a token file and a key file must be. */
@@ -60,6 +63,15 @@ object AccountFixtures {
       plane.api.handle(Some(access.settings),access.declared,auth.imperative(access),
         AccountRequest(method,path,body,actor.map(AccountJson.actor).toVector,session.flatMap(auth.accountSession),session,client))
     }.unsafeRunSync()
+    /** The reply to a sign-in by the dispatcher's `POST /login`, as the account route makes it while the imperative
+      * accounts are on (Auth.dispatchedLogin): a configured login is handed back to the configured sign-in, any other
+      * is the imperative core's. `presented`: the session the request presents. */
+    def signInReply(login: String,password: String,presented: Option[String] = None): AccountReply = AccountPlane.resource(auth.accounts,auth.declared,auth.clock).use { plane =>
+      plane.limiter.signIn(client)(attempt => auth.dispatchedLogin(plane.api,attempt,access,
+        AccountRequest("POST","/login",Some(Json.obj("login"->Json.fromString(login),"password"->Json.fromString(password))),Vector.empty,None,presented,client)))(_ => true)
+    }.unsafeRunSync().fold(_ => throw DomainError("test","a sign-in window of its own refused its first attempt"),identity)
+    /** `signInReply`, taken: the secret of the session it established. */
+    def signIn(login: String,password: String,presented: Option[String] = None): String = established("a sign-in",signInReply(login,password,presented))
     private def done(what: String,reply: AccountReply): AccountReply = { Check(reply.status==200,"test",s"$what was to be taken: ${reply.status} ${reply.body.noSpaces}"); reply }
     private def established(what: String,reply: AccountReply): String = done(what,reply).cookie match {
       case CookieEffect.Set(secret) => secret
