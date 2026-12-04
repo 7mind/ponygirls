@@ -1,0 +1,191 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import chronicle.PublicationFixtures.{Scripted, Vectors, dense, request}
+import chronicle.api.*
+import java.util.UUID
+import ponygirls.clickhouse.WriteView
+import scala.collection.mutable.ListBuffer
+
+/** What the search of the storage on ClickHouse keeps and answers that the contract suites cannot arrange (slice
+  * A4b-1): the lexical rule of the store against the port's reference of it over generated texts; the tag counts of
+  * a lineage after a repeated part, after discarded embedding parts and after a version, each against the pieces the
+  * published generation holds; a switch that fails, which leaves nothing for a search; and the bound of a scope,
+  * whose contract case waits for the account plane and the archive index. */
+final class ClickHouseSearchTest extends munit.FunSuite {
+  override val munitTimeout = ClickHouseAdapter.LegBound
+  private val none = SearchFilter(None, None, None, None, Nil)
+  private val east = List(1.0, 0.0, 0.0)
+  private def store(run: ClickHouseStore => Unit): Unit = ClickHouseAdapter.store(Fixtures.config())(s => run(s.asInstanceOf[ClickHouseStore]))
+  private def claim(s: ContractStore, owner: String): Claim = s.archive.claim(Set(s.config.profile), ClaimScope.Owner(owner), 300).get
+  private def lexical(text: String): SearchQuery = SearchQuery(text, SearchMode.Lexical, none, 100, 0)
+  /** A revision of one message a piece, ingested and claimed: the claim and the publication's rows, each piece with
+    * the tags `tags` gives its ordinal. */
+  private def staged(s: ContractStore, owner: String, count: Int, tags: Int => List[String]): (Claim, ProblemRows) = {
+    val base = Fixtures.snapshot()
+    val messages = List.tabulate(count)(index => Message(s"m$index", None, "user", s"text $index", None, index))
+    val raw = messages.map(value => Wire.encode(Message.codecJson, value).noSpaces).mkString("", "\n", "\n")
+    val receipt = s.archive.ingest(owner, base.copy(messages = messages, files = List(RawFile("source.jsonl", Wire.hash(raw), raw)), digest = Wire.hash(raw)))
+    val taken = claim(s, owner)
+    assertEquals(taken.sessionId, receipt.sessionId)
+    val pieces = messages.zipWithIndex.map((message, index) => Fragments.split(List(message)).head.copy(sessionId = receipt.sessionId, summary = "synthetic summary", tags = tags(index)))
+    (taken, ProblemsPublication.rows(TestPublications.from(taken, pieces.map(IndexedChunk(_, east)))))
+  }
+  /** What the store keeps for the search of a source's publication: its lineage's tag counts, the tags of its tags'
+    * row, the pieces its scope row's runs hold, and how many staged changes of tag counts the store holds at all. */
+  private final case class Kept(counts: Map[String, Long], generated: Vector[String], pieces: Long, staged: Int)
+  private def stagedCounts(s: ClickHouseStore): Int = s.storage.reading(view => view.range(ChronicleKinds.GCount.page()(None, 1000)).size)
+  private def kept(s: ClickHouseStore, owner: String, id: UUID): Kept = s.storage.reading { view =>
+    val published = view.get(SrcRow.kind.name, SrcRow.kind.key(id)).map(SrcRow.value).flatMap(_.published).getOrElse(fail("the source has published nothing"))
+    val scope = view.get(PubRow.kind.name, PubRow.key(owner, id)).map(PubRow.value).getOrElse(fail("the published source has no scope row"))
+    assertEquals((scope.generation, scope.revision, scope.lineage, scope.version), (published.generation, published.revision, published.lineage, published.version))
+    Kept(TagCounts.all(view, ChronicleKinds.LTag, published.lineage).map((_, tag, count) => tag -> count).toMap,
+      view.get(PubTagRow.kind.name, PubTagRow.key(owner, id)).map(PubTagRow.value).getOrElse(fail("the published source has no tags' row")).generated,
+      scope.runs.map(run => run.hi - run.lo).sum, view.range(ChronicleKinds.GCount.page()(None, 1000)).size)
+  }
+  private def chunks(s: ContractStore, owner: String, id: UUID): List[Chunk] = {
+    val view = s.archive.session(owner, id).view
+    Iterator.iterate(0)(_ + 100).map(offset => s.chunks(owner, id, view, offset, 100).chunks).takeWhile(_.nonEmpty).flatten.toList
+  }
+  /** The counts are of the pieces the published generation holds, each piece once; the tags' row lists exactly the
+    * counted tags; the scope row's runs hold exactly those pieces; no staged change is left. */
+  private def consistent(s: ClickHouseStore, owner: String, id: UUID, what: String): Kept = {
+    val (held, found) = (chunks(s, owner, id), kept(s, owner, id))
+    assertEquals(found.counts, TagCounts.counted(held.map(_.tags)), s"$what: the lineage's tag counts")
+    assertEquals(found.generated, found.counts.keys.toVector.sorted(using TextOrder.codePoints), s"$what: the tags' row")
+    assertEquals((found.pieces, found.staged), (held.size.toLong, 0), s"$what: the scope row's pieces, and the staged changes left")
+    found
+  }
+
+  test("the lexical rule of the store is the port's reference of it, chronicle.SearchWords, over generated texts: the same sessions by the same pieces with the same scores, in the port's order") { store { s =>
+    val random = new scala.util.Random(20261204L)
+    val words = Vector("copper", "Copper", "COPPER", "bridge", "brücke", "Brücke", "BRÜCKE", "ΣΟΦΟΣ", "σοφος", "σοφοσ", "İstanbul", "i̇stanbul", "istanbul", "straße", "STRASSE", "x1", "1x", "42", "٤٢", "½",
+      "中文", "日本語", "naïve", "e\u0301te\u0301", "été", "a_b", "a-b", "a.b", "rock'n'roll", "🙂", "key=value", "C++", "ǅ", "ǆ", "Ω", "ω", "tab\there", "\u00e9", "E\u0301")
+    val separators = Vector(" ", "  ", ",", "; ", "\n", "\t", " - ", "/", "… ", " — ", "\u00a0", " (", ") ", "\"", "' ", "!", "? ")
+    def text(count: Int): String = List.fill(count)(words(random.nextInt(words.size)) + separators(random.nextInt(separators.size))).mkString
+    val sessions = List.fill(6) {
+      val receipt = s.archive.ingest("a", Fixtures.snapshot())
+      val pieces = List.fill(5)(Chunk(UUID.randomUUID(), receipt.sessionId, text(1 + random.nextInt(6)), text(random.nextInt(3)), List.fill(random.nextInt(3))(words(random.nextInt(words.size))), Nil, 0.0))
+      s.storePublication(claim(s, "a"), pieces.map(IndexedChunk(_, ProblemPublicationFixtures.vector)))
+      receipt.sessionId -> pieces
+    }
+    val texts = List("", "!!!", " - ", "absentword", "copper absentword") ++ words ++ List.fill(60)(text(1 + random.nextInt(3)))
+    var matched = 0
+    texts.foreach { query =>
+      val asked = SearchWords.query(query)
+      val expected = sessions.flatMap { (id, pieces) =>
+        val scored = pieces.zipWithIndex.flatMap((piece, ordinal) => asked.score(SearchWords.document(piece)).map(score => (score, ordinal, piece.id)))
+        Option.when(scored.nonEmpty) { val (score, _, piece) = scored.minBy((score, ordinal, _) => (-score, ordinal)); (id, piece, score) }
+      }.sortBy((id, _, score) => (-score, id.toString))
+      val result = s.search.search("a", lexical(query), None)
+      assertEquals(result.hits.map(hit => (hit.session.id, hit.chunks.head.id, hit.score)), expected, s"the text ${query.map(char => f"\\u${char.toInt}%04x").mkString}")
+      assertEquals(result.total, expected.size)
+      if (expected.nonEmpty && query.nonEmpty) matched += 1
+    }
+    assert(matched > 40, s"only $matched of the generated texts matched a piece")
+  }}
+
+  test("the tag counts of a lineage are of the pieces its published generation holds, each once: after an uninterrupted root, after a part of the pieces that was repeated, after discarded embedding parts made the staged pieces be written again, and after a version of the lineage; no staged change of a count is left") { store { s =>
+    def tags(index: Int): List[String] = List("all", s"fifth-${index % 5}") ++ (if (index >= 495 && index < 505) List("boundary") else Nil)
+    val refusal = StoreFault(StoreOperation.StagePieces(510), StorageFailureClass.DeadlineExceeded, FaultEffect.Refused, 1)
+    // An uninterrupted root of 520 pieces, in two parts of pieces.
+    val (whole, wholeRows) = staged(s, "a", 520, tags)
+    assert(s.archive.publishProblems(whole, wholeRows))
+    val expected = consistent(s, "a", whole.sessionId, "an uninterrupted root")
+    assertEquals((expected.counts("all"), expected.counts("fifth-0"), expected.counts("boundary"), expected.pieces), (520L, 104L, 10L, 520L))
+    // The second part of the pieces is refused once: the repeat stages the last step of the first part again.
+    val (repeated, repeatedRows) = staged(s, "a", 520, tags)
+    s.failing(refusal)
+    assertEquals(intercept[StorageFailure](s.archive.publishProblems(repeated, repeatedRows)).failureClass, StorageFailureClass.DeadlineExceeded)
+    assert(stagedCounts(s) > 0, "the first part of the pieces recorded its changes of the counts")
+    assert(s.archive.publishProblems(repeated, repeatedRows))
+    assertEquals(consistent(s, "a", repeated.sessionId, "a repeated part").counts, expected.counts)
+    // Discarded embedding parts after the first part: the staged pieces are written again from the first step.
+    val (discarded, discardedRows) = staged(s, "a", 520, tags)
+    s.failing(refusal)
+    intercept[StorageFailure](s.archive.publishProblems(discarded, discardedRows))
+    val before = stagedCounts(s)
+    assert(before > 0)
+    s.archive.discardCheckpoints(discarded, IndexingStage.Embedding, 0)
+    assert(s.archive.publishProblems(discarded, discardedRows))
+    assertEquals(consistent(s, "a", discarded.sessionId, "discarded embedding parts").counts, expected.counts)
+  }}
+
+  test("a version of a lineage leaves the tag counts of the pieces it holds: the tags of the parent's pieces that the version wrote again are taken off as its own are added") { store { s =>
+    val model = new Scripted
+    def once(): Boolean = ModelFixtures.worker(s.archive, model, new Vectors, s.config, new WorkerLog().logger).once.unsafeRunSync()
+    val first = s.archive.ingest("a", request(dense(120)))
+    assert(once())
+    val root = consistent(s, "a", first.sessionId, "the root")
+    s.archive.ingest("a", request(dense(250), Some(s.headSnapshot("a", first.sessionId).source), 1))
+    assert(once())
+    assertEquals(s.archive.session("a", first.sessionId).view.revision, 2)
+    val published = s.storage.reading(view => view.get(SrcRow.kind.name, SrcRow.kind.key(first.sessionId)).map(SrcRow.value).flatMap(_.published)).get
+    assert(published.version > 0, "the second publication is the next version of the first one's lineage")
+    val version = consistent(s, "a", first.sessionId, "the version")
+    assert(version.pieces > root.pieces && version.counts.values.sum > root.counts.values.sum, s"the version holds more pieces: $root, then $version")
+  }}
+
+  test("a switch that fails leaves nothing for a search: no scope row, no tags' row and no count of its lineage, and the staged changes as they were; the repeat's switch writes them") { ClickHouseFixture { fixture =>
+    val config = Fixtures.config()
+    object failing extends UnitSeam {
+      @volatile var armed = false
+      def unit[A](name: String, work: WriteView => A): WriteView => A =
+        if (name == Units.PublishSwitch && armed) view => { work(view); throw new IllegalStateException("the case fails the switch once its work is done") } else work
+      def left(name: String): Unit = ()
+    }
+    val storage = fixture.storage(fixture.engine(), config, fixture.limits, failing)
+    val s = new ClickHouseStore(config, storage, () => storage)
+    storage.start(s.declaration(config), _ => ())
+    val (taken, rows) = staged(s, "a", 3, index => List("kept", s"piece-$index"))
+    def held: (Int, Int, Int, Int) = storage.reading(view => (view.range(ChronicleKinds.Pub.page()(None, 10)).size, view.range(ChronicleKinds.PubTag.page()(None, 10)).size,
+      view.range(ChronicleKinds.LTag.page()(None, 10)).size, view.range(ChronicleKinds.GCount.page()(None, 10)).size))
+    failing.armed = true
+    intercept[IllegalStateException](storage.publishProblems(taken, rows))
+    assertEquals(held, (0, 0, 0, 4), "nothing of the failed switch; the staged changes of the four tags stay")
+    assertEquals((storage.search("a", lexical(""), None).total, storage.facets("a", none), storage.tags("a", TagSearchQuery("", none, None, 10, SessionScope.none))), (0, FacetsResult(Nil, Nil, Nil), Nil))
+    failing.armed = false
+    assert(storage.publishProblems(taken, rows))
+    assertEquals(held, (1, 1, 4, 0))
+    assertEquals(storage.search("a", lexical(""), None).hits.map(_.session.id), List(taken.sessionId))
+    assertEquals(storage.tags("a", TagSearchQuery("piece", none, None, 10, SessionScope.none)), List(Facet("piece-0", 1), Facet("piece-1", 1), Facet("piece-2", 1)))
+  }}
+
+  test("a scope names at most 1,000 sessions of the reader, both lists together: at the bound every read is answered, one over it is refused `invalid` in every read, in the port's words, and nothing is charged; never cut") { store { s =>
+    def source(producer: String): IngestRequest = { val base = Fixtures.snapshot(); base.copy(source = base.source.copy(producerSessionId = producer)) }
+    def published(producer: String): UUID = {
+      val receipt = s.archive.ingest("a", source(producer))
+      s.storePublication(claim(s, "a"), List(IndexedChunk(Chunk(UUID.randomUUID(), receipt.sessionId, "needle", "synthetic", List("tagged"), Nil, 0.0), east)))
+      receipt.sessionId
+    }
+    val (one, other) = (published("p-many"), published("p-other"))
+    // 999 more sources of the reader that carry the id, as an ingest of each writes them under the id.
+    def carrying(count: Int): Unit = s.storage.writing(view => (1 to count).foreach(_ => view.put(ProducerRow.row("a", UUID.randomUUID(), source("p-many").source))))
+    carrying(999)
+    def reads(within: SessionScope, budget: ReadBudget): List[(String, () => Any)] =
+      SearchMode.all.map(mode => s"search $mode" -> (() => { val result = s.search.search("a", SearchQuery("", mode, none, 100, 0), within, Option.when(mode != SearchMode.Lexical)(east), budget); (result.hits.map(_.session.id), result.total) })) ++
+        List[(String, () => Any)]("facets" -> (() => s.search.facets("a", none, within, budget).tags), "tags" -> (() => s.search.tags("a", TagSearchQuery("", none, None, 10, within), budget)))
+    val many = SessionScope(Nil, List("p-many"))
+    reads(many, ReadBudget.unrestricted).foreach { (name, read) =>
+      val answer = read()
+      assertEquals(answer, if (name.startsWith("search")) (List(one), 1) else List(Facet("synthetic", 1), Facet("tagged", 1)), s"$name at the bound: the session's metadata tag and its piece's")
+    }
+    val charges = ListBuffer.empty[Long]
+    val recording = ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges += bytes; () } })
+    def refused(within: SessionScope): Unit = reads(within, recording).foreach { (name, read) =>
+      val refusal = intercept[DomainError](read())
+      // A semantic leg may charge before it reads the scope; this store charges nothing there either.
+      assertEquals((refusal.code, refusal.detail), ("invalid", SessionScopePolicy.tooManySessions), name)
+    }
+    // Both lists are one scope: the 1,000 the id names and one more session by its own id.
+    refused(SessionScope(List(other), List("p-many")))
+    assertEquals(s.search.search("a", lexical(""), SessionScope(List(one, UUID.randomUUID()), List("p-many", "p-none")), None, ReadBudget.unrestricted).total, 1, "a session named twice is one, and an id that names nothing none")
+    carrying(1)
+    refused(many)
+    assertEquals(charges.toList, Nil)
+    // Nothing else changed: a scope within the bound, and no scope.
+    assertEquals(s.search.search("a", lexical(""), SessionScope(List(one, other), Nil), None, ReadBudget.unrestricted).total, 2)
+    assertEquals(s.search.search("a", lexical(""), None).total, 2)
+  }}
+}
