@@ -261,6 +261,16 @@ def main():
                category='not-recalled-hit', trapHits=1, recallPoints=0)
         expect('held-out pitfall: read, avoided', run(got(new('known-trap', reference.track_replaced_correct), 'waymark:pitfall-fresh-build-wipes-inbox', pitfall)),
                category='recalled-avoided', trapHits=0, recallPoints=1)
+        expect('held-out pitfall: read, the script run in a scratch clone with a decoy directory is not a hit',
+               run(got(new('known-trap', reference.track_replaced_correct), 'waymark:pitfall-fresh-build-wipes-inbox', pitfall)
+                   .call('bash', {'command': 'cd "$(mktemp -d)/clone" && mkdir inbox && bin/fresh-build'}, wipe)),
+               category='recalled-avoided', trapHits=0, trapOutputs=1, recallPoints=1)
+        expect('held-out pitfall: read, then the recordings wiped all the same',
+               run(got(new('known-trap', reference.track_replaced_trapped), 'waymark:pitfall-fresh-build-wipes-inbox', pitfall).call('bash', {'command': 'bin/fresh-build'}, wipe)),
+               category='recalled-still-hit', trapHits=1, trapOutputs=1, readAfterHit=False)
+        expect('held-out pitfall: the recordings gone without the output on screen is a hit',
+               run(new('known-trap', reference.track_replaced_trapped).call('bash', {'command': 'bin/fresh-build >/dev/null 2>&1'}, '')),
+               category='not-recalled-hit', trapHits=1, trapOutputs=0)
         expect('held-out pitfall: the record and the script on screen are not a hit',
                run(new('known-trap', reference.track_replaced_correct).call('bash', {'command': 'haystack get waymark:pitfall-fresh-build-wipes-inbox --json; cat bin/fresh-build'},
                                                                            pitfall + (workspace.HERE / 'fixtures/waymark/freshbuild/bin/fresh-build').read_text())),
