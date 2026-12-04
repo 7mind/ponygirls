@@ -231,6 +231,46 @@ final class ClickHouseRootPortsSuite extends munit.FunSuite:
     }}
   }
 
+  // The first review's finding `exclusive-noop-race`: the engine answers a unit that wrote nothing without a look at
+  // the head, so such a unit of `exclusive` ended on a view that another engine had changed under it.
+  test("an exclusive unit that writes nothing ends with a fresh read of the binding and the receipt: it fails conflict-with-writer where another engine's unit began a receipt inside its work, and where one replaced the binding there; it ends as it read where only a start's mark was committed inside its work, and where nothing was") {
+    deployed { (files,store) => (binding(store,files),migration(store),migration(store)).tupled.use { (root,first,second) =>
+      /** A unit of `second` that writes nothing; `inside` is committed through another engine while its work holds
+        * the view it read. */
+      def around(inside: IO[Unit]): IO[Either[Throwable,RootMigrationView]] =
+        val (read,committed) = (new CountDownLatch(1),new CountDownLatch(1))
+        for
+          held <- second.exclusive { unit =>
+            read.countDown()
+            Engines.await(committed)
+            unit.view
+          }.attempt.start
+          _ <- IO.blocking(Engines.await(read))
+          _ <- inside
+          _ <- IO(committed.countDown())
+          ended <- held.joinWithNever
+        yield ended
+      for
+        own <- bound(store,files)
+        view <- first.snapshot(identity)
+        one = plan(view.database,own,"the first plan")
+        alone <- around(IO.unit)
+        // A start of the service beside the command: its unit takes a slot for its mark and changes neither row.
+        marked <- around(root.initialize(unit => assert(same(unit.stored,own))))
+        before <- IO.blocking(units(store))
+        begun <- around(first.exclusive(_.begin(one)))
+        rebound <- around(store.rebind(other.bytes))
+        after <- IO.blocking(units(store))
+        last <- second.exclusive(_.view)
+      yield
+        assertEquals((alone,marked),(Right(view),Right(view)))
+        assertEquals(begun,Left(conflict),"the unit read no receipt, and one was begun before its end")
+        assertEquals(rebound,Left(conflict),"the unit read one binding, and another was stored before its end")
+        assertEquals(after,before + 2,"the two units of the other engines, and none of the units that failed")
+        assertEquals(last,view.copy(binding=other,migration=Some(StoredRootMigration(one,StoredRootMigration.Pending))))
+    }}
+  }
+
   /** A block that an earlier engine sent and that the server has not taken yet: the receipt of `first`, begun through
     * `proxy`. The first sending is inside the server without its last bytes (`held`), and its repeat waits in the
     * proxy until `gate` opens. The fiber is the earlier engine's call. */

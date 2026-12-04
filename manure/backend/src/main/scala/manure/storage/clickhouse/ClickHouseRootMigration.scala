@@ -3,7 +3,8 @@ package manure.storage.clickhouse
 import cats.effect.IO
 import manure.{DomainError,ImportedDestination,Require,RootBinding,RootMigrationDatabase,RootMigrationPlan,RootMigrationStore,RootMigrationUnit,
   RootMigrationView,StoredRootMigration}
-import ponygirls.clickhouse.{ClickHouseEngine,Endpoint,ReadView,WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine,Endpoint,ReadView,Row,WriteView}
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
 
 /** [[RootMigrationStore]] in one database of a ClickHouse server, on one engine: the binding and the receipt are the
   * rows `manure.root` / `binding` and `manure.root` / `receipt` ([[ManureRows]]). No unit runs under a root lease:
@@ -21,13 +22,21 @@ import ponygirls.clickhouse.{ClickHouseEngine,Endpoint,ReadView,WriteView}
   *    `snapshot` promises and more than `read` does. They ask first whether the engine's tables are there
   *    (`engine.laidOut`): a database without them is a store without a schema, `migration-required`, and no table
   *    is made. So is one whose layout `migrate` has not recorded.
-  *  - '''`exclusive`''' is a unit of the engine that may write. Its block names the head the unit read and lands
-  *    only in the slot after it: no change that another unit made to the binding or the receipt takes effect
-  *    between this unit's first read and its end, in this process or another. Of two such units one commits after
-  *    the other and reads what it left, or one fails `conflict-with-writer` and wrote nothing. Nothing waits: there
-  *    is no wait to bound. On a database without the engine's tables it fails by the engine (`store-unavailable`),
-  *    and on tables that `migrate` has not laid out it is refused `store-not-laid-out`: in both cases as the store,
-  *    with no domain code. A unit that changed nothing sends no block.
+  *  - '''`exclusive`''' is a unit of the engine that may write, and no change that another unit made to the binding
+  *    or the receipt takes effect between its first read and its end, in this process or another. What its end is
+  *    depends on whether it wrote. A unit that wrote (`begin`, `finish`) ends with its block, which names the head
+  *    the unit read and lands only in the slot after it: where anything was committed since that head, it fails
+  *    `conflict-with-writer` and wrote nothing. A unit that wrote nothing sends no block and takes no slot, and the
+  *    engine answers it without a look at the head; so it ends with a second read, by a unit of the engine that
+  *    only reads, of the binding's row and the receipt's as they are then. Where either is not the row its first
+  *    read found, it fails `conflict-with-writer`, the class the port names for the one of two such units that
+  *    loses, and what its `work` returned is dropped; a commit that changed neither row (a start's mark) does not
+  *    fail it. That is the cost: the opening read and one statement more for every unit that writes nothing, which
+  *    is what a command that is replayed over its own receipt runs. A change made after that read is after the
+  *    unit. Of two such units one commits after the other and reads what it left, or one fails
+  *    `conflict-with-writer` and nothing of it exists. Nothing waits: there is no wait to bound. On a database
+  *    without the engine's tables it fails by the engine (`store-unavailable`), and on tables that `migrate` has
+  *    not laid out it is refused `store-not-laid-out`: in both cases as the store, with no domain code.
   *  - '''`begin`''' refuses a plan that is larger than a receipt may be, and a store that has a receipt, each as
   *    the store itself ([[StoreRefusal]]); then it writes the receipt, `pending`. '''`finish`''' compares in the
   *    order of PostgreSQL's two statements: `migration-plan-stale` unless the stored binding is the plan's legacy
@@ -66,14 +75,32 @@ final class ClickHouseRootMigration(engine: ClickHouseEngine,endpoint: Endpoint)
   def snapshot[A](work: RootMigrationView => A): IO[A] = reading(work)
   def read[A](work: RootMigrationView => A): IO[A] = reading(work)
   def exclusive[A](work: RootMigrationUnit => A): IO[A] = engine.write { view =>
-    work(new ClickHouseRootMigrationUnit(view,ClickHouseRootFound.read(view,endpoint,throw StoreRefusal(StoreRefusal.Reason.NotLaidOut))))
+    val found = ClickHouseRootFound.read(view,endpoint,throw StoreRefusal(StoreRefusal.Reason.NotLaidOut))
+    val unit = new ClickHouseRootMigrationUnit(view,found)
+    val result = work(unit)
+    // A unit that wrote is held to its head by its block. One that did not has its two rows read once more.
+    (result,Option.unless(unit.wrote)(found.guarded))
+  }.flatMap {
+    case (result,None) => IO.pure(result)
+    case (result,Some(first)) => engine.read(ClickHouseRootFound.guarded).flatMap { last =>
+      if last == first then IO.pure(result) else IO.raiseError(StorageFailure(StorageFailureClass.ConflictWithWriter,None))
+    }
   }
 
-/** What a unit of [[ClickHouseRootMigration]] found at its first read: the view, and the binding's bytes as they are
-  * stored. */
-private final case class ClickHouseRootFound(view: RootMigrationView,binding: Array[Byte])
+/** The two rows of which an exclusive unit lets no other unit's change take effect before its end: the binding's
+  * and the receipt's, each as a read found it, none where the key holds no row. */
+private final case class ClickHouseRootGuarded(binding: Option[Row],receipt: Option[Row])
+
+/** What a unit of [[ClickHouseRootMigration]] found at its first read: the view, the binding's bytes as they are
+  * stored, and the two rows the view's binding and receipt were read from. */
+private final case class ClickHouseRootFound(view: RootMigrationView,binding: Array[Byte],guarded: ClickHouseRootGuarded)
 private object ClickHouseRootFound:
   import ManureKinds.*
+  /** The binding's row and the receipt's at the head of `view`, one statement: what an exclusive unit that wrote
+    * nothing reads at its end, to compare with what it began on. Nothing of a row is judged here. */
+  def guarded(view: ReadView): ClickHouseRootGuarded =
+    val found = view.getAll(List(Root -> BindingKey,Root -> ReceiptKey),Nil).rows
+    ClickHouseRootGuarded(found(0),found(1))
   /** The reads every unit of the port begins with, one statement: the layout, the store's number, the binding, the
     * destination record, the receipt.
     * @param unlaid what the unit's port answers on tables that `migrate` has not laid out
@@ -89,7 +116,8 @@ private object ClickHouseRootFound:
     val binding = RootBinding.decode(bytes)
     val destination = found(3).map(ManureRows.destination)
     val receipt = found(4).map(ManureRows.receipt)
-    ClickHouseRootFound(RootMigrationView(RootMigrationDatabase(endpoint.uri.toString,endpoint.user,endpoint.database,number),binding,destination,receipt),bytes)
+    ClickHouseRootFound(RootMigrationView(RootMigrationDatabase(endpoint.uri.toString,endpoint.user,endpoint.database,number),binding,destination,receipt),bytes,
+      ClickHouseRootGuarded(found(2),found(4)))
 
 /** One exclusive unit of [[ClickHouseRootMigration]]: the binding and the receipt as the unit found them, and from
   * then on as the unit left them. */
@@ -97,18 +125,24 @@ private final class ClickHouseRootMigrationUnit(writer: WriteView,found: ClickHo
   val view: RootMigrationView = found.view
   private var binding: Array[Byte] = found.binding
   private var receipt: Option[StoredRootMigration] = found.view.migration
+  private var written = false
+  /** Whether the unit put a row: then its block is sent, and the slot of the block holds it to the head it read. */
+  def wrote: Boolean = written
+  private def put(row: Row): Unit =
+    writer.put(row)
+    written = true
   def begin(plan: RootMigrationPlan): Unit =
     // PostgreSQL's check of the plan's length is judged before its key.
     if plan.bytes.length > RootMigrationPlan.MaximumBytes then throw StoreRefusal(StoreRefusal.Reason.ReceiptTooLarge)
     if receipt.nonEmpty then throw StoreRefusal(StoreRefusal.Reason.ReceiptExists)
-    writer.put(ManureRows.receipt(plan,StoredRootMigration.Pending))
+    put(ManureRows.receipt(plan,StoredRootMigration.Pending))
     receipt = Some(StoredRootMigration(plan,StoredRootMigration.Pending))
   def finish(plan: RootMigrationPlan): Unit =
     Require(java.util.Arrays.equals(binding,plan.legacy.bytes),"migration-plan-stale")
     val held = receipt.getOrElse(throw StoreRefusal(StoreRefusal.Reason.ReceiptAbsent))
     Require(held.plan.sha256 == plan.sha256 && held.status == StoredRootMigration.Pending,"migration-receipt-invalid")
     val portable = plan.portable.bytes
-    writer.put(ManureRows.binding(portable))
-    writer.put(ManureRows.receipt(held.plan,StoredRootMigration.Applied))
+    put(ManureRows.binding(portable))
+    put(ManureRows.receipt(held.plan,StoredRootMigration.Applied))
     binding = portable
     receipt = Some(held.copy(status = StoredRootMigration.Applied))
