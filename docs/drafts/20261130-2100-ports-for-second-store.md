@@ -2341,6 +2341,21 @@ and 7, each by the values it reads at its end).
    when a pull joins the queue while none runs, and the fiber that makes it join can now be that of an earlier
    pull of its participant, whose end let it; the steps run in a fiber of their own either way.
 
+**After the review of `01555432b`** (two required changes, both built; rulings `s2-b2-5b`, 1 to 3).
+
+(1) *A pull reaches the storage in one instant* (`admission-order-race`). As first built, a pull reserved its place
+among the pulls the storage holds and then took its place in its participant's line, two atomic operations of one
+fiber: a pull that had reserved first could take its place second, behind a later pull of its participant, and be
+written after it. The eight cases could not see it, since each holds the earlier pull in its read, past both. Now
+admission is one step of the one state (`PullSteps.came`, one update of `State`): the pull is refused there, as one
+beyond the pulls the storage holds, and nothing of it is there; or it is counted among them (`State.held`, which
+replaces the counter beside the state), is given its number and stands in its line, all at once. The order in which
+the pulls of one participant reached the storage is the order of that step, which is the order of their numbers.
+The capacity, the refusal before any read, when a pull's place among the storage's pulls is given back (when the
+pull has ended, whatever it ended with) and everything else are as they were. *No case is added: the property holds
+by construction.* After the change no state exists between the two that a case could hold a pull in, without a
+hook in the main sources or a sleep; what a case could show of the order from admission on, the eight show.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
