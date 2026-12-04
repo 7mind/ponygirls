@@ -142,10 +142,6 @@ class HmLifecycle:
         self.ready_all()
         self.probes_all()
 
-    def boot(self, item: Case) -> None:
-        self.ready_all()
-        self.probes_all()
-
     def own_restart(self, item: Case) -> None:
         self.ctl('restart ivm-haystack.service')
         after = self.ready_all()
@@ -207,7 +203,6 @@ class HmLifecycle:
 
     def plans(self) -> Plans:
         return (
-            ('HM-boot-four-consumers-one-user-provider', self.boot),
             ('HM-own-app-restart-isolates-provider-others', self.own_restart),
             ('HM-explicit-provider-restart-recovers-active-chain', self.provider_restart),
             ('HM-provider-crash-autorestart-fresh-role-reconnect', self.crash),
