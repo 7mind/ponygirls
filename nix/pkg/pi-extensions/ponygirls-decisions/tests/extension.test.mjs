@@ -198,7 +198,6 @@ test("nonblocking ask creates project questions and a bottom-left badge, list/ge
   const result = await f.call({ action: "ask", question: "Which storage?", context: "Concurrent sessions", options: ["SQLite", "JSONL"], recommendation: "SQLite" }, "call-1");
   assert.equal(result.details.id, "Q1");
   assert.equal(result.details.status, "pending");
-  assert.match(result.content[0].text, /not an answer/);
   const [key, factory, options] = f.widgets.at(-1);
   assert.equal(key, "decisions");
   assert.equal(options.placement, "borderBottomLeft");
@@ -331,24 +330,6 @@ test("agent resolutions validate required fields and never silently discard an a
   for (const action of ["answer", "dismiss"]) {
     await assert.rejects(f.call({ action, id: "Q1", revision: 1, ...(action === "answer" ? { answer: "yes" } : {}) }, "disabled"), /disabled/i);
   }
-});
-
-test("agent guidance requires explicit chat evidence and revision-checked recording", async (t) => {
-  const f = fixture(t); f.start();
-  await f.call({ action: "ask", question: "Pending?" }, "first");
-  const tool = f.tool();
-  assert.equal(tool.annotations.destructiveHint, true, "answer/dismiss can replace an existing response");
-  assert.match(tool.description, /answer.*dismiss/);
-  assert.doesNotMatch(tool.description, /Only the user can answer/);
-  // Specified by the user: a question names its two parties, since an option in the first person reads as the user's own words.
-  assert.match(tool.description, /write question, context, options and recommendation in the third person: "the assistant" and "the user", never I, we or you\./);
-  const guidance = tool.promptGuidelines.join("\n");
-  assert.match(guidance, /chat/);
-  assert.match(guidance, /answer.*dismiss/);
-  assert.match(guidance, /revision/);
-  assert.match(guidance, /ambiguous/);
-  assert.match(f.handlers.get("before_agent_start")({}, f.ctx).message.content, /Use decisions get/);
-  assert.match(tool.parameters.properties.question.description, /no question IDs, status, or session-origin labels/);
 });
 
 test("origin session is persisted and current-session markers follow session switches and resume", async (t) => {

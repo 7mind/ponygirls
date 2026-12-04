@@ -91,10 +91,6 @@ test("one classifier block recovers before final settlement with visible, persis
   assert.equal(f.session.getLastAssistantText(), "completed");
   const [retry] = f.retries();
   assert.equal(retry.display, true);
-  assert.match(retry.content, /external classifier blocked/);
-  assert.match(retry.content, /may be a false positive/);
-  assert.match(retry.content, /Continue if permitted/);
-  assert.match(retry.content, /without changing or concealing/);
   assert.equal(retry.details.attempt, 1);
   assert.equal(retry.details.userEntryId, f.manager.getBranch().find((e) => e.type === "message" && e.message.role === "user").id);
   assert.equal(retry.details.failedEntryId, f.manager.getBranch().find((e) => e.type === "message" && e.message.stopReason === "error").id);

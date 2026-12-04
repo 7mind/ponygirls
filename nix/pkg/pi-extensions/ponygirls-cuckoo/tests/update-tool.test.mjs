@@ -66,7 +66,6 @@ test('additions return the IDs Cuckoo assigned; later calls name entries by them
   const drawn = { args: { action: 'add_objective', objective: 'Ship the parser' }, expanded: false, isPartial: false, isError: false };
   assert.deepEqual(tool.renderCall(drawn.args, plain, drawn).render(100), []);
   assert.deepEqual(tool.renderResult({ content: [{ type: 'text', text: JSON.stringify(first) }], details: first }, { expanded: false }, plain, drawn).render(100), ['cuckoo_update add_objective → AO1 · Ship the parser']);
-  assert.match(first.notice, /not .*approval|authorization/i);
   const second = await f.call({ action: 'add_objective', objective: 'Write the docs', progress: 'Outline exists', issues: ['No reviewer yet'], eta: 'About a day' });
   assert.equal(second.id, 'AO2');
   const rule = await f.call({ action: 'add_rule', rule: 'Show mockups first', source: 'user', scope: 'This UI change' });

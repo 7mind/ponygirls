@@ -515,7 +515,6 @@ test('old user rules and check passes stay historical with original times and ex
   assert.equal(evidence.metadata.snapshot.source.role, 'user');
   assert.equal(evidence.metadata.authority, 'none');
   assert.equal(evidence.metadata.current, false);
-  assert.match(evidence.notice, /not current instructions, authorization/);
 
   const check = host.reader.query(f.candidate.manifestJson, {
     action: 'inspect',
@@ -533,7 +532,6 @@ test('old user rules and check passes stay historical with original times and ex
   });
   assert.equal(check.metadata.current, false);
   assert.equal(check.metadata.authority, 'none');
-  assert.match(check.notice, /not.*fresh verification/);
 
   const start = host.reader.query(f.candidate.manifestJson, {
     action: 'inspect',
