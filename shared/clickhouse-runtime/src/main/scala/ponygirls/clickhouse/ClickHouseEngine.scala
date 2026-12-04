@@ -188,6 +188,27 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     Floor.check(Floor.read(client), config.units)
   }
 
+  /** Whether the engine's two tables, `control` and `incarnation`, are both in the endpoint's database: one statement
+    * over `system.tables`, which shows a service's user the tables of its own database. It makes nothing and writes
+    * nothing. For an adapter whose port states what a store answers that was never laid out, where no unit can be
+    * asked: on a database without the tables a unit of an engine whose `createTables` was not called fails
+    * `store-unavailable`, and `createTables` would make them.
+    *
+    * It answers by the tables' names alone and verifies nothing: a table of one of the two names that is not the
+    * engine's is counted here, and refused where an engine starts on it or runs its first unit (`store-layout`,
+    * [[TableCheck]]). Where one of the two is there and the other is not, the answer is no: `createTables` makes
+    * the one that is missing and leaves the other. The answer is of the instant of the statement; another
+    * process's start may make the tables after it.
+    *
+    * Fails `store-unavailable` when the server did not answer the statement or refused it (with the server's
+    * exception code: 81 where the database does not exist). */
+  def laidOut: IO[Boolean] = IO.blocking {
+    client.bounded(TableCheck.present, Statements.OneRowAnswer)(_.whole("present")) match {
+      case Answer.Done(Vector(present)) => present == 2
+      case other => throw Statements.unavailable(other)
+    }
+  }
+
   /** One collection pass (the Chronicle design's section 3): removes what no unit that is still in use can read.
     *
     * What a pass does, in order. Before anything else it asks the server whether its user holds what its deletes

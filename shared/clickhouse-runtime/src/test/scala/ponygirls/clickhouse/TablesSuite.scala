@@ -327,6 +327,32 @@ final class TablesSuite extends ServerSuite {
     })
   }
 
+  store.test("laidOut answers whether the engine's two tables are there by one statement that makes none: no on a database without them and where one of the two is missing, yes once a start has made them, and yes of a `control` that is not the engine's, which a start then refuses as before") { db =>
+    val wire = new RecordingWire(db.wire())
+    def tables: Vector[String] = db.rows("SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name").map(_.text("name"))
+    val Asked = "SELECT count() AS present FROM system.tables"
+    run(ClickHouseEngine.over(wire, Engines.config(db, Engines.Units), Pace.system).use { engine =>
+      for {
+        none <- engine.laidOut
+        untouched <- IO.blocking(tables)
+        _ <- IO.blocking(db.command(ControlTable.incarnation))
+        one <- engine.laidOut
+        _ <- IO.blocking(assertEquals(start(db), Right("started")))
+        both <- engine.laidOut
+        // A table of the name that is not the engine's is there all the same: what it is, a start says.
+        _ <- IO.blocking(remade(db, "control", otherwise(control(db), "non_replicated_deduplication_window = 100000", "non_replicated_deduplication_window = 0")))
+        another <- engine.laidOut
+        after <- IO.blocking(tables)
+      } yield {
+        assertEquals((none, untouched, one), (false, Vector.empty[String], false), "a database without the tables, and with one of the two")
+        assertEquals((both, another, after), (true, true, Vector("control", "incarnation")))
+        // The engine sent the four questions and nothing else: no table's statement, no read of a definition, no unit.
+        assertEquals(wire.requests.map(request => new String(request.body, java.nio.charset.StandardCharsets.UTF_8).take(Asked.length)), List.fill(4)(Asked))
+      }
+    })
+    assertEquals(start(db), Refused)
+  }
+
   // The second reviewer's finding on X6: a table that the definitions' read did not show was left to the unit, which
   // then ran on whatever was made in between, unverified. Here `control` is made without deduplication right after the
   // read that did not find it.

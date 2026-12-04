@@ -14,6 +14,7 @@ EngineConfig(endpoint, statements: StatementLimits, units: UnitLimits, writers: 
 EngineConfig.production(endpoint)                                  // the production bounds
 ClickHouseEngine.resource(config): Resource[IO, ClickHouseEngine]
 engine.createTables(staged: List[StagedTable]): IO[Unit]           // incarnation, control, the staged tables: made, and verified
+engine.laidOut: IO[Boolean]                                        // whether incarnation and control are there: one statement, which makes none
 engine.write[A](work: WriteView => A): IO[A]                       // a unit of work that may write
 engine.read[A](work: ReadView => A): IO[A]                         // a unit that only reads
 engine.staging[A](work: Staging => A): IO[A]                       // staging outside a unit
@@ -2040,6 +2041,14 @@ database without the tables its units fail `store-unavailable` with the server's
 (60), as before the tables were verified, since no layout is wrong where none was made and another process's start
 may yet make it. The engine tells this from its read of the definitions, which does not find the table, and sends
 nothing of the unit: a table that is made in between is verified before anything is written to it (`TablesSuite`).
+
+**Whether the tables are there.** `engine.laidOut` answers whether `control` and `incarnation` are both in the
+database, by one statement over `system.tables` that makes nothing and writes nothing (`SELECT count() … WHERE
+database = currentDatabase() AND name IN ('control', 'incarnation')`): for an adapter whose port says what a store
+answers that was never laid out, where a unit fails `store-unavailable` and `createTables` would lay the store out
+(Manure's observation of its payload root). It goes by the two names alone: with one of the two missing the answer
+is no, and `createTables` makes the missing one; a table of one of the names that is not the engine's is counted,
+and the start or the first unit refuses it as before (`TablesSuite`).
 
 **The window in the suites.** The window of `control` is production's, 100 000 blocks, for every engine a service
 can open: it is no field of `EngineConfig` and no argument of `ClickHouseEngine.resource`. The cases that need a
