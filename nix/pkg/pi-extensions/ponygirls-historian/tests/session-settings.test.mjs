@@ -4,6 +4,7 @@ import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { sessionEnabled, sessionSetting } from '@ponygirls/pi-settings';
 import { CONSENT_TYPE, DEFAULT_FOCUS, ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, effectivePreferences,
   sessionConsent, sessionFocus, sessionModel } from '../src/preferences.ts';
+import { JournalEntries } from '../src/journal-entries.ts';
 import { SessionSettingsReader } from '../src/session-settings.ts';
 import { countedJournal } from './fixtures/counted-journal.mjs';
 
@@ -126,4 +127,20 @@ test('the reader agrees with the scan over a real session manager through naviga
   assert.deepEqual(reader.read(manager).revisions, []);
   set(MODEL_TYPE, { model: b }); agree("the fork's own record");
   reader = new SessionSettingsReader(); agree('a reader built anew');
+});
+
+test('the kept journal is what pi returns after every step, and is copied only after the leaf moved', () => {
+  const j = countedJournal('root'), kept = new JournalEntries();
+  const agree = step => assert.deepEqual(kept.read(j.source).map(entry => entry.id), j.entries().map(entry => entry.id), step);
+  agree('empty journal');
+  j.message('one'); j.message('two'); agree('two entries appended between two reads');
+  const copies = j.copies();
+  for (let n = 0; n < 50; n++) agree('unchanged');
+  assert.equal(j.copies(), copies);
+  j.setting(ENABLED_TYPE, { enabled: true }); agree('one more');
+  assert.equal(j.copies(), copies + 1);
+  j.truncate(1); agree('a shorter journal');
+  j.message('after the cut'); j.message('and more'); agree('grown again past its earlier length');
+  j.replace('other'); agree('another session');
+  j.message('its first entry'); agree("the other session's entry");
 });

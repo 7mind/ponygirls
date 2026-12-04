@@ -4,6 +4,7 @@ import { writeFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileS
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { ModelRuntime, ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { HistorianWorker } from '../src/worker.ts';
@@ -457,6 +458,34 @@ function countJournalCopies(ctx) {
 }
 const userEntry = id => ({ type: 'message', id, parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic task', timestamp: 1 } });
 
+test('a reconcile at rest copies no journal and writes no file or database row, on and idle and switched off', async t => {
+  const { make, preferences, entries, defaults, dir, ctx } = fixture(t);
+  t.mock.method(HistorianWorker.prototype, 'run', async () => ({ proposals: [], metrics: { responseChars: 2, usage: null }, meta: { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null } }));
+  for (let n = 0; n < 40; n++) entries.push(userEntry(`before-${n}`));
+  const copies = countJournalCopies(ctx);
+  const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
+  entries.push(userEntry('captured')); await controller.reconcile(); await new Promise(resolve => setImmediate(resolve)); await controller.reconcile();
+  const probe = new DatabaseSync(join(controller.directory, 'journal.sqlite')); t.after(() => probe.close());
+  const observed = () => ({ copies: copies(), files: stored(dir), database: probe.prepare('PRAGMA data_version').get().data_version });
+  const rest = async () => {
+    const before = observed();
+    for (let pass = 0; pass < 3; pass++) { await controller.reconcile(); controller.badge(); controller.statusSnapshot(); }
+    assert.deepEqual(observed(), before);
+  };
+  const on = controller.statusSnapshot();
+  assert.deepEqual([on.enabled, on.capturing, on.activity, on.pendingEvents, on.error], [true, true, 'idle', 0, null]);
+  assert.equal(probe.prepare('SELECT count(*) AS n FROM commits').get().n, 1, 'the entry appended while on was captured and journaled');
+  await rest();
+
+  preferences.write({ ...defaults, enabled: false }); await controller.settingsChanged();
+  const off = controller.statusSnapshot();
+  assert.deepEqual([off.enabled, off.capturing, off.error], [false, false, null]);
+  await rest();
+  entries.push(userEntry('while-off')); await controller.reconcile();
+  assert.equal(controller.statusSnapshot().pendingEvents, 0);
+  await rest();
+});
+
 test('a Historian that was never switched on reconciles at rest without a journal copy, a file write or a database', async t => {
   const { make, preferences, entries, defaults, dir, ctx } = fixture(t);
   preferences.write({ ...defaults, enabled: false });
@@ -469,4 +498,17 @@ test('a Historian that was never switched on reconciles at rest without a journa
   assert.equal(copies(), 1, 'the journal is copied once, at the first read of the settings');
   assert.equal(existsSync(join(controller.directory, 'journal.sqlite')), false);
   assert.equal(controller.badge(), null);
+});
+
+test('an entry appended after a restart over an unchanged journal is captured', async t => {
+  const { make, entries } = fixture(t); const sent = [];
+  t.mock.method(HistorianWorker.prototype, 'run', async batch => {
+    sent.push(...batch.evidence.map(evidence => evidence.entryId));
+    return { proposals: [], metrics: { responseChars: 2, usage: null }, meta: { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null } };
+  });
+  entries.push(userEntry('before-start'));
+  const first = make(); await first.reconcile(); await first.reconcile(); await first.dispose();
+  const second = make(); t.after(() => second.dispose()); await second.reconcile(); await second.reconcile();
+  entries.push(userEntry('after-restart')); await second.reconcile(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, ['after-restart']);
 });
