@@ -895,7 +895,9 @@ group; the suites of a group run one after the other on its server, the groups s
 (`CHRONICLE_CLICKHOUSE_TEST_GROUPS`: by default as many groups as processors and at most 6; `1` is the serial lane).
 One group runs while no other does, after the others have ended: that of `ClaimOrderLargeClickHouseTest`
 (`chronicleClickHouseSerialSuites` in `build.sbt`), whose case "T11 (25 Nov restart), flag off" makes 700 claims
-that must all be made within the 300 s of the leases they give. The servers of the groups that have ended stay,
+that, until the owner's decision Q387, had to be made within the 300 s of the leases they gave; since Q387 the case
+gives its own bound on this leg (20 minutes) as the lease, and the suite keeps the group until it has been measured
+beside the others without that race. The servers of the groups that have ended stay,
 idle, beside it: by the lane's own samples the six servers together use 2.2 to 2.4 processors and 2.7 to 3.3 GiB
 then, of which that suite's server takes about 1.4 processors and 0.5 to 1.1 GiB (what it takes in the serial lane),
 so the five idle ones about 0.2 processor and 0.45 GiB each (a fresh server that nothing uses: 0.2 processor and

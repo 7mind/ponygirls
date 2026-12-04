@@ -322,7 +322,7 @@ lazy val chronicleTestGroupingSettings: Seq[Setting[?]] = chronicleTestGrouping.
 // Suites of ClickHouseSuites that run while no other group runs, after the other groups have ended: a case of theirs races real time against the leases it
 // gives, and what the other groups take of the host is taken from it. The owner decides which suites: none is added without his word.
 lazy val chronicleClickHouseSerialSuites = Seq(
-  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "700 claims against the 300 s of the leases they give (\"T11 (25 Nov restart), flag off\"): 157 to 201 s beside five other groups, 147 to 155 s in the exclusive group; the suite 742 to 772 s")
+  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "700 claims that raced the leases of 300 s which the case gave on this leg until the owner's decision Q387 (\"T11 (25 Nov restart), flag off\"): 157 to 201 s beside five other groups, 147 to 155 s in the exclusive group; the suite 742 to 772 s. Since Q387 the case gives its own bound there (20 minutes); the suite keeps this group until it has been measured beside the others without that race")
 )
 // Suites of ClickHouseSuites that get a group (and server) of their own: slow ones bound the grouped wall time. Beside the exclusive suite there is none: with
 // six groups the five that run side by side share 2,379 s of suites (the longest group 751 s), and a group for one of the longest (PublicationClickHouseTest
