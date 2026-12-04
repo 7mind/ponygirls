@@ -3,8 +3,8 @@ import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registerDecisions } from "../index.ts";
-import { SqliteDecisionStore } from "../src/store.ts";
+import { registerInbox } from "../index.ts";
+import { SqliteInboxStore } from "../src/store.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 
 function fixture(t) {
@@ -14,7 +14,7 @@ function fixture(t) {
     read() { if (this.failure !== null) throw new Error(this.failure); return { ...this.value }; },
     write(value) { this.value = { ...value }; this.inherited = false; } };
   const entries = [];
-  const dir = mkdtempSync(join(tmpdir(), "decisions-extension-"));
+  const dir = mkdtempSync(join(tmpdir(), "inbox-extension-"));
   const path = join(dir, "decisions", "questions.sqlite");
   const handlers = new Map();
   const commands = new Map();
@@ -50,8 +50,8 @@ function fixture(t) {
       setWidget: (...args) => widgets.push(args),
     },
   };
-  registerDecisions(pi, { preferences, databasePath: path, openStore: (file) => {
-    const store = new SqliteDecisionStore(file);
+  registerInbox(pi, { preferences, databasePath: path, openStore: (file) => {
+    const store = new SqliteInboxStore(file);
     const list = store.list.bind(store);
     const get = store.get.bind(store);
     const generation = store.generation.bind(store);
@@ -76,14 +76,14 @@ function fixture(t) {
   return { path, pi, ctx, entries, messages, widgets, notifications, preferences, shortcuts, start, tick: () => tick(), watching: () => watching,
     reads: () => ({ ...reads }),
     setActive: (value) => { active = value; },
-    active: () => active, tool: () => tool, completions: (prefix) => commands.get("decisions").getArgumentCompletions(prefix),
+    active: () => active, tool: () => tool, completions: (prefix) => commands.get("inbox").getArgumentCompletions(prefix),
     setUnavailable: (value) => { unavailable = value; }, failProject: () => { projectFailure = true; },
     call: async (params, id) => {
       const result = await tool.execute(id, params, undefined, () => {}, ctx);
-      entries.push({ type: "message", message: { role: "toolResult", toolName: "decisions", content: result.content, details: result.details, isError: result.isError } });
+      entries.push({ type: "message", message: { role: "toolResult", toolName: "inbox", content: result.content, details: result.details, isError: result.isError } });
       return result;
     },
-    command: (text) => commands.get("decisions").handler(text, ctx), handlers };
+    command: (text) => commands.get("inbox").handler(text, ctx), handlers };
 }
 
 test("index insertion is durable, bounded, title-free and unchanged revisions do not repeat", async (t) => {
@@ -116,14 +116,14 @@ test("full-notice receipts outside the active branch suppress re-notification", 
 test("persisted full get suppresses notifications but list does not consume an answer receipt", async (t) => {
   const f = fixture(t); f.start();
   await f.call({ action: "ask", question: "[this session] is literal question text" }, "ask");
-  const external = new SqliteDecisionStore(f.path); t.after(() => external.close());
-  external.resolve("project-a", "Q1", 1, "answered", "EXACT answer");
+  const external = new SqliteInboxStore(f.path); t.after(() => external.close());
+  external.resolve("project-a", "Q1", 1, { status: "answered", answer: "EXACT answer" });
   await f.call({ action: "list", status: "all" }, "list");
   const read = await f.call({ action: "get", id: "Q1" }, "get");
   assert.equal(read.details.question, "[this session] is literal question text", "stored question text is never silently stripped");
   f.tick(); f.start(); f.tick();
   assert.equal(f.messages.length, 0);
-  external.resolve("project-a", "Q1", 2, "answered", "REVISED answer");
+  external.resolve("project-a", "Q1", 2, { status: "answered", answer: "REVISED answer" });
   await f.call({ action: "list", status: "all" }, "list-new"); f.tick();
   assert.equal(f.messages.length, 1, "list summaries are not full delivery receipts");
   assert.match(f.messages[0].message.content, /REVISED answer/);
@@ -180,12 +180,12 @@ test("historical answer revisions do not replay identical current answers", asyn
 test('trusted project and session controls preserve the manual inbox and inherited global preference', async t => {
   const f = fixture(t); f.ctx.isProjectTrusted = () => true; f.start();
   const question = await f.call({ action: 'ask', question: 'Retained question' }, 'ask');
-  await f.command('project off'); assert.equal(f.active().includes('decisions'), false);
+  await f.command('project off'); assert.equal(f.active().includes('inbox'), false);
   await f.command('status'); assert.match(f.notifications.at(-1).message, /project override/);
   await f.command(question.details.id); assert.match(f.notifications.at(-1).message, /Retained question/);
-  await f.command('session on'); assert.equal(f.active().includes('decisions'), true);
-  await f.command('session inherit'); assert.equal(f.active().includes('decisions'), false);
-  await f.command('project inherit'); assert.equal(f.active().includes('decisions'), true);
+  await f.command('session on'); assert.equal(f.active().includes('inbox'), true);
+  await f.command('session inherit'); assert.equal(f.active().includes('inbox'), false);
+  await f.command('project inherit'); assert.equal(f.active().includes('inbox'), true);
   assert.equal(f.preferences.read().enabled, true);
 });
 
@@ -198,7 +198,7 @@ test('settings dialog remains available after project binding failure and applie
     panel.render(80);
     if (openings++ === 0) { panel.handleInput(' '); panel.handleInput('\x13'); } else panel.handleInput('\x1b');
   });
-  await f.command('settings'); assert.equal(openings, 2); assert.equal(f.active().includes('decisions'), false);
+  await f.command('settings'); assert.equal(openings, 2); assert.equal(f.active().includes('inbox'), false);
   assert.equal(f.entries.filter(entry => entry.customType === 'ponygirls.decisions.setting').at(-1).data.enabled, false);
 });
 
@@ -210,11 +210,11 @@ test("nonblocking ask creates project questions and a bottom-left badge, list/ge
   assert.equal(result.details.status, "pending");
   assert.match(result.content[0].text, /not an answer/);
   const [key, factory, options] = f.widgets.at(-1);
-  assert.equal(key, "decisions");
+  assert.equal(key, "inbox");
   assert.equal(options.placement, "borderBottomLeft");
   const theme = { bg: (_color, s) => s, fg: (_color, s) => s };
   assert.equal(factory({ requestRender() {} }, theme).render(80)[0], " 📥 1 ");
-  assert.equal(f.shortcuts.get("ctrl+alt+d").description, "Open decisions inbox");
+  assert.equal(f.shortcuts.get("ctrl+alt+d").description, "Open the inbox");
   assert.equal(f.shortcuts.has("ctrl+shift+d"), false, "Pi reserves Ctrl+Shift+D for its global debug handler");
   const tagged = { bg: (color, s) => `[${color}]${s}[/${color}]`, fg: (color, s) => `<${color}>${s}</${color}>` };
   assert.equal(factory({ requestRender() {} }, tagged).render(119)[0], " 📥 <warning>1</warning> ", "this session waits: warning");
@@ -239,9 +239,9 @@ test("the wide badge splits pending questions by session; the narrow badge still
     assert.equal(widget.render(120)[0], ` 📥 <${colour}>${here}+${other}</${colour}><muted> · ⌃⌥D</muted> `);
     assert.equal(widget.renderCompact(80), `📥<${colour}>${here + other}</${colour}>`);
   };
-  const external = new SqliteDecisionStore(f.path);
+  const external = new SqliteInboxStore(f.path);
   t.after(() => external.close());
-  const input = { question: "Other question", context: "", options: [], recommendation: "", sessionId: "other", toolCallId: "other" };
+  const input = { question: "Other question", context: "", options: [], recommended: [], recommendation: "", sessionId: "other", toolCallId: "other" };
   external.ask("project-a", input);
   external.ask("project-a", { ...input, sessionId: "third", toolCallId: "third" });
   external.ask("project-b", input);
@@ -267,10 +267,10 @@ test("agents can review answered and dismissed history with full answers through
   await f.command("answer Q1 Selected option with explanation");
   await f.command("dismiss Q2");
   assert.equal((await f.call({ action: "list" }, "pending")).details.total, 0);
-  const all = (await f.call({ action: "list", status: "all" }, "history")).details.questions;
+  const all = (await f.call({ action: "list", status: "all" }, "history")).details.items;
   assert.deepEqual(all.map((q) => [q.id, q.status]), [["Q1", "answered"], ["Q2", "dismissed"]]);
-  assert.deepEqual((await f.call({ action: "list", status: "answered" }, "answered")).details.questions.map((q) => q.id), ["Q1"]);
-  assert.deepEqual((await f.call({ action: "list", status: "dismissed" }, "dismissed")).details.questions.map((q) => q.id), ["Q2"]);
+  assert.deepEqual((await f.call({ action: "list", status: "answered" }, "answered")).details.items.map((q) => q.id), ["Q1"]);
+  assert.deepEqual((await f.call({ action: "list", status: "dismissed" }, "dismissed")).details.items.map((q) => q.id), ["Q2"]);
   const answer = (await f.call({ action: "get", id: "Q1" }, "answer")).details;
   assert.equal(answer.answer, "Selected option with explanation");
   assert.equal(answer.context, "Original context");
@@ -305,9 +305,9 @@ test("agent resolutions preserve concurrent edits and allow explicit corrections
   const f = fixture(t); f.start();
   await f.call({ action: "ask", question: "Which storage?" }, "first");
   const observed = (await f.call({ action: "get", id: "Q1" }, "read")).details;
-  const external = new SqliteDecisionStore(f.path);
+  const external = new SqliteInboxStore(f.path);
   t.after(() => external.close());
-  external.resolve("project-a", "Q1", 1, "answered", "Newer user answer");
+  external.resolve("project-a", "Q1", 1, { status: "answered", answer: "Newer user answer" });
   for (const action of ["answer", "dismiss"]) {
     await assert.rejects(f.call({ action, id: "Q1", revision: observed.revision,
       ...(action === "answer" ? { answer: "Stale answer" } : {}) }, action), /changed.*reload before saving/);
@@ -332,7 +332,7 @@ test("agent resolutions validate required fields and never silently discard an a
     [{ action: "answer", id: "Q1", revision: 1, answer: "  " }, /nonempty/],
     [{ action: "answer", id: "Q1", revision: 1, answer: "x".repeat(16001) }, /at most 16000/],
     [{ action: "dismiss", id: "Q1", revision: 1, answer: "Do not discard" }, /answer.*only.*answer/],
-    [{ action: "answer", id: "Q0", revision: 1, answer: "yes" }, /question ID/],
+    [{ action: "answer", id: "Q0", revision: 1, answer: "yes" }, /item ID/],
     [{ action: "dismiss", id: "Q2", revision: 1 }, /not found/],
     [{ action: "dismiss", id: "Q1", revision: 0 }, /revision must be/],
   ]) await assert.rejects(f.call(params, "invalid"), error);
@@ -351,13 +351,13 @@ test("agent guidance requires explicit chat evidence and revision-checked record
   assert.match(tool.description, /answer.*dismiss/);
   assert.doesNotMatch(tool.description, /Only the user can answer/);
   // Specified by the user: a question names its two parties, since an option in the first person reads as the user's own words.
-  assert.match(tool.description, /write question, context, options and recommendation in the third person: "the assistant" and "the user", never I, we or you\./);
+  assert.match(tool.description, /write every text in the third person: "the assistant" and "the user", never I, we or you\./);
   const guidance = tool.promptGuidelines.join("\n");
   assert.match(guidance, /chat/);
   assert.match(guidance, /answer.*dismiss/);
   assert.match(guidance, /revision/);
   assert.match(guidance, /ambiguous/);
-  assert.match(f.handlers.get("before_agent_start")({}, f.ctx).message.content, /Use decisions get/);
+  assert.match(f.handlers.get("before_agent_start")({}, f.ctx).message.content, /Use inbox get/);
   assert.match(tool.parameters.properties.question.description, /no question IDs, status, or session-origin labels/);
 });
 
@@ -369,7 +369,7 @@ test("origin session is persisted and current-session markers follow session swi
   const assertSession = async (sessionId, expected) => {
     f.ctx.sessionManager.getSessionId = () => sessionId;
     f.start();
-    const listed = (await f.call({ action: "list", status: "all" }, "list")).details.questions;
+    const listed = (await f.call({ action: "list", status: "all" }, "list")).details.items;
     assert.equal(listed[0].sessionId, "origin");
     assert.equal(listed[0].isCurrentSession, expected);
     const beforeGet = f.handlers.get("before_agent_start")({}, f.ctx);
@@ -412,14 +412,14 @@ test("answer/revision notices wake the origin once, clear badge, and retain full
 test("another session's answer is discovered; other projects/sessions do not wake this agent", async (t) => {
   const f = fixture(t); f.start();
   await f.call({ action: "ask", question: "Origin question" }, "own");
-  const external = new SqliteDecisionStore(f.path);
+  const external = new SqliteInboxStore(f.path);
   t.after(() => external.close());
-  external.resolve("project-a", "Q1", 1, "answered", "external answer");
-  const input = { question: "Other", context: "", options: [], recommendation: "", sessionId: "other", toolCallId: "other" };
+  external.resolve("project-a", "Q1", 1, { status: "answered", answer: "external answer" });
+  const input = { question: "Other", context: "", options: [], recommended: [], recommendation: "", sessionId: "other", toolCallId: "other" };
   const other = external.ask("project-a", input);
-  external.resolve("project-a", other.id, 1, "answered", "not for origin");
+  external.resolve("project-a", other.id, 1, { status: "answered", answer: "not for origin" });
   const foreign = external.ask("project-b", { ...input, sessionId: "origin" });
-  external.resolve("project-b", foreign.id, 1, "answered", "foreign answer");
+  external.resolve("project-b", foreign.id, 1, { status: "answered", answer: "foreign answer" });
   f.tick();
   assert.equal(f.messages.length, 1);
   assert.match(f.messages[0].message.content, /external answer/);
@@ -481,11 +481,11 @@ test("list paginates summaries, filter defaults pending, shutdown stops the watc
   const f = fixture(t); f.start();
   for (let i = 0; i < 12; i++) await f.call({ action: "ask", question: `Question ${i}` }, `call-${i}`);
   const first = (await f.call({ action: "list" }, "list")).details;
-  assert.equal(first.questions.length, 10);
+  assert.equal(first.items.length, 10);
   assert.equal(first.nextOffset, 10);
-  assert.equal("context" in first.questions[0], false);
+  assert.equal("context" in first.items[0], false);
   const second = (await f.call({ action: "list", offset: 10 }, "list")).details;
-  assert.equal(second.questions.length, 2);
+  assert.equal(second.items.length, 2);
   assert.equal(second.nextOffset, null);
   await f.command("answer Q1 yes");
   assert.equal((await f.call({ action: "list" }, "list")).details.total, 11);
@@ -499,26 +499,26 @@ test("question lists prioritize the active session by creation time", async (t) 
   const start = Date.parse("2026-01-01T00:00:00Z");
   t.mock.timers.enable({ apis: ["Date"], now: start });
   const f = fixture(t); f.start();
-  const store = new SqliteDecisionStore(f.path);
+  const store = new SqliteInboxStore(f.path);
   t.after(() => store.close());
   for (const [index, [sessionId, minute]] of [["other", 1], ["origin", 4], ["other", 0], ["origin", 2], ["origin", 4], ["origin", 3]].entries()) {
     t.mock.timers.setTime(start + minute * 60_000);
-    store.ask("project-a", { question: `Question ${index + 1}?`, context: "", options: [], recommendation: "", sessionId, toolCallId: `question-${index}` });
+    store.ask("project-a", { question: `Question ${index + 1}?`, context: "", options: [], recommended: [], recommendation: "", sessionId, toolCallId: `question-${index}` });
   }
   t.mock.timers.setTime(start + 5 * 60_000);
-  store.resolve("project-a", "Q4", 1, "answered", "Saved answer");
+  store.resolve("project-a", "Q4", 1, { status: "answered", answer: "Saved answer" });
 
   const pending = ["Q6", "Q2", "Q5", "Q1", "Q3"];
   const all = ["Q4", ...pending];
   await t.test("tool pagination applies to the ordered, status-filtered list", async () => {
     const first = (await f.call({ action: "list", limit: 2 }, "first")).details;
-    assert.deepEqual(first.questions.map(q => q.id), pending.slice(0, 2));
+    assert.deepEqual(first.items.map(q => q.id), pending.slice(0, 2));
     assert.equal(first.nextOffset, 2);
     const next = (await f.call({ action: "list", offset: first.nextOffset }, "next")).details;
-    assert.deepEqual(next.questions.map(q => q.id), pending.slice(2));
+    assert.deepEqual(next.items.map(q => q.id), pending.slice(2));
     assert.equal(next.nextOffset, null);
     const history = (await f.call({ action: "list", status: "all" }, "history")).details;
-    assert.deepEqual(history.questions.map(q => q.id), all);
+    assert.deepEqual(history.items.map(q => q.id), all);
   });
   await t.test("non-TUI command summaries", async () => {
     await f.command("");
@@ -568,11 +568,11 @@ test("a failed session start never lets historical answers reach the provider", 
 test("session OFF hides the tool and suppresses badges, reminders and answer wake-ups without losing questions", async (t) => {
   const f = fixture(t); f.start();
   await f.call({ action: "ask", question: "Keep this question" }, "own");
-  assert.ok(f.active().includes("decisions"));
+  assert.ok(f.active().includes("inbox"));
   await f.command("off");
   assert.deepEqual(f.preferences.read(), { enabled: true });
   assert.equal(f.tool().exposure, "hidden");
-  assert.ok(!f.active().includes("decisions"));
+  assert.ok(!f.active().includes("inbox"));
   assert.equal(f.widgets.at(-1)[1], undefined);
   assert.equal(f.handlers.get("before_agent_start")({}, f.ctx), undefined);
   await assert.rejects(f.call({ action: "ask", question: "Must not be created" }, "disabled"), /disabled/i);
@@ -583,13 +583,13 @@ test("session OFF hides the tool and suppresses badges, reminders and answer wak
   assert.match(f.notifications.at(-1).message, /Q1 \[answered\]/);
   await f.command("on");
   assert.equal(f.tool().exposure, "direct");
-  assert.ok(f.active().includes("decisions"));
+  assert.ok(f.active().includes("inbox"));
   assert.equal(f.messages.length, 1, "missed answers are delivered on re-enable");
   assert.match(f.messages[0].message.content, /Kept while disabled/);
   f.tick(); assert.equal(f.messages.length, 1);
 });
 
-test("disabled context omits automatic decisions messages without mutating transcript history", async (t) => {
+test("disabled context omits automatic inbox messages without mutating transcript history", async (t) => {
   const f = fixture(t); f.start();
   await f.call({ action: "ask", question: "Pending" }, "own");
   const reminder = { role: "custom", ...f.handlers.get("before_agent_start")({}, f.ctx).message };
@@ -608,36 +608,36 @@ test("global defaults are observed on requests and polls; explicit session setti
   await f.command("status"); assert.match(f.notifications.at(-1).message, /ON.*inherited global default/);
   await f.command("default off");
   assert.deepEqual(f.preferences.read(), { enabled: false });
-  assert.ok(!f.active().includes("decisions"));
+  assert.ok(!f.active().includes("inbox"));
   await f.command("on");
   assert.deepEqual(f.preferences.read(), { enabled: false });
   await f.command("status"); assert.match(f.notifications.at(-1).message, /ON.*session override; global default OFF/);
   await f.command("inherit");
-  assert.ok(!f.active().includes("decisions"));
+  assert.ok(!f.active().includes("inbox"));
   f.preferences.write({ enabled: true }); f.tick();
-  assert.ok(f.active().includes("decisions"));
+  assert.ok(f.active().includes("inbox"));
   await f.command("off");
   f.preferences.write({ enabled: false }); f.tick();
   f.preferences.write({ enabled: true });
   assert.equal(f.handlers.get("before_agent_start")({}, f.ctx), undefined);
-  assert.ok(!f.active().includes("decisions"));
-  await f.command("inherit"); assert.ok(f.active().includes("decisions"));
+  assert.ok(!f.active().includes("inbox"));
+  await f.command("inherit"); assert.ok(f.active().includes("inbox"));
   f.preferences.write({ enabled: false });
   f.handlers.get("context")({ messages: [] }, f.ctx);
-  assert.ok(!f.active().includes("decisions"));
+  assert.ok(!f.active().includes("inbox"));
 });
 
 test("session controls survive restart and branch navigation while new session IDs inherit", async (t) => {
   const f = fixture(t); f.start();
   await f.command("off"); f.start();
-  assert.ok(!f.active().includes("decisions"));
+  assert.ok(!f.active().includes("inbox"));
   f.handlers.get("session_tree")({}, f.ctx);
-  assert.ok(!f.active().includes("decisions"));
+  assert.ok(!f.active().includes("inbox"));
   f.ctx.sessionManager.getSessionId = () => "fork"; f.start();
-  assert.ok(f.active().includes("decisions"));
+  assert.ok(f.active().includes("inbox"));
   f.ctx.sessionManager.getSessionId = () => "origin"; f.start();
-  assert.ok(!f.active().includes("decisions"));
-  await f.command("inherit"); assert.ok(f.active().includes("decisions"));
+  assert.ok(!f.active().includes("inbox"));
+  await f.command("inherit"); assert.ok(f.active().includes("inbox"));
 });
 
 test("corrupt defaults disable automation visibly even with a session ON, and recover", async (t) => {
@@ -650,7 +650,7 @@ test("corrupt defaults disable automation visibly even with a session ON, and re
   await f.command("status"); assert.match(f.notifications.at(-1).message, /ERROR/);
   assert.equal(f.handlers.get("before_agent_start")({}, f.ctx), undefined);
   f.preferences.failure = null; f.tick();
-  assert.ok(f.active().includes("decisions"));
+  assert.ok(f.active().includes("inbox"));
 });
 
 test("invalid controls do not mutate defaults or session records; write failures never report success", async (t) => {
@@ -705,10 +705,10 @@ test("status and ordinary refreshes respect manual tool deactivation; ON and tre
   await f.command("status"); f.tick();
   f.handlers.get("context")({ messages: [] }, f.ctx);
   assert.deepEqual(f.active(), ["bash"]);
-  await f.command("on"); assert.ok(f.active().includes("decisions"));
+  await f.command("on"); assert.ok(f.active().includes("inbox"));
   f.setActive(["bash"]);
   f.handlers.get("session_tree")({}, f.ctx);
-  assert.ok(f.active().includes("decisions"));
+  assert.ok(f.active().includes("inbox"));
 });
 
 test("corrupt session override stops automation and a later explicit setting repairs it", async (t) => {
@@ -718,12 +718,12 @@ test("corrupt session override stops automation and a later explicit setting rep
   assert.equal(f.tool().exposure, "hidden");
   assert.match(f.notifications.at(-1).message, /session setting/);
   await f.command("inherit");
-  assert.ok(f.active().includes("decisions"));
+  assert.ok(f.active().includes("inbox"));
   f.pi.appendEntry = () => { throw new Error("append denied"); };
   await f.command("off");
   assert.equal(f.notifications.at(-1).level, "error");
   assert.match(f.notifications.at(-1).message, /append denied/);
-  assert.ok(f.active().includes("decisions"));
+  assert.ok(f.active().includes("inbox"));
 });
 
 // Behavioral-Active × Blackbox × Group; regression: a badge could open but not close its pane.
@@ -830,9 +830,9 @@ test("same-owner polling preserves registration while counts, external revisions
   f.tick();
   assert.equal(f.widgets.length, count, "unchanged polling must not replace the registered component");
   assert.equal(mounted.current(), badge);
-  const external = new SqliteDecisionStore(f.path);
+  const external = new SqliteInboxStore(f.path);
   t.after(() => external.close());
-  external.ask("project-a", { question: "Other", context: "", options: [], recommendation: "", sessionId: "other", toolCallId: "other" });
+  external.ask("project-a", { question: "Other", context: "", options: [], recommended: [], recommendation: "", sessionId: "other", toolCallId: "other" });
   f.tick();
   assert.equal(mounted.current(), badge);
   assert.match(badge.render(100)[0], /📥 2/);
@@ -842,7 +842,7 @@ test("same-owner polling preserves registration while counts, external revisions
   t.mock.timers.tick(60_000);
   f.tick();
   assert.match(pane.render(120).join("\n"), /created 1m ago/);
-  external.resolve("project-a", "Q1", 1, "answered", "External answer");
+  external.resolve("project-a", "Q1", 1, { status: "answered", answer: "External answer" });
   f.tick();
   assert.equal(mounted.current(), badge);
   assert.match(badge.render(100)[0], /📥 1/);
@@ -919,9 +919,9 @@ test("an idle poll reads neither the stored questions nor the session journal, a
   assert.deepEqual(f.reads(), reads, "nothing changed: no list and no journal copy");
   assert.equal(f.widgets.length, widgets);
   assert.equal(mounted.renders(), renders, "an unchanged badge is not repainted");
-  const external = new SqliteDecisionStore(f.path);
+  const external = new SqliteInboxStore(f.path);
   t.after(() => external.close());
-  external.resolve("project-a", "Q1", 1, "answered", "External answer");
+  external.resolve("project-a", "Q1", 1, { status: "answered", answer: "External answer" });
   f.tick();
   assert.equal(f.reads().list, reads.list + 1, "one reload after a stored change");
   assert.equal(f.messages.length, 1);
@@ -942,9 +942,9 @@ test("the badge is repainted when its counts change", async (t) => {
   f.start();
   await f.call({ action: "ask", question: "First" }, "first");
   const renders = mounted.renders();
-  const external = new SqliteDecisionStore(f.path);
+  const external = new SqliteInboxStore(f.path);
   t.after(() => external.close());
-  external.ask("project-a", { question: "Other", context: "", options: [], recommendation: "", sessionId: "other", toolCallId: "other" });
+  external.ask("project-a", { question: "Other", context: "", options: [], recommended: [], recommendation: "", sessionId: "other", toolCallId: "other" });
   f.tick();
   assert.equal(mounted.renders(), renders + 1);
   assert.match(mounted.current().render(100)[0], /📥 2/);
@@ -968,6 +968,211 @@ test("scrolling the open inbox and completing ids read the stored questions once
   assert.equal(f.reads().list, lists, "frames, key presses and completions reuse the questions read last");
   pane.handleInput("\x1b");
   await command;
+});
+
+// Specified by the user: an agent that needs the operator to do something posts an operator action into the inbox.
+test("an operator action is requested without blocking, counted by the badge, and listed and read with its kind", async (t) => {
+  const f = fixture(t); f.start();
+  const result = await f.call({ action: "request", request: "Merge MR !12", instructions: "Press **Merge**.", context: "Part 2 waits on it." }, "request-1");
+  assert.deepEqual([result.details.id, result.details.kind, result.details.status, result.details.note], ["OA1", "action", "pending", null]);
+  assert.match(result.content[0].text, /^OA1 created \(pending\)\. The user can report it done via \/inbox or chat;.*a pending action is neither performed nor approved\.$/);
+  const theme = { bg: (_color, text) => text, fg: (_color, text) => text };
+  assert.equal(f.widgets.at(-1)[1]({ requestRender() {} }, theme).render(80)[0], " 📥 1 ");
+  assert.equal((await f.call({ action: "request", request: "Another text, same call" }, "request-1")).details.id, "OA1", "a repeated call creates nothing");
+  assert.equal((await f.call({ action: "ask", question: "And a question?" }, "ask-1")).details.id, "Q1");
+  const listed = (await f.call({ action: "list" }, "list")).details;
+  assert.deepEqual(listed.items, [
+    { id: "OA1", kind: "action", request: "Merge MR !12", status: "pending", revision: 1, sessionId: "origin", isCurrentSession: true },
+    { id: "Q1", kind: "question", question: "And a question?", status: "pending", revision: 1, sessionId: "origin", isCurrentSession: true },
+  ]);
+  assert.equal(f.widgets.at(-1)[1]({ requestRender() {} }, theme).render(80)[0], " 📥 2 ");
+  const read = (await f.call({ action: "get", id: "oa1" }, "get")).details;
+  assert.deepEqual([read.instructions, read.context, read.note, read.isCurrentSession], ["Press **Merge**.", "Part 2 waits on it.", null, true]);
+  assert.equal(JSON.parse((await f.call({ action: "get", id: "OA1" }, "get-2")).content[0].text).request, "Merge MR !12");
+  await f.command("");
+  assert.equal(f.notifications.at(-1).message, "OA1 [pending] Merge MR !12\nOrigin: current session\nQ1 [pending] And a question?\nOrigin: current session");
+  await f.command("oa1");
+  assert.equal(JSON.parse(f.notifications.at(-1).message).instructions, "Press **Merge**.");
+  assert.deepEqual(f.completions("done ").map((item) => item.value), ["done OA1 "]);
+  assert.equal(f.messages.length, 0, "nothing was reported yet");
+});
+
+test("the user's report on an action reaches the requesting session once, with the note and with what it does not allow", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "request", request: "Merge MR !12" }, "request");
+  await f.command("done OA1 Merged; pipeline #7 is green");
+  assert.equal(f.messages.length, 1);
+  assert.deepEqual(f.messages[0].options, { triggerTurn: true, deliverAs: "steer" });
+  assert.equal(f.messages[0].message.customType, "inbox-notice");
+  assert.equal(f.messages[0].message.content, [
+    "Operator action update\nProject: project-a\nID: OA1\nRevision: 2\nStatus: done\nOrigin: current session",
+    "Requested action:\nMerge MR !12",
+    "The user reports this action as done.",
+    "User's note:\nMerged; pipeline #7 is green",
+    "Check the result where it can be observed before relying on it. A report on this action gives no broader authorization.",
+  ].join("\n\n"));
+  assert.equal(f.widgets.at(-1)[1], undefined, "nothing is pending any more");
+  f.tick(); f.tick();
+  assert.equal(f.messages.length, 1);
+  await f.command("reopen OA1");
+  assert.match(f.messages[1].message.content, /Status: pending[\s\S]*The user reopened this request\. Any previous report has been withdrawn; the action is pending again\.$/);
+  assert.equal((await f.call({ action: "get", id: "OA1" }, "get")).details.note, null);
+  await f.command("dismiss OA1 Not needed: the export goes elsewhere");
+  assert.match(f.messages[2].message.content, /Status: dismissed[\s\S]*The user dismissed this request: the action was not performed\.\n\nUser's note:\nNot needed: the export goes elsewhere\n\nThis is not approval to perform the action or to reach its effect another way\.$/);
+  await f.command("done OA1");
+  assert.match(f.messages[3].message.content, /The user reports this action as done\.\n\nCheck the result/, "no note, no note section");
+  assert.equal(f.messages.length, 4);
+  f.entries.push(...f.messages.map(({ message }) => ({ type: "custom_message", ...message })));
+  f.start(); f.tick();
+  assert.equal(f.messages.length, 4, "journaled notices are receipts after a restart");
+});
+
+test("another session's report on this session's action is discovered; its own actions do not wake this one", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "request", request: "Log in to GitLab" }, "own");
+  const external = new SqliteInboxStore(f.path);
+  t.after(() => external.close());
+  const theirs = external.request("project-a", { request: "Theirs", instructions: "", context: "", sessionId: "other", toolCallId: "other" });
+  external.resolve("project-a", theirs.id, 1, { status: "done", note: "not for origin" });
+  const foreign = external.request("project-b", { request: "Foreign", instructions: "", context: "", sessionId: "origin", toolCallId: "foreign" });
+  external.resolve("project-b", foreign.id, 1, { status: "done", note: "another project" });
+  f.tick();
+  assert.equal(f.messages.length, 0);
+  external.resolve("project-a", "OA1", 1, { status: "dismissed", note: "Use the cached result" });
+  f.tick();
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0].message.content, /ID: OA1[\s\S]*Use the cached result/);
+  const index = f.handlers.get("before_agent_start")({}, f.ctx).message;
+  assert.equal(index.customType, "inbox-index");
+  assert.match(index.content, /^Inbox — same project, index only\nDone in other sessions: OA2\n/);
+  assert.doesNotMatch(index.content, /OA1|Theirs|not for origin/);
+});
+
+test("agents record what the user said in chat about an action, at the observed revision", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "request", request: "Log in to GitLab" }, "first");
+  await f.call({ action: "request", request: "Ask for quota" }, "second");
+  const saved = await f.call({ action: "done", id: "oa1", revision: 1, note: " Logged in at 09:10. " }, "done");
+  assert.deepEqual([saved.details.status, saved.details.revision, saved.details.note], ["done", 2, "Logged in at 09:10."]);
+  assert.equal(JSON.parse(saved.content[0].text).note, "Logged in at 09:10.");
+  const dismissed = await f.call({ action: "dismiss", id: "OA2", revision: 1, note: "The user will not ask for more quota." }, "dismiss");
+  assert.deepEqual([dismissed.details.status, dismissed.details.note], ["dismissed", "The user will not ask for more quota."]);
+  assert.equal((await f.call({ action: "done", id: "OA2", revision: 2 }, "after all")).details.note, null, "done without a note records none");
+  await assert.rejects(f.call({ action: "done", id: "OA1", revision: 1, note: "stale" }, "stale"), /changed.*reload before saving/);
+  assert.deepEqual((await f.call({ action: "list", status: "done" }, "done-list")).details.items.map((item) => item.id), ["OA1", "OA2"]);
+  assert.equal(f.messages.length, 0, "full tool responses are already the delivery");
+  f.tick(); assert.equal(f.messages.length, 0);
+});
+
+test("a call that mixes questions and actions is refused and changes nothing", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "ask", question: "Pending?" }, "question");
+  await f.call({ action: "request", request: "Pending action" }, "action");
+  for (const [params, error] of [
+    [{ action: "ask", question: "x", request: "y" }, /request belongs to request, not to ask/],
+    [{ action: "ask", question: "x", instructions: "y" }, /instructions belongs to request, not to ask/],
+    [{ action: "ask", request: "x" }, /question is required for ask; an action for the user is requested with request/],
+    [{ action: "request" }, /request is required for request/],
+    [{ action: "request", question: "x" }, /request is required for request; a question is asked with ask/],
+    [{ action: "request", request: "x", options: ["a"] }, /options belongs to ask, not to request/],
+    [{ action: "request", request: "x", recommended: [1], recommendation: "r" }, /recommended, recommendation belong to ask, not to request/],
+    [{ action: "answer", id: "OA1", revision: 1, answer: "yes" }, /OA1 is an operator action: record the user's report with done, or dismiss/],
+    [{ action: "done", id: "Q1", revision: 1 }, /Q1 is a question: record the user's answer with answer, or dismiss/],
+    [{ action: "done", id: "OA1", revision: 1, answer: "yes" }, /answer is only allowed for answer/],
+    [{ action: "dismiss", id: "Q1", revision: 1, note: "why" }, /a dismissed question records no text; note is for operator actions/],
+    [{ action: "answer", id: "Q1", revision: 1, answer: "a", note: "n" }, /note belongs to done or dismiss, not to answer/],
+    [{ action: "done", id: "OA1" }, /revision is required for done/],
+    [{ action: "done", revision: 1 }, /id is required for done/],
+    [{ action: "done", id: "OA1", revision: 1, note: "x".repeat(16001) }, /at most 16000/],
+    [{ action: "get", id: "OA9" }, /OA9 was not found/],
+    [{ action: "get", id: "X1" }, /item ID/],
+  ]) await assert.rejects(f.call(params, "invalid"), error, JSON.stringify(params).slice(0, 80));
+  const all = (await f.call({ action: "list", status: "all" }, "all")).details;
+  assert.deepEqual(all.items.map((item) => `${item.id}:${item.status}:${item.revision}`), ["Q1:pending:1", "OA1:pending:1"]);
+  for (const [command, error] of [["answer OA1 yes", /OA1 is an operator action; use done OA1 \[note\] or dismiss OA1 \[note\]/], ["done Q1", /Q1 is a question; use answer Q1 <text> or dismiss Q1/],
+    ["dismiss Q1 because", /dismiss takes only the ID of a question/], ["reopen OA1 now", /reopen takes only an item ID/], ["done OA7", /OA7 was not found/], ["finish OA1", /Usage: \/inbox/]]) {
+    await f.command(command);
+    assert.equal(f.notifications.at(-1).level, "error", command);
+    assert.match(f.notifications.at(-1).message, error);
+  }
+  assert.equal((await f.call({ action: "list", status: "all" }, "after")).details.total, 2);
+  assert.equal(f.messages.length, 0);
+});
+
+// Specified by the user: the model marks the answers it suggests and lists the options with the most sensible first.
+test("recommended options are stored with the question and the tool tells the model to order and mark them", async (t) => {
+  const f = fixture(t); f.start();
+  const asked = await f.call({ action: "ask", question: "Which?", options: ["A", "B", "C"], recommended: [1, 3], recommendation: "A or C" }, "ask");
+  assert.deepEqual(asked.details.recommended, [1, 3]);
+  assert.deepEqual(JSON.parse((await f.call({ action: "get", id: "Q1" }, "get")).content[0].text).recommended, [1, 3]);
+  assert.deepEqual((await f.call({ action: "ask", question: "Unmarked?", options: ["A"] }, "plain")).details.recommended, []);
+  for (const [recommended, error] of [[[4], /distinct options by number, 1 to 3/], [[0], /distinct options by number/], [[1, 1], /distinct options by number/], [[1, 2, 3, 1], /at most one per option/]]) {
+    await assert.rejects(f.call({ action: "ask", question: "Bad marks?", options: ["A", "B", "C"], recommended }, "bad"), error);
+  }
+  await assert.rejects(f.call({ action: "ask", question: "No options?", recommended: [1] }, "none"), /at most one per option/);
+  assert.equal((await f.call({ action: "list" }, "list")).details.total, 2, "a refused ask creates nothing");
+  const tool = f.tool();
+  assert.match(tool.parameters.properties.options.description, /possible answers, the most advisable first/);
+  assert.match(tool.parameters.properties.recommended.description, /numbers of the options you recommend, counted from 1/);
+  const guidance = tool.promptGuidelines.join("\n");
+  assert.match(guidance, /the most advisable option first, and name the options you recommend/);
+});
+
+test("the tool says what an operator action is and when one is requested", async (t) => {
+  const f = fixture(t); f.start();
+  const tool = f.tool();
+  assert.equal(tool.name, "inbox");
+  assert.deepEqual(tool.parameters.properties.action.enum, ["ask", "request", "list", "get", "answer", "done", "dismiss"]);
+  assert.deepEqual(tool.parameters.properties.status.enum, ["pending", "answered", "done", "dismissed", "all"]);
+  assert.match(tool.description, /ask a question the user has to decide \(ask\), request an action only the user can take \(request\)/);
+  assert.match(tool.description, /Q1, Q2, etc\. for questions; OA1, OA2, etc\. for operator actions/);
+  assert.match(tool.description, /a dismissed operator action was not performed/);
+  const guidance = tool.promptGuidelines.join("\n");
+  assert.match(guidance, /When the user has to do something themselves \(a merge, a login, a command outside the assistant's reach, a message to another team\), request it as an operator action with exact instructions and what waits on it\./);
+  assert.match(guidance, /inbox answer for a question, done for an operator action they say they performed, dismiss when/);
+  assert.match(tool.parameters.properties.request.description, /what the user is asked to do, in one sentence/);
+  assert.match(tool.parameters.properties.note.description, /done, or dismiss of an operator action/);
+});
+
+// Sessions that ran the extension as "decisions" journaled its tool results and notices under that name.
+test("journals written under the extension's earlier names keep their receipts and their projection", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 FIRST");
+  const earlier = { ...f.messages[0].message, customType: "decisions-answer" };
+  f.entries.push({ type: "custom_message", ...earlier });
+  f.start(); f.tick();
+  assert.equal(f.messages.length, 1, "a notice journaled under the earlier type is a receipt");
+  await f.command("answer Q1 SECOND");
+  assert.equal(f.messages.length, 2);
+  const projected = f.handlers.get("context")({ messages: [{ role: "custom", ...earlier }] }, f.ctx).messages;
+  assert.match(projected[0].content, /^Decision Q1: historical revision 2 is superseded\. Current status: answered \(revision 3\)\. Do not act on the historical answer\. Use inbox get for current details\.$/);
+  const external = new SqliteInboxStore(f.path);
+  t.after(() => external.close());
+  const current = external.get("project-a", "Q1");
+  f.entries.push({ type: "message", message: { role: "toolResult", toolName: "decisions", content: [{ type: "text", text: JSON.stringify(current) }], details: current } });
+  f.start(); f.tick();
+  assert.equal(f.messages.length, 2, "a revision the tool showed in full under its earlier name is not delivered again");
+  await f.command("off");
+  const index = { role: "custom", customType: "decisions-context", content: "Q1 [pending] x", details: null };
+  assert.deepEqual(f.handlers.get("context")({ messages: [{ role: "custom", ...earlier }, index] }, f.ctx).messages, [], "OFF filters the earlier types as well");
+});
+
+test("the pane reports an action done through the store, and the requesting session is told", async (t) => {
+  const f = fixture(t);
+  f.ctx.mode = "tui";
+  const theme = { bg: (_color, text) => text, fg: (_color, text) => text, bold: (text) => text, italic: (text) => text, underline: (text) => text, strikethrough: (text) => text };
+  let pane;
+  f.ctx.ui.custom = (factory) => new Promise((resolve) => { pane = factory({ terminal: { rows: 30 }, requestRender() {} }, theme, {}, resolve); });
+  f.start();
+  await f.call({ action: "request", request: "Merge MR !12", instructions: "Press Merge." }, "request");
+  const command = f.command("OA1");
+  assert.match(pane.render(100).join("\n"), /OA1 {3}! pending {3}\[this session\]\nAction\n {2}Merge MR !12\s*\nInstructions\n {2}Press Merge\./);
+  for (const key of ["x", "Merged.", "\x13"]) pane.handleInput(key);
+  await command;
+  assert.equal(f.messages.length, 1, "the last pending item was reported done: the pane closed and the session is told");
+  assert.match(f.messages[0].message.content, /Status: done[\s\S]*User's note:\nMerged\./);
+  assert.equal((await f.call({ action: "get", id: "OA1" }, "get")).details.note, "Merged.");
 });
 
 // BG regression: toggle grammar must use the same full-prefix replacement as IDs.

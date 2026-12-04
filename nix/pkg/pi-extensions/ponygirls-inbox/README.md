@@ -1,9 +1,26 @@
-# Decisions
+# Inbox
 
-A persistent, asynchronous question inbox for Pi. Asking records a question and
-returns immediately; it does **not** open a modal or suspend the agent. Unanswered
-questions are not permission to choose an answer. The agent should continue only
-independent work and explain what remains dependent on the decision.
+The user's persistent, asynchronous inbox for Pi, per project. It holds two kinds
+of items that an agent posts and the user resolves:
+
+- a **question** (`Q1`, `Q2`, …): something the user decides. It has context,
+  options (the most advisable first, the recommended ones marked) and a
+  recommendation; the user answers or dismisses it.
+- an **operator action** (`OA1`, `OA2`, …): something only the user can do, such
+  as a merge, a login, a command outside the agent's reach or a message to another
+  team. It has instructions and context; the user reports it done or dismisses it,
+  each with an optional note.
+
+Posting records the item and returns immediately; it does **not** open a modal or
+suspend the agent. An unanswered question is not permission to choose an answer,
+and a pending or dismissed operator action is neither performed nor approved. The
+agent should continue only independent work and say what waits on the item.
+
+The extension was called `ponygirls-decisions` (tool `decisions`, command
+`/decisions`) while it held questions only. Stored data kept its names: the
+database path, the preference files and the session setting record below still
+say `decisions`, and receipts journaled under the earlier tool and message names
+keep counting.
 
 ## Use
 
@@ -14,64 +31,82 @@ next configuration activation. To try it without activation:
 pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
 ```
 
-- `/decisions` or **⌃⌥D** opens the project's pending inbox (⌃ = Control, ⌥ = Alt).
-- `/decisions Q12` opens a particular question, including answered history.
-- The **📥 K+M · ⌃⌥D** badge separates unanswered questions from this session
-  (`K`) and the project's other sessions (`M`) at 120 columns or more, when
+- `/inbox` or **⌃⌥D** opens the project's pending inbox (⌃ = Control, ⌥ = Alt).
+- `/inbox Q12` or `/inbox OA3` opens a particular item, including resolved history.
+- The **📥 K+M · ⌃⌥D** badge separates the pending items of this session (`K`)
+  from those of the project's other sessions (`M`) at 120 columns or more, when
   it fits. Narrower terminals show the project total (`📥 N`, or `📥N` in a
-  tight slot). The count warns when this session has pending questions and is
+  tight slot). The count warns when this session has pending items and is
   muted otherwise. The badge is clickable in fullscreen or regular mode with
   `regularMouse` enabled, and disappears when nothing is pending.
 - The inbox frame shows `pending N` / `all` tabs and the repository name (the
   directory owning the Git common directory, so worktrees show the main repository).
-  Questions originating in the active session carry a `[this session]` marker in
+  Both kinds share one list. A row shows the id, the status (`? pending` for a
+  question, `! pending` for an operator action, `✓ answered`, `✓ done`,
+  `– dismissed`) and the question or the requested action.
+  Items originating in the active session carry a `[this session]` marker in
   both tabs and in detail. They appear first in both tabs, in non-TUI summaries,
-  and in question-ID completions, oldest by creation time first. Ties and questions
-  from other sessions follow ascending question number. Rows show creation and
-  last-modification ages (for example, `2h 30m ago`); the preview and detail show
-  both ages alongside UTC timestamps at minute precision. Long questions are
-  ellipsized to reserve room for both ages; narrow rows place ages below the
-  question instead. Ages refresh while the inbox is open. Detail also shows the full originating
-  session ID.
-- The inbox supports keyboard navigation, Markdown context and recommendations,
-  suggested answers, and a multiline free-form answer editor. Answers are saved
-  explicitly, never by merely moving the selection. Press Escape twice in a row
-  to leave a modified multiline answer. Editing the same question at the same
-  revision restores the draft, even after closing the inbox. Drafts are kept in
-  memory for the current Pi session only; saving clears the draft for that
-  question.
-  Saving the final pending answer automatically closes the pane. Editing history
-  or dismissing a question keeps it open.
+  and in ID completions, oldest by creation time first. Items of other sessions
+  follow in creation order; within a kind, ties follow the ascending number. Rows
+  show creation and last-modification ages (for example, `2h 30m ago`). Long titles
+  are ellipsized to reserve room for both ages; narrow rows place ages below the
+  title instead. Ages refresh while the inbox is open.
+- The preview below the list and the detail view show the item: for a question its
+  text, context, options and recommendation; for an operator action its request,
+  instructions and context. Both ages with UTC timestamps at minute precision, the
+  saved answer or the user's note, and the full originating session ID follow.
+  Recommended options carry a ★ and the accent colour.
+- An option of a question is chosen where it stands, in the list and in the detail
+  view: **1–9** chooses that option (**o** the first), **↑/↓** and the digits move
+  the choice, and the question, its context and the recommendation stay in view.
+  **^S** saves the chosen option as the answer, **e** edits its text first, **esc**
+  discards the choice.
+- Free text (an answer, or the note of an operator action) is written in a
+  multiline editor below the item it belongs to; **PgUp/PgDn** scroll the item
+  while the editor is open. Nothing is saved by moving the selection or by Enter.
+  Press Escape twice in a row to leave modified text. Opening the same editor for
+  the same item at the same revision restores the draft, even after closing the
+  inbox. Drafts are kept in memory for the current Pi session only; saving clears
+  the draft for that item.
+- Saving the final pending item as answered or done automatically closes the pane.
+  Editing history or dismissing an item keeps it open.
 - **↑/↓** selects; **⏎** expands detail; **PgUp/PgDn** scrolls; **tab** toggles
-  pending/history. **a/e** edits an answer, **o** or **1–9** stages an option,
-  **d** stages dismissal, **u** stages reopening. **^S** (Control+S) saves;
-  **esc** goes back, with two presses only for a modified multiline answer.
-  A stale edit keeps its draft; **^R** explicitly adopts the latest revision.
-- History retains answered and dismissed questions. Answers can be revised;
-  reopening withdraws the previous answer and makes the question pending again.
+  pending/all. A question: **a/e** writes or edits an answer, **1–9**/**o** choose
+  an option, **d** stages dismissal. An operator action: **x** marks it done and
+  **d** dismisses it, each opening the editor for an optional note. **u** stages
+  reopening of either kind. **^S** (Control+S) saves; **esc** goes back, with two
+  presses only for modified text. A stale edit keeps its draft; **^R** explicitly
+  adopts the latest revision.
+- History retains resolved items. Answers and notes can be revised; reopening
+  withdraws the previous answer or note and makes the item pending again.
 
 Commands also work without custom terminal UI (for example, through RPC):
 
 ```text
-/decisions answer Q12 Use SQLite; concurrent sessions need atomic ID allocation.
-/decisions dismiss Q13
-/decisions reopen Q12
+/inbox answer Q12 Use SQLite; concurrent sessions need atomic ID allocation.
+/inbox dismiss Q13
+/inbox done OA3 Merged; the pipeline on trunk is green.
+/inbox dismiss OA4 Not needed: the export goes to the experiments account.
+/inbox reopen Q12
 ```
+
+The note after `done OAn` or `dismiss OAn` is optional. A dismissed question
+records no text.
 
 ### Enable or disable automation
 
-Decisions automation is enabled by default. Controls use the same shared settings
+Inbox automation is enabled by default. Controls use the same shared settings
 code and precedence as `/context-archive`:
 
 ```text
-/decisions off           # disable for this session
-/decisions on            # enable for this session
-/decisions inherit       # follow project/global inheritance again
-/decisions settings      # shared staged session/project/global dialog
-/decisions project on    # trusted project override (also off/inherit)
-/decisions default off   # change the global default
-/decisions default on
-/decisions status        # show effective state, source and defaults path
+/inbox off           # disable for this session
+/inbox on            # enable for this session
+/inbox inherit       # follow project/global inheritance again
+/inbox settings      # shared staged session/project/global dialog
+/inbox project on    # trusted project override (also off/inherit)
+/inbox default off   # change the global default
+/inbox default on
+/inbox status        # show effective state, source and defaults path
 ```
 
 Session overrides survive reload/resume and apply across branches of that session.
@@ -88,134 +123,178 @@ settings visibly disable automation rather than silently selecting a default.
 
 The dialog stages each scope independently: Tab switches scope, Space toggles,
 `r` inherits, Ctrl-S applies that scope, and Esc cancels unsaved drafts. Settings
-remain accessible even if the question-store project binding fails. Applying a
-preference does not answer, dismiss, approve or delete any question.
+remain accessible even if the store's project binding fails. Applying a
+preference does not answer, dismiss, approve or delete any item.
 
 While off, the agent tool is hidden and calls are rejected, the badge is cleared,
-no new project summaries or answer wake-ups are admitted, and automatic decisions
+no new project indexes or wake-ups are admitted, and automatic inbox
 messages are omitted from future provider requests (the stored transcript is not
 rewritten). Previously admitted wake-ups cannot be cancelled by this extension;
 already-running requests/actions are not revoked. The manual inbox, shortcut and
-answer/dismiss/reopen commands remain available; questions are never deleted.
-Re-enabling reconciles outstanding answers once, using the existing receipt rules.
+answer/done/dismiss/reopen commands remain available; items are never deleted.
+Re-enabling reconciles outstanding responses once, using the existing receipt rules.
 
-Dismissing means “no answer”, not approval. The model tool can record an explicit
-chat answer or dismissal on the user's behalf. It cannot reopen, delete, or
-rewrite a question.
+Dismissing a question means “no answer”, not approval; dismissing an operator
+action means it was not performed, and gives no leave to reach its effect another
+way. Done is the user's report: the agent checks the result where it can be
+observed. The model tool can record an explicit chat answer, report or dismissal
+on the user's behalf. It cannot reopen, delete, or rewrite an item.
 
 ## Agent tool
+
+The tool is `inbox`. A question:
 
 ```json
 {
   "action": "ask",
   "question": "Should the cache expire after 1 hour or remain until invalidated?",
   "context": "Invalidation is reliable locally, but another session may update the source.",
-  "options": ["Expire after 1 hour", "Explicit invalidation only"],
-  "recommendation": "Use expiry as a bounded backstop; retain explicit invalidation."
+  "options": ["Expire after 1 hour, and invalidate explicitly as well", "Explicit invalidation only"],
+  "recommended": [1],
+  "recommendation": "Expiry is a bounded backstop when another session updates the source."
 }
 ```
 
-Call `decisions` with `action: "list"` to read pending summaries. `status` may be
-`pending`, `answered`, `dismissed`, or `all`; `offset` and `limit` paginate (10 by
-default, maximum 50) after applying the same current-session-first order as the
-inbox. `action: "get", id: "Q12"` retrieves full context and the current answer.
+`options` are listed from the most to the least advisable. `recommended` holds the
+numbers of the options the asker recommends, counted from 1; it may be empty or
+absent, and it may name several options. `recommendation` says why, or gives the
+recommended answer when it is not among the options.
 
-If the user prefers to answer in chat, the agent should read the full question
-with `get`, then record the user's explicit answer or dismissal itself:
+An operator action:
+
+```json
+{
+  "action": "request",
+  "request": "Merge MR !4521 (importer: bounded retries) into trunk",
+  "instructions": "1. Open the merge request.\n2. Check that the pipeline is green.\n3. Press Merge.",
+  "context": "The assistant may not merge. MR !4522 is stacked on it and stays unopened until it lands."
+}
+```
+
+`request` says in one sentence what the user is asked to do, `instructions` gives
+the exact steps or commands, and `context` says why and what waits on it. An
+argument of the other kind (`options` on a request, `instructions` on a question)
+is refused, not dropped.
+
+Call `inbox` with `action: "list"` to read summaries of both kinds. `status` may be
+`pending`, `answered`, `done`, `dismissed`, or `all`; `offset` and `limit` paginate
+(10 by default, maximum 50) after applying the same current-session-first order as
+the inbox. `action: "get", id: "Q12"` or `id: "OA3"` retrieves the full item with
+its current answer or note.
+
+If the user responds in chat, the agent should read the full item with `get`, then
+record the user's explicit response itself:
 
 ```json
 { "action": "answer", "id": "Q12", "revision": 1, "answer": "Use SQLite; concurrent sessions need atomic ID allocation." }
 ```
 
 ```json
+{ "action": "done", "id": "OA3", "revision": 1, "note": "Merged; the pipeline on trunk is green." }
+```
+
+```json
 { "action": "dismiss", "id": "Q13", "revision": 1 }
 ```
 
-Both mutations require the current `revision` returned by `list`/`get`; `answer`
-also requires nonempty answer text (at most 16,000 characters), while `dismiss`
-does not accept answer text. Preserve the user's meaning and the question's scope.
-Use dismissal only when the user explicitly dismisses the question or makes it
+Every mutation requires the current `revision` returned by `list`/`get`. `answer`
+applies to questions and requires nonempty answer text (at most 16,000 characters).
+`done` applies to operator actions. `dismiss` applies to both; with `done` and
+with the dismissal of an operator action an optional `note` (at most 16,000
+characters) carries what the user said beyond done or no, and a dismissed question
+takes no text. Preserve the user's meaning and the item's scope.
+Use dismissal only when the user explicitly dismisses the item or makes it
 obsolete, never to clear an unresolved blocker for convenience. Ambiguous chat
-replies require clarification, not an invented answer or assumed approval.
-Existing answers can be corrected or dismissed at their current revision when
-the user explicitly requests it. A stale revision fails without changing the
-question: reread and reconcile with the user rather than blindly retrying over a
+replies require clarification, not an invented answer, an assumed approval or a
+report the user did not give.
+Existing answers and notes can be corrected or dismissed at their current revision
+when the user explicitly requests it. A stale revision fails without changing the
+item: reread and reconcile with the user rather than blindly retrying over a
 newer response. These are recording capabilities, not permission for the agent to
-make the user's decision. Scripted tests do not establish model compliance with
-this policy.
+make the user's decision or to count an action as performed. Scripted tests do not
+establish model compliance with this policy.
 
-Repeated `ask` calls with the same project/session/tool-call identity are
-idempotent. Resolutions use compare-and-swap, not replay deduplication: reusing a
-saved revision fails even when the answer text is unchanged. Separate questions
+Repeated `ask` or `request` calls with the same project/session/tool-call identity
+are idempotent. Resolutions use compare-and-swap, not replay deduplication: reusing
+a saved revision fails even when the text is unchanged. Separate items
 receive separate IDs even if their text matches.
-List summaries and full `get` results include the originating `sessionId` and an
-`isCurrentSession` flag computed for the active session. Origin metadata is kept
-separate from question text in model-facing messages; the human inbox retains its
-visual `[this session]` badge. The `question` argument is plain question text,
-without IDs/status/origin prefixes. Stored question text is never silently stripped.
+List summaries and full `get` results include the `kind`, the originating
+`sessionId` and an `isCurrentSession` flag computed for the active session. Origin
+metadata is kept separate from the item's text in model-facing messages; the human
+inbox retains its visual `[this session]` badge. The `question` and `request`
+arguments are plain text, without IDs/status/origin prefixes. Stored text is never
+silently stripped.
 
-An open requesting session receives a visible answer message automatically,
-including the exact question and answer. A busy session receives it at the next
+An open requesting session receives a visible message automatically when the user
+resolves or reopens its item: for a question the exact question and answer, for an
+operator action the request, the outcome and the user's note. A report of done
+tells the agent to check the result where it can be observed; a dismissal tells it
+that the action was not performed and that this is not leave to reach its effect
+another way. A busy session receives it at the next
 turn boundary: after the current tool batch's results (never between a tool call
 and its result), so the next model request in the same run sees it; if the run
-would otherwise stop, it continues with the answer. Idle sessions wake. An answer admitted while a user prompt is being prepared
+would otherwise stop, it continues with the response. Idle sessions wake. A response admitted while a user prompt is being prepared
 (for example during asynchronous input handlers, or on resume before the first
 prompt) is committed ahead of that prompt and joins its run instead of starting a
 competing run that would reject the prompt. Abort clears wake intent but
-retains the admitted answer in context; dequeuing user input for editing
+retains the admitted response in context; dequeuing user input for editing
 (`clearQueue`) is not cancellation and keeps the wake. This uses this repository's retained-message API patch, as
-well as its editor-border badge patch. Another open session can answer using the same inbox. Other
-sessions' questions do not automatically wake the current agent. Resuming the
+well as its editor-border badge patch. Another open session can resolve the item using the same inbox. Other
+sessions' items do not automatically wake the current agent. Resuming the
 requesting session reconstructs delivery history from the entire raw session
 journal, including abandoned branches and compacted entries. Reload, resume,
 compaction and tree navigation do not reset receipts. New/forked session IDs have
 independent index receipts. A receipt records durable session content, not proof
 that a model understood it.
 
-Successful persisted full JSON results from `get`/`answer`/`dismiss` also count as
-full delivery. List summaries and details-only `ask` results do not. The latter
-matters for an idempotent ask replay whose stored record may already be answered.
+Successful persisted full JSON results from `get`/`answer`/`done`/`dismiss` also count as
+full delivery. List summaries and details-only `ask`/`request` results do not. The latter
+matters for an idempotent replay whose stored record may already be resolved.
 Nested tool execution without its own persisted result cannot supply a receipt.
 Full origin notifications are admitted in batches of at most five; omitted
-revisions remain eligible. Question state is authoritative; crash-before-persistence
+revisions remain eligible. Stored item state is authoritative; crash-before-persistence
 can cause redelivery. The SDK cannot retract an already-admitted notice: a
 concurrent full tool read can suppress its duplicate provider-facing body, but
 not its stored event or wake intent. Exactly-once delivery is not claimed.
 
 ### Compact context
 
-The first automatic index is ID/status only, with no question titles or answers:
+The first automatic index is ID/status only, with no titles, answers or notes:
 
 ```text
-Decision inbox — same project, index only
-Unanswered in current session: Q8
-Unanswered in other sessions: Q1, Q3 (+6 more)
+Inbox — same project, index only
+Unanswered questions in current session: Q8
+Pending operator actions in current session: OA3
+Unanswered questions in other sessions: Q1, Q3 (+6 more)
+Pending operator actions in other sessions: OA2
 Answered in other sessions: Q2, Q4 (+12 more)
+Done in other sessions: OA1
 Dismissed in other sessions: Q6
 ```
 
 Empty rows are omitted. Each row shows at most five IDs, with exact overflow.
-Current-session questions come first in the initial index and subsequent changes,
-oldest by creation time first. For other sessions, unanswered questions are
-oldest-first and resolutions use latest modification rather than question number.
+Current-session items come first in the initial index and subsequent changes,
+oldest by creation time first. For other sessions, pending items are
+oldest-first and resolutions use latest modification rather than the number.
 Subsequent insertions contain only uncommunicated revisions, at most five per
-message. Answer edits, dismissals and reopenings are
-explicit; reopening withdraws the previous answer. Omitted records are never
+message. Answer and note edits, reports, dismissals and reopenings are
+explicit; reopening withdraws the previous answer or report. Omitted records are never
 marked delivered, so later runs can drain overflow. Unchanged state adds no new
 message—not even “No changes.” The live badge continues updating independently.
-An index receipt is not a full-answer receipt; use `get` for current scoped details.
+An index receipt is not a receipt of the full item; use `get` for current scoped details.
 Only indices matching the active project and recipient session reach the provider;
 inherited indices remain in raw history without mislabelling their origin.
 
 Notification snapshots are checked against storage on every model request.
-Only one historical notice per question is projected; stale notices become an
-explicit superseded/withdrawn warning, not another copy of the latest answer.
+Only one historical notice per item is projected; stale notices become an
+explicit superseded/withdrawn warning, not another copy of the latest response.
 A full current tool result suppresses redundant notification bodies. Legacy
 title-summary messages are omitted from future provider requests, without
 rewriting the transcript. If verification fails, including failed session
 binding, the request sees an unavailable warning rather than historical approval.
 This does not revoke an already-running action. Answers never expand the
-original question's authorization. Explicit reads may repeat data and ordinary
+original question's authorization, and a report on an operator action authorizes
+nothing beyond it. Explicit reads may repeat data and ordinary
 conversation history still replays; deduplication prevents new automatic insertions.
 
 ## Persistence and isolation
@@ -225,37 +304,46 @@ Storage is `<agent-dir>/decisions/questions.sqlite`, normally
 home. Node 24's built-in SQLite is used, with no npm runtime dependency.
 
 The canonical Git common directory defines a project: checkout subdirectories,
-symlinks, and linked worktrees share one sequence, Q1, Q2, …. Outside Git, the
+symlinks, and linked worktrees share its two sequences, Q1, Q2, … for questions
+and OA1, OA2, … for operator actions. Outside Git, the
 canonical working directory is the project. Different repositories are isolated.
 Moving a repository to a different canonical path creates a different identity.
-IDs are never reused after dismissal or reopening. Questions are external to
-session branches: forks and `/new` do not roll back project decisions. The saved
-`sessionId` is the session that originally asked, not the session that later
-answered or reopened it. Resuming that session restores its `[this session]`
+IDs are never reused after dismissal or reopening. Items are external to
+session branches: forks and `/new` do not roll back the project's inbox. The saved
+`sessionId` is the session that originally posted the item, not the session that later
+resolved or reopened it. Resuming that session restores its `[this session]`
 markers; a new or forked session does not inherit them.
 
 Creation timestamps are retained permanently. Every successful save (answer,
-answer edit, dismissal, reopening, or same-value save) updates the modification
-timestamp; reads, duplicate asks and rejected stale writes do not. Existing
-questions already have these timestamps; no database migration is required.
+report, edit, dismissal, reopening, or same-value save) updates the modification
+timestamp; reads, duplicate posts and rejected stale writes do not.
 
-Concurrent writes allocate IDs atomically. Answer changes compare the question
-revision, so a stale editor cannot silently overwrite someone else's answer.
+Questions live in the tables of the first schema (`projects`, `decisions`). What
+came later is added to that schema in place, without a new schema version: a
+column of recommended options, a second sequence per project and the table
+`operator_actions`. The earlier code names its columns and tables, so sessions
+that still run it keep reading and writing questions in the same file; they do
+not see operator actions or recommendation marks until they are restarted, and a
+question they ask recommends nothing. A test runs the earlier store beside the
+current one on one file.
+
+Concurrent writes allocate IDs atomically. Changes compare the item's
+revision, so a stale editor cannot silently overwrite someone else's response.
 Storage failures are visible; there is no in-memory fallback, reset, or automatic
 data deletion. Polling starts with the session, stops at shutdown/reload, and
 refreshes other sessions' changes approximately once a second. While automation is enabled, a storage failure retains the last badge instead of
 claiming the inbox is empty. Disabling still clears it even during a storage outage.
 
 A poll, a frame or a key press that finds nothing changed reads neither the
-questions nor the session journal. The store reports a generation (SQLite's
+items nor the session journal. The store reports a generation (SQLite's
 `data_version` for other connections' commits, a counter for its own), and the
-project's questions are read again only after it moved. The journal is read
+project's items are read again only after it moved. The journal is read
 whole once per session, then only its new entries. The badge is repainted when
 its counts change, and the list draws only the rows it shows.
 
 The database and its immediate directory are private to the Unix user. Questions,
-context, and answers remain plaintext local data and appear in relevant session
-transcripts. Do not put credentials in questions. Back up the database with
+requests, context, answers and notes remain plaintext local data and appear in
+relevant session transcripts. Do not put credentials in them. Back up the database with
 SQLite's backup facility, or close Pi sessions before copying it (including any
 SQLite journal/WAL sidecars).
 

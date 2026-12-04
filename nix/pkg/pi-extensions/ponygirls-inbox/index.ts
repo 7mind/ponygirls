@@ -5,22 +5,25 @@ import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScop
 import { Box, Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, ScopedSettingsView, type BorderBadge } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
-import { DECISION_LIMITS, SqliteDecisionStore, type Decision, type DecisionStore } from "./src/store.ts";
-import { DecisionsPane, type RetainedAnswers } from "./src/pane.ts";
-import { CONTEXT_TYPE, contextLine, summarizeContext } from "./src/context.ts";
-import { completeDecisionArguments } from "./src/complete.ts";
+import { INBOX_LIMITS, SqliteInboxStore, parseItemId, type InboxItem, type InboxStore, type Resolution } from "./src/store.ts";
+import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
+import { contextLine, summarizeContext } from "./src/context.ts";
+import { completeInboxArguments } from "./src/complete.ts";
 import { currentSessionFirst } from "./src/order.ts";
-import { decisionVersion, DeliveryLedger, fullToolVersion, indexMessage, NOTICE_LIMIT, NOTICE_TYPE, receipt, versionKey } from "./src/delivery.ts";
+import { DeliveryLedger, fullToolVersion, indexMessage, INDEX_TYPE, isIndexType, isNoticeType, itemVersion, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, NOTICE_LIMIT, NOTICE_TYPE, receipt, TOOL_NAME, versionKey } from "./src/delivery.ts";
+import { created, notice, summary, superseded, title, UNVERIFIED } from "./src/texts.ts";
 
 const POLL_MS = 1000;
-const STATUS_KEY = "decisions";
+const STATUS_KEY = "inbox";
 const BADGE_GLYPH = "📥";
 const PAGE_SIZE = 10;
 const MAX_PAGE_SIZE = 50;
 const PANE_CHROME_ROWS = 4;
 const INBOX_SHORTCUT = { key: "ctrl+alt+d", label: "⌃⌥D" } as const;
+// Stored names from when the extension was called decisions: sessions and files that carry them keep their settings.
 export const SESSION_SETTING_TYPE = "ponygirls.decisions.setting";
 export const PREFERENCE_FILENAME = "decisions.json";
+const DATABASE_PATH = ["decisions", "questions.sqlite"] as const;
 
 type SettingsMode = { kind: "ready"; enabled: boolean; defaultEnabled: boolean; override: boolean | null; snapshot: ScopedToggleSnapshot } | { kind: "fault"; message: string };
 
@@ -42,30 +45,22 @@ function messageMetadata(value: unknown): MessageMetadata | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as MessageMetadata : null;
 }
 
-function questionId(text: string): string {
-  if (!/^q[1-9]\d*$/i.test(text)) throw new Error("Expected a question ID such as Q1");
-  return text.toUpperCase();
+/** `q12` and `oa3` as typed by a person or a model, in the store's spelling. */
+function itemIdOf(text: string): string {
+  const match = /^(q|oa)([1-9]\d*)$/i.exec(text);
+  if (match === null) throw new Error("Expected an item ID such as Q1 (a question) or OA1 (an operator action)");
+  return `${match[1]!.toUpperCase()}${match[2]}`;
 }
 
-function summary(q: Decision, sessionId: string): string {
-  return `${q.id} [${q.status}] ${q.question}\nOrigin: ${q.sessionId === sessionId ? "current session" : "other session"}`;
+/** A note as typed: surrounding whitespace is dropped and nothing left means no note. */
+function noteOf(text: string | undefined): string | null {
+  return text === undefined || text.trim() === "" ? null : text.trim();
 }
 
-function notice(q: Decision, sessionId: string): string {
-  return [
-    `Decision update\nProject: ${q.project}\nID: ${q.id}\nRevision: ${q.revision}\nStatus: ${q.status}\nOrigin: ${q.sessionId === sessionId ? "current session" : "other session"}`,
-    `Question:\n${q.question}`,
-    q.status === "answered" ? `User answer:\n${q.answer}` : q.status === "dismissed"
-      ? "This question was dismissed without an answer. This is not approval."
-      : "The user reopened this question. Any previous answer has been withdrawn; it is pending again.",
-    "Apply this only to the question's scope. Do not treat an answer as broader authorization.",
-  ].join("\n\n");
-}
-
-export interface DecisionsDependencies {
+export interface InboxDependencies {
   databasePath: string;
   preferences: TogglePreferenceStore;
-  openStore(path: string): DecisionStore;
+  openStore(path: string): InboxStore;
   projectFor(cwd: string): string;
   watch(refresh: () => void): () => void;
 }
@@ -77,25 +72,25 @@ interface BadgeRegistration {
   requestRender: (() => void) | null;
 }
 
-/** The project's questions as last read, reused until the store reports a change. */
+/** The project's items as last read, reused until the store reports a change. */
 interface Snapshot {
   generation: string;
-  /** Store order: ascending number. */
-  questions: readonly Decision[];
-  /** Inbox order: this session's questions first. */
-  ordered: readonly Decision[];
-  /** Pending questions of this session and of the project's other sessions. */
+  /** Store order: oldest first. */
+  items: readonly InboxItem[];
+  /** Inbox order: this session's items first. */
+  ordered: readonly InboxItem[];
+  /** Pending items of this session and of the project's other sessions. */
   here: number;
   other: number;
-  /** This session's questions that left their first revision: the only ones a notice can be owed for. */
-  resolved: readonly Decision[];
+  /** This session's items that left their first revision: the only ones a notice can be owed for. */
+  resolved: readonly InboxItem[];
 }
 
 interface Binding {
   ctx: ExtensionContext;
   project: string;
   sessionId: string;
-  store: DecisionStore | null;
+  store: InboxStore | null;
   snapshot: Snapshot | null;
   ledger: DeliveryLedger;
   /** Revisions whose notice this binding enqueued; the journal shows them only once pi has delivered them. */
@@ -103,12 +98,12 @@ interface Binding {
   stop: () => void;
   repaint: (() => void) | null;
   pane: CustomViewToggle;
-  retainedAnswers: RetainedAnswers;
+  retainedDrafts: RetainedDrafts;
   badge: BadgeRegistration | null;
   failure: string | null;
 }
 
-export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies): void {
+export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
   const configuration = new SharedScopedToggleConfiguration(pi, { defaultEnabled: true, filename: PREFERENCE_FILENAME, projectDirectory: CONFIG_DIR_NAME,
     customType: SESSION_SETTING_TYPE, global: deps.preferences, projectStore: path => new FileProjectTogglePreferenceStore(path) });
   let settingsView = new ScopedSettingsView();
@@ -127,12 +122,12 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
       const snapshot = configuration.read(ctx);
       settings = { kind: "ready", enabled: snapshot.values.enabled, defaultEnabled: snapshot.global.enabled === undefined ? true : snapshot.global.enabled,
         override: snapshot.session.enabled === undefined ? null : snapshot.session.enabled, snapshot };
-      if (settingsWarning !== null) ctx.ui.notify("Decisions settings are available again.", "info");
+      if (settingsWarning !== null) ctx.ui.notify("Inbox settings are available again.", "info");
       settingsWarning = null;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       settings = { kind: "fault", message };
-      if (settingsWarning !== message) ctx.ui.notify(`Decisions settings unavailable: ${plain(message)}. Automation disabled; stored questions have not been cleared. Check ${deps.preferences.path} and session setting records.`, "error");
+      if (settingsWarning !== message) ctx.ui.notify(`Inbox settings unavailable: ${plain(message)}. Automation disabled; stored items have not been cleared. Check ${deps.preferences.path} and session setting records.`, "error");
       settingsWarning = message;
     }
     const enabled = settings.kind === "ready" && settings.enabled;
@@ -142,8 +137,8 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
       visible = enabled;
     }
     if (changed || reconcileTools) {
-      const active = pi.getActiveTools().filter((name) => name !== "decisions");
-      pi.setActiveTools(enabled ? [...active, "decisions"] : active);
+      const active = pi.getActiveTools().filter((name) => name !== TOOL_NAME);
+      pi.setActiveTools(enabled ? [...active, TOOL_NAME] : active);
     }
     // setWidget repaints the whole interface: the badge is withdrawn when it is shown, not on every poll.
     if (!enabled && binding !== null && binding.badge !== null) {
@@ -153,7 +148,7 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
     return enabled;
   };
 
-  const storeFor = (b: Binding): DecisionStore => {
+  const storeFor = (b: Binding): InboxStore => {
     if (b.store === null) {
       b.store = deps.openStore(deps.databasePath);
       b.snapshot = null;
@@ -161,32 +156,35 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
     return b.store;
   };
 
-  /** Polls, key presses and frames all come here; the questions are read again only after a stored change. */
+  /** Polls, key presses and frames all come here; the items are read again only after a stored change. */
   const snapshot = (b: Binding): Snapshot => {
     const store = storeFor(b);
     // Read before the list: a commit between the two leaves a stale generation, which only costs another read.
     const generation = store.generation();
     if (b.snapshot === null || b.snapshot.generation !== generation) {
-      const questions = store.list(b.project);
-      for (const q of questions) { Object.freeze(q.options); Object.freeze(q); }
-      const pending = questions.filter((q) => q.status === "pending");
-      const here = pending.filter((q) => q.sessionId === b.sessionId).length;
+      const items = store.list(b.project);
+      for (const item of items) {
+        if (item.kind === "question") { Object.freeze(item.options); Object.freeze(item.recommended); }
+        Object.freeze(item);
+      }
+      const pending = items.filter((item) => item.status === "pending");
+      const here = pending.filter((item) => item.sessionId === b.sessionId).length;
       b.snapshot = {
         generation, here, other: pending.length - here,
-        questions: Object.freeze(questions),
-        ordered: Object.freeze(questions.toSorted(currentSessionFirst(b.sessionId))),
-        resolved: Object.freeze(questions.filter((q) => q.sessionId === b.sessionId && q.revision !== 1)),
+        items: Object.freeze(items),
+        ordered: Object.freeze(items.toSorted(currentSessionFirst(b.sessionId))),
+        resolved: Object.freeze(items.filter((item) => item.sessionId === b.sessionId && item.revision !== 1)),
       };
     }
     return b.snapshot;
   };
 
-  const listForSession = (b: Binding): readonly Decision[] => snapshot(b).ordered;
+  const listForSession = (b: Binding): readonly InboxItem[] => snapshot(b).ordered;
 
   const dispose = (b: Binding): void => {
     revokeBadge(b);
     b.pane.dispose();
-    b.retainedAnswers.clear();
+    b.retainedDrafts.clear();
     b.stop();
     if (b.store !== null) { b.store.close(); b.store = null; }
   };
@@ -200,11 +198,11 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
     }
     if (binding !== b) return;
     const message = error instanceof Error ? error.message : String(error);
-    if (b.failure !== message) b.ctx.ui.notify(`Decisions unavailable: ${plain(message)}. Stored questions have not been cleared.`, "error");
+    if (b.failure !== message) b.ctx.ui.notify(`Inbox unavailable: ${plain(message)}. Stored items have not been cleared.`, "error");
     b.failure = message;
   };
 
-  const refreshState = (b: Binding, notifyAnswers: boolean): void => {
+  const refreshState = (b: Binding, notifyResolutions: boolean): void => {
     if (binding !== b) return;
     try {
       if (!refreshSettings(b.ctx, false)) { b.repaint?.(); return; }
@@ -254,19 +252,19 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
       }
       const delivered = b.ledger.read(b.ctx.sessionManager).full;
       let admitted = 0;
-      for (const q of notifyAnswers ? resolved : []) {
+      for (const item of notifyResolutions ? resolved : []) {
         if (admitted >= NOTICE_LIMIT) break;
-        const key = versionKey(q);
+        const key = versionKey(item);
         if (delivered.has(key) || b.admitted.has(key)) continue;
         pi.enqueueMessage({
-          customType: NOTICE_TYPE, content: notice(q, b.sessionId), display: true,
-          details: { ...receipt(b.project, b.sessionId, "full", [q]), id: q.id, revision: q.revision, status: q.status },
+          customType: NOTICE_TYPE, content: notice(item, b.sessionId), display: true,
+          details: { ...receipt(b.project, b.sessionId, "full", [item]), id: item.id, revision: item.revision, status: item.status },
         }, { triggerTurn: true, deliverAs: "steer" });
         b.admitted.add(key);
         admitted++;
       }
       b.repaint?.();
-      if (b.failure !== null) b.ctx.ui.notify("Decisions storage is available again.", "info");
+      if (b.failure !== null) b.ctx.ui.notify("Inbox storage is available again.", "info");
       b.failure = null;
     } catch (error) {
       report(b, error);
@@ -280,27 +278,27 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
 
   const active = (ctx: ExtensionContext): Binding => {
     const b = current(ctx);
-    if (b === null) throw new Error("Decisions is not initialized for this session; /reload and check storage errors");
+    if (b === null) throw new Error("The inbox is not initialized for this session; /reload and check storage errors");
     return b;
   };
 
   const openPane = async (b: Binding, id: string | null, action: "open" | "toggle"): Promise<void> => {
     if (b.pane.isDisposed) return;
-    if (b.ctx.mode !== "tui") throw new Error("The decisions inbox requires terminal UI; use /decisions answer Q1 <text>, dismiss, or reopen");
+    if (b.ctx.mode !== "tui") throw new Error("The inbox pane requires terminal UI; use /inbox answer Q1 <text>, done OA1, dismiss, or reopen");
     await b.pane[action](b.ctx.ui, (tui, theme, _keys, done) => {
       b.repaint = () => tui.requestRender();
-      const pane = new DecisionsPane(theme, {
+      const pane = new InboxPane(theme, {
         tui,
-        retainedAnswers: b.retainedAnswers,
+        retainedDrafts: b.retainedDrafts,
         load: () => listForSession(b),
-        resolve: (q, status, answer) => {
-          storeFor(b).resolve(b.project, q.id, q.revision, status, answer);
+        resolve: (item, resolution) => {
+          storeFor(b).resolve(b.project, item.id, item.revision, resolution);
           refresh(b);
         },
         close: () => done(),
         requestRender: () => tui.requestRender(),
       }, projectDisplayName(b.project), id, () => Math.max(1, tui.terminal.rows - PANE_CHROME_ROWS), b.sessionId);
-      return Object.assign(pane, { dispose: () => { pane.retainAnswer(); b.repaint = null; } });
+      return Object.assign(pane, { dispose: () => { pane.retainDraft(); b.repaint = null; } });
     });
   };
 
@@ -316,7 +314,7 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
       // An invalid receipt in the journal fails the start, before anything is published.
       ledger.read(ctx.sessionManager);
       const b: Binding = { ctx, project, sessionId, store: null, snapshot: null, ledger, admitted: new Set(),
-        stop: () => {}, repaint: null, pane: new CustomViewToggle(), retainedAnswers: new Map(), badge: null, failure: null };
+        stop: () => {}, repaint: null, pane: new CustomViewToggle(), retainedDrafts: new Map(), badge: null, failure: null };
       binding = b;
       refresh(b);
       b.stop = deps.watch(() => refresh(b));
@@ -347,11 +345,11 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
     const enabled = refreshSettings(ctx, false);
     const b = current(ctx);
     const messages = enabled ? event.messages : event.messages.filter((message) =>
-      message.role !== "custom" || (message.customType !== NOTICE_TYPE && message.customType !== CONTEXT_TYPE));
+      message.role !== "custom" || (!isNoticeType(message.customType) && !isIndexType(message.customType)));
     const lastNotice = new Map<string, number>();
     const readVersions = new Set<string>();
     for (const [index, message] of messages.entries()) {
-      if (message.role === "custom" && message.customType === NOTICE_TYPE) {
+      if (message.role === "custom" && isNoticeType(message.customType)) {
         const data = messageMetadata(message.details);
         if (b !== null && data !== null && data.project === b.project && typeof data.id === "string") lastNotice.set(data.id, index);
       }
@@ -361,23 +359,21 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
       }
     }
     return { messages: messages.flatMap((message, index) => {
-      if (message.role === "custom" && message.customType === CONTEXT_TYPE) {
+      if (message.role === "custom" && isIndexType(message.customType)) {
         const data = messageMetadata(message.details);
         if (b === null || data === null || data.version !== 1 || data.project !== b.project || data.recipientSessionId !== b.sessionId ||
-            (data.kind !== "snapshot" && data.kind !== "changes") || !Array.isArray(data.records) || data.records.some(record => decisionVersion(record) === null)) return [];
+            (data.kind !== "snapshot" && data.kind !== "changes") || !Array.isArray(data.records) || data.records.some(record => itemVersion(record) === null)) return [];
       }
-      if (message.role !== "custom" || message.customType !== NOTICE_TYPE) return [message];
+      if (message.role !== "custom" || !isNoticeType(message.customType)) return [message];
       const data = messageMetadata(message.details);
       try {
-        if (b === null || data === null || data.project !== b.project || typeof data.id !== "string") throw new Error("Unbound decision notification");
+        if (b === null || data === null || data.project !== b.project || typeof data.id !== "string") throw new Error("Unbound inbox notification");
         if (lastNotice.get(data.id) !== index) return [];
-        const q = storeFor(b).get(b.project, data.id);
-        if (readVersions.has(versionKey(q))) return [];
-        const content = data.revision === q.revision ? notice(q, b.sessionId) :
-          `Decision ${q.id}: historical revision ${String(data.revision)} is superseded. Current status: ${q.status} (revision ${q.revision}). ${q.status === "pending" ? "Any previous answer has been withdrawn; it is pending again." : "Do not act on the historical answer."} Use decisions get for current details.`;
-        return [{ ...message, content }];
+        const item = storeFor(b).get(b.project, data.id);
+        if (readVersions.has(versionKey(item))) return [];
+        return [{ ...message, content: data.revision === item.revision ? notice(item, b.sessionId) : superseded(item, data.revision) }];
       } catch {
-        return [{ ...message, content: "Decision verification is unavailable. Historical answers in this notification are not current evidence. Do not act on them until decisions get succeeds." }];
+        return [{ ...message, content: UNVERIFIED }];
       }
     }) };
   });
@@ -385,81 +381,113 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
   pi.on("before_agent_start", (_event, ctx) => {
     if (!refreshSettings(ctx, false)) return;
     const b = active(ctx);
-    const { questions } = snapshot(b);
-    if (questions.length === 0) return;
-    const update = indexMessage(questions, b.sessionId, b.ledger.read(ctx.sessionManager));
+    const { items } = snapshot(b);
+    if (items.length === 0) return;
+    const update = indexMessage(items, b.sessionId, b.ledger.read(ctx.sessionManager));
     if (update === null) return;
     return { message: {
-      customType: CONTEXT_TYPE, display: true, content: update.content,
+      customType: INDEX_TYPE, display: true, content: update.content,
       details: receipt(b.project, b.sessionId, update.kind, update.records),
     } };
   });
 
+  const full = (b: Binding, item: InboxItem) => {
+    const shown = { ...item, isCurrentSession: item.sessionId === b.sessionId };
+    return { content: [{ type: "text" as const, text: JSON.stringify(shown, null, 2) }], details: { ...shown, delivery: receipt(b.project, b.sessionId, "full", [item]) } };
+  };
+
   const tool = defineTool({
-    name: "decisions", label: "Decisions",
-    description: "Ask the user a persistent, asynchronous question in this project's decision inbox, read questions and answers, or record the user's explicit chat response. The user reads it in an inbox, apart from this conversation, so write question, context, options and recommendation in the third person: \"the assistant\" and \"the user\", never I, we or you. ask returns immediately with the question's id (Q1, Q2, etc.); it never waits for user input. list returns summaries; get retrieves full context and answer. answer and dismiss take the id and the current revision from list or get: on a conflict reread and reconcile, never blindly retry. Never invent a user answer; an unanswered or dismissed question is not approval.",
+    name: TOOL_NAME, label: "Inbox",
+    description: "The user's persistent, asynchronous inbox for this project: ask a question the user has to decide (ask), request an action only the user can take (request), read items and their outcomes, or record the user's explicit chat response. The user reads the items in an inbox, apart from this conversation, so write every text in the third person: \"the assistant\" and \"the user\", never I, we or you. ask and request return immediately with the item's id (Q1, Q2, etc. for questions; OA1, OA2, etc. for operator actions); they never wait for user input. list returns summaries; get retrieves the full item with its answer or outcome. answer, done and dismiss take the id and the current revision from list or get: on a conflict reread and reconcile, never blindly retry. Never invent a user response; an unanswered question, a pending operator action and a dismissed item are not approval, and a dismissed operator action was not performed.",
     promptGuidelines: [
-      "Prefer decisions to a blocking ask-user dialog. When user input is needed, create a focused question with context and possible solutions, then continue only independent work. Read current decisions with list/get; do not repeatedly poll or assume an answer.",
-      "When the user answers in chat instead of the inbox, record their explicit response yourself with decisions answer, or use dismiss when they explicitly dismiss the question or make it obsolete. Read the full question and current revision with get first; preserve the user's meaning and scope. Clarify ambiguous replies; never supply your own answer, infer approval from silence, dismiss an unresolved question for convenience, or overwrite a newer response without reconciling it with the user. Dismissal is not approval.",
+      `Prefer ${TOOL_NAME} to a blocking ask-user dialog. When the user has to decide something, ask a focused question with context and options, the most advisable option first, and name the options you recommend. When the user has to do something themselves (a merge, a login, a command outside the assistant's reach, a message to another team), request it as an operator action with exact instructions and what waits on it. Then continue only independent work. Read items with list/get; do not repeatedly poll or assume a response.`,
+      `When the user responds in chat instead of the inbox, record their explicit response yourself: ${TOOL_NAME} answer for a question, done for an operator action they say they performed, dismiss when they explicitly dismiss the item or make it obsolete. Read the full item and current revision with get first; preserve the user's meaning and scope. Clarify ambiguous replies; never supply your own answer or report, infer approval from silence, dismiss an unresolved item for convenience, or overwrite a newer response without reconciling it with the user. Dismissal is not approval.`,
     ],
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-    // The store checks lengths and the revision's range itself (validateAsk, validateResolution): the declaration keeps
-    // the budgets a model composes against and leaves the rest to it.
+    // The store checks lengths, option numbers and the revision's range itself: the declaration keeps the budgets a
+    // model composes against and leaves the rest to it.
     parameters: Type.Object({
-      action: Type.String({ enum: ["ask", "list", "get", "answer", "dismiss"] }),
-      question: Type.Optional(Type.String({ maxLength: DECISION_LIMITS.question, description: "ask: the question text only, with no question IDs, status, or session-origin labels (the inbox adds them)" })),
-      context: Type.Optional(Type.String({ maxLength: DECISION_LIMITS.context, description: "ask: background, constraints and tradeoffs; Markdown" })),
-      options: Type.Optional(Type.Array(Type.String({ maxLength: DECISION_LIMITS.option }), { maxItems: DECISION_LIMITS.options, description: "ask: possible answers" })),
-      recommendation: Type.Optional(Type.String({ maxLength: DECISION_LIMITS.recommendation, description: "ask: the answer you recommend, and why" })),
-      id: Type.Optional(Type.String({ description: "get, answer, dismiss: the Q number" })),
-      revision: Type.Optional(Type.Integer({ description: "answer, dismiss: the current revision from list or get; a stale one fails" })),
-      answer: Type.Optional(Type.String({ maxLength: DECISION_LIMITS.answer, description: "answer: the user's explicit chat answer, with its meaning and scope preserved" })),
-      status: Type.Optional(Type.String({ enum: ["pending", "answered", "dismissed", "all"], description: "list: which questions (default pending)" })),
+      action: Type.String({ enum: ["ask", "request", "list", "get", "answer", "done", "dismiss"] }),
+      question: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.question, description: "ask: the question text only, with no question IDs, status, or session-origin labels (the inbox adds them)" })),
+      request: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.request, description: "request: what the user is asked to do, in one sentence, with no IDs or status" })),
+      instructions: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.instructions, description: "request: exact steps or commands for the user; Markdown" })),
+      context: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.context, description: "ask: background, constraints and tradeoffs; request: why it is needed and what waits on it; Markdown" })),
+      options: Type.Optional(Type.Array(Type.String({ maxLength: INBOX_LIMITS.option }), { maxItems: INBOX_LIMITS.options, description: "ask: possible answers, the most advisable first" })),
+      recommended: Type.Optional(Type.Array(Type.Integer(), { description: "ask: numbers of the options you recommend, counted from 1" })),
+      recommendation: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.recommendation, description: "ask: why those options, or the answer you recommend when it is not among them" })),
+      id: Type.Optional(Type.String({ description: "get, answer, done, dismiss: the item's id (Q or OA and its number)" })),
+      revision: Type.Optional(Type.Integer({ description: "answer, done, dismiss: the current revision from list or get; a stale one fails" })),
+      answer: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.answer, description: "answer: the user's explicit chat answer, with its meaning and scope preserved" })),
+      note: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.note, description: "done, or dismiss of an operator action: what the user said about the outcome beyond done or no" })),
+      status: Type.Optional(Type.String({ enum: ["pending", "answered", "done", "dismissed", "all"], description: "list: which items (default pending)" })),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE, description: `list: page size (default ${PAGE_SIZE})` })),
     }),
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
-      if (signal?.aborted) throw new Error("Question operation cancelled");
-      if (!refreshSettings(ctx, false)) throw new Error("Decisions is disabled; the user can enable it with /decisions on or inspect /decisions status");
+      if (signal?.aborted) throw new Error("Inbox operation cancelled");
+      if (!refreshSettings(ctx, false)) throw new Error("The inbox is disabled; the user can enable it with /inbox on or inspect /inbox status");
       const b = active(ctx);
+      // An argument of another action would be dropped without a trace; the call is refused instead.
+      const foreign = (owner: string, names: readonly ("question" | "request" | "instructions" | "options" | "recommended" | "recommendation" | "answer" | "note")[]): void => {
+        const given = names.filter((name) => params[name] !== undefined);
+        if (given.length > 0) throw new Error(`${given.join(", ")} ${given.length === 1 ? "belongs" : "belong"} to ${owner}, not to ${params.action}`);
+      };
       if (params.action === "ask") {
-        if (params.question === undefined) throw new Error("question is required for ask");
-        const q = storeFor(b).ask(b.project, {
-          question: params.question, context: params.context ?? "", options: params.options ?? [],
+        if (params.question === undefined) throw new Error("question is required for ask; an action for the user is requested with request");
+        foreign("request", ["request", "instructions"]);
+        const question = storeFor(b).ask(b.project, {
+          question: params.question, context: params.context ?? "", options: params.options ?? [], recommended: params.recommended ?? [],
           recommendation: params.recommendation ?? "", sessionId: b.sessionId, toolCallId,
         });
         refreshState(b, false);
-        return { content: [{ type: "text", text: `${q.id} created (${q.status}). The user can answer via /decisions or chat; record explicit chat responses with answer/dismiss. Continue independent work; this is not an answer or approval.` }], details: q };
+        return { content: [{ type: "text", text: created(question) }], details: question };
+      }
+      if (params.action === "request") {
+        if (params.request === undefined) throw new Error("request is required for request; a question is asked with ask");
+        foreign("ask", ["question", "options", "recommended", "recommendation"]);
+        const operatorAction = storeFor(b).request(b.project, {
+          request: params.request, instructions: params.instructions ?? "", context: params.context ?? "", sessionId: b.sessionId, toolCallId,
+        });
+        refreshState(b, false);
+        return { content: [{ type: "text", text: created(operatorAction) }], details: operatorAction };
       }
       if (params.action === "get") {
         if (params.id === undefined) throw new Error("id is required for get");
-        const decision = storeFor(b).get(b.project, questionId(params.id));
-        const q = { ...decision, isCurrentSession: decision.sessionId === b.sessionId };
-        return { content: [{ type: "text", text: JSON.stringify(q, null, 2) }], details: { ...q, delivery: receipt(b.project, b.sessionId, "full", [q]) } };
+        return full(b, storeFor(b).get(b.project, itemIdOf(params.id)));
       }
-      if (params.action === "answer" || params.action === "dismiss") {
+      if (params.action === "answer" || params.action === "done" || params.action === "dismiss") {
         if (params.id === undefined) throw new Error(`id is required for ${params.action}`);
-        if (params.revision === undefined) throw new Error(`revision is required for ${params.action}; read the current question with get first`);
-        if (params.action === "answer" && params.answer === undefined) throw new Error("answer is required for answer");
-        if (params.action === "dismiss" && params.answer !== undefined) throw new Error("answer is only allowed for answer; dismissal records no answer");
-        const decision = storeFor(b).resolve(b.project, questionId(params.id), params.revision,
-          params.action === "answer" ? "answered" : "dismissed", params.answer === undefined ? null : params.answer);
+        if (params.revision === undefined) throw new Error(`revision is required for ${params.action}; read the current item with get first`);
+        const id = itemIdOf(params.id);
+        const { kind } = parseItemId(id);
+        let resolution: Resolution;
+        if (params.action === "answer") {
+          if (kind !== "question") throw new Error(`${id} is an operator action: record the user's report with done, or dismiss`);
+          if (params.answer === undefined) throw new Error("answer is required for answer");
+          foreign("done or dismiss", ["note"]);
+          resolution = { status: "answered", answer: params.answer };
+        } else {
+          if (params.answer !== undefined) throw new Error(`answer is only allowed for answer; ${params.action} takes a note for an operator action`);
+          if (params.action === "done" && kind !== "action") throw new Error(`${id} is a question: record the user's answer with answer, or dismiss`);
+          if (kind === "question" && params.note !== undefined) throw new Error("a dismissed question records no text; note is for operator actions");
+          resolution = { status: params.action === "done" ? "done" : "dismissed", note: noteOf(params.note) };
+        }
+        const saved = storeFor(b).resolve(b.project, id, params.revision, resolution);
         refreshState(b, false);
-        const q = { ...decision, isCurrentSession: decision.sessionId === b.sessionId };
-        return { content: [{ type: "text", text: JSON.stringify(q, null, 2) }], details: { ...q, delivery: receipt(b.project, b.sessionId, "full", [q]) } };
+        return full(b, saved);
       }
       const status = params.status ?? "pending";
       const offset = params.offset ?? 0;
       const limit = params.limit ?? PAGE_SIZE;
-      const all = listForSession(b).filter((q) => status === "all" || q.status === status);
-      const questions = all.slice(offset, offset + limit).map((q) => ({
-        id: q.id, question: q.question, status: q.status, revision: q.revision,
-        sessionId: q.sessionId, isCurrentSession: q.sessionId === b.sessionId,
+      const all = listForSession(b).filter((item) => status === "all" || item.status === status);
+      const items = all.slice(offset, offset + limit).map((item) => ({
+        id: item.id, kind: item.kind, ...(item.kind === "question" ? { question: item.question } : { request: item.request }),
+        status: item.status, revision: item.revision, sessionId: item.sessionId, isCurrentSession: item.sessionId === b.sessionId,
       }));
-      const result = { project: b.project, total: all.length, questions, nextOffset: offset + questions.length < all.length ? offset + questions.length : null };
+      const result = { project: b.project, total: all.length, items, nextOffset: offset + items.length < all.length ? offset + items.length : null };
       return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], details: result };
     },
-    renderCall(args, theme) { return new Text(theme.fg("toolTitle", theme.bold("decisions ")) + plain(String(args.action ?? "")), 0, 0); },
+    renderCall(args, theme) { return new Text(theme.fg("toolTitle", theme.bold(`${TOOL_NAME} `)) + plain(String(args.action ?? "")), 0, 0); },
     renderResult(result, _options, _theme) {
       return new Text(plain(result.content.filter((part) => part.type === "text").map((part) => part.text).join("\n")), 0, 0);
     },
@@ -467,34 +495,36 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
 
   pi.registerTool({ ...tool, exposure: "hidden" });
 
-  pi.registerMessageRenderer(NOTICE_TYPE, (message) => new Text(plain(String(message.content)), 0, 0));
-  pi.registerMessageRenderer(CONTEXT_TYPE, (message, options, theme) => {
-    if (options.expanded || typeof message.content !== "string") return undefined;
-    const data = messageMetadata(message.details);
-    const line = data !== null && data.version === 1 && Array.isArray(data.records)
-      ? { lead: `? decisions · ${data.kind === "snapshot" ? "index" : "changes"}`, detail: ` · ${data.records.length} entries ▸ ctrl+o` }
-      : contextLine(summarizeContext(message.content));
-    const box = new Box(options.outputPad, 0, (text) => theme.bg("customMessageBg", text));
-    box.addChild(new Text(theme.fg("warning", line.lead) + theme.fg("muted", plain(line.detail)), 0, 0));
-    return box;
-  });
-  pi.registerCommand("decisions", {
-    description: "Decision inbox: read, answer, dismiss, reopen; settings",
+  for (const type of [NOTICE_TYPE, LEGACY_NOTICE_TYPE]) pi.registerMessageRenderer(type, (message) => new Text(plain(String(message.content)), 0, 0));
+  for (const type of [INDEX_TYPE, LEGACY_INDEX_TYPE]) {
+    pi.registerMessageRenderer(type, (message, options, theme) => {
+      if (options.expanded || typeof message.content !== "string") return undefined;
+      const data = messageMetadata(message.details);
+      const line = data !== null && data.version === 1 && Array.isArray(data.records)
+        ? { lead: `inbox · ${data.kind === "snapshot" ? "index" : "changes"}`, detail: ` · ${data.records.length} entries ▸ ctrl+o` }
+        : contextLine(summarizeContext(message.content));
+      const box = new Box(options.outputPad, 0, (text) => theme.bg("customMessageBg", text));
+      box.addChild(new Text(theme.fg("warning", line.lead) + theme.fg("muted", plain(line.detail)), 0, 0));
+      return box;
+    });
+  }
+  pi.registerCommand("inbox", {
+    description: "Inbox: questions and operator actions; settings",
     getArgumentCompletions: (prefix) => {
       const toggles = completeArgument(prefix, (previous) => {
         const choice = (token: string, description: string, continues: boolean) => ({ token, label: token, description, continues });
-        const switches = [choice("on", "Enable decision automation", false), choice("off", "Disable decision automation", false)];
+        const switches = [choice("on", "Enable inbox automation", false), choice("off", "Disable inbox automation", false)];
         if (previous.length === 0) return [...switches, choice('settings', 'Open scoped settings', false), choice('project', 'Change project override', true), choice('session', 'Change session override', true), choice('global', 'Change global override', true), choice("inherit", "Use inherited enablement", false), choice("default", "Change global defaults", true), choice("status", "Show automation status", false)];
         if (previous.length === 1 && ['project', 'session', 'global'].includes(previous[0]!.toLowerCase())) return [...switches, choice('inherit', 'Remove this scope override', false)];
         return previous.length === 1 && previous[0]!.toLowerCase() === "default" ? switches : null;
       }) ?? [];
       try {
-        const questions = binding === null ? [] : listForSession(binding);
-        const items = [...toggles, ...(completeDecisionArguments(prefix, questions, plain) ?? [])];
+        const listed = binding === null ? [] : listForSession(binding);
+        const items = [...toggles, ...(completeInboxArguments(prefix, listed, plain) ?? [])];
         return items.length === 0 ? null : items;
       } catch (error) {
         if (binding !== null) report(binding, error);
-        const items = [...toggles, ...(completeDecisionArguments(prefix, [], plain) ?? [])];
+        const items = [...toggles, ...(completeInboxArguments(prefix, [], plain) ?? [])];
         return items.length === 0 ? null : items;
       }
     },
@@ -503,11 +533,11 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
         const text = args.trim();
         if (text.toLowerCase() === 'settings') {
           await settingsView.show(ctx, () => new ScopedSettingsController<ToggleDefaults>({
-            fields: { enabled: scopedBooleanField('Automatic decisions assistance', 'Automatic context, notifications and model tool availability. The manual inbox and stored questions remain available while off.') }, order: ['enabled'], inactive: () => '',
+            fields: { enabled: scopedBooleanField('Automatic inbox assistance', 'Automatic context, notifications and model tool availability. The manual inbox and stored items remain available while off.') }, order: ['enabled'], inactive: () => '',
             adapter: { read: () => configuration.read(ctx), apply: (scope, changes, signal) => {
               for (const change of changes) configuration.apply(ctx, scope, change.op === 'inherit' ? null : change.value, signal);
             }, applied: () => { refreshSettings(ctx, true); const b = current(ctx); if (b !== null) refresh(b); } },
-          }), { title: 'Decisions settings' });
+          }), { title: 'Inbox settings' });
           return;
         }
         const control = text === "" ? null : parseToggleCommand(text);
@@ -520,40 +550,52 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
           if (binding !== null) refresh(binding);
           const source = settings.kind === "fault" ? `settings error: ${settings.message}` : settings.snapshot.sources.enabled === 'project' ? 'project override' : settings.override === null
             ? "inherited global default" : `session override; global default ${settings.defaultEnabled ? "ON" : "OFF"}`;
-          ctx.ui.notify(`Decisions: ${settings.kind === "fault" ? "ERROR" : enabled ? "ON" : "OFF"} (${source})\nGlobal defaults: ${deps.preferences.path}\nManual inbox remains available; stored questions are preserved.`, "info");
+          ctx.ui.notify(`Inbox: ${settings.kind === "fault" ? "ERROR" : enabled ? "ON" : "OFF"} (${source})\nGlobal defaults: ${deps.preferences.path}\nManual inbox remains available; stored items are preserved.`, "info");
           return;
         }
         const b = active(ctx);
-        const mutation = /^(answer|dismiss|reopen)\s+(q[1-9]\d*)(?:\s+([\s\S]+))?$/i.exec(text);
+        const mutation = /^(answer|done|dismiss|reopen)\s+((?:q|oa)[1-9]\d*)(?:\s+([\s\S]+))?$/i.exec(text);
         if (mutation) {
-          const action = mutation[1].toLowerCase();
-          const q = storeFor(b).get(b.project, questionId(mutation[2]));
-          if (action !== "answer" && mutation[3] !== undefined) throw new Error("dismiss/reopen take only a question ID");
-          const saved = storeFor(b).resolve(b.project, q.id, q.revision,
-            action === "answer" ? "answered" : action === "dismiss" ? "dismissed" : "pending",
-            action === "answer" ? mutation[3] ?? "" : null);
+          const action = mutation[1]!.toLowerCase();
+          const item = storeFor(b).get(b.project, itemIdOf(mutation[2]!));
+          const words = mutation[3];
+          let resolution: Resolution;
+          if (action === "answer") {
+            if (item.kind !== "question") throw new Error(`${item.id} is an operator action; use done ${item.id} [note] or dismiss ${item.id} [note]`);
+            resolution = { status: "answered", answer: words ?? "" };
+          } else if (action === "done") {
+            if (item.kind !== "action") throw new Error(`${item.id} is a question; use answer ${item.id} <text> or dismiss ${item.id}`);
+            resolution = { status: "done", note: noteOf(words) };
+          } else if (action === "dismiss") {
+            if (item.kind === "question" && words !== undefined) throw new Error("dismiss takes only the ID of a question; a note is for operator actions");
+            resolution = { status: "dismissed", note: noteOf(words) };
+          } else {
+            if (words !== undefined) throw new Error("reopen takes only an item ID");
+            resolution = { status: "pending" };
+          }
+          const saved = storeFor(b).resolve(b.project, item.id, item.revision, resolution);
           ctx.ui.notify(`${saved.id} ${saved.status}`, "info");
           refresh(b);
           return;
         }
-        if (text !== "" && !/^q[1-9]\d*$/i.test(text)) throw new Error("Usage: /decisions [Qn] | answer Qn <text> | dismiss Qn | reopen Qn | on|off|inherit|default on|default off|status");
-        const id = text === "" ? null : questionId(text);
+        if (text !== "" && !/^(?:q|oa)[1-9]\d*$/i.test(text)) throw new Error("Usage: /inbox [Qn|OAn] | answer Qn <text> | done OAn [note] | dismiss Qn|OAn [note] | reopen Qn|OAn | on|off|inherit|default on|default off|status");
+        const id = text === "" ? null : itemIdOf(text);
         if (id !== null) storeFor(b).get(b.project, id);
         if (ctx.mode === "tui") await openPane(b, id, "open");
-        else ctx.ui.notify(plain(id === null ? listForSession(b).map((q) => summary(q, b.sessionId)).join("\n") || "No project questions" : JSON.stringify(storeFor(b).get(b.project, id), null, 2)), "info");
+        else ctx.ui.notify(plain(id === null ? listForSession(b).map((item) => summary(item, b.sessionId)).join("\n") || "No items in this project" : JSON.stringify(storeFor(b).get(b.project, id), null, 2)), "info");
       } catch (error) {
-        ctx.ui.notify(`Decisions: ${plain(error instanceof Error ? error.message : String(error))}`, "error");
+        ctx.ui.notify(`Inbox: ${plain(error instanceof Error ? error.message : String(error))}`, "error");
       }
     },
   });
-  pi.registerShortcut(INBOX_SHORTCUT.key, { description: "Open decisions inbox", handler: async (ctx) => { await openPane(active(ctx), null, "open"); } });
+  pi.registerShortcut(INBOX_SHORTCUT.key, { description: "Open the inbox", handler: async (ctx) => { await openPane(active(ctx), null, "open"); } });
 }
 
-export default function decisionsExtension(pi: ExtensionAPI): void {
-  registerDecisions(pi, {
-    databasePath: join(getAgentDir(), "decisions", "questions.sqlite"),
+export default function inboxExtension(pi: ExtensionAPI): void {
+  registerInbox(pi, {
+    databasePath: join(getAgentDir(), ...DATABASE_PATH),
     preferences: new FileTogglePreferenceStore(join(getAgentDir(), PREFERENCE_FILENAME), true),
-    openStore: (path) => new SqliteDecisionStore(path), projectFor: resolveProject,
+    openStore: (path) => new SqliteInboxStore(path), projectFor: resolveProject,
     watch: (refresh) => {
       const timer = setInterval(refresh, POLL_MS);
       timer.unref();
