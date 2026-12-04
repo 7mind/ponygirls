@@ -12,7 +12,8 @@
 // runs the inbox questions of batch 4, SCENARIO_SET=gate the scenarios of amendment 11, SCENARIO_SET=inbox those of
 // amendment 13 (each as often as that amendment registers, times REPS; arm I's tool is `inbox`). FIRST_REP=n numbers
 // the repetitions from n (a top-up beside a batch). UNDECLARED=name,name names tools that the arm registers and does
-// not declare when a session starts (amendment 11): the first request must not carry them.
+// not declare when a session starts (amendment 11): the first request must not carry them. ALSO_DECLARED=name,name
+// names tools that the arm declares and the protocol's list does not hold (amendment 13); they are not under test.
 // Bounds are execution controls: 6 concurrent sessions; four provider requests per turn and 300 s per session.
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -53,7 +54,10 @@ const TESTED_TOOLS = ['spawn_agent', 'send_message', 'manage_gate', 'read_agent'
 // Tools the arm registers and does not declare when a session starts.
 const UNDECLARED = process.env.UNDECLARED === undefined || process.env.UNDECLARED === '' ? [] : process.env.UNDECLARED.split(',');
 if (UNDECLARED.some(name => !TESTED_TOOLS.includes(name))) throw new Error(`UNDECLARED names a tool that is not under test: ${UNDECLARED}`);
-const REGISTERED_TOOLS = [...BUILTIN_TOOLS, ...TESTED_TOOLS].sort();
+// Tools the arm declares beside the protocol's: declared in every request, never graded.
+const ALSO_DECLARED = process.env.ALSO_DECLARED === undefined || process.env.ALSO_DECLARED === '' ? [] : process.env.ALSO_DECLARED.split(',');
+if (ALSO_DECLARED.some(name => TESTED_TOOLS.includes(name) || BUILTIN_TOOLS.includes(name))) throw new Error(`ALSO_DECLARED names a tool of the protocol: ${ALSO_DECLARED}`);
+const REGISTERED_TOOLS = [...BUILTIN_TOOLS, ...TESTED_TOOLS, ...ALSO_DECLARED].sort();
 const EXPECTED_TOOLS = REGISTERED_TOOLS.filter(name => !UNDECLARED.includes(name));
 const output = resolve(outputArgument, label); mkdirSync(output, { recursive: true });
 const sdk = await import(pathToFileURL(join(process.env.PI_SDK_ROOT, 'dist/index.js')).href);
@@ -268,7 +272,8 @@ const only = process.env.ONLY === undefined ? null : process.env.ONLY.split(',')
 const firstRep = process.env.FIRST_REP === undefined ? 0 : Number(process.env.FIRST_REP);
 if (!Number.isSafeInteger(firstRep) || firstRep < 0) throw new Error('FIRST_REP is a non-negative integer');
 // Amendment 13 registers its own number of sessions per scenario; REPS multiplies it (1 for the batch).
-const sessions = scenario => process.env.SCENARIO_SET === 'inbox' ? reps * inboxRepetitions(scenario.id) : reps;
+// ONE_EACH=1 runs REPS sessions per scenario instead (the fixture check).
+const sessions = scenario => process.env.SCENARIO_SET === 'inbox' && process.env.ONE_EACH !== '1' ? reps * inboxRepetitions(scenario.id) : reps;
 const plan = SCENARIOS.filter(scenario => only === null || only.includes(scenario.id)).flatMap(scenario => Array.from({ length: sessions(scenario) }, (_, index) => ({ scenario, rep: firstRep + index })));
 if (plan.length === 0) throw new Error('Nothing selected');
 const results = []; let next = 0;
