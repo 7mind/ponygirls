@@ -898,8 +898,11 @@ runs, before them in one of slice H14-4): that of `ClaimOrderLargeClickHouseTest
 in `build.sbt`). Measured with that suite beside the five other groups instead (slice H14-4: three lanes at
 a14946bf4, each passed), its case "T5: a Running incremental job whose lease ended …" took 152, 146 and 184 s of
 its bound of 300 s, half of the bound or more in two of the three, where it takes 89 to 139 s in the exclusive group
-(eleven runs); every other case of the suite stayed under half of its bound, and the suite took 858 to 936 s against
-607 to 786 s. So the group stays. The race that it was made for is gone: the 700 claims of "T11 (25 Nov restart),
+(eleven runs). Those three lanes are judged against the bounds of this tree: "T5 worker run" took 148, 178 and 164 s
+in them, half or more of the 300 s it had when measured in two of the three and under half of the 600 s that this
+slice declares for it on the leg; the three other cases stayed under half of their bounds, which did not change. The
+suite took 858 to 936 s against 607 to 786 s. So the group stays. The race that it was made for is gone: the 700
+claims of "T11 (25 Nov restart),
 flag off" had to be made within the 300 s of the leases they gave, and since the owner's decision Q387 that case
 gives its own bound on this leg (20 minutes) as the lease. The waits of "T5 worker run" for its worker, two minutes
 each in the case, are that case's bound on this leg (10 minutes) since slice H14-4: they took 56 to 67 s and 84 to
