@@ -92,19 +92,20 @@ object StepHook {
   *     fails every pull it took with that failure. Whatever a step ends with, every pull it took is told an outcome.
   *
   * '''One participant's pulls''' join the queue in the order in which they reached the storage, whichever of their
-  * answers was read first, and so they are written in that order: the sight and the activity that stand are those
-  * of the pull that reached the storage last, as where a pull is one unit of work that waits for the one before it
-  * (owner decision Q405). A pull stands in the line of its participant from the moment it is admitted, before it
-  * reads anything: the line of the room, the owner and the session key that the pull names. Its admission is one
-  * step of the storage's state, in which it is refused as one beyond the pulls the storage holds, or is one of
-  * them and has its place in its line: the order in which pulls reached the storage is the order of that step, and
-  * no later pull of a participant passes an earlier one between the two. When its answer is read, it joins the
-  * queue once every pull that stood in that line before it has joined the queue or has ended without an answer: it
-  * answered empty, it failed, or it was cancelled while it read. Until then it waits in its line, outside the
-  * queue, and the later pulls of the participant behind it. Whatever ends that wait, the pulls of the line whose
-  * turn has come with it join the queue in the same step of the storage's state, in their order. Pulls of
-  * different participants stand in different lines and nothing orders them: each joins the queue when its answer
-  * is read, whatever a pull of another participant does meanwhile.
+  * answers was read first, and so they are written in that order: the pull that is recorded last supplies the
+  * sight, and the activity is replaced only by a recorded pull that carries a report of one (a pull without one
+  * keeps what was there), so the report that reached the storage last stands, as where a pull is one unit of work
+  * that waits for the one before it (owner decision Q405). A pull stands in the line of its participant from the
+  * moment it is admitted, before it reads anything: the line of the room, the owner and the session key that the
+  * pull names. Its admission is one step of the storage's state, in which it is refused as one beyond the pulls
+  * the storage holds, or is one of them and has its place in its line: the order in which pulls reached the
+  * storage is the order of that step, and no later pull of a participant passes an earlier one between the two.
+  * When its answer is read, it joins the queue once every pull that stood in that line before it has joined the
+  * queue or has ended without an answer: it answered empty, it failed, or it was cancelled while it read. Until
+  * then it waits in its line, outside the queue, and the later pulls of the participant behind it. Whatever ends
+  * that wait, the pulls of the line whose turn has come with it join the queue in the same step of the storage's
+  * state, in their order. Pulls of different participants stand in different lines and nothing orders them: each
+  * joins the queue when its answer is read, whatever a pull of another participant does meanwhile.
   *
   * What a pull holds while it waits in its line is its place among the `most` pulls of the storage, and nothing of
   * the engine: its unit that only reads has ended, so it has no reader's place, and it is not in the queue, so no
