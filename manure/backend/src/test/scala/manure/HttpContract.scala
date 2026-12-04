@@ -1699,11 +1699,12 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   /** The failure's code of an answer that is the routes' envelope. */
   private def failureCode(body: Array[Byte]): Option[wire.ErrorCode] =
     scala.util.Try(CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(Exact.string(body))).result).toOption.collect { case wire.Result.Error(failure) => failure.code }
-  /** Until `condition` holds, asked every few milliseconds: for what another fiber is about to do. `within` bounds a
-    * defect, never a step that passes. */
-  private def eventually(condition: IO[Boolean],within: FiniteDuration = 20.seconds): IO[Unit] =
+  /** How long [[eventually]] asks: the bound of a defect, never of a step that passes. */
+  private val Within = 20.seconds
+  /** Until `condition` holds, asked every few milliseconds: for what another fiber is about to do. */
+  private def eventually(condition: IO[Boolean]): IO[Unit] =
     def asked: IO[Unit] = condition.flatMap(held => if held then IO.unit else IO.sleep(5.millis) *> asked)
-    asked.timeout(within)
+    asked.timeout(Within)
 
   test("every route that answers a file's bytes opens the file before it answers, in the last unit of work of its request: the answer holds one open file and no side of the gate, and the file is closed when the body was read; a range of it likewise; and a file that was opened is sent whole when its artifact is deleted before the body is read") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
     val content = Exact.utf8("0123456789")
