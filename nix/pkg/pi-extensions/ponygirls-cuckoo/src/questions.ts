@@ -1,7 +1,7 @@
 import { rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readJsonPreferences, sessionSetting, writeJsonPreferences } from '@ponygirls/pi-settings';
-import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
 
 export const QUESTIONS_FILE = 'cuckoo-questions.json';
 /** The on/off switches of a file layer, beside its questions file. */
@@ -177,7 +177,8 @@ export class FileQuestionStore implements QuestionStore {
   }
 }
 
-export type SessionQuestionRecords = Pick<ExtensionContext['sessionManager'], 'getBranch' | 'getSessionId'>;
+/** `getBranch` gives the entries of the current branch, or at least its records of QUESTIONS_TYPE in branch order: the store reads no other entry. */
+export interface SessionQuestionRecords { getBranch(): readonly SessionEntry[]; getSessionId(): string }
 
 /** The session layer in the session's own records. A record copied into another session does not configure it. */
 export class SessionQuestionStore implements QuestionStore {
