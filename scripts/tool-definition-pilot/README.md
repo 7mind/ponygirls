@@ -1105,6 +1105,16 @@ answer) the subject read all three items and recorded nothing. No session record
 other kind. The calls were read by the experimenter, who knows the candidate; nothing is stored of these runs but
 this paragraph.
 
+### After the batches (amendment 13; 2026-12-04): a stricter check of arguments, outside what the batches read
+
+An independent review of the extension found that a call could carry an argument its action does not take and
+have it dropped (`request` with an `answer`, `done` with `options`). The tool now refuses such a call and names
+the actions the argument belongs to (commit `68c71d4fd`). What a model is told (description, parameters, prompt
+lines) did not change, and the sessions of the batches end at the first call of the tool, whose execution is a
+stub there, so no reading depends on it. Counted in the stored calls of the candidate arms: of 922 calls of
+`inbox` (both batches and the top-up), one would now be refused, a `get` given a `revision` (first batch, the
+fourth subject); none in the second batch.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
