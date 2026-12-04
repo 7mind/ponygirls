@@ -163,19 +163,21 @@ test('real Pi labels the checkpoint by identity even after a custom context mess
   assert.deepEqual(f.errors, []);
 });
 
-test('real Pi fresh defaults use 15% of context window, not 15% relative growth', { timeout: 20000 }, async t => {
-  const f = await fixture(t); await f.session.prompt('/cuckoo on');
+test('real Pi enables automatic inquiries by default at 15% of context window, not 15% relative growth', { timeout: 20000 }, async t => {
+  const f = await fixture(t);
   f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Work');
+  assert.match(getCurrentSystemPrompt(f.contexts[0].messages), /Automatic inquiries at run start: ON/);
   f.replies.push({ text: 'Relative threshold is not enough', tokens: 23000 }); await f.session.prompt('Continue');
   assert.equal(checkpoints(f.manager.getBranch()).length, 0);
   f.replies.push({ text: 'Window threshold', tokens: 50000 }, { text: report, tokens: 50100 }); await f.session.prompt('Continue');
   assert.equal(checkpoints(f.manager.getBranch()).length, 1); assert.equal(f.contexts.length, 4); assert.deepEqual(f.errors, []);
+  assert.equal(existsSync(join(f.dir, 'cuckoo.json')), false);
 });
 
 // Specified Behavioral-Active / Effectual-GoodCommunication: real Pi loader, model loop, JSONL, commands and reload; scripted provider is not a semantic-quality test.
 test('real Pi relative cadence, JSON persistence, no idle inference, view while off and reload', { timeout: 20000 }, async t => {
-  const f = await fixture(t);
-  f.replies.push({ text: 'Default off', tokens: 20000 }); await f.session.prompt('Work');
+  const f = await fixture(t); await f.session.prompt('/cuckoo off');
+  f.replies.push({ text: 'Automatic inquiries off', tokens: 20000 }); await f.session.prompt('Work');
   assert.equal(f.contexts.length, 1); assert.equal(stateOnBranch(f.manager.getBranch()), null);
   await f.session.prompt('/cuckoo on'); await f.session.prompt('/cuckoo policy relative 15');
   f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Continue');
@@ -251,7 +253,7 @@ test('real Pi abort preserves partial response and does not mistake the next use
 });
 
 test('real Pi manual inquiry runs while off, persists JSON and does not become a new user task', { timeout: 20000 }, async t => {
-  const f = await fixture(t);
+  const f = await fixture(t); await f.session.prompt('/cuckoo off');
   f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Work');
   f.replies.push({ text: report, tokens: 20100 });
   await f.session.prompt('/cuckoo inquire now'); await f.session.waitForIdle();
@@ -274,7 +276,7 @@ test('real Pi manual inquiry runs while off, persists JSON and does not become a
 });
 
 test('real Pi recall tool is declared, returns a saved round and stays readable with automatic scheduling off', { timeout: 20000 }, async t => {
-  const f = await fixture(t);
+  const f = await fixture(t); await f.session.prompt('/cuckoo off');
   f.replies.push({ text: 'Baseline', tokens: 20000 }); await f.session.prompt('Work');
   assert.ok(getCurrentTools(f.contexts[0].messages).some(tool => tool.name === 'cuckoo_recall'));
   assert.match(getCurrentSystemPrompt(f.contexts[0].messages), /Automatic inquiries at run start: OFF/);
@@ -302,8 +304,8 @@ test('real Pi recall tool is declared, returns a saved round and stays readable 
 
 // Specified Behavioral-Active / Effectual-GoodCommunication: the update tool and the numbered record in the real model loop; the scripted provider shows the mechanism, not whether a model keeps the record.
 test('real Pi declares the update tool while automatic mode is on; edits and checkpoint replies build one numbered record that survives reload', { timeout: 20000 }, async t => {
-  const f = await fixture(t);
-  f.replies.push({ text: 'Default off', tokens: 20000 }); await f.session.prompt('Work');
+  const f = await fixture(t); await f.session.prompt('/cuckoo off');
+  f.replies.push({ text: 'Automatic inquiries off', tokens: 20000 }); await f.session.prompt('Work');
   assert.equal(getCurrentTools(f.contexts[0].messages).some(tool => tool.name === 'cuckoo_update'), false, 'not declared while automatic mode is off');
   await f.session.prompt('/cuckoo on'); await f.session.prompt('/cuckoo policy tokens 10000');
   const call = (id, args) => ({ type: 'toolCall', id, name: 'cuckoo_update', arguments: args });
@@ -571,8 +573,8 @@ test('real Pi report comments made while idle are kept in the session file and t
   assert.match(JSON.stringify(responding.at(-2)), /User comment: Run the full suite before claiming progress\./, 'directly after the comments');
   assert.doesNotMatch(JSON.stringify(responding.slice(-2)), /JSON only/);
   assert.deepEqual(customTypes(f).slice(-2), [COMMENTS_TYPE, COMMENT_RESPONSE_TYPE]);
-  const reply = f.manager.getBranch().at(-1);
-  assert.equal(reply.type, 'message'); assert.equal(reply.message.role, 'assistant');
+  const reply = f.manager.getBranch().findLast(entry => entry.type === 'message');
+  assert.ok(reply); assert.equal(reply.message.role, 'assistant');
   assert.match(JSON.stringify(reply.message.content), /I will run the full suite first/, 'the reply is an ordinary response');
   assert.equal(checkpoints(f.manager.getBranch()).length, 1, 'the reply is not captured as a checkpoint');
   const comments = savedComments(f.manager.getBranch());
