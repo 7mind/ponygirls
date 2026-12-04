@@ -8,6 +8,7 @@
  *   PI_SDK_ROOT=... node replay.mjs verify ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json
  *   PI_SDK_ROOT=... node replay.mjs sim ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json [POLICIES|all] [SCALES]
  *   node replay.mjs report SIM_DIR VERIFY_DIR CALIBRATION.json TRACE_DIR
+ *   node replay.mjs sensitivity GRID_DIR LABEL=DIR ...
  * ARCHIVE_TS is ponygirls-context-archive/src/archive.ts; its planner runs unchanged, only its policy object varies.
  * Reads session files, writes numbers, entry ids and model names; never message text. No model, no network.
  */
@@ -834,11 +835,43 @@ async function selftest([archiveArg]) {
 // ---------------------------------------------------------------------------------------------------------------
 // The report: the checks on the real sessions, the grid, and the protocol's decision rule.
 const ACTIVE_WINDOWS = ['500000', '872000', '1000000'];
+const add = (into, from) => { for (const [key, value] of Object.entries(from)) { if (typeof value === 'number') into[key] = (into[key] ?? 0) + value; else if (value && typeof value === 'object' && !Array.isArray(value)) add(into[key] ??= {}, value); } return into; };
+const all = (cell) => cell.compactions.synced + cell.compactions.later + cell.compactions.overflow + cell.compactions.other;
+const active = (cell, key) => ACTIVE_WINDOWS.reduce((n, window) => n + (cell.byWindow[window]?.[key] ?? 0), 0);
+const activeAll = (cell) => ['synced', 'later', 'overflow', 'other'].reduce((n, key) => n + active(cell, key), 0);
+const reread = (cell) => cell.reread + cell.summarized + cell.afterCompaction;
+/** The sums of each cell found under `simDir`, one directory per cell. */
+function cellsOf(simDir) {
+  const cells = new Map();
+  for (const policy of POLICIES) {
+    const dir = join(simDir, policy.name.replace('/', '-'));
+    let files = [];
+    try { files = readdirSync(dir).filter((name) => name.endsWith('.json')); } catch { continue; }
+    const total = { sessions: files.length, perSession: new Map(), releases: [] };
+    for (const name of files) {
+      const [run] = readJson(join(dir, name)).runs;
+      add(total, { ...run, policy: undefined, maxOfWindow: undefined, releaseMedian: undefined, releases: undefined });
+      total.maxOfWindow = Math.max(total.maxOfWindow ?? 0, run.maxOfWindow);
+      if (run.releases) total.releases.push(...run.releases);
+      total.perSession.set(name, run.compactions.synced + run.compactions.later + run.compactions.overflow + run.compactions.other);
+    }
+    cells.set(policy.name, total);
+  }
+  return cells;
+}
+/** The protocol's four criteria for a cell against the shipped cell: what it fails. */
+function failures(cell, shipped, signed) {
+  const fails = [];
+  if (!(activeAll(cell) <= 0.9 * activeAll(shipped))) fails.push(`compactions ${signed(activeAll(cell) / activeAll(shipped) - 1)}, not 10% fewer`);
+  if (!(reread(cell) <= reread(shipped))) fails.push(`re-read ${signed(reread(cell) / reread(shipped) - 1)}`);
+  if (!(cell.batches <= shipped.batches)) fails.push(`batches ${signed(cell.batches / shipped.batches - 1)}`);
+  if (!(active(cell, 'overflow') <= active(shipped, 'overflow') && cell.above95 <= shipped.above95)) fails.push(`overflow ${active(cell, 'overflow')} against ${active(shipped, 'overflow')}, requests above 95% ${cell.above95} against ${shipped.above95}`);
+  return fails;
+}
 function report([simDir, verifyDir, calibrationFile, traceDir]) {
   const fmt = (n) => Math.round(n).toLocaleString('en-US'), pct = (x) => `${(100 * x).toFixed(1)}%`, signed = (x) => `${x >= 0 ? '+' : ''}${(100 * x).toFixed(1)}%`;
   const lines = [], table = (head, rows) => { lines.push(`| ${head.join(' | ')} |`, `|${head.map((_, i) => i === 0 ? '---' : '---:').join('|')}|`, ...rows.map((row) => `| ${row.join(' | ')} |`), ''); };
   const calibration = readJson(calibrationFile), traces = readdirSync(traceDir).filter((name) => name.endsWith('.json')).map((name) => readJson(join(traceDir, name)));
-  const add = (into, from) => { for (const [key, value] of Object.entries(from)) { if (typeof value === 'number') into[key] = (into[key] ?? 0) + value; else if (value && typeof value === 'object') add(into[key] ??= {}, value); } return into; };
 
   // 1. The real sessions.
   const real = { requests: 0, batches: 0, entries: 0, release: 0, threshold: 0, other: 0, byWindow: {} };
@@ -856,23 +889,7 @@ function report([simDir, verifyDir, calibrationFile, traceDir]) {
     `- Requests before which Pi's estimate was above the compaction level without a compaction: ${checked.lateSmall} by at most ${fmt(CHECK_TOLERANCE)} tokens, ${checked.lateLarge} by more, of ${fmt(checked.requests)}.`, '');
 
   // 2. The grid.
-  const cells = new Map();
-  for (const policy of POLICIES) {
-    const dir = join(simDir, policy.name.replace('/', '-'));
-    let files = [];
-    try { files = readdirSync(dir).filter((name) => name.endsWith('.json')); } catch { continue; }
-    const total = { sessions: files.length, perSession: new Map() };
-    total.releases = [];
-    for (const name of files) { const [run] = readJson(join(dir, name)).runs; add(total, { ...run, policy: undefined, maxOfWindow: undefined, releaseMedian: undefined, releases: undefined }); total.maxOfWindow = Math.max(total.maxOfWindow ?? 0, run.maxOfWindow);
-      if (run.releases) total.releases.push(...run.releases);
-      total.perSession.set(name, run.compactions.synced + run.compactions.later + run.compactions.overflow + run.compactions.other); }
-    cells.set(policy.name, total);
-  }
-  const shipped = cells.get(POLICIES[0].name);
-  const all = (cell) => cell.compactions.synced + cell.compactions.later + cell.compactions.overflow + cell.compactions.other;
-  const active = (cell, key) => ACTIVE_WINDOWS.reduce((n, window) => n + (cell.byWindow[window]?.[key] ?? 0), 0);
-  const activeAll = (cell) => ['synced', 'later', 'overflow', 'other'].reduce((n, key) => n + active(cell, key), 0);
-  const reread = (cell) => cell.reread + cell.summarized + cell.afterCompaction;
+  const cells = cellsOf(simDir), shipped = cells.get(POLICIES[0].name);
   lines.push('### The shipped cell, free-running, against the sessions', '');
   table(['', 'Sessions', 'Replay of 4,096 / 16', 'Difference'], [
     ['Batches', fmt(real.batches), fmt(shipped.batches), signed(shipped.batches / real.batches - 1)],
@@ -890,8 +907,8 @@ function report([simDir, verifyDir, calibrationFile, traceDir]) {
   table(['Minimum / cap', 'Compactions', 'vs shipped', 'Where the session compacted', 'Not needed there', 'At another request', 'By overflow', 'Given', 'Not needed and never made up', 'Requests a deferred one waited'], [...cells].map(([name, cell]) => [name.replace('/', ' / '), String(activeAll(cell)), signed(activeAll(cell) / activeAll(shipped) - 1),
     String(active(cell, 'synced')), String(active(cell, 'skipped')), String(active(cell, 'later')), String(active(cell, 'overflow')), String(active(cell, 'other')), String(cell.pendingAtEnd), cell.deferred ? fmt(cell.deferralRequests / cell.deferred) : '']));
   lines.push('### The grid: what it costs and what it risks', '');
-  table(['Minimum / cap', 'Re-read in all', 'vs shipped', 'of it after batches', 'summarized', 'left after compaction', 'Thinking batches took out', 'Live thinking per request', 'Context per request', 'Requests above 95%', 'Highest', 'Floor applied'], [...cells].map(([name, cell]) => [name.replace('/', ' / '), fmt(reread(cell)), signed(reread(cell) / reread(shipped) - 1),
-    fmt(cell.reread), fmt(cell.summarized), fmt(cell.afterCompaction), fmt(cell.thinkingDropped), fmt(cell.thinkingAlive / cell.requests), fmt(cell.contextTokens / cell.requests), String(cell.above95), pct(cell.maxOfWindow), String(cell.floorHits)]));
+  table(['Minimum / cap', 'Re-read in all', 'vs shipped', 'of it after batches', 'summarized', 'left after compaction', 'Thinking produced', 'Thinking batches took out', 'Live thinking per request', 'Context per request', 'Requests above 95%', 'Highest', 'Floor applied'], [...cells].map(([name, cell]) => [name.replace('/', ' / '), fmt(reread(cell)), signed(reread(cell) / reread(shipped) - 1),
+    fmt(cell.reread), fmt(cell.summarized), fmt(cell.afterCompaction), fmt(cell.thinkingProduced), fmt(cell.thinkingDropped), fmt(cell.thinkingAlive / cell.requests), fmt(cell.contextTokens / cell.requests), String(cell.above95), pct(cell.maxOfWindow), String(cell.floorHits)]));
   lines.push('### Where the risk lies: stretches in which the session itself ran more than 6,000 tokens above its compaction level, and the rest', '');
   table(['Minimum / cap', 'Overflow in such stretches', 'elsewhere', 'Requests above 95% in such stretches', 'elsewhere', 'Compactions at another request in such stretches'], [...cells].map(([name, cell]) => { const inside = cell.aboveLevelStretch ?? { overflow: 0, above95: 0, later: 0 };
     return [name.replace('/', ' / '), String(inside.overflow), String(cell.compactions.overflow - inside.overflow), String(inside.above95), String(cell.above95 - inside.above95), String(inside.later)]; }));
@@ -905,17 +922,24 @@ function report([simDir, verifyDir, calibrationFile, traceDir]) {
 
   // 3. The decision rule of the protocol.
   lines.push('### Decision rule', '');
-  const verdicts = [...cells].filter(([name]) => name !== POLICIES[0].name).map(([name, cell]) => {
-    const fails = [];
-    if (!(activeAll(cell) <= 0.9 * activeAll(shipped))) fails.push(`compactions ${signed(activeAll(cell) / activeAll(shipped) - 1)}, not 10% fewer`);
-    if (!(reread(cell) <= reread(shipped))) fails.push(`re-read ${signed(reread(cell) / reread(shipped) - 1)}`);
-    if (!(cell.batches <= shipped.batches)) fails.push(`batches ${signed(cell.batches / shipped.batches - 1)}`);
-    if (!(active(cell, 'overflow') <= active(shipped, 'overflow') && cell.above95 <= shipped.above95)) fails.push(`overflow ${active(cell, 'overflow')} against ${active(shipped, 'overflow')}, requests above 95% ${cell.above95} against ${shipped.above95}`);
-    return { name, cell, fails };
-  });
+  const verdicts = [...cells].filter(([name]) => name !== POLICIES[0].name).map(([name, cell]) => ({ name, cell, fails: failures(cell, shipped, signed) }));
   for (const { name, fails } of verdicts) lines.push(`- ${name.replace('/', ' / ')}: ${fails.length === 0 ? 'candidate' : `no (${fails.join('; ')})`}`);
   const candidates = verdicts.filter((verdict) => verdict.fails.length === 0).sort((x, y) => activeAll(x.cell) - activeAll(y.cell) || x.cell.batches - y.cell.batches);
   lines.push('', candidates.length > 0 ? `Recommended for a pilot by the rule: ${candidates[0].name.replace('/', ' / ')}.` : 'No cell is a candidate by the rule.', '');
+  console.log(lines.join('\n'));
+}
+
+/** `sensitivity GRID_DIR LABEL=DIR ...`: the cells run under other factors, against the shipped cell of the grid, which no factor changes. */
+function sensitivity([gridDir, ...settings]) {
+  const signed = (x) => `${x >= 0 ? '+' : ''}${(100 * x).toFixed(1)}%`, shipped = cellsOf(gridDir).get(POLICIES[0].name);
+  const lines = ['| Factors | Minimum / cap | Compactions | Batches | Re-read | Overflow | Requests above 95% | By the rule |', '|---|---|---:|---:|---:|---:|---:|---|'];
+  for (const [label, dir] of [['as calibrated', gridDir], ...settings.map((setting) => setting.split('='))]) {
+    for (const [name, cell] of cellsOf(dir)) {
+      if (name === POLICIES[0].name || (dir === gridDir && !settings.some((setting) => cellsOf(setting.split('=')[1]).has(name)))) continue;
+      const fails = failures(cell, shipped, signed);
+      lines.push(`| ${label} | ${name.replace('/', ' / ')} | ${activeAll(cell)} (${signed(activeAll(cell) / activeAll(shipped) - 1)}) | ${signed(cell.batches / shipped.batches - 1)} | ${signed(reread(cell) / reread(shipped) - 1)} | ${active(cell, 'overflow')} | ${cell.above95} | ${fails.length === 0 ? 'candidate' : `fails ${fails.length}`} |`);
+    }
+  }
   console.log(lines.join('\n'));
 }
 
@@ -943,4 +967,5 @@ else if (mode === 'trace') {
     writeFileSync(outFile, JSON.stringify({ file: basename(sessionFile), scale, runs: simulate(sdk, path, traceData, regimes, calibration.kappa, policies, scale) }));
   }
 } else if (mode === 'report') report(rest);
-else throw Error('Usage: replay.mjs selftest|trace|calibrate|verify|sim|report ... (see the header)');
+else if (mode === 'sensitivity') sensitivity(rest);
+else throw Error('Usage: replay.mjs selftest|trace|calibrate|verify|sim|report|sensitivity ... (see the header)');
