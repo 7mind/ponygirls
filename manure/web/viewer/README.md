@@ -177,19 +177,21 @@ control with a `name`, or a task-list item) asks once for the values of its arti
   surrounding whitespace (`controlKey`); a name that is no key leaves the control out, disabled.
 - `form.js` binds controls to a session: a change is unsaved until Save or Ctrl+S; a named button saves at once;
   while a save is on its way the buttons are disabled and the fields stay open; leaving with unsaved changes asks
-  first, also after the artifact was closed.
+  first, also after the artifact was closed. `prepareForm` takes the controls before the values are known (a page
+  of an artifact has live controls while they are read) and `start` makes them a form; `bindForm` is both.
 - The rules of the mapping are free of the DOM and tested as such: `fields.js` (keys, kinds, groups, what a control
   shows, which keys are unsaved, what was entered while a save was on its way), `session.js` (saving, refusals),
-  `status.js` (the words), `values.js` (the content protocol). `dom-fields.js` reads and writes real controls,
-  including what a control shows as the document declares it.
+  `status.js` (the words), `values.js` (the content protocol). `dom-fields.js` reads and writes real controls:
+  what a control shows as the document declares it, what it shows of a value (a field of one line has no line
+  breaks), a choice the document declares on a copy of a radio or checkbox, the document's own `disabled`.
 - A value that is no string is shown in a text field as its stored JSON text, never as JavaScript would write the
   parsed number again.
 - Closed with values: the controls show the values, disabled. Not a form (not editable, no value): the document
   renders as before. No answer from the service: the document renders as before under a notice.
 - A README under a directory listing shows its form read only and links to its own viewer page.
 - The exported PDF holds what the controls show (`☑`/`☐`, `◉`/`○`, the text of fields, the labels of the chosen
-  options, the visible label of a button in brackets), each choice with its label on a line of its own, in
-  preformatted text too.
+  options, the label of a button in brackets), each choice with its label on a line of its own, in preformatted
+  text too. As everywhere in the export, text is left out only where the document marks it `hidden`.
 
 ## The script for an artifact's pages
 

@@ -36,7 +36,8 @@
  * runs (typed while the page loaded, set by a script, restored by the browser) is such a change. A change is unsaved
  * until an element marked `data-manure-save` is clicked, Ctrl+S is pressed or a form is submitted; then every unsaved
  * key is written as one edit. A `<button name="decision" value="approve">` writes its own value at once, with
- * whatever is unsaved. An element marked `data-manure-save` only saves: its own name is no key.
+ * whatever is unsaved. An element marked `data-manure-save` only saves: neither its own name nor that of a button
+ * around it is a key. A control that the page disables stays disabled and shows the stored value.
  *
  * The page can style and follow the form: the bound element carries `data-manure-state` (`loading` until the values
  * are read, then `saved`, `unsaved`, `saving`, `failed` or `closed`; `unavailable` when the values could not be
@@ -47,13 +48,16 @@
  * on its way the bound buttons are.
  *
  * Not bound: inputs of other types (number, date, file, …), a second control of a name that is no group, a radio
- * or checkbox whose `value` an earlier one of its name has, a control whose name is no key (longer than 128
- * characters, or with control characters), and controls that the page adds later. Those that exist when the script
- * runs carry `data-manure-unbound`, and a warning in the console names them. Their values are the page's to save
- * with `save`.
+ * or checkbox whose `value` an earlier one of its name has, a control whose name is no key (empty, longer than 128
+ * characters, or with control characters), and controls that the page adds after this script ran. Those that exist
+ * when the script runs carry `data-manure-unbound`, and a warning in the console names them. Their values are the
+ * page's to save with `save`.
+ *
+ * Until the values are read (`loading`) a form of the page is not sent to its address either, and the page asks
+ * before it is left if a control shows what the page does not declare.
  */
 import { valuesClient, ValuesError } from './values.js';
-import { bindForm, listen, unlisten, elementsUnder, nearest } from './form.js';
+import { prepareForm, listen, elementsUnder, nearest } from './form.js';
 import { controlKey } from './fields.js';
 import { describeState, WORDS_REFRESH_MS } from './status.js';
 import { SAVING, FAILED } from './session.js';
@@ -91,28 +95,29 @@ function words(root, text) {
 function announce(root, state) { EventTarget.prototype.dispatchEvent.call(root, new CustomEvent(STATE_EVENT, { bubbles: true, detail: state })); }
 
 /**
- * Binds the named controls under `root` to the values of the artifact, as the header says. Answers the session of
- * the form: `save()`, `discard()`, `act(key, value)` and `state`. Rejects with a `ValuesError` when the values
- * cannot be read: nothing is bound then, and the element says `unavailable`.
+ * Binds the named controls under `root`, an element of this page, to the values of the artifact, as the header says.
+ * Answers the session of the form: `save()`, `discard()`, `act(key, value)` and `state`. Rejects with a `ValuesError`
+ * when the values cannot be read: nothing is bound then, and the element says `unavailable`.
  */
 export async function bind(root) {
   mark(root, 'data-manure-state', 'loading');
   words(root, LOADING);
-  // Until the values are read, a form of the page is not sent to its address either.
-  const hold = event => event.preventDefault();
-  listen(root, 'submit', hold);
+  // The controls of the form are those that exist now. A save element only saves: a control that is one, stands in
+  // one or holds one is no control of the form.
+  const controls = elementsUnder(root, NAMED_CONTROLS).filter(element => nearest(element, SAVE) === null && elementsUnder(element, SAVE).length === 0)
+    .map(element => ({ key: controlKey(element.getAttribute('name')), element }));
+  const prepared = prepareForm({ root, controls });
   let loaded;
   try { loaded = await client.load(); }
   catch (error) {
+    prepared.cancel();
     const code = error instanceof ValuesError ? error.code : UNAVAILABLE;
     mark(root, 'data-manure-state', UNAVAILABLE);
     mark(root, 'data-manure-error', code);
     words(root, UNREAD);
     announce(root, { phase: UNAVAILABLE, error: code, editable: false, revision: 0, updatedAt: null, values: {}, unsaved: [] });
     throw error;
-  } finally { unlisten(root, 'submit', hold); }
-  const controls = elementsUnder(root, NAMED_CONTROLS).filter(element => !element.matches(SAVE))
-    .map(element => ({ key: controlKey(element.getAttribute('name')), element }));
+  }
   const render = state => {
     mark(root, 'data-manure-state', stateName(state));
     mark(root, 'data-manure-revision', String(state.revision));
@@ -123,7 +128,7 @@ export async function bind(root) {
     }
     announce(root, state);
   };
-  const { session, unbound } = bindForm({ root, controls, client, loaded, render });
+  const { session, unbound } = prepared.start({ client, loaded, render });
   setInterval(() => words(root, describeState(session.state, Date.now()).text), WORDS_REFRESH_MS);
   listen(root, 'click', event => {
     if (nearest(event.target, SAVE) === null) return;

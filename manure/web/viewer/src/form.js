@@ -6,7 +6,7 @@
  * is pressed (`aria-pressed`). The page asks before it is left with unsaved changes.
  */
 import { domFields } from './dom-fields.js';
-import { FormState } from './fields.js';
+import { FormState, entered } from './fields.js';
 import { EditSession, SAVING } from './session.js';
 
 // `root` may be a form of the page, and a form answers the name of one of its controls before a member of its own
@@ -20,45 +20,71 @@ export function elementsUnder(root, selector) { return [...Element.prototype.que
 /** The nearest element that matches `selector` from `node` up, or null; null for what is no element. */
 export function nearest(node, selector) { return node instanceof Element ? Element.prototype.closest.call(node, selector) : null; }
 
-/** `controls`: `{ key, element }` of the document, in its order (`key`: null for a control that has none). Answers
- * the session, the key of a control (`keyOf`), whether a key is that of buttons (`isAction`), and the controls that
- * take no part (`unbound`). */
-export function bindForm({ root, controls, client, loaded, render }) {
+/**
+ * The controls of a form before the values of its artifact are known. `controls`: `{ key, element }` of the document,
+ * in its order (`key`: null for a control that has none); the form is these controls, whatever the page adds later.
+ * From here on radios of one key are one choice, a form of the page is not sent to its address, and the page asks
+ * before it is left while a control shows what nobody saved (before the values are known: what the document does not
+ * declare). `start` makes it a form over the values; `cancel` takes it off the page again.
+ */
+export function prepareForm({ root, controls }) {
   const dom = domFields(controls);
-  const form = new FormState(dom.fields);
-  const update = state => {
-    dom.setDisabled(!state.editable, state.phase === SAVING);
-    dom.markUnsaved(state.unsaved);
-    dom.press(state.values);
-    render(state);
-  };
-  const session = new EditSession(client, form, loaded, update);
-  const changed = event => {
-    const key = dom.keyOf(event.target);
-    if (key === undefined || dom.isAction(key)) return;
-    dom.chosen(event.target);
-    form.touch(key);
-    session.edited();
-  };
-  listen(root, 'input', changed);
-  listen(root, 'change', changed);
-  listen(root, 'click', event => {
-    const button = nearest(event.target, 'button');
-    const key = button === null ? undefined : dom.keyOf(button);
-    if (key === undefined || !dom.isAction(key)) return;
-    // Inside a form of the page a button would submit it.
-    event.preventDefault();
-    session.act(key, button.value);
-  });
-  // A form of the page is never submitted to its address: Enter in a field saves instead.
-  listen(root, 'submit', event => { event.preventDefault(); session.save(); });
-  listen(window, 'keydown', event => {
-    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's' || !session.state.editable) return;
-    event.preventDefault();
-    session.save();
-  });
+  let session = null;
+  const choice = event => dom.chosen(event.target);
+  // Enter in a field of a form of the page saves instead.
+  const submit = event => { event.preventDefault(); if (session !== null) session.save(); };
   // Also when nothing more can be saved (the artifact was closed meanwhile): what was entered is in this page only.
-  listen(window, 'beforeunload', event => { if (session.state.unsaved.length > 0) event.preventDefault(); });
-  update(session.state);
-  return { session, keyOf: dom.keyOf, isAction: dom.isAction, unbound: dom.unbound };
+  const leave = event => {
+    const unsaved = session !== null ? session.state.unsaved.length > 0
+      : dom.fields.keys.some(key => entered(dom.fields, key, dom.fields.declared(key)));
+    if (unsaved) event.preventDefault();
+  };
+  listen(root, 'change', choice);
+  listen(root, 'submit', submit);
+  listen(window, 'beforeunload', leave);
+  return {
+    /** For a form that was not started: nothing of it stays on the page. */
+    cancel() {
+      unlisten(root, 'change', choice);
+      unlisten(root, 'submit', submit);
+      unlisten(window, 'beforeunload', leave);
+    },
+    /** `loaded`: the values as they were read. Answers the session and the controls that take no part. */
+    start({ client, loaded, render }) {
+      const form = new FormState(dom.fields);
+      const update = state => {
+        dom.setDisabled(!state.editable, state.phase === SAVING);
+        dom.markUnsaved(state.unsaved);
+        dom.press(state.values);
+        render(state);
+      };
+      session = new EditSession(client, form, loaded, update);
+      const changed = event => {
+        const key = dom.keyOf(event.target);
+        if (key === undefined || dom.isAction(key)) return;
+        form.touch(key);
+        session.edited();
+      };
+      listen(root, 'input', changed);
+      listen(root, 'change', changed);
+      listen(root, 'click', event => {
+        const button = nearest(event.target, 'button');
+        const key = button === null ? undefined : dom.keyOf(button);
+        if (key === undefined || !dom.isAction(key)) return;
+        // Inside a form of the page a button would submit it.
+        event.preventDefault();
+        session.act(key, button.value);
+      });
+      listen(window, 'keydown', event => {
+        if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's' || !session.state.editable) return;
+        event.preventDefault();
+        session.save();
+      });
+      update(session.state);
+      return { session, unbound: dom.unbound };
+    },
+  };
 }
+
+/** A form over values that are known already. */
+export function bindForm({ root, controls, client, loaded, render }) { return prepareForm({ root, controls }).start({ client, loaded, render }); }
