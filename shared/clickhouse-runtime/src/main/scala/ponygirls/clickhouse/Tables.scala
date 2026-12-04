@@ -23,20 +23,39 @@ object ControlTable {
     * allowance and no fence: nothing measured holds the server to it between the evaluation of a block's
     * constraints and the addition of its part (design, section 10). */
   val PublicationSeconds = 40
-  /** The relation that the protocol's base assumption needs of this table's two numbers (design 5.2, I2: a slot's
-    * token outlives every attempt for that slot that can still arrive): the window is more than the blocks that can
-    * land during a block's life. A block lives from the reading of the head whose stamp it carries until `not_stale`
-    * refuses it, `staleSeconds` later, and for [[PublicationSeconds]] more; blocks land at [[BlockRateCeiling]] a
-    * second at the most. Production: 100 000 > 500 x (60 + 40) = 50 000.
+  /** The relation that the engine holds this table's two numbers to (design 5.2, I2): the window is more than the
+    * entries it takes during `staleSeconds` and [[PublicationSeconds]], at [[BlockRateCeiling]] a second.
+    * Production: 100 000 > 500 x (60 + 40) = 50 000.
     *
-    * What it does not cover, each of which lets a block land in a slot the head has passed: a server's clock that
-    * steps back (it lengthens every block's life by the step); a server that holds one `INSERT` between its
-    * constraints and its part for longer than the allowance while others commit; a sender faster than the ceiling;
-    * and tokens that were used up without a block, which take their places in the window as blocks do. */
+    * What the window is needed for, since the server checks the head ([[FollowsHead]]): a block that the server
+    * judged while its `prev` was the head, and publishes after the head has moved, is dropped under the token of
+    * its slot and by nothing else. That is one of two blocks judged against one head, and an attempt that was
+    * judged before the head moved and is held in the server. So a slot's token has to outlive the server's delay
+    * between judging a block and publishing it, which is the relation's allowance. What it is no longer needed
+    * for: a block that the server judges after the head has moved, however long after the reading whose stamp it
+    * carries, is refused by the check, also where the token of its slot has left the window, and whatever the
+    * server's clock says. The relation is kept as it was, with the stale bound in it, and so are the limits that
+    * follow from it ([[MaxStaleSeconds]]): it asks more of the window than the check leaves to it.
+    *
+    * What it does not cover, each of which lets a block be published in a slot the head has passed: a server that
+    * holds one `INSERT` between its constraints and its part for longer than the allowance while others commit; a
+    * sender faster than the ceiling; and tokens that were used up without a block, which take their places in the
+    * window as blocks do. */
   def covers(staleSeconds: Long, window: Long): Boolean = window > BlockRateCeiling.toLong * (staleSeconds + PublicationSeconds)
   /** The longest bound [[covers]] admits beside production's window: 159 s. */
   val MaxStaleSeconds: Int = (DeduplicationWindow - 1) / BlockRateCeiling - PublicationSeconds
   val Registered = "registered"
+  /** The server's own check of the head (owner decision Q317): a header is taken only while its `prev` is the head,
+    * the newest header that `control` holds when the server judges the block ([[followsHead]]). A block that is
+    * judged after the head has moved is refused, whatever the server's clock says and whether or not the server
+    * still retains the token of the block's slot; one that was judged while its `prev` was the head and is
+    * published afterwards is not ([[covers]]). The README's "The server's check of the head" has what it reads and
+    * when, and what the engine does with its refusal.
+    *
+    * Its place, after `registered` and before the two bounds against the clock: a block that several constraints
+    * refuse is answered by the first of them, so a writer that the server does not know is told that, and a block
+    * that is told `not_stale` or `lease` was judged while its `prev` was the head. */
+  val FollowsHead = "follows_head"
   val NotStale = "not_stale"
   val Lease = "lease"
 
@@ -46,7 +65,8 @@ object ControlTable {
 
   /** Every version of every transactional row and one header per unit of work: the only commit point. Not partitioned
     * (one block must be one part) and narrow (design 2.7). The server refuses a block whose writer it does not know,
-    * whose opening read is older than `staleSeconds`, or whose lease has ended. */
+    * whose header names a `prev` that is not the head ([[FollowsHead]]), whose opening read is older than
+    * `staleSeconds`, or whose lease has ended. */
   def control(database: String, staleSeconds: Int): String = control(database, staleSeconds, DeduplicationWindow)
 
   /** The same with a deduplication window of `window` blocks. Production's is [[DeduplicationWindow]] and nothing a
@@ -66,12 +86,19 @@ object ControlTable {
        |  s1 String, s2 String, n1 Int64, n2 Int64, t1 DateTime64(6), a1 Array(String), a2 Array(String),
        |  commit_id String, prev UInt64, void UInt8, writer String, issued_at DateTime64(3), valid_until DateTime64(3),
        |  CONSTRAINT $Registered CHECK joinGet('$database.incarnation', 'ok', writer) = 1,
+       |  CONSTRAINT $FollowsHead CHECK ${followsHead(database)},
        |  CONSTRAINT $NotStale CHECK issued_at >= now64(3) - INTERVAL $staleSeconds SECOND,
        |  CONSTRAINT $Lease CHECK valid_until >= now64(3))
        |ENGINE = MergeTree ORDER BY (kind, key, seq)
        |SETTINGS non_replicated_deduplication_window = $window, fsync_after_insert = 1, fsync_part_directory = 1,
        |         enable_block_number_column = 1, enable_block_offset_column = 1""".stripMargin
   }
+
+  /** The condition of [[FollowsHead]]: of a header, that its `prev` is the newest header of `database`'s `control`,
+    * read by the end of the headers' keys as the opening read of a unit reads it ([[Statements.headAndStamp]]), and
+    * 0 where the table holds none. */
+  private[clickhouse] def followsHead(database: String): String =
+    s"kind != '${Rows.HeaderKind}' OR prev IN (SELECT max(seq) FROM (SELECT seq FROM $database.control WHERE kind = '${Rows.HeaderKind}' ORDER BY key DESC LIMIT 1))"
 
   /** `incarnation` as the server holds the table that [[incarnation]] makes in `database`: its definition in
     * `system.tables`, every identifier quoted ([[TableCheck]]; observed on 26.10.4.207). */
@@ -85,6 +112,7 @@ object ControlTable {
       "`s1` String, `s2` String, `n1` Int64, `n2` Int64, `t1` DateTime64(6), `a1` Array(String), `a2` Array(String), " +
       "`commit_id` String, `prev` UInt64, `void` UInt8, `writer` String, `issued_at` DateTime64(3), `valid_until` DateTime64(3), " +
       s"CONSTRAINT $Registered CHECK joinGet('$database.incarnation', 'ok', `writer`) = 1, " +
+      s"CONSTRAINT $FollowsHead CHECK (`kind` != '${Rows.HeaderKind}') OR (`prev` IN (SELECT max(`seq`) FROM (SELECT `seq` FROM `$database`.`control` WHERE `kind` = '${Rows.HeaderKind}' ORDER BY `key` DESC LIMIT 1))), " +
       s"CONSTRAINT $NotStale CHECK `issued_at` >= (now64(3) - toIntervalSecond($staleSeconds)), " +
       s"CONSTRAINT $Lease CHECK `valid_until` >= now64(3)) " +
       "ENGINE = MergeTree ORDER BY (`kind`, `key`, `seq`) " +

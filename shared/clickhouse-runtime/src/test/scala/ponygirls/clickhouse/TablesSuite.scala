@@ -62,7 +62,8 @@ final class TablesSuite extends ServerSuite {
   }
 
   /** The statements of `main` at 86bb2894, as text: a store that an engine of that release laid out, before the
-    * tables were verified and before collection. */
+    * tables were verified, before collection, and before the server checked the head: its `control` has no
+    * `follows_head`. */
   private def laidOutBefore(db: TestDatabase): Unit = {
     db.command("CREATE TABLE IF NOT EXISTS incarnation(session String, ok UInt8) ENGINE = Join(ANY, LEFT, session) SETTINGS persistent = 0")
     db.command(s"""CREATE TABLE IF NOT EXISTS control(
@@ -80,8 +81,15 @@ final class TablesSuite extends ServerSuite {
       "ENGINE = MergeTree ORDER BY (namespace, source, stage, ordinal) SETTINGS non_replicated_deduplication_window = 10000, fsync_after_insert = 1, fsync_part_directory = 1")
   }
 
-  store.test("an engine starts on a store laid out by the statements of the release before the tables were verified, and on its own, again and beside another engine") { db =>
+  // The owner's decision with the server's check of the head: no upgrade is built, and a store laid out before is
+  // made again. (The engine started on such a store, on which nothing but the token of a slot kept a block out
+  // that the head had passed.)
+  store.test("an engine does not start on a store laid out before the server checked the head, whose `control` has no `follows_head`, also once an administrator added the constraint, which then stands after `lease`; with `control` made again by the start it starts, again and beside another engine") { db =>
     laidOutBefore(db)
+    assertEquals(start(db, List(Chunks)), Refused)
+    db.command(s"ALTER TABLE control ADD CONSTRAINT ${ControlTable.FollowsHead} CHECK ${ControlTable.followsHead(db.name)}")
+    assertEquals(start(db, List(Chunks)), Refused)
+    db.command("DROP TABLE control SYNC")
     val heads = run((Engines.engine(db, Engines.Units), Engines.engine(db, Engines.Units)).tupled.use { (first, second) =>
       for {
         _ <- first.createTables(List(Chunks)) *> first.createTables(List(Chunks)) *> second.createTables(List(Chunks))
@@ -125,6 +133,12 @@ final class TablesSuite extends ServerSuite {
       "columns in another order" -> otherwise(own, "n1 Int64, n2 Int64", "n2 Int64, n1 Int64"),
       "no `registered`" -> otherwise(own, s"CONSTRAINT registered CHECK joinGet('${db.name}.incarnation', 'ok', writer) = 1,", ""),
       "`registered` over another table" -> otherwise(own, s"joinGet('${db.name}.incarnation'", "joinGet('default.incarnation'"),
+      "no `follows_head`" -> otherwise(own, s"\n  CONSTRAINT follows_head CHECK ${ControlTable.followsHead(db.name)},", ""),
+      "a `follows_head` that judges every row" -> otherwise(own, "CHECK kind != 'commit' OR prev IN", "CHECK prev IN"),
+      "a `follows_head` over every header" -> otherwise(own, " ORDER BY key DESC LIMIT 1))", "))"),
+      "a `follows_head` over another table" -> otherwise(own, s"FROM ${db.name}.control WHERE", "FROM default.control WHERE"),
+      "a `follows_head` after the bounds against the clock" -> otherwise(otherwise(own, s"\n  CONSTRAINT follows_head CHECK ${ControlTable.followsHead(db.name)},", ""),
+        "CONSTRAINT lease CHECK valid_until >= now64(3))", s"CONSTRAINT lease CHECK valid_until >= now64(3),\n  CONSTRAINT follows_head CHECK ${ControlTable.followsHead(db.name)})"),
       "no `lease`" -> otherwise(own, ",\n  CONSTRAINT lease CHECK valid_until >= now64(3))", ")"),
       "a `lease` that holds for a second longer" -> otherwise(own, "valid_until >= now64(3))", "valid_until >= now64(3) - INTERVAL 1 SECOND)"),
       "a `not_stale` on another clock" -> otherwise(own, "issued_at >= now64(3) - INTERVAL 60 SECOND", "issued_at >= now64(6) - INTERVAL 60 SECOND"),
@@ -362,8 +376,13 @@ final class TablesSuite extends ServerSuite {
   // a valid configuration and served small reads before the tables were verified, every start failed
   // `store-unavailable`, on a store with nothing wrong in it.
   private def small(db: TestDatabase): EngineConfig = Engines.config(db, Engines.Units).copy(maxAnswerBytes = 512)
-  for ((whose, layOut) <- List[(String, TestDatabase => Unit)]("the engine's own statements" -> (_ => ()), "the statements of the release before the tables were verified" -> laidOutBefore)) {
-    store.test(s"an engine whose bound for an answer of data is 512 bytes starts on a store laid out by $whose, commits and reads: its reads of the tables' definitions and of the recorded floor have bounds of their own") { db =>
+  // Both held of a store laid out by the statements of the release before the tables were verified as well, which
+  // the engine took then; since the server checks the head that store is another layout, and is told as that under
+  // the small bound too, and not as a server that did not answer.
+  for ((whose, layOut, told) <- List[(String, TestDatabase => Unit, Either[Option[String], (Long, Option[String])])](
+    ("the engine's own statements: it commits and reads", _ => (), Right((0L, Some("under a small bound")))),
+    ("the statements of the release before the server checked the head: it is refused store-layout", laidOutBefore, Left(Some("store-layout"))))) {
+    store.test(s"an engine whose bound for an answer of data is 512 bytes starts on a store laid out by $whose: its reads of the tables' definitions and of the recorded floor have bounds of their own") { db =>
       layOut(db)
       val served = run(ClickHouseEngine.resource(small(db)).use { engine =>
         for {
@@ -372,9 +391,9 @@ final class TablesSuite extends ServerSuite {
           read <- engine.read(_.get("item", "a").map(_.body))
         } yield (head, read)
       }.attempt)
-      assertEquals(served.left.map(Engines.storeCode), Right((0L, Some("under a small bound"))))
+      assertEquals(served.left.map(Engines.storeCode), told)
       // An engine whose `createTables` is not called reads the definitions before its first unit, under the same bound.
-      assertEquals(run(ClickHouseEngine.resource(small(db)).use(_.read(_.get("item", "a").map(_.body))).attempt).left.map(Engines.storeCode), Right(Some("under a small bound")))
+      assertEquals(run(ClickHouseEngine.resource(small(db)).use(_.read(_.get("item", "a").map(_.body))).attempt).left.map(Engines.storeCode), told.map(_._2))
     }
   }
 

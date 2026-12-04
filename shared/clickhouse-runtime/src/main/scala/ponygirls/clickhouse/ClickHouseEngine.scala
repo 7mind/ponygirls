@@ -101,7 +101,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     *    this engine as well: the units it has open carry stamps of a clock that is no longer the server's. An
     *    engine opened anew reads the clock as it is and serves.
     * From then on every unit that starts fails `store-fault` ([[ClickHouseFailure.Kind.Fault]]); a unit that was open
-    * when the fault was raised by another runs to its end and may still send its block ([[ServerClock]]). Nothing is to
+    * when the fault was raised by another sends no block from then on ([[ServerClock]]). Nothing is to
     * be continued from the engine: the service stops (design 5.2 step 1). The engine ends nothing itself; a service races
     * this with its serving and ends with the failure, whichever unit met the fault, a request's or its own. */
   def faulted: IO[Unit] = IO.fromCompletableFuture(IO(fault.whenRaised.thenApply[Unit](_ => ())))
@@ -242,13 +242,13 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * back, and the next pass waits for it, counts again and sends what is left. Two passes at once, in one process
     * or two, are each safe at the floor that their own unit recorded or read, and need not do the same work: their
     * floors are units, ordered by their slots, each pass sends its deletes at its own floor and below its own stage
-    * floor, and a delete of what is gone removes nothing. A collected slot is kept empty by the server's clock and
-    * not by its token: the server lets
+    * floor, and a delete of what is gone removes nothing. A collected slot is kept empty by the server's check of
+    * the head and not by its token: the server lets
     * go of the tokens of a part that a delete left without a row, and a unit's block or a void header for such a
-    * slot is then refused by `not_stale` alone, on the stamp it carries, where the server evaluates it; a block
-    * that was evaluated before and is published after the token went is refused by nothing (the README's "What
-    * remains believed", the first entry).
-    * That holds provided the horizon is at least twice the stale bound of the table, which a pass holds against
+    * slot is refused where the server judges it, a floor being a header above the slot; a block
+    * that was judged before the head moved and is published after the token went is refused by nothing (the
+    * README's "What remains believed", the first entry).
+    * A pass collects only with a horizon of at least twice the stale bound of the table, which it holds against
     * the table the engine verified where it started (`store-layout` otherwise, before a floor is recorded). A unit
     * that reads its slot empty beside a floor above it is not told that it is absent. The one account of all this,
     * with what was measured and what remains believed of the server's clock, is the README's "Collection" ("The

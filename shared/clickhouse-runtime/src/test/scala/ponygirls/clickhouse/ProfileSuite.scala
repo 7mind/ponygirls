@@ -136,7 +136,9 @@ final class ProfileSuite extends ServerSuite {
   // under a profile that turns it on the server failed each of them with code 36 while a delete with a subquery
   // waited, at a head that nothing was wrong with: the opening read of a unit, before any checked read was reached;
   // an adapter's statement; a staged read beside a delete of its staged table; the read-back of a block; a start's
-  // read of the recorded floor. The setting travels with every read of the engine's tables now.
+  // read of the recorded floor. The setting travels with every read of the engine's tables now. And with the block of
+  // a unit, since the server judges a block by a read of `control` (its check of the head): the commit of this case
+  // was answered code 36 there, and its unit stayed in doubt until the case's bound.
   store.test("apply_mutations_on_fly = 1 in a session of the server: beside deletes with a subquery that the server has taken and not applied, of `control` and of a staged table, every read of the engine is answered as without it: the opening read of a unit, an adapter's statement, a staged read, the read-back of a block, the stage floor where a stage is recorded, and a start's read of the recorded floor") { db =>
     val chunks = StagedTable("chunks", List(StagedColumn.Text("body")), List(StageNames.s1("head")))
     val named = Stage.id(now(db), "named")
