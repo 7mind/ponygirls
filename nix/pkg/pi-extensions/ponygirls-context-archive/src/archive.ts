@@ -144,12 +144,15 @@ function emptyFold(): BranchFold {
   return { entries: [], sources: new Map(), edits: new Map(), records: new Map() };
 }
 function verifiedPayload({ record, source }: Archive, verifier: Verifier): string {
-  const payload = json(source.message);
-  if (payloadDigest(payload) !== record.sha256) {
+  try {
+    const payload = json(source.message);
+    if (payloadDigest(payload) !== record.sha256) throw new Error(`Context archive original changed: ${record.entryId}`);
+    return payload;
+  } catch (error) {
+    // Whatever made it fail, an original that cannot be handed out is not vouched for by what was kept.
     verifier.forget();
-    throw new Error(`Context archive original changed: ${record.entryId}`);
+    throw error;
   }
-  return payload;
 }
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

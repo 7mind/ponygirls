@@ -235,30 +235,41 @@ test("a ledger returns or throws what a scan does while two branches that share 
 // The one accepted difference from a scan without a ledger. Pi documents session entries as never modified; if other
 // code in the process changes a hashed message in place all the same, a ledger keeps sending its stub, and every use
 // of the original fails.
+const catalogRequest = { action: "list", offset: 0, limit: 20 };
+/** A ledger that verified a branch, then `change` applied in place to the message of an archived call whose stub is in place; a scan throws `refusal`. */
+function changedAfterVerification(change, refusal) {
+  const { manager, third } = eventfulBranch();
+  const branch = manager.getBranch();
+  const ledger = new ArchiveLedger();
+  const catalog = recallArchiveWith(ledger, branch, catalogRequest);
+  const item = catalog.items.find((candidate) => candidate.entryId === third.input);
+  assert.equal(item.active, true);
+  change(manager.getEntry(third.input).message);
+  assert.throws(() => recallArchive(branch, catalogRequest), refusal, "a scan without a ledger refuses at once");
+  assert.deepEqual(recallArchiveWith(ledger, branch, catalogRequest), catalog, "the ledger still lists it");
+  return { ledger, branch, item, projection: projectionOf(branch) };
+}
+const usesOfAnOriginal = {
+  read: ({ ledger, branch, item }) => recallArchiveWith(ledger, branch, { action: "read", entryId: item.entryId, sha256: item.sha256, offset: 0, limit: 100 }),
+  find: ({ ledger, branch }) => recallArchiveWith(ledger, branch, { action: "find", query: "said", offset: 0, limit: 8 }),
+  "restore in a request": ({ ledger, branch, projection }) => restoreRequestWith(ledger, branch, projection.map((projected) => projected.messages[0])),
+  "restore at a boundary": ({ ledger, branch, projection }) => restoreArchiveWith(ledger, branch, projection),
+};
 test("a message changed in place after it was hashed is refused whenever its original is used, not in advance", () => {
-  const list = { action: "list", offset: 0, limit: 20 };
-  const changed = () => {
-    const { manager, third } = eventfulBranch();
-    const branch = manager.getBranch();
-    const ledger = new ArchiveLedger();
-    const catalog = recallArchiveWith(ledger, branch, list);
-    const item = catalog.items.find((candidate) => candidate.entryId === third.input);
-    assert.equal(item.active, true);
-    manager.getEntry(third.input).message.content[0].arguments.command += " changed";
-    assert.throws(() => recallArchive(branch, list), /changed/, "a scan without a ledger refuses at once");
-    assert.deepEqual(recallArchiveWith(ledger, branch, list), catalog, "the ledger still lists it");
-    return { ledger, branch, item, projection: projectionOf(branch) };
-  };
-  const uses = {
-    read: ({ ledger, branch, item }) => recallArchiveWith(ledger, branch, { action: "read", entryId: item.entryId, sha256: item.sha256, offset: 0, limit: 100 }),
-    find: ({ ledger, branch }) => recallArchiveWith(ledger, branch, { action: "find", query: "said", offset: 0, limit: 8 }),
-    "restore in a request": ({ ledger, branch, projection }) => restoreRequestWith(ledger, branch, projection.map((projected) => projected.messages[0])),
-    "restore at a boundary": ({ ledger, branch, projection }) => restoreArchiveWith(ledger, branch, projection),
-  };
-  for (const [name, use] of Object.entries(uses)) {
-    const fixture = changed();
+  for (const [name, use] of Object.entries(usesOfAnOriginal)) {
+    const fixture = changedAfterVerification((message) => { message.content[0].arguments.command += " changed"; }, /changed/);
     assert.throws(() => use(fixture), /changed/, name);
-    assert.deepEqual(outcome(() => recallArchiveWith(fixture.ledger, fixture.branch, list)), outcome(() => recallArchive(fixture.branch, list)),
+    assert.deepEqual(outcome(() => recallArchiveWith(fixture.ledger, fixture.branch, catalogRequest)), outcome(() => recallArchive(fixture.branch, catalogRequest)),
       `after a refused ${name} the ledger has forgotten what it verified`);
+  }
+});
+
+test("an original that can no longer be serialised is refused at its next use, and everything is checked again after it", () => {
+  for (const [name, use] of Object.entries(usesOfAnOriginal)) {
+    const fixture = changedAfterVerification((message) => { message.content[0].cycle = message.content[0]; }, TypeError);
+    assert.throws(() => use(fixture), TypeError, name);
+    const scanned = outcome(() => recallArchive(fixture.branch, catalogRequest));
+    assert.ok("error" in scanned);
+    assert.deepEqual(outcome(() => recallArchiveWith(fixture.ledger, fixture.branch, catalogRequest)), scanned, `after a failed ${name} the ledger has forgotten what it verified`);
   }
 });

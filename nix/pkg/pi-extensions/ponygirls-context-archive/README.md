@@ -181,31 +181,30 @@ catalog. OFF cannot undo independent compaction or unsend provider data. Disable
 before removing the extension; removing it alone leaves native edits in place,
 without the recovery tool. Keep the original session files with their manifests.
 
-A malformed manifest, a stub without its manifest, a missing or duplicated
-original, and an original whose digest differs from its manifest when the
-running extension instance first checks it abort the affected request or
-boundary visibly, before stubs are sent; the evidence is not replaced by an
-invented summary or a fresh file read. Enablement and threshold commands change
-**settings only**, not corrupt archive evidence.
+Verification runs at every `context` event (Pi emits one before a model
+request) and at a boundary where the extension plans or restores archives. When
+it finds there a malformed manifest, a stub without its manifest, a missing or
+duplicated original, or an original whose digest, as the running extension
+instance took it, differs from its manifest, the request or boundary is aborted
+visibly; the evidence is not replaced by an invented summary or a fresh file
+read. Enablement and threshold commands change **settings only**, not corrupt
+archive evidence.
 
-A running extension instance takes the digest of an original when it first
-meets (or makes) the manifest and keeps it for that message object, not taking
-it again at every request and boundary. Of a branch it reads the entries added
-since the previous event; a branch that does not continue the one it last read
-is read from its root. Whatever hands an original's content out (`read`, `find`,
-and restoration while OFF) hashes it at that moment, every time. What an
-instance keeps is dropped when its session shuts down, and a session read from
-its file again brings message objects it has not met: both are hashed in full.
-Another branch, and a fork that does not shut the session down
+A running extension instance keeps the digest it takes of a message (when it
+plans the message's archival or meets its manifest) for that message object, and
+does not take it again at every request and boundary. Whatever hands an
+original's content out (`read`, `find`, restoration) hashes it at that moment,
+every time. What an instance keeps is dropped when its session shuts down. A
+session read from its file again brings new message objects, whose digests are
+taken anew; another branch, or a fork that does not shut the session down
 (`createBranchedSession`: new entry objects around the same message objects),
-are read from the root, but an original whose message object the instance
-already hashed is not hashed again. If the serialisation of a message object is
-different later than when its digest was taken (an entry changed in place,
-although Pi documents session entries as never modified, or a message that does
-not serialise the same way twice), that is not refused in advance: the stub
-keeps being sent until the original is next used. That use is refused with an
-error and makes the instance drop what it kept, so the next request or boundary
-checks everything again.
+does not make verification take again a digest the instance keeps. An entry
+changed in place after verification read it (Pi documents session entries as
+never modified), or a message that serialises differently from when its digest
+was taken, can pass later requests and boundaries unnoticed. A hand-out that
+cannot serialise the original, or finds another digest than its manifest's, is
+refused with an error and makes the instance drop what it kept; the next
+verification starts with nothing kept.
 For session corruption, retain the file, investigate, or navigate to an intact
 branch; do not hand-delete manifests/edits as an automatic recovery policy.
 
