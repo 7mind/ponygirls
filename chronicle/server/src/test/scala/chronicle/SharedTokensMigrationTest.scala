@@ -810,12 +810,12 @@ FOR EACH ROW WHEN (
     /** The view of 035 again and its preflight; then the apply with that preflight's plan, or the dry run, which waits
       * for its lock while the holder does `during` (`behindItsLock`). The script's exit, its lines, and the SQLSTATE
       * of each error that it ended with. */
-    def waiting(dryRun: Boolean,released: Future[CheckChild.Result] => Unit = _ => (),keeps: Boolean=false)(during: Connection => Unit): (Int,List[String],List[String]) = {
+    def waiting(dryRun: Boolean,released: Future[CheckChild.Result] => Unit = _ => (),keeps: Boolean=false,echo: Boolean=false)(during: Connection => Unit): (Int,List[String],List[String]) = {
       db.transaction { c => clear(c); migrate(c) }
       val (preflightExit,preflight)=down(config)
       assertEquals((preflightExit,preflight.last,db.transaction(under)),(0,"DOWN035.result|preflight-complete",(Some("v"),Some(view))),preflight.mkString("\n"))
       val variables=if(dryRun) List("mode"->"dry-run") else List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN035.plan"))
-      val ran=behindItsLock(config,db,("VERBOSITY"->"sqlstate")::variables,released=released,keeps=keeps)(during)
+      val ran=behindItsLock(config,db,(if(echo) List("ECHO"->"queries") else Nil)++(("VERBOSITY"->"sqlstate")::variables),released=released,keeps=keeps)(during)
       (ran.exit,ran.out.linesIterator.toList,states(ran))
     }
     /** The refusal of a relation of `kind`: its two lines and no other, so that no plan was offered, and the script's
@@ -826,6 +826,14 @@ FOR EACH ROW WHEN (
       (("p"->partitioned)::refusedByTheLock).foreach { (kind,make) =>
         assertEquals((waiting(dryRun)(holder => exec(holder,"DROP VIEW ch_tokens",make)),state()),(refused(kind),(Some(kind),true,tokens)),s"$make, dry run $dryRun")
       }
+      // Without its lock the script goes no further. Its lines alone do not show that: the check that follows the
+      // lock would refuse the same relation with the same two lines. So the statements are read (with ECHO=queries
+      // psql prints each as it sends it): after the refused lock the script sends the read of its record, ROLLBACK
+      // and its refusal, and nothing that reads the catalog or asks for a lock.
+      val sent=waiting(dryRun,echo=true)(holder => exec(holder,"DROP VIEW ch_tokens",materialized))._2.filter(_.nonEmpty)
+      val afterItsLock=sent.drop(sent.indexOf("END $$;")+1)
+      assertEquals((sent.contains("END $$;"),afterItsLock.filterNot(_.startsWith("DOWN035.")).map(_.takeWhile(_!=' ').stripSuffix(";")),afterItsLock.filter(line => line.contains("pg_class") || line.contains("LOCK TABLE")),afterItsLock.filter(_.startsWith("DOWN035."))),
+        (true,List("SELECT","ROLLBACK","DO"),Nil,List("DOWN035.relation|m","DOWN035.result|refused-another-relation")),s"what the script sends after its refused lock, dry run $dryRun")
       // The view dropped behind the lock and nothing put there: PostgreSQL's own error, and no refusal of the script's.
       assertEquals((waiting(dryRun)(holder => exec(holder,"DROP VIEW ch_tokens")),state()),((3,List(s"DOWN035.database|$database"),List("42P01")),(None,true,tokens)),s"nothing under the name, dry run $dryRun")
       // The refusal stands, under the kind that was refused, whatever the name holds afterwards: without its lock the
@@ -897,10 +905,18 @@ FOR EACH ROW WHEN (
     }
     /** What is under the name, the ledger row, and the names of the library's tokens. */
     def state()=db.transaction(c => (kindUnder(c),ledger(c),held(c).map(_.name)))
+    // The script gives this answer as soon as it has its first lock, before it asks for either of its two other
+    // locks, which a table under the name does not need: a reader of the library's table, a session of its own that
+    // has that table shared from before the script starts until the script has ended, does not keep the answer back
+    // (the script's third lock would wait for the reader, and end with 55P03 after the script's 5 s).
     List(false,true).foreach { dryRun =>
       val plan=preflight()
-      val ran=behindItsLock(config,db,("VERBOSITY"->"sqlstate")::(if(dryRun) List("mode"->"dry-run") else apply(plan)))(holder => exec(holder,("DROP VIEW ch_tokens"::earlierTokens)*))
-      assertEquals(((ran.exit,ran.out.linesIterator.toList,states(ran)),state()),((0,List(s"DOWN035.database|$database","DOWN035.result|absent"),Nil),(Some("r"),true,List("kept"))),s"a table under the name behind the lock, dry run $dryRun")
+      val (reader,_)=barrier(config)
+      val ran=try {
+        exec(reader,"LOCK TABLE ponygirls_account_tokens IN ACCESS SHARE MODE")
+        behindItsLock(config,db,("VERBOSITY"->"sqlstate")::(if(dryRun) List("mode"->"dry-run") else apply(plan)))(holder => exec(holder,("DROP VIEW ch_tokens"::earlierTokens)*))
+      } finally let(reader)
+      assertEquals(((ran.exit,ran.out.linesIterator.toList,states(ran)),state()),((0,List(s"DOWN035.database|$database","DOWN035.result|absent"),Nil),(Some("r"),true,List("kept"))),s"a table under the name behind the lock, the library's table held by a reader, dry run $dryRun")
       // The table is empty and the tokens are in the library's table still: the migration's view again.
       db.transaction { c => exec(c,"DROP TABLE ch_tokens"); migrate(c) }
     }
@@ -931,6 +947,39 @@ FOR EACH ROW WHEN (
       } finally let(writer)
       // Moved again for the next mode: migration 035 on the table that the first apply made.
       db.transaction(migrate)
+    }
+  }}}
+
+  // What a preflight finds under the name at its snapshot it answers as its first check answers it. A preflight takes
+  // no lock that could hold the name. Between its first check and its transaction it makes its view of the rows,
+  // which reads the library's table: a holder that has that table exclusively keeps the preflight there, puts
+  // another thing under the name and lets go, and the preflight's snapshot is taken behind that change.
+  test("down-035's preflight answers what it finds under the name at its snapshot as its first check answers it, where the view was replaced between that check and the snapshot: an ordinary table, and nothing, DOWN035.result|absent and exit 0; a partitioned table, the two lines of refused-another-relation and exit 3; a view that is not the migration's, DOWN035.result|refused-another-view and exit 3; no plan is offered and nothing else changes") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+    db.initialize()
+    val auth=new Auth(db,config)
+    assert(mint(auth,session(auth,"a"),"kept").secret.nonEmpty)
+    val database=OwnedDatabase.name(config)
+    def clear(c: Connection): Unit = kindUnder(c).foreach(kind => exec(c,if(kind=="v") "DROP VIEW ch_tokens" else "DROP TABLE ch_tokens"))
+    /** What is under the name, the ledger row, and the names of the library's tokens. */
+    def state()=db.transaction(c => (kindUnder(c),ledger(c),held(c).map(_.name)))
+    val absent=(0,List(s"DOWN035.database|$database","DOWN035.result|absent"),List.empty[String])
+    List[(Option[String],List[String],(Int,List[String],List[String]))](
+      (Some("r"),earlierTokens,absent),
+      (None,Nil,absent),
+      (Some("p"),List("CREATE TABLE ch_tokens(moved text) PARTITION BY LIST (moved)"),(3,List(s"DOWN035.database|$database","DOWN035.relation|p","DOWN035.result|refused-another-relation"),List("P0001"))),
+      (Some("v"),List("CREATE VIEW ch_tokens AS SELECT 'x'::text AS moved"),(3,List(s"DOWN035.database|$database","DOWN035.result|refused-another-view"),List("P0001")))).foreach { (kind,replacement,answer) =>
+      db.transaction { c => clear(c); migrate(c) }
+      assertEquals(db.transaction(under),(Some("v"),Some(view)))
+      val (holder,holderPid)=barrier(config)
+      try {
+        exec(holder,"LOCK TABLE ponygirls_account_tokens IN ACCESS EXCLUSIVE MODE")
+        val running=Future(child(script,config,Map.empty,"VERBOSITY"->"sqlstate"))(scala.concurrent.ExecutionContext.global)
+        McpTestFixtures.await(IO.blocking(waitingFor(db,holderPid)))(_>=1).unsafeRunSync()
+        exec(holder,("DROP VIEW ch_tokens"::replacement)*)
+        holder.commit()
+        val ran=Await.result(running,30.seconds)
+        assertEquals(((ran.exit,ran.out.linesIterator.toList,states(ran)),state()),(answer,(kind,true,List("kept"))),s"$kind under the name at the preflight's snapshot")
+      } finally let(holder)
     }
   }}}
 
