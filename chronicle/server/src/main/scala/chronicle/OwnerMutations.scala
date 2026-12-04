@@ -72,8 +72,9 @@ trait OwnerMutations {
     * hundred groups by id, of each the first hundred members by id, and the first hundred invitations by id. An
     * invitation is open until it is accepted or its end has passed by the store's clock. */
   def groups(user: String): GroupsResult
-  /** The result stored under the owner's request id; none when no unit took effect with one. */
-  def receipt(owner: String,request: UUID): Option[Result]
+  /** The result stored under the owner's request id, without a secret; `not-found` when no unit took effect with a
+    * result under it. */
+  def receipt(owner: String,request: UUID): Result
   /** The plan of a retry of the owner's failed jobs: the owner's target profile, the jobs' counts, and the hash of
     * the selection that [[OwnerUnit.retryFailed]] applies. Refused `unauthorized` for an owner that is not enabled,
     * `unavailable` for an owner whose target profile this deployment does not execute, and `forbidden` while the
@@ -94,6 +95,8 @@ object OwnerMutations {
   val invitationHours = 24
   /** The refusal of a request id that is bound to another digest than the one it is asked with. */
   def bound(stored: String,asked: String): Unit = Check(stored==asked,"conflict","request ID bound to different payload")
+  /** The refusal of a read of a receipt that no unit took effect with. */
+  def noReceipt: DomainError = DomainError("not-found","receipt not found")
   /** A result as a receipt keeps it: a mint's without the secret of its token. */
   def kept(result: Result): Result = result match {
     case Result.Token(minted) => Result.Token(minted.copy(secret=None))

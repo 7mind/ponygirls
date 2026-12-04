@@ -467,7 +467,7 @@ object MemoryStore {
     private def none: Nothing = throw new UnsupportedOperationException("the in-memory archive keeps no receipt, group or invitation: an owner's mutation, and a read of an owner's groups, receipts and plans, are not offered")
     def mutate[A](owner: String)(work: OwnerUnit => A): A = none
     def groups(user: String): GroupsResult = none
-    def receipt(owner: String,request: UUID): Option[Result] = none
+    def receipt(owner: String,request: UUID): Result = none
     def retryFailedPlan(owner: String): RetryFailedPlan = none
     def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = none
     def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = none

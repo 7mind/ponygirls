@@ -41,8 +41,8 @@ final class PostgresOwnerMutations(units: PostgresAccountUnits) extends OwnerMut
     val invites = Sql.rows(c,"SELECT id,group_id,target,expires FROM ch_invites WHERE target=? AND NOT accepted AND expires>now() ORDER BY id LIMIT 100",user)(r => InviteInfo(r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID]),r.getString(3),r.getTimestamp(4).toInstant.toString))
     GroupsResult(gs,invites)
   }
-  def receipt(owner: String,request: UUID): Option[Result] =
-    db.transaction(c => Sql.one(c,"SELECT result FROM ch_mutations WHERE owner=? AND request_id=?",owner,request)(r => Wire.decode(Result.codecJson,Sql.json(r,"result"))))
+  def receipt(owner: String,request: UUID): Result =
+    db.transaction(c => Sql.one(c,"SELECT result FROM ch_mutations WHERE owner=? AND request_id=?",owner,request)(r => Wire.decode(Result.codecJson,Sql.json(r,"result"))).getOrElse(throw OwnerMutations.noReceipt))
   def retryFailedPlan(owner: String): RetryFailedPlan = db.transaction { c =>
     c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
     db.profiles.resolve(OwnerTargets.read(c,owner,false).profile)

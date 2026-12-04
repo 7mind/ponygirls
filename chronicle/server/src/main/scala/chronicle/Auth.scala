@@ -114,10 +114,10 @@ final case class Receipted(result: Result,replayed: Boolean,actor: Option[UUID])
   * ([[OwnerMutations]]): the sign-ins, which are its own; the credentials ([[Credentials]]: the resolutions, the
   * re-check, the renewal, the sign-outs, the token list, the account view, the imperative core); and the rules of the
   * owner's mutations, each in a unit of their port: who may ask an operation, its limits, the refusal it answers, the
-  * credential it judges in its unit and what it is charged. The reads beside the mutations (an owner's groups,
-  * receipts and plans) are PostgreSQL's own until they are units of that port. The two public constructors build it on
-  * PostgreSQL, with the account units and the owner's mutations of the database; [[Auth.over]] builds it over other
-  * units, and such an `Auth` refuses what PostgreSQL alone has.
+  * credential it judges in its unit and what it is charged; with the reads beside them (an owner's groups, receipts
+  * and plans), each a unit that only reads of that port. It holds no database: the two public constructors build it
+  * on PostgreSQL, with the account units and the owner's mutations of the database, and [[Auth.over]] builds it over
+  * other units; such an `Auth` refuses what PostgreSQL alone has, a credential judged on a connection.
   *
   * `jobs`: the budget of job operations by tokens (JobOperations). `clock`: the clock of Chronicle's wiring, which the
   * imperative core's second-factor and lock checks and the account plane's sign-in window read. */
@@ -130,9 +130,6 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
   /** The credentials, over the account units alone: the resolutions, the re-check, the renewal, the sign-outs, the
     * token list, the account view and the imperative core. */
   private val credentials = new Credentials(units,config,clock)
-  /** The database of the units that only read an owner's groups, receipts and plans, which are PostgreSQL's own
-    * until they are units of the owner's mutations: an `Auth` over other units refuses each of them. */
-  private def db: Database = postgres.getOrElse(Auth.postgresOnly("a read of an owner's groups, receipts and plans")).db
   /** The account unit of the transaction a caller runs on `c` (PostgresAccountUnits.joined): for the PostgreSQL code
     * that judges a credential inside a transaction of its own. */
   private def joined(c: Connection): AccountUnit = postgres.getOrElse(Auth.postgresOnly("a credential judged on a connection")).joined(c)
@@ -308,37 +305,23 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
     val parsed=scala.util.Try(UUID.fromString(id)).getOrElse(throw DomainError("not-found","token not found"))
     revokeHeld(unit,users,i,parsed)
   }
-  def groups(i: Identity): GroupsResult = { i.requireBrowser(); db.transaction { c =>
-    val gs = Sql.rows(c,"SELECT g.* FROM ch_groups g JOIN ch_members m ON m.group_id=g.id WHERE m.user_id=? ORDER BY g.id LIMIT 100",i.user.id) { r => val id = r.getObject("id",classOf[UUID]); GroupInfo(id,r.getString("name"),r.getString("owner"),Sql.rows(c,"SELECT user_id FROM ch_members WHERE group_id=? ORDER BY user_id LIMIT 100",id)(_.getString(1))) }
-    val invites = Sql.rows(c,"SELECT id,group_id,target,expires FROM ch_invites WHERE target=? AND NOT accepted AND expires>now() ORDER BY id LIMIT 100",i.user.id)(r => InviteInfo(r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID]),r.getString(3),r.getTimestamp(4).toInstant.toString))
-    GroupsResult(gs,invites)
-  }}
-  def receipt(i: Identity,id: UUID): Result = { i.requireBrowser(); db.transaction(c => Sql.one(c,"SELECT result FROM ch_mutations WHERE owner=? AND request_id=?",i.user.id,id)(r => Wire.decode(Result.codecJson,Sql.json(r,"result"))).getOrElse(throw DomainError("not-found","receipt not found"))) }
+  // The reads beside the owner's mutations: each one unit that only reads of their port. A plan and a rebuild's
+  // status are read from one state of the store, with the re-check of the browser's session where there is one
+  // (Credentials.current, in the read's unit and before the plan).
+  def groups(i: Identity): GroupsResult = { i.requireBrowser(); mutations.groups(i.user.id) }
+  def receipt(i: Identity,id: UUID): Result = { i.requireBrowser(); mutations.receipt(i.user.id,id) }
   def previewRetryFailed(i: Identity): RetryFailedPlan = {
     i.requireOperator(Operation.PreviewRetryFailed()); i.requireScope(Scope.Read)
-    db.transaction { c =>
-      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-      db.profiles.resolve(OwnerTargets.read(c,i.user.id,false).profile)
-      RetryFailedJobs.preview(c,i.user.id,db.indexingDefaultEnabled)
-    }
+    mutations.retryFailedPlan(i.user.id)
   }
   def previewOwnerReindex(i: Identity): OwnerReindexPlan = {
     i.requireBrowser(); i.requireScope(Scope.Read)
-    db.transaction { c =>
-      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-      currentBrowser(c,i)
-      val plan=OwnerReindex.preview(c,i.user.id,db.profiles,db.indexingDefaultEnabled)
-      OwnerReindexPlan(plan.currentTargetProfile,plan.targetProfile,plan.selectionHash,plan.heads,plan.alreadyCurrent,plan.replacements)
-    }
+    val plan=mutations.reindexPlan(i.user.id)(unit => { credentials.current(unit,i); () })
+    OwnerReindexPlan(plan.currentTargetProfile,plan.targetProfile,plan.selectionHash,plan.heads,plan.alreadyCurrent,plan.replacements)
   }
   def previewOwnerProfileSwitch(i: Identity): OwnerProfileSwitch.Preview = {
     i.requireBrowser(); i.requireScope(Scope.Read)
-    db.transaction { c =>
-      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-      c.setReadOnly(true)
-      currentBrowser(c,i)
-      OwnerProfileSwitch.preview(c,i.user.id,db.profiles)
-    }
+    mutations.profileSwitchPlan(i.user.id)(unit => { credentials.current(unit,i); () })
   }
   def applyOwnerProfileSwitch(i: Identity,request: OwnerProfileSwitch.Apply,actors: Vector[String]): Unit = {
     i.requireBrowser(); i.requireScope(Scope.Read)
@@ -357,7 +340,7 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
   }
   def reindexStatus(i: Identity,id: UUID): ReindexStatusResult = {
     i.requireBrowser(); i.requireScope(Scope.Read)
-    db.transaction { c => c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ); currentBrowser(c,i); ReindexCohort.status(c,i.user.id,id) }
+    mutations.reindexStatus(i.user.id,id)(unit => { credentials.current(unit,i); () })
   }
   def mutate(i: Identity,e: ClientEnvelope): Result = receipted(i,e).result
   /** A token's job mutation (POST /api/jobs/v1): `mutate` with its receipt's outcome. */
@@ -435,8 +418,7 @@ object Auth {
   /** An `Auth` over account units and owner's mutations that are not PostgreSQL's (the in-memory store of the
     * contract suites): its sign-ins, everything that is [[Credentials]]', and the owner's mutations. `mutations` are
     * over `units`: a unit of the one is a unit of the other. What is PostgreSQL's own until it has its port is refused
-    * by such an `Auth` ([[postgresOnly]]): a credential judged on a connection, and a read of an owner's groups,
-    * receipts and plans. */
+    * by such an `Auth` ([[postgresOnly]]): a credential judged on a connection. */
   private[chronicle] def over(units: AccountUnits,mutations: OwnerMutations,config: Config,jobs: JobBudget,clock: java.time.Clock): Auth = new Auth(units,mutations,None,config,jobs,clock)
   /** The refusal of an `Auth` that was built over ports alone, for what only PostgreSQL has: a fault of the wiring,
     * never a reply. */
