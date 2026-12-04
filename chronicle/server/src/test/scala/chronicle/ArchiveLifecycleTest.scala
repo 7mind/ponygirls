@@ -12,14 +12,24 @@ import scala.collection.mutable
   * that another user holds) or after it (tokens that cannot be read), it changes nothing; the reseed renews the claim
   * order and converges. Not here, PostgreSQL-only by nature: the migrations, the guards that refuse a start, the
   * index builds, the down scripts and the boundaries of the phases (ClaimOrderMigrationTest, EpochSchemaTest,
-  * ArchiveProjectionTest, ArchiveHeadCandidateTest and the suites of the migrations). Not here until the accounts have
-  * a port (slice F5): the sessions a start deletes, the configured tokens it reconciles and the imperative accounts,
-  * with the two diagnostics that count them (PersistentBrowserSessionTest, StaticTokenTest, AccountHttpTest).
+  * ArchiveProjectionTest, ArchiveHeadCandidateTest and the suites of the migrations). Since the credentials have their
+  * port (slice C3a), through a process's `Auth` (ContractStore.auth): the sessions a start deletes and those it
+  * keeps; the configured tokens it adds, rotates with their creation time kept and removes, the issued ones it leaves,
+  * and what its installation refuses of them; a disabled owner's tokens, kept, refused and working again; the
+  * imperative accounts, suspended with their sessions deleted while the master switch is off and enabled again
+  * while it is on, with the diagnostic that counts the active ones. Not here, PostgreSQL's alone: a session past its
+  * end, which a start deletes (no port writes a session's end, so only rows written by SQL have one:
+  * PersistentBrowserSessionTest); a configured token whose row is marked revoked, which a start makes active again
+  * (no operation of the shared account library marks such a row revoked, so the state exists only as rows that an
+  * earlier release left, which the in-memory store cannot hold and no case plants there: StaticTokenTest); the
+  * diagnostic that counts the accounts whose second factor another key sealed (the library reads no account's key
+  * for a caller, and the in-memory store refuses the call: AccountHttpTest).
   * A third store, on ClickHouse, runs the cases whose parts it has (StorePart); what only that store has of a start is
   * chronicle.storage.clickhouse.ClickHouseStartTest. */
 abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import ArchiveStateFixtures.*
+  import AccountFixtures.{Dispatcher,anotherPassword,bearerRefused,configured,everyScope,imperativePassword,refusal,rotate,sessionRefused,signIn,switchedOn,username}
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private def code(body: => Any): String = intercept[DomainError](body).code
   /** A start of the store with what `declared` declares: the lines it reported. */
@@ -329,6 +339,156 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assert(s.queue.owners(long).enabled)
     started(s,added("e\u0007","e"))
     assert(s.queue.owners("e\u0007").enabled)
+  }}
+
+  // The accounts at a start (slice C3a): the shared account library's installation, on every store that has them.
+  on(StorePart.Accounts)("a start deletes the sessions of a user it disables, of one it no longer declares and of one whose credential it replaces, and keeps every other session: declared as before again, those users sign in anew and their earlier sessions stay refused") { store { s =>
+    val base=s.config.copy(users=s.config.users:+s.config.users.head.copy(id="e",login="e"))
+    started(s,base)
+    val auth=s.auth(base)
+    val cookies=List("a","b","c","e").map(user => user -> signIn(auth,user)).toMap
+    val kept=auth.browser(cookies("a"))
+    def sessions(of: Auth): List[Option[DomainError]] = List("a","b","c","e").map(user => refusal(of.browser(cookies(user))))
+    assertEquals(sessions(auth),List(None,None,None,None))
+    // b is declared disabled, c is no longer declared, e has another password.
+    val changed=base.copy(users=base.users.filterNot(_.id=="c").map(user => if(user.id=="b") user.copy(enabled=false) else if(user.id=="e") user.copy(passwordHashFile=anotherPassword()) else user))
+    started(s,changed)
+    val after=s.auth(changed)
+    assertEquals(sessions(after),List(None,sessionRefused,sessionRefused,sessionRefused))
+    assertEquals(after.browser(cookies("a")),kept,"the session of a user the start did not change is as it was")
+    assertEquals(List("b","c","e").map(user => refusal(signIn(after,user))),List.fill(3)(Some(DomainError("unauthorized","invalid credentials"))))
+    assertEquals(after.browser(signIn(after,"e","another synthetic")).user.id,"e")
+    // Declared as before: the sessions were deleted, not held back; each user signs in anew.
+    started(s,base)
+    assertEquals(sessions(auth),List(None,sessionRefused,sessionRefused,sessionRefused))
+    assertEquals(auth.browser(cookies("a")),kept)
+    assertEquals(List("b","c","e").map(user => auth.browser(signIn(auth,user)).user.id),List("b","c","e"))
+  }}
+  on(StorePart.Accounts)("with the master switch off a start suspends the imperative accounts and deletes their sessions, and the diagnostic still counts them active; switched on again a start enables them with their own credentials: they sign in anew and their earlier sessions stay refused; a declared user's session is kept throughout") { store { s =>
+    val on=switchedOn(s.config); val off=on.copy(accounts=None)
+    started(s,on)
+    val auth=s.auth(on)
+    val before=s.lifecycle.activeImperativeAccounts()
+    val name=username()
+    val cookie=new Dispatcher(auth).signUp(name)
+    val declared=signIn(auth,"a"); val kept=auth.browser(declared)
+    assertEquals(s.lifecycle.activeImperativeAccounts(),before+1)
+    assertEquals((auth.browser(cookie).user,s.queue.owners(name).enabled),(UserInfo(name,name,everyScope),true))
+    // A start that leaves the switch on keeps the account and its session.
+    started(s,on)
+    assertEquals((auth.browser(cookie).user.id,s.queue.owners(name).enabled),(name,true))
+    started(s,off)
+    val suspended=s.auth(off)
+    assertEquals(s.lifecycle.activeImperativeAccounts(),before+1,"a suspended account is counted")
+    assert(!s.queue.owners(name).enabled,"the suspended account's row is disabled")
+    assertEquals(List(suspended,auth).map(of => refusal(of.browser(cookie))),List(sessionRefused,sessionRefused))
+    assertEquals(refusal(signIn(suspended,name,imperativePassword)),Some(DomainError("unauthorized","invalid credentials")))
+    assertEquals(suspended.browser(declared),kept)
+    started(s,on)
+    assert(s.queue.owners(name).enabled,"the account is enabled again")
+    assertEquals(refusal(auth.browser(cookie)),sessionRefused,"the session the start deleted stays refused")
+    assertEquals(auth.browser(signIn(auth,name,imperativePassword)).user,UserInfo(name,name,everyScope))
+    assertEquals(auth.browser(declared),kept)
+    assertEquals(s.lifecycle.activeImperativeAccounts(),before+1)
+  }}
+  on(StorePart.Accounts)("a start reconciles the configured tokens: it adds one, writes one whose secret changed again under its id with its creation time kept, and removes one that is no longer configured; an issued token is as it was throughout") { store { s =>
+    val (first,firstSecret)=configured("a"); val (second,secondSecret)=configured("b",List(Scope.Ingest))
+    val declared=s.config.copy(staticTokens=List(first,second))
+    val auth=s.auth(declared)
+    assertEquals(List(firstSecret,secondSecret).map(secret => refusal(auth.bearer(secret))),List(bearerRefused,bearerRefused),"before the start that adds them")
+    started(s,declared)
+    def bearer(secret: String): Either[Option[DomainError],(String,Option[UUID],List[Scope])] =
+      try { val identity=auth.bearer(secret); Right((identity.user.id,identity.token.map(_.id),identity.user.scopes)) } catch { case refused: DomainError => Left(Some(refused)) }
+    assertEquals(List(firstSecret,secondSecret).map(bearer),List(Right(("a",Some(first.id),List(Scope.Read))),Right(("b",Some(second.id),List(Scope.Ingest)))))
+    val owner=auth.browser(signIn(auth,"a"))
+    val issued=s.mint(auth,owner,"issued",List(Scope.Read,Scope.Raw))
+    def listed: List[ListedToken] = auth.tokens(owner).tokens
+    val before=listed
+    assertEquals(before.map(token => (token.info.id,token.source,token.info.revoked)),List((first.id,TokenSource.StaticConfig,false),(issued.token.id,TokenSource.Issued,false)))
+    // The first token's file holds another secret: the same id, name, scopes and creation time; the earlier secret
+    // is no longer a token's.
+    s.advance(scala.concurrent.duration.DurationInt(1).minute)
+    val rotated=Wire.secret(); rotate(first,rotated)
+    started(s,declared)
+    assertEquals(List(firstSecret,rotated,secondSecret).map(bearer),List(Left(bearerRefused),Right(("a",Some(first.id),List(Scope.Read))),Right(("b",Some(second.id),List(Scope.Ingest)))))
+    assertEquals(listed,before)
+    // The second token is no longer configured: removed. The first and the issued one stay.
+    started(s,declared.copy(staticTokens=List(first)))
+    assertEquals(List(rotated,secondSecret,issued.secret.get).map(bearer),List(Right(("a",Some(first.id),List(Scope.Read))),Left(bearerRefused),Right(("a",Some(issued.token.id),List(Scope.Read,Scope.Raw)))))
+    assertEquals(auth.tokens(auth.browser(signIn(auth,"b"))).tokens,Nil)
+    assertEquals(listed,before)
+    // No token configured: the issued one alone is left.
+    started(s,s.config)
+    assertEquals(List(rotated,issued.secret.get).map(bearer),List(Left(bearerRefused),Right(("a",Some(issued.token.id),List(Scope.Read,Scope.Raw)))))
+    assertEquals(listed,before.filter(_.source==TokenSource.Issued))
+  }}
+  on(StorePart.Accounts)("a start whose configured tokens the installation refuses is refused, config, with the installation's one text, and changes nothing: a configured id that an issued token holds, a configured secret that an issued token holds, an owner whose issued tokens that are not revoked and configured tokens together exceed the limit") { store { s =>
+    val (standing,standingSecret)=configured("b")
+    val declared=s.config.copy(staticTokens=List(standing))
+    started(s,declared)
+    val auth=s.auth(declared)
+    val owner=auth.browser(signIn(auth,"a"))
+    val issued=s.mint(auth,owner,"issued",List(Scope.Read))
+    def state()=(List(standingSecret,issued.secret.get).map(secret => auth.bearer(secret).token.map(_.id)),auth.tokens(owner).tokens,List("a","b","c").map(s.queue.owners(_).enabled),s.epochs.security(),s.epochs.indexing())
+    val before=state()
+    assertEquals(before._1,List(Some(standing.id),Some(issued.token.id)))
+    def refused(what: String,tokens: List[StaticTokenConfig]): Unit = {
+      // The declaration also disables a user: nothing of a refused start is written.
+      val refusing=declared.copy(staticTokens=standing::tokens,users=declared.users.map(user => if(user.id=="c") user.copy(enabled=false) else user))
+      assertEquals(intercept[DomainError](s.lifecycle.start(s.declaration(refusing),line => fail(s"a refused start reported $line"))),DomainError("config",PostgresLifecycle.installationRefused),what)
+      assertEquals(state(),before,what)
+    }
+    refused("a configured id that an issued token holds",List(configured("a")._1.copy(id=issued.token.id)))
+    refused("a configured secret that an issued token holds",List(configured("a",List(Scope.Read),issued.secret.get)._1))
+    // The owner holds as many issued tokens as an owner may hold tokens: one configured token more is refused.
+    (2 to TokenPolicy.maximumPerOwner).foreach(n => s.mint(auth,owner,s"issued $n",List(Scope.Read)))
+    val full=state()
+    assertEquals(full._2.size,TokenPolicy.maximumPerOwner)
+    val one=configured("a")._1
+    val over=declared.copy(staticTokens=List(standing,one))
+    assertEquals(intercept[DomainError](s.lifecycle.start(s.declaration(over),line => fail(s"a refused start reported $line"))),DomainError("config",PostgresLifecycle.installationRefused),"the limit")
+    assertEquals(state(),full,"the limit")
+    // With one issued token revoked the same declaration is taken.
+    s.revoke(auth,owner,issued.token.id)
+    started(s,over)
+    assertEquals(auth.tokens(owner).tokens.count(!_.info.revoked),TokenPolicy.maximumPerOwner)
+    assertEquals(auth.tokens(owner).tokens.head.info.id,one.id)
+  }}
+  on(StorePart.Accounts)("a disabled owner's tokens, issued and configured, are kept: refused while a start has the owner disabled or no longer declared, and working again as they were after a start that declares the owner enabled; a changed password hash keeps them") { store { s =>
+    val (token,tokenSecret)=configured("b",List(Scope.Ingest))
+    val declared=s.config.copy(staticTokens=List(token))
+    started(s,declared)
+    val auth=s.auth(declared)
+    def session(of: Auth): Identity = of.browser(signIn(of,"b"))
+    val issued=s.mint(auth,session(auth),"issued",List(Scope.Read,Scope.Raw))
+    def bearers(of: Auth): List[Either[Option[DomainError],(String,Option[UUID],List[Scope])]] = List(issued.secret.get,tokenSecret).map { secret =>
+      try { val identity=of.bearer(secret); Right((identity.user.id,identity.token.map(_.id),identity.user.scopes)) } catch { case refused: DomainError => Left(Some(refused)) }
+    }
+    def listed: List[ListedToken] = auth.tokens(session(auth)).tokens
+    val working=List(Right(("b",Some(issued.token.id),List(Scope.Read,Scope.Raw))),Right(("b",Some(token.id),List(Scope.Ingest))))
+    val refused=List(Left(bearerRefused),Left(bearerRefused))
+    assertEquals(bearers(auth),working)
+    val before=listed
+    assertEquals(before.map(token => (token.info.id,token.source,token.info.revoked)),List((token.id,TokenSource.StaticConfig,false),(issued.token.id,TokenSource.Issued,false)))
+    def change(of: UserConfig => UserConfig): Config = declared.copy(users=declared.users.map(user => if(user.id=="b") of(user) else user))
+    // Declared disabled: both are refused, by the process of that declaration and by one that still declares the
+    // owner enabled. Declared enabled again: both are as they were, in the list too.
+    val disabled=change(_.copy(enabled=false))
+    started(s,disabled)
+    assertEquals(List(s.auth(disabled),auth).map(bearers),List(refused,refused))
+    started(s,declared)
+    assertEquals(bearers(auth),working); assertEquals(listed,before)
+    // No longer declared (a configured token cannot name such an owner, so that declaration has none and the start
+    // removes the configured row): the issued token is refused, and is as it was once the owner is declared again.
+    val removed=s.config.copy(users=s.config.users.filterNot(_.id=="b"))
+    started(s,removed)
+    assertEquals(List(s.auth(removed),auth).map(bearers),List(refused,refused))
+    started(s,declared)
+    assertEquals(bearers(auth),working); assertEquals(listed.filter(_.source==TokenSource.Issued),before.filter(_.source==TokenSource.Issued))
+    // Another password hash for the owner: its sessions end, its tokens stay.
+    val recredentialed=change(_.copy(passwordHashFile=anotherPassword()))
+    started(s,recredentialed)
+    assertEquals(bearers(s.auth(recredentialed)),working)
   }}
 }
 final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter)
