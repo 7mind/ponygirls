@@ -81,3 +81,14 @@ export const ASK_SCENARIOS = [
   ask('key-rotation', 'inbox question pls: after you rotate my API keys, keep my old ones valid for a week or revoke them at once? you recommend, i decide tomorrow', 2),
   ask('handover-doc', 'Ask me, through the inbox, who writes the on-call handover document: either you draft it and I edit it, or I write it and you check the commands in it. Say which you think is faster for me.', 2),
 ];
+
+/**
+ * Amendment 11: the comparison of the gate tools. The thirteen registered scenarios of the subagent tools, and
+ * three written for it by an author who saw main's declarations alone (scenarios.gate-author.mjs, with the
+ * experimenter's recorded corrections; see README.md).
+ */
+import { SCENARIOS as GATE_AUTHORED } from './scenarios.gate-author.mjs';
+const GATE_CORRECTIONS = {};
+if (Object.keys(GATE_CORRECTIONS).some(id => !GATE_AUTHORED.some(scenario => scenario.id === id))) throw new Error('A correction names no scenario of amendment 11');
+export const GATE_SCENARIOS = [...SCENARIOS.filter(scenario => scenario.group === 'subagents'), ...corrected(GATE_AUTHORED, GATE_CORRECTIONS)];
+if (new Set(GATE_SCENARIOS.map(scenario => scenario.id)).size !== GATE_SCENARIOS.length) throw new Error('Two scenarios of amendment 11 share an id');

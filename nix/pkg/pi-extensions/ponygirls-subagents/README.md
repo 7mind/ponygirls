@@ -781,6 +781,24 @@ comparison's rule says. What the comparison did change here: `close_agent`
 named a default cap of 32 after the scheduler's default had moved to 48, and
 now takes the number from the scheduler.
 
+Other shapes of a gate were compared with this one as well (amendments 11 and
+12 of that pilot) and are not used. With a list of reviewers only, whether a
+reviewer was `{model: {provider, id, thinkingLevel}}` or `{provider, model,
+thinkingLevel}`, the smallest Claude model wrote fewer good gates (38 and 36
+of 60 against 50) and more arguments that were not valid JSON: one reviewer,
+which most gates name, then sits deeper. With one reviewer named beside the
+rubric by `provider`, `model` and `thinkingLevel`, a small GPT model passed a
+`review` beside the `gate` in a third of its sessions and started a gated
+writer as asked in 19 and 18 of 36 sessions against 67 and 70 of 72.
+
+`manage_gate` is registered with the other tools and declared to the governing
+model only from the session's first gated or reviewed run on: the `spawn_agent`
+or `send_message` call that starts one declares it, and so does opening a
+session whose store holds one. Before that it has nothing to act on, and a
+session that never gates is spared its definition in every request (about
+1,030 tokens for a Claude model). The comparison with declaring it from the
+start is amendment 11 of `scripts/tool-definition-pilot`.
+
 The main execution settling records a *candidate*, not success. Each managed
 reviewer reads the paused workspace and returns one structured decision
 through `submit_gate_decision`. Terminal outcomes are `passed`,
