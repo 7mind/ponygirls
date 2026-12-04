@@ -36,7 +36,7 @@ Evidence: `/home/pavel/work/flakes/debug/20261204-161500-chronicle-search-timeou
 
 After the first review (2026-12-04): O1 is decided by the owner (decision Q73 of the project's inbox). O2 (a), O3 (a),
 O4 (a) and O5 (a) are decided by the coordinator as recommended; each can be changed later without a rebuild, and the
-owner may strike them. O6 is a gate, not a question.
+owner keeps them (decision Q75). O6 is a gate, not a question.
 
 **O1. Stop words (decided by the owner: (a)).** PostgreSQL's `english` configuration drops about 130 common words
 (`to`, `for`, `each`, `is`, `not`, `the`) from the lists and from what is typed. The owner, decision Q73, 2026-12-04:
@@ -744,7 +744,7 @@ timestamp, then id.
 **R48. The ranking gets a name.** `PostgresArchiveIndex.ranking = ArchiveRanking.named("postgres-words-1", <the
 present score form>)`. A score now says something else than under the release before, so its relevance cursors
 (version 3, no name) are refused `invalid` once after the upgrade, in every mode, `mode:lexical` included: the check
-stands on the order of the page, not on its mode **[C `ArchiveIndex.scala:165`]**, and R40's "unchanged" speaks of a
+stands on the order of the page, not on its mode **[C `ArchiveIndex.scala:163-165`]**, and R40's "unchanged" speaks of a
 request's statement and result, not of a cursor that the release before issued. Column-ordered cursors are not
 affected. `ArchiveRanking.unnamed` stays: `ArchiveIndexContract` forges a foreign cursor with it **[C
 `ArchiveIndexContract.scala:547`]**.
@@ -773,7 +773,7 @@ change of membership **[P: of 150 sampled lost conversations a word, 0 to 24 hav
 keeps
 the bitmap of a frequent word exact.
 
-**R69. Statements without a hybrid word operand keep their text.** The corpus is one text for every statement today
+**R69. Statements without a hybrid text operand keep their text.** The corpus is one text for every statement today
 **[C `ArchiveIndex.scala:292`]**. It carries `i.words AS metadata_words` only when the statement has a text operand in
 hybrid mode that has a word. Every other statement reads neither the metadata lists nor `ch_search_words` and has the
 text it has without this campaign: the list page of the Archive view (no text operand; every open tab polls it), a
@@ -913,6 +913,7 @@ Paragraphs are named by their first words: other branches edit the same files an
    membership is unbounded over published pieces and HEAD metadata."
 3. "Literal evidence is binary …": the last sentence becomes "Dashboard Lexical substring retrieval remains distinct
    from MCP's published-passage websearch/RRF algorithm; Dashboard Hybrid and MCP read the same word lists."
+   The clause after the semicolon holds only when U4 is on `main` too: U3 writes the sentence without it (section 12).
 4. "Each `ArchiveSourceMatch{view,span,kind,operand,summary}` …": "Literal evidence selects actual HEAD messages using
    PostgreSQL whole-field `lower`/`strpos`, never metadata fragments or a fabricated first chunk." becomes "In
    Lexical, literal evidence selects actual HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never metadata
@@ -994,7 +995,7 @@ metadata values by the same rule (their words computed in the adapter or stored)
 literal rule. So its question Q-C8 (the literal scan at an archive's size) no longer concerns the default mode, only
 `mode:lexical` and Find. Whether Q254 covers this is O3: as worded it does ("ranking and the lexical query language
 are backend-defined"), but it was decided for `SearchIndex` while the archive's operands were port-fixed; the
-coordinator decided O3 (a), and the owner may strike it. Two differences of the stores to tell that campaign:
+coordinator decided O3 (a), and the owner keeps it (Q75). Two differences of the stores to tell that campaign:
 PostgreSQL stems and cuts at case, `words-v1` does
 neither; `WordRule`'s word class differs from `words-v1`'s in 2,410 scalar values (section 2). No contradiction with
 that campaign's decisions was found.
@@ -1067,12 +1068,13 @@ need). Hybrid: the nearest pieces as today, joined to their lists by id; the lex
 `candidatesPerLeg` pieces from `ch_search_words` (profile compatible, list matches, authorized, scope) and joins
 `ch_search_chunks` for the vectors of those. The empty query lists the sessions with a piece, as today (every search
 row has a list, R20). It is the typed text being empty, tested where today's code tests it **[C `Search.scala:322`]**;
-every other typed text is bound rewritten. A text without a lexeme (`->`, blanks only) is no empty query: it matches
-nothing in lexical mode, today and rewritten alike **[O `…/out/81-empty-tsquery.txt`: production's server, own
-strings]**. The scope's predicate stands on the list row's `session_id`. Today's lexical leg tests the vector's
-dimension before its limit **[C `Search.scala:339`]**; the list row has no vector, so the leg selects without that
-test and keeps it where it joins `ch_search_chunks`. The candidates differ from today's only where a piece of a
-compatible profile holds a vector of another dimension **[I]**.
+every other typed text is bound rewritten. A text without a lexeme (`->`, `!=`, blanks only) is no empty query: it
+matches nothing in lexical mode, today and rewritten alike; the rewrites are `-""`, `""` and the empty text **[O
+`…/out/81-empty-tsquery.txt`, `82-rewritten-arrow.txt`: production's server, own strings]**. The scope's predicate
+stands on the list row's `session_id`. Today's lexical leg tests the vector's dimension before its limit **[C
+`Search.scala:339`]**; the list row has no vector, so the leg selects without that test and keeps it where it joins
+`ch_search_chunks`. This move changes the candidates only where a piece of a compatible profile holds a vector of
+another dimension **[I]**.
 
 **R66.** `PostgresSearch.searchLegacy` (the suites' oracle) computes `ch_passage_words(ch.value)` in its statement and
 takes the same rewritten text, so that it stays the oracle of the same rule.
@@ -1290,3 +1292,9 @@ Q75).
 | P-C | "The empty query" is the typed text; a text without a lexeme matches nothing, today and rewritten | R65 | the drafting agent's report; measured |
 | P-D | The dimension test of the lexical leg stays at its join | R65 | the drafting agent's report; the coordinator's ruling |
 | P-E | Who writes item 3's clause on MCP; what U4's row means by `SearchIndexTest`; shared fixtures; the port's wording | section 12 | the drafting agent's report; the coordinator's rulings |
+
+An independent reader checked these texts before they landed (`…/campaign/review-spec/CHECK-3.md`). It blocked one
+sentence of R65: the measurement cited for the rewrite of `->` had bound `-`, and the rewrite is `-""`. That was
+measured since (`…/out/82-rewritten-arrow.txt`) and the sentence corrected. Its notes were applied: the lines cited in
+R48, R69's heading, two sentences that still said the owner may strike a choice, a pointer at item 3 of section 10,
+and the wording of R65's inference. These corrections were not reviewed again.
