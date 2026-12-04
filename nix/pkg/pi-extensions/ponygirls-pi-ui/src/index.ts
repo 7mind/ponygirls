@@ -6,7 +6,7 @@ export { ATTENTION_FRACTION, fractionState, usageBar } from "./meter.ts";
 export { BORDER_ORDER } from "./border.ts";
 export { borderBadge, borderBadgeCompact, type BorderBadge } from "./badge.ts";
 export { HINT, KEY, ctrlKey } from "./keys.ts";
-export { formatAgo, formatBytes, formatCompact, formatCount, homeRelative, shortId } from "./format.ts";
+export { cutText, formatAgo, formatBytes, formatCompact, formatCount, homeRelative, shortId } from "./format.ts";
 export { CustomViewToggle, type CustomViewFactory, type CustomViewUI, type InlinePane } from "./custom-view.ts";
 export { completeArgument, type ArgumentChoice, type CompletionItem } from "./complete.ts";
 

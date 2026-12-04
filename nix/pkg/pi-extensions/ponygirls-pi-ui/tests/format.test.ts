@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { BORDER_ORDER, HINT, KEY, PLAIN_THEME, borderBadge, borderBadgeCompact, ctrlKey, formatAgo, formatBytes, formatCompact, formatCount, frameTitle, homeRelative, keyHints, shortId, type UiTheme } from "../src/index.ts";
+import { BORDER_ORDER, HINT, KEY, PLAIN_THEME, borderBadge, borderBadgeCompact, ctrlKey, cutText, formatAgo, formatBytes, formatCompact, formatCount, frameTitle, homeRelative, keyHints, shortId, type UiTheme } from "../src/index.ts";
 
 test("formatCount groups thousands independently of the process locale", () => {
   assert.equal(formatCount(0), "0");
@@ -83,6 +83,15 @@ test("formatAgo shows at most two units and marks future instants", () => {
   assert.equal(formatAgo(now - (2 * 24 * 60 + 4 * 60 + 30) * minute, now), "2d 4h ago");
   assert.equal(formatAgo(now + 2 * minute, now), "in 2m");
   assert.throws(() => formatAgo(Number.NaN, now), RangeError);
+});
+
+test("cutText keeps a text that fits and cuts a longer one to the limit, the ellipsis included, between code points", () => {
+  assert.equal(cutText("Land the search path", 20), "Land the search path");
+  assert.equal(cutText("Land the search path", 19), "Land the search pa…");
+  assert.equal(cutText("", 5), "");
+  // Each face is two UTF-16 units: a cut by units would leave half of one.
+  assert.equal(cutText("😀😀😀", 3), "😀😀😀");
+  assert.equal(cutText("😀😀😀", 2), "😀…");
 });
 
 test("homeRelative shortens only paths under the home directory; shortId marks what it cut", () => {
