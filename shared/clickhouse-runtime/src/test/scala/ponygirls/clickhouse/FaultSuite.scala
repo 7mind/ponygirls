@@ -780,14 +780,19 @@ final class FaultSuite extends ServerSuite {
     * after it has judged the block (observed on 26.10.4.207: a block of a header and a row of 2 000 bytes was
     * answered after 2.1 s at 2 000 bytes a second, and after 10.4 s at 550). Every other block travels as it is.
     * (Each block was bounded so, and a later unit of the same engine, of one small row, was held as long as the
-    * block the case holds.) The answers to the blocks into `control`, bounded or not, are kept. */
+    * block the case holds.) The answers to the blocks into `control`, bounded or not, are kept; and the query id of
+    * the first block that travelled bounded, which is the attempt a case holds, from before it is sent. */
   private final class SlowBlocks(inner: Wire, bytesPerSecond: Int) extends Wire {
     private val answered = new java.util.concurrent.CopyOnWriteArrayList[WireAnswer]
+    private val bounded = new java.util.concurrent.atomic.AtomicReference(Option.empty[String])
     def blocks: List[WireAnswer] = { import scala.jdk.CollectionConverters.*; answered.asScala.toList }
+    /** The query id of the attempt that a case holds; None until that attempt is on its way. */
+    def heldQueryId: Option[String] = bounded.get
     def send(request: WireRequest): WireAnswer =
       if (!request.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow")) inner.send(request)
       else {
         val slow = new String(request.body, java.nio.charset.StandardCharsets.UTF_8).contains(s"\"key\":\"$SlowKey\"")
+        if (slow) bounded.compareAndSet(None, Engines.asked(request))
         val answer = inner.send(if (slow) request.copy(query = request.query :+ ("max_local_write_bandwidth" -> bytesPerSecond.toString)) else request)
         answered.add(answer)
         answer
@@ -802,27 +807,33 @@ final class FaultSuite extends ServerSuite {
     * 169 MiB a second, they took up to 146 ms and 352 ms: 71 and 29 times. (At 2 000 bytes a second the hold was
     * 2.1 s, six times those 352 ms: the first review of the server's check of the head.) */
   private val HeldBytesASecond = 550
-  /** The blocks into `control`, in the test's database, that the server has judged and not answered: its list of
-    * running statements shows such a block's `INSERT` with more rows read than the block holds, which are the rows
-    * that the check of the head read. (The suites' administrator reads that list.) */
-  private def heldBlocks(db: TestDatabase): Long =
-    db.rows("SELECT count() AS held FROM system.processes WHERE current_database = currentDatabase() AND query LIKE 'INSERT INTO control%' AND written_rows > 0 AND read_rows > written_rows").head.whole("held")
-  /** Waits until the server has judged a block into `control` that it has not published yet ([[heldBlocks]]). */
-  private def judged(db: TestDatabase): Unit = {
+  /** Whether the server holds the attempt that `slow` bounded, judged and not answered: its list of running
+    * statements shows that attempt's `INSERT`, by the query id it travels under, with more rows read than the block
+    * holds, which are the rows that the check of the head read. (The suites' administrator reads that list.) It is
+    * asked of that one statement. (It was asked of every such `INSERT` into `control` in the test's database: another
+    * block that the server holds there, as a competing one whose answer was lost can be, stood for the held block
+    * once that had been answered. The second review of the server's check of the head.) */
+  private def serverHolds(db: TestDatabase, slow: SlowBlocks): Boolean = slow.heldQueryId.exists { id =>
+    ServerSuite.done(db.direct.execute(Statement("SELECT count() AS held FROM system.processes WHERE query_id = {id:String} AND written_rows > 0 AND read_rows > written_rows FORMAT JSONEachRow",
+      List("id" -> Parameter.Text(id)), Nil, Payload.Alone))).head.whole("held") == 1L
+  }
+  /** Waits until the server has judged the attempt that `slow` bounded and has not answered it ([[serverHolds]]). */
+  private def judged(db: TestDatabase, slow: SlowBlocks): Unit = {
     val until = System.nanoTime() + 20.seconds.toNanos
-    while (heldBlocks(db) == 0L) { if (System.nanoTime() > until) throw new AssertionError("the server did not judge and hold a block"); Thread.sleep(5) }
+    while (!serverHolds(db, slow)) { if (System.nanoTime() > until) throw new AssertionError("the server did not judge and hold a block"); Thread.sleep(5) }
   }
   /** A row that takes the server a second or more to write under [[SlowBlocks]], which knows its block by its key. */
   private def slowRow(body: String): Row = row("item", SlowKey, body + " " + "x" * 2000)
   /** `competing`, which a case runs while the server holds the block of [[slowRow]], and then the case's schedule,
-    * verified whatever became of `competing`: when it has ended the block is still held, judged and not answered
-    * ([[heldBlocks]]), and `control` does not show its row. A hold that ran out first is the arrangement's failure
-    * and is told as that, by this message; what `competing` failed with is the case's only where the schedule held. */
-  private def whileHeld[A](db: TestDatabase, what: String)(competing: IO[A]): IO[A] = competing.attempt.flatMap { ended =>
+    * verified whatever became of `competing`: when it has ended, the attempt that `slow` bounded is still held,
+    * judged and not answered ([[serverHolds]]: that attempt and no other), and `control` does not show its row. A
+    * hold that ran out first is the arrangement's failure and is told as that, by this message; what `competing`
+    * failed with is the case's only where the schedule held. */
+  private def whileHeld[A](db: TestDatabase, slow: SlowBlocks, what: String)(competing: IO[A]): IO[A] = competing.attempt.flatMap { ended =>
     IO.blocking {
-      val (held, published) = (heldBlocks(db), db.rows(s"SELECT count() AS published FROM control WHERE kind = 'item' AND key = '$SlowKey'").head.whole("published"))
-      if (held == 0L || published != 0L) fail(s"the schedule was missed: when $what had ended, the server no longer held the first writer's block between its judgement and its " +
-        s"publication (blocks judged and not answered: $held; rows of the block in control: $published). The hold is the server's own, a bound on its writing " +
+      val (listed, published) = (serverHolds(db, slow), db.rows(s"SELECT count() AS published FROM control WHERE kind = 'item' AND key = '$SlowKey'").head.whole("published"))
+      if (!listed || published != 0L) fail(s"the schedule was missed: when $what had ended, the server no longer held the first writer's block between its judgement and its " +
+        s"publication (its statement listed as judged and not answered: $listed; rows of the block in control: $published). The hold is the server's own, a bound on its writing " +
         s"($HeldBytesASecond bytes a second), and it ran out before the competing commits did: the case has shown nothing of the protocol" + ended.fold(error => s" (they ended with $error)", _ => ""))
     } *> IO.fromEither(ended)
   }
@@ -838,8 +849,8 @@ final class FaultSuite extends ServerSuite {
       for {
         _ <- second.write(_.put(row("item", "a", "base")))
         unit <- Engines.code(first.write(_.put(slowRow("of the first")))).start
-        _ <- IO.blocking(judged(db))
-        _ <- whileHeld(db, "the second writer's commit")(second.write(_.put(row("item", "a", "of the second"))))
+        _ <- IO.blocking(judged(db, slow))
+        _ <- whileHeld(db, slow, "the second writer's commit")(second.write(_.put(row("item", "a", "of the second"))))
         told <- unit.joinWithNever
         next <- Engines.code(first.write(_.put(row("item", "a", "next of the first"))))
       } yield {
@@ -864,9 +875,9 @@ final class FaultSuite extends ServerSuite {
       for {
         _ <- second.write(_.put(row("item", "a", "base")))
         unit <- Engines.code(first.write(_.put(slowRow("of the first")))).start
-        _ <- IO.blocking(judged(db))
+        _ <- IO.blocking(judged(db, slow))
         // The second writer commits in slot 2 and until the token of that slot has left the window.
-        _ <- whileHeld(db, "the second writer's six commits")((1 to Window + 3).toList.traverse_(n => second.write(_.put(row("item", "b", s"of the second, $n")))))
+        _ <- whileHeld(db, slow, "the second writer's six commits")((1 to Window + 3).toList.traverse_(n => second.write(_.put(row("item", "b", s"of the second, $n")))))
         told <- unit.joinWithNever
         fresh <- Engines.narrow(db, Engines.Units, db.wire(), Window).use(third => Engines.code(third.write(_.put(row("item", "c", "of a fresh writer")))))
       } yield {
