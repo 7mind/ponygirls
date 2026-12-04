@@ -1357,14 +1357,16 @@ the preference rows that the account adapter writes for Blabber beside the queue
    end of its step.
 
 **One session's pulls are written in the order in which they reached the storage** (owner decision Q405), whichever
-of their answers was read first: of two pulls of a session that overlap, the sight and the activity that stand are
-those of the pull that came last, as the wire contract says of a report ("so that the report that arrived last
-stands") and as it was while a pull was one unit of work here. From the slice that made a pull two parts until
-this one, a pull took its place when its answer *had been read*, and the earlier of two overlapping pulls could be
-written last: the contract's case of an older pull beside a newer report (R34) failed in about a quarter of its
-runs on this store. Now a pull stands in
+of their answers was read first: of the pulls of a session that overlap, the one that is recorded last supplies
+the sight, and the activity is replaced only by a recorded pull that carries a report of one (a pull without one
+keeps what was there). So the report that arrived last stands, as the wire contract says of it ("so that the report
+that arrived last stands") and as it was while a pull was one unit of work here. From the slice that made a pull
+two parts until this one, a pull took its place when its answer *had been read*, and the earlier of two overlapping
+pulls could be written last: the contract's case of an older pull beside a newer report (R34) failed in about a
+quarter of its runs on this store. Now a pull stands in
 the line of its participant, the session of its room, owner and session key, from the moment it is admitted and
-before it reads. When its answer is read it joins the queue once every pull that stood in that line before it has
+before it reads; its admission, with the count of the pulls the storage holds, is one step of the storage's state,
+and the order in which pulls reached the storage is the order of that step. When its answer is read it joins the queue once every pull that stood in that line before it has
 joined or has ended without an answer (it answered empty, it failed, or it was cancelled while it read); until then
 it waits outside the queue, and the session's later pulls behind it.
 

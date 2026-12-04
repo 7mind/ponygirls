@@ -2356,6 +2356,13 @@ pull has ended, whatever it ended with) and everything else are as they were. *N
 by construction.* After the change no state exists between the two that a case could hold a pull in, without a
 hook in the main sources or a sleep; what a case could show of the order from admission on, the eight show.
 
+(2) *What stands of the sight and of the activity* (`activity-without-report`; text). The Scaladoc's "One
+participant's pulls" and the README's part on one session's pulls said that the sight and the activity that stand
+are those of the pull that came last. The pull that is recorded last supplies the sight; the activity is replaced
+only by a recorded pull that carries a report of one, and a pull without one keeps what was there, as the seventh
+case shows (the third pull reports none, and the second pull's activity stands under the third's sight). Both
+places say that now.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of
