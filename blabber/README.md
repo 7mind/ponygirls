@@ -1334,8 +1334,10 @@ the preference rows that the account adapter writes for Blabber beside the queue
    state has it: its id, and the count of the writes of its description row (`n2` of `blabber.participant`), which
    every write of a participant that is no acknowledgement raises (an attach of its session, also one that changes
    no value; a detach, an archive, the absence sweep) and no acknowledgement touches.
-2. *The queue.* What the pull decided waits in the storage, which holds as many pulls at once as the listener takes
-   connections; one beyond them fails `admission-full` before it reads.
+2. *The queue.* What the pull decided waits in the storage for a step, from the moment the pull joins the queue: when
+   its answer is read, or later where an earlier pull of the same session has not joined yet ("One session's pulls"
+   below). The storage holds as many pulls at once as the listener takes connections; one beyond them fails
+   `admission-full` before it reads.
 3. *A step* is one unit that may write, and steps run one at a time, one after another while pulls wait. When its
    work begins it takes what waits, in the order in which it came, as far as the rows it decides from are the keys of
    one call of several reads of the engine (256: the server refuses a request of more fields): four rows a pull, two
@@ -1351,7 +1353,33 @@ the preference rows that the account adapter writes for Blabber beside the queue
 4. *The end.* A pull is answered when its step's block is acknowledged and read back. A step that fails fails every
    pull it took with its failure; one whose unit never began (the queue of units that write refused it, or it waited
    there 30 s) fails what waits at that moment, as far as a step reaches. A pull is cancelable while it reads its
-   answer and not from then to the end of its step.
+   answer and while it waits for an earlier pull of its session, and not from the moment it joins the queue to the
+   end of its step.
+
+**One session's pulls are written in the order in which they reached the storage** (owner decision Q405), whichever
+of their answers was read first: of two pulls of a session that overlap, the sight and the activity that stand are
+those of the pull that came last, as the wire contract says of a report ("so that the report that arrived last
+stands") and as it was while a pull was one unit of work here. From the slice that made a pull two parts until
+this one, a pull took its place when its answer *had been read*, and the earlier of two overlapping pulls could be
+written last: the contract's case of an older pull beside a newer report (R34) failed in about a quarter of its
+runs on this store. Now a pull stands in
+the line of its participant, the session of its room, owner and session key, from the moment it is admitted and
+before it reads. When its answer is read it joins the queue once every pull that stood in that line before it has
+joined or has ended without an answer (it answered empty, it failed, or it was cancelled while it read); until then
+it waits outside the queue, and the session's later pulls behind it.
+
+- *What a pull that waits so holds:* its place among the pulls the storage holds (the third row of the table below),
+  and nothing of the engine: its unit that only reads has ended, and no step takes it.
+- *For how long:* as long as the earlier pulls of its session read, and a read is bounded as every unit that only
+  reads is: 30 s for a reader's place, then a unit that reads within 60 s of its opening read, each statement
+  awaited 25 s: about two minutes at the most. An earlier pull that is cancelled while its unit waits for a reader's
+  place leaves the line when the engine's admission lets it go (the last paragraph before "Measured").
+- *Cancelled while it waits,* it leaves nothing and stands in the line no longer.
+- *Nothing is promised of pulls of different sessions:* each joins the queue when its answer is read, whatever a
+  pull of another session does, so a slow read holds back the later pulls of its own session and no other's.
+
+Held by the last eight cases of `ClickHousePullSuite`; the form, and the one it was chosen against (one order for
+all pulls, in which a slow read would hold back every session), are in the record of ports, 9.19.
 
 **Why a step is the keys of one call and not 256 pulls.** The design had a step of 256 pulls read in one call, which
 the engine's bound of 256 keys a call does not hold. Measured (below): the pulls of 127 sessions of one room are one
@@ -1653,7 +1681,11 @@ pull's work that throws after it wrote, a hook that throws or whose effect is ca
 step's unit and where it is told what a step took, a step's unit cancelled while it is open, before the step's work
 began in it and after, the engine closed while pulls wait, a step that the queue of units that write refuses, a pull
 beyond those the storage holds, the server killed around a step's block, a step open across a second engine's
-commit, a step at its size and one at its most pulls); and `storage.clickhouse.ClickHouseStorageSuite`,
+commit, a step at its size and one at its most pulls; and the order of one participant's pulls: a pull that waits
+for an earlier one whose read is open and is written after it, an earlier pull that answers empty, that fails and
+that is cancelled while it reads, a waiting pull that is cancelled, pulls of other participants beside an open
+read, three pulls whose reads end in the reverse of their order, and what a waiting pull holds); and
+`storage.clickhouse.ClickHouseStorageSuite`,
 what only that store has and what stands there for PostgreSQL's waits: two engines over one database (of two units on
 one state one commits and the other is refused for another writer: two creators of a room, two posts; a pull whose
 session the other process detached is decided again in its step and comes out empty), the background's admission of
