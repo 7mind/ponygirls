@@ -441,33 +441,55 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(made(auth,a,Operation.Purge(mine.sessionId)),mine.sessionId)
     assertEquals(((s.epochs.security(),s.epochs.indexing()),s.receipts("a")),(purged,2))
   }}
-  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a unit of an owner's mutations is atomic: of work that recorded a receipt, made a group, issued a token and ended a session through the library's store of the unit, retried a job, purged a source and then threw, nothing exists; of the same work that returned, all of it exists") { store { s =>
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.Uploads)("a unit of an owner's mutations is atomic: of work that recorded a receipt, made a group, made an invitation to a group that was there before, accepted an invitation, issued a token and ended a session through the library's store of the unit, retried a job, purged a source that had an open upload and then threw, nothing exists; of the same work that returned, all of it exists") { store { s =>
     val auth=s.auth(s.config)
-    val (cookie,ending)=session(auth,"a"); val (_,kept)=session(auth,"a")
-    val (job,doomed)=(failedJob(s,"a"),ingested(s,"a"))
-    val (request,group)=(UUID.randomUUID(),UUID.randomUUID())
+    val (cookie,ending)=session(auth,"a"); val (_,kept)=session(auth,"a"); val (_,b)=session(auth,"b"); val (_,c)=session(auth,"c")
+    val (own,request,group,inviting)=(UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID())
+    // Before the unit: a group of the owner's; a group of `b` with an invitation to the owner; a source of `b`; a
+    // failed job; and a source of the owner's with an open upload that has received a part.
+    s.mutations.mutate("a")(_.created(own,"before the unit"))
+    val theirs=made(auth,b,Operation.CreateGroup("b's"))
+    val invitation=made(auth,b,Operation.Invite(theirs,"a"))
+    val (ofB,job)=(ingested(s,"b").sessionId,failedJob(s,"a"))
+    val uploads=s.uploads(s.config,UploadPolicy.production)
+    val (identity,head,more)=(UploadFixtures.source(),UploadFixtures.header(3)++UploadFixtures.pi("u1","s","user","question",1),UploadFixtures.pi("a1","u1","assistant","answer",2))
+    val doomed=s.archive.ingest("a",UploadFixtures.request(identity,0,head))
+    val upload=uploads.open("a",UploadFixtures.declaration(identity,1,head++more,Some(head))).uploadId
+    UploadFixtures.send(uploads,"a",upload,UploadFixtures.part(0,more))
     val recorded=Result.Mutation(MutationReceipt(request,"made in the unit",Some(group)))
     /** The work of the unit: the secret of the token it issued. */
     def work(unit: OwnerUnit): String = {
       val users=unit.accounts.directory(None,auth.declared)
       assertEquals(unit.receipted(request,"a digest",None) { unit.created(group,"made in the unit"); recorded },Receipted(recorded,false,None))
+      unit.invited(inviting,own,"c")
+      assertEquals(unit.invitation(invitation),Some(theirs))
+      unit.accepted(invitation,theirs)
       val issued=unit.accounts.issue(users,Credentials.credential(kept),"made in the unit",ChronicleAccounts.stored(List(Scope.Read),false))
       unit.accounts.endSession(users,Credentials.credential(ending))
       unit.retryJob(job)
       assert(unit.purge(doomed.sessionId))
       // The unit reads what it wrote, of its own rows and of the library's.
-      assertEquals((unit.owns(group),unit.memberships("a"),unit.accounts.browser(users,cookie),unit.accounts.tokens("a").map(_.id)),(true,1,None,Vector(issued.token.id)))
+      assertEquals((unit.owns(group),unit.memberships("a"),unit.invitations(own),unit.invitation(invitation),unit.accounts.browser(users,cookie),unit.accounts.tokens("a").map(_.id)),(true,3,1,None,None,Vector(issued.token.id)))
       issued.secret
     }
-    def state()=(s.epochs.security(),s.epochs.indexing(),s.receipts("a"),auth.groups(kept),auth.tokens(kept).tokens,s.queueRow(job),scala.util.Try(s.queueRow(doomed.jobId)).toOption,reads(s,"a",doomed.sessionId),refusal(auth.browser(cookie)))
+    /** The upload of the purged source, as its owner reads it. */
+    def attempt()={ val status=uploads.status("a",upload); (status.phase,status.failure,status.receivedParts) }
+    // The epochs; the owner's receipts; the groups and the open invitations of the three users; whether the owner
+    // reads the source of `b`; the owner's tokens; the two jobs; the purged source and its upload; the ended session.
+    def state()=((s.epochs.security(),s.epochs.indexing()),s.receipts("a"),(auth.groups(kept),auth.groups(b),auth.groups(c)),reads(s,"a",ofB),auth.tokens(kept).tokens,
+      (s.queueRow(job),scala.util.Try(s.queueRow(doomed.jobId)).toOption),(reads(s,"a",doomed.sessionId),attempt()),refusal(auth.browser(cookie)))
+    def groups(listed: GroupsResult)=(listed.groups.map(group => (group.id,group.members)).toSet,listed.invitations.map(invite => (invite.id,invite.groupId)))
     val before=state()
-    assertEquals((before._3,before._4,before._5,before._6.state,before._7.map(_.state),before._8,before._9),(0,GroupsResult(Nil,Nil),Nil,JobState.Failed,Some(JobState.Queued),true,None))
+    assertEquals((before._2,groups(before._3._1),groups(before._3._2),before._3._3,before._4,before._5),(0,(Set((own,List("a"))),List((invitation,theirs))),(Set((theirs,List("b"))),Nil),GroupsResult(Nil,Nil),false,Nil))
+    assertEquals((before._6._1.state,before._6._2.map(_.state),before._7,before._8),(JobState.Failed,Some(JobState.Queued),(true,(UploadPhase.Open,None,1)),None))
     intercept[Abandoned](s.mutations.mutate("a") { unit => work(unit); throw new Abandoned })
     assertEquals(state(),before,"nothing exists of a unit whose work threw")
     val secret=s.mutations.mutate("a")(work)
     val after=state()
-    assert(after._1>before._1,"the security epoch after the unit that returned")
-    assertEquals((after._3,after._4,after._5.map(_.info.name),after._6.state,after._7,after._8,after._9),(1,GroupsResult(List(GroupInfo(group,"made in the unit","a",List("a"))),Nil),List("made in the unit"),JobState.Queued,None,false,sessionRefused))
+    assert(after._1._1>before._1._1,"the security epoch after the unit that returned")
+    assertEquals((after._2,groups(after._3._1),groups(after._3._2),groups(after._3._3),after._4,after._5.map(_.info.name)),
+      (1,(Set((own,List("a")),(group,List("a")),(theirs,List("a","b"))),Nil),(Set((theirs,List("a","b"))),Nil),(Set.empty,List((inviting,own))),true,List("made in the unit")))
+    assertEquals((after._6._1.state,after._6._2,after._7,after._8),(JobState.Queued,None,(false,(UploadPhase.Aborted,Some(Uploads.purged),1)),sessionRefused))
     assertEquals((auth.bearer(secret).user,auth.receipt(kept,request)),(UserInfo("a","a",List(Scope.Read)),recorded))
   }}
   on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a step that the work attempts and that ends with a refusal the work named is undone, its group, its token and its retry, and the unit goes on with what it wrote before, reads nothing of the step and records the refusal, under a request id that is bound from then on; a failure that the work did not name ends the unit, and nothing of it exists") { store { s =>
