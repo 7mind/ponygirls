@@ -219,9 +219,10 @@ object ClickHouseAdapter extends StoreAdapter {
     * the reads of a session's description and messages and the status page (slice A1); jobs, with their claims in
     * both orders, the operations of a claim, the failure records and holds, the annotation ledger and the accepted
     * work of a run (slice A2); publications, the generations a read selects, retirement and the maintenance over
-    * them (slice A3); Find within a session and the context of a message (slice A4a). Not yet: the account plane
-    * (A5), uploads (A6) and the search with what it keeps of a published generation (A4b). */
-  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context)
+    * them (slice A3); Find within a session and the context of a message (slice A4a); the search index with
+    * what it keeps of a published generation (slice A4b-1). Not yet: the archive index (A4b-2), the account plane
+    * (A5) and uploads (A6). */
+  override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
   def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseFixture { fixture =>
@@ -267,10 +268,10 @@ object ClickHouseAdapter extends StoreAdapter {
   }
   /** The hints of an expression over a store that holds what `seed` plants of what this storage has: its heads with
     * every revision's description and time (a tombstoned one is not listed under its owner), its jobs with their
-    * reasons, its collectors' reports, every user of the seed with the seed's target profile, the disabled ones disabled. Not
-    * planted: the tags of a head's published generation (the tag rows of a publication, which the search's slice
-    * A4b writes: `StorePart.Search`) and what is shared (groups, slice A5); the cases that assert either are
-    * registered with those parts. The index observes at the seed's instant. */
+    * reasons, its collectors' reports, every user of the seed with the seed's target profile, the disabled ones disabled; and
+    * for a head with published tags a published generation of its first revision with the rows a switch writes for
+    * search (slice A4b-1). Not planted: what is shared (groups, slice A5); the cases that assert it are registered
+    * with that part. The index observes at the seed's instant. */
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = ClickHouseFixture { fixture =>
     val config = Fixtures.config()
     val catalog = IndexProfileCatalog.current(config)
@@ -284,6 +285,8 @@ object ClickHouseAdapter extends StoreAdapter {
     def reported(view: ponygirls.clickhouse.WriteView, owner: String, collector: String, received: Instant): Unit = view.put(CollectorRow.row(StoredReport(owner,
       CollectorProgressUpdate(collector, 1L, UUID.randomUUID(), CollectorPhase.Uploading, received.toString, CollectorCounters(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0L), 0L, 0L, None, None), received)))
     val epochs = seed.heads.map(head => head.id -> UUID.randomUUID()).toMap
+    // What each head with published tags has published: a generation of its first revision, version 0 of a lineage of its own.
+    val planted = seed.heads.filter(_.publishedTags.nonEmpty).map { head => val generation = UUID.randomUUID(); head.id -> PublishedGeneration(generation, 1, generation, 0) }.toMap
     storage.writing { view =>
       // The seed's users that the configuration does not declare are users of the store all the same, enabled.
       val known = Users.all(view).map(_.id).toSet
@@ -291,8 +294,20 @@ object ClickHouseAdapter extends StoreAdapter {
       seed.users.foreach(user => view.put(TargetRow.row(user -> OwnerTarget(HintTestData.target, 0L))))
       seed.heads.foreach { head =>
         head.revisions.foreach(revision(view, head.id, epochs(head.id), _))
-        view.put(SrcRow.row(StoredSource(head.id, head.owner, s"seed-${head.id}", head.current.number, epochs(head.id), None, head.tombstone)))
+        view.put(SrcRow.row(StoredSource(head.id, head.owner, s"seed-${head.id}", head.current.number, epochs(head.id), planted.get(head.id), head.tombstone)))
         if (!head.tombstone) view.put(SrcByRow.row(HeadDescription(head.owner, head.id, head.current.number, 0, Some(head.current.time), "")))
+        // The published tags of a head: a published generation of its first revision without pieces, with the rows a
+        // switch writes for search (a purged source has none of them).
+        planted.get(head.id).filterNot(_ => head.tombstone).foreach { published =>
+          val first = head.revisions.minBy(_.number)
+          val request = Fixtures.snapshot().copy(source = first.source, metadata = first.metadata, completion = Completion.Quiescent, redacted = false, messages = Nil, files = Nil)
+          view.put(GenRow.row(StoredGeneration(head.id, published.generation, published.revision, HintTestData.target, PassageFormat.ContextAwareProblems.toString, published.lineage, Some(0),
+            UUID.randomUUID(), UUID.randomUUID(), None, 0, 0, None, retired = false, published = true)))
+          head.publishedTags.distinct.foreach(tag => view.put(TagCounts.row(ChronicleKinds.LTag, published.lineage, tag, 1L)))
+          view.put(PubRow.row(PublishedScope(head.owner, head.id, published.generation, published.revision, published.lineage, 0, HintTestData.target, current = true, retired = false,
+            RevRow.described(request), first.metadata.startedAt.flatMap(SearchPolicy.microsecond), first.metadata.project, first.metadata.gitBranch, Vector.empty)))
+          view.put(PubTagRow.row(PubTagRow.of(head.owner, head.id, head.publishedTags, first.metadata.tags)))
+        }
       }
       seed.jobs.foreach(job => seed.heads.find(_.id == job.session).foreach(head =>
         JobRows.put(view, StoredJob(job.id, job.session, head.owner, job.revision, job.profile, JobState.Failed, 1L, UUID.randomUUID(), 1, None, Some(job.reason), None, 0, None, 0L, 0L, None, None, 0))))
@@ -311,7 +326,7 @@ object ClickHouseAdapter extends StoreAdapter {
         heads = heads.updated(id, head.copy(revisions = head.revisions :+ next))
         storage.writing { view =>
           revision(view, id, epochs(id), next)
-          view.put(SrcRow.row(StoredSource(id, head.owner, s"seed-$id", next.number, epochs(id), None, head.tombstone)))
+          view.put(SrcRow.row(StoredSource(id, head.owner, s"seed-$id", next.number, epochs(id), planted.get(id), head.tombstone)))
           if (!head.tombstone) view.put(SrcByRow.row(HeadDescription(head.owner, id, next.number, 0, Some(next.time), "")))
         }
       }
@@ -499,8 +514,15 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
         (0, pieces.size.toLong), 0, staged.rows))))
       Points.kinds.foreach(kind => view.put(LSegRow.row(Segment(generation, kind, 0, (0, 0L), Points.Open, generation, Segment.Open))))
       view.put(LVerRow.row(StoredVersion(generation, 0, generation, claim.runId, claim.jobId)))
-      view.put(GenRow.row(StoredGeneration(source.id, generation, claim.revision, claim.profile, PassageFormat.ContextAwareProblems.toString, generation, Some(0), claim.runId, claim.jobId, None, 0,
-        pieces.size, None, retired = false, published = true)))
+      val row = StoredGeneration(source.id, generation, claim.revision, claim.profile, PassageFormat.ContextAwareProblems.toString, generation, Some(0), claim.runId, claim.jobId, None, 0,
+        pieces.size, None, retired = false, published = true)
+      view.put(GenRow.row(row))
+      // What a switch writes for search: the lineage's tag counts and the source's scope row and tags. The counts of
+      // the lineage this one replaces go here, where a switch leaves them to a retirement.
+      source.published.foreach(previous => TagCounts.all(view, ChronicleKinds.LTag, previous.lineage).foreach((key, _, _) => view.delete(ChronicleKinds.LTag.name, key)))
+      val counted = TagCounts.counted(chunks.map(_.chunk.tags))
+      counted.foreach((tag, count) => view.put(TagCounts.row(ChronicleKinds.LTag, generation, tag, count)))
+      PublishedRows.publish(view, claim, row, counted.keysIterator.toVector, fixtureRuns)
       view.put(SrcRow.row(source.copy(published = Some(PublishedGeneration(generation, claim.revision, generation, 0)))))
       JobRows.put(view, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))
     }
@@ -508,9 +530,17 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   def maintenance: StorageMaintenance = storage.maintenance
   /** The entries that the switches left: of the lineages that a root's switch replaced. */
   def retirements: Int = storage.reading(view => Users.rest(view, RetireRow.kind, view.range(RetireRow.kind.page()(None, Users.PageRows))).map(RetireRow.value).count(_.what == RetireRow.Lineage))
-  def retire(generation: UUID): Unit = storage.writing(view => view.put(GenRow.row(generationOf(view, generation).copy(retired = true))))
+  /** The most runs of pieces a published generation of a fixture holds. */
+  private val fixtureRuns = 16384
+  /** A generation's row written again, with what a search reads of it (`PublishedRows.relabel`). */
+  private def relabel(view: ponygirls.clickhouse.WriteView, generation: UUID)(change: StoredGeneration => StoredGeneration): Unit = {
+    val stored = generationOf(view, generation)
+    val owner = view.get(SrcRow.kind.name, SrcRow.kind.key(stored.source)).map(SrcRow.value).getOrElse(throw new NoSuchElementException(s"no source of generation $generation")).owner
+    PublishedRows.relabel(view, owner, change(stored))
+  }
+  def retire(generation: UUID): Unit = storage.writing(view => relabel(view, generation)(_.copy(retired = true)))
   def leftover(generation: UUID)(body: => Unit): Unit = {
-    def label(format: PassageFormat): Unit = storage.writing(view => view.put(GenRow.row(generationOf(view, generation).copy(format = format.toString))))
+    def label(format: PassageFormat): Unit = storage.writing(view => relabel(view, generation)(_.copy(format = format.toString)))
     label(PassageFormat.LegacyAnnotations)
     try body finally label(PassageFormat.ContextAwareProblems)
   }
@@ -521,9 +551,16 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   /** A publication on this store has no last phase: a job's resume hint names nothing. */
   def resumeHint(job: UUID): Option[String] = None
   // Search, Activity and collectors (A4a, A4b).
-  def search: SearchIndex = later("SearchIndex", "A4b")
-  def archiveIndex: ArchiveIndex = later("ArchiveIndex", "A4b")
-  def searchRows: SearchRows = later("SearchIndex", "A4b")
+  def search: SearchIndex = storage
+  def archiveIndex: ArchiveIndex = later("ArchiveIndex", "A4b-2")
+  /** `tags`: the rows of the lineages' tag counts, one for each distinct tag of a lineage. `entries`: this store
+    * keeps no search entry beside a piece (a publication has no last phase): the pieces that the published
+    * generations hold, the sum of the runs of the scope rows. A case that asserts entries of what is not published
+    * is a case of the stores that have the phase. */
+  def searchRows: SearchRows = storage.reading { view =>
+    val published = Users.rest(view, PubRow.kind, view.range(PubRow.kind.page()(None, Users.PageRows))).map(PubRow.value)
+    SearchRows(Math.toIntExact(published.iterator.flatMap(_.runs).map(run => run.hi - run.lo).sum), Users.rest(view, ChronicleKinds.LTag, view.range(ChronicleKinds.LTag.page()(None, Users.PageRows))).size)
+  }
   val collectors: CollectorProgressStore = new ClickHouseCollectorProgress(storage)
   def activity(view: ActivityClaimOrderView, clock: Clock): ActivityIndex = new ClickHouseActivity(storage, catalog, view, clock)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView, Clock) => ActivityIndex) => Unit): Unit = {
