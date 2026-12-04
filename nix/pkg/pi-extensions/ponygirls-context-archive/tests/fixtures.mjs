@@ -1,3 +1,4 @@
+import { ARCHIVE_TYPE } from "../src/archive.ts";
 import { DEFAULT_PREFERENCES, validatePreferences, validateOverrides, validateThresholds } from "../src/preferences.ts";
 
 export class MemoryPreferences {
@@ -29,3 +30,15 @@ export function productionHistory(manager) {
   for (let i = 0; i < 7; i++) manager.appendMessage(assistant([{ type: "text", text: `Recent working state ${i}\n` + "t".repeat(12000) }], { timestamp: 3 + i }));
   return { input, output };
 }
+
+export const LARGE_PAYLOAD_CHARS = 20000;
+/** One bash call and its large result; the command is large too when `commandChars` says so. */
+export function toolGroup(manager, name, commandChars) {
+  const input = manager.appendMessage(assistant([{ type: "toolCall", id: name, name: "bash", arguments: { command: `echo ${name} #` + "c".repeat(commandChars) } }]));
+  const output = manager.appendMessage({ role: "toolResult", toolCallId: name, toolName: "bash", content: [{ type: "text", text: `${name} said\n` + "o".repeat(LARGE_PAYLOAD_CHARS) }], isError: false, timestamp: 2 });
+  return { input, output };
+}
+export function recentTurns(manager) {
+  for (let i = 0; i < 7; i++) manager.appendMessage(assistant([{ type: "text", text: `recent ${i}\n` + "t".repeat(12000) }]));
+}
+export const manifests = (entries) => entries.filter((entry) => entry.type === "custom" && entry.customType === ARCHIVE_TYPE);
