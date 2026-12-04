@@ -81,6 +81,12 @@
           '';
         }
         {
+          rule = "link-external-identifiers";
+          text = ''
+            - **Link external identifiers**: When presenting an external-system object ID to the user (for example, a pull request, merge request, or ticket ID), always make the ID a link to the object or include its direct URL alongside it. Do not guess URLs.
+          '';
+        }
+        {
           rule = "prefer-edits";
           text = ''
             - **Edit over rewrite**: Prefer editing over rewriting whole files.
