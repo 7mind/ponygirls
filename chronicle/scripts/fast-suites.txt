@@ -47,6 +47,7 @@ chronicle.ModelRejectionTest
 chronicle.ModelTelemetryTest
 chronicle.ModelUsageViewTest
 chronicle.NativeResourcesTest
+chronicle.OwnerMutationsDummyTest
 chronicle.OwnerProfilesDummyTest
 chronicle.PassagePersistenceDummyTest
 chronicle.PostgresAdapterInterlockTest
