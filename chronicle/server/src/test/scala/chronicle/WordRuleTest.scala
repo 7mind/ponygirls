@@ -69,6 +69,10 @@ final class WordRuleTest extends munit.FunSuite {
     assertEquals(WordRule.parts("a\u01c5A"),List("a\u01c6a"))
   }
 
+  test("specified: a titlecase letter before a capital that a small letter follows is no first of several capitals") {
+    assertEquals(WordRule.spaced("\u01c5Ab"),"\u01c5Ab")
+  }
+
   test("specified: the parts are the words of the spaced text, and the words keep the compound") {
     val cases=List(
       ("ArchiveIndex",List("archiveindex"),List("archive","index")),
@@ -229,6 +233,10 @@ final class WordRuleTest extends munit.FunSuite {
       ("\ud83d\ude00 gateway \u4e2d\u65e5","\u4e2d\u65e5",Some(Occurrence(13,19))),
       ("\u0000 gateway","gateway",Some(Occurrence(2,9))))
     assertEquals(placed(cases),cases)
+  }
+
+  test("specified: an unpaired surrogate counts three bytes in a place, as in TextFold.occurrence") {
+    assertEquals(WordRule.place("\ud800 gateway","gateway"),Some(Occurrence(4,11)))
     assertEquals(WordRule.place("\ud800 gateway","gateway"),TextFold.occurrence("\ud800 gateway","gateway"))
   }
 
@@ -343,17 +351,45 @@ final class WordRuleTest extends munit.FunSuite {
     assertEquals(rewritten(cases),cases)
   }
 
-  test("specified: every space character separates items, a no-break space and a line break too") {
+  test("specified: the six characters that separate items in PostgreSQL's parser separate items: U+0009 to U+000D and U+0020") {
+    val cases=WordRuleTest.itemSeparators.map(point => s"alpha${text(point)}beta" -> "\"alpha\" \"beta\"")++List(
+      WordRuleTest.itemSeparators.map(text).mkString("alpha","","beta") -> "\"alpha\" \"beta\"",
+      "\r\n alpha\tbeta \n" -> "\"alpha\" \"beta\"")
+    assertEquals(rewritten(cases),cases)
+  }
+
+  test("specified: every other space character belongs to its run, whose words form one phrase") {
+    val cases=WordRuleTest.otherSpaces.map(point => s"alpha${text(point)}beta" -> "\"alpha beta\"")++List(
+      "-alpha\u00a0beta gamma" -> "-\"alpha beta\" \"gamma\"",
+      "alpha\u00a0 beta\u3000gamma" -> "\"alpha\" \"beta gamma\"")
+    assertEquals(rewritten(cases),cases)
+  }
+
+  test("specified: inside a quoted phrase every space character separates words") {
+    val cases=(WordRuleTest.itemSeparators++WordRuleTest.otherSpaces).map(point => s"\"alpha${text(point)}beta\" gamma" -> "\"alpha beta\" \"gamma\"")
+    assertEquals(rewritten(cases),cases)
+  }
+
+  test("specified: the characters ! & | ( ) : are no syntax: inside a run they separate its words") {
     val cases=List(
-      "a1\u00a0b1" -> "\"a1\" \"b1\"",
-      "a1\u3000b1\u2028c1" -> "\"a1\" \"b1\" \"c1\"",
-      "a1\r\nb1\tc1\u000bd1\u000ce1" -> "\"a1\" \"b1\" \"c1\" \"d1\" \"e1\"",
-      "\"a1\u00a0b1\"" -> "\"a1 b1\"")
+      "fn(arg)" -> "\"fn arg\"",
+      "key:value" -> "\"key value\"",
+      "std::vector" -> "\"std vector\"",
+      "a|b" -> "\"a b\"",
+      "a&b" -> "\"a b\"",
+      "a!b" -> "\"a b\"",
+      "(alpha" -> "\"alpha\"",
+      "alpha & beta" -> "\"alpha\" \"\" \"beta\"",
+      "-alpha(beta) gamma" -> "-\"alpha beta\" \"gamma\"")
     assertEquals(rewritten(cases),cases)
   }
 }
 
 private object WordRuleTest {
+  /** The characters at which PostgreSQL's `websearch_to_tsquery` separates items. */
+  val itemSeparators=List(0x0009,0x000a,0x000b,0x000c,0x000d,0x0020)
+  /** Space characters and controls at which it does not. */
+  val otherSpaces=List(0x00a0,0x2007,0x202f,0x3000,0x2028,0x0085,0x001c,0x001f)
   /** The code points with the property Uppercase and with the property Lowercase in Unicode 16.0. */
   val capitals=1978
   val smalls=2569
