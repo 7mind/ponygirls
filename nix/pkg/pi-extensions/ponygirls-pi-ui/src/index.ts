@@ -6,12 +6,16 @@ export { ATTENTION_FRACTION, fractionState, usageBar } from "./meter.ts";
 export { BORDER_ORDER } from "./border.ts";
 export { borderBadge, borderBadgeCompact, type BorderBadge } from "./badge.ts";
 export { HINT, KEY, ctrlKey } from "./keys.ts";
-export { formatAgo, formatBytes, formatCompact, formatCount, homeRelative, shortId } from "./format.ts";
+export { cutText, formatAgo, formatBytes, formatCompact, formatCount, homeRelative, shortId } from "./format.ts";
 export { CustomViewToggle, type CustomViewFactory, type CustomViewUI, type InlinePane } from "./custom-view.ts";
 export { completeArgument, type ArgumentChoice, type CompletionItem } from "./complete.ts";
 
 export { StatusView, type StatusViewOptions } from "./status-view.ts";
-export { FactsView, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions } from "./facts-view.ts";
+export { FactsView, factLines, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions } from "./facts-view.ts";
+export {
+  PONY_CHANNEL, PONY_ENTER, PONY_GROUP_SPAN, PONY_ORDER, checkPonyEntry, checkPonySummary, collectPonyEntries, providePonyEntry,
+  type PonyAction, type PonyEmittingBus, type PonyEntry, type PonyListeningBus, type PonyRequest, type PonySummary,
+} from "./pony.ts";
 export { PanelLayout, type PanelParts } from "./panel-layout.ts";
 export { ReadOnlyBodyPager, type BodyPagerHost } from "./read-only-body-pager.ts";
 export { confirmOperatorAction, operatorDisplay, previewOperatorText, requireOperatorUI, type OperatorTextContext } from "./operator-text.ts";

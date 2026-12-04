@@ -13,6 +13,7 @@ import { candidateCount, sourcePolicy, validateAlwaysInclude, webProfile } from 
 import type { ResolvedProfile } from "./engine/types.js";
 import type { SearchResult } from "./types.js";
 import type { SearchPolicy } from "./search-policy.js";
+import type { SearchResolution } from "./search-profile.js";
 
 const MAX_SOURCE_ERROR_LENGTH = 300;
 
@@ -44,13 +45,29 @@ export class SearchService {
   private descriptors: EngineDescriptor[] = [];
   private policySnapshot: SearchPolicy | null = null;
   private discoveryFailed = false;
+  /** Why the last refresh that was not cancelled rejected the configuration; null when it accepted it, and before the first one. */
+  private rejection: string | null = null;
   constructor(private readonly runtime: SharedRuntime) {}
   engines(): readonly EngineDescriptor[] { return this.descriptors; }
   policy(): SearchPolicy {
     if (this.policySnapshot === null) throw new Error("Search policy is unavailable before discovery");
     return structuredClone(this.policySnapshot);
   }
+  resolution(): SearchResolution {
+    if (this.rejection !== null) return { kind: "rejected", reason: this.rejection };
+    if (this.policySnapshot === null) return { kind: "pending" };
+    return { kind: "resolved", engines: this.descriptors };
+  }
   async refresh(ctx: ExtensionContext, signal: AbortSignal | undefined, overallDeadline?: number): Promise<void> {
+    try { await this.discover(ctx, signal, overallDeadline); }
+    catch (error) {
+      // A cancelled discovery says nothing about the configuration.
+      if (signal === undefined || error !== signal.reason) this.rejection = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+    this.rejection = null;
+  }
+  private async discover(ctx: ExtensionContext, signal: AbortSignal | undefined, overallDeadline: number | undefined): Promise<void> {
     refreshConfig(ctx.cwd);
     const timeouts = resolveTimeouts(config.timeouts);
     const limits = resolveConcurrency(config.concurrency);

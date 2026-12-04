@@ -10,15 +10,17 @@
  * Wire-up: listed in nix/hm/pi.nix `programs.pi.settings.extensions`.
  */
 import { homedir } from "node:os";
-import { highlightCode, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { CustomViewToggle } from "@ponygirls/pi-ui";
+import { highlightCode, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CustomViewToggle, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
 import { buildCatalog } from "./src/catalog.ts";
 import { REFRESH_MS, ToolsPane } from "./src/pane.ts";
 import { PiToolRegistry } from "./src/pi-registry.ts";
+import { toolsOverview } from "./src/present.ts";
 import { summaryReport, toolsReport } from "./src/report.ts";
 
 const COMMAND = "tools";
 const JSON_LANGUAGE = "json";
+const OVERVIEW_GLYPH = "🧰";
 
 /** Where the text answer goes when the session has no UI to notify. */
 export type ProcessOutput = (text: string) => void;
@@ -56,6 +58,13 @@ export function toolsExplorer(write: ProcessOutput): (pi: ExtensionAPI) => void 
           filter,
         }));
       },
+    });
+
+    // The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
+    providePonyEntry<ExtensionContext>(pi.events, {
+      id: "tools", title: "Tools", glyph: OVERVIEW_GLYPH, order: PONY_ORDER.tools,
+      actions: [{ key: PONY_ENTER, label: "tools", command: COMMAND }],
+      summary: () => toolsOverview(pi.getAllTools(), pi.getActiveTools()),
     });
   };
 }

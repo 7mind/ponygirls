@@ -6,9 +6,10 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { PLAIN_THEME } from "@ponygirls/pi-ui";
 import searchHub from "../extensions/search-hub.js";
 import { SearchMonitor, type EngineDescriptor, type SearchOutcome } from "../extensions/search-monitor.js";
-import { WebSearchView, type WebSearchViewDeps } from "../extensions/websearch-view.js";
+import { WebSearchView, searchOverview, type WebSearchViewDeps } from "../extensions/websearch-view.js";
 import type { SearchViewProfile } from "../extensions/search-profile.js";
 import type { SearchPolicy } from "../extensions/search-policy.js";
+import { eventBus } from "./fixtures.js";
 
 // Specified Behavioral-Active × Blackbox × Group: real shared layout/Input, controlled search callback.
 function deferred<T>() {
@@ -1278,7 +1279,7 @@ describe("WebSearchView", () => {
 
 	it("describes its commands by purpose in at most 60 characters", () => {
 		const commands = new Map<string, string>();
-		const pi = { registerTool: () => {}, on: () => {}, registerCommand: (name: string, command: { description: string }) => commands.set(name, command.description) } as unknown as ExtensionAPI;
+		const pi = { registerTool: () => {}, on: () => {}, registerCommand: (name: string, command: { description: string }) => commands.set(name, command.description), events: eventBus() } as unknown as ExtensionAPI;
 		searchHub(pi);
 		expect([...commands.keys()].sort()).toEqual(["search-setup", "search-status", "websearch"]);
 		for (const description of commands.values()) expect(description.length).toBeLessThanOrEqual(60);
@@ -1478,4 +1479,65 @@ describe("WebSearchView", () => {
 		view.dispose();
 	});
 
+});
+
+// Behavioral-Active × Blackbox × Atomic: the /pony overview's row and widget for each thing a refresh makes of the configuration.
+describe("searchOverview", () => {
+	const source = (name: string, tier: EngineDescriptor["tier"]): EngineDescriptor => ({ name, label: `${name} label`, tier, availability: "configured" });
+	const reader = (name: string): EngineDescriptor => ({ name: `reader:${name}`, label: name, tier: "reader", availability: "configured" });
+	const readers = ["jina", "sofya", "firecrawl", "exa", "exa_mcp"].map(reader);
+
+	it("counts the engines and fetchers and names the first three of each, the main tier first", () => {
+		const engines = [source("exa", "main"), source("searxng", "fallback"), source("brave", "main"), source("tavily", "main"), source("serper", "main"), source("native:openai", "native"), ...readers];
+		expect(searchOverview({ kind: "resolved", engines })).toEqual({ state: { text: "6 engines · 5 fetchers", state: "settled" }, facts: [[
+			{ label: "Engines", value: [{ text: "exa" }, { text: "brave" }, { text: "tavily" }, { text: "3 more" }] },
+			{ label: "Fetchers", value: [{ text: "jina" }, { text: "sofya" }, { text: "firecrawl" }, { text: "2 more" }] },
+		]] });
+	});
+
+	it("names all of at most three, the other tiers after a short main tier, and counts one as one", () => {
+		expect(searchOverview({ kind: "resolved", engines: [source("searxng", "fallback"), source("native:anthropic", "native"), source("duckduckgo", "main"), reader("jina"), reader("sofya")] })).toEqual({
+			state: { text: "3 engines · 2 fetchers", state: "settled" }, facts: [[
+				{ label: "Engines", value: [{ text: "duckduckgo" }, { text: "searxng" }, { text: "native:anthropic" }] },
+				{ label: "Fetchers", value: [{ text: "jina" }, { text: "sofya" }] },
+			]] });
+		expect(searchOverview({ kind: "resolved", engines: [source("duckduckgo", "main"), reader("jina")] })).toEqual({
+			state: { text: "1 engine · 1 fetcher", state: "settled" }, facts: [[
+				{ label: "Engines", value: [{ text: "duckduckgo" }] },
+				{ label: "Fetchers", value: [{ text: "jina" }] },
+			]] });
+	});
+
+	it("says in words that no engine is configured, and how to configure one", () => {
+		expect(searchOverview({ kind: "resolved", engines: readers })).toEqual({ state: { text: "no engines · 5 fetchers", state: "settled" }, facts: [[
+			{ label: "Engines", value: [{ text: "none configured" }, { text: "/search-setup adds one" }] },
+			{ label: "Fetchers", value: [{ text: "jina" }, { text: "sofya" }, { text: "firecrawl" }, { text: "2 more" }] },
+		]] });
+	});
+
+	it("leaves out the fetchers when there are none", () => {
+		expect(searchOverview({ kind: "resolved", engines: [source("exa", "main")] })).toEqual({ state: { text: "1 engine", state: "settled" }, facts: [[
+			{ label: "Engines", value: [{ text: "exa" }] },
+		]] });
+		expect(searchOverview({ kind: "resolved", engines: [] })).toEqual({ state: { text: "no engines", state: "settled" }, facts: [[
+			{ label: "Engines", value: [{ text: "none configured" }, { text: "/search-setup adds one" }] },
+		]] });
+	});
+
+	it("asks for attention with the reason when the configuration was rejected", () => {
+		expect(searchOverview({ kind: "rejected", reason: "Invalid combineMode" })).toEqual({ state: { text: "configuration rejected", state: "attention" }, facts: [[
+			{ label: "Error", value: [{ text: "Invalid combineMode", state: "error" }] },
+		]] });
+	});
+
+	it("cuts a name or a reason longer than 80 characters to 80, the mark of the cut included", () => {
+		const cut = `${"x".repeat(79)}…`;
+		expect(searchOverview({ kind: "resolved", engines: [source("x".repeat(81), "main"), reader("x".repeat(200)), reader("x".repeat(80))] }).facts).toEqual([[
+			{ label: "Engines", value: [{ text: cut }] },
+			{ label: "Fetchers", value: [{ text: cut }, { text: "x".repeat(80) }] },
+		]]);
+		expect(searchOverview({ kind: "rejected", reason: `Unknown timeouts key: ${"x".repeat(80)}` }).facts).toEqual([[
+			{ label: "Error", value: [{ text: `Unknown timeouts key: ${"x".repeat(57)}…`, state: "error" }] },
+		]]);
+	});
 });

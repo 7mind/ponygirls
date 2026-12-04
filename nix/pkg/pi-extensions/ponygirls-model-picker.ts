@@ -39,7 +39,7 @@ import { getSupportedThinkingLevels, type Model, type ModelThinkingLevel } from 
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, SizeValue, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Input, matchesKey, parseKey, visibleWidth } from "@earendil-works/pi-tui";
-import { KEY, MARKER_WIDTH, ctrlKey, fit, frameTitle, hintAt, type RenderedTitle, type Span } from "@ponygirls/pi-ui";
+import { KEY, MARKER_WIDTH, PONY_ENTER, PONY_ORDER, ctrlKey, fit, frameTitle, hintAt, providePonyEntry, type RenderedTitle, type Span } from "@ponygirls/pi-ui";
 
 import { latestModelGenerations } from "./model-generations.ts";
 import { effortRows, isThinkingLevel, thinkingApi, type EffortCompat, type EffortModel, type EffortRow, type ThinkingBudgets, type ThinkingLevelName } from "./ponygirls-model-picker-effort.ts";
@@ -53,6 +53,7 @@ import {
 	effortMeta,
 	effortRow,
 	effortTitle,
+	modelOverview,
 	modelRow,
 	type ActionHint,
 } from "./ponygirls-model-picker-view.ts";
@@ -87,6 +88,7 @@ import {
 	type PickerState,
 } from "./ponygirls-model-picker-state.ts";
 
+const MODEL_GLYPH = "🧠";
 const MODEL_SHORTCUT = "ctrl+shift+m";
 const THINKING_SHORTCUT = "ctrl+shift+e";
 /** Widget key for the model/effort indicator on the editor's bottom-right border. */
@@ -1017,5 +1019,18 @@ export default function (pi: ExtensionAPI): void {
 			latestCtx = ctx;
 			await withPicker(ctx, () => openThinkingPicker(pi, ctx));
 		},
+	});
+
+	// The /pony overview, when it is loaded, lists this entry; the commands are the ones registered above.
+	providePonyEntry<ExtensionContext>(pi.events, {
+		id: "model",
+		title: "Model",
+		glyph: MODEL_GLYPH,
+		order: PONY_ORDER.model,
+		actions: [
+			{ key: PONY_ENTER, label: "model", command: "pick-model" },
+			{ key: "e", label: "effort", command: "pick-thinking" },
+		],
+		summary: (ctx) => modelOverview(ctx.model, pi.getThinkingLevel()),
 	});
 }

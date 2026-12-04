@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registerInbox } from "../index.ts";
+import { inboxOverview, registerInbox } from "../index.ts";
 import { SqliteInboxStore } from "../src/store.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
+
+/** Pi's event bus between extensions, for a hand-made `pi`: every listener of a channel hears what is emitted on it. */
+function eventBus() {
+  const listeners = new Map();
+  return {
+    on: (channel, handler) => { listeners.set(channel, [...(listeners.get(channel) ?? []), handler]); return () => {}; },
+    emit: (channel, data) => { for (const handler of listeners.get(channel) ?? []) handler(data); },
+  };
+}
 
 function fixture(t) {
   const preferences = { path: "memory:decisions", value: { enabled: true }, failure: null, inherited: false,
@@ -40,6 +50,7 @@ function fixture(t) {
     registerShortcut: (key, value) => shortcuts.set(key, value),
     registerCommand: (name, value) => commands.set(name, value),
     enqueueMessage: (message, options) => { messages.push({ message, options }); },
+    events: eventBus(),
   };
   const ctx = {
     cwd: dir, isProjectTrusted: () => false, mode: "rpc", hasUI: true, isIdle: () => true,
@@ -84,7 +95,7 @@ function fixture(t) {
       entries.push({ type: "message", message: { role: "toolResult", toolName: "inbox", content: result.content, details: result.details, isError: result.isError } });
       return result;
     },
-    command: (text) => commands.get("inbox").handler(text, ctx), handlers };
+    command: (text) => commands.get("inbox").handler(text, ctx), handlers, commands };
 }
 
 test("index insertion is durable, bounded, title-free and unchanged revisions do not repeat", async (t) => {
@@ -1221,4 +1232,152 @@ test('toggle completion preserves whitespace, nested defaults, and survives stor
   assert.equal(values('answer '), null, 'unavailable IDs must not be invented');
   assert.equal(values('default on '), null);
   assert.equal(values('answer Q1 free text '), null);
+});
+
+// ---- the /pony overview ---------------------------------------------------------------------
+
+const automationFact = (text, state, source) => ({ label: "Automation", value: [{ text, state }, { text: source }] });
+const INHERITED_ON = { state: "on", source: "inherited global default" };
+const SESSION_OFF = { state: "off", source: "session override; global default ON" };
+const SETTINGS_FAULT = { state: "fault", source: "settings error: invalid defaults" };
+const ON_FACT = automationFact("on", "ok", "inherited global default");
+const OFF_FACT = automationFact("off", "settled", "session override; global default ON");
+const FAULT_FACT = automationFact("off", "attention", "settings error: invalid defaults");
+const UNREAD_FACT = { label: "Items", value: [{ text: "not read while automation is off" }, { text: "/inbox opens the inbox" }] };
+const HOTKEY = { kind: "question", id: "Q412", question: "Which hotkey opens the overview?" };
+
+test("overview: nothing pending is settled, with the automation as its only fact", () => {
+  assert.deepEqual(inboxOverview(INHERITED_ON, { kind: "read", here: 0, first: null, other: 0 }),
+    { state: { text: "nothing pending", state: "settled" }, facts: [[ON_FACT]] });
+});
+
+test("overview: a pending item of this session asks for attention; its oldest one is named and the others are counted", () => {
+  assert.deepEqual(inboxOverview(INHERITED_ON, { kind: "read", here: 1, first: HOTKEY, other: 2 }), {
+    state: { text: "3 pending · 1 from this session", state: "attention" },
+    facts: [[
+      { label: "Here", value: [{ text: "Q412 Which hotkey opens the overview?" }] },
+      { label: "Elsewhere", value: [{ text: "2 from other sessions" }] },
+      ON_FACT,
+    ]],
+  });
+  // An operator action is named by its request; a text longer than 80 characters is cut to 80, the ellipsis included.
+  const merge = { kind: "action", id: "OA7", request: `Merge ${"x".repeat(100)}` };
+  assert.deepEqual(inboxOverview(INHERITED_ON, { kind: "read", here: 1200, first: merge, other: 34 }), {
+    state: { text: "1,234 pending · 1,200 from this session", state: "attention" },
+    facts: [[
+      { label: "Here", value: [{ text: `OA7 Merge ${"x".repeat(73)}…` }, { text: "+1,199 more" }] },
+      { label: "Elsewhere", value: [{ text: "34 from other sessions" }] },
+      ON_FACT,
+    ]],
+  });
+  // The limit counts characters, not UTF-16 units: an emoji at the limit stays whole.
+  const emoji = { kind: "question", id: "Q1", question: `${"a".repeat(78)}😀 and more` };
+  assert.equal(inboxOverview(INHERITED_ON, { kind: "read", here: 1, first: emoji, other: 0 }).facts[0][0].value[0].text, `Q1 ${"a".repeat(78)}😀…`);
+});
+
+test("overview: pending items of other sessions only are settled, as on the badge", () => {
+  assert.deepEqual(inboxOverview(INHERITED_ON, { kind: "read", here: 0, first: null, other: 2 }), {
+    state: { text: "2 pending · other sessions", state: "settled" },
+    facts: [[{ label: "Elsewhere", value: [{ text: "2 from other sessions" }] }, ON_FACT]],
+  });
+});
+
+test("overview: automation that is off is said second, in the place of whose items wait; items it has not read are not counted", () => {
+  assert.deepEqual(inboxOverview(SESSION_OFF, { kind: "read", here: 0, first: null, other: 0 }),
+    { state: { text: "nothing pending · automation off", state: "settled" }, facts: [[OFF_FACT]] });
+  assert.deepEqual(inboxOverview(SESSION_OFF, { kind: "read", here: 1, first: HOTKEY, other: 0 }), {
+    state: { text: "1 pending · automation off", state: "attention" },
+    facts: [[{ label: "Here", value: [{ text: "Q412 Which hotkey opens the overview?" }] }, OFF_FACT]],
+  });
+  assert.deepEqual(inboxOverview(SESSION_OFF, { kind: "unread" }),
+    { state: { text: "not read · automation off", state: "settled" }, facts: [[UNREAD_FACT, OFF_FACT]] });
+});
+
+test("overview: a settings fault asks for attention and is said with its message", () => {
+  assert.deepEqual(inboxOverview(SETTINGS_FAULT, { kind: "read", here: 0, first: null, other: 2 }), {
+    state: { text: "2 pending · settings error", state: "attention" },
+    facts: [[{ label: "Elsewhere", value: [{ text: "2 from other sessions" }] }, FAULT_FACT]],
+  });
+  assert.deepEqual(inboxOverview(SETTINGS_FAULT, { kind: "unread" }),
+    { state: { text: "not read · settings error", state: "attention" }, facts: [[UNREAD_FACT, FAULT_FACT]] });
+  const long = inboxOverview({ state: "fault", source: `settings error: ${"y".repeat(100)}` }, { kind: "unread" });
+  // Cut to 80 characters, the ellipsis included: 16 of the prefix, 63 of the message.
+  assert.deepEqual(long.facts[0][1].value[1], { text: `settings error: ${"y".repeat(63)}…` });
+});
+
+test("overview: a store that fails is an error with its message, whatever the automation", () => {
+  const error = (message) => ({ label: "Error", value: [{ text: message, state: "error" }] });
+  assert.deepEqual(inboxOverview(INHERITED_ON, { kind: "failed", message: "Cannot open inbox database: disk I/O error; it was not reset" }), {
+    state: { text: "unavailable", state: "error" },
+    facts: [[error("Cannot open inbox database: disk I/O error; it was not reset"), ON_FACT]],
+  });
+  assert.deepEqual(inboxOverview(SESSION_OFF, { kind: "failed", message: "z".repeat(81) }),
+    { state: { text: "unavailable · automation off", state: "error" }, facts: [[error(`${"z".repeat(79)}…`), OFF_FACT]] });
+});
+
+test("the /pony overview is offered one entry: the inbox and its settings by this extension's command, and what waits in the session's inbox", async (t) => {
+  const f = fixture(t);
+  const entries = collectPonyEntries(f.pi.events);
+  assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
+    id: "inbox", title: "Inbox", glyph: "📥", order: PONY_ORDER.inbox,
+    actions: [{ key: PONY_ENTER, label: "inbox", command: "inbox" }, { key: "s", label: "settings", command: "inbox settings" }],
+  }]);
+  for (const action of entries[0].actions) assert.ok(f.commands.has(action.command.split(" ")[0]), `${action.command} is a registered command`);
+  const summary = () => entries[0].summary(f.ctx);
+  assert.throws(summary, /^Error: The inbox is not initialized for this session/, "a session that has not started has nothing to report");
+
+  f.start();
+  assert.deepEqual(summary(), { state: { text: "nothing pending", state: "settled" }, facts: [[ON_FACT]] });
+  const external = new SqliteInboxStore(f.path);
+  t.after(() => external.close());
+  external.ask("project-a", { question: "Elsewhere?", context: "", options: [], recommended: [], recommendation: "", sessionId: "other", toolCallId: "other" });
+  const elsewhere = { label: "Elsewhere", value: [{ text: "1 from other sessions" }] };
+  assert.deepEqual(summary(), { state: { text: "1 pending · other sessions", state: "settled" }, facts: [[elsewhere, ON_FACT]] }, "a stored change is seen without a poll");
+  await f.call({ action: "request", request: "Merge MR !12" }, "own-action");
+  await f.call({ action: "ask", question: "Which hotkey opens the overview?" }, "own-question");
+  const waiting = { state: { text: "3 pending · 2 from this session", state: "attention" },
+    facts: [[{ label: "Here", value: [{ text: "OA1 Merge MR !12" }, { text: "+1 more" }] }, elsewhere, ON_FACT]] };
+  assert.deepEqual(summary(), waiting);
+  const before = { reads: f.reads(), widgets: f.widgets.length, notifications: f.notifications.length };
+  for (let i = 0; i < 20; i++) assert.deepEqual(summary(), waiting);
+  assert.deepEqual({ reads: f.reads(), widgets: f.widgets.length, notifications: f.notifications.length }, before, "an unchanged store is not listed again, and reading publishes nothing");
+});
+
+test("the overview's summary follows the session: automation off, a settings fault, a failing store and its recovery", async (t) => {
+  const f = fixture(t); f.start();
+  const [entry] = collectPonyEntries(f.pi.events);
+  const summary = () => entry.summary(f.ctx);
+  await f.call({ action: "ask", question: "Keep me" }, "own");
+  const here = { label: "Here", value: [{ text: "Q1 Keep me" }] };
+  await f.command("off");
+  const off = { state: { text: "1 pending · automation off", state: "attention" }, facts: [[here, OFF_FACT]] };
+  assert.deepEqual(summary(), off);
+  await f.command("inherit");
+  f.preferences.failure = "invalid defaults"; f.tick();
+  assert.deepEqual(summary(), { state: { text: "1 pending · settings error", state: "attention" }, facts: [[here, FAULT_FACT]] });
+  f.preferences.failure = null; f.tick();
+  assert.deepEqual(summary(), { state: { text: "1 pending · 1 from this session", state: "attention" }, facts: [[here, ON_FACT]] });
+
+  const failing = { state: { text: "unavailable", state: "error" }, facts: [[{ label: "Error", value: [{ text: "test storage unavailable", state: "error" }] }, ON_FACT]] };
+  f.setUnavailable(true);
+  assert.deepEqual(summary(), failing, "an outage that the summary meets before the poll does");
+  f.tick();
+  assert.deepEqual(summary(), failing, "and the one the poll recorded");
+  // Off, the poll records no failure and clears none: the one it recorded before does not outlast the outage.
+  await f.command("off");
+  f.setUnavailable(false);
+  assert.deepEqual(summary(), off);
+});
+
+test("with automation off from the start the overview opens no store: the items are not read until the inbox is", async (t) => {
+  const f = fixture(t);
+  f.preferences.value = { enabled: false };
+  f.start();
+  const [entry] = collectPonyEntries(f.pi.events);
+  const globalOff = automationFact("off", "settled", "inherited global default");
+  assert.deepEqual(entry.summary(f.ctx), { state: { text: "not read · automation off", state: "settled" }, facts: [[UNREAD_FACT, globalOff]] });
+  assert.equal(existsSync(f.path), false, "the overview creates no database");
+  await f.command("");
+  assert.equal(existsSync(f.path), true, "the manual inbox opened the store");
+  assert.deepEqual(entry.summary(f.ctx), { state: { text: "nothing pending · automation off", state: "settled" }, facts: [[globalOff]] });
 });

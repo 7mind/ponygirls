@@ -2,7 +2,7 @@ import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BoundedVStack, ScrollView, TuiAltScreen, VStack, stripTerminalSequences, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
-import { AgentInspector, AgentsScreen, TranscriptView, agentPaneRows, agentsBadge, chatModeFor, countTree, phaseOf, renderHeadless, sanitizeDisplay, widgetLine, type AgentDetails, type AgentsScreenDeps, type ChatMode, type InspectorAction, type TranscriptDeps } from "../src/ui.ts";
+import { AgentInspector, AgentsScreen, TranscriptView, agentPaneRows, agentsBadge, agentsOverview, chatModeFor, countTree, phaseOf, renderHeadless, sanitizeDisplay, widgetLine, type AgentDetails, type AgentsScreenDeps, type ChatMode, type InspectorAction, type TranscriptDeps } from "../src/ui.ts";
 import { PLAIN_STYLE, homeRelative, type UiStyle } from "../src/display.ts";
 import { PLAIN_THEME, borderBadge, borderBadgeCompact, type UiTheme } from "@ponygirls/pi-ui";
 import type { AgentView, TranscriptSource } from "../src/supervisor.ts";
@@ -737,6 +737,76 @@ test("the title counts agents by state in a fixed order and omits zeros", () => 
   const narrow = inspector([queued, settled("s1"), asking, view()]).ui.render(60)[0]!;
   assert.match(narrow, /^── Subagents · 4 ─+ 1 running · 1 queued · 1 asking ──$/);
   assert.equal(visibleWidth(narrow), 60);
+});
+
+test("the /pony overview: the badge's state with the live agents counted by phase; who runs, the first question with who asks it, how the settled ended", () => {
+  const settled = (name: string, taskOutcome: string | null): AgentView => view({ id: name, path: `/root/${name}`, observed: "settled", pendingIntent: "settled", taskOutcome });
+  const queued = view({ id: "w", path: "/root/waits", observed: "queued", pendingIntent: "queued" });
+  // No agent: how one comes to be.
+  assert.deepEqual(agentsOverview([], null), { state: { text: "none this session", state: "settled" }, facts: [[
+    { label: "State", value: [{ text: "none this session", state: "settled" }, { text: "the model starts them with spawn_agent" }] },
+  ]] });
+  // Only settled agents: an outcome of the pane's error class is a failure, any other outcome is done; an agent without an outcome is neither.
+  assert.deepEqual(agentsOverview([settled("built", "succeeded"), settled("stopped", "interrupted"), settled("idle", null), settled("broken", "failed"), settled("blocked", "gate_blocked")], null), {
+    state: { text: "5 settled", state: "settled" },
+    facts: [[{ label: "Settled", value: [{ text: "2 done" }, { text: "2 failed", state: "error" }] }]],
+  });
+  assert.deepEqual(agentsOverview([settled("idle", null)], null), { state: { text: "1 settled", state: "settled" }, facts: [[]] });
+  assert.deepEqual(agentsOverview([settled("built", "passed")], null), { state: { text: "1 settled", state: "settled" }, facts: [[{ label: "Settled", value: [{ text: "1 done" }] }]] });
+  assert.deepEqual(agentsOverview([settled("broken", "failed")], null), { state: { text: "1 settled", state: "settled" }, facts: [[{ label: "Settled", value: [{ text: "1 failed", state: "error" }] }]] });
+  // Live work: a starting agent runs; the settled ones leave the row and stay in the widget.
+  assert.deepEqual(agentsOverview([view({ id: "b", path: "/root/builder" }), view({ id: "g", path: "/root/builder/__gate", observed: "starting", pendingIntent: "starting" }), settled("built", "succeeded"), queued], null), {
+    state: { text: "2 running · 1 queued", state: "running" },
+    facts: [[{ label: "Running", value: [{ text: "builder" }, { text: "builder/__gate" }] }, { label: "Settled", value: [{ text: "1 done" }] }]],
+  });
+  assert.deepEqual(agentsOverview([queued], null), { state: { text: "1 queued", state: "running" }, facts: [[]] });
+  // A question waits: attention, as on the badge. The question is cut; the path below the root is the agent's name.
+  assert.deepEqual(agentsOverview(crowd, null), {
+    state: { text: "1 running · 1 queued · 1 asks you", state: "attention" },
+    facts: [[
+      { label: "Running", value: [{ text: "orchestrator" }] },
+      { label: "Asks you", value: [{ text: "orchestrator/implement-the-feature-with-a-long-name/verify-and-fix-regressions" }, { text: "Which of the two candidate files should I change: the legacy adapter under comp…" }] },
+      { label: "Settled", value: [{ text: "1 done" }, { text: "1 failed", state: "error" }] },
+    ]],
+  });
+  // Asking is waiting for a reply, whoever was asked; the widget shows the first question of the list.
+  const waiting = view({ id: "a", path: "/root/a", observed: "awaiting_parent", pendingIntent: "awaiting parent reply" });
+  const nested = view({ id: "n", path: "/root/b/nested", openQuestion: { messageId: "m1", to: "b", text: "which\nfile?", deadlineAt: "" } });
+  const asking = view({ id: "z", path: "/root/z", observed: "awaiting_parent", pendingIntent: "awaiting parent reply", openQuestion: { messageId: "m2", to: "governor", text: "later", deadlineAt: "" } });
+  assert.deepEqual(agentsOverview([waiting, nested, asking], null), {
+    state: { text: "3 ask you", state: "attention" },
+    facts: [[{ label: "Asks you", value: [{ text: "b/nested" }, { text: "which\nfile?" }] }]],
+  });
+  assert.deepEqual(agentsOverview([waiting], null), { state: { text: "1 asks you", state: "attention" }, facts: [[]] });
+});
+
+test("the /pony overview names three running agents at most and cuts a name, a question or a failure to 80 characters", () => {
+  const four = ["a", "b", "c", "d"].map((name) => view({ id: name, path: `/root/${name}` }));
+  assert.deepEqual(agentsOverview(four, null), { state: { text: "4 running", state: "running" }, facts: [[{ label: "Running", value: [{ text: "a" }, { text: "b" }, { text: "c" }] }]] });
+  const shown = (text: string): string => agentsOverview([view({ openQuestion: { messageId: "m", to: "governor", text, deadlineAt: "" } })], null).facts[0]![0]!.value[1]!.text;
+  assert.equal(shown("x".repeat(80)), "x".repeat(80));
+  assert.equal(shown("x".repeat(81)), `${"x".repeat(79)}…`);
+  // A character of two code units is kept or dropped whole.
+  assert.equal(shown(`${"x".repeat(78)}😀xx`), `${"x".repeat(78)}😀…`);
+  assert.equal(shown(`${"x".repeat(79)}😀x`), `${"x".repeat(79)}…`);
+  const deep = view({ path: `/root/${"p".repeat(48)}/${"c".repeat(48)}` });
+  assert.deepEqual(agentsOverview([deep], null).facts, [[{ label: "Running", value: [{ text: `${"p".repeat(48)}/${"c".repeat(30)}…` }] }]]);
+});
+
+test("a failed store is the /pony overview's state and first fact; the agents follow as last known", () => {
+  const failure = { causeCode: "ENOSPC", at: "2026-10-05T00:00:00.000Z", message: "journal unavailable after a failed durability barrier: ENOSPC: no space left on device, write. Repair storage, then restart Pi and reopen this session; /reload retains this failed store. Uncommitted effects require reconciliation, not replay." };
+  const error = { label: "Error", value: [{ text: "journal unavailable after a failed durability barrier: ENOSPC: no space left on…", state: "error" }] };
+  assert.deepEqual(agentsOverview([], failure), { state: { text: "storage failed", state: "error" }, facts: [[error]] });
+  const lastKnown = "storage failed: restart/reopen required; observed state is last known";
+  const views = [
+    view({ id: "b", path: "/root/builder", storageFailure: failure, pendingIntent: lastKnown }),
+    view({ id: "s", path: "/root/scout", storageFailure: failure, pendingIntent: lastKnown, observed: "awaiting_parent", openQuestion: { messageId: "m", to: "governor", text: "Which branch?", deadlineAt: "" } }),
+  ];
+  assert.deepEqual(agentsOverview(views, failure), { state: { text: "storage failed", state: "error" }, facts: [[
+    error,
+    { label: "Running", value: [{ text: "builder" }] },
+    { label: "Asks you", value: [{ text: "scout" }, { text: "Which branch?" }] },
+  ]] });
 });
 
 test("hints name only what applies to the selected agent in its state", () => {

@@ -4,7 +4,7 @@ import extension from '../index.ts';
 import { completeHistorianArguments } from '../src/complete.ts';
 
 let command;
-extension({ registerCommand: (_name, spec) => { command = spec; }, on() {} });
+extension({ registerCommand: (_name, spec) => { command = spec; }, on() {}, events: { on: () => () => {} } });
 
 test('historian registers grammar-aware argument completion', () => {
   assert.equal(typeof command.getArgumentCompletions, 'function');

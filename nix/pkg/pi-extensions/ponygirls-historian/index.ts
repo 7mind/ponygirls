@@ -1,11 +1,11 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { BORDER_ORDER, CustomViewToggle, StatusView, borderBadge, borderBadgeCompact, confirmOperatorAction, type BorderBadge } from '@ponygirls/pi-ui';
+import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, StatusView, borderBadge, borderBadgeCompact, confirmOperatorAction, providePonyEntry, type BorderBadge } from '@ponygirls/pi-ui';
 import { parseToggleCommand } from '@ponygirls/pi-settings';
 import { HistorianController } from './src/controller.ts';
 import { completeHistorianArguments } from './src/complete.ts';
-import { historianStatusView, styleHistorianJournal } from './src/presentation.ts';
+import { historianOverview, historianStatusView, styleHistorianJournal } from './src/presentation.ts';
 import { createHistorianDisclosureConfirmation, createHistorianSettingsController, newHistorianSettingsView } from './src/settings-view.ts';
 import { PreferenceStore, parseModel } from './src/preferences.ts';
 import type { ProjectChange } from './src/project-config.ts';
@@ -185,6 +185,16 @@ export default function (pi: ExtensionAPI): void {
         await selected.applyScopedSettings(scope, changes, ctx.signal ?? new AbortController().signal, snapshot.targets[scope], async () => true);
         if (current()) { publish(); ctx.ui.notify(selected.status(), 'info'); }
       } catch (error) { if (generation === enteredGeneration) ctx.ui.notify(`Historian: ${String(error)}`, 'error'); }
+    },
+  });
+  // The /pony overview, when it is loaded, lists this entry; the commands are the ones registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: 'historian', title: 'Historian', glyph: HISTORIAN_GLYPH, order: PONY_ORDER.historian,
+    actions: [{ key: PONY_ENTER, label: 'status', command: 'historian' }, { key: 'j', label: 'journal', command: 'historian journal' },
+      { key: 's', label: 'settings', command: 'historian settings' }],
+    summary: () => {
+      if (controller === null) throw new Error('Historian is unavailable for this session');
+      return historianOverview(controller.statusSnapshot(), homedir(), Date.now());
     },
   });
   pi.on('session_start', async (_event, ctx) => {

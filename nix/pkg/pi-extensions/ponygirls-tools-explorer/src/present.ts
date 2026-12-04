@@ -3,12 +3,12 @@
  * outcomes. Everything here is plain text; tool-supplied text is made safe
  * with `displayLine` before it is put into a sentence.
  */
-import { formatCompact, formatCount, homeRelative, type UiState } from "@ponygirls/pi-ui";
+import { formatCompact, formatCount, homeRelative, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import type { ActivationResult, Refusal } from "./activation.ts";
-import { isActive, isCharged, totalTokens, type Reach, type ToolEntry, type ToolState } from "./catalog.ts";
+import { INACTIVE_STATE, isActive, isCharged, totalTokens, type Reach, type ToolEntry, type ToolState } from "./catalog.ts";
 import { displayLine } from "./display.ts";
 import type { CatalogSummary, SourceSummary, Tab } from "./query.ts";
-import type { SessionModel } from "./registry.ts";
+import type { RegisteredTool, SessionModel } from "./registry.ts";
 import type { TokenBasis } from "./tokens.ts";
 
 const ESTIMATE_MARK = "~";
@@ -183,5 +183,39 @@ export function budgetText(summary: CatalogSummary, model: SessionModel | null):
   return {
     tokens: `${tokenText(summary.chargedTokens)} tok active`,
     share: summary.windowShare === null || model === null ? null : shareText(summary.windowShare, model),
+  };
+}
+
+/** A tool of pi's list, as far as its state can be told without the prompt options. */
+export type ListedTool = Pick<RegisteredTool, "name" | "exposure">;
+
+/** The states of tools outside the active set, in the order the overview names them. */
+const UNDECLARED_STATES: readonly ToolState[] = ["deferred", "codemode", "off", "hidden"];
+const OVERVIEW_SEPARATOR = " · ";
+
+/**
+ * The /pony overview's row and widget: the tools by state on the row, and below it how many are registered, how many
+ * are declared to the model and how many are not. Counted from pi's tool list alone: the catalog estimates every
+ * definition and takes a command context. An active tool therefore counts as declared, also where another tool
+ * keeps its declaration out of requests.
+ */
+export function toolsOverview(tools: readonly ListedTool[], active: readonly string[]): PonySummary {
+  if (tools.length === 0) {
+    const text = "no tools";
+    return { state: { text, state: "settled" }, facts: [[{ label: "Registered", value: [{ text }, { text: "pi, extensions and MCP servers register them" }] }]] };
+  }
+  const activeNames = new Set(active);
+  const undeclared = tools.filter((tool) => !activeNames.has(tool.name)).map((tool) => INACTIVE_STATE[tool.exposure]);
+  const declared = tools.length - undeclared.length;
+  const declaredText = declared === 0 ? "none declared" : `${formatCount(declared)} declared`;
+  const byState = UNDECLARED_STATES.flatMap((state) => {
+    const count = undeclared.filter((candidate) => candidate === state).length;
+    return count === 0 ? [] : [`${formatCount(count)} ${state}`];
+  });
+  // The widget names one state and adds several up: the row lists them.
+  const notDeclared = byState.length > 1 ? [`${formatCount(undeclared.length)} not declared`] : byState;
+  return {
+    state: { text: [declaredText, ...byState].join(OVERVIEW_SEPARATOR), state: "settled" },
+    facts: [[{ label: "Registered", value: [plural(tools.length, "tool"), `${declaredText} to the model`, ...notDeclared].map((text) => ({ text })) }]],
   };
 }

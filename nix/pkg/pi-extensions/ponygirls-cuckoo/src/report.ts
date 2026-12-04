@@ -216,6 +216,11 @@ export function checkpointRequestIds(entries: readonly SessionEntry[]): Set<stri
   }
   return ids;
 }
+/** The timestamp of the last checkpoint saved in these entries, valid or not; null when they hold none. */
+export function lastCheckpointTime(entries: readonly SessionEntry[]): string | null {
+  const entry = entries.findLast(entry => entry.type === 'custom' && entry.customType === REPORT_TYPE);
+  return entry === undefined ? null : entry.timestamp;
+}
 /** The saved numbering of a report entry, read without decoding its reply; null for an entry that numbered nothing. */
 export function savedNumbering(entry: SessionEntry): Assigned | null {
   if (entry.type !== 'custom' || entry.customType !== REPORT_TYPE) return null;

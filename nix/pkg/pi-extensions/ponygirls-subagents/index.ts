@@ -10,7 +10,7 @@
 import { Type, type TSchema } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { BORDER_ORDER, CustomViewToggle, borderBadge, borderBadgeCompact } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, borderBadge, borderBadgeCompact, providePonyEntry } from "@ponygirls/pi-ui";
 import { FileRunStore } from "./src/store.ts";
 import { HISTORY_CHANNEL, type HistoryRequest } from "./src/history.ts";
 import { CUSTOM_NOTICE, NoticeDelivery, type NoticeSink } from "./src/notice-delivery.ts";
@@ -27,7 +27,7 @@ import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/gove
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
 import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
 import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
-import { AgentsScreen, agentPaneRows, agentsBadge, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
+import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -805,6 +805,18 @@ export default function (pi: ExtensionAPI): void {
   pi.registerCommand("agents", {
     description: "Subagents: tree, tools, transcripts, messages, controls",
     handler: (args, ctx) => openAgents(args, ctx, "open"),
+  });
+
+  // The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "agents", title: "Agents", glyph: BADGE_GLYPH, order: PONY_ORDER.agents,
+    actions: [{ key: PONY_ENTER, label: "agents", command: "agents" }],
+    // bindingFor would make the store and the supervisor; a summary reads the binding the session has.
+    summary: (ctx) => {
+      const binding = bindings.get(ctx.sessionManager.getSessionId());
+      if (!binding) throw new Error("Subagents are unavailable for this session");
+      return agentsOverview(binding.supervisor.list("user"), binding.supervisor.storageFailure);
+    },
   });
 
   pi.on("session_start", async (_event, ctx) => {

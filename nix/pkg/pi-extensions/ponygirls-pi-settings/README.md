@@ -59,5 +59,13 @@ throws what `sessionSetting` over the whole journal would;
 poll. Entries are returned once: a reader that can fail on an entry keeps that
 failure itself.
 
+`SessionMemo.read(journalOf(ctx.sessionManager), also, compute)` is for a value a
+status shows of the journal or of the branch, such as a sum over every entry or
+pi's context usage (`getBranch()` and pi's `getContextUsage()` copy the branch
+too). It computes the value once for each state of the session: again after an
+append, a navigation (the leaf moves while the count stays), another journal, or
+another `also`, which is what else the value depends on, such as the selected
+model. A failure is kept like a value.
+
 Tests include pure resolver/controller contracts and the same toggle behavior
 against in-memory stores and real filesystem/native-session adapters.

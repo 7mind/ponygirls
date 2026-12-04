@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import { fork } from 'node:child_process';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream, getCurrentTools } from '@earendil-works/pi-ai';
+import { collectPonyEntries } from '@ponygirls/pi-ui';
 import { resolveProject } from '../../ponygirls-inbox/src/project.ts';
 import { digest } from '../src/evidence.ts';
 import { JournalStore } from '../src/store.ts';
@@ -18,7 +19,7 @@ async function eventually(check) {
   const deadline = Date.now() + 5000;
   while (!check()) { if (Date.now() > deadline) throw new Error('Fixture state deadline'); await new Promise(r => setTimeout(r, 10)); }
 }
-async function fixture(t) {
+async function fixture(t, beside = []) {
   const directory = mkdtempSync(join(tmpdir(), 'historian-host-'));
   const agentDir = join(directory, 'agent'); const cwd = join(directory, 'project');
   mkdirSync(agentDir); mkdirSync(cwd);
@@ -26,7 +27,7 @@ async function fixture(t) {
   const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const loader = new sdk.DefaultResourceLoader({ cwd, agentDir, settingsManager: settings,
     additionalExtensionPaths: [process.env.PI_HISTORIAN_SUBAGENTS_EXTENSION ?? resolve(import.meta.dirname, '../../ponygirls-subagents/index.ts'),
-      process.env.PI_HISTORIAN_EXTENSION ?? resolve(import.meta.dirname, '../index.ts')], noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
+      process.env.PI_HISTORIAN_EXTENSION ?? resolve(import.meta.dirname, '../index.ts')], extensionFactories: beside, noSkills: true, noThemes: true, noContextFiles: true, noPromptTemplates: true });
   await loader.reload(); assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await sdk.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null, refreshOnCreate: false });
   const calls = { main: [], historian: [] }; let holding = false; const pending = [];
@@ -172,6 +173,29 @@ test('real Pi: separate Chronicle command approval uploads only new summaries an
   await f.session.prompt('/historian chronicle status');
   assert.equal(received.length, 1, 'restart/reenablement must not discover disabled historical summaries');
   assert.deepEqual(f.errors, []);
+});
+
+test('real Pi: an overview extension loaded beside it collects the entry; its actions are commands of the session', { timeout: 20000 }, async t => {
+  const seen = [];
+  const overview = pi => {
+    pi.registerCommand('overview', { description: 'Collect the entries', handler: async (_args, ctx) => {
+      const commands = new Set(pi.getCommands().filter(command => command.source === 'extension').map(command => command.name));
+      for (const entry of collectPonyEntries(pi.events)) {
+        seen.push({ id: entry.id, unregistered: entry.actions.filter(action => !commands.has(action.command.split(' ')[0])), summary: entry.summary(ctx) });
+      }
+    } });
+  };
+  const f = await fixture(t, [overview]);
+  await f.session.prompt('/overview');
+  assert.deepEqual(f.errors, []);
+  const historian = seen.find(entry => entry.id === 'historian');
+  assert.deepEqual(historian.unregistered, []);
+  assert.deepEqual(historian.summary.state, { text: 'off · global', state: 'settled' });
+  assert.deepEqual(historian.summary.facts.map(group => group.map(fact => fact.label)), [['State', 'Activity']]);
+  await f.session.prompt('/historian model historian scripted off');
+  await f.session.prompt('/historian on');
+  seen.length = 0; await f.session.prompt('/overview');
+  assert.deepEqual(seen.find(entry => entry.id === 'historian').summary.state, { text: 'on · session', state: 'ok' });
 });
 
 test('real Pi: independent session processes share settings and publish both owners without ownership errors', { timeout: 30000 }, async t => {
