@@ -401,10 +401,21 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
+  /** Ends every sharing the store holds, at once: each membership is removed as [[revokeSharing]] removes it and
+    * advances the security epoch. This store's alone, and no member of [[ContractStore]]: for the run authority's
+    * case of a sharing that is emptied whole, which PostgreSQL's leg arranges by a statement of its own
+    * (RunAuthorizationTest). */
+  def revokeAllSharing(): Unit = value.revokeAllSharing()
   def disable(user: String): Unit = value.setEnabled(user,false)
   def accounts: AccountUnits = value.accounts
   def auth(declared: Config): Auth = auth(declared,new JobBudget(JobLimits.production,clock))
   def auth(declared: Config,jobs: JobBudget): Auth = Auth.over(value.accounts,value.accounts,declared,jobs,clock)
+  /** The run authority of a process on this store ([[MemoryRunAuthorization]]): `auth` is that process's `Auth`
+    * over this store ([[auth]]). This store's alone: PostgreSQL's is production's (PostgresRunAuthorization). */
+  def authorization(auth: Auth): RunAuthorization = new MemoryRunAuthorization(value,auth,value)
+  /** [[authorization]], with the security epoch read through `epochs`: a view of this store's epochs ([[epochs]])
+    * through which a case observes the reading. */
+  def authorization(auth: Auth,epochs: AccessEpochs): RunAuthorization = new MemoryRunAuthorization(value,auth,epochs)
   def mutations: OwnerMutations = value.accounts
   def receipts(owner: String): Int = value.receiptsOf(owner)
   def now: Instant = clock.instant()

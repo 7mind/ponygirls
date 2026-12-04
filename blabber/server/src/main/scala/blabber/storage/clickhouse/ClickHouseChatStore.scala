@@ -2,7 +2,7 @@ package blabber.storage.clickhouse
 
 import blabber.auth.Standing
 import blabber.domain.CallerStanding
-import blabber.storage.{ChatReads, ChatStore, ChatTransaction, Pending, PullRule, SessionPull}
+import blabber.storage.{ChatReads, ChatStore, ChatTransaction, Pending, SessionPull}
 import cats.effect.IO
 import java.time.Clock
 import ponygirls.auth.clickhouse.ClickHouseAccounts
@@ -36,26 +36,44 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   *    readers' admission carry no class: nothing of such a unit exists, and a caller takes them for an unknown
   *    outcome, which is less than the engine knows and safe.
   *
-  * '''A pull is one unit that may write''' ([[PullRule.asUnit]]), which the port allows: its participant, the
-  * judgement, the head, the acknowledgement and the messages are of the unit's one state, the acknowledgement is
-  * recorded when the unit's block is, and a pull that answers empty, or whose judgement throws, puts nothing and
-  * takes no slot of the log. Every pull waits in the writers' queue with the posts; the pull that reads at a
-  * snapshot and writes its acknowledgement with others' is a later slice (the design's S2-B2).
+  * '''A pull is no unit of work''' but an operation in two parts ([[PullSteps]]): its answer is read in a unit
+  * that only reads, at a snapshot, beside the units that write; what it decided waits; and a step, one unit that may
+  * write, records the pulls that wait together. So a pull that waits costs the queue of units that write no unit
+  * of its own, and a pull that answers empty, or whose judgement throws, costs it nothing at all. What is observable
+  * of it on this store and not where a pull is one unit of work that excludes by a lock, all within what the port
+  * says: a pull's answer can be a state older than the one in which its acknowledgement is written (a message
+  * stored between the two is neither returned nor passed); a pull that a write of its participant overtook is
+  * decided again in its step, its caller judged again, and fails `conflict-with-writer` there where more than a
+  * page of messages lies above its cursor; and pulls whose step failed fail together.
+  *
+  * `admissions`: how many pulls the storage holds at once (its engine is built with the two others,
+  * [[StoreAdmissions.over]]). `hook`: what a suite puts into the steps ([[StepHook]]).
   *
   * `clock` is the account adapter's (it stamps nothing here). */
 private[clickhouse] final class ClickHouseChatStore(engine: ClickHouseEngine, shape: StoreShape, layout: StoreLayout, index: ClickHouseRetrieval,
-    standing: Standing, clock: Clock) extends ChatStore {
+    standing: Standing, clock: Clock, admissions: StoreAdmissions, hook: StepHook) extends ChatStore {
   /** The rule over the account rows of the unit of `view`, read when a judgement is asked and each time anew. */
   private def judged(view: ReadView): CallerStanding = captured => ClickHouseAccounts.reading(view, clock)(reads => standing.in(reads).of(captured))
   /** What this storage remembers of retention: a process's, empty at a start ([[ExpiryMemory]]). */
   private val expiry = new ExpiryMemory
+  private val steps = new PullSteps(this, admissions.pulls, hook)
+  /** The rows of the unit of work that may write whose work runs now. Units that may write run one at a time in a
+    * process, each from its beginning to its end on the engine's one thread for them, so there is one at the most,
+    * and only its own work asks: a step, which is handed its unit by whatever a suite put around the storage's
+    * units ([[StepHook.unit]]) and needs of it what no port gives, the rows it read and a scope of it. */
+  @volatile private var writing = Option.empty[ChatUnit]
+  private[clickhouse] def running: ChatUnit = writing.getOrElse(throw new IllegalStateException("store invariant: a step outside a unit of work of its storage"))
+  /** How many pulls have read their answer and wait for a step. */
+  def waiting: IO[Int] = steps.waiting
   def transaction[A](work: ChatTransaction => A): IO[A] = IO.defer {
     // The unit's primitives, for what the storage takes from them once the unit has ended, well or not.
     val begun = new java.util.concurrent.atomic.AtomicReference(Option.empty[ClickHouseChatWrites])
     engine.write { view =>
-      val writes = new ClickHouseChatWrites(new ChatUnit(view, Some(view), shape, layout), view, shape, index, judged(view), expiry)
+      val unit = new ChatUnit(view, Some(view), shape, layout)
+      val writes = new ClickHouseChatWrites(unit, view, shape, index, judged(view), expiry)
       begun.set(Some(writes))
-      work(writes)
+      writing = Some(unit)
+      try work(writes) finally writing = None
     }.attempt.flatMap { outcome =>
       IO(begun.get.foreach { writes =>
         outcome match {
@@ -70,7 +88,12 @@ private[clickhouse] final class ClickHouseChatStore(engine: ClickHouseEngine, sh
       }) *> IO.fromEither(outcome)
     }
   }
-  def read[A](work: ChatReads => A): IO[A] =
-    engine.read(view => work(new ClickHouseChatReads(new ChatUnit(view, None, shape, layout), index, judged(view))))
-  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = PullRule.asUnit(transaction)(pull, judge)
+  /** One unit of work that only reads, with the rows it reads: for what a port's view does not give (a pull's
+    * answer with the mark of its participant, [[PullSteps]]). */
+  private[clickhouse] def reading[A](work: (ChatReads, ChatUnit) => A): IO[A] = engine.read { view =>
+    val unit = new ChatUnit(view, None, shape, layout)
+    work(new ClickHouseChatReads(unit, index, judged(view)), unit)
+  }
+  def read[A](work: ChatReads => A): IO[A] = reading((reads, _) => work(reads))
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = steps.pull(pull, judge)
 }

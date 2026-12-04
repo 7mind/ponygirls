@@ -42,7 +42,9 @@ final case class Swept(expired: Expired, left: Vector[(String, StorageFailureCla
   * from its admission to the store until its commit has been announced: to the room's waiting pulls (when it stored a
   * message or ended a participant) and to the commit listener (whenever it changed the room). A caller that goes away
   * therefore cannot leave a committed change unannounced. `background` is the same store through the admission reserved
-  * for work no request waits for, where the store has one. `othersDirectAllowed`: whether an administrator on a browser session may ask for
+  * for work no request waits for, where the store has one: connections of its own on PostgreSQL; on ClickHouse an
+  * admission of its units that only read (the live hints' reads, retention's read of the room ids), while its units
+  * that may write wait in the one queue with the requests'; the in-memory store has none. `othersDirectAllowed`: whether an administrator on a browser session may ask for
   * direct messages between other accounts. `indexer` projects every Chat message it stores into the search index in the
   * transaction that stores it. `moderationLog` receives one line per moderation call: the administrator's
   * account, the room and the target handle, nothing else. */
