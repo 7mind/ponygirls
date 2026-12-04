@@ -8,11 +8,12 @@ import test from "node:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 import { ENV_PROVIDER_KEYS } from "../src/discovery.ts";
 import { quotaWindow } from "../src/quota.ts";
 import { toolReport, type ProviderReport, type ToolReport } from "../src/report.ts";
 import type { QueryResult } from "../src/service.ts";
-import { fixture, renderBorderWidget, untag } from "./scripted-http.ts";
+import { eventBus, fixture, renderBorderWidget, untag } from "./scripted-http.ts";
 
 type Execute = (id: string, params: unknown, signal: undefined, onUpdate: undefined, ctx: unknown) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
 type Handler = (args: string, ctx: unknown) => Promise<void>;
@@ -31,6 +32,7 @@ test("the tool lists configured providers and, on request, their models; /tokemo
       registerTool: (t: { name: string; execute: Execute }) => tools.set(t.name, t.execute),
       registerCommand: (name: string, c: { handler: Handler }) => commands.set(name, c.handler),
       on: (_event: string, _handler: unknown) => {},
+      events: eventBus(),
     };
     const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
     mod.default(pi);
@@ -103,6 +105,7 @@ test("/tokemon opens in place as a bottom panel, not a popup overlay", async () 
       registerTool: (t: { name: string; execute: Execute }) => tools.set(t.name, t.execute),
       registerCommand: (name: string, c: { handler: Handler }) => commands.set(name, c.handler),
       on: (_event: string, _handler: unknown) => {},
+      events: eventBus(),
     };
     mod.default(pi);
     const tuiCtx = {
@@ -144,6 +147,7 @@ test("turn_end publishes the quota line as a border widget", async () => {
       registerTool: () => {},
       registerCommand: () => {},
       on: (event: string, handler: (event: unknown, ctx: any) => unknown) => { handlers.set(event, handler); },
+      events: eventBus(),
     });
     assert.ok(handlers.has("turn_end") && handlers.has("model_select"));
     const tuiCtx = {
@@ -186,6 +190,7 @@ test("a quota line reaches the top-right border widget with its placement", asyn
       registerTool: () => {},
       registerCommand: () => {},
       on: (event: string, handler: (event: unknown, ctx: any) => unknown) => { handlers.set(event, handler); },
+      events: eventBus(),
     });
     const tuiCtx = {
       mode: "tui",
@@ -204,6 +209,73 @@ test("a quota line reaches the top-right border widget with its placement", asyn
     assert.deepEqual(options, { placement: "borderTopRight" });
   } finally {
     globalThis.fetch = savedFetch;
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    delete process.env["PI_CODING_AGENT_DIR"];
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("the /pony overview is offered one entry: the report the border widget holds, and the pane by this extension's command", { timeout: 10_000 }, async (t) => {
+  const agentDir = mkdtempSync(join(tmpdir(), "tokemon-ext-"));
+  const saved = new Map(ENV_PROVIDER_KEYS.map(([name]) => [name, process.env[name]]));
+  for (const [name] of ENV_PROVIDER_KEYS) delete process.env[name];
+  const savedFetch = globalThis.fetch;
+  // The first of the recorded zai windows resets at 15:00 that day.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-01T13:30:00Z") });
+  try {
+    process.env["ZAI_API_KEY"] = "z";
+    writeFileSync(join(agentDir, "auth.json"), JSON.stringify({}));
+    process.env["PI_CODING_AGENT_DIR"] = agentDir;
+    let requests = 0;
+    globalThis.fetch = (async () => {
+      requests++;
+      return { status: 200, text: async () => JSON.stringify(fixture("zai_limits.json")), headers: { get: () => null } };
+    }) as unknown as typeof fetch;
+    const handlers = new Map<string, (event: unknown, ctx: any) => unknown>();
+    const commands = new Set<string>();
+    const events = eventBus();
+    const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
+    mod.default({
+      registerTool: () => {},
+      registerCommand: (name: string) => { commands.add(name); },
+      on: (event: string, handler: (event: unknown, ctx: any) => unknown) => { handlers.set(event, handler); },
+      events,
+    });
+    const entries = collectPonyEntries<unknown>(events);
+    assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
+      id: "quotas", title: "Quotas", glyph: "🔋", order: PONY_ORDER.quotas, actions: [{ key: PONY_ENTER, label: "quotas", command: "tokemon" }],
+    }]);
+    for (const action of entries[0]!.actions) assert.ok(commands.has(action.command.split(" ")[0]!), `${action.command} is a registered command`);
+
+    let widgetDrawn = (): void => {};
+    const drawn = new Promise<void>((resolve) => { widgetDrawn = resolve; });
+    const tuiCtx = {
+      mode: "tui",
+      model: { provider: "zai" },
+      modelRegistry: { getProviderAuth: async () => ({ auth: { apiKey: "k" } }), getAvailable: () => [] },
+      ui: { setWidget: () => { widgetDrawn(); } },
+    };
+    assert.deepEqual(entries[0]!.summary(tuiCtx).state, { text: "no report yet", state: "settled" });
+    assert.equal(requests, 0, "the overview does not start the first query");
+    await handlers.get("turn_end")!({}, tuiCtx);
+    await drawn;
+    assert.deepEqual(entries[0]!.summary(tuiCtx), {
+      state: { text: "zai 31%", state: "ok" },
+      facts: [[
+        { label: "zai", value: [{ text: "tokens (5h) 31%", state: "ok" }, { text: "resets in 1h 30m" }] },
+        { label: "Updated", value: [{ text: "just now" }] },
+      ]],
+    });
+    // The overview reads the same report as it ages; it queries nothing itself.
+    t.mock.timers.setTime(Date.parse("2026-10-01T13:42:00Z"));
+    assert.deepEqual(entries[0]!.summary(tuiCtx).facts[0]!.map((fact) => fact.value.map((segment) => segment.text)), [["tokens (5h) 31%", "resets in 1h 18m"], ["12m ago"]]);
+    assert.equal(requests, 1, "reading the overview queries no provider");
+  } finally {
+    globalThis.fetch = savedFetch;
+    t.mock.timers.reset();
     for (const [name, value] of saved) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;

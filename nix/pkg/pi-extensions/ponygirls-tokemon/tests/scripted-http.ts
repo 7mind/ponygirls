@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { PonyEmittingBus, PonyListeningBus } from "@ponygirls/pi-ui";
 import { TransportError, type Http, type HttpMethod, type HttpResponse } from "../src/http.ts";
 import type { Credential } from "../src/quota.ts";
 
@@ -62,3 +63,12 @@ export function renderBorderWidget(content: unknown): string {
 }
 
 export const untag = (s: string): string => s.replace(/<\/?[a-z]+>/g, "");
+
+/** Pi's event bus between extensions, for a hand-made `pi`: every listener of a channel hears what is emitted on it. */
+export function eventBus(): PonyListeningBus & PonyEmittingBus {
+  const listeners = new Map<string, Array<(data: unknown) => void>>();
+  return {
+    on: (channel, handler) => { listeners.set(channel, [...(listeners.get(channel) ?? []), handler]); return () => {}; },
+    emit: (channel, data) => { for (const handler of listeners.get(channel) ?? []) handler(data); },
+  };
+}

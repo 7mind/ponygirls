@@ -22,7 +22,7 @@
 import { homedir } from "node:os";
 import { defineTool, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getTerminalColorMode, parseColor, styleText } from "@earendil-works/pi-tui";
-import { CustomViewToggle } from "@ponygirls/pi-ui";
+import { CustomViewToggle, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
 import { Type } from "typebox";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { latestModelGenerations } from "../model-generations.ts";
@@ -33,7 +33,7 @@ import { secretOf } from "./src/pi-auth.ts";
 import { PacedHttp, stateDbPath } from "./src/pacing.ts";
 import { toolReport, type ModelReport } from "./src/report.ts";
 import { QuotaService, type ProviderAuth, type QuotaReport } from "./src/service.ts";
-import { quotaLine, type QuotaLine } from "./src/status.ts";
+import { quotaLine, quotaOverview, type QuotaLine } from "./src/status.ts";
 import { buildTable, PLAIN_TABLE_STYLE, type TableStyle } from "./src/table.ts";
 import { TokemonView } from "./src/view.ts";
 
@@ -45,6 +45,8 @@ const STATUS_KEY = "tokemon";
 const PANE_REFRESH_MS = 300_000;
 const HTTP_TIMEOUT_MS = 15_000;
 const STATUS_REDRAW_MS = 30_000;
+/** The entry's glyph in the /pony overview; the quota line on the border has none. */
+const OVERVIEW_GLYPH = "🔋";
 
 /** Resolution failures (e.g. a failed OAuth refresh) propagate into the provider's row. */
 function authOf(ctx: ExtensionContext): ProviderAuth {
@@ -287,5 +289,12 @@ export default function (pi: ExtensionAPI): void {
       }
       await showView(ctx, view, false);
     },
+  });
+
+  // The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "quotas", title: "Quotas", glyph: OVERVIEW_GLYPH, order: PONY_ORDER.quotas,
+    actions: [{ key: PONY_ENTER, label: "quotas", command: "tokemon" }],
+    summary: () => quotaOverview(statusReport, new Date()),
   });
 }

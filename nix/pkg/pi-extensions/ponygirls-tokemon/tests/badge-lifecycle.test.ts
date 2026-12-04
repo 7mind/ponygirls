@@ -7,7 +7,7 @@ import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-wo
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import extension from "../index.ts";
 import { ENV_PROVIDER_KEYS } from "../src/discovery.ts";
-import { renderBorderWidget, untag, TAG_THEME } from "./scripted-http.ts";
+import { eventBus, renderBorderWidget, untag, TAG_THEME } from "./scripted-http.ts";
 
 test("badge initializes, ages while idle without polling, and stops on shutdown", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "tokemon-badge-"));
@@ -28,7 +28,7 @@ test("badge initializes, ages while idle without polling, and stops on shutdown"
       return Response.json(url.endsWith("/usage") ? { five_hour: { utilization: 42 } } : { account: { email: "test@example.test" } });
     };
     const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
-    extension({ registerTool: () => {}, registerCommand: () => {}, on: (event: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(event, handler) } as unknown as ExtensionAPI);
+    extension({ registerTool: () => {}, registerCommand: () => {}, on: (event: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(event, handler), events: eventBus() } as unknown as ExtensionAPI);
     const views: Array<{ component: Component & { dispose?(): void }; closed: boolean }> = [];
     type PanelFactory = (tui: { terminal: { rows: number }; requestRender(): void },
       theme: typeof TAG_THEME & { bg(color: string, text: string): string }, keys: object,
