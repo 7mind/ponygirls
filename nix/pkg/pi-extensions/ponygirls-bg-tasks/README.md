@@ -164,6 +164,9 @@ remove them.
   that a successful assistant response descends from (in the entry tree); an
   errored or aborted response does not count.
   One batch (≤ 10 events) is in flight at a time.
+  The session file is read in pieces of 8 MiB, line by line, from where the
+  previous check ended; its first check in a session covers the whole file
+  (about 3 s for 840 MB) and happens only once there is an event to look up.
 - Delivery is **at least once** across crash windows, deduplicated by event ID
   where a receipt is observable; not transactional exactly-once.
 - `notify: false` sends no notice and requests no inference; re-enabling an
