@@ -1781,19 +1781,25 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       * the head moves, so that the server refuses every attempt of the unit that it judges afterwards, whatever its
       * clock says, and drops, under the token, those it judged before.
       *
-      * Why nothing of the unit lands after it was reported absent. The server refuses every attempt and every void
-      * header of the unit that it judges after the head has moved past the unit's `prev`. What can still be
-      * published is an attempt, or a void header of an earlier round, that the server judged before the head moved
-      * and has not published yet: each is dropped under the token of the unit's slot, for as long as the server
-      * retains it, which the relation of [[ControlTable.covers]] is for; and where the head moved over the unit's
-      * empty slot, that token was used up without a block. What this rests on, by name: ''the relation'', for the
-      * server's delay between judging a block and publishing it; ''an acknowledged duplicate shows the block'' (an
-      * `INSERT` answered under a token implies that the block holding the token is visible: 5.2, I6; read in the
-      * server's source and not proven, the design's section 10), so that another writer's empty read-back means
-      * that no block holds the token; ''every sender into `control` keeps 5.2''. On a collected store a slot
-      * behind the head is also empty where a pass removed its header, the unit's own perhaps: such a slot is below
-      * a recorded floor, and the unit is then not reported absent to a caller that still waits. How long a token
-      * lasts is told once, in the README's "Collection" ("The life of a slot's token").
+      * Why nothing of the unit lands after the close reported it absent. Where the head has moved past the unit's
+      * `prev` (another header in the slot or beyond it, or the unit's own void header), the server refuses every
+      * attempt and every void header of the unit that it judges afterwards. What can still be published there is an
+      * attempt, or a void header of an earlier round, that the server judged before the head moved and has not
+      * published yet: each is dropped under the token of the unit's slot, for as long as the server retains it,
+      * which the relation of [[ControlTable.covers]] is for; and where the head moved over the unit's empty slot,
+      * that token was used up without a block. Where the head has not moved, the close reports the unit absent in
+      * one place: its void header was acknowledged, and the slot read empty beside no recorded floor above it. The
+      * slot's token is then used up without a block: an attempt that the server judged before meets it, and one
+      * that it judges later is refused as the repeat was, by `not_stale` or `lease`, or, were the clock set back,
+      * meets the same token, which the server retains until later entries have passed it, the first block among
+      * which moves the head. What this rests on, by name: ''the relation'', for the server's delay between judging
+      * a block and publishing it; ''an acknowledged duplicate shows the block'' (an `INSERT` answered under a token
+      * implies that the block holding the token is visible: 5.2, I6; read in the server's source and not proven,
+      * the design's section 10), so that another writer's empty read-back means that no block holds the token;
+      * ''every sender into `control` keeps 5.2''. On a collected store a slot behind the head is also empty where a
+      * pass removed its header, the unit's own perhaps: such a slot is below a recorded floor, and the unit is then
+      * not reported absent to a caller that still waits. How long a token lasts is told once, in the README's
+      * "Collection" ("The life of a slot's token").
       *
       * A head below the one the unit read contradicts the log, whose end is never removed: the engine's fault. */
     private def close(constraint: String): Unit = {

@@ -1702,7 +1702,7 @@ is taken. Header rows alone are judged: a block's other rows repeat their header
 **Why this form** (26.10.4.207; `.local/storage-ports/evidence/engine-head-check/probes/`, `p01` and `p05`). A
 scalar subquery over the table itself is refused where the table is created (code 60); a subquery of `IN` is
 admitted. The newest header by the key alone answers no row on a log without one, and refused the first block of
-a store: the aggregate over that row is 0 there. `max(seq)` over all headers decides the same and reads every
+a store; the aggregate over it answers 0 there. `max(seq)` over all headers decides the same and reads every
 header. The other form that the options paper found, a `Join` table that a materialized view keeps at the head,
 read by `joinGet`, is a second account of the head beside `control`, written after the block's part: after a
 view's write that failed, and after a start of the server, it was behind the head, the block that followed the
@@ -1738,16 +1738,17 @@ span):
 | 10^6 | 13.0 (19.9, 32.3) | 16.7 (24.0, 49.7) | 2 / 8 439 |
 | 10^6, the headers below a floor deleted as a pass deletes them | 13.7 (20.0, 27.5) | 17.1 (24.3, 39.6) | 2 / 8 886 |
 
-So 3.3 to 4.6 ms a commit at the median, whatever the number of headers: the check reads the granule that holds
-the newest header in each part, as the opening read does. A refusal by the check was answered in 5.0 to 5.7 ms
-at the median. In the same run `max(seq)` over all headers cost 3.4, 5.6 and 16.6 ms at 10^3, 10^5 and 10^6
+So 3.3 to 4.6 ms a commit at the median at each of these sizes (a second run, 07:48 to 07:50 UTC of that day:
+3.6 to 4.0 ms). A refusal by the check was answered in 5.0 to 5.7 ms at the median. In the same run `max(seq)` over all headers cost 3.4, 5.6 and 16.6 ms at 10^3, 10^5 and 10^6
 headers (1 007 837 rows read), and the `Join` table 1.8 to 2.2 ms. The read is what is built: it has one account
 of the head.
 
 **The settings.** The settings of the `INSERT`'s request reach the check's read, so what travels with every
 statement travels with it: the eleven overflow modes at `throw`, under which a limit on a read ends the
 statement and does not cut the read short, and the two settings of an aggregate over nothing, by which the head
-of a log without a header is 0. The commit was scanned as the engine sends it, by the method of the scans below
+of a log without a header is 0 (with either set in a session and not in the request, the first block of a store
+was refused by the check; `ProfileSuite` commits the first units of a store through sessions that set each
+setting of every statement otherwise). The commit was scanned as the engine sends it, by the method of the scans below
 (`.local/storage-ports/evidence/engine-head-check/scan/`): the block of a unit and a void header, each with a
 `prev` that is the head and with one that is not, on a log without a header and on one with headers, under each
 of the 1 725 settings that the statement does not send, at 3 269 values, 23 240 blocks. Under no setting was a
@@ -1777,20 +1778,22 @@ each row against scripted answers, `FaultSuite` through a proxy before the serve
 
 *An empty slot that the head has passed*, met after a refusal by the check: no header is in the unit's slot and
 no recorded floor is above it. The token of the slot was used up without a block, and another writer, which was
-acknowledged under it and read the slot empty, committed in the next slot with the same `prev`. Nothing of the
+acknowledged under it and read the slot empty, committed beyond it with the same `prev`. Nothing of the
 unit is in the log. What can still be published is an attempt that the server judged before that writer's block
 was published and has not published yet: it travels under the slot's token, and is dropped for as long as the
-server retains that token, which it need only for its own delay between judging a block and publishing it
-("The relation"). Every attempt that it judges later is refused by the check.
+server retains that token. That is needed only for the server's own delay between judging a block and
+publishing it ("The relation"): every attempt that it judges later is refused by the check.
 
 **What the check closes, and what it leaves.** It is a check where a block is judged, and no fence where it is
 published: the token of the block's slot is all that the server asks then.
 
 - *Closed: a block that the server judges after the head has moved.* It is refused, whatever the server's clock
-  says and whether or not the server still holds the token of the block's slot: a block and a void header on
-  their way while other writers pass their slot, a block that names a `prev` the head has passed with a stamp
-  taken now and the token of its slot gone from the window, and a block for a collected slot whose token came
-  free with its emptied part (`FaultSuite`, `CollectionSuite`, `HeadCheckSuite`; each landed before).
+  says and whether or not the server still holds the token of the block's slot. The suites hold a void header
+  on its way while another writer passes its slot and exhausts the window of its token, a block that names a
+  `prev` the head has passed, with a stamp taken now and the token of its slot gone from the window, and a block
+  for a collected slot whose token came free with its emptied part (`FaultSuite`, `HeadCheckSuite`: each landed
+  before the server checked the head); and a block that names a stage whose rows a pass took, judged while the
+  table is without its bounds against the clock and the token of its slot is forgotten (`CollectionSuite`).
 - *Open: a block that the server judged while its `prev` was the head and publishes after the head has moved.*
   It is dropped under its slot's token while the server retains that, and published where the server has
   forgotten it ("The relation"; "Collection", "What remains believed"). What closes it for a slot that a pass
@@ -1886,17 +1889,26 @@ this section adds to it is the distinction it began with: the close's read of th
 head at that read, and no fence at the moment a void header is sent or published. With the stamp read by itself, as
 the design's 5.2 has it, a void header sent long after its slot was collected would have landed there.
 
-**Why no attempt of the unit lands after it was reported absent.** The server refuses every attempt and every
-void header of the unit that it judges after the head has moved past the unit's `prev`. What can still be
-published is an attempt, or a void header of an earlier round, that the server judged before the head moved and
-has not published yet: each is dropped under the token of the unit's slot for as long as the server retains
-it, and where the head moved over the unit's empty slot that token was used up without a block. On a collected
+**Why no attempt of the unit lands after it was reported absent.** Where the head has moved past the unit's
+`prev`, by another unit's header in its slot or beyond it or by its own void header, the server refuses every
+attempt and every void header of the unit that it judges afterwards. What can still be published there is an
+attempt, or a void header of an earlier round, that the server judged before the head moved and has not
+published yet: each is dropped under the token of the unit's slot for as long as the server retains it, and
+where the head moved over the unit's empty slot that token was used up without a block. Where the head has not
+moved, a unit with an attempt in doubt is reported absent in two places. In the restart exit, where the server no longer knows the
+unit's session id and refuses every attempt of it by `registered`. And in the close, where the void header was
+acknowledged and the slot read empty beside no recorded floor above it: the slot's token is used up without a
+block; an attempt that the server judged before meets that token, and one that it judges later is refused as the
+repeat was, by `not_stale` or `lease`, or, were the clock set back, meets the same token, which the server
+retains until later entries have passed it, the first block among which moves the head. On a collected
 store a slot behind the head is also empty where a pass removed its header, the unit's own perhaps: such a slot
 is below a recorded floor, and the unit is then not reported absent to a caller that still waits ("Collection",
 where a token's life is told). What this rests on, by name:
 
 - **The relation**, for the server's delay between judging a block and publishing it. The engine enforces its
   two sides of the relation and no more.
+- **One incarnation.** A block is evaluated by the incarnation of the server that knows its session id, or is
+  refused `registered` (5.2).
 - **An acknowledged duplicate shows the block.** An `INSERT` answered under a token implies that the block holding
   the token is visible (5.2, I6: read in the server's source and not proven, the design's section 10), so another
   writer's empty read-back means that no block holds the token.
