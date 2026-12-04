@@ -15,15 +15,16 @@ import scala.collection.mutable
   * ArchiveProjectionTest, ArchiveHeadCandidateTest and the suites of the migrations). Since the credentials have their
   * port (slice C3a), through a process's `Auth` (ContractStore.auth): the sessions a start deletes and those it
   * keeps; the configured tokens it adds, rotates with their creation time kept and removes, the issued ones it leaves,
-  * and what its installation refuses of them; a disabled owner's tokens, kept, refused and working again; the
-  * imperative accounts, suspended with their sessions deleted while the master switch is off and enabled again
-  * while it is on, with the diagnostic that counts the active ones. Not here, PostgreSQL's alone: a session past its
-  * end, which a start deletes (no port writes a session's end, so only rows written by SQL have one:
-  * PersistentBrowserSessionTest); a configured token whose row is marked revoked, which a start makes active again
-  * (no operation of the shared account library marks such a row revoked, so the state exists only as rows that an
-  * earlier release left, which the in-memory store cannot hold and no case plants there: StaticTokenTest); the
-  * diagnostic that counts the accounts whose second factor another key sealed (the library reads no account's key
-  * for a caller, and the in-memory store refuses the call: AccountHttpTest).
+  * and what its installation refuses of them; a disabled owner's tokens, kept, refused and working again, and those
+  * of an owner that is no longer declared, the configured one removed and made again with its declaration and the
+  * issued ones kept; the imperative accounts, suspended with their sessions deleted while the master switch is off
+  * and enabled again while it is on, with the diagnostic that counts the active ones. Not here, PostgreSQL's alone:
+  * a session past its end, which a start deletes (no port writes a session's end, so only rows written by SQL have
+  * one: PersistentBrowserSessionTest); a configured token whose row is marked revoked, which a start makes active
+  * again (no operation of the shared account library marks such a row revoked, so the state exists only as rows
+  * that an earlier release left, which the in-memory store cannot hold and no case plants there: StaticTokenTest);
+  * the diagnostic that counts the accounts whose second factor another key sealed (the library reads no account's
+  * key for a caller, and the in-memory store refuses the call: AccountHttpTest).
   * A third store, on ClickHouse, runs the cases whose parts it has (StorePart); what only that store has of a start is
   * chronicle.storage.clickhouse.ClickHouseStartTest. */
 abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.FunSuite {
@@ -454,7 +455,9 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(auth.tokens(owner).tokens.count(!_.info.revoked),TokenPolicy.maximumPerOwner)
     assertEquals(auth.tokens(owner).tokens.head.info.id,one.id)
   }}
-  on(StorePart.Accounts)("a disabled owner's tokens, issued and configured, are kept: refused while a start has the owner disabled or no longer declared, and working again as they were after a start that declares the owner enabled; a changed password hash keeps them") { store { s =>
+  // Two states of an owner, and what a start does to its tokens in each. Which rows the store keeps is read by the
+  // library's reads in a unit of the store, whatever the owner's state (a token list is its owner's own, signed in).
+  on(StorePart.Accounts)("a disabled owner's tokens, issued and configured, are kept: while a start has the owner declared disabled both are refused, by the process of that declaration and by one that still declares the owner enabled, and both rows are as they were; after a start that declares the owner enabled again both work as they were; a changed password hash keeps them") { store { s =>
     val (token,tokenSecret)=configured("b",List(Scope.Ingest))
     val declared=s.config.copy(staticTokens=List(token))
     started(s,declared)
@@ -465,30 +468,68 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
       try { val identity=of.bearer(secret); Right((identity.user.id,identity.token.map(_.id),identity.user.scopes)) } catch { case refused: DomainError => Left(Some(refused)) }
     }
     def listed: List[ListedToken] = auth.tokens(session(auth)).tokens
+    /** The owner's tokens as the store keeps them: every row, with its creation time and whether it is revoked. */
+    def rows = s.accounts.read(_.accounts.tokens("b")).toSet
+    val working=List(Right(("b",Some(issued.token.id),List(Scope.Read,Scope.Raw))),Right(("b",Some(token.id),List(Scope.Ingest))))
+    val refused=List(Left(bearerRefused),Left(bearerRefused))
+    assertEquals(bearers(auth),working)
+    val (before,kept)=(listed,rows)
+    assertEquals(before.map(token => (token.info.id,token.source,token.info.revoked)),List((token.id,TokenSource.StaticConfig,false),(issued.token.id,TokenSource.Issued,false)))
+    assertEquals(kept.map(row => (row.id,row.revoked)),Set((token.id.toString,false),(issued.token.id.toString,false)))
+    def change(of: UserConfig => UserConfig): Config = declared.copy(users=declared.users.map(user => if(user.id=="b") of(user) else user))
+    // Declared disabled: both are refused, by the process of that declaration and by one that still declares the
+    // owner enabled, and both rows are the rows that were there: none removed, revoked or made again (a row made
+    // again would have a later creation time: the store's time moves on first).
+    val disabled=change(_.copy(enabled=false))
+    s.advance(scala.concurrent.duration.DurationInt(1).minute)
+    started(s,disabled)
+    assertEquals(List(s.auth(disabled),auth).map(bearers),List(refused,refused))
+    assertEquals(rows,kept,"the rows while the owner is disabled")
+    // Declared enabled again: both are as they were, in the owner's list too.
+    started(s,declared)
+    assertEquals(bearers(auth),working); assertEquals(listed,before); assertEquals(rows,kept)
+    // Another password hash for the owner: its sessions end, its tokens stay.
+    val recredentialed=change(_.copy(passwordHashFile=anotherPassword()))
+    started(s,recredentialed)
+    assertEquals(bearers(s.auth(recredentialed)),working); assertEquals(rows,kept)
+  }}
+  on(StorePart.Accounts)("an owner that a start no longer declares: its configured token is removed with its declaration and its issued token is kept, refused; after a start that declares the owner and the token again the issued token works as it was, and the configured token is a row made again, under its id and with a later creation time") { store { s =>
+    val (token,tokenSecret)=configured("b",List(Scope.Ingest))
+    val declared=s.config.copy(staticTokens=List(token))
+    started(s,declared)
+    val auth=s.auth(declared)
+    def session(of: Auth): Identity = of.browser(signIn(of,"b"))
+    val issued=s.mint(auth,session(auth),"issued",List(Scope.Read,Scope.Raw))
+    def bearers(of: Auth): List[Either[Option[DomainError],(String,Option[UUID],List[Scope])]] = List(issued.secret.get,tokenSecret).map { secret =>
+      try { val identity=of.bearer(secret); Right((identity.user.id,identity.token.map(_.id),identity.user.scopes)) } catch { case refused: DomainError => Left(Some(refused)) }
+    }
+    def listed: List[ListedToken] = auth.tokens(session(auth)).tokens
+    def rows = s.accounts.read(_.accounts.tokens("b")).toSet
+    def row(id: UUID) = rows.find(_.id==id.toString).getOrElse(fail(s"the store keeps no token $id of the owner"))
     val working=List(Right(("b",Some(issued.token.id),List(Scope.Read,Scope.Raw))),Right(("b",Some(token.id),List(Scope.Ingest))))
     val refused=List(Left(bearerRefused),Left(bearerRefused))
     assertEquals(bearers(auth),working)
     val before=listed
-    assertEquals(before.map(token => (token.info.id,token.source,token.info.revoked)),List((token.id,TokenSource.StaticConfig,false),(issued.token.id,TokenSource.Issued,false)))
-    def change(of: UserConfig => UserConfig): Config = declared.copy(users=declared.users.map(user => if(user.id=="b") of(user) else user))
-    // Declared disabled: both are refused, by the process of that declaration and by one that still declares the
-    // owner enabled. Declared enabled again: both are as they were, in the list too.
-    val disabled=change(_.copy(enabled=false))
-    started(s,disabled)
-    assertEquals(List(s.auth(disabled),auth).map(bearers),List(refused,refused))
-    started(s,declared)
-    assertEquals(bearers(auth),working); assertEquals(listed,before)
-    // No longer declared (a configured token cannot name such an owner, so that declaration has none and the start
-    // removes the configured row): the issued token is refused, and is as it was once the owner is declared again.
+    val (configuredRow,issuedRow)=(row(token.id),row(issued.token.id))
+    assertEquals(rows,Set(configuredRow,issuedRow))
+    // No longer declared. No token can be configured for an owner that is not declared, so the declaration without
+    // the owner has none of its tokens, and the start's reconciliation removes the configured row with it. Nothing
+    // removes or revokes an issued token for its owner's state: its row is the row that was there, and it is refused.
     val removed=s.config.copy(users=s.config.users.filterNot(_.id=="b"))
+    s.advance(scala.concurrent.duration.DurationInt(1).minute)
     started(s,removed)
     assertEquals(List(s.auth(removed),auth).map(bearers),List(refused,refused))
+    assertEquals(rows,Set(issuedRow),"the rows while the owner is not declared")
+    // Declared again, with its token: the issued token works as it was. The configured token works too, by a row
+    // that this start made: the same id, name and scopes, and a later creation time.
     started(s,declared)
-    assertEquals(bearers(auth),working); assertEquals(listed.filter(_.source==TokenSource.Issued),before.filter(_.source==TokenSource.Issued))
-    // Another password hash for the owner: its sessions end, its tokens stay.
-    val recredentialed=change(_.copy(passwordHashFile=anotherPassword()))
-    started(s,recredentialed)
-    assertEquals(bearers(s.auth(recredentialed)),working)
+    assertEquals(bearers(auth),working)
+    assertEquals(rows-row(token.id),Set(issuedRow))
+    val again=row(token.id)
+    assertEquals(again.copy(createdAt=configuredRow.createdAt),configuredRow)
+    assert(java.time.Instant.parse(again.createdAt.get).isAfter(java.time.Instant.parse(configuredRow.createdAt.get)),s"the configured token was made again: ${configuredRow.createdAt}, then ${again.createdAt}")
+    assertEquals(listed.filter(_.source==TokenSource.Issued),before.filter(_.source==TokenSource.Issued))
+    assertEquals(listed.map(token => (token.info.id,token.source,token.info.revoked)),List((token.id,TokenSource.StaticConfig,false),(issued.token.id,TokenSource.Issued,false)))
   }}
 }
 final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter)
