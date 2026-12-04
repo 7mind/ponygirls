@@ -45,7 +45,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
     ClickHouseBlabberStorage.index(Projection, Option.when(embedded)(ScriptedEmbedding.space), policy)
   /** A storage over `engine`, laid out: a process's, with a memory of its own of where retention's parts stopped. */
   private def built(engine: ClickHouseEngine, shape: StoreShape = ClickHouseAdapter.Shape, index: ClickHouseRetrieval = index(IndexingPolicy.defaults, embedded = false)): IO[ClickHouseBlabberStorage] = {
-    val storage = new ClickHouseBlabberStorage(engine, index, NoAccounts, Clock.systemUTC(), shape)
+    val storage = new ClickHouseBlabberStorage(engine, index, NoAccounts, Clock.systemUTC(), shape, ClickHouseAdapter.Admissions, StepHook.None)
     storage.migrate.as(storage)
   }
   private def recorded: Resource[IO, (ClickHouseEngine, RecordingWire)] = ClickHouseAdapter.database.flatMap(ClickHouseAdapter.recorded(_))

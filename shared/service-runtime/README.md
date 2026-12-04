@@ -85,6 +85,22 @@ resets isolation, read-only, auto-commit and network timeout on return. A pooled
 least 3 min); failed logins are retried in the background with a back-off up to 5 s. The pool logs through SLF4J without
 a provider: nothing (a provider added later must silence `com.zaxxer.hikari`).
 
+**Isolation level.** The pool is told its isolation level, `TRANSACTION_READ_COMMITTED` (PostgreSQL's default), so that
+it does not depend on reading it. HikariCP 7.1.0 looks at each new connection in its set-up, under the validation bound
+V, until one look has completed: an empty statement, whose result it ignores, then `SHOW TRANSACTION ISOLATION LEVEL`. A
+read of the level that fails with a connection error (SQLSTATE class 08, or none) completes the look too, without a
+level; any other failure of the read fails that connection's set-up, and the next connection is looked at. Untold, a
+pool whose look completed without a level (the read cut by V) set up no connection again: every borrower failed
+`connection-unavailable` as long as the pool lived (Haystack's `serve` and `migrate`, run that way, ended at their
+start). Told, such a pool drops that connection and sets up the next ones, sending each `SET SESSION CHARACTERISTICS AS
+TRANSACTION ISOLATION LEVEL READ COMMITTED` once, in its set-up; the borrower that was waiting is served when one of
+them is ready within its unchanged budget A, and fails `connection-unavailable` otherwise. A pool that reads READ
+COMMITTED sends what it sent before. Where `default_transaction_isolation` is another level (in the cluster's
+configuration or as the role's setting) every connection is sent that statement in its set-up, and the level the pool
+returns a connection to is READ COMMITTED, not the level read (it sends a SET on return only after a callback set a
+level other than that one). Transactions run at that other default as before, because the reset's `DISCARD ALL` undoes
+these statements at each borrow.
+
 **Tightened timeouts.** `ServerTimeout.tightenSession(timeouts*)` and `ServerTimeout.tightenTransaction(timeouts*)` are
 the one SQL statement that bounds PostgreSQL's `statement_timeout`, `lock_timeout` and
 `idle_in_transaction_session_timeout` (`ServerTimeout.Statement`, `Lock`, `IdleInTransaction`) without loosening them:

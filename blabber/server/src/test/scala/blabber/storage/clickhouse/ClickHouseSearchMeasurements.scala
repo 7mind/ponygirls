@@ -69,7 +69,7 @@ object ClickHouseSearchMeasurements {
   private def engineOf(database: TestDatabase, units: UnitLimits = Engines.Units): Resource[IO, (ClickHouseEngine, CountingWire)] =
     Resource.eval(IO(new CountingWire(database.wire()))).flatMap(wire => Engines.over(database, units, wire).map(_ -> wire))
   private def storageOf(engine: ClickHouseEngine, shape: StoreShape, index: ClickHouseRetrieval): IO[ClickHouseBlabberStorage] = {
-    val storage = new ClickHouseBlabberStorage(engine, index, NoAccounts, Clock.systemUTC(), shape)
+    val storage = new ClickHouseBlabberStorage(engine, index, NoAccounts, Clock.systemUTC(), shape, ClickHouseAdapter.Admissions, StepHook.None)
     storage.migrate.as(storage)
   }
   private def lexical: ClickHouseRetrieval = ClickHouseBlabberStorage.index(Projection, None, IndexingPolicy.defaults)
