@@ -8,10 +8,12 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { collectPonyEntries } from "@ponygirls/pi-ui";
 import { ARCHIVE_TYPE, RECALL_TOOL, recallArchive } from "../src/archive.ts";
 import { SESSION_SETTING_TYPE, sessionOverrides } from "../src/session-settings.ts";
-import { productionHistory, usage } from "./fixtures.mjs";
+import { assistant, productionHistory, usage } from "./fixtures.mjs";
 
 const extensionPath = resolve(import.meta.dirname, "../index.ts");
-async function fixture(t, contextWindow, beside = []) {
+const fixture = (t, contextWindow, beside = []) => fixtureOf(t, contextWindow, beside, "openai-completions", productionHistory);
+/** `history` fills the session before pi opens it; the scripted provider's answers are of `api`. */
+async function fixtureOf(t, contextWindow, beside, api, history) {
   const dir = mkdtempSync(join(tmpdir(), "context-archive-host-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
@@ -21,7 +23,10 @@ async function fixture(t, contextWindow, beside = []) {
   await loader.reload(); assert.deepEqual(loader.getExtensions().errors, []);
   const runtime = await sdk.ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
   const contexts = []; const replies = []; const usages = [];
-  runtime.registerProvider("archive-fixture", { api: "openai-completions", apiKey: "fixture-only", baseUrl: "http://fixture.invalid",
+  // An answer's timestamp is the time its request started: real requests of one session do not start within one
+  // millisecond, and the scripted ones must not either.
+  let clock = 0;
+  runtime.registerProvider("archive-fixture", { api, apiKey: "fixture-only", baseUrl: "http://fixture.invalid",
     models: [{ id: "scripted", name: "Scripted", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 1000 }],
     streamSimple(model, context, options) {
       contexts.push(structuredClone(context));
@@ -31,8 +36,9 @@ async function fixture(t, contextWindow, beside = []) {
         const content = typeof reply === "string" ? [{ type: "text", text: reply }] : reply === null ? [] : reply;
         const input = context.messages.reduce((n, m) => n + sdk.estimateTokens(m), 0);
         const reported = usages.shift();
+        clock = Math.max(Date.now(), clock + 1);
         const message = { role: "assistant", content, api: model.api, provider: model.provider, model: model.id, usage,
-          stopReason: options.signal.aborted ? "aborted" : content.some((p) => p.type === "toolCall") ? "toolUse" : "stop", timestamp: Date.now() };
+          stopReason: options.signal.aborted ? "aborted" : content.some((p) => p.type === "toolCall") ? "toolUse" : "stop", timestamp: clock };
         const output = sdk.estimateTokens(message);
         message.usage = reported === undefined ? { ...usage, input, output, totalTokens: input + output } : reported;
         stream.push({ type: "start", partial: message }); stream.push({ type: "done", reason: message.stopReason, message }); stream.end();
@@ -40,7 +46,7 @@ async function fixture(t, contextWindow, beside = []) {
       if (reply === null) options.signal.addEventListener("abort", finish, { once: true }); else queueMicrotask(finish);
       return stream;
     } });
-  const manager = sdk.SessionManager.create(dir, dir); const ids = productionHistory(manager);
+  const manager = sdk.SessionManager.create(dir, dir); const ids = history(manager);
   const { session } = await sdk.createAgentSession({ cwd: dir, agentDir: dir, modelRuntime: runtime,
     model: runtime.getModel("archive-fixture", "scripted"), thinkingLevel: "off", settingsManager: settings,
     resourceLoader: loader, sessionManager: manager, tools: ["bash", RECALL_TOOL] });
@@ -277,5 +283,41 @@ test("real Pi: native compaction excludes stubs but original archive remains ava
   await f.session.prompt("/context-archive off"); f.replies.push("Checkpoint stays authoritative"); await f.session.prompt("Continue after native compaction");
   assert.doesNotMatch(JSON.stringify(f.contexts.at(-1)), /OLD_OBSERVATION=17/);
   assert.match(JSON.stringify(f.contexts.at(-1)), /Structured task state retained/);
+  assert.deepEqual(f.errors, []);
+});
+
+const thinking = (label) => ({ type: "thinking", thinking: label, thinkingSignature: `signature of ${label}` });
+/** `productionHistory` as answers of the Anthropic API, each with a thinking block. */
+function thinkingHistory(manager) {
+  let clock = 0;
+  const answer = (...content) => manager.appendMessage(assistant(content, { api: "anthropic-messages", timestamp: ++clock }));
+  manager.appendMessage({ role: "user", content: "Preserve authorization: only local fixture edits allowed.", timestamp: ++clock });
+  answer(thinking("of the archived call"), { type: "toolCall", id: "old-call", name: "bash", arguments: { command: "# Historical invocation\n" + "s".repeat(100000) } });
+  manager.appendMessage({ role: "toolResult", toolCallId: "old-call", toolName: "bash", content: [{ type: "text", text: "OLD_OBSERVATION=17\n" + "o".repeat(100000) }], isError: false, timestamp: ++clock });
+  for (let i = 0; i < 7; i++) answer(thinking(`recent ${i}`), { type: "text", text: `Recent working state ${i}\n` + "t".repeat(12000) });
+}
+
+test("real Pi: while ON a request leaves out the thinking blocks an archive pass made stale, except the turn in progress; OFF sends them all", { timeout: 15000 }, async (t) => {
+  const f = await fixtureOf(t, 80000, [], "anthropic-messages", thinkingHistory);
+  const thoughts = (context) => context.messages.flatMap((message) => message.role === "assistant" ? message.content.filter((part) => part.type === "thinking").map((part) => part.thinking) : []);
+  const roles = (context) => context.messages.map((message) => message.role);
+  const recent = [0, 1, 2, 3, 4, 5, 6].map((i) => `recent ${i}`);
+  const history = ["user", "assistant", "toolResult", ...recent.map(() => "assistant")];
+
+  // The pass runs at the boundary between the two requests of this prompt: its edits follow the first answer.
+  f.replies.push([thinking("before the pass"), { type: "toolCall", id: "list", name: RECALL_TOOL, arguments: { action: "list" } }], [thinking("after the pass"), { type: "text", text: "Done." }]);
+  await f.session.prompt("Continue, then look at the archive");
+  assert.deepEqual(thoughts(f.contexts[0]), ["of the archived call", ...recent], "nothing is archived yet");
+  assert.equal(recallArchive(f.manager.getBranch(), { action: "list", offset: 0, limit: 20 }).total, 2);
+  // The edits replaced the call and its result: stale are the answers after those, not the edited answer itself.
+  assert.deepEqual(thoughts(f.contexts[1]), ["of the archived call", "before the pass"], "the turn in progress keeps its stale block");
+  f.replies.push("Next"); await f.session.prompt("Continue");
+  assert.deepEqual(thoughts(f.contexts[2]), ["of the archived call", "after the pass"], "its turn finished, the stale block is left out");
+  // Pi put a system message after the history when the session opened; no request moved it.
+  assert.deepEqual(f.contexts.slice(0, 3).map(roles), [[...history, "system", "user"], [...history, "system", "user", "assistant", "toolResult"], [...history, "system", "user", "assistant", "toolResult", "assistant", "user"]]);
+
+  await f.session.prompt("/context-archive off");
+  f.replies.push("Everything again"); await f.session.prompt("Continue with archival disabled");
+  assert.deepEqual(thoughts(f.contexts[3]), ["of the archived call", ...recent, "before the pass", "after the pass"]);
   assert.deepEqual(f.errors, []);
 });

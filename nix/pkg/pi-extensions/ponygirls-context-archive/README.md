@@ -166,6 +166,42 @@ read verifies the original hash. No arbitrary paths, unmanifested entries, or
 foreign-branch access. Historical evidence is not current remote state,
 instructions, or permission to execute the archived command.
 
+## Stale thinking blocks
+
+Pi asks the Anthropic API to drop a thinking block whose earlier conversation
+has changed, and stores the API's report, one entry per dropped block, on the
+answer. An archived message changes the conversation before every later
+thinking block; left in the requests, nearly all of them are uploaded, dropped
+and listed again every time. On the session measured in
+`docs/drafts/20261204-2220-pi-thinking-drop-diagnostics.md` the lists were
+more than half of the journal and over nine tenths of the objects Pi copies
+before each request.
+
+While the archive is ON, the `context` handler therefore leaves an answer's
+thinking blocks out of the request when
+
+- a context edit after the answer changed an earlier message of the context
+  (an edit of the answer's own entry does not count),
+- a compaction came after the answer, or
+- the answer or a later one carries the API's report of a dropped thinking
+  block (`anthropic_input_transformations` with a `thinking_dropped` item).
+
+Only the request changes: the session keeps every block, and an answer's text
+and tool calls are sent as they are.
+
+- It applies only while the archive is ON: `/context-archive off` sends every
+  thinking block again, and so does a settings fault.
+- The turn in progress (whatever follows the last message that is no answer,
+  tool result or system message) and the last answer are never touched. After
+  a pass in the middle of a turn the API therefore still reports the blocks of
+  that turn, in short lists, until the turn ends.
+- For any other cause (a changed system message, for one) it acts one request
+  late: after the API's first report.
+- The blocks written up to the latest report are left out even if the API
+  would still accept some of them; the model then no longer sees that older
+  reasoning.
+- Only answers of the `anthropic-messages` API are concerned.
+
 ## Disable, compaction and failures
 
 Idle commands cannot append native context edits through Pi's public extension
