@@ -3676,7 +3676,7 @@ all from `503` without `Retry-After` to `503` with `5`; no `503` is left without
 |---|---|---|
 | succeeded | `state-conflict`: the conflict is real, this finish completed another publication's work | `ready` (or `uploading`, where no tree was whole) |
 | failed with a failure of the store (16.1), or the store's admission refused its unit | what was raised; a route answers `503 unavailable` with `Retry-After: 5` | `publishing` when the unit was refused; what the unit made it when the unit committed and its answer was lost |
-| failed otherwise (a file error, a refusal that is neither the store's nor its admission's, a defect) | `state-conflict`, as before | `publishing` |
+| failed otherwise (a file error, a refusal that is neither the store's nor its admission's, a defect) | `state-conflict`, as before | `publishing`; `ready` where the file error came after the recovery's unit had committed (the removal of the stage) |
 
 **The lost answer** (Q378). The first brief said of this `503` that "the artifact stays `publishing`" without
 exception, and the three texts repeated it; a unit of the recovery that committed behind a lost answer has made the
@@ -3734,7 +3734,7 @@ until one of four ends:
 | End | Who closes | Shown by |
 |---|---|---|
 | The body ends: read to its end, failed, cut by `interruptAfter(requestTimeout)`, left by a client that went away | the body's finalizer tells the owner and waits for the close | `HeldContentSuite`; `HttpContract`: every route, a reader that stops and one that is ended, a slow reader; through a server's socket |
-| Nobody began to read the body within the request's time of the open | the owner | `HeldContentSuite` (the backstop first); `HttpContract`, an answer nobody reads, with 5 s through the configuration: closed that long after the open and not before |
+| Nobody began to read the body within the request's time of the open | the owner | `HeldContentSuite` (the backstop first); `HttpContract`, an answer nobody reads, with 5 s through the configuration: seen open a second before that time has passed since the open, and closed in the end |
 | The answer was not made: the request ended while the open was in progress, or what makes the answer failed | the owner is ended at once | `HeldContentSuite`; `HttpContract`, the request's time during the open |
 | The service ends: `Http.end`, which `Main.buildResources` runs first of all it releases | every owner is ended, whatever its body does, and the end waits; a second call beside it waits as long | `HeldContentSuite` (also at the step after an owner told its content, and a second end beside a first: 16.9); `HttpContract`, with the request's time at its 30 s; `RuntimePostgresSuite` through `Main.resources` |
 
@@ -3886,8 +3886,10 @@ can take one the fiber seen first takes it. The request was begun before its own
 owner tells the content it stands still until the request has its answer and waits, in `end`, for the owner.
 `Stepwise` rests on how cats-effect 3.7.1 runs fibers (a `cancelationCheckThreshold` of 1 and an
 `autoYieldThreshold` of 2 make a fiber take one step a turn and hand itself back to the executor), so the case
-asserts first where it stands (the request has the open content; the owner's wait was not begun): a version that
-runs fibers otherwise fails the case and cannot pass it. On the main code of `dd38e828d` the case fails in ten runs
+asserts first where it stands, from what the runtime itself shows (16.10): a fiber that has told an older one
+takes no step into a guarantee before the older one ends it; by the runtime's record of turns the owner took none
+between its telling and the request of the end; the request has the open content, and the owner's wait was not
+begun. On the main code of `dd38e828d` the case fails in ten runs
 of ten, the late body reading closed content (`ClosedChannelException`); on the new code it passes ten of ten.
 Nothing was added to production code for the case.
 
@@ -3970,9 +3972,54 @@ request takes, and only for a request that is refused after its first unit, whic
   a locked artifact that its first unit refuses is answered `404` (the locked-path contract: an unknown file and a
   locked one look alike). The same request refused by its open is `401 password-required`, as Q379 decides: it
   tells a client whose grant was good one unit earlier that the path is a file of the artifact.
-- **`Stepwise` rests on the run loop of cats-effect 3.7.1** (item 1). A later version that runs fibers otherwise
-  fails the two cases at their first assertion, which says where the case stands; the runtime is then to be made
-  again for that version, or the cases to be held by a hook that production code does not have today.
+- **`Stepwise` rests on the run loop of cats-effect 3.7.1** (item 1). The first case's standing check fails under a
+  schedule that lets the owner past its telling before the end is asked (16.10); the owner's place inside its own
+  step it does not show, and the second case's first assertion shows only that the content is open in the first
+  end's close. The mutations of items 1 and 6 are the guards of both.
 - **The request's time and an answer made in the same instant** (16.8) still has no case of its own.
 - **The request's time cannot be completed by a case** (item 4): `Http` takes it from the configuration alone, so
   the four cases about it wait 5 to 6 s each in real time.
+
+### 16.10 After the review of `ceae6c3a2` (slice M-R1-2, 2026-12-04)
+
+One family required three changes; the governor ruled each to be built (`rulings/m-r1.md` of the storage-ports
+work), the third as far as the test's own runtime can show it.
+
+**The first authorisation alone chooses a fallback, also where the route enters its content again** (Q383). A
+document navigation whose first authorisation was refused entered `Http.content` again in two places, and the
+content then authorised once more with its fallback enabled: after `grant-required` with a credential that is no
+session to exchange (a bearer), and after `password-required`. A later authorisation so chose the fallback: an
+internal artifact made external between the two was answered the unlock page (`200` at the root, `404` at a file's
+path). `Http.content` now takes what the navigation's authorisation found (`First`): nothing asked (the content's
+own authorisation is the request's first, with its fallback, as before); authorised; refused `password-required`
+(the unlock page's policy answers by that refusal, and the content is not asked again: the ordinary locked landing
+page, in one unit of work where it took two); refused with nothing leading on (every authorisation of the content
+is a later unit, whose refusal is `401` with its code). Looked at for other re-entries of an authorisation in the
+route, and found none: the viewer's branch and `serveFile` (their refusals were raised already), the exchange's own
+units (`createGrant`, `redeem`: raised), the content's commands and `/__manure/password` (each its request's first
+unit). One case of `HttpContract` on its three legs, the reviewer's schedule at the root and at the file's path,
+beside the same navigation unchanged (`401 grant-required` in the same units) and the locked landing in one unit;
+on the main code of `ceae6c3a2` it fails on the three legs with `200 text/html`.
+
+**"Not before the request's time" is a look** (`r4-time-lower-bound`). The cases of an unread answer and of a late
+body through a socket took the time when a poll had noticed the close, the second at the client's end of file: a
+file closed just before the time passed them. Each now looks at the file a second before the request's time has
+passed since the open, finds it open, and asserts that the look had ended before that time; in the socket's case
+the app that holds the answer back makes the look, so the server has not been given the answer then, and it notes
+when it hands the answer on. The five seconds, the close in the end and the late body's failure are as they were,
+and the cases wait no longer than they did.
+
+**Where the case of the telling stands** (`r1-stepwise-standing-check`). Its standing assertion saw that the
+owner's wait was not begun, which a schedule that lets the owner past its telling leaves true. `Stepwise` now keeps
+a record of which fiber took each turn, and the case asserts first: that on this runtime a fiber which has told an
+older one takes no step into a guarantee before the older one ends it (a question the suite puts to the runtime
+with a fiber of the shape the owner's line had while the guarantee stood after the telling); that the turn before
+the request went on was its owner's, and every turn from there until the end was asked the request's own; and, as
+before, that the request has the open content and the owner's wait was not begun. No hook stands in main sources,
+and the case rests on no more of the library than it did. What the checks do not show is the owner's place inside
+its own step; the mutation that moves the guarantee back is the guard of that, as the mutation of a second end
+that returns at once is the guard of the second case.
+
+Beside them, one sentence of the first round made true (an advisory of the other family): after `state-conflict`
+for a recovery that failed with a file error the artifact is `publishing`, or `ready` where the file error came
+after the recovery's unit had committed (16.3; the Scaladoc of `Artifacts.finish`).
