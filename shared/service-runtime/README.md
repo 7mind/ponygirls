@@ -116,20 +116,28 @@ close failures are retained only as sanitized suppressed `JdbcFailure` values wi
 codes `database-rollback-failed` / `database-close-failed` (no raw cause). A failure
 during commit is an uncertain outcome, not proof of rollback or a retry invitation.
 
-**A unit that PostgreSQL has marked failed.** When a statement of a unit fails, PostgreSQL refuses every further
-statement of its transaction (SQLSTATE 25P02) and answers its `COMMIT` with `ROLLBACK` and no error. A callback that
-caught the statement's error and returned was therefore told nothing by the commit: before owner decision Q397 the call
-returned the callback's value although nothing the unit had written existed. Now the blocking facade's `transaction`,
-`extendedTransaction` and `transactionWithin` and the IO facade's `transaction` fail such a unit with
-`JdbcFailure("database-unavailable", Some("25P02"))` and no suppressed failure: where the engine sent `COMMIT` it sends
-`ROLLBACK`, none of the unit's writes is kept, and the connection goes back to the pool and serves the next unit. The
-engine learns it from the driver's own record of the transaction, read after the callback returned, without a
-statement: a unit none of whose statements failed sends the statements it sent before. A callback that is to go on
-after a statement that may fail sets a savepoint before it and rolls back to it (`setSavepoint`, `rollback(savepoint)`,
-also on the connection of `transactionWithin`): that unit commits, with what it wrote before the savepoint and after
-the rollback. A callback that throws ends as it did, with its own exception or with the failed statement's SQLSTATE, and
-nothing of its unit is kept. A `transactionWithin` whose deadline has passed when its callback returns fails
-`deadline-expired` as it did, whether a statement of it had failed or not.
+**A unit that PostgreSQL has marked failed.** When a statement of a unit fails, PostgreSQL marks its transaction
+failed: it refuses every further ordinary statement of it (SQLSTATE 25P02), but not the commands that end the
+transaction or take it back to a savepoint. `ROLLBACK` and `ROLLBACK TO SAVEPOINT` do what they say; `COMMIT` is
+answered with `ROLLBACK` and no error. A callback that caught the statement's error and returned was therefore told
+nothing by the commit: before owner decision Q397 the call returned the callback's value although nothing the unit had
+written existed. Now the blocking facade's `transaction`, `extendedTransaction` and `transactionWithin` and the IO
+facade's `transaction` fail such a unit with `JdbcFailure("database-unavailable", Some("25P02"))`: the engine does not
+send its `COMMIT`, and nothing of the unit is kept. It learns the state from the driver's own record of the
+transaction, read after the callback returned, without a statement: a unit none of whose statements failed sends the
+statements it sent before. The refusal adds no cleanup of its own: the unit then ends on the paths every SQL error of
+a unit ends on, the engine's rollback, the deadline's rule of `transactionWithin` and the pool's return or eviction, as
+this file describes them (a `ROLLBACK` that fails is kept as the suppressed `database-rollback-failed`; past the
+deadline none is sent and the connection is evicted). In the ordinary case, the connection alive and the deadline not
+reached, `ROLLBACK` is sent where `COMMIT` was, the failure has no suppressed failure, and the connection goes back to
+the pool and serves the next unit. A callback that is to go on after a statement that may fail sets a savepoint before
+it and rolls back to it (`setSavepoint`, `rollback(savepoint)`, also on the connection of `transactionWithin`): the
+transaction is then not failed and the engine does not refuse it. Its `COMMIT` is sent as any other unit's: when it
+succeeds, the unit keeps what it wrote before the savepoint and after the rollback; it can still fail for a reason of
+its own (a deferred constraint on a write made before the savepoint) and raises then as a failed commit did before. A
+callback that throws ends as it did, with its own exception or with the failed statement's SQLSTATE, and nothing of
+its unit is kept. A `transactionWithin` whose deadline has passed when its callback returns fails `deadline-expired`
+as it did, whether a statement of it had failed or not: the deadline is asked before the transaction's state.
 
 `StartFailure.classify(error, known)` reduces a start or run failure to a code, the simple class name of the chosen
 cause and a fixed message: breadth-first over causes and suppressed exceptions (distage wrappers; each queued once, at
