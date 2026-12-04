@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { readJsonPreferences, writeJsonPreferences } from '@ponygirls/pi-settings';
+import { JournalTail, readJsonPreferences, writeJsonPreferences, type JournalSource } from '@ponygirls/pi-settings';
 import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import { DEFAULT_POLICY, validatePolicy, type GrowthPolicy } from './policy.ts';
 import { DEFAULT_FEATURES, FEATURES, featureId, type FeatureId, type FeatureSwitches } from './features.ts';
@@ -130,6 +130,13 @@ export function applyPreferenceChanges(overrides: PreferenceOverrides, changes: 
   return result;
 }
 
+type PreferenceRecord = Extract<SessionEntry, { type: 'custom' }>;
+/** Whether `sessionPreferences` reads the entry: it passes over every other one. */
+function preferenceRecord(entry: SessionEntry): entry is PreferenceRecord {
+  return entry.type === 'custom' && (entry.customType === ENABLED_TYPE || entry.customType === POLICY_TYPE ||
+    entry.customType === THRESHOLD_TYPE || entry.customType === PREFERENCES_TYPE || entry.customType.startsWith(FEATURE_TYPE_PREFIX));
+}
+
 export function sessionPreferences(entries: readonly SessionEntry[], sessionId: string): PreferenceOverrides {
   let result: PreferenceOverrides = {};
   const resolved = new Set<string>();
@@ -141,8 +148,7 @@ export function sessionPreferences(entries: readonly SessionEntry[], sessionId: 
   for (let i = entries.length - 1; i >= 0; i--) {
     if (resolved.size === FEATURES.length + 3) break;
     const entry = entries[i];
-    if (entry.type !== 'custom' || !(entry.customType === ENABLED_TYPE || entry.customType === POLICY_TYPE ||
-      entry.customType === THRESHOLD_TYPE || entry.customType === PREFERENCES_TYPE || entry.customType.startsWith(FEATURE_TYPE_PREFIX))) continue;
+    if (!preferenceRecord(entry)) continue;
     const key = entry.customType === PREFERENCES_TYPE ? null : entry.customType === ENABLED_TYPE ? 'enabled' :
       entry.customType.startsWith(FEATURE_TYPE_PREFIX) ? `feature:${entry.customType.slice(FEATURE_TYPE_PREFIX.length)}` : 'policy';
     if (key !== null && resolved.has(key)) continue;
@@ -181,6 +187,26 @@ function resolve<T>(fallback: T, global: T | undefined, project: T | undefined, 
   return { value: fallback, source: 'default' };
 }
 
+/**
+ * The preference records of a session's journal, in its order: read once, then kept current from what was appended.
+ * `sessionPreferences` over them returns or throws what it does over the whole journal. The records span branches,
+ * so the journal is followed, not the branch; each change of the leaf costs one copy of the journal and no scan of it.
+ */
+export class PreferenceRecords {
+  private tail = new JournalTail();
+  private records: readonly SessionEntry[] = [];
+
+  read(source: JournalSource): readonly SessionEntry[] {
+    const { restarted, entries } = this.tail.advance(source);
+    const added = entries.filter(preferenceRecord);
+    if (restarted) this.records = added;
+    else if (added.length > 0) this.records = [...this.records, ...added];
+    return this.records;
+  }
+
+  forget(): void { this.tail = new JournalTail(); this.records = []; }
+}
+
 export function resolvePreferences(layers: PreferenceLayers): EffectivePreferences {
   const global = validateOverrides(layers.global), project = validateOverrides(layers.project), session = validateOverrides(layers.session);
   const enabled = resolve(DEFAULT_PREFERENCES.enabled, global.enabled, project.enabled, session.enabled);
@@ -211,11 +237,13 @@ export class CuckooPreferences {
   constructor(pi: Pick<ExtensionAPI, 'appendEntry'>, global: PreferenceStore, projectStore: (path: string) => PreferenceStore) {
     this.pi = pi; this.global = global; this.projectStore = projectStore;
   }
-  read(ctx: PreferenceContext): PreferenceSnapshot {
+  read(ctx: PreferenceContext): PreferenceSnapshot { return this.readFrom(ctx, () => ctx.sessionManager.getEntries()); }
+  /** As `read`, for a caller that keeps the journal's preference records: `entries` gives at least those, in journal order. */
+  readFrom(ctx: PreferenceContext, entries: () => readonly SessionEntry[]): PreferenceSnapshot {
     const path = join(ctx.cwd, CONFIG_DIR_NAME, 'cuckoo.json');
     const projectTrusted = ctx.isProjectTrusted();
     const layers = { global: this.global.read(), project: projectTrusted ? this.projectStore(path).read() : {},
-      session: sessionPreferences(ctx.sessionManager.getEntries(), ctx.sessionManager.getSessionId()) };
+      session: sessionPreferences(entries(), ctx.sessionManager.getSessionId()) };
     return { ...layers, effective: resolvePreferences(layers), projectTrusted,
       paths: { global: this.global.path, project: path, session: ctx.sessionManager.getSessionId() } };
   }

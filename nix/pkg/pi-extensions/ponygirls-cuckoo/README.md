@@ -1011,6 +1011,38 @@ report is then stale); `off` means automatic scheduling is disabled. The report 
 history newest first, with raw invalid output and errors. Terminal control bytes
 are removed for presentation, not from stored raw output.
 
+## How the session is read
+
+Everything Cuckoo knows about a session is derived from its entries: the cadence
+state, the saved reports, the current set, the comments and their deliveries,
+and the session's standing questions from the current branch; the session's
+settings from the whole journal. Cuckoo reads them at every agent event, and a
+long session holds tens of thousands of entries, so the derived values are kept
+between events (`src/branch.ts`, `PreferenceRecords` in `src/preferences.ts`):
+
+- The same leaf entry as at the previous read costs one lookup: no walk of the
+  branch, no copy of the journal, no fold.
+- Another leaf is walked towards the root only as far as the leaf read before.
+  When the walk meets it, the entries passed are what the branch gained, and
+  they continue the folds. When it does not (tree navigation to another branch,
+  another session, a journal read again), what was derived is discarded and the
+  branch is folded once from its root. Entries and their parents never change,
+  and the leaf is compared as an object, so this needs no knowledge of how the
+  leaf moved.
+- A saved record that cannot be read fails the values folded from it for as
+  long as it is on the branch, with the error the fold over the whole branch
+  gives.
+- The session's settings span branches, so they follow the journal through
+  `JournalTail` of `@ponygirls/pi-settings`: one copy of the journal per change
+  of the leaf, and no scan of it.
+
+What was derived belongs to the session binding and is dropped at session
+start, tree navigation and shutdown. The whole journal is still read where
+that happens once per action, not per event: numbering at a checkpoint and in
+`cuckoo_update`, `cuckoo_recall`, `/cuckoo history`, `/cuckoo status`, the audit
+memory and a network consent; and by the advisory critic at every turn boundary
+while it is switched on.
+
 ## Validation
 
 ```bash
@@ -1041,6 +1073,9 @@ pilots of that question with their protocols, stored runs and results. Navigatio
 checks cover both focus states, the arrow rule in both layout paths (every line
 of a report shown in both directions, also through items taller than the view),
 the folding table in a pane sized by its content, what a focus change keeps in
-view, and the report title with its scroll position.
+view, and the report title with its scroll position. Session-reading checks
+compare every kept value with the fold over the whole branch or journal at each
+step of journals that grow, branch, fork, are read again and hold malformed
+records, and count the walks, copies and decodings that the agent events ask for.
 `tests/fixtures/tui-provider.ts` is an explicitly loaded, network-free provider
 for manual PTY validation; it is not loaded by the extension.
