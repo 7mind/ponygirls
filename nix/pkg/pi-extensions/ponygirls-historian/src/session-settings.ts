@@ -46,7 +46,7 @@ class Setting<T> {
  * The session's Historian settings, kept current from what was appended to the journal.
  *
  * The configuration is read on a timer and for every status view, and a long session's journal holds tens of
- * thousands of entries: `read` copies the journal only after its leaf moved and visits only the entries it has not
+ * thousands of entries: `read` copies the journal only after it grew and visits only the entries it has not
  * seen. It returns or throws what the scans of the whole journal would.
  */
 export class SessionSettingsReader {

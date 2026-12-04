@@ -17,8 +17,8 @@ async function fixture(t) {
   const preferences = new PreferenceStore(join(directory, 'historian.json'));
   const model = { provider: 'fixture', id: 'scripted', thinking: 'off' };
   preferences.write({ enabled: true, model, approvedModel: model, focus: DEFAULT_FOCUS });
-  const entries = [], received = [], notices = [];
-  const ctx = { cwd: directory, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getLeafId: () => entries.at(-1)?.id ?? null, getEntries: () => entries }, modelRegistry: {}, ui: { notify(value) { notices.push(value); } } };
+  const entries = [], header = {}, received = [], notices = [];
+  const ctx = { cwd: directory, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getHeader: () => header, getEntryCount: () => entries.length, getEntries: () => entries }, modelRegistry: {}, ui: { notify(value) { notices.push(value); } } };
   const pi = { events: { emit() {} }, appendEntry() {} };
   const controller = new HistorianController(pi, preferences, ctx, () => {});
   const server = createServer(async (req, res) => {
@@ -119,11 +119,11 @@ test('empty local publication does not report a nonexistent summary when upload 
 test('a failed Chronicle settings read retires its dialog operation', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'historian-dialog-upload-'));
   const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = directory;
-  const handlers = new Map(), notices = []; let command;
+  const handlers = new Map(), header = {}, notices = []; let command;
   const pi = { registerCommand(_name, spec) { command = spec; }, on(name, handler) { handlers.set(name, handler); }, events: { emit() {} }, appendEntry() {} };
   extension(pi);
   const ctx = { cwd: directory, mode: 'tui', hasUI: true, isProjectTrusted: () => false,
-    sessionManager: { getSessionId: () => 'dialog-root', getLeafId: () => null, getEntries: () => [] }, modelRegistry: {}, ui: { notify(value) { notices.push(value); }, setWidget() {} } };
+    sessionManager: { getSessionId: () => 'dialog-root', getHeader: () => header, getEntryCount: () => 0, getEntries: () => [] }, modelRegistry: {}, ui: { notify(value) { notices.push(value); }, setWidget() {} } };
   t.after(async () => { await handlers.get('session_shutdown')(); if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous; rmSync(directory, { recursive: true, force: true }); });
   await handlers.get('session_start')({}, ctx);
   writeFileSync(join(directory, 'historian-chronicle.json'), '{');

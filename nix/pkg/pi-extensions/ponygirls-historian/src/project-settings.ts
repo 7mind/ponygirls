@@ -1,6 +1,7 @@
 import { dirname, join } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import {
+  journalOf,
   sessionEnabledData,
   writeJsonPreferences,
 } from '@ponygirls/pi-settings';
@@ -216,7 +217,7 @@ export class ProjectSettings {
     const files = this.preferences.unmergedSnapshot();
     return scopedConfiguration(
       ctx.sessionManager.getSessionId(),
-      this.session.read(ctx.sessionManager),
+      this.session.read(journalOf(ctx.sessionManager)),
       project,
       defaults,
       files,
@@ -482,7 +483,7 @@ export class ProjectSettings {
   private scopedSnapshotAt(ctx: ConfigurationContext, configuration: ScopedConfiguration): HistorianSettingsSnapshot {
     this.assertCurrent(ctx);
     const snapshot = historianSettingsSnapshot(ctx, configuration, this.preferences.unmergedSnapshot(),
-      this.preferences.readOverrides(), this.preferences.path, this.preferences.journalRoot(), this.session.read(ctx.sessionManager));
+      this.preferences.readOverrides(), this.preferences.path, this.preferences.journalRoot(), this.session.read(journalOf(ctx.sessionManager)));
     this.assertCurrent(ctx);
     return snapshot;
   }

@@ -287,11 +287,10 @@ retains ownership and blocks overlapping retries. Projection recovery can run wh
 another model request. Global changes are observed at reconciliation boundaries.
 
 Reconciliation runs every 10 seconds, ON or OFF, and its cost does not grow with
-the session's history. The session's settings are read from what was appended to
-the journal since the previous read (`SessionSettingsReader`), with the result of
-a scan of the whole journal; a setting record appended and then left behind by
-tree navigation back to the leaf of the previous read is seen with the next
-append. A reconciliation with nothing to record and no evidence awaiting
+the session's history. The session's settings and the entries to capture are
+read from what was appended to the journal since the previous read
+(`SessionSettingsReader`, `JournalEntries`), with the result of a scan of the
+whole journal. A reconciliation with nothing to record and no evidence awaiting
 admission copies no journal, takes no settings lock and writes nothing.
 
 Restored native histories retain predecessor identity but exclude their entire
