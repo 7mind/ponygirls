@@ -90,7 +90,7 @@ def _tool_defs() -> list[dict[str, Any]]:
                          "required": ["artifact_id"], "additionalProperties": False},
          "annotations": dict(ro)},
         {"name": "set_values",
-         "description": "Write values of an editable artifact as one edit: every key of set gets its JSON value, every key of remove is removed, together; the later edit of a key holds. Fails with not-editable while the artifact is closed.",
+         "description": "Write values of an editable artifact as one edit: every key of set gets its JSON value, every key of remove is removed, together; the later edit of a key holds. Fails with not-editable while the artifact is closed. A number is stored as an integer or a double; the CLI (manure set-values) stores any JSON text exactly.",
          "inputSchema": {"type": "object",
                          "properties": {"artifact_id": {"type": "string"},
                                         "set": {"type": "object"},
@@ -192,7 +192,7 @@ def _validate_call_args(name: str, args: Any) -> str | None:
 
 def handle_tools_call(name: str, arguments: dict[str, Any], client_module: Any | None = None) -> dict[str, Any]:
     """Execute one tool call; domain faults -> isError envelope (never raise)."""
-    from manure.client import ManureError
+    from manure.client import ManureError, dumps_json
     try:
         client = _client_from_env(client_module)
     except ManureError as e:
@@ -244,7 +244,8 @@ def handle_tools_call(name: str, arguments: dict[str, Any], client_module: Any |
         # Sanitized: never echo arguments (may contain password/paths).
         return {"content": [{"type": "text", "text": json.dumps({"code": "internal", "message": "tool failed"})}],
                 "isError": True}
-    return {"content": [{"type": "text", "text": json.dumps(res, sort_keys=True)}]}
+    # Stored values are written as they are stored (`JsonText`), not as Python would write them anew.
+    return {"content": [{"type": "text", "text": dumps_json(res, sort_keys=True)}]}
 
 
 def _search(client: Any, arguments: dict[str, Any]) -> dict[str, Any]:

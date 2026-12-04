@@ -16,14 +16,14 @@ export class EditSession {
   #client; #form; #notify;
   #phase = READY; #error = null; #stored;
   /**
-   * `client`: `save(values)` of the artifact's values. `form`: `apply(values)`, `unsaved()`, `pending()`,
-   * `discard()`. `loaded`: the values as they were read (`{ editable, revision, updatedAt, values }`).
+   * `client`: `save(values)` of the artifact's values. `form`: `apply(values, json)`, `unsaved()`, `pending()`,
+   * `discard()`. `loaded`: the values as they were read (`{ editable, revision, updatedAt, values, json }`).
    * `notify(state)` is called after every change of the state.
    */
   constructor(client, form, loaded, notify) {
     this.#client = client; this.#form = form; this.#notify = notify;
     this.#stored = loaded;
-    form.apply(loaded.values);
+    form.apply(loaded.values, loaded.json);
   }
   /** `{ phase, error, editable, revision, updatedAt, values, unsaved }`; `unsaved` are the keys a save would write. */
   get state() {
@@ -35,15 +35,18 @@ export class EditSession {
   edited() { this.#changed(); }
   /** Writes the unsaved keys as one edit. Answers whether an edit was accepted; nothing happens while a save is in
    * flight, while the artifact is closed, or when nothing is unsaved. */
-  save() { return this.#write(this.#form.pending()); }
+  save() { return this.#write({}); }
   /** Writes `key` with `value` and the unsaved keys as one edit: a button of the document. */
-  act(key, value) { return this.#write({ ...this.#form.pending(), [key]: value }); }
-  async #write(values) {
-    if (this.#phase === SAVING || !this.#stored.editable || Object.keys(values).length === 0) return false;
+  act(key, value) { return this.#write({ [key]: value }); }
+  async #write(own) {
+    if (this.#phase === SAVING || !this.#stored.editable) return false;
+    // Asked only when a write follows: the form remembers what it gave.
+    const values = { ...this.#form.pending(), ...own };
+    if (Object.keys(values).length === 0) return false;
     this.#phase = SAVING; this.#error = null; this.#changed();
     try {
       this.#stored = await this.#client.save(values);
-      this.#form.apply(this.#stored.values);
+      this.#form.apply(this.#stored.values, this.#stored.json);
       this.#phase = READY;
       return true;
     } catch (error) {

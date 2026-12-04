@@ -10,8 +10,9 @@ with `manure values <id>`.
 ## 1. Values and edits
 
 - An artifact has **values**: a map from a key to a JSON value. A key is 1 to 128 Unicode scalars without control
-  characters. A value is any JSON value, kept as the text that was sent: it is never re-encoded, so a number keeps
-  its digits and its spelling. A value nests arrays and objects at most 64 deep and names no object key twice.
+  characters (U+0000 to U+001F, U+007F to U+009F). A value is any JSON value, kept as the text that was sent: it is
+  never re-encoded, so a number keeps its digits and its spelling, whatever a client's number type can hold. A value
+  nests arrays and objects at most 64 deep and names no object key twice.
 - A write is an **edit**: keys to set (with their values) and keys to remove, applied together or not at all. An
   edit names no key twice and sets or removes at least one.
 - Every accepted edit gets the next **revision** (1, 2, …) and is kept with its time and its author. The revision
@@ -57,8 +58,9 @@ with `manure values <id>`.
 | writes from content pages | 60 a minute per artifact and client | `rate-limited` |
 | one request | `max_request_body_bytes` | `too-large` |
 
-- The limits on values are judged on the values as they would be after the edit: an edit that removes a key and
-  sets another in its place is accepted at the bound.
+- The limits on values are judged on the values as they would be after the edit: an edit that removes keys and
+  sets others in their place is accepted at the bound, all 256 at once included. One edit sets at most 256 keys and
+  removes at most 256 (`too-large` beyond).
 - **At a bound of the history the artifact refuses further edits; no edit is ever dropped to make room.** On a
   public artifact anyone can overwrite the values, and the history is then the only way back.
 - The client of the rate limit is the client of the unlock throttle (`CONTRACT.md` §5.8). Reads are not counted. A
@@ -88,9 +90,11 @@ data EditPage { edits: lst[Edit] nextBefore: opt[i64] }
 
 - `entries` are in the order of the keys' UTF-8 bytes. `updatedAt` is the time of the last edit, null before the
   first.
-- `ListEdits` answers the edits whose revision is below `before` (all without it). `nextBefore` is the revision
-  to continue from, null when no older edit is left. A page holds at most `limit` edits and at most 1 MiB of keys
-  and values, so it may hold fewer than `limit`; it always holds at least one when one exists.
+- `ListEdits` answers the edits whose revision is below `before` (all without it; none for a `before` that no
+  revision is below). `nextBefore` is the revision to continue from, null when no older edit is left. A page holds
+  at most `limit` edits and ends before the edit that would take its keys and values beyond 1 MiB, so it may hold
+  fewer than `limit`; it holds at least one edit when one exists, and that one alone may be larger (an edit sets
+  at most 1 MiB and names at most 256 keys to remove).
 - New error code `NotEditable` (`not-editable`, HTTP 409). `too-large` and `quota-exceeded` are 413, `rate-limited`
   429 with `Retry-After`.
 - `GetValues` and `ListEdits` may be sent again by a client that lost its connection; `PutValues` and
@@ -133,36 +137,44 @@ Reviewer: <input type="text" name="reviewer" placeholder="your name">
 | `<button name="k" value="v">` (several share `k`) | `k` | `v`; written at once when clicked |
 | `- [ ] item`, `- [x] item` | `task-1`, `task-2`, … in the order of the document | `true` or `false` |
 
+- The key of a control is its `name` without surrounding whitespace. A name that is no key (§1) leaves the control
+  out: it is disabled and says so.
 - **A key exists only after a reader changed its control.** What the document declares (`checked`, `selected`,
   `value="…"`, `[x]`) is shown until then and is never written by itself. A missing key means "left as declared".
 - A change is **unsaved** until the reader saves: the Save button of the editing toolbar or Ctrl+S (⌘S). A save
   writes every unsaved key as one edit. A named button writes its own key at once, together with whatever is
   unsaved, as one edit. Discard returns every unsaved control to what is stored.
-- After a save the form shows what is stored then, other readers' edits included, and keeps what its reader typed
-  meanwhile. Open pages do not follow each other otherwise.
+- While a save is on its way no second one starts: Save, Discard and the named buttons are disabled until it is
+  answered. The other controls stay open; what a reader does to them meanwhile, to a key that is being saved
+  included, is unsaved after the answer.
+- After a save the form shows what is stored then, other readers' edits included, and keeps what its reader
+  entered meanwhile. Open pages do not follow each other otherwise.
 - The first control of a name decides its kind. Radios, checkboxes with a `value` and buttons share a name; any
   other second control of a name, and a control of another kind than its name's first, takes no part: it is
-  disabled and says so.
-- A stored value that a control cannot show (a value that is no option of the select, no `value` of the radios)
-  leaves the select as declared and the radios unchosen, and is not overwritten unless the reader chooses. A text
-  field shows a stored value that is no string as its JSON.
-- Inputs of any type but `text`, `checkbox` and `radio` are removed, as are `form` elements, event handlers,
-  scripts and styles: the viewer's rules for uploaded Markdown are otherwise unchanged. A bound control does not
-  keep the document's `name` (radios carry a generated group name), so any name is a usable key, `title` and
-  `constructor` included.
-- **When a document is a form.** A document that declares a control asks once for the values of its artifact. It
-  is a form when the artifact is editable or has values: editable, the controls are live and the meta line is the
-  editing toolbar; closed with values, the controls show the values and are disabled. Otherwise, and for every
-  document without controls, the document renders as it always did (controls of an upload are inert, task lists
-  are static). When the service does not answer that question, the document is shown that way with a notice, never
-  as a form that cannot save.
+  disabled and says so. So does a radio or a checkbox whose `value` an earlier one of its name has. Options of one
+  select with one value are one choice.
+- A stored value that a control cannot show is not overwritten unless the reader chooses: a value that is no option
+  of a select leaves it as declared, a value that is no `value` of the radios leaves them unchosen, and of a stored
+  array a select of several options and checkboxes show the values they offer. A text field shows a stored value
+  that is no string as its stored JSON text.
+- Inputs of any type but `text`, `checkbox` and `radio` are removed, as are inputs without a `name`, `form`
+  elements, event handlers, scripts and styles: the viewer's rules for uploaded Markdown are otherwise unchanged.
+  The type is judged as the sanitizer leaves it. A bound control does not keep the document's `name` (radios carry
+  a generated group name), so any key is a usable name, `title` and `constructor` included.
+- **When a document is a form.** A document that declares a control (a task-list item, or a control with a `name`
+  that the rules above leave in it) asks once for the values of its artifact. It is a form when the artifact is
+  editable or holds a value: editable, the controls are live and the meta line is the editing toolbar; closed with
+  values, the controls show the values and are disabled. Otherwise, and for every document without controls, the
+  document renders as it always did (inputs of an upload are removed, task lists are static). When the service
+  does not answer that question, the document is shown that way with a notice, never as a form that cannot save.
 - A README shown under a directory listing shows its form read only and links to the document's own page, where it
   is filled in.
 - Leaving a page with unsaved changes asks first. A refused save keeps what was entered and says why; when the
-  artifact was closed meanwhile the form becomes read only.
+  artifact was closed meanwhile the form becomes read only, and leaving it still asks.
 - Raw view, section and table copy and Download original work on the source as before. Download PDF renders what
-  the controls show at that moment (☑/☐, ◉/○, the text of fields, the chosen options, buttons in brackets); a
-  character the PDF fonts lack refuses the export, as it does in the document's text.
+  the controls show at that moment (☑/☐, ◉/○, the text of fields, the labels of the chosen options, the visible
+  label of a button in brackets), in preformatted text too; a character the PDF fonts lack refuses the export, as
+  it does in the document's text.
 
 ## 6. An HTML page: `__manure/editable.js`
 
@@ -182,9 +194,13 @@ From the page's own code, any JSON:
 </script>
 ```
 
-`save` rejects with a `ValuesError` whose `code` is the server's (`not-editable`, `too-large`, `quota-exceeded`,
-`rate-limited`, `password-required`, `grant-required`, `not-found`) or `unavailable` when no answer arrived; what
-is no edit (nothing to set or remove, a value JSON cannot express) is a `TypeError` before any request.
+A value is stored as `JSON.stringify` writes it, with its rules inside a value (a number that is not finite and
+`undefined` in an array become `null`). `load` also answers `json`: the stored texts by key, where a number of more
+digits than a JavaScript number holds is exact. `save` rejects with a `ValuesError` whose `code` is the server's
+(`not-editable`, `too-large`, `quota-exceeded`, `rate-limited`, `password-required`, `grant-required`, `not-found`)
+or `unavailable` when no answer of this request arrived; what is no edit (nothing to set or remove, a value that
+`JSON.stringify` does not write: `undefined`, a function, a symbol, a BigInt, a cycle) is a `TypeError` before any
+request.
 
 Without code of the page's own, a form:
 
@@ -197,18 +213,26 @@ Without code of the page's own, a form:
 </body>
 ```
 
-- Under the first element marked `data-manure-bind`, every control with a `name` is bound by the table and the
-  rules of §5 (task lists are Markdown's). A change is unsaved until an element marked `data-manure-save` is
-  clicked, Ctrl+S is pressed, or a form inside the bound element is submitted (which is then not sent anywhere).
-- The page can style and follow the form: the bound element carries `data-manure-state` (`saved`, `unsaved`,
-  `saving`, `failed`, `closed`; `unavailable` when the values could not be read), `data-manure-revision` and, after
-  a refusal, `data-manure-error`; an unsaved control carries `data-unsaved`; a button whose value is stored has
-  `aria-pressed="true"`; elements marked `data-manure-status` receive the state in words; a `manure:state` event
-  with the state as its detail is dispatched on the bound element after every change. While the artifact is closed
-  the bound controls are disabled.
-- Inputs of other types (`number`, `date`, `file`, …) and a second control of a name that is no group are **not
-  bound**: they carry `data-manure-unbound` and a console warning names them. Their values are the page's to save
-  with `save`.
+- Under the first element marked `data-manure-bind`, every control with a `name` that exists when the script runs
+  is bound by the table and the rules of §5 (task lists are Markdown's). Radios of one name are one choice
+  wherever they stand under that element. A change is unsaved until an element marked `data-manure-save` is
+  clicked, Ctrl+S is pressed, or a form inside the bound element is submitted; such a form is never sent to its
+  address, while the values are still being read either. An element marked `data-manure-save` only saves: its own
+  `name` is no key.
+- What the page's HTML declares (`value`, `checked`, `selected`) is what a control shows until somebody changes it.
+  What a control shows beyond that when the script runs (typed while the page loaded, set by a script of the page,
+  restored by the browser) is such a change: unsaved, and written by the next save.
+- The page can style and follow the form: the bound element carries `data-manure-state` (`loading` until the
+  values are read, then `saved`, `unsaved`, `saving`, `failed` or `closed`; `unavailable` when the values could not
+  be read), `data-manure-revision` and, after a refusal, `data-manure-error`; an unsaved control carries
+  `data-unsaved`; a button whose value is stored has `aria-pressed="true"`; elements marked `data-manure-status`
+  receive the state in words; a `manure:state` event with the state as its detail (`phase`: `ready`, `saving`,
+  `failed` or `unavailable`) is dispatched on the bound element after every change. While the artifact is closed
+  the bound controls are disabled; while a save is on its way the bound buttons and the save elements are.
+- **Not bound**: inputs of other types (`number`, `date`, `file`, …), a second control of a name that is no group,
+  a radio or checkbox whose `value` an earlier one of its name has, a control whose name is no key, and controls
+  that the page adds after the script ran. Those that exist when the script runs carry `data-manure-unbound` and a
+  console warning names them. Their values are the page's to save with `save`.
 - `await bind(element)` binds another element and answers the form's session (`save()`, `discard()`,
   `act(key, value)`, `state`); it rejects with a `ValuesError`, binding nothing, when the values cannot be read.
 
@@ -225,10 +249,17 @@ manure editable <id> on|off                             # open or close; closing
 - `upload --editable` opens the upload before its first chunk, and again when the same command resumes it, so no
   published artifact of that command is closed. Its result carries `editable: true`. Without the flag nothing is
   changed and the result is as it was.
+- `set-values` stores a `key=<json>` operand as it is written, digit for digit, and refuses one that is not one
+  JSON value or names an object key twice. `values` and `edits` print the stored texts; with `--json` they stand in
+  the output as they are stored.
 - MCP: `upload_artifact` takes `editable`; `get_values` (optionally with the latest `edits`), `set_values`
-  (`set`: object of JSON values, `remove`: keys) and `set_editable`.
-- Python: `ManureClient.get_values`, `set_values`, `set_editable`, `list_edits`. Values are JSON values on both
-  sides; results use `values: {key: value}`.
+  (`set`: object of JSON values, `remove`: keys) and `set_editable`. `get_values` answers the stored texts as they
+  are. What `set_values` writes went through JSON-RPC first: a number is stored as an integer or a double, and of a
+  name given twice in an object the last holds.
+- Python: `ManureClient.get_values`, `set_values`, `set_editable`, `list_edits`. A value of a result is a
+  `JsonText` (`.text`: the stored JSON; `.value()`: decoded by Python, which cannot hold every JSON number);
+  `set_values` sends a `JsonText` as it is and any other value as `json.dumps` writes it. `dumps_json` writes a
+  result with its texts in place.
 
 ## 8. Storage and what stays untouched
 

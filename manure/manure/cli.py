@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from collections.abc import Callable
@@ -115,14 +114,11 @@ class _ArgumentParser(argparse.ArgumentParser):
 
 
 def _json_pair(operand: str) -> tuple[str, object]:
-    """KEY=JSON. A failure is reported by the parser without the operand."""
+    """KEY=JSON: the JSON text is sent as it is written. A failure is reported by the parser without the operand."""
     key, separator, text = operand.partition('=')
-    if not separator or key == '':
+    if not separator or key == '' or not _client_mod.is_json_text(text):
         raise ValueError('expected KEY=JSON')
-    try:
-        return key, json.loads(text)
-    except RecursionError:
-        raise ValueError('expected KEY=JSON') from None
+    return key, _client_mod.JsonText(text)
 
 
 def _text_pair(operand: str) -> tuple[str, str]:
@@ -207,7 +203,7 @@ def _resolve_cache_dir(flag: str | None) -> Path:
 
 def _print_result[T](obj: T, as_json: bool, human: Callable[[T], str],
                      presentation: cli_output.Presentation) -> None:
-    print(json.dumps(obj, sort_keys=True, indent=2) if as_json else presentation.human(human(obj)))
+    print(_client_mod.dumps_json(obj, sort_keys=True, indent=2) if as_json else presentation.human(human(obj)))
 
 
 def _exit_for_error(e: ManureError) -> int:
@@ -327,8 +323,8 @@ def build_parser(stdout_presentation: cli_output.Presentation,
     p_set = sub.add_parser("set-values", parents=[output_options], help="write values of an editable artifact",
         description='Write values as one edit: every key given is set, every --remove key is removed, together. '
                     'The later edit of a key holds.',
-        epilog="A value is JSON: count=3 done=true note='\"text\"'; --text note=text sets a string without "
-               'JSON quoting. The artifact must be open for editing (the editable command).')
+        epilog="A value is JSON, stored as it is written: count=3 done=true note='\"text\"'; --text note=text "
+               'sets a string without JSON quoting. The artifact must be open for editing (the editable command).')
     p_set.add_argument("id")
     p_set.add_argument("values", nargs='*', type=_json_pair, help="KEY=JSON pairs to set")
     p_set.add_argument("--text", action="append", default=None, type=_text_pair, metavar='KEY=TEXT',

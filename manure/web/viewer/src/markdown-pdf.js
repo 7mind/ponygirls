@@ -31,14 +31,23 @@ const styleMargin = [0, 0, 0, 6];
 const omitted = node => node.hasAttribute('hidden') || node.hasAttribute(VIEWER_UI_ATTRIBUTE);
 const CONTROLS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON']);
 const BLANK_FIELD = '________';
+/** The text under `node` that the page shows: not that of hidden elements or of the viewer's own controls. */
+function shownText(node) {
+  let text = '';
+  for (const child of node.childNodes) {
+    if (child.nodeType === Node.TEXT_NODE) text += child.data;
+    else if (child.nodeType === Node.ELEMENT_NODE && !omitted(child)) text += shownText(child);
+  }
+  return text;
+}
 /** A control of the document as the text of what it shows now: a box or a ring for a choice, the text of a field
- * or a blank line for an empty one, the chosen options, a button's label in brackets. */
+ * or a blank line for an empty one, the labels of the chosen options, a button's label in brackets. */
 function controlText(node) {
   if (node.tagName === 'INPUT' && node.type === 'checkbox') return node.checked ? '☑ ' : '☐ ';
   if (node.tagName === 'INPUT' && node.type === 'radio') return node.checked ? '◉ ' : '○ ';
   if (node.tagName === 'INPUT' || node.tagName === 'TEXTAREA') return node.value.replaceAll('\t', '    ') || BLANK_FIELD;
-  if (node.tagName === 'SELECT') return [...node.selectedOptions].map(option => option.text).join(', ') || BLANK_FIELD;
-  return `[${node.textContent.replace(SPACE, ' ').trim()}]`;
+  if (node.tagName === 'SELECT') return [...node.selectedOptions].map(option => option.label).join(', ') || BLANK_FIELD;
+  return `[${shownText(node).replace(SPACE, ' ').trim()}]`;
 }
 
 export class PdfExportError extends Error {}
@@ -91,6 +100,7 @@ function documentDefinition(article, fileName) {
           pieces.push(text);
         } else if (node.nodeType === Node.ELEMENT_NODE && !omitted(node)) {
           if (node.tagName === 'BR') pieces.push('\n');
+          else if (CONTROLS.has(node.tagName)) { const text = controlText(node); checkText(text); pieces.push(text); }
           else collect(node, level + 1);
         }
       }

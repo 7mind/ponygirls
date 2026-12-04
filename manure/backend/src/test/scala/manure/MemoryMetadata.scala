@@ -187,7 +187,7 @@ private[manure] sealed abstract class MemoryView(changes: MemoryChanges) extends
   def values(id: String): Vector[ValueEntry] = s.values.toVector.collect { case ((artifact,key),json) if artifact == id => ValueEntry(key,json) }
     .sortWith((a,b) => Exact.compare(a.key,b.key) < 0)
   def edits(id: String,before: Option[Long],limit: Int): Vector[Edit] =
-    Require(limit > 0 && limit <= 10000, "bad-envelope")
+    Require(limit > 0, "bad-envelope")
     s.edits.values.filter(edit => edit.artifactId == id && before.forall(edit.revision < _)).toVector.sortBy(-_.revision).take(limit)
 
 /** One unit of work that only reads, as both ports see it. */

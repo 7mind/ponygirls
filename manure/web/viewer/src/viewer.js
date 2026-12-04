@@ -1,5 +1,6 @@
 import { renderMarkdown, KEY_ATTRIBUTE, TASK_ATTRIBUTE } from './markdown.js';
 import { declaresControls, editingToolbar, markdownForm } from './markdown-form.js';
+import { FORM_INPUT_TYPES } from './fields.js';
 import { valuesClient, ValuesError } from './values.js';
 import { markdownWidth } from './markdown-width.js';
 import { makeMarkdownPdf, markdownPdfFilename, PdfExportError, VIEWER_UI_ATTRIBUTE } from './markdown-pdf.js';
@@ -214,10 +215,8 @@ async function diagram(text, kind, target) {
 }
 /** The address of the artifact's root: the document's raw address without its reserved route. */
 function artifactMount() { return raw.slice(0, raw.indexOf('/__manure/raw/')); }
-/** The input types a document may declare; every other input is removed, as all inputs are while nothing is edited. */
-const FORM_INPUT_TYPES = ['text', 'checkbox', 'radio'];
-/** `form`: the document's controls are kept for a form over the artifact's values; otherwise nothing of an upload
- * is interactive beyond what a browser gives a textarea or a select. */
+/** `form`: the inputs the document declares are kept for a form over the artifact's values; otherwise every input
+ * of an upload is removed, as before there were forms. */
 function sanitizedMarkdown(html, form) {
   // Rewrite in the inert sanitizer document, BEFORE creating any live image nodes.
   // Resolve against the original document URL, not the reserved viewer/raw route.
@@ -225,10 +224,10 @@ function sanitizedMarkdown(html, form) {
   const base = `${mount}/${meta.path.split('/').map(encodeURIComponent).join('/')}`;
   const mountPath = new URL(mount).pathname.replace(/\/$/, '');
   const purifier = DOMPurify(window);
-  purifier.addHook('uponSanitizeElement', node => {
-    if (form && node.tagName === 'INPUT' && !FORM_INPUT_TYPES.includes(node.type)) node.remove();
-  });
   purifier.addHook('afterSanitizeAttributes', node => {
+    // Judged on the attributes as the sanitizer leaves them (it trims a `type`): an input stays only as one that the
+    // document declares by a name, and only of a type a form has.
+    if (node.tagName === 'INPUT' && !(form && node.hasAttribute(KEY_ATTRIBUTE) && FORM_INPUT_TYPES.includes(node.type))) { node.remove(); return; }
     for (const attr of ['src','href']) {
       if (!node.hasAttribute?.(attr)) continue;
       const value = node.getAttribute(attr);
@@ -453,15 +452,14 @@ function markdownCode(article, diagrams) {
   return plain;
 }
 /**
- * The values of the artifact for a document that declares controls: `{ client, loaded }` when the artifact is open
+ * The values of the artifact of a document that declares controls: `{ client, loaded }` when the artifact is open
  * for editing or holds values (then the document is a form), null when it is neither, and a `ValuesError` when the
- * service did not say. A document without controls asks nothing.
+ * service did not say.
  */
-async function documentValues(html) {
-  if (!declaresControls(html)) return null;
+async function documentValues() {
   const client = valuesClient(`${artifactMount()}/__manure/current`, (url, init) => fetch(url, init));
   const loaded = await client.load();
-  return loaded.editable || loaded.revision > 0 ? { client, loaded } : null;
+  return loaded.editable || Object.keys(loaded.values).length > 0 ? { client, loaded } : null;
 }
 function valuesNotice() {
   const notice = element('div', null, 'notice notice-warn'); notice.setAttribute('role', 'status');
@@ -486,10 +484,15 @@ function formElsewhereNotice() {
 async function markdown(text, target) {
   const article = element('article',null,'markdown prose');
   const rendered = renderMarkdown(text);
+  // Whether the document declares a control is told on what the sanitizer leaves of it, and only then is the
+  // service asked. A document that is no form is sanitized as every document was before there were forms.
+  const asForm = rendered.declared > 0 ? sanitizedMarkdown(rendered.html, true) : null;
   let values = null, unanswered = false;
-  try { values = await documentValues(rendered.html); }
-  catch (error) { if (!(error instanceof ValuesError)) throw error; unanswered = true; }
-  article.innerHTML = sanitizedMarkdown(rendered.html, values !== null);
+  if (asForm !== null && declaresControls(asForm)) {
+    try { values = await documentValues(); }
+    catch (error) { if (!(error instanceof ValuesError)) throw error; unanswered = true; }
+  }
+  article.innerHTML = values !== null ? asForm : sanitizedMarkdown(rendered.html, false);
   if (unanswered) target.append(valuesNotice());
   const scrollToFragment = markdownLinks(article);
   markdownCopyControls(article, rendered.sources, text);

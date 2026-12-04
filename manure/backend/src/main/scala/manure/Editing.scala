@@ -32,11 +32,13 @@ object EditRules:
   /** Nesting of arrays and objects in one value. A reader's JSON parser meets nothing deeper. */
   val MaxValueDepth = 64
   /** The keys and values of the changes one page of the history holds, in bytes: a page ends before the edit that
-    * would take it beyond, and holds at least one edit. The history of one artifact is many times this. */
+    * would take it beyond, and holds at least one edit, which alone can be somewhat larger (it sets at most
+    * `Limits.maxValuesBytes` and removes at most `Limits.maxValueKeys` keys). The history of one artifact is many
+    * times this. */
   val PageBytes = 1048576L
-  /** A key: 1 to [[MaxKeyScalars]] Unicode scalars, none a control character. */
+  /** A key: 1 to [[MaxKeyScalars]] Unicode scalars, none a control character (U+0000 to U+001F, U+007F to U+009F). */
   def key(value: String): Unit =
-    Require(value.nonEmpty && value.codePointCount(0,value.length) <= MaxKeyScalars && !value.exists(c => c < 32 || c == 127),"bad-envelope")
+    Require(value.nonEmpty && value.codePointCount(0,value.length) <= MaxKeyScalars && !value.exists(Character.isISOControl(_)),"bad-envelope")
     try Exact.utf8(value) catch case _: java.nio.charset.CharacterCodingException => throw DomainError("bad-envelope")
   private def nestedWithin(text: String,maximum: Int): Boolean =
     var depth = 0; var deepest = 0; var inString = false; var escaped = false; var i = 0
@@ -68,10 +70,12 @@ object EditRules:
     val sizes = edits.map(edit => size(edit.change)).scanLeft(0L)(_ + _).tail
     edits.take(math.max(1,sizes.takeWhile(_ <= PageBytes).size))
   /** The checks of a change that need no stored value: it sets or removes something, every key and value is well
-    * formed, no key is named twice. More keys than an artifact can have are `too-large`. */
+    * formed, no key is named twice. To set more keys than an artifact can have, or to remove more, is `too-large`:
+    * neither is ever needed, and it bounds what one edit makes a store do. Whether the values fit after the change
+    * is [[applied]]'s to judge, so a change may replace every key of a full artifact by another. */
   def validate(change: ValueChange,limits: Limits): Unit =
     Require(change.set.nonEmpty || change.remove.nonEmpty,"bad-envelope")
-    Require(change.set.size.toLong + change.remove.size <= limits.maxValueKeys,"too-large")
+    Require(change.set.size <= limits.maxValueKeys && change.remove.size <= limits.maxValueKeys,"too-large")
     val keys = change.set.map(_.key) ++ change.remove
     keys.foreach(key)
     Require(keys.distinct.size == keys.size,"bad-envelope")

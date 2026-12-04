@@ -173,7 +173,7 @@ private[manure] sealed abstract class PostgresView(c: Connection) extends Metada
   def values(id: String): Vector[ValueEntry] =
     rows(c,"SELECT key,value FROM manure.artifact_values WHERE artifact_id=? ORDER BY key",Exact.utf8(id))(r => ValueEntry(text(r,"key"),text(r,"value")))
   def edits(id: String, before: Option[Long], limit: Int): Vector[Edit] =
-    Require(limit > 0 && limit <= 10000, "bad-envelope")
+    Require(limit > 0, "bad-envelope")
     def edit(r: ResultSet): Edit = Edit(id,r.getLong("revision"),time(r,"created_at"),optional(r,"author"),EditRules.decode(text(r,"change")))
     before match
       case None => rows(c,"SELECT revision,created_at,author,change FROM manure.artifact_edits WHERE artifact_id=? ORDER BY revision DESC LIMIT ?",Exact.utf8(id),limit)(edit)

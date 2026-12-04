@@ -9,17 +9,21 @@ const TIME = '2026-12-04T17:00:00Z';
 /** A form whose unsaved keys are what the test puts into `entered`; applying stored values clears the keys they hold. */
 function form() {
   const entered = {};
-  const applied = [];
-  return { entered, applied,
-    apply(values) { applied.push(values); for (const key of Object.keys(entered)) if (entered[key] === values[key]) delete entered[key]; },
-    unsaved: () => Object.keys(entered), pending: () => ({ ...entered }), discard() { for (const key of Object.keys(entered)) delete entered[key]; } };
+  const applied = [], texts = [];
+  let asked = 0;
+  return { entered, applied, texts, asked: () => asked,
+    apply(values, json) { applied.push(values); texts.push(json); for (const key of Object.keys(entered)) if (entered[key] === values[key]) delete entered[key]; },
+    unsaved: () => Object.keys(entered), pending: () => { asked++; return { ...entered }; }, discard() { for (const key of Object.keys(entered)) delete entered[key]; } };
 }
 /** A client whose `save` waits until the test answers it. */
 function client() {
   const calls = [];
   return { calls, save(values) { return new Promise((resolve, reject) => calls.push({ values, resolve, reject })); } };
 }
-function loaded(overrides = {}) { return { editable: true, revision: 0, updatedAt: null, values: {}, ...overrides }; }
+function loaded(overrides = {}) {
+  const answer = { editable: true, revision: 0, updatedAt: null, values: {}, ...overrides };
+  return { ...answer, json: Object.fromEntries(Object.entries(answer.values).map(([key, value]) => [key, JSON.stringify(value)])) };
+}
 function session(start = loaded()) {
   const f = form(), c = client(), states = [];
   return { f, c, states, s: new EditSession(c, f, start, state => states.push(state)) };
@@ -27,7 +31,7 @@ function session(start = loaded()) {
 
 test('the stored values are applied at once; a change is unsaved and nothing is written until a save', () => {
   const { f, c, states, s } = session(loaded({ revision: 2, updatedAt: TIME, values: { a: 1 } }));
-  assert.deepEqual(f.applied, [{ a: 1 }]);
+  assert.deepEqual([f.applied, f.texts], [[{ a: 1 }], [{ a: '1' }]]);
   assert.deepEqual(s.state, { phase: READY, error: null, editable: true, revision: 2, updatedAt: TIME, values: { a: 1 }, unsaved: [] });
   f.entered.note = 'x'; s.edited();
   assert.deepEqual([states.at(-1).unsaved, c.calls.length], [['note'], 0]);
@@ -38,14 +42,17 @@ test('a save writes the unsaved keys as one edit, shows what is stored after it,
   f.entered.a = 1; f.entered.b = 'two'; s.edited();
   const first = s.save();
   assert.deepEqual([c.calls.map(call => call.values), states.at(-1).phase], [[{ a: 1, b: 'two' }], SAVING]);
+  // While it is on its way nothing else is written, and the form is not asked again what is pending: it remembers
+  // what it gave for the save that is on its way.
+  const asked = f.asked();
   assert.equal(await s.save(), false);
   assert.equal(await s.act('decision', 'approve'), false);
   s.discard();
-  assert.deepEqual([c.calls.length, f.unsaved()], [1, ['a', 'b']]);
+  assert.deepEqual([c.calls.length, f.unsaved(), f.asked()], [1, ['a', 'b'], asked]);
   c.calls[0].resolve(loaded({ revision: 1, updatedAt: TIME, values: { a: 1, b: 'two', other: true } }));
   assert.equal(await first, true);
   assert.deepEqual(states.at(-1), { phase: READY, error: null, editable: true, revision: 1, updatedAt: TIME, values: { a: 1, b: 'two', other: true }, unsaved: [] });
-  assert.deepEqual(f.applied.at(-1), { a: 1, b: 'two', other: true });
+  assert.deepEqual([f.applied.at(-1), f.texts.at(-1)], [{ a: 1, b: 'two', other: true }, { a: '1', b: '"two"', other: 'true' }]);
 });
 
 test('a button writes its own key with whatever is unsaved; a save of nothing and a save of a closed artifact write nothing', async () => {
@@ -112,7 +119,9 @@ test('the state in words: saved with its age, unsaved with its count, saving, ea
   assert.match(failed('quota-exceeded').text, /^Not saved: the history/);
   assert.equal(failed('password-required').text, failed('grant-required').text);
   assert.match(failed('not-found').text, /no longer exists/);
-  for (const code of ['unavailable', 'forbidden', 'bad-envelope', 'toString', 'constructor']) assert.equal(failed(code).text, 'Not saved: Manure did not answer, try again', code);
+  // No answer is said as no answer; a refusal that has no words of its own is said as a refusal, with its code.
+  assert.equal(failed('unavailable').text, 'Not saved: Manure did not answer, try again');
+  for (const code of ['forbidden', 'bad-envelope', 'toString', 'constructor']) assert.equal(failed(code).text, `Not saved: Manure refused the change (${code})`);
 });
 
 test('the age of a save is told in minutes, hours and days, and never as a time to come', () => {

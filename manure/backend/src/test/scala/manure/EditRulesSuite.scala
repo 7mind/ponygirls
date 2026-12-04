@@ -8,8 +8,11 @@ final class EditRulesSuite extends FunSuite:
   private def refused(work: => Any): String = intercept[DomainError](work).code
   private def set(entries: (String,String)*): ValueChange = ValueChange(entries.map(ValueEntry.apply).toVector,Vector.empty)
   test("a key is 1 to 128 Unicode scalars without control characters and with a UTF-8 encoding") {
-    Vector("k","ключ 馬","𐀀"*128,"with space"," ","a.b[0]").foreach(EditRules.key)
-    Vector("","𐀀"*129,"a\u0000b","a\nb","a\u007fb","\ud800").foreach(key => assertEquals(refused(EditRules.key(key)),"bad-envelope",key))
+    Vector("k","ключ 馬","𐀀"*128,"with space"," ","a.b[0]","\u00a0","é\u00ad").foreach(EditRules.key)
+    // The controls are C0, DEL and C1, at either end of each range.
+    Vector("","𐀀"*129,"a\u0000b","a\nb","a\u001fb","a\u007fb","a\u0080b","a\u0085b","a\u009fb","\ud800").foreach { key =>
+      assertEquals(refused(EditRules.key(key)),"bad-envelope",key)
+    }
   }
   test("a value is one JSON value as text: any kind of value, kept as written, no key twice, bounded in bytes and in depth") {
     Vector("null","true","0","-1.50e+3","12345678901234567890","\"\"","\"é\\ud801\\udc00\"","[]","{}"," {\"a\" : [1, 2.0, null]} ").foreach { text =>
@@ -41,10 +44,13 @@ final class EditRulesSuite extends FunSuite:
       ValueChange(Vector.empty,Vector("a\u0000"))).foreach { change =>
       assertEquals(refused(EditRules.validate(change,limits)),"bad-envelope",change.toString)
     }
+    // As many keys as an artifact can have may be set, and as many removed, in one change; one more of either may not.
     val many = (0 until limits.maxValueKeys).map(n => "k" + n -> "0")
+    val old = (0 until limits.maxValueKeys).map("old" + _).toVector
     EditRules.validate(set(many*),limits)
+    EditRules.validate(ValueChange(many.map(ValueEntry.apply).toVector,old),limits)
     assertEquals(refused(EditRules.validate(set((many :+ ("one more" -> "0"))*),limits)),"too-large")
-    assertEquals(refused(EditRules.validate(ValueChange(many.map(ValueEntry.apply).toVector,Vector("removed")),limits)),"too-large")
+    assertEquals(refused(EditRules.validate(ValueChange(Vector(ValueEntry("k","0")),old :+ "one more"),limits)),"too-large")
   }
   test("applying a change replaces and removes by key, keeps the order of the keys' UTF-8 bytes, and bounds keys and bytes of the result") {
     val current = Vector(ValueEntry("a","1"),ValueEntry("b","2"),ValueEntry("\ue000","3"))

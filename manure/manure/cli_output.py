@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, Protocol, TypedDict, cast
 
 
 ColorMode = Literal['auto', 'always', 'never']
@@ -128,19 +127,24 @@ class UploadReceipt(Metadata):
     editable: NotRequired[bool]
 
 
+class StoredJson(Protocol):
+    """A stored value: its JSON text (the client's `JsonText`)."""
+    text: str
+
+
 class Values(TypedDict):
     artifact_id: str
     editable: bool
     revision: int
     updated_at: str | None
-    values: dict[str, object]
+    values: dict[str, StoredJson]
 
 
 class EditRecord(TypedDict):
     revision: int
     created_at: str
     author: str | None
-    set: dict[str, object]
+    set: dict[str, StoredJson]
     remove: list[str]
 
 
@@ -311,9 +315,9 @@ def password_rotated(artifact_id: str, result: PasswordReceipt) -> str:
                       'Previous password and grants have been revoked.'])
 
 
-def value_text(value: object) -> str:
-    """A value as one line of JSON, inert for a terminal."""
-    return terminal_text(json.dumps(value, ensure_ascii=False, separators=(', ', ': ')))
+def value_text(value: StoredJson) -> str:
+    """A stored value as it is stored, inert for a terminal: nothing of it is parsed or written anew."""
+    return terminal_text(value.text)
 
 
 def _value_lines(result: Values) -> list[str]:

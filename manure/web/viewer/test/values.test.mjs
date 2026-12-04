@@ -20,8 +20,10 @@ function service(answer) {
   return { calls, request };
 }
 
-test('a value is sent as its JSON text; what JSON cannot express is the caller\'s error and names the key', () => {
+test('a value is sent as JSON.stringify writes it; what it cannot write is the caller\'s error and names the key', () => {
   assert.equal(valueText('k', { a: [1, null, 'é𐐀'] }), '{"a":[1,null,"é𐐀"]}');
+  // Inside a value the rules of JSON.stringify hold, as for every JSON a page sends.
+  assert.equal(valueText('k', { list: [undefined, NaN, Infinity], gone: undefined, date: new Date(0) }), '{"list":[null,null,null],"date":"1970-01-01T00:00:00.000Z"}');
   assert.deepEqual(['x', 0, -1.5, true, null, [], {}].map(value => valueText('k', value)), ['"x"', '0', '-1.5', 'true', 'null', '[]', '{}']);
   const cycle = {}; cycle.self = cycle;
   for (const value of [undefined, () => 1, Symbol('s'), 10n, cycle]) assert.throws(() => valueText('the key', value), { name: 'TypeError', message: /"the key"/ });
@@ -45,7 +47,11 @@ test('an answer becomes values under their own keys, whatever a key is called, w
   assert.equal(Object.getPrototypeOf(read.values), Object.prototype);
   assert.equal({}.polluted, undefined);
   assert.deepEqual([read.editable, read.revision, read.updatedAt], [true, 3, '2026-12-04T17:00:00Z']);
-  assert.deepEqual(valuesOf(info({ revision: '0', updatedAt: null, editable: false })), { editable: false, revision: 0, updatedAt: null, values: {} });
+  assert.deepEqual(valuesOf(info({ revision: '0', updatedAt: null, editable: false })), { editable: false, revision: 0, updatedAt: null, values: {}, json: {} });
+  // The stored texts go along: a number of more digits than a JavaScript number holds is exact there only.
+  const exact = valuesOf(info({ entries: [{ key: 'big', json: '9007199254740993' }, { key: 'far', json: '1e400' }, { key: '__proto__', json: ' [1] ' }] }));
+  assert.deepEqual([exact.values.big, exact.values.far], [9007199254740992, Infinity]);
+  assert.deepEqual(Object.entries(exact.json), [['big', '9007199254740993'], ['far', '1e400'], ['__proto__', ' [1] ']]);
 });
 
 test('what is not a values answer of the service is unavailable, never a partial result', () => {
@@ -62,7 +68,7 @@ test('load and save speak the content commands to the given address with the pag
     return { result: stored };
   });
   const client = valuesClient(ENDPOINT, request);
-  assert.deepEqual(await client.load(), { editable: true, revision: 0, updatedAt: null, values: {} });
+  assert.deepEqual(await client.load(), { editable: true, revision: 0, updatedAt: null, values: {}, json: {} });
   const saved = await client.save({ decision: 'approve', count: 2 }, { remove: ['draft'] });
   assert.deepEqual([saved.revision, saved.values], [1, { decision: 'approve', count: 2 }]);
   assert.deepEqual(calls.map(call => call.envelope.command), [{ GetValues: {} },
@@ -79,7 +85,8 @@ test('load and save speak the content commands to the given address with the pag
 
 test('a refusal is a ValuesError with the server\'s code and status; an edit of nothing is refused before any request', async () => {
   const refusals = { 'not-editable': ['NotEditable', 409], 'too-large': ['TooLarge', 413], 'quota-exceeded': ['QuotaExceeded', 413],
-    'rate-limited': ['RateLimited', 429], 'password-required': ['PasswordRequired', 401], 'forbidden': ['Forbidden', 403], 'not-found': ['NotFound', 404] };
+    'rate-limited': ['RateLimited', 429], 'password-required': ['PasswordRequired', 401], 'forbidden': ['Forbidden', 403], 'not-found': ['NotFound', 404],
+    'bad-envelope': ['BadEnvelope', 400], 'unavailable': ['Unavailable', 503], 'search-not-ready': ['SearchNotReady', 503] };
   for (const [code, [name, status]] of Object.entries(refusals)) {
     const { request } = service(() => ({ status, result: { Error: { failure: { code: name, message: code, retryAfterSeconds: null } } } }));
     await assert.rejects(valuesClient(ENDPOINT, request).save({ k: 1 }), error => error instanceof ValuesError && error.code === code && error.status === status);
@@ -88,6 +95,15 @@ test('a refusal is a ValuesError with the server\'s code and status; an edit of 
   await assert.rejects(valuesClient(ENDPOINT, request).save(), TypeError);
   await assert.rejects(valuesClient(ENDPOINT, request).save({ k: undefined }), TypeError);
   assert.equal(calls.length, 0);
+});
+
+test('a refusal is taken from the answer to this request, or from one made before the request was read; a refusal of another request is no answer', async () => {
+  const refusal = { Error: { failure: { code: 'NotEditable', message: 'x', retryAfterSeconds: null } } };
+  const answering = requestId => async (url, init) => ({ ok: false, status: 409, json: async () => ({ requestId: requestId(JSON.parse(init.body).requestId), result: refusal }) });
+  await assert.rejects(valuesClient(ENDPOINT, answering(id => id)).save({ k: 1 }), error => error.code === 'not-editable');
+  await assert.rejects(valuesClient(ENDPOINT, answering(() => '00000000-0000-0000-0000-000000000000')).save({ k: 1 }), error => error.code === 'not-editable');
+  await assert.rejects(valuesClient(ENDPOINT, answering(() => '11111111-1111-4111-8111-111111111111')).save({ k: 1 }), error => error instanceof ValuesError && error.code === 'unavailable');
+  await assert.rejects(valuesClient(ENDPOINT, answering(() => undefined)).save({ k: 1 }), error => error.code === 'unavailable');
 });
 
 test('no answer, an answer that is not JSON, an answer to another request and a failure without a code are unavailable', async () => {

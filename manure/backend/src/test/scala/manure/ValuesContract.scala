@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
+import manure.{api => wire}
 import munit.FunSuite
 
 /** The values of an artifact and their edits as the service states them, over either store and a real payload root:
@@ -79,12 +80,19 @@ abstract class ValuesContract(leg: StoreLeg) extends FunSuite:
     _ <- f.artifacts.finish(f.identity,id)
     written <- f.artifacts.putContentValues(id,None,None,set("k" -> "1"))
     _ <- IO(assertEquals((written.editable,written.revision,written.entries),(true,1L,Vector(ValueEntry("k","1")))))
-    // An upload that is abandoned takes what was stored for it along.
+    // Opening an upload is no activity of it: left alone it is swept when its session ends, with what was stored for it.
     abandoned <- f.artifacts.init(f.identity,request(Visibility.Public))
+    _ <- IO { f.clock.now += f.config.limits.incompleteSessionTtl - 1 }
     _ <- f.artifacts.setEditable(f.identity,abandoned.artifact.id,true)
-    _ <- f.artifacts.delete(f.other,abandoned.artifact.id)
+    early <- f.artifacts.sweep()
+    kept <- stored(f,abandoned.artifact.id)
+    _ <- IO { f.clock.now += 2 }
+    swept <- f.artifacts.sweep()
     gone <- stored(f,abandoned.artifact.id)
-    _ <- IO(assertEquals(gone,(None,Vector.empty,Vector.empty)))
+    _ <- IO {
+      assertEquals((early,kept._1.map(_.editable)),(0,Some(true)))
+      assertEquals((swept,gone),(1,(None,Vector.empty,Vector.empty)))
+    }
   yield () }}
 
   test("an edit sets and removes its keys together under the next revision; of two edits of a key the later holds; every edit is kept, the newest first, with its time, author and change") { run { f =>
@@ -218,9 +226,14 @@ abstract class ValuesContract(leg: StoreLeg) extends FunSuite:
     _ <- IO(assertEquals((unchanged._1.map(_.revision),unchanged._2,unchanged._3.size),(Some(1L),two.entries,1)))
     replaced <- service.putContentValues(a.id,None,None,set("a" -> "12345"))
     swapped <- service.putContentValues(a.id,None,None,ValueChange(Vector(ValueEntry("c","3")),Vector("a")))
+    // Every key of a full artifact gives way to another in one edit; to remove more keys than an artifact can have
+    // is refused, whatever they are.
+    renewed <- service.putContentValues(a.id,None,None,ValueChange(Vector(ValueEntry("x","1"),ValueEntry("y","2")),Vector("b","c")))
+    _ <- fails("too-large",service.putContentValues(a.id,None,None,ValueChange(Vector.empty,Vector("x","p","q"))))
     _ <- IO {
       assertEquals(replaced.entries,Vector(ValueEntry("a","12345"),ValueEntry("b","2")))
       assertEquals((swapped.revision,swapped.entries),(3L,Vector(ValueEntry("b","2"),ValueEntry("c","3"))))
+      assertEquals((renewed.revision,renewed.entries),(4L,Vector(ValueEntry("x","1"),ValueEntry("y","2"))))
     }
   yield () }}
 
@@ -268,8 +281,13 @@ abstract class ValuesContract(leg: StoreLeg) extends FunSuite:
       assertEquals((exact.map(_.revision),afterExact),(Vector(5L,4L,3L,2L,1L),None))
       assertEquals((none,afterNone),(Vector.empty,None))
     }
-    _ <- Vector((None,0),(None,f.config.limits.maxListLimit + 1),(Some(0L),10),(Some(-1L),10)).traverse_ { (before,limit) =>
-      fails("bad-envelope",f.artifacts.edits(f.identity,a.id,before,limit))
+    _ <- Vector(0,-1,f.config.limits.maxListLimit + 1).traverse_(limit => fails("bad-envelope",f.artifacts.edits(f.identity,a.id,None,limit)))
+    // `before` is any number: no revision is below one that is not positive, and every revision is below the largest.
+    below <- Vector(0L,-1L,Long.MinValue).traverse(before => f.artifacts.edits(f.identity,a.id,Some(before),10))
+    (all,afterAll) <- f.artifacts.edits(f.identity,a.id,Some(Long.MaxValue),f.config.limits.maxListLimit)
+    _ <- IO {
+      assertEquals(below,Vector.fill(3)((Vector.empty[Edit],Option.empty[Long])))
+      assertEquals((all.map(_.revision),afterAll),(Vector(5L,4L,3L,2L,1L),None))
     }
     unopened <- uploaded(f)
     (empty,afterEmpty) <- f.artifacts.edits(f.identity,unopened.id,None,10)
@@ -289,6 +307,64 @@ abstract class ValuesContract(leg: StoreLeg) extends FunSuite:
       assertEquals((rest.map(_.revision),afterRest),(Vector(1L),None))
     }
   yield () }}
+
+  test("edits made at the same time are applied one after another: each has a revision of its own, none is lost, and a key that several of them set holds the value of the one with the last revision") { run { f =>
+    val writers = 24
+    val shared = 8
+    for
+      a <- open(f)
+      answers <- (1 to writers).toVector.parTraverse(n => f.artifacts.putContentValues(a.id,None,None,set(s"shared-${n % shared}" -> n.toString,s"own-$n" -> n.toString)))
+      (editing,values,edits) <- stored(f,a.id)
+      _ <- IO {
+        val revisions = (1L to writers.toLong).toVector
+        assertEquals(answers.map(_.revision).sorted,revisions)
+        assertEquals((editing.map(_.revision),edits.map(_.revision)),(Some(writers.toLong),revisions.reverse))
+        val held = values.map(entry => entry.key -> entry.json).toMap
+        assertEquals(held.size,writers + shared)
+        (1 to writers).foreach(n => assertEquals(held.get(s"own-$n"),Some(n.toString)))
+        (0 until shared).foreach { key =>
+          val last = edits.filter(_.change.set.exists(_.key == s"shared-$key")).maxBy(_.revision)
+          assertEquals(held.get(s"shared-$key"),last.change.set.find(_.key == s"shared-$key").map(_.json))
+        }
+        // An answer is the values right after its own edit: it holds what that edit set, and as many keys as the
+        // edits up to its revision had set.
+        answers.foreach { answer =>
+          val own = edits.find(_.revision == answer.revision).get.change.set
+          assert(own.forall(answer.entries.contains),answer.revision)
+          assertEquals(answer.entries.size,edits.filter(_.revision <= answer.revision).flatMap(_.change.set.map(_.key)).distinct.size)
+        }
+      }
+    yield ()
+  }}
+
+  test("what is entered is found by no search and no catalogue query, and leaves the search version of its artifact as it was") { run { f =>
+    val search = new Search(f.search,f.lease,f.config,f.auth,f.clock,new SearchProjection(f.config),None)
+    val nowhere = wire.SearchFilter(None,None,None,Nil,None,None)
+    def searched(text: String): IO[List[String]] =
+      search.query(f.other,wire.SearchQuery(text,wire.SearchMode.Lexical,nowhere,10,None),f.config.apiOrigin).map(_.hits.map(_.artifact.artifactId))
+    def listed(text: String): IO[Vector[String]] = new Catalogue(f.artifacts,f.config.limits,f.clock)
+      .list(f.other,wire.CatalogueQuery(text,true,None,None,wire.CatalogueSort.CreatedAt,wire.SortDirection.Desc,10,None,Nil,None,None)).map(_._1.map(_.id))
+    def version(id: String): IO[List[String]] =
+      search.query(f.other,wire.SearchQuery("namedneedle",wire.SearchMode.Lexical,nowhere,10,None),f.config.apiOrigin).map(_.hits.filter(_.artifact.artifactId == id).map(_.sourceVersion))
+    for
+      initialized <- f.artifacts.init(f.identity,request(Visibility.Public).copy(name="namedneedle"))
+      _ <- f.artifacts.putChunk(f.identity,initialized.artifact.id,"form.md",0,bytes,SecretCodec.sha256(bytes))
+      a <- f.artifacts.finish(f.identity,initialized.artifact.id)
+      _ <- f.artifacts.setEditable(f.identity,a.id,true)
+      before <- version(a.id)
+      _ <- f.artifacts.putContentValues(a.id,None,None,set("enteredkeyword" -> "\"enteredvalueword\""))
+      found <- Vector("enteredkeyword","enteredvalueword").traverse(searched)
+      inCatalogue <- Vector("enteredkeyword","enteredvalueword").traverse(listed)
+      byName <- (searched("namedneedle"),listed("namedneedle")).tupled
+      after <- version(a.id)
+      _ <- IO {
+        assertEquals(found,Vector.fill(2)(List.empty[String]))
+        assertEquals(inCatalogue,Vector.fill(2)(Vector.empty[String]))
+        assertEquals(byName,(List(a.id),Vector(a.id)))
+        assertEquals((before.size,after),(1,before))
+      }
+    yield ()
+  }}
 
   test("an edit takes effect whole or not at all, and the store refuses a revision an artifact already has") { run { f => for
     a <- open(f)

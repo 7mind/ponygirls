@@ -41,7 +41,8 @@ function htmlLines(node, text) {
 }
 
 /** Render with original UTF-16 offsets. Returned HTML still requires sanitization. A control with a `name` carries
- * it as `data-manure-key`, the glyph of a task-list item its number as `data-manure-task`. */
+ * it as `data-manure-key`, the glyph of a task-list item its number as `data-manure-task`; `declared` is how many
+ * elements carry one of the two. */
 export function renderMarkdown(text) {
   // Match the existing GFM dialect: footnote-like syntax is a reference link,
   // not a generated footnote section with no original heading source.
@@ -82,6 +83,7 @@ export function renderMarkdown(text) {
   }
   const tree = raw(html, {file:{value:text}});
   const ranges = new WeakMap();
+  let declared = 0;
   visit(tree, node => {
     let saved;
     if (node.type === 'element') {
@@ -92,9 +94,10 @@ export function renderMarkdown(text) {
       const task = node.properties.dataManureTask;
       delete node.properties.dataManureTask;
       delete node.properties.dataManureKey;
-      if (typeof task === 'string' && task.startsWith(`${nonce}-`)) node.properties.dataManureTask = task.slice(nonce.length + 1);
+      if (typeof task === 'string' && task.startsWith(`${nonce}-`)) { node.properties.dataManureTask = task.slice(nonce.length + 1); declared++; }
       else if (NAMED_CONTROLS.has(node.tagName) && typeof node.properties.name === 'string' && node.properties.name !== '') {
         node.properties.dataManureKey = node.properties.name;
+        declared++;
       }
     }
     if (saved) ranges.set(node, saved);
@@ -168,5 +171,5 @@ export function renderMarkdown(text) {
     }
   }
   sections(tree, text.length);
-  return {html:toHtml(tree), sources};
+  return {html:toHtml(tree), sources, declared};
 }

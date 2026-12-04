@@ -10,12 +10,14 @@ import functools
 import hashlib
 import http.client
 import json
+import math
 import os
 import posixpath
 import re
 import selectors
 import socket
 import stat
+import struct
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
@@ -1432,20 +1434,92 @@ class ExpressionSearch:
         return pending_note(self.page.get("pending", 0))
 
 
+@dataclass(frozen=True)
+class JsonText:
+    """One JSON value as its text: what Manure stores for a key, character for character.
+
+    Values are handed over as texts because Python cannot hold every JSON number (an integer of more than 4,300
+    digits, a number beyond a double). `value()` decodes one when that is wanted; `dumps_json` writes a result that
+    holds texts. `set_values` sends a `JsonText` as it is and any other value as Python's JSON encoder writes it.
+    """
+    text: str
+
+    def value(self) -> Any:
+        """The value as Python holds it: a number without fraction or exponent as an `int`, any other as the nearest
+        `float`. A number Python cannot hold (an integer beyond its conversion limit, a number beyond a double)
+        raises `ValueError`."""
+        return json.loads(self.text, parse_float=_finite, parse_constant=_no_constant)
+
+
+def _no_constant(_: str) -> Any:
+    raise ValueError("not JSON")
+
+
+def _finite(text: str) -> float:
+    number = float(text)
+    if math.isinf(number):
+        raise ValueError("a number beyond a double")
+    return number
+
+
+def _unique_names(pairs: list[tuple[str, Any]]) -> None:
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names):
+        raise ValueError("a name twice")
+
+
+def is_json_text(text: Any) -> bool:
+    """Whether `text` is one JSON value in which no object has a name twice. No number is converted, so the answer
+    does not depend on what Python can hold."""
+    if not isinstance(text, str):
+        return False
+    try:
+        json.loads(text, object_pairs_hook=_unique_names, parse_int=_no_number, parse_float=_no_number,
+                   parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _no_number(_: str) -> None:
+    return None
+
+
+def _ascii_json(text: str) -> str:
+    """JSON text with every character outside ASCII written as its escape. JSON has such characters in strings
+    only, so the value is the same."""
+    return re.sub(r"[^\x00-\x7f]", lambda found: "".join(
+        f"\\u{unit:04x}" for (unit,) in struct.iter_unpack(">H", found.group().encode("utf-16-be", "surrogatepass"))), text)
+
+
+def dumps_json(value: Any, *, ensure_ascii: bool = True, **options: Any) -> str:
+    """`json.dumps` of `value`, in which every `JsonText` stands as its own text, digit for digit."""
+    # The marker is made after `value` exists, so no string of `value` holds it.
+    marker = uuid4().hex
+    texts: list[str] = []
+
+    def text_of(item: Any) -> str:
+        if not isinstance(item, JsonText) or not is_json_text(item.text):
+            raise TypeError("not JSON")
+        texts.append(item.text if not ensure_ascii else _ascii_json(item.text))
+        return f"{marker}:{len(texts) - 1}"
+    dumped = json.dumps(value, default=text_of, ensure_ascii=ensure_ascii, **options)
+    return re.sub(f'"{marker}:([0-9]+)"', lambda found: texts[int(found.group(1))], dumped)
+
+
 def _value_text(value: Any) -> str:
     """A value as the JSON text the server stores for it."""
     try:
-        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return dumps_json(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     except (TypeError, ValueError, RecursionError):
-        raise ManureError("bad-envelope", "a value is not JSON") from None
+        raise ManureError("bad-envelope", "a value is not JSON as Python writes it; pass JsonText for other JSON") from None
 
 
-def _value_of(text: str) -> Any:
-    """The value of a stored JSON text. The server accepts only JSON, nested no deeper than a parser allows."""
-    try:
-        return json.loads(text)
-    except (ValueError, RecursionError):
-        raise ManureError("bad-envelope", "invalid current response") from None
+def _stored_text(text: str) -> JsonText:
+    """A value of a response. The server stores JSON only; anything else is no answer of it."""
+    if not is_json_text(text):
+        raise ManureError("bad-envelope", "invalid current response")
+    return JsonText(text)
 
 
 def _value_change(values: dict[str, Any] | None, remove: list[str] | None) -> cp.ValueChange:
@@ -1860,16 +1934,18 @@ class ManureClient:
     def _values_result(values: cp.ArtifactValues) -> dict[str, Any]:
         return {"artifact_id": values.artifactId, "editable": values.editable, "revision": values.revision,
                 "updated_at": values.updatedAt,
-                "values": {entry.key: _value_of(entry.json) for entry in values.entries}}
+                "values": {entry.key: _stored_text(entry.json) for entry in values.entries}}
 
     def get_values(self, artifact_id: str) -> dict[str, Any]:
-        """What readers entered: every key with its JSON value, the revision and whether the artifact is editable."""
+        """What readers entered: every key with its value as `JsonText`, the revision and whether the artifact is
+        editable."""
         self._require_token(); self._check_id(artifact_id)
         return self._values_result(self._current(cp.Command_GetValues(artifact_id), cp.Result_ValuesInfo).values)
 
     def set_values(self, artifact_id: str, values: dict[str, Any] | None = None,
                    remove: list[str] | None = None) -> dict[str, Any]:
-        """One edit of an editable artifact: `values` are set, `remove` are removed, together. Sent at most once."""
+        """One edit of an editable artifact: `values` are set, `remove` are removed, together. Sent at most once.
+        A value is a `JsonText`, sent as it is, or anything `json.dumps` writes (a float is a double)."""
         self._require_token(); self._check_id(artifact_id)
         change = _value_change(values, remove)
         return self._values_result(self._current(cp.Command_PutValues(artifact_id, change), cp.Result_ValuesInfo).values)
@@ -1886,7 +1962,7 @@ class ManureClient:
         self._require_token(); self._check_id(artifact_id)
         page = self._current(cp.Command_ListEdits(artifact_id, before, limit), cp.Result_EditHistory).page
         return {"edits": [{"revision": edit.revision, "created_at": edit.createdAt, "author": edit.author,
-                           "set": {entry.key: _value_of(entry.json) for entry in edit.change.set},
+                           "set": {entry.key: _stored_text(entry.json) for entry in edit.change.set},
                            "remove": list(edit.change.remove)} for edit in page.edits],
                 "next_before": page.nextBefore}
 
