@@ -13,7 +13,7 @@ import org.http4s.implicits.*
 import java.net.URI
 import java.net.http.{HttpClient,HttpRequest,HttpResponse,WebSocket}
 import java.util.UUID
-import java.util.concurrent.{CompletableFuture,CompletionStage,LinkedBlockingQueue,TimeUnit}
+import java.util.concurrent.{CompletableFuture,CompletionStage,CountDownLatch,LinkedBlockingQueue,TimeUnit}
 import scala.concurrent.duration.*
 
 /** PostgreSQL-only: what the server records of the operations a client sends over the browser's WebSocket and over the
@@ -23,18 +23,28 @@ final class OperationRecordHttpTest extends munit.FunSuite {
   override val munitTimeout=45.seconds
   private val text="PRIVATE-QUERY-TEXT"
   private val waitSeconds=10L
-  /** The query embedding: it takes `takes` on the record's clock, then fails with `failure` or answers. */
+  private val search=Operation.Search(SearchQuery(text,SearchMode.Semantic,SearchFilter(None,None,None,None,Nil),1,0))
+  /** A query embedding that waits until `release`; `entered` says that it waits. */
+  private final class Hold { val entered=new CountDownLatch(1); val release=new CountDownLatch(1) }
+  /** The query embedding: it waits while a case holds it, takes `takes` on the record's clock, then fails with `failure` or answers. */
   private final class TimedEmbedder(clock: OperationClock) extends Embedder {
     @volatile var takes: FiniteDuration=Duration.Zero
     @volatile var failure: Option[DomainError]=None
-    def query(owner: String,text: String): IO[List[Double]] = clock.advance(takes) *> failure.fold(IO.pure(List(1.0,0.0,0.0)))(IO.raiseError)
+    @volatile var hold: Option[Hold]=None
+    def query(owner: String,text: String): IO[List[Double]] =
+      hold.fold(IO.unit)(held => IO.interruptible { held.entered.countDown(); held.release.await() }) *> clock.advance(takes) *> failure.fold(IO.pure(List(1.0,0.0,0.0)))(IO.raiseError)
     def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("no document embedding"))
   }
   /** A transport's semantic search for `text` by user `a`: the code of the failure it was answered, or `ok`. */
   private final case class Transport(name: String,operation: String,search: () => String)
-  /** `secrets`: the session cookie's value and the bearer token the transports present. */
-  private final class Served(embedder: TimedEmbedder,log: WorkerLog,val transports: List[Transport],val secrets: List[String]) {
+  /** The browser's socket of user `a`: a frame sent with its request id, the next answer, and the capacity of its queue of operations. */
+  private final case class BrowserSocket(send: Operation => UUID,receive: () => ServerEnvelope,queueCapacity: Int)
+  /** `secrets`: the session cookie's value and the bearer token the transports present. `call`: the answer to an MCP
+    * `tools/call` of a name with arguments. */
+  private final class Served(embedder: TimedEmbedder,log: WorkerLog,val transports: List[Transport],val secrets: List[String],val socket: BrowserSocket,val call: (String,Json) => Json) {
     def lines: List[String] = log.lines
+    /** Query embeddings wait from now until the returned hold is released. */
+    def hold(): Hold = { val held=new Hold; embedder.takes=Duration.Zero; embedder.failure=None; embedder.hold=Some(held); held }
     /** One search over `transport` that takes `takes` and ends as `failure` says: its answer, and the lines it left. */
     def search(transport: Transport,takes: FiniteDuration,failure: Option[DomainError]): (String,List[String]) = {
       val before=lines.size; embedder.takes=takes; embedder.failure=failure
@@ -81,32 +91,35 @@ final class OperationRecordHttpTest extends munit.FunSuite {
             }
             val socket=client.newWebSocketBuilder().header("Origin",config.allowedOrigin).header("Cookie",s"chronicle_session=$secret")
               .buildAsync(URI.create(s"ws://127.0.0.1:${server.address.getPort}/api/ws"),listener).get(waitSeconds,TimeUnit.SECONDS)
-            def browser(operation: Operation): Result = {
+            def send(operation: Operation): UUID = {
               val id=UUID.randomUUID()
               socket.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(id,operation)).noSpaces,true).get(waitSeconds,TimeUnit.SECONDS)
-              val reply=inbox.poll(waitSeconds,TimeUnit.SECONDS)
-              assert(reply!=null,"correlated WebSocket response required"); assertEquals(reply.requestId,id)
-              reply.result
+              id
             }
-            def browserSearch(): String = browser(Operation.Search(SearchQuery(text,SearchMode.Semantic,SearchFilter(None,None,None,None,Nil),1,0))) match {
+            def receive(): ServerEnvelope = { val reply=inbox.poll(waitSeconds,TimeUnit.SECONDS); assert(reply!=null,"WebSocket response required"); reply }
+            def browser(operation: Operation): Result = { val id=send(operation); val reply=receive(); assertEquals(reply.requestId,id); reply.result }
+            def browserSearch(): String = browser(search) match {
               case Result.Error(failure) => failure.code
               case _: Result.Search => OperationRecord.ok
               case other => fail(s"unexpected answer to Search: ${other.getClass.getSimpleName}")
             }
-            def mcpSearch(): String = {
-              val call=Json.obj("jsonrpc"->Json.fromString("2.0"),"id"->Json.fromInt(1),"method"->Json.fromString("tools/call"),"params"->Json.obj("name"->Json.fromString("search_sessions"),
-                "arguments"->Json.obj("query"->Json.fromString(text),"mode"->Json.fromString("semantic"))))
+            def mcp(tool: String,arguments: Json): Json = {
+              val call=Json.obj("jsonrpc"->Json.fromString("2.0"),"id"->Json.fromInt(1),"method"->Json.fromString("tools/call"),"params"->Json.obj("name"->Json.fromString(tool),"arguments"->arguments))
               val request=HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:${server.address.getPort}/mcp")).header("Content-Type","application/json").header("Accept","application/json, text/event-stream")
                 .header("Authorization",s"Bearer $token").timeout(java.time.Duration.ofSeconds(waitSeconds)).POST(HttpRequest.BodyPublishers.ofString(call.noSpaces)).build()
               val response=client.send(request,HttpResponse.BodyHandlers.ofString())
               assertEquals(response.statusCode(),200)
-              val result=Wire.parse(response.body()).hcursor.downField("result")
+              Wire.parse(response.body())
+            }
+            def mcpSearch(): String = {
+              val result=mcp("search_sessions",Json.obj("query"->Json.fromString(text),"mode"->Json.fromString("semantic"))).hcursor.downField("result")
               if(result.get[Boolean]("isError").toOption.contains(true)) Wire.parse(result.downField("content").downN(0).get[String]("text").toOption.get).hcursor.get[String]("code").toOption.get
               else OperationRecord.ok
             }
             try {
               assert(browser(Operation.Hello(List(Wire.versions.current))).isInstanceOf[Result.Hello])
-              run(new Served(embedder,log,List(Transport("browser","Search",() => browserSearch()),Transport("mcp","search_sessions",() => mcpSearch())),List(secret,token)))
+              run(new Served(embedder,log,List(Transport("browser","Search",() => browserSearch()),Transport("mcp","search_sessions",() => mcpSearch())),List(secret,token),
+                BrowserSocket(send,() => receive(),services.http.socketQueueCapacity),mcp))
             } finally { socket.abort(); client.close() }
           }}
       }
@@ -137,5 +150,36 @@ final class OperationRecordHttpTest extends munit.FunSuite {
       assertEquals(OperationLine.fields(recorded).keySet,Set("transport","operation","outcome","millis","user"),recorded)
       (text :: served.secrets).foreach(hidden => assert(!recorded.contains(hidden),recorded))
     }
+  }}
+  test("an operation refused because its socket's queue is full is answered unavailable and recorded once; the operations that wait in the queue leave no line while they wait") { withServer { served =>
+    val held=served.hold()
+    try {
+      val running=served.socket.send(search)
+      assert(held.entered.await(waitSeconds,TimeUnit.SECONDS),"the first search did not reach its query embedding")
+      val waiting=List.fill(served.socket.queueCapacity)(served.socket.send(search))
+      val refused=served.socket.send(search)
+      assertEquals(served.socket.receive(),ServerEnvelope(refused,Result.Error(Failure("unavailable","socket operation queue is full"))))
+      assertEquals(served.lines.map(OperationLine.fields),List(Map("transport"->"browser","operation"->"Search","outcome"->"unavailable","millis"->"0","user"->"a")))
+      held.release.countDown()
+      (running :: waiting).foreach { id => val answer=served.socket.receive(); assertEquals(answer.requestId,id); assert(answer.result.isInstanceOf[Result.Search],answer.result.getClass.getSimpleName) }
+      assertEquals(served.lines.size,1,"the operations that waited ended fast and successfully")
+    } finally held.release.countDown()
+  }}
+  test("an MCP call of a catalog tool with arguments the server refuses is answered -32602 and recorded once as invalid; a call of a name outside the catalog is answered -32602 and leaves no line") { withServer { served =>
+    def refusal(answer: Json): (Option[Int],Option[String]) = { val error=answer.hcursor.downField("error"); (error.get[Int]("code").toOption,error.get[String]("message").toOption) }
+    val refused=(Some(-32602),Some("Invalid tool name or arguments"))
+    assertEquals(refusal(served.call("search_sessions",Json.obj("query"->Json.fromString(text),"mode"->Json.fromString("no-such-mode")))),refused)
+    assertEquals(served.lines.map(OperationLine.fields),List(Map("transport"->"mcp","operation"->"search_sessions","outcome"->"invalid","millis"->"0","user"->"a")))
+    assertEquals(refusal(served.call(text,Json.obj("query"->Json.fromString(text)))),refused)
+    assertEquals(served.lines.size,1,"a name outside the catalog leaves no line")
+  }}
+  test("the MCP-test operations leave no line: a read and a cancellation of a run that does not exist are answered their failure") { withServer { served =>
+    val instance=UUID.randomUUID(); val run=UUID.randomUUID()
+    List(Operation.ReadMcpTest(instance,run,0L,1),Operation.CancelMcpTest(instance,run)).foreach { operation =>
+      val id=served.socket.send(operation); val answer=served.socket.receive()
+      assertEquals(answer.requestId,id)
+      assertEquals(answer.result match { case Result.Error(failure) => failure.code; case other => other.getClass.getSimpleName },"mcp-run-uncertain",operation.getClass.getSimpleName)
+    }
+    assertEquals(served.lines,Nil)
   }}
 }
