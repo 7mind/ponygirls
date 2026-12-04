@@ -30,8 +30,9 @@ final class PostgresAccountUnits(private[chronicle] val db: Database) extends Ac
   def write[A](work: AccountUnit => A): A = db.transaction(c => work(joined(c)))
   def read[A](work: AccountReading => A): A = db.transaction(c => work(new PostgresAccountUnits.Reading(c)))
   /** The unit of the transaction its caller runs on `c`: for the PostgreSQL code that judges a credential inside a
-    * transaction of its own (a raw window, the run authority, an owner's mutation until those have their port). No
-    * member of the port. Nothing is committed, rolled back or closed here. */
+    * transaction of its own. That is the raw store's reads of a browser session, whose port has the session judged
+    * in the read's own unit (PostgresRawStore), and, until those have their port, the run authority and an owner's
+    * mutation. No member of the port. Nothing is committed, rolled back or closed here. */
   private[chronicle] def joined(c: Connection): AccountUnit = new PostgresAccountUnits.Joined(c,db.profiles.preferred.profile)
 }
 private object PostgresAccountUnits {
