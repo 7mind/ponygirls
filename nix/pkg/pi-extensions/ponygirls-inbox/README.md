@@ -11,7 +11,7 @@ Home Manager loads this extension with the other ponygirls extensions after the
 next configuration activation. To try it without activation:
 
 ```bash
-pi -e ./nix/pkg/pi-extensions/ponygirls-decisions
+pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
 ```
 
 - `/decisions` or **⌃⌥D** opens the project's pending inbox (⌃ = Control, ⌥ = Alt).
@@ -262,7 +262,7 @@ SQLite journal/WAL sidecars).
 ## Validation
 
 ```bash
-nix build .#checks.x86_64-linux.ponygirls-decisions
+nix build .#checks.x86_64-linux.ponygirls-inbox
 ```
 
 The check typechecks against the pinned Pi API and runs storage contracts,

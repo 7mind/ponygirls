@@ -60,7 +60,7 @@ test("colour means state: attention for a waiting direct message, error for offl
   }
 });
 
-test("the badge has its own place on the border, after the decision inbox", () => {
+test("the badge has its own place on the border, after the inbox", () => {
   assert.equal(BORDER_ORDER.blabber, 45);
-  assert.ok(BORDER_ORDER.decisions < BORDER_ORDER.blabber && BORDER_ORDER.blabber < BORDER_ORDER.cuckoo);
+  assert.ok(BORDER_ORDER.inbox < BORDER_ORDER.blabber && BORDER_ORDER.blabber < BORDER_ORDER.cuckoo);
 });
