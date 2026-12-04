@@ -19,7 +19,8 @@
 -- `DOWN034.result|<outcome>`. `absent`: under the name ch_sessions is nothing or an ordinary table (the move has not run
 -- here, or the earlier release's table is there), nothing to do, exit 0. The same answer where a dry run or an apply
 -- finds an ordinary table there only once it has its lock (and a preflight a table or nothing at its snapshot):
--- another transaction took the view away and put the table under the name while the script waited for its lock;
+-- another transaction took the view away and put the table under the name while the script waited for its lock.
+-- The script gives that answer as soon as it has the lock, before it asks for either of its two other locks;
 -- nothing is changed. `refused-another-relation`: under the name is a
 -- relation that is neither a table nor a view (a materialized view, a foreign or partitioned table, a sequence, a
 -- composite type, an index); the line `DOWN034.relation|<kind>` before it carries its kind as the catalog names it
@@ -187,15 +188,17 @@ ROLLBACK;
 \echo DOWN034.result|refused-another-relation
 DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: what is under the name ch_sessions is neither the view that migration 034 leaves nor a table'; END $$;
 \endif
-LOCK TABLE public.ch_users IN SHARE MODE;
-LOCK TABLE public.ponygirls_account_sessions IN ACCESS EXCLUSIVE MODE;
 \endif
--- The same checks again, in the transaction that changes: what is under the name now, which nothing replaces while this
--- transaction holds it. (In the preflight: at its snapshot.) They answer as the first checks do, an ordinary table
--- among the answers: where another transaction took the view away and put a table under the name while this script
--- waited for its lock, the lock that it was given is on that table, there is no move to take back, and the script
--- says so as its first check would have, `absent`, and exits 0. (Nothing under the name is answered the same way; in
--- a dry run and an apply that cannot be, since the first lock holds what the name has.)
+-- The same checks again, inside the transaction: in a dry run and an apply on what the first lock holds, which nothing
+-- replaces while this transaction holds it, and before either of the two other locks is asked for; in a preflight at
+-- its snapshot. They answer as the first checks do, and no answer but one needs a further lock, so the script gives
+-- it here and does not wait for a lock that it would not use: a relation of another kind (a partitioned table, which
+-- LOCK TABLE takes) is refused with its two lines; an ordinary table is the state before the move, `absent`, exit 0
+-- (another transaction took the view away and put a table under the name while this script waited for its lock: the
+-- lock that it was given is on that table, and there is no move to take back); a view that is not the migration's is
+-- refused. (Nothing under the name is answered as a table is; a dry run and an apply cannot find that, since their
+-- first lock holds what the name has.) Only with the migration's view under the name does the script go on to its
+-- two other locks, in their order.
 SELECT coalesce((SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass('public.ch_sessions')), '') AS d_kind \gset
 SELECT :'d_kind' NOT IN ('', 'r', 'v') AS d_other \gset
 \if :d_other
@@ -220,6 +223,11 @@ SELECT coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclas
 ROLLBACK;
 \echo DOWN034.result|refused-another-view
 DO $$ BEGIN RAISE EXCEPTION 'down-034 refused before any change: the view under the name ch_sessions is not the one that migration 034 leaves'; END $$;
+\endif
+\if :d_preflight
+\else
+LOCK TABLE public.ch_users IN SHARE MODE;
+LOCK TABLE public.ponygirls_account_sessions IN ACCESS EXCLUSIVE MODE;
 \endif
 WITH judged AS (
   SELECT s.id, coalesce(u.enabled, false) AS enabled,

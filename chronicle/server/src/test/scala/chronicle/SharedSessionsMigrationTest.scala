@@ -566,12 +566,12 @@ FOR EACH ROW WHEN (
     /** The view of 034 again and its preflight; then the apply with that preflight's plan, or the dry run, which waits
       * for its lock while the holder does `during` (`behindItsLock`). The script's exit, its lines, and the SQLSTATE
       * of each error that it ended with. */
-    def waiting(dryRun: Boolean,released: Future[CheckChild.Result] => Unit = _ => (),keeps: Boolean=false)(during: Connection => Unit): (Int,List[String],List[String]) = {
+    def waiting(dryRun: Boolean,released: Future[CheckChild.Result] => Unit = _ => (),keeps: Boolean=false,echo: Boolean=false)(during: Connection => Unit): (Int,List[String],List[String]) = {
       db.transaction { c => clear(c); migrate(c) }
       val (preflightExit,preflight)=down(config)
       assertEquals((preflightExit,preflight.last,db.transaction(under)),(0,"DOWN034.result|preflight-complete",(Some("v"),Some(view))),preflight.mkString("\n"))
       val variables=if(dryRun) List("mode"->"dry-run") else List("mode"->"apply","apply_irreversible"->"yes","confirm_database"->database,"expect_plan"->printed(preflight)("DOWN034.plan"))
-      val ran=behindItsLock(config,db,("VERBOSITY"->"sqlstate")::variables,released=released,keeps=keeps)(during)
+      val ran=behindItsLock(config,db,(if(echo) List("ECHO"->"queries") else Nil)++(("VERBOSITY"->"sqlstate")::variables),released=released,keeps=keeps)(during)
       (ran.exit,ran.out.linesIterator.toList,states(ran))
     }
     /** The refusal of a relation of `kind`: its two lines and no other, so that no plan was offered, and the script's
@@ -582,6 +582,14 @@ FOR EACH ROW WHEN (
       (("p"->partitioned)::refusedByTheLock).foreach { (kind,make) =>
         assertEquals((waiting(dryRun)(holder => exec(holder,"DROP VIEW ch_sessions",make)),state()),(refused(kind),before.copy(_1=Some(kind))),s"$make, dry run $dryRun")
       }
+      // Without its lock the script goes no further. Its lines alone do not show that: the check that follows the
+      // lock would refuse the same relation with the same two lines. So the statements are read (with ECHO=queries
+      // psql prints each as it sends it): after the refused lock the script sends the read of its record, ROLLBACK
+      // and its refusal, and nothing that reads the catalog or asks for a lock.
+      val sent=waiting(dryRun,echo=true)(holder => exec(holder,"DROP VIEW ch_sessions",materialized))._2.filter(_.nonEmpty)
+      val afterItsLock=sent.drop(sent.indexOf("END $$;")+1)
+      assertEquals((sent.contains("END $$;"),afterItsLock.filterNot(_.startsWith("DOWN034.")).map(_.takeWhile(_!=' ').stripSuffix(";")),afterItsLock.filter(line => line.contains("pg_class") || line.contains("LOCK TABLE")),afterItsLock.filter(_.startsWith("DOWN034."))),
+        (true,List("SELECT","ROLLBACK","DO"),Nil,List("DOWN034.relation|m","DOWN034.result|refused-another-relation")),s"what the script sends after its refused lock, dry run $dryRun")
       // The view dropped behind the lock and nothing put there: PostgreSQL's own error, and no refusal of the script's.
       assertEquals((waiting(dryRun)(holder => exec(holder,"DROP VIEW ch_sessions")),state()),((3,List(s"DOWN034.database|$database"),List("42P01")),before.copy(_1=None)),s"nothing under the name, dry run $dryRun")
       // The refusal stands, under the kind that was refused, whatever the name holds afterwards: without its lock the
@@ -653,10 +661,18 @@ FOR EACH ROW WHEN (
     }
     /** What is under the name, the ledger row, Chronicle's triggers on the library's table, and how many sessions it holds. */
     def state()=db.transaction(c => (kindUnder(c),ledger(c),triggersOf(c,"ponygirls_account_sessions").map(_._1),Sql.one(c,"SELECT count(*) FROM ponygirls_account_sessions")(_.getInt(1))))
+    // The script gives this answer as soon as it has its first lock, before it asks for either of its two other
+    // locks, which a table under the name does not need: a reader of the library's table, a session of its own that
+    // has that table shared from before the script starts until the script has ended, does not keep the answer back
+    // (the script's third lock would wait for the reader, and end with 55P03 after the script's 5 s).
     List(false,true).foreach { dryRun =>
       val plan=preflight()
-      val ran=behindItsLock(config,db,("VERBOSITY"->"sqlstate")::(if(dryRun) List("mode"->"dry-run") else apply(plan)))(holder => exec(holder,("DROP VIEW ch_sessions"::earlierSessions)*))
-      assertEquals(((ran.exit,ran.out.linesIterator.toList,states(ran)),state()),((0,List(s"DOWN034.database|$database","DOWN034.result|absent"),Nil),(Some("r"),true,triggers,Some(1))),s"a table under the name behind the lock, dry run $dryRun")
+      val (reader,_)=barrier(config)
+      val ran=try {
+        exec(reader,"LOCK TABLE ponygirls_account_sessions IN ACCESS SHARE MODE")
+        behindItsLock(config,db,("VERBOSITY"->"sqlstate")::(if(dryRun) List("mode"->"dry-run") else apply(plan)))(holder => exec(holder,("DROP VIEW ch_sessions"::earlierSessions)*))
+      } finally let(reader)
+      assertEquals(((ran.exit,ran.out.linesIterator.toList,states(ran)),state()),((0,List(s"DOWN034.database|$database","DOWN034.result|absent"),Nil),(Some("r"),true,triggers,Some(1))),s"a table under the name behind the lock, the library's table held by a reader, dry run $dryRun")
       // The table is empty and the session is in the library's table still: the migration's view again.
       db.transaction { c => exec(c,"DROP TABLE ch_sessions"); migrate(c) }
     }
