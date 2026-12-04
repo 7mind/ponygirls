@@ -61,7 +61,7 @@ export interface PonyAction {
   readonly command: string;
 }
 
-/** What an entry shows now: the state on its row and the facts of its widget. */
+/** What an entry shows now: the state on its row and the facts of its widget. A segment without text is not drawn. */
 export interface PonySummary {
   readonly state: FactsState;
   readonly facts: readonly FactGroup[];
@@ -106,10 +106,15 @@ const ACTION_KEY = /^[a-z0-9?]$/;
 const RESERVED_KEYS: ReadonlySet<string> = new Set(["q"]);
 const KNOWN_STATES: Readonly<Record<UiState, true>> = { ok: true, running: true, attention: true, error: true, settled: true };
 
-/** One displayable line: control characters become blanks, so no text can move the cursor or restyle the pane. */
-function line(value: unknown, what: string): string {
+/** A text as it is drawn: control characters become blanks, so no text can move the cursor or restyle the pane. */
+function drawn(value: unknown, what: string): string {
   if (typeof value !== "string") throw new Error(`${what} is not a string`);
-  const text = value.replace(CONTROL_CHARACTERS, " ").trim().slice(0, TEXT_LIMIT);
+  return value.replace(CONTROL_CHARACTERS, " ").trim().slice(0, TEXT_LIMIT);
+}
+
+/** A text the overview cannot do without: a name, a label, a state. */
+function line(value: unknown, what: string): string {
+  const text = drawn(value, what);
   if (text === "") throw new Error(`${what} is empty`);
   return text;
 }
@@ -166,28 +171,40 @@ export function checkPonyEntry<Context>(value: unknown): PonyEntry<Context> {
   };
 }
 
-function segment(value: unknown, what: string): FactSegment {
+/** Null for a segment with nothing to draw: text an extension passes on (a question, an objective) may be blank. */
+function segment(value: unknown, what: string): FactSegment | null {
   const offered = record(value, what);
-  const text = line(offered.text, `${what}.text`);
-  return offered.state === undefined ? { text } : { text, state: uiState(offered.state, `${what}.state`) };
+  const text = drawn(offered.text, `${what}.text`);
+  const state = offered.state === undefined ? null : uiState(offered.state, `${what}.state`);
+  if (text === "") return null;
+  return state === null ? { text } : { text, state };
 }
 
-function fact(value: unknown, what: string): Fact {
+/** Null for a fact whose every segment has nothing to draw. */
+function fact(value: unknown, what: string): Fact | null {
   const offered = record(value, what);
-  return {
-    label: line(offered.label, `${what}.label`),
-    value: list(offered.value, `${what}.value`).map((item, index) => segment(item, `${what}.value[${index}]`)),
-  };
+  const label = line(offered.label, `${what}.label`);
+  const segments = list(offered.value, `${what}.value`).flatMap((item, index) => {
+    const checked = segment(item, `${what}.value[${index}]`);
+    return checked === null ? [] : [checked];
+  });
+  return segments.length === 0 ? null : { label, value: segments };
 }
 
-/** What `summary` returned, as the overview draws it, or an Error that names what is wrong with it. */
+/**
+ * What `summary` returned, as the overview draws it, or an Error that names what is wrong with it. A segment
+ * that is blank is left out, and so is a fact left without segments.
+ */
 export function checkPonySummary(value: unknown): PonySummary {
   const offered = record(value, "summary");
   const state = record(offered.state, "summary.state");
   return {
     state: { text: line(state.text, "summary.state.text"), state: uiState(state.state, "summary.state.state") },
     facts: list(offered.facts, "summary.facts").map((group, groupIndex) =>
-      list(group, `summary.facts[${groupIndex}]`).map((item, index) => fact(item, `summary.facts[${groupIndex}][${index}]`))),
+      list(group, `summary.facts[${groupIndex}]`).flatMap((item, index) => {
+        const checked = fact(item, `summary.facts[${groupIndex}][${index}]`);
+        return checked === null ? [] : [checked];
+      })),
   };
 }
 
