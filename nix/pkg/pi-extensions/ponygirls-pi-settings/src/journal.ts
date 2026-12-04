@@ -109,3 +109,47 @@ export class SessionSettingReader<T> {
     return this.outcome.value;
   }
 }
+
+/** What tells one state of a session from another without copying it: the journal's signal and the leaf. */
+export interface SessionStateSource extends JournalSource {
+  /** The entry the branch ends at. Navigation moves it while the journal's count stays. */
+  getLeafId(): string | null;
+}
+
+type Derived<T> = { readonly failed: false; readonly value: T } | { readonly failed: true; readonly error: unknown };
+
+/**
+ * A value derived from the session, computed once for each state of it.
+ *
+ * For what a status on a timer shows of the journal (a sum over every entry) or of the branch (what lies between
+ * the root and the leaf): `getEntries()` and `getBranch()` copy what they return, and so does pi's own context
+ * usage. The state is the one JournalTail tells by (manager, header object, session id, entry count) and the
+ * leaf, which a navigation moves without adding an entry. `also` is what else the value depends on, compared by
+ * identity: the selected model for a value that depends on its context window, null when there is nothing.
+ *
+ * `compute` must depend on nothing else. A failure is kept like a value: the next reading of the same state
+ * throws it again without running `compute`.
+ */
+export class SessionMemo<T> {
+  private source: SessionStateSource | null = null;
+  private header: object | null = null;
+  private sessionId = "";
+  private count = -1;
+  private leafId: string | null = null;
+  private also: unknown = undefined;
+  private derived: Derived<T> | null = null;
+
+  read(source: SessionStateSource, also: unknown, compute: () => T): T {
+    const header = source.getHeader(), sessionId = source.getSessionId(), count = source.getEntryCount(), leafId = source.getLeafId();
+    const same = this.source === source && this.header === header && this.sessionId === sessionId && this.count === count &&
+      this.leafId === leafId && Object.is(this.also, also);
+    let derived = same ? this.derived : null;
+    if (derived === null) {
+      try { derived = { failed: false, value: compute() }; } catch (error) { derived = { failed: true, error }; }
+      this.source = source; this.header = header; this.sessionId = sessionId; this.count = count; this.leafId = leafId; this.also = also;
+      this.derived = derived;
+    }
+    if (derived.failed) throw derived.error;
+    return derived.value;
+  }
+}
