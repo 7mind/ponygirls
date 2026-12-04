@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { renderLayoutFrame } from '@earendil-works/pi-tui/dist/layout.js';
-import { CuckooView } from '../src/view.ts';
-import { REPORT_TYPE, capturedCheckpoint, checkpoint, checkpoints, reportText } from '../src/report.ts';
+import { CuckooView, cuckooOverview } from '../src/view.ts';
+import { REPORT_TYPE, cancelledCheckpoint, capturedCheckpoint, checkpoint, checkpoints, reportText } from '../src/report.ts';
 import { EDIT_TYPE, EMPTY_SET, MAX_CLOSED_SHOWN, currentSet, editRecord, knownIds, nextNumbers, previewEdit } from '../src/current.ts';
 import { currentBlocks, currentSummary, reportContent } from '../src/presentation.ts';
 
@@ -278,6 +278,72 @@ test('the badge counts the active objectives of the current set, and a click ope
   const lines = clean(f.views.at(-1).component.render(100));
   assert.ok(lines.some(line => /^▌ now │/.test(line)), 'the pane opened from the badge shows the published set');
   f.views.at(-1).component.handleInput(ESCAPE); await tick(); view.dispose(f.ctx);
+});
+
+// Specified Behavioral-Active / Blackbox-Atomic: what the /pony overview shows of the state behind the badge.
+const DEFAULT_SETTINGS = { enabledSource: 'default', policy: { kind: 'window', value: 15 } };
+/** The summary of a branch that is on by default and holds nothing yet, with `status` in place of that. */
+const overview = status => cuckooOverview({ reports: [], current: EMPTY_SET, enabled: true, fault: null, settings: DEFAULT_SETTINGS, lastCheckpointAt: null, ...status }, NOW);
+const ON_BY_DEFAULT = [{ text: 'on (default)', state: 'ok' }, { text: '15% of context-window capacity in additional tokens' }];
+const NO_REPORTS = { label: 'Record', value: [{ text: 'no reports on this branch yet' }, { text: '/cuckoo inquire now requests a checkpoint' }] };
+
+test('the /pony overview shows the switch with the count of the badge, where the switch comes from, the growth policy, the last checkpoint and the record', () => {
+  const entries = scenario(); const reports = checkpoints(entries); const set = currentSet(entries);
+  assert.deepEqual(overview({ reports, current: set, lastCheckpointAt: at(10) }), { state: { text: 'on · 4 objectives', state: 'ok' }, facts: [[
+    { label: 'Checkpoints', value: [...ON_BY_DEFAULT, { text: 'last 10m ago' }] },
+    { label: 'Record', value: [{ text: '4 objectives' }, { text: '3 rules' }] },
+  ]] });
+  assert.deepEqual(overview({}), { state: { text: 'on', state: 'ok' }, facts: [[{ label: 'Checkpoints', value: ON_BY_DEFAULT }, NO_REPORTS]] }, 'nothing yet: how to get a checkpoint');
+  assert.deepEqual(overview({ enabled: false, settings: { enabledSource: 'session', policy: { kind: 'tokens', value: 40000 } } }), { state: { text: 'off', state: 'settled' }, facts: [[
+    { label: 'Checkpoints', value: [{ text: 'off (session)', state: 'settled' }, { text: '40000 additional tokens' }] }, NO_REPORTS]] });
+  assert.deepEqual(overview({ reports, current: set, enabled: false, settings: { enabledSource: 'project', policy: { kind: 'relative', value: 20 } }, lastCheckpointAt: at(10) }), { state: { text: 'off · 4 objectives', state: 'settled' }, facts: [[
+    { label: 'Checkpoints', value: [{ text: 'off (project)', state: 'settled' }, { text: '20% relative token growth' }, { text: 'last 10m ago' }] },
+    { label: 'Record', value: [{ text: '4 objectives' }, { text: '3 rules' }] },
+  ]] }, 'off keeps the record of the branch');
+  const legacy = overview({ reports, lastCheckpointAt: at(10) });
+  assert.deepEqual(legacy.state, { text: 'on · 3 objectives', state: 'ok' }, 'like the badge: without a current set, the entries of the last valid report');
+  assert.deepEqual(legacy.facts[0][1], { label: 'Record', value: [{ text: '3 objectives' }, { text: '3 rules' }] });
+  const one = branchBuilder(); one.checkpoint('req-1', { objectives: [objective(null, 'Only one')], rules: [] }, 3);
+  assert.deepEqual(overview({ reports: checkpoints(one.entries), current: currentSet(one.entries), lastCheckpointAt: at(3) }), { state: { text: 'on · 1 objective', state: 'ok' }, facts: [[
+    { label: 'Checkpoints', value: [...ON_BY_DEFAULT, { text: 'last 3m ago' }] }, { label: 'Record', value: [{ text: '1 objective' }] }]] }, 'a count of zero is left out');
+  one.edit({ action: 'retire', id: 'AO1', reason: 'Dropped' }, 2);
+  const closed = overview({ reports: checkpoints(one.entries), current: currentSet(one.entries), lastCheckpointAt: at(3) });
+  assert.deepEqual(closed.state, { text: 'on · no objectives', state: 'ok' });
+  assert.deepEqual(closed.facts[0][1], { label: 'Record', value: [{ text: 'no active objectives or rules' }] });
+  assert.deepEqual(overview({ lastCheckpointAt: 'not a date' }).facts[0][0].value[2], { text: 'last not a date' }, 'a timestamp that is no date is shown as it is');
+});
+
+test('the /pony overview asks for attention where the badge warns: a fault, or a last checkpoint without a valid report', () => {
+  const entries = scenario(); const reports = checkpoints(entries); const set = currentSet(entries);
+  const superseded = cancelledCheckpoint('req-4', [], 'Checkpoint superseded by a new user prompt');
+  assert.deepEqual(overview({ reports: [...reports, superseded], current: set, lastCheckpointAt: at(1) }), { state: { text: 'attention · last checkpoint invalid', state: 'attention' }, facts: [[
+    { label: 'Checkpoints', value: [...ON_BY_DEFAULT, { text: 'last 1m ago' }] },
+    { label: 'Invalid report', value: [{ text: 'Checkpoint superseded by a new user prompt', state: 'attention' }] },
+    { label: 'Record', value: [{ text: '4 objectives' }, { text: '3 rules' }] },
+  ]] });
+  // The settings could not be read: the fault is all that is known.
+  assert.deepEqual(overview({ enabled: false, fault: 'Error: Invalid Cuckoo preference object', settings: null }), { state: { text: 'attention · inquiries stopped', state: 'attention' },
+    facts: [[{ label: 'Error', value: [{ text: 'Error: Invalid Cuckoo preference object', state: 'error' }] }]] });
+  // Unreadable standing questions stop inquiries; the settings and the record are still known.
+  assert.deepEqual(overview({ reports: [...reports, superseded], current: set, fault: 'Error: Invalid Cuckoo standing questions', lastCheckpointAt: at(1) }), { state: { text: 'attention · inquiries stopped', state: 'attention' }, facts: [[
+    { label: 'Error', value: [{ text: 'Error: Invalid Cuckoo standing questions', state: 'error' }] },
+    { label: 'Checkpoints', value: [...ON_BY_DEFAULT, { text: 'last 1m ago' }] },
+    { label: 'Invalid report', value: [{ text: 'Checkpoint superseded by a new user prompt', state: 'attention' }] },
+    { label: 'Record', value: [{ text: '4 objectives' }, { text: '3 rules' }] },
+  ]] }, 'the fault comes first');
+  const long = overview({ fault: `Error: ${'x'.repeat(200)}` });
+  assert.equal(long.facts[0][0].value[0].text, `Error: ${'x'.repeat(72)}…`, 'a long fault is cut to 80 characters');
+  assert.deepEqual(long.facts[0].map(fact => fact.label), ['Error', 'Checkpoints'], 'under a fault an empty list of reports is not reported as none');
+});
+
+test('the view hands out the state behind the badge as it was last published', () => {
+  const entries = scenario(); const reports = checkpoints(entries); const set = currentSet(entries);
+  const f = fixture(); const view = new CuckooView(() => {}, f.host, clock);
+  view.publish(f.ctx, reports, set, true, null);
+  assert.deepEqual(view.published(), { reports, current: set, enabled: true, fault: null });
+  view.publish(f.ctx, [], EMPTY_SET, false, 'Error: Invalid saved Cuckoo checkpoint');
+  assert.deepEqual(view.published(), { reports: [], current: EMPTY_SET, enabled: false, fault: 'Error: Invalid saved Cuckoo checkpoint' });
+  view.dispose(f.ctx);
 });
 
 test('without a terminal the status text states the current set before the saved checkpoints', async () => {
