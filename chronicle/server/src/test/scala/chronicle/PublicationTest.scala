@@ -102,9 +102,40 @@ object PublicationFixtures {
   * publication, through the ports. Their rows, statements, timeouts, locks and scripts stay in those suites. */
 abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite {
   import PublicationFixtures.*
-  override val munitTimeout=adapter.caseBound(5.minutes)
+  /** The bound of the case whose body this thread is starting, where a leg declared one for it
+    * ([[passagesRepeatBound]]). */
+  private val startingBound=new ThreadLocal[Duration]
+  /** The bound of a case of this suite: the suite's own, 5 minutes, or, for the one case that a leg gives a bound of
+    * its own, that bound; either of them through the adapter, from which every contract class takes its bound
+    * (`StoreAdapter.caseBound`, the leg's rule, which gives no shorter one than it is asked about).
+    *
+    * The mechanism is ClaimOrderLargeContract's, stated again here. munit (1.3.6) has a bound for a suite, not for a
+    * case, but asks for it each time a case starts: `BaseFunSuite.test` puts a call of `munitTimeout` before a case's
+    * body, on the thread that starts the body. The transform below sets [[startingBound]] around that start for the
+    * tagged case alone, and only on a leg that declares a bound for it: every other case, and that case on every other
+    * leg, is asked about with nothing set and has the suite's 5 minutes as its leg gives them. Were the bound asked
+    * for on another thread, or the transform not applied, the case would have the suite's bound too: the mechanism can
+    * fail only towards the shorter bound, and it cannot give the leg's bound to another case, since the thread's value
+    * is removed when the case's start returns. Of these members only the tag is read while the class is constructed
+    * (the cases are registered then): the thread's value, a leg's bound and the adapter's rule are read when a case
+    * starts. */
+  override def munitTimeout: Duration = adapter.caseBound(Option(startingBound.get).getOrElse(5.minutes))
+  /** Marks the case of a repeat after a failed part of the passages ("a repeat continues and publishes once: after a
+    * failed part of its passages …"): of the cases that one line registers, a case for each phase, that one alone. An
+    * object, so that it is there when the case is registered, wherever the cases stand in this class. */
+  private object PassagesRepeat extends munit.Tag("PassagesRepeat")
+  /** The bound that a leg declares for that case in the place of the suite's (None: the suite's). A leg states it as a
+    * named value, with what was measured and who decided it. */
+  protected def passagesRepeatBound: Option[FiniteDuration] = None
+  /** `test` under the bound a leg declares for it, read when the case starts. */
+  private def bounded(test: Test,declared: => Option[FiniteDuration]): Test = test.withBody(() => declared match {
+    case None => test.body()
+    case Some(bound) => startingBound.set(bound); try test.body() finally startingBound.remove()
+  })
+  override def munitTestTransforms: List[TestTransform] = super.munitTestTransforms :+ new TestTransform("a leg's own bound of a case",test =>
+    if(test.tags(PassagesRepeat)) bounded(test,passagesRepeatBound) else test)
   /** A case that needs these parts of its store: a case of the stores that have them (StorePart). */
-  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
+  private def on(needed: StorePart*)(options: munit.TestOptions)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(options)(body)
   /** The parts every case of a publication needs. */
   private val published=List(StorePart.Content,StorePart.Jobs,StorePart.Publications)
   /** A part of a publication that this store has: one of its last phase only on a store that has that phase. */
@@ -203,7 +234,7 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     Stop("passages",passages(640),StoreOperation.StagePassages(300),List("passages from 0"),stopped => List(s"passages from ${stepOfFirstPart(stopped.passageRows)}","pieces from 0")),
     Stop("pieces",dense(640),StoreOperation.StagePieces(600),List("passages from 0","pieces from 0"),stopped => List(s"pieces from ${stepOfFirstPart(stopped.pieceRows)}")),
     Stop("search entries",dense(640),StoreOperation.SearchEntries(600),List("passages from 0","pieces from 0"),_ => Nil)) if staged(part))
-  on(published*)(s"a repeat continues and publishes once: after a failed part of its $name a publication's next attempt asks its rows from the step the store kept, writes no finished phase again, calls no model and switches to the staged generation; a further call of the claim publishes nothing") { adapter.store(Fixtures.config()) { store =>
+  on(published*)(s"a repeat continues and publishes once: after a failed part of its $name a publication's next attempt asks its rows from the step the store kept, writes no finished phase again, calls no model and switches to the staged generation; a further call of the claim publishes nothing".withTags(if(name=="passages") Set(PassagesRepeat) else Set.empty)) { adapter.store(Fixtures.config()) { store =>
     val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted; val vectors=new Vectors
     val receipt=archive.ingest("a",request(values))
     refusing(store,part)
@@ -446,4 +477,22 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
 }
 final class PublicationDummyTest extends PublicationContract(MemoryAdapter)
 final class PublicationPostgresTest extends PublicationContract(PostgresAdapter)
-final class PublicationClickHouseTest extends PublicationContract(chronicle.storage.clickhouse.ClickHouseAdapter)
+final class PublicationClickHouseTest extends PublicationContract(chronicle.storage.clickhouse.ClickHouseAdapter) {
+  /** The bound of "a repeat continues and publishes once: after a failed part of its passages …" on this leg, and of
+    * that case alone: 15 minutes, where the suite's bound is 5, by the owner's standing rule for a contract case that
+    * does not fit this leg's bound (Q328: "that one case gets a declared bound there of three times its time measured
+    * at a load of about 50, rounded up to a multiple of 5 minutes, stated beside it with the measurement"), which the
+    * integrator applied to this case (slice H18).
+    *
+    * Measured on the engine of this tree at a load of about 50: 257.7 s. Three times 257.7 s is 773 s: 15 minutes.
+    * The case in whole runs of this leg's lane (chronicle/scripts/test-clickhouse.sh), with the host's 1-minute load
+    * over it. Under the suite's 5 minutes it passed, on the engine before this tree's, in 216.2, 218.7, 226.7 and
+    * 228.1 s at loads of 38 to 79 (four lanes at a14946bf4) and, on the engine of this tree, in 228.9 s at 18 to 30
+    * (median 22; 6c157075c) and in those 257.7 s at 40 to 74 (median 48; 6081211b2). The 5 minutes failed it at
+    * 301.7 s on this engine, load 53 to 143 (median 127; 96b36e812), and at 311.9 s on the one before, in another
+    * slice's tree in the same minutes. The case of the same repeat after a failed part of the pieces takes 30 to 36 s
+    * here. Nothing of the case is changed for the bound; in memory and on PostgreSQL it keeps the suite's bound, as
+    * every other case of the suite does on every leg. */
+  private val passagesRepeatOnClickHouse: FiniteDuration=15.minutes
+  override protected def passagesRepeatBound: Option[FiniteDuration] = Some(passagesRepeatOnClickHouse)
+}
