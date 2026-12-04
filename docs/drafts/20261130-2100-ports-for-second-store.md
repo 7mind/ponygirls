@@ -4338,3 +4338,87 @@ difference that the port allows):
   tag page, which are aggregates and no stored rows: PostgreSQL measures them by a statement and selects them by a
   second; the in-memory index and this storage measure the at most 300, or 100, values in the process, after the
   statement that aggregated them and before the port returns one.
+
+### 17.2 What was built
+
+- **The rows of a published generation** (`ChronicleKinds`, `ChronicleSearchRows.scala`; the layout number is 6).
+  The record of a part of pieces counts the tags of the pieces the part *adds* (the ordinals above the last one a
+  recorded part of the run added: a repeat's copies lie at or below it) as the staged generation's change of its
+  lineage's counts, `ch.gcount`; for a version less the tags of the parent's pieces at those ordinals, read by one
+  statement in the record's unit. The switch folds the changes into the lineage's counts, `ch.ltag` (a count that
+  reaches 0 is deleted), deletes them, and writes what a search reads of the source, also for a generation without
+  pieces: the scope row `ch.pub` and the tags' row `ch.pubtag` (`PublishedRows.publish`). Discarded embedding
+  parts, a deleted staged generation and a replaced lineage lose their counts in the bounded units that remove
+  their recorded parts or their vectors' names (`Publication.rewrite`, `Retiring.step`): a unit changes at most
+  `StorageLimits.maintenanceRows` rows of both together.
+- **The rule `words` and its column.** `chronicle.SearchWords` is the rule, stated once in main sources (the
+  in-memory reference's `MemorySearch.Words`, moved as it was: the integrator's ruling 3). `ch_pieces.words` holds
+  the words of a piece's document (its text, summary and tags), joined by single spaces: the engine's text index
+  splits at ASCII characters that are no letter or digit, of which a word holds none, and lowers ASCII letters, of
+  which a folded word holds no capital, so the index's tokens are the rule's words. A piece matches a text when the
+  index holds every word of the text (`hasAllTokens`, in calls of at most 64 words); its score is the number of its
+  stored words that are words of the text. Chronicle has no dependency on `shared/retrieval-clickhouse`.
+- **`SearchIndex`** (`ChronicleSearch.scala`: `SearchStatements`, `SearchPorts`, mixed into `ClickHouseStorage`).
+  `search` in three modes, `facets` and `tags`, each one unit that only reads and the port's last step. The corpus
+  comes from `ch.pub` inside the statement that ranks, counts or lists, read once into arrays of the statement;
+  the filter and the scope are predicates of that reading, before every limit and count. A semantic leg is an
+  exact ordered scan of the vectors of the corpus's runs (Q261), under a scope too; a hybrid one adds the pieces
+  that match the text best and fuses the two ranks by reciprocals of 60 plus the rank. A scope is resolved by one
+  statement (`ch.srcby` by the keys of its session ids, `ch.producer` under the prefixes of its producers' ids), at
+  most 1,001 rows, refused beyond 1,000 and never cut. A page's references, views and rows are charged in the
+  port's order from stored costs before a revision's row or a chunk is fetched.
+- **The hints' union** (`ChronicleHints.scala`). The archive's tag fields offer the published generations' tags
+  beside the heads' own while the owner's indexing is on; the read is refused `unavailable` while a publication of
+  the reader's corpus is not in a current format, and ends with the indexing epoch read again, as PostgreSQL's.
+  The published tags are filtered by the prefix's fold, bounded and ordered by one statement of the server; the
+  heads' own values stay evaluated in the process, as slice A4a left them for A4c.
+
+### 17.3 Where the design and the code differed
+
+- **`ch.pub` holds more than the stages** (the design's 2.2: "the stages, with their ranges of ordinals"): also
+  what a read asks of its whole corpus, so that no statement reads a generation's or a revision's row for a session
+  that is no hit: the generation and its revision (a hit's view), the profile, whether the generation is in a
+  current format and whether it is retired, the cost of the revision's description, and the published revision's
+  filter values (project, branch, the microsecond of its start by `SearchPolicy.microsecond`). The switch takes
+  them from the claim's snapshot, which is the published revision's stored envelope (`RevisionBinding`): it reads
+  no revision's row. The runs are computed in the switch's unit by the join that every read of a generation uses
+  (`Generations.runs`), over the unit's own segments.
+- **`ch.pubtag` is new.** The design read tags, facets and hints "over `ch.srcby`, `ch.gtag`, `ch.ltag` … under
+  owner prefixes" (5.3), but `ch.ltag` is keyed by lineage: a statement cannot select an owner's lineages by a
+  prefix, and a row for each tag of each lineage is some fifty times the rows of an owner's sources. So the tags of
+  what a source has published are one row under its owner: the generation's tag set and the metadata's tags that
+  are not among it, each with its fold beside it (the tag catalog matches folds, and the server cannot compute the
+  port's fold). It is a kind of its own, beside `ch.pub`, because a declared table reads every column of its rows:
+  a search without a tag filter reads no tag.
+- **`ch.ltag` and `ch.gcount` are keyed by a digest of the tag**, with the tag in `s1`: a tag is any text (a case's
+  fixture stores one of 4,096 characters), a key is bounded.
+- **`ch.gtag` is not written, and its declaration is removed**: PostgreSQL reads a generation's own tags for a
+  generation without a version, and every generation of this store gets a version at its switch.
+- **`ch.producer` is new**: the access path that the session-scope design asks of this store
+  (`20261202-1955-chronicle-session-scoped-search.md`, 9), one row for each source under its owner and a digest of
+  its producer's session id, put by the ingest that makes the source (its block: 12 rows, 13 now).
+- **The design's "tags … are put if absent, which a repeat cannot double"** was `ch.gtag`'s; what keeps a repeat
+  from doubling a count here is the range a part adds, read at the unit's head.
+- **A new bound**: a published generation's runs of pieces are at most `StorageLimits.lineageSegments` (16,384),
+  refused `unit-too-large` (state `published-runs`) by the switch before it puts the scope row, as the switch's
+  open segments are bounded. No bound was added for tags: a switch's block holds two row versions for each distinct
+  tag of its generation's pieces (16 a passage at the most), and a generation of some 500,000 distinct tags would
+  pass the engine's block; `ch.pubtag` grows with the tag set.
+
+### 17.4 For A4b-2, A5 and the engine
+
+- **A4b-2 (`ArchiveIndex`).** `ch.pub` and `ch.pubtag` serve it as they are: the published view of each of an
+  owner's sources, the published revision's filter values, and the published generation's tags (the leading `n1`
+  tags of `ch.pubtag`) for an archive row's tags. `ch.producer` is the access path of `producerSessions`: its rows
+  hold the subagent id. `StorePart.Archive` is the part its cases wait for: every case of
+  `SearchMaintenanceContract`, and `SearchIndexContract`'s case of the scope's bound. Nothing of `ch.srcby` was
+  changed.
+- **A5.** A purge deletes the source's `ch.pub`, `ch.pubtag` and `ch.producer` rows with its other rows, and its
+  lineages' `ch.ltag` and its staged generations' `ch.gcount` in bounded units. An explicit rebuild's publication
+  retires a generation through `PublishedRows.relabel`, which writes the generation's row and the scope row's flag
+  in one unit. With groups, the statements take the prefixes of the owners a reader may read (one declared table of
+  several prefixes, at most 128) and the rule of names chooses between the reader's own sources and the shared
+  ones; today a reader reads its own, and the corpus of every owner is on while the configuration's indexing is.
+- **The engine.** A declared table reads every column of every version under its prefix: a table that leaves out
+  the body and the arrays a statement does not ask for (the follow-up that A1-2 left) would let `ch.pub` and
+  `ch.pubtag` be one row again.
