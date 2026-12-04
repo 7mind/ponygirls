@@ -141,10 +141,12 @@ export function registerFastMode(pi: ExtensionAPI, preferences: FastPreferenceSt
       ctx.ui.notify(`Fast mode ${enabled ? "on" : "off"} (${snapshot.sources.enabled}) · next request: ${nextRequest}\n${reportedTier(lastRequest)}`, "info");
     },
   });
-  // The /pony overview, when it is loaded, lists this entry; the commands are the ones registered above.
+  // The /pony overview, when it is loaded, lists this entry; the command is the one registered above. The settings
+  // are this extension's one pane: `/fast` alone prints a notice, which the overview covers and whose content the
+  // entry's facts already are.
   providePonyEntry<ExtensionContext>(pi.events, {
     id: "fast", title: "Fast mode", glyph: FAST_GLYPH, order: PONY_ORDER.fast,
-    actions: [{ key: PONY_ENTER, label: "status", command: "fast" }, { key: "s", label: "settings", command: "fast settings" }],
+    actions: [{ key: PONY_ENTER, label: "settings", command: "fast settings" }],
     summary: (ctx) => {
       const snapshot = configuration.read(ctx);
       return fastOverview({ enabled: snapshot.values.enabled, source: snapshot.sources.enabled, model: ctx.model, lastRequest });

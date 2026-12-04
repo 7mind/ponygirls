@@ -328,7 +328,7 @@ test("the /pony overview is offered one entry: what /fast status reports, and st
   const entries = collectPonyEntries(pi.events);
   assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
     id: "fast", title: "Fast mode", glyph: "⚡", order: PONY_ORDER.fast,
-    actions: [{ key: PONY_ENTER, label: "status", command: "fast" }, { key: "s", label: "settings", command: "fast settings" }],
+    actions: [{ key: PONY_ENTER, label: "settings", command: "fast settings" }],
   }]);
   for (const action of entries[0].actions) assert.ok(pi.commands.has(action.command.split(" ")[0]), `${action.command} is a registered command`);
   const summary = () => entries[0].summary(pi.context);
