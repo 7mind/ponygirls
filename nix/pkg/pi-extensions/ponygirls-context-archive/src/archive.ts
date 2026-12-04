@@ -89,7 +89,7 @@ interface BranchFold {
   records: Map<string, ArchiveRecord>;
 }
 /** Where what is derived from a branch comes from, and what is told when an original handed out no longer has its digest. */
-export interface Verifier {
+interface Verifier {
   fold(branch: SessionEntry[]): BranchFold;
   digest(message: AgentMessage): string;
   /** The archive of a manifest, its original, and the latest edit of that original on the branch (undefined: none). */
@@ -204,8 +204,8 @@ function hasArchiveStub(content: ContextEditableContent, entryId: string): boole
   });
 }
 
-// Reads into `fold` the entries of `branch` after those it holds. A manifest that is refused changes nothing:
-// the fold then ends at the entry before it.
+// Reads into `fold` the entries of `branch` after those it holds. An entry that throws changes nothing:
+// the fold then ends before it.
 function foldEntries(fold: BranchFold, branch: SessionEntry[], digestOf: (message: AgentMessage) => string): BranchFold {
   // An ambiguous ID cannot identify a hash-verified original (including a duplicate
   // appended after its manifest). Leave unrelated, unmanifested entries alone.

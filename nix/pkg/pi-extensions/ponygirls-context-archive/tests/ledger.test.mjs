@@ -177,6 +177,7 @@ test("a ledger that verified a branch returns or throws what a scan does on ever
     "an original after its manifest": [...good.filter((entry) => entry.id !== first.output), at(first.output)],
     "another object with other content under the id of an original": good.map((entry) => entry.id === first.output ? other : entry),
     "an original whose message is no object": good.map((entry) => entry.id === first.output ? { ...entry, message: null } : entry),
+    "the entries in reverse": [...good].reverse(),
     "the same content under new objects": structuredClone(good),
     "the same message under another entry object": good.map((entry) => entry.id === first.output ? { ...entry, timestamp: "another time" } : entry),
     "a stub whose manifest is gone": good.filter((entry) => entry !== manifestOf(first.output)),
@@ -194,10 +195,17 @@ test("a ledger that verified a branch returns or throws what a scan does on ever
     assertSame(ledger, variant, `${name}, again`);
     assertSame(ledger, good, `the branch itself after ${name}`);
   }
+  // Whatever the ledger read last, it is no better and no worse informed about the next branch.
+  for (const [before, earlier] of Object.entries(variants)) {
+    for (const [after, later] of Object.entries(variants)) {
+      assertSame(ledger, earlier, `${before}, before ${after}`);
+      assertSame(ledger, later, `${after}, after ${before}`);
+    }
+  }
   assert.deepEqual(failures, [
     "a second message under the id of an original, after its manifest", "a second message under the id of an original, before it",
     "an original that is missing", "an original after its manifest", "another object with other content under the id of an original",
-    "an original whose message is no object", "a stub whose manifest is gone", "a manifest twice", "a malformed manifest", "a manifest with another digest",
+    "an original whose message is no object", "the entries in reverse", "a stub whose manifest is gone", "a manifest twice", "a malformed manifest", "a manifest with another digest",
   ]);
 });
 
