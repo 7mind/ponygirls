@@ -64,8 +64,9 @@ pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
   view: **1–9** chooses that option (**o** the first), **↑/↓** and the digits move
   the choice, and the question, its context and the recommendation stay on the
   screen. Where the pane is too small for all of it, the chosen option is what is
-  kept in view: the preview scrolls to it, and the list gives up lines for it, down
-  to the row of the question being answered. **^S** saves the chosen option as the
+  brought into view when the choice moves and when the terminal is resized: the
+  preview scrolls to it, and the list gives up lines for it, down to the row of the
+  question being answered (**PgUp/PgDn** still scroll the preview away from it). **^S** saves the chosen option as the
   answer, **e** edits its text first, **esc** discards the choice. A choice made on
   a question that is then changed elsewhere (answered, dismissed or reopened by
   another session) is dropped with a notice; nothing was typed, so nothing is lost.
@@ -191,7 +192,9 @@ recommended and recommendation; `request` the request, instructions and context;
 answer; `done` and `dismiss` the id, revision and note. A call with any other
 declared argument (`options` on a request, `answer` on a request, `options` on a
 report) is refused with the actions that argument belongs to, and stores nothing:
-no argument is dropped silently. An argument given as `null` counts as left out.
+no argument is dropped silently. An `ask` without a question and a `request`
+without a request are told that first. An argument given as `null` counts as left
+out.
 
 Call `inbox` with `action: "list"` to read summaries of both kinds. `status` may be
 `pending`, `answered`, `done`, `dismissed`, or `all`; `offset` and `limit` paginate
@@ -358,9 +361,12 @@ project's items are read again only after it moved. The journal is read
 whole once per session, then only its new entries. The badge is repainted when
 its counts change. The list draws at most the eight rows it can show, whatever the
 tab holds. With the inbox open, a poll asks for a frame only when a stored item,
-a failure to load, or one of the ages on the screen changed, and a key bound to
-nothing asks for none. A list of both kinds is read inside one read transaction,
-so it is a state that existed.
+a failure to load, or the text of an age on the screen changed, and a key bound to
+nothing asks for none. A frame reads the clock once, so the ages it shows are the
+ages the next poll compares with. After a resize the pane asks for one frame drawn
+for its new height (Pi draws the frame it asks for itself from the output of the
+frame before). A list of both kinds is read inside one read transaction, so it is
+a state that existed.
 
 The database and its immediate directory are private to the Unix user. Questions,
 requests, context, answers and notes remain plaintext local data and appear in

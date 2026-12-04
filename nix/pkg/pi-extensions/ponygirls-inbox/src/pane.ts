@@ -6,7 +6,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { HINT, KEY, MARKER_WIDTH, PanelLayout, type PanelParts, ctrlKey, fit as fitCell, frameRule, frameTitle, keyHints, listRow, type KeyHint, type UiFg } from "@ponygirls/pi-ui";
 import type { InboxItem, ItemStatus, Resolution } from "./store.ts";
-import { relativeTime, relativeTimeStep } from "./time.ts";
+import { relativeTime } from "./time.ts";
 
 /** What the user means to do with an item. */
 type Intent = "answer" | "done" | "dismiss" | "reopen";
@@ -18,8 +18,8 @@ export type RetainedDrafts = Map<string, { revision: number; text: string }>;
 /** The outcomes that take text. */
 const TEXT_INTENTS: readonly Intent[] = ["answer", "done", "dismiss"];
 const draftKey = (id: string, intent: Intent): string => `${id} ${intent}`;
-/** One value per shown age; it differs when one of them can read differently (see `relativeTimeStep`). */
-const ageSteps = (instants: readonly string[], now: number): string => instants.map((instant) => relativeTimeStep(instant, now)).join(",");
+/** The ages of these instants as a frame at `now` writes them: it differs exactly when one of them reads differently. */
+const ageTexts = (instants: readonly string[], now: number): string => instants.map((instant) => relativeTime(instant, now)).join("\n");
 
 export interface InboxPaneCallbacks {
   tui: TUI;
@@ -159,8 +159,10 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
   private markdownTheme: MarkdownTheme;
   private recommendedStyle: DefaultTextStyle;
   private blockCache: { key: string; rendered: Rendered } | null = null;
-  /** The instants whose ages the last frame showed, and their steps then. */
-  private shownAges: { instants: readonly string[]; steps: string } = { instants: [], steps: "" };
+  /** The instants whose ages the last frame wrote (listed rows, the item shown), and what it wrote for them. */
+  private shownAges: { instants: readonly string[]; texts: string } = { instants: [], texts: "" };
+  /** The size of the detail's window in which the chosen option was last brought into view. */
+  private choiceView: string | null = null;
   /** True while a save is with the owner's store. */
   private saving = false;
   private theme: Theme;
@@ -204,6 +206,9 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
 
   invalidate(): void { super.invalidate(); this.blockCache = null; this.editor?.invalidate(); }
 
+  /** The list, the detail's window and a chosen option's place depend on the height: draw them for the new one. */
+  protected override viewportChanged(): void { this.redraw(); }
+
   /** Also called on every render and key event; does not replace an active draft. */
   refresh(): void {
     try {
@@ -226,13 +231,13 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
 
   /**
    * The owner's poll. Asks for a frame only when what is on the screen can have changed: the stored items, a
-   * failure to load them, or the age of something shown.
+   * failure to load them, or the text of an age that the last frame wrote.
    */
   tick(): void {
     if (this.saving) return;
     const items = this.items, loadError = this.loadError;
     this.refresh();
-    if (this.items !== items || this.loadError !== loadError || ageSteps(this.shownAges.instants, Date.now()) !== this.shownAges.steps) this.redraw();
+    if (this.items !== items || this.loadError !== loadError || ageTexts(this.shownAges.instants, Date.now()) !== this.shownAges.texts) this.redraw();
   }
 
   /** Selects the row at `index` when the selected item is no longer listed. */
@@ -341,6 +346,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     this.pasteBuffer = null;
     this.exitArmed = false;
     this.revealChoice = false;
+    this.choiceView = null;
     this.scroll = 0;
   }
 
@@ -520,20 +526,20 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     return rendered;
   }
 
-  private times(item: InboxItem): Block[] {
-    const stamp = (instant: string) => `${relativeTime(instant, Date.now())} (${new Date(instant).toISOString().slice(0, 16).replace("T", " ")} UTC)`;
+  private times(item: InboxItem, now: number): Block[] {
+    const stamp = (instant: string) => `${relativeTime(instant, now)} (${new Date(instant).toISOString().slice(0, 16).replace("T", " ")} UTC)`;
     return [{ label: "Created", body: stamp(item.createdAt) }, { label: "Modified", body: stamp(item.updatedAt) }];
   }
 
   /** What the item says, then when it was created and changed, then what the user said to it, then where it came from. */
-  private detailBlocks(item: InboxItem, chosen: number | null): Block[] {
+  private detailBlocks(item: InboxItem, chosen: number | null, now: number): Block[] {
     const origin: Block = { label: "Originating session", body: item.sessionId };
     if (item.kind === "action") {
       return [
         { label: "Action", body: item.request },
         ...(item.instructions ? [{ label: "Instructions", body: item.instructions }] : []),
         ...(item.context ? [{ label: "Context", body: item.context }] : []),
-        ...this.times(item),
+        ...this.times(item, now),
         ...(item.note !== null ? [{ label: "User's note", body: item.note }] : []),
         origin,
       ];
@@ -543,7 +549,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       ...(item.context ? [{ label: "Context", body: item.context }] : []),
       ...(item.options.length ? [{ label: "Options", options: item.options, recommended: item.recommended, chosen }] : []),
       ...(item.recommendation ? [{ label: "Recommendation", body: item.recommendation }] : []),
-      ...this.times(item),
+      ...this.times(item, now),
       ...(item.answer !== null ? [{ label: "Saved answer", body: item.answer }] : []),
       origin,
     ];
@@ -559,10 +565,10 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
   }
 
   /** Short dim id, glyph+colour status, title; secondary text is muted inside the selection band. */
-  private row(item: InboxItem, selected: boolean, idWidth: number, width: number): string[] {
+  private row(item: InboxItem, selected: boolean, idWidth: number, width: number, now: number): string[] {
     const id = this.theme.fg(selected ? "muted" : "dim", fitCell(oneLine(item.id), idWidth));
     const prefix = [id, this.statusCell(item, STATUS_WIDTH), this.sessionLabel(item)].filter(Boolean).join(COLUMN_GAP);
-    const ages = this.theme.fg("muted", `created ${relativeTime(item.createdAt, Date.now())} · modified ${relativeTime(item.updatedAt, Date.now())}`);
+    const ages = this.theme.fg("muted", `created ${relativeTime(item.createdAt, now)} · modified ${relativeTime(item.updatedAt, now)}`);
     const titleWidth = width - visibleWidth(prefix) - visibleWidth(ages) - 2 * COLUMN_GAP.length;
     if (titleWidth > 0) {
       return [`${prefix}${COLUMN_GAP}${this.theme.fg("text", fitCell(oneLine(titleOf(item)), titleWidth))}${COLUMN_GAP}${ages}`];
@@ -582,14 +588,19 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     return lines.slice(scroll, scroll + rows);
   }
 
-  /** The detail of an item in `rows` lines, with the chosen option brought into view after it moved. */
-  private detailLines(item: InboxItem, chosen: number | null, width: number, rows: number): string[] {
-    const rendered = this.blocks(this.detailBlocks(item, chosen), width);
-    if (rendered.chosen !== null && this.revealChoice && !this.isMeasuring && rows > 0) {
+  /**
+   * The detail of an item in `rows` lines. The chosen option is brought into view after it moved and after the
+   * window changed its size (a resize, a footer of another height); between the two the page keys scroll freely.
+   */
+  private detailLines(item: InboxItem, chosen: number | null, width: number, rows: number, now: number): string[] {
+    const rendered = this.blocks(this.detailBlocks(item, chosen, now), width);
+    const view = `${width}x${rows}`;
+    if (rendered.chosen !== null && !this.isMeasuring && rows > 0 && (this.revealChoice || this.choiceView !== view)) {
       // An option taller than the room it has is shown from where it starts.
       if (rendered.chosen.from < this.scroll) this.scroll = rendered.chosen.from;
       else if (rendered.chosen.to > this.scroll + rows) this.scroll = Math.max(0, Math.min(rendered.chosen.from, rendered.chosen.to - rows));
       this.revealChoice = false;
+      this.choiceView = view;
     }
     return this.viewport(rendered.lines, rows);
   }
@@ -598,6 +609,8 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     if (!this.isMeasuring) this.refresh();
     const w = Math.max(0, Math.floor(width)), height = Math.max(0, Math.floor(this.height(this.getHeight())));
     if (!w || !height) return { header: [], body: [], footer: [] };
+    // One look at the clock per frame: every age is written for this instant, and so is the frame's record of them.
+    const now = Date.now();
     const fit = (s: string) => truncateToWidth(s, w, "…");
     const dim = (s: string) => this.theme.fg("dim", s);
     const draft = this.draft, d = draft?.base ?? this.current();
@@ -621,7 +634,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       right: dim(oneLine(this.projectName)),
     }, "none").line];
     let rows = Math.max(0, height - bottom.length - 1);
-    /** The instants whose ages this frame shows. */
+    /** The instants whose ages this frame writes. */
     const instants: string[] = [];
     // Choosing an option changes nothing around it: the list stays when the choice started there.
     const listed = !this.detail && (!draft || draft.mode === "choice");
@@ -637,21 +650,23 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
         Math.min(Math.max(1, Math.floor(available / Math.max(MIN_ROW_BUDGET, rowHeight))), MAX_LIST_ROWS, Math.max(1, list.length));
       // At most the rows a list can show are drawn, however many the tab holds. Rows of up to MIN_ROW_BUDGET
       // lines do not reduce the count, so the widest window is drawn and narrowed if one of its rows is taller.
-      const drawn = around(fitting(rows, 1)).map((item) => ({ item, lines: this.row(item, item.id === this.selectedId, idWidth, rowWidth) }));
+      const drawn = around(fitting(rows, 1)).map((item) => ({ item, lines: this.row(item, item.id === this.selectedId, idWidth, rowWidth, now) }));
       const rowHeight = Math.max(1, ...drawn.map((row) => row.lines.length));
       // A narrower window lies inside the drawn one, so no row is drawn for it.
-      const within = (available: number): string[] => {
+      const within = (available: number): { items: readonly InboxItem[]; lines: string[] } => {
         const shown = new Set(around(fitting(available, rowHeight)));
-        return drawn.filter((row) => shown.has(row.item)).flatMap((row) =>
-          row.lines.map((line) => listRow(this.theme, w, line, row.item.id === this.selectedId))).slice(0, available);
+        const rowsShown = drawn.filter((row) => shown.has(row.item));
+        return { items: rowsShown.map((row) => row.item), lines: rowsShown.flatMap((row) =>
+          row.lines.map((line) => listRow(this.theme, w, line, row.item.id === this.selectedId))).slice(0, available) };
       };
-      let listLines = within(rows);
+      let listing = within(rows);
       // While an option is chosen the preview has to show it: where the list leaves too few lines for it and
       // the rule above it, the list yields them, down to the first line of the selected row.
-      const chosen = choice === null || !d ? null : this.blocks(this.detailBlocks(d, choice), w).chosen;
+      const chosen = choice === null || !d ? null : this.blocks(this.detailBlocks(d, choice, now), w).chosen;
       const needed = chosen === null ? 0 : chosen.to - chosen.from + 1;
-      if (rows - listLines.length < needed) listLines = within(Math.max(1, rows - needed));
-      for (const row of drawn) instants.push(row.item.createdAt, row.item.updatedAt);
+      if (rows - listing.lines.length < needed) listing = within(Math.max(1, rows - needed));
+      const listLines = listing.lines;
+      for (const item of listing.items) instants.push(item.createdAt, item.updatedAt);
       out.push(...(listLines.length ? listLines : [dim(`Nothing pending. ${KEY.tab} shows history.`)]));
       rows -= listLines.length || 1;
       if (d && rows > 1) { out.push(frameRule(this.theme, w)); rows--; }
@@ -670,7 +685,10 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
         const half = Math.min(lines.length, rows, Math.max(MIN_EDITOR_ROWS, Math.floor(rows / 2)));
         const above = rows - half - 1;
         const editorRows = above > 0 ? half : Math.min(lines.length, rows);
-        if (above > 0) out.push(...this.detailLines(d, null, w, above), this.theme.bold(this.theme.fg("accent", EDITOR_PROMPT[draft.intent])));
+        if (above > 0) {
+          out.push(...this.detailLines(d, null, w, above, now), this.theme.bold(this.theme.fg("accent", EDITOR_PROMPT[draft.intent])));
+          instants.push(d.createdAt, d.updatedAt);
+        }
         const cursor = lines.findIndex((s) => s.includes(CURSOR_MARKER));
         const start = Math.max(0, Math.min(Math.max(0, cursor - Math.floor(editorRows / 2)), lines.length - editorRows));
         out.push(...lines.slice(start, start + editorRows));
@@ -683,10 +701,12 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
           label: `${draft.intent === "reopen" ? "Reopen" : "Dismiss"} this ${subject}?`,
           body: `${titleOf(d)}\n\n${consequence}`,
         }], w).lines, rows));
-      } else out.push(...this.detailLines(d, choice, w, rows));
-      instants.push(d.createdAt, d.updatedAt);
+      } else {
+        out.push(...this.detailLines(d, choice, w, rows, now));
+        instants.push(d.createdAt, d.updatedAt);
+      }
     }
-    if (!this.isMeasuring) this.shownAges = { instants, steps: ageSteps(instants, Date.now()) };
+    if (!this.isMeasuring) this.shownAges = { instants, texts: ageTexts(instants, now) };
     return { header: out.slice(0, 1).map(fit), body: out.slice(1, height - bottom.length).map(fit), footer: bottom.map(fit) };
   }
 }
