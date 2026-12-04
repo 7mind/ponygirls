@@ -1,17 +1,30 @@
 import { JournalTail, type JournalSource } from "@ponygirls/pi-settings";
-import type { Decision, QuestionStatus } from "./store.ts";
-import { CONTEXT_TYPE } from "./context.ts";
+import type { InboxItem, ItemStatus } from "./store.ts";
 import { currentSessionFirst } from "./order.ts";
 
 export const INDEX_ROW_LIMIT = 5;
 export const CHANGE_LIMIT = 5;
 export const NOTICE_LIMIT = 5;
-export const NOTICE_TYPE = "decisions-answer";
 
-export interface DecisionVersion {
+/**
+ * Names in session journals. The extension writes the first of each pair; it also reads the second, under which
+ * it wrote before it held operator actions, so that receipts of earlier sessions keep counting. Code from before
+ * the rename ignores the new names instead of failing on a record it cannot read.
+ */
+export const TOOL_NAME = "inbox";
+export const LEGACY_TOOL_NAME = "decisions";
+export const NOTICE_TYPE = "inbox-notice";
+export const LEGACY_NOTICE_TYPE = "decisions-answer";
+export const INDEX_TYPE = "inbox-index";
+export const LEGACY_INDEX_TYPE = "decisions-context";
+
+export const isNoticeType = (customType: unknown): boolean => customType === NOTICE_TYPE || customType === LEGACY_NOTICE_TYPE;
+export const isIndexType = (customType: unknown): boolean => customType === INDEX_TYPE || customType === LEGACY_INDEX_TYPE;
+
+export interface ItemVersion {
   id: string;
   revision: number;
-  status: QuestionStatus;
+  status: ItemStatus;
 }
 
 export interface DeliveryReceipt {
@@ -19,7 +32,7 @@ export interface DeliveryReceipt {
   project: string;
   recipientSessionId: string;
   kind: "snapshot" | "changes" | "full";
-  records: DecisionVersion[];
+  records: ItemVersion[];
 }
 
 export interface JournalEntry {
@@ -32,47 +45,54 @@ export interface JournalEntry {
 
 export interface DeliveryHistory {
   initialized: boolean;
-  versions: Map<string, DecisionVersion>;
+  versions: Map<string, ItemVersion>;
   full: Set<string>;
 }
 
 export interface IndexMessage {
   content: string;
   kind: "snapshot" | "changes";
-  records: DecisionVersion[];
+  records: ItemVersion[];
 }
 
 function object(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null ? value as Record<string, unknown> : null;
 }
 
-export function decisionVersion(value: unknown): DecisionVersion | null {
+const QUESTION_STATUSES: readonly unknown[] = ["pending", "answered", "dismissed"];
+const ACTION_STATUSES: readonly unknown[] = ["pending", "done", "dismissed"];
+
+export function itemVersion(value: unknown): ItemVersion | null {
   const row = object(value);
-  if (row === null || typeof row.id !== "string" || !/^Q[1-9]\d*$/.test(row.id) ||
-      typeof row.revision !== "number" || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
-      (row.status !== "pending" && row.status !== "answered" && row.status !== "dismissed")) return null;
-  return { id: row.id, revision: row.revision, status: row.status };
+  if (row === null || typeof row.id !== "string" || typeof row.revision !== "number" || !Number.isSafeInteger(row.revision) || row.revision < 1) return null;
+  const statuses = /^Q[1-9]\d*$/.test(row.id) ? QUESTION_STATUSES : /^OA[1-9]\d*$/.test(row.id) ? ACTION_STATUSES : null;
+  if (statuses === null || !statuses.includes(row.status)) return null;
+  return { id: row.id, revision: row.revision, status: row.status as ItemStatus };
 }
 
 export function versionKey(record: { id: string; revision: number }): string {
   return `${record.id}:${record.revision}`;
 }
 
-export function receipt(project: string, sessionId: string, kind: DeliveryReceipt["kind"], records: DecisionVersion[]): DeliveryReceipt {
-  return { version: 1, project, recipientSessionId: sessionId, kind, records: records.map(q => ({ id: q.id, revision: q.revision, status: q.status })) };
+export function receipt(project: string, sessionId: string, kind: DeliveryReceipt["kind"], records: ItemVersion[]): DeliveryReceipt {
+  return { version: 1, project, recipientSessionId: sessionId, kind, records: records.map(item => ({ id: item.id, revision: item.revision, status: item.status })) };
 }
 
-export function fullToolVersion(message: NonNullable<JournalEntry["message"]>, project: string): DecisionVersion | null {
-  if (message.role !== "toolResult" || message.toolName !== "decisions" || message.isError === true || !Array.isArray(message.content)) return null;
+/** The item version a tool result showed the model in full: the complete JSON of a question or an operator action. */
+export function fullToolVersion(message: NonNullable<JournalEntry["message"]>, project: string): ItemVersion | null {
+  if (message.role !== "toolResult" || (message.toolName !== TOOL_NAME && message.toolName !== LEGACY_TOOL_NAME) || message.isError === true || !Array.isArray(message.content)) return null;
   const text = message.content.map(part => {
     const row = object(part);
     return row !== null && row.type === "text" && typeof row.text === "string" ? row.text : "";
   }).join("");
   try {
     const row = object(JSON.parse(text));
-    if (row === null || row.project !== project || typeof row.question !== "string" ||
-        !Object.hasOwn(row, "answer") || !Object.hasOwn(row, "context")) return null;
-    return decisionVersion(row);
+    if (row === null || row.project !== project || !Object.hasOwn(row, "context")) return null;
+    const question = typeof row.question === "string" && Object.hasOwn(row, "answer");
+    const action = typeof row.request === "string" && Object.hasOwn(row, "note");
+    const version = question || action ? itemVersion(row) : null;
+    // A question's JSON under an action's id, or the reverse, is not what the store returns.
+    return version !== null && version.id.startsWith("Q") === question ? version : null;
   } catch { return null; }
 }
 
@@ -114,29 +134,29 @@ export class DeliveryLedger {
 }
 
 function fold(history: DeliveryHistory, entries: readonly JournalEntry[], project: string, sessionId: string): void {
-  const observe = (record: DecisionVersion, full: boolean): void => {
+  const observe = (record: ItemVersion, full: boolean): void => {
     const previous = history.versions.get(record.id);
     if (previous === undefined || previous.revision < record.revision) history.versions.set(record.id, record);
     if (full) history.full.add(versionKey(record));
   };
   for (const entry of entries) {
-    if (entry.type === "custom_message" && (entry.customType === CONTEXT_TYPE || entry.customType === NOTICE_TYPE)) {
+    if (entry.type === "custom_message" && (isIndexType(entry.customType) || isNoticeType(entry.customType))) {
       const data = object(entry.details);
       if (data === null || data.project !== project) continue;
       if (data.version === undefined) {
         // Earlier full notices already communicated these revisions; old title summaries did not carry revision receipts.
-        if (entry.customType === NOTICE_TYPE && typeof data.id === "string" && typeof data.revision === "number") {
+        if (isNoticeType(entry.customType) && typeof data.id === "string" && typeof data.revision === "number") {
           history.full.add(versionKey({ id: data.id, revision: data.revision }));
         }
         continue;
       }
       if (data.recipientSessionId !== sessionId) continue;
       if (data.version !== 1 || !Array.isArray(data.records) ||
-          (data.kind !== "snapshot" && data.kind !== "changes" && data.kind !== "full")) throw new Error("Invalid decisions delivery receipt");
+          (data.kind !== "snapshot" && data.kind !== "changes" && data.kind !== "full")) throw new Error("Invalid inbox delivery receipt");
       if (data.kind === "snapshot") history.initialized = true;
       for (const raw of data.records) {
-        const record = decisionVersion(raw);
-        if (record === null) throw new Error("Invalid decisions delivery record");
+        const record = itemVersion(raw);
+        if (record === null) throw new Error("Invalid inbox delivery record");
         observe(record, data.kind === "full");
       }
     }
@@ -150,61 +170,75 @@ function fold(history: DeliveryHistory, entries: readonly JournalEntry[], projec
   }
 }
 
-function pendingFirst(a: Decision, b: Decision): number {
+function pendingFirst(a: InboxItem, b: InboxItem): number {
   if (a.status === "pending" && b.status !== "pending") return -1;
   if (a.status !== "pending" && b.status === "pending") return 1;
   const time = a.status === "pending" ? a.createdAt.localeCompare(b.createdAt) : b.updatedAt.localeCompare(a.updatedAt);
   return time || a.number - b.number;
 }
 
-function changeText(q: Decision, previous: DecisionVersion | undefined): string {
-  if (q.status === "pending" && q.revision > 1) return "reopened; previous answer withdrawn";
-  if (q.status === "dismissed") return "dismissed without an answer; not approval";
-  if (q.status === "answered") {
-    if (previous === undefined) return "answered";
-    if (previous.status === "answered") return "answer revised";
-    return `${previous.status === "pending" ? "unanswered" : previous.status} → answered`;
+function changeText(item: InboxItem, previous: ItemVersion | undefined): string {
+  if (item.kind === "question") {
+    if (item.status === "pending" && item.revision > 1) return "reopened; previous answer withdrawn";
+    if (item.status === "dismissed") return "dismissed without an answer; not approval";
+    if (item.status === "answered") {
+      if (previous === undefined) return "answered";
+      if (previous.status === "answered") return "answer revised";
+      return `${previous.status === "pending" ? "unanswered" : previous.status} → answered`;
+    }
+    return "unanswered";
   }
-  return "unanswered";
+  if (item.status === "pending" && item.revision > 1) return "reopened; previous report withdrawn";
+  if (item.status === "dismissed") return "dismissed; not performed, not approval";
+  if (item.status === "done") {
+    if (previous === undefined) return "reported done";
+    if (previous.status === "done") return "report revised";
+    return `${previous.status} → reported done`;
+  }
+  return "pending";
 }
 
-export function indexMessage(questions: readonly Decision[], sessionId: string, history: DeliveryHistory): IndexMessage | null {
-  const changed = questions.filter(q => {
-    const previous = history.versions.get(q.id);
-    return (previous === undefined || previous.revision < q.revision) &&
-      (q.sessionId !== sessionId || q.status === "pending");
+const SNAPSHOT_GROUPS: ReadonlyArray<{ label: string; own: boolean; includes: (item: InboxItem) => boolean }> = [
+  { label: "Unanswered questions in current session", own: true, includes: item => item.kind === "question" && item.status === "pending" },
+  { label: "Pending operator actions in current session", own: true, includes: item => item.kind === "action" && item.status === "pending" },
+  { label: "Unanswered questions in other sessions", own: false, includes: item => item.kind === "question" && item.status === "pending" },
+  { label: "Pending operator actions in other sessions", own: false, includes: item => item.kind === "action" && item.status === "pending" },
+  { label: "Answered in other sessions", own: false, includes: item => item.status === "answered" },
+  { label: "Done in other sessions", own: false, includes: item => item.status === "done" },
+  { label: "Dismissed in other sessions", own: false, includes: item => item.status === "dismissed" },
+];
+
+export function indexMessage(items: readonly InboxItem[], sessionId: string, history: DeliveryHistory): IndexMessage | null {
+  const changed = items.filter(item => {
+    const previous = history.versions.get(item.id);
+    return (previous === undefined || previous.revision < item.revision) &&
+      (item.sessionId !== sessionId || item.status === "pending");
   });
   if (changed.length === 0) return null;
   const compareSession = currentSessionFirst(sessionId);
   changed.sort((a, b) => compareSession(a, b) || pendingFirst(a, b));
-  const records: DecisionVersion[] = [];
+  const records: ItemVersion[] = [];
   const lines: string[] = [];
   if (!history.initialized) {
-    const groups: Array<{ label: string; status: QuestionStatus; own: boolean }> = [
-      { label: "Unanswered in current session", status: "pending", own: true },
-      { label: "Unanswered in other sessions", status: "pending", own: false },
-      { label: "Answered in other sessions", status: "answered", own: false },
-      { label: "Dismissed in other sessions", status: "dismissed", own: false },
-    ];
-    for (const group of groups) {
-      const all = changed.filter(q => q.status === group.status && (q.sessionId === sessionId) === group.own);
+    for (const group of SNAPSHOT_GROUPS) {
+      const all = changed.filter(item => (item.sessionId === sessionId) === group.own && group.includes(item));
       if (all.length === 0) continue;
       const shown = all.slice(0, INDEX_ROW_LIMIT);
       records.push(...shown);
-      lines.push(`${group.label}: ${shown.map(q => q.id).join(", ")}${all.length > shown.length ? ` (+${all.length - shown.length} more)` : ""}`);
+      lines.push(`${group.label}: ${shown.map(item => item.id).join(", ")}${all.length > shown.length ? ` (+${all.length - shown.length} more)` : ""}`);
     }
   } else {
     const shown = changed.slice(0, CHANGE_LIMIT);
     records.push(...shown);
-    for (const q of shown) lines.push(`${q.id}: ${changeText(q, history.versions.get(q.id))} (revision ${q.revision}; origin: ${q.sessionId === sessionId ? "current session" : "other session"})`);
-    if (changed.length > shown.length) lines.push(`+${changed.length - shown.length} more changes; use decisions list/get.`);
+    for (const item of shown) lines.push(`${item.id}: ${changeText(item, history.versions.get(item.id))} (revision ${item.revision}; origin: ${item.sessionId === sessionId ? "current session" : "other session"})`);
+    if (changed.length > shown.length) lines.push(`+${changed.length - shown.length} more changes; use ${TOOL_NAME} list/get.`);
   }
   if (records.length === 0) return null;
   return {
     kind: history.initialized ? "changes" : "snapshot",
-    records: records.map(q => ({ id: q.id, revision: q.revision, status: q.status })),
-    content: [history.initialized ? "Decision inbox changed — index only" : "Decision inbox — same project, index only", ...lines,
-      "Use decisions get Qn for current details; list for overflow. An index entry is not a delivered answer. Unanswered and dismissed questions are not approval. Continue only independent work; never poll waiting for an answer.",
+    records: records.map(item => ({ id: item.id, revision: item.revision, status: item.status })),
+    content: [history.initialized ? "Inbox changed — index only" : "Inbox — same project, index only", ...lines,
+      `Use ${TOOL_NAME} get <id> for current details; list for overflow. An index entry is not a delivered answer or report. Unanswered questions, pending operator actions and dismissed items are not approval. Continue only independent work; never poll waiting for a response.`,
     ].join("\n"),
   };
 }

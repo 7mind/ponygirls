@@ -1,37 +1,48 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { completeDecisionArguments } from "../src/complete.ts";
-import type { Decision } from "../src/store.ts";
+import { completeInboxArguments } from "../src/complete.ts";
+import type { InboxItem, OperatorAction, Question } from "../src/store.ts";
 
-const question = (number: number, status: Decision["status"], text: string): Decision => ({
-  id: `Q${number}`, project: "p", number, question: text, context: "", options: [], recommendation: "", status,
-  answer: status === "answered" ? "yes" : null, revision: 1, createdAt: "", updatedAt: "", sessionId: "s", toolCallId: "t",
+const base = { project: "p", context: "", revision: 1, createdAt: "", updatedAt: "", sessionId: "s", toolCallId: "t" };
+const question = (number: number, status: Question["status"], text: string): Question => ({
+  ...base, kind: "question", id: `Q${number}`, number, question: text, options: [], recommended: [], recommendation: "", status,
+  answer: status === "answered" ? "yes" : null,
 });
-const QUESTIONS = [question(1, "pending", "Use a\nshared kit?"), question(2, "answered", "Collapse prompts?"), question(3, "dismissed", "Old\x1b[31m one")];
+const action = (number: number, status: OperatorAction["status"], text: string): OperatorAction => ({
+  ...base, kind: "action", id: `OA${number}`, number, request: text, instructions: "", status, note: null,
+});
+const ITEMS: InboxItem[] = [question(1, "pending", "Use a\nshared kit?"), action(1, "pending", "Merge the\nrequest"), question(2, "answered", "Collapse prompts?"),
+  action(2, "done", "Log in"), question(3, "dismissed", "Old\x1b[31m one"), action(3, "dismissed", "Ask for quota")];
 const plain = (text: string): string => text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-const values = (prefix: string): string[] | null => completeDecisionArguments(prefix, QUESTIONS, plain)?.map((item) => item.value) ?? null;
+const values = (prefix: string): string[] | null => completeInboxArguments(prefix, ITEMS, plain)?.map((item) => item.value) ?? null;
 
-test("first position: the three verbs, then every question id", () => {
-  assert.deepEqual(values(""), ["answer ", "dismiss ", "reopen ", "Q1", "Q2", "Q3"]);
+test("first position: the four verbs, then every item id", () => {
+  assert.deepEqual(values(""), ["answer ", "done ", "dismiss ", "reopen ", "Q1", "OA1", "Q2", "OA2", "Q3", "OA3"]);
   assert.deepEqual(values("q"), ["Q1", "Q2", "Q3"]);
+  assert.deepEqual(values("oa"), ["OA1", "OA2", "OA3"]);
   assert.deepEqual(values("re"), ["reopen "]);
+  assert.deepEqual(values("d"), ["done ", "dismiss "]);
 });
 
-test("after a verb only the questions it applies to are offered", () => {
+test("after a verb only the items it applies to are offered", () => {
   assert.deepEqual(values("answer "), ["answer Q1 "]);
-  assert.deepEqual(values("dismiss "), ["dismiss Q1", "dismiss Q2"]);
+  assert.deepEqual(values("done "), ["done OA1 "], "a note may follow");
+  assert.deepEqual(values("dismiss "), ["dismiss Q1", "dismiss OA1", "dismiss Q2", "dismiss OA2"]);
   assert.deepEqual(values("REOPEN q"), ["REOPEN Q2", "REOPEN Q3"]);
+  assert.deepEqual(values("reopen o"), ["reopen OA2", "reopen OA3"]);
 });
 
-test("answer text and anything after a complete form is free text", () => {
+test("answer text, a note and anything after a complete form is free text", () => {
   assert.equal(values("answer Q1 "), null);
   assert.equal(values("answer Q1 because"), null);
+  assert.equal(values("done OA1 merged"), null);
   assert.equal(values("dismiss Q1 "), null);
   assert.equal(values("Q1 "), null);
 });
 
 test("descriptions are single-line and free of control sequences", () => {
-  const items = completeDecisionArguments("", QUESTIONS, plain)!;
+  const items = completeInboxArguments("", ITEMS, plain)!;
   assert.equal(items.find((item) => item.label === "Q1")!.description, "[pending] Use a shared kit?");
+  assert.equal(items.find((item) => item.label === "OA1")!.description, "[pending] Merge the request");
   assert.equal(items.find((item) => item.label === "Q3")!.description, "[dismissed] Old[31m one");
 });

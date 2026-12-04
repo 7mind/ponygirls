@@ -3,17 +3,16 @@ import { dirname, resolve } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 export type QuestionStatus = "pending" | "answered" | "dismissed";
+export type ActionStatus = "pending" | "done" | "dismissed";
+export type ItemStatus = QuestionStatus | ActionStatus;
+export type ItemKind = "question" | "action";
 
-export interface Decision {
+interface ItemBase {
+	/** `Q<number>` for a question, `OA<number>` for an operator action; each kind has its own sequence per project. */
 	id: string;
 	project: string;
 	number: number;
-	question: string;
 	context: string;
-	options: string[];
-	recommendation: string;
-	status: QuestionStatus;
-	answer: string | null;
 	revision: number;
 	createdAt: string;
 	updatedAt: string;
@@ -21,175 +20,311 @@ export interface Decision {
 	toolCallId: string;
 }
 
+/** Something the user decides. */
+export interface Question extends ItemBase {
+	kind: "question";
+	question: string;
+	options: string[];
+	/** Numbers of the options the asker recommends, counted from 1. */
+	recommended: number[];
+	recommendation: string;
+	status: QuestionStatus;
+	answer: string | null;
+}
+
+/** Something only the user can do. */
+export interface OperatorAction extends ItemBase {
+	kind: "action";
+	request: string;
+	instructions: string;
+	status: ActionStatus;
+	/** The user's note on the outcome; null while pending and when none was written. */
+	note: string | null;
+}
+
+export type InboxItem = Question | OperatorAction;
+
 export interface AskInput {
 	question: string;
 	context: string;
 	options: string[];
+	recommended: number[];
 	recommendation: string;
 	sessionId: string;
 	toolCallId: string;
 }
 
-export interface DecisionStore {
-	/** All questions, oldest number first, including answered and dismissed ones. */
-	list(project: string): Decision[];
-	get(project: string, id: string): Decision;
+export interface RequestInput {
+	request: string;
+	instructions: string;
+	context: string;
+	sessionId: string;
+	toolCallId: string;
+}
+
+/**
+ * The state an item is put into. A question is answered (text required), dismissed (no text) or reopened;
+ * an operator action is done or dismissed, each with an optional note of the user, or reopened.
+ */
+export type Resolution =
+	| { status: "pending" }
+	| { status: "answered"; answer: string }
+	| { status: "done"; note: string | null }
+	| { status: "dismissed"; note: string | null };
+
+export interface InboxStore {
+	/** All items of both kinds, oldest first, including resolved ones. */
+	list(project: string): InboxItem[];
+	get(project: string, id: string): InboxItem;
 	/** The first ask for (project, sessionId, toolCallId) wins, even after resolution. */
-	ask(project: string, input: AskInput): Decision;
+	ask(project: string, input: AskInput): Question;
+	/** The first request for (project, sessionId, toolCallId) wins, even after resolution. */
+	request(project: string, input: RequestInput): OperatorAction;
 	/** Every successful compare-and-swap increments revision, including a same-value edit. */
-	resolve(project: string, id: string, revision: number, status: QuestionStatus, answer: string | null): Decision;
+	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem;
 	/**
-	 * Differs after every committed change to any project's questions, through this store or another connection.
-	 * While it is equal, a list read at the earlier value is still current; reading it does not read the questions.
+	 * Differs after every committed change to any project's items, through this store or another connection.
+	 * While it is equal, a list read at the earlier value is still current; reading it does not read the items.
 	 */
 	generation(): string;
 	close(): void;
 }
 
-export const DECISION_LIMITS = Object.freeze({
+export const INBOX_LIMITS = Object.freeze({
 	question: 2_000,
+	request: 2_000,
 	context: 12_000,
+	instructions: 12_000,
 	options: 9,
 	option: 2_000,
 	recommendation: 4_000,
 	answer: 16_000,
+	note: 16_000,
 	project: 16_384,
 	sessionId: 4_096,
 	toolCallId: 4_096,
 });
 
-export type DecisionStoreErrorCode = "validation" | "not_found" | "conflict" | "closed" | "schema";
+export type InboxStoreErrorCode = "validation" | "not_found" | "conflict" | "closed" | "schema";
 
-export class DecisionStoreError extends Error {
-	readonly code: DecisionStoreErrorCode;
+export class InboxStoreError extends Error {
+	readonly code: InboxStoreErrorCode;
 
-	constructor(code: DecisionStoreErrorCode, message: string, options?: ErrorOptions) {
+	constructor(code: InboxStoreErrorCode, message: string, options?: ErrorOptions) {
 		super(message, options);
-		this.name = "DecisionStoreError";
+		this.name = "InboxStoreError";
 		this.code = code;
 	}
 }
 
+const ID_PREFIX: Readonly<Record<ItemKind, string>> = { question: "Q", action: "OA" };
+const ID = /^(Q|OA)([1-9]\d*)$/;
+
+export function itemId(kind: ItemKind, number: number): string {
+	return `${ID_PREFIX[kind]}${number}`;
+}
+
+/** The kind and number an id names; ids are exact (`Q12`, `OA3`). */
+export function parseItemId(id: string): { kind: ItemKind; number: number } {
+	const match = typeof id === "string" ? ID.exec(id) : null;
+	if (match === null || !Number.isSafeInteger(Number(match[2]))) {
+		throw new InboxStoreError("validation", "An item ID is Q (a question) or OA (an operator action) followed by a positive safe integer");
+	}
+	return { kind: match[1] === "Q" ? "question" : "action", number: Number(match[2]) };
+}
+
 function text(value: unknown, name: string, limit: number, nonempty: boolean): asserts value is string {
 	if (typeof value !== "string" || value.length > limit || value.includes("\0") || (nonempty && !value.trim())) {
-		throw new DecisionStoreError("validation", `${name} must be ${nonempty ? "a nonempty" : "a"} string of at most ${limit} characters without NULs`);
+		throw new InboxStoreError("validation", `${name} must be ${nonempty ? "a nonempty" : "a"} string of at most ${limit} characters without NULs`);
 	}
 }
 
 function validateProject(project: string): void {
-	text(project, "project", DECISION_LIMITS.project, true);
+	text(project, "project", INBOX_LIMITS.project, true);
+}
+
+function validateOrigin(input: { sessionId: string; toolCallId: string }): void {
+	text(input.sessionId, "sessionId", INBOX_LIMITS.sessionId, true);
+	text(input.toolCallId, "toolCallId", INBOX_LIMITS.toolCallId, true);
 }
 
 function validateAsk(project: string, input: AskInput): void {
 	validateProject(project);
-	if (!input || typeof input !== "object") throw new DecisionStoreError("validation", "Ask input is required");
-	text(input.question, "question", DECISION_LIMITS.question, true);
-	text(input.context, "context", DECISION_LIMITS.context, false);
-	text(input.recommendation, "recommendation", DECISION_LIMITS.recommendation, false);
-	text(input.sessionId, "sessionId", DECISION_LIMITS.sessionId, true);
-	text(input.toolCallId, "toolCallId", DECISION_LIMITS.toolCallId, true);
-	if (!Array.isArray(input.options) || input.options.length > DECISION_LIMITS.options) {
-		throw new DecisionStoreError("validation", `options must be an array of at most ${DECISION_LIMITS.options} strings`);
+	if (!input || typeof input !== "object") throw new InboxStoreError("validation", "Ask input is required");
+	text(input.question, "question", INBOX_LIMITS.question, true);
+	text(input.context, "context", INBOX_LIMITS.context, false);
+	text(input.recommendation, "recommendation", INBOX_LIMITS.recommendation, false);
+	validateOrigin(input);
+	if (!Array.isArray(input.options) || input.options.length > INBOX_LIMITS.options) {
+		throw new InboxStoreError("validation", `options must be an array of at most ${INBOX_LIMITS.options} strings`);
 	}
 	// Do not use forEach: sparse arrays must not bypass validation.
-	for (const option of input.options) text(option, "option", DECISION_LIMITS.option, true);
-}
-
-function questionNumber(id: string): number {
-	if (typeof id !== "string" || !/^Q[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id.slice(1)))) {
-		throw new DecisionStoreError("validation", "Question ID must be Q followed by a positive safe integer");
+	for (const option of input.options) text(option, "option", INBOX_LIMITS.option, true);
+	if (!Array.isArray(input.recommended) || input.recommended.length > input.options.length) {
+		throw new InboxStoreError("validation", "recommended must be an array of option numbers, at most one per option");
 	}
-	return Number(id.slice(1));
+	for (let i = 0; i < input.recommended.length; i++) {
+		const number: unknown = input.recommended[i];
+		if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1 || number > input.options.length || input.recommended.indexOf(number) !== i) {
+			throw new InboxStoreError("validation", `recommended must name distinct options by number, 1 to ${input.options.length}`);
+		}
+	}
 }
 
-function validateResolution(revision: number, status: QuestionStatus, answer: string | null): void {
+function validateRequest(project: string, input: RequestInput): void {
+	validateProject(project);
+	if (!input || typeof input !== "object") throw new InboxStoreError("validation", "Request input is required");
+	text(input.request, "request", INBOX_LIMITS.request, true);
+	text(input.instructions, "instructions", INBOX_LIMITS.instructions, false);
+	text(input.context, "context", INBOX_LIMITS.context, false);
+	validateOrigin(input);
+}
+
+function validateRevision(revision: number): void {
 	if (!Number.isSafeInteger(revision) || revision < 1 || revision >= Number.MAX_SAFE_INTEGER) {
-		throw new DecisionStoreError("validation", "revision must be a positive safe integer below the maximum");
+		throw new InboxStoreError("validation", "revision must be a positive safe integer below the maximum");
 	}
-	validateState(status, answer);
 }
 
-function validateState(status: QuestionStatus, answer: string | null): void {
-	if (status === "answered") text(answer, "answer", DECISION_LIMITS.answer, true);
+function validateQuestionState(status: unknown, answer: unknown): void {
+	if (status === "answered") text(answer, "answer", INBOX_LIMITS.answer, true);
 	else if ((status !== "pending" && status !== "dismissed") || answer !== null) {
-		throw new DecisionStoreError("validation", "pending and dismissed require a null answer; unknown statuses are not allowed");
+		throw new InboxStoreError("validation", "A pending or dismissed question has no answer; a question is pending, answered or dismissed");
 	}
 }
 
-function copy(decision: Decision): Decision {
-	return { ...decision, options: [...decision.options] };
+function validateActionState(status: unknown, note: unknown): void {
+	if (status === "pending") {
+		if (note !== null) throw new InboxStoreError("validation", "A pending operator action has no note");
+	} else if (status !== "done" && status !== "dismissed") {
+		throw new InboxStoreError("validation", "An operator action is pending, done or dismissed");
+	} else if (note !== null) text(note, "note", INBOX_LIMITS.note, true);
 }
 
-function makeDecision(project: string, number: number, input: AskInput): Decision {
-	const now = new Date().toISOString();
-	return {
-		...input,
-		options: [...input.options],
-		id: `Q${number}`,
-		project,
-		number,
-		status: "pending",
-		answer: null,
-		revision: 1,
-		createdAt: now,
-		updatedAt: now,
-	};
+/** The stored state a resolution gives an item of this kind, or a validation error naming the mismatch. */
+function resolved(kind: ItemKind, resolution: Resolution): { status: ItemStatus; text: string | null } {
+	if (!resolution || typeof resolution !== "object") throw new InboxStoreError("validation", "A resolution is required");
+	const status: unknown = resolution.status;
+	if (kind === "question") {
+		if (status === "done") throw new InboxStoreError("validation", "A question is answered, not done");
+		const answer: unknown = resolution.status === "answered" ? resolution.answer : resolution.status === "dismissed" ? resolution.note : null;
+		validateQuestionState(status, answer);
+		return { status: status as QuestionStatus, text: answer as string | null };
+	}
+	if (status === "answered") throw new InboxStoreError("validation", "An operator action is done, not answered");
+	const note: unknown = resolution.status === "done" || resolution.status === "dismissed" ? resolution.note : null;
+	validateActionState(status, note);
+	return { status: status as ActionStatus, text: note as string | null };
+}
+
+function copy<T extends InboxItem>(item: T): T {
+	return item.kind === "question" ? { ...item, options: [...item.options], recommended: [...item.recommended] } : { ...item };
 }
 
 function notFound(id: string): never {
-	throw new DecisionStoreError("not_found", `Question ${id} was not found in this project`);
+	throw new InboxStoreError("not_found", `${id} was not found in this project`);
 }
 
-function checkRevision(decision: Decision, revision: number): void {
-	if (decision.revision !== revision) {
-		throw new DecisionStoreError("conflict", `Question ${decision.id} changed (expected revision ${revision}, current ${decision.revision}); reload before saving`);
+function checkRevision(item: InboxItem, revision: number): void {
+	if (item.revision !== revision) {
+		throw new InboxStoreError("conflict", `${item.id} changed (expected revision ${revision}, current ${item.revision}); reload before saving`);
 	}
 }
 
+/**
+ * Both kinds in one list, oldest first. Each kind keeps its ascending numbers whatever its timestamps say;
+ * of a question and an action created at the same instant the question comes first.
+ */
+function interleave(questions: readonly Question[], actions: readonly OperatorAction[]): InboxItem[] {
+	const items: InboxItem[] = [];
+	let q = 0, a = 0;
+	while (q < questions.length && a < actions.length) {
+		items.push(questions[q]!.createdAt <= actions[a]!.createdAt ? questions[q++]! : actions[a++]!);
+	}
+	return [...items, ...questions.slice(q), ...actions.slice(a)];
+}
+
+function withState<T extends InboxItem>(item: T, state: { status: ItemStatus; text: string | null }, revision: number, updatedAt: string): T {
+	return item.kind === "question"
+		? { ...item, status: state.status as QuestionStatus, answer: state.text, revision, updatedAt }
+		: { ...item, status: state.status as ActionStatus, note: state.text, revision, updatedAt };
+}
+
 /** A strict in-memory implementation for consumers and the shared contract tests. */
-export class MemoryDecisionStore implements DecisionStore {
-	private readonly projects = new Map<string, Decision[]>();
+export class MemoryInboxStore implements InboxStore {
+	private readonly projects = new Map<string, { question: Question[]; action: OperatorAction[] }>();
 	private changes = 0;
 	private closed = false;
 
 	private ensureOpen(): void {
-		if (this.closed) throw new DecisionStoreError("closed", "Decision store is closed");
+		if (this.closed) throw new InboxStoreError("closed", "Inbox store is closed");
 	}
 
-	list(project: string): Decision[] {
+	private items(project: string): { question: Question[]; action: OperatorAction[] } {
+		let items = this.projects.get(project);
+		if (items === undefined) {
+			items = { question: [], action: [] };
+			this.projects.set(project, items);
+		}
+		return items;
+	}
+
+	list(project: string): InboxItem[] {
 		this.ensureOpen();
 		validateProject(project);
-		return (this.projects.get(project) ?? []).map(copy);
+		const items = this.projects.get(project);
+		return items === undefined ? [] : interleave(items.question, items.action).map(copy);
 	}
 
-	get(project: string, id: string): Decision {
+	get(project: string, id: string): InboxItem {
 		this.ensureOpen();
 		validateProject(project);
-		const number = questionNumber(id);
-		const decision = this.projects.get(project)?.[number - 1];
-		return decision ? copy(decision) : notFound(id);
+		const { kind, number } = parseItemId(id);
+		const item = this.projects.get(project)?.[kind][number - 1];
+		return item ? copy(item) : notFound(id);
 	}
 
-	ask(project: string, input: AskInput): Decision {
+	ask(project: string, input: AskInput): Question {
 		this.ensureOpen();
 		validateAsk(project, input);
-		const decisions = this.projects.get(project) ?? [];
-		const existing = decisions.find((d) => d.sessionId === input.sessionId && d.toolCallId === input.toolCallId);
+		const questions = this.items(project).question;
+		const existing = questions.find((q) => q.sessionId === input.sessionId && q.toolCallId === input.toolCallId);
 		if (existing) return copy(existing);
-		const decision = makeDecision(project, decisions.length + 1, input);
-		decisions.push(decision);
-		this.projects.set(project, decisions);
+		const now = new Date().toISOString();
+		const question: Question = {
+			...input, options: [...input.options], recommended: [...input.recommended], kind: "question", id: itemId("question", questions.length + 1),
+			project, number: questions.length + 1, status: "pending", answer: null, revision: 1, createdAt: now, updatedAt: now,
+		};
+		questions.push(question);
 		this.changes++;
-		return copy(decision);
+		return copy(question);
 	}
 
-	resolve(project: string, id: string, revision: number, status: QuestionStatus, answer: string | null): Decision {
+	request(project: string, input: RequestInput): OperatorAction {
 		this.ensureOpen();
-		validateResolution(revision, status, answer);
-		const decision = this.get(project, id);
-		checkRevision(decision, revision);
-		const updated = { ...decision, status, answer, revision: revision + 1, updatedAt: new Date().toISOString() };
-		this.projects.get(project)![decision.number - 1] = updated;
+		validateRequest(project, input);
+		const actions = this.items(project).action;
+		const existing = actions.find((a) => a.sessionId === input.sessionId && a.toolCallId === input.toolCallId);
+		if (existing) return copy(existing);
+		const now = new Date().toISOString();
+		const action: OperatorAction = {
+			...input, kind: "action", id: itemId("action", actions.length + 1), project, number: actions.length + 1,
+			status: "pending", note: null, revision: 1, createdAt: now, updatedAt: now,
+		};
+		actions.push(action);
+		this.changes++;
+		return copy(action);
+	}
+
+	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem {
+		this.ensureOpen();
+		validateRevision(revision);
+		const { kind, number } = parseItemId(id);
+		const state = resolved(kind, resolution);
+		const item = this.get(project, id);
+		checkRevision(item, revision);
+		const updated = withState(item, state, revision + 1, new Date().toISOString());
+		(this.items(project)[kind] as InboxItem[])[number - 1] = updated;
 		this.changes++;
 		return copy(updated);
 	}
@@ -205,41 +340,58 @@ export class MemoryDecisionStore implements DecisionStore {
 }
 
 const SCHEMA_VERSION = 1;
-const COLUMNS = "project, number, question, context, options, recommendation, status, answer, revision, created_at, updated_at, session_id, tool_call_id";
+const QUESTION_COLUMNS = "project, number, question, context, options, recommended, recommendation, status, answer, revision, created_at, updated_at, session_id, tool_call_id";
+const ACTION_COLUMNS = "project, number, request, instructions, context, status, note, revision, created_at, updated_at, session_id, tool_call_id";
 
 type Row = Record<string, unknown>;
 
-function fromRow(row: Row): Decision {
+function rowBase(row: Row, kind: ItemKind): ItemBase {
+	const number = row.number as number;
+	parseItemId(itemId(kind, number));
+	if (!Number.isSafeInteger(row.revision) || (row.revision as number) < 1) throw new Error("Invalid revision");
+	if (typeof row.created_at !== "string" || typeof row.updated_at !== "string" ||
+		!Number.isFinite(Date.parse(row.created_at)) || !Number.isFinite(Date.parse(row.updated_at))) {
+		throw new Error("Invalid timestamps");
+	}
+	return {
+		id: itemId(kind, number), project: row.project as string, number, context: row.context as string, revision: row.revision as number,
+		createdAt: row.created_at, updatedAt: row.updated_at, sessionId: row.session_id as string, toolCallId: row.tool_call_id as string,
+	};
+}
+
+function questionFromRow(row: Row): Question {
 	try {
 		const input: AskInput = {
 			question: row.question as string,
 			context: row.context as string,
 			options: JSON.parse(row.options as string),
+			recommended: JSON.parse(row.recommended as string),
 			recommendation: row.recommendation as string,
 			sessionId: row.session_id as string,
 			toolCallId: row.tool_call_id as string,
 		};
 		validateAsk(row.project as string, input);
-		questionNumber(`Q${row.number}`);
-		if (!Number.isSafeInteger(row.revision) || (row.revision as number) < 1) throw new Error("Invalid revision");
-		validateState(row.status as QuestionStatus, row.answer as string | null);
-		if (typeof row.created_at !== "string" || typeof row.updated_at !== "string" ||
-			!Number.isFinite(Date.parse(row.created_at)) || !Number.isFinite(Date.parse(row.updated_at))) {
-			throw new Error("Invalid timestamps");
-		}
-		return {
-			...input,
-			project: row.project as string,
-			number: row.number as number,
-			id: `Q${row.number}`,
-			status: row.status as QuestionStatus,
-			answer: row.answer as string | null,
-			revision: row.revision as number,
-			createdAt: row.created_at,
-			updatedAt: row.updated_at,
-		};
+		validateQuestionState(row.status, row.answer);
+		return { ...input, ...rowBase(row, "question"), kind: "question", status: row.status as QuestionStatus, answer: row.answer as string | null };
 	} catch (cause) {
-		throw new DecisionStoreError("schema", "Invalid decision record; database was not reset", { cause });
+		throw new InboxStoreError("schema", "Invalid question record; database was not reset", { cause });
+	}
+}
+
+function actionFromRow(row: Row): OperatorAction {
+	try {
+		const input: RequestInput = {
+			request: row.request as string,
+			instructions: row.instructions as string,
+			context: row.context as string,
+			sessionId: row.session_id as string,
+			toolCallId: row.tool_call_id as string,
+		};
+		validateRequest(row.project as string, input);
+		validateActionState(row.status, row.note);
+		return { ...input, ...rowBase(row, "action"), kind: "action", status: row.status as ActionStatus, note: row.note as string | null };
+	} catch (cause) {
+		throw new InboxStoreError("schema", "Invalid operator action record; database was not reset", { cause });
 	}
 }
 
@@ -249,11 +401,11 @@ function privateDatabasePath(path: string): string {
 	const absolute = resolve(path);
 	const directory = dirname(absolute);
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
-	if (!lstatSync(directory).isDirectory()) throw new Error("Decision database directory must not be a symlink");
+	if (!lstatSync(directory).isDirectory()) throw new Error("Inbox database directory must not be a symlink");
 	chmodSync(directory, 0o700);
 	const fd = openSync(absolute, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
 	try {
-		if (!fstatSync(fd).isFile()) throw new Error("Decision database must be a regular file");
+		if (!fstatSync(fd).isFile()) throw new Error("Inbox database must be a regular file");
 		fchmodSync(fd, 0o600);
 	} finally {
 		closeSync(fd);
@@ -261,7 +413,13 @@ function privateDatabasePath(path: string): string {
 	return absolute;
 }
 
-export class SqliteDecisionStore implements DecisionStore {
+/**
+ * Questions live in the tables of the first schema (`projects`, `decisions`); what came later is added to it
+ * without a new schema version: a column of recommended options, a second sequence per project and the table of
+ * operator actions. The code of the first schema names its columns and tables, so sessions that still run it
+ * keep reading and writing questions in the same file and do not see what they do not know.
+ */
+export class SqliteInboxStore implements InboxStore {
 	private readonly database: DatabaseSync;
 	private readonly dataVersion: StatementSync;
 	private commits = 0;
@@ -277,18 +435,18 @@ export class SqliteDecisionStore implements DecisionStore {
 		} catch (cause) {
 			this.database.close();
 			const reason = cause instanceof Error ? cause.message : String(cause);
-			throw new DecisionStoreError("schema", `Cannot open decision database: ${reason}; it was not reset`, { cause });
+			throw new InboxStoreError("schema", `Cannot open inbox database: ${reason}; it was not reset`, { cause });
 		}
 	}
 
 	private initialize(): void {
 		const version = this.database.prepare("PRAGMA user_version").get()!.user_version;
 		if (version !== 0 && version !== SCHEMA_VERSION) {
-			throw new Error(`Unsupported decisions schema version ${version}`);
+			throw new Error(`Unsupported inbox schema version ${version}`);
 		}
 		if (version === 0) {
 			const existing = this.database.prepare("SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all();
-			if (existing.length) throw new Error("Unversioned nonempty database is not a decisions database");
+			if (existing.length) throw new Error("Unversioned nonempty database is not an inbox database");
 			this.database.exec(`
 				CREATE TABLE projects (
 					project TEXT PRIMARY KEY,
@@ -317,14 +475,49 @@ export class SqliteDecisionStore implements DecisionStore {
 			`);
 		}
 		const checks = this.database.prepare("PRAGMA quick_check").all();
-		if (checks.length !== 1 || checks[0].quick_check !== "ok") throw new Error("Decision database integrity check failed");
-		// A claimed version alone is insufficient: fail closed on missing or incompatible tables.
-		this.database.prepare(`SELECT ${COLUMNS} FROM decisions LIMIT 0`).all();
+		if (checks.length !== 1 || checks[0].quick_check !== "ok") throw new Error("Inbox database integrity check failed");
+		// A claimed version alone is insufficient: fail closed on missing or incompatible tables, before anything is added.
+		this.database.prepare("SELECT project, number, question, context, options, recommendation, status, answer, revision, created_at, updated_at, session_id, tool_call_id FROM decisions LIMIT 0").all();
 		this.database.prepare("SELECT project, next_number FROM projects LIMIT 0").all();
+		this.extend();
+		this.database.prepare(`SELECT ${QUESTION_COLUMNS} FROM decisions LIMIT 0`).all();
+		this.database.prepare(`SELECT ${ACTION_COLUMNS} FROM operator_actions LIMIT 0`).all();
+		this.database.prepare("SELECT project, next_number, next_action_number FROM projects LIMIT 0").all();
+	}
+
+	/** Additions to the first schema, each applied once; see the class comment for why the version stays. */
+	private extend(): void {
+		const has = (table: string, column: string): boolean =>
+			this.database.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(table, column) !== undefined;
+		if (!has("decisions", "recommended")) {
+			this.database.exec("ALTER TABLE decisions ADD COLUMN recommended TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(recommended) AND json_type(recommended) = 'array')");
+		}
+		if (!has("projects", "next_action_number")) {
+			this.database.exec("ALTER TABLE projects ADD COLUMN next_action_number INTEGER NOT NULL DEFAULT 1 CHECK(next_action_number > 0)");
+		}
+		this.database.exec(`
+			CREATE TABLE IF NOT EXISTS operator_actions (
+				project TEXT NOT NULL REFERENCES projects(project),
+				number INTEGER NOT NULL CHECK(number > 0),
+				request TEXT NOT NULL,
+				instructions TEXT NOT NULL,
+				context TEXT NOT NULL,
+				status TEXT NOT NULL CHECK(status IN ('pending', 'done', 'dismissed')),
+				note TEXT,
+				revision INTEGER NOT NULL CHECK(revision > 0),
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				session_id TEXT NOT NULL,
+				tool_call_id TEXT NOT NULL,
+				PRIMARY KEY(project, number),
+				UNIQUE(project, session_id, tool_call_id),
+				CHECK(note IS NULL OR (status IN ('done', 'dismissed') AND length(trim(note)) > 0))
+			) STRICT;
+		`);
 	}
 
 	private ensureOpen(): void {
-		if (this.closed) throw new DecisionStoreError("closed", "Decision store is closed");
+		if (this.closed) throw new InboxStoreError("closed", "Inbox store is closed");
 	}
 
 	private transaction<T>(operation: () => T): T {
@@ -340,50 +533,85 @@ export class SqliteDecisionStore implements DecisionStore {
 		}
 	}
 
-	list(project: string): Decision[] {
+	list(project: string): InboxItem[] {
 		this.ensureOpen();
 		validateProject(project);
-		return this.database.prepare(`SELECT ${COLUMNS} FROM decisions WHERE project = ? ORDER BY number`).all(project).map(fromRow);
+		const questions = this.database.prepare(`SELECT ${QUESTION_COLUMNS} FROM decisions WHERE project = ? ORDER BY number`).all(project).map(questionFromRow);
+		const actions = this.database.prepare(`SELECT ${ACTION_COLUMNS} FROM operator_actions WHERE project = ? ORDER BY number`).all(project).map(actionFromRow);
+		return interleave(questions, actions);
 	}
 
-	get(project: string, id: string): Decision {
+	get(project: string, id: string): InboxItem {
 		this.ensureOpen();
 		validateProject(project);
-		const number = questionNumber(id);
-		const row = this.database.prepare(`SELECT ${COLUMNS} FROM decisions WHERE project = ? AND number = ?`).get(project, number);
-		return row ? fromRow(row) : notFound(id);
+		const { kind, number } = parseItemId(id);
+		if (kind === "question") {
+			const row = this.database.prepare(`SELECT ${QUESTION_COLUMNS} FROM decisions WHERE project = ? AND number = ?`).get(project, number);
+			return row ? questionFromRow(row) : notFound(id);
+		}
+		const row = this.database.prepare(`SELECT ${ACTION_COLUMNS} FROM operator_actions WHERE project = ? AND number = ?`).get(project, number);
+		return row ? actionFromRow(row) : notFound(id);
 	}
 
-	ask(project: string, input: AskInput): Decision {
+	/** Takes the project's next number of one sequence inside the caller's transaction. */
+	private allocate(project: string, sequence: "next_number" | "next_action_number"): number {
+		this.database.prepare("INSERT INTO projects(project, next_number) VALUES (?, 1) ON CONFLICT(project) DO NOTHING").run(project);
+		const number = this.database.prepare(`SELECT ${sequence} AS next FROM projects WHERE project = ?`).get(project)!.next as number;
+		if (!Number.isSafeInteger(number) || number < 1 || number >= Number.MAX_SAFE_INTEGER) {
+			throw new InboxStoreError("schema", "Project sequence is invalid or exhausted");
+		}
+		this.database.prepare(`UPDATE projects SET ${sequence} = ? WHERE project = ?`).run(number + 1, project);
+		return number;
+	}
+
+	ask(project: string, input: AskInput): Question {
 		this.ensureOpen();
 		validateAsk(project, input);
 		return this.transaction(() => {
-			const existing = this.database.prepare(`SELECT ${COLUMNS} FROM decisions WHERE project = ? AND session_id = ? AND tool_call_id = ?`)
+			const existing = this.database.prepare(`SELECT ${QUESTION_COLUMNS} FROM decisions WHERE project = ? AND session_id = ? AND tool_call_id = ?`)
 				.get(project, input.sessionId, input.toolCallId);
-			if (existing) return fromRow(existing);
-			this.database.prepare("INSERT INTO projects(project, next_number) VALUES (?, 1) ON CONFLICT(project) DO NOTHING").run(project);
-			const number = this.database.prepare("SELECT next_number FROM projects WHERE project = ?").get(project)!.next_number as number;
-			if (!Number.isSafeInteger(number) || number < 1 || number >= Number.MAX_SAFE_INTEGER) {
-				throw new DecisionStoreError("schema", "Project question sequence is invalid or exhausted");
-			}
-			const decision = makeDecision(project, number, input);
-			this.database.prepare("UPDATE projects SET next_number = ? WHERE project = ?").run(number + 1, project);
-			this.database.prepare(`INSERT INTO decisions (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-				project, number, input.question, input.context, JSON.stringify(input.options), input.recommendation,
-				decision.status, decision.answer, decision.revision, decision.createdAt, decision.updatedAt, input.sessionId, input.toolCallId,
+			if (existing) return questionFromRow(existing);
+			const number = this.allocate(project, "next_number");
+			const now = new Date().toISOString();
+			this.database.prepare(`INSERT INTO decisions (${QUESTION_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+				project, number, input.question, input.context, JSON.stringify(input.options), JSON.stringify(input.recommended), input.recommendation,
+				"pending", null, 1, now, now, input.sessionId, input.toolCallId,
 			);
-			return decision;
+			return {
+				...input, options: [...input.options], recommended: [...input.recommended], kind: "question", id: itemId("question", number), project, number,
+				status: "pending", answer: null, revision: 1, createdAt: now, updatedAt: now,
+			};
 		});
 	}
 
-	resolve(project: string, id: string, revision: number, status: QuestionStatus, answer: string | null): Decision {
+	request(project: string, input: RequestInput): OperatorAction {
 		this.ensureOpen();
-		validateResolution(revision, status, answer);
+		validateRequest(project, input);
 		return this.transaction(() => {
-			const decision = this.get(project, id);
-			checkRevision(decision, revision);
-			this.database.prepare("UPDATE decisions SET status = ?, answer = ?, revision = revision + 1, updated_at = ? WHERE project = ? AND number = ? AND revision = ?")
-				.run(status, answer, new Date().toISOString(), project, decision.number, revision);
+			const existing = this.database.prepare(`SELECT ${ACTION_COLUMNS} FROM operator_actions WHERE project = ? AND session_id = ? AND tool_call_id = ?`)
+				.get(project, input.sessionId, input.toolCallId);
+			if (existing) return actionFromRow(existing);
+			const number = this.allocate(project, "next_action_number");
+			const now = new Date().toISOString();
+			this.database.prepare(`INSERT INTO operator_actions (${ACTION_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+				project, number, input.request, input.instructions, input.context, "pending", null, 1, now, now, input.sessionId, input.toolCallId,
+			);
+			return { ...input, kind: "action", id: itemId("action", number), project, number, status: "pending", note: null, revision: 1, createdAt: now, updatedAt: now };
+		});
+	}
+
+	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem {
+		this.ensureOpen();
+		validateRevision(revision);
+		const { kind } = parseItemId(id);
+		const state = resolved(kind, resolution);
+		return this.transaction(() => {
+			const item = this.get(project, id);
+			checkRevision(item, revision);
+			const statement = kind === "question"
+				? "UPDATE decisions SET status = ?, answer = ?, revision = revision + 1, updated_at = ? WHERE project = ? AND number = ? AND revision = ?"
+				: "UPDATE operator_actions SET status = ?, note = ?, revision = revision + 1, updated_at = ? WHERE project = ? AND number = ? AND revision = ?";
+			this.database.prepare(statement).run(state.status, state.text, new Date().toISOString(), project, item.number, revision);
 			return this.get(project, id);
 		});
 	}
