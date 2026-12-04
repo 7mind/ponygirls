@@ -198,6 +198,7 @@ test('Cuckoo maps every owner field, source and dependency explanation', () => {
 
 test('Cuckoo translates one heterogeneous draft into its native atomic batch', async () => {
   const f = fixture();
+  f.setLayers({ global: { enabled: false }, project: {}, session: {} });
   const edited = { kind: 'tokens', value: 4321 };
   let editorRequest;
 
@@ -310,6 +311,7 @@ test('Cuckoo translates inheritance to native null tombstones for every field', 
 
 test('Show Cuckoo JSON is independent of Automatic mode and only saves on Apply', async () => {
   const f = fixture();
+  f.setLayers({ global: { enabled: false }, project: {}, session: {} });
   const draft = createSettingsController(f.callbacks);
   select(draft, 'showJson');
   draft.toggleSelected();
