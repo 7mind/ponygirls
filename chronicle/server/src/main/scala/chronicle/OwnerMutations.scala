@@ -3,19 +3,21 @@ package chronicle
 import chronicle.api.*
 import java.util.UUID
 
-/** An owner's mutations as units of work: what a user changes of its own beside its password, which is the imperative
-  * account core's. A unit is Chronicle's account unit of one owner ([[AccountUnit]], the view of [[AccountUnits]]),
-  * with the receipts of the owner's requests, the groups the owner shares its sessions through with their members and
-  * invitations, and the operations on the owner's jobs and sources that take effect with their receipt
-  * ([[OwnerUnit]]). The rules of an operation are the logic's ([[Auth]]): who may ask it, its limits, the refusal it
-  * answers, what it is charged. The port keeps what the rules are judged by, and makes the unit.
+/** An owner's mutations as units of work: the requests by which a user changes what is its own in the archive and
+  * who reads it (its tokens, its groups with their invitations, its jobs and sources, its target profile; its
+  * WebSocket's sign-out is one of them). A unit is Chronicle's account unit of one owner ([[AccountUnit]], the view
+  * of [[AccountUnits]]), with the receipts of the owner's requests, the groups through which the owner shares its
+  * sessions, their members and their invitations, and the operations on the owner's jobs and sources that take
+  * effect with their receipt ([[OwnerUnit]]). The rules of an operation are the logic's ([[Auth]]): who may ask it,
+  * its limits, the refusal it answers, what it is charged. The port keeps what the rules are judged by, and makes
+  * the unit.
   *
   *  - '''One owner's units never overlap.''' Two units of [[mutate]] for one owner never overlap: one takes effect
   *    after the other, and reads from its first call what the earlier one left; or one fails with the store's
   *    `conflict-with-writer` and nothing of it exists. The same holds of a unit of [[mutate]] and a unit of the
-  *    account units that takes the owner's mutation mutex ([[AccountUnit.mutex]]), as every unit of the imperative
-  *    account core does for each owner it names: the exclusion of [[mutate]] is that mutex, taken before its work
-  *    begins. Of units of two owners the port promises nothing.
+  *    account units that takes the owner's mutation mutex ([[AccountUnit.mutex]]), as a unit of the imperative
+  *    account core does for each owner it excludes: the exclusion of [[mutate]] is that mutex, taken before its
+  *    work begins. Of units of two owners the port promises nothing.
   *  - '''Atomic.''' What a unit changes takes effect together when its work returns, for every reader at once: a
   *    receipt, a group, a membership, an invitation, a job, a source, through its `accounts` a token or a session,
   *    and the epochs these advance. Nothing of it exists when its work throws, and what the work threw is thrown;
@@ -48,8 +50,9 @@ import java.util.UUID
   *    `ApplyOwnerReindex`, `Logout` and the profile switch judge the browser's session in the unit. A token's job
   *    mutation judges its token in the unit, whichever of its operations it is.
   *  - The mint and the revocation of the account plane (HTTP: `Auth.issueAccountToken`, `Auth.revokeAccountToken`)
-  *    keep no receipt: they are units of [[mutate]] that never ask for one, so a repeat of such a request mints or
-  *    judges again. The same two by the WebSocket (`MintToken`, `RevokeToken`) keep theirs.
+  *    keep no receipt: they are units of [[mutate]] that never ask for one, so a repeat of such a request is a
+  *    request of its own, which mints another token or is judged against the token as it then is. The same two by
+  *    the WebSocket (`MintToken`, `RevokeToken`) keep theirs.
   *  - Every fresh attempt of a token's job mutation is charged to its owner's budget (JobBudget): in the unit, after
   *    the receipt's lookup found nothing and before the operation, whatever becomes of the attempt afterwards. A
   *    request that is answered a stored result, and one whose id is bound to another digest, are not charged. The
