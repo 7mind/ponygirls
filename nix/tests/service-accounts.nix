@@ -150,6 +150,7 @@ let
   blabberAuth = config: config.lib.ponygirls.agenticServices.blabberConfig.value.auth;
   hmBlabberExtra = hmBlabber { users = { inherit (users) alice password-only; }; agentTokenFile = "/run/secrets/blabber-agent"; };
   hmBlabberOn = hmBlabber { accounts = { enable = true; signup.enable = true; }; };
+  hmSetup = config: config.systemd.user.services.ivm-services-setup.Service.ExecStart.text;
   chronicleHm = settings: (lib.evalModules {
     specialArgs = { inherit pkgs; };
     modules = [
@@ -237,6 +238,8 @@ let
     hm-explicit-operator = lib.all (name:
       let values = if name == "haystack" then hmExtra.lib.ponygirls.agenticServices.haystackAuth.value.users else hmExtra.lib.ponygirls.agenticServices.manureConfig.value.users;
       in (user "operator" values).login == "operator-${name}" && (user "operator" values).passwordHashFile == "/run/secrets/common-operator-pbkdf2") services;
+    hm-password-provisioner-arguments = lib.all (name: lib.hasInfix "--${name}-operator-password-hash-file /run/secrets/common-operator-pbkdf2" (hmSetup hmExtra)) services;
+    hm-no-password-argv = !(lib.hasInfix "--password " (hmSetup hmExtra));
     hm-duplicate-fixed-id = lib.all (name: !valid (hm { smind.hm.services.agentic.${name}.users.operator = users.alice; })) services;
     hm-agent-password = lib.all (name: !valid (hm { smind.hm.services.agentic.${name}.users.alice = users.alice // { type = "agent"; }; })) services;
     hm-unpaired-password = lib.all (name: !valid (hm { smind.hm.services.agentic.${name}.users.alice = users.alice // { login = null; }; })) services;
@@ -248,7 +251,10 @@ let
     hm-check-before-haystack-migrate = lib.hasInfix "check-config" hmExtra.systemd.user.services.ivm-haystack-migrate.Service.ExecStartPre;
     hm-clickhouse-accounts = valid hmClickhouse
       && hmClickhouse.lib.ponygirls.agenticServices.haystackAuth.value == legacyHm.lib.ponygirls.agenticServices.haystackAuth.value
-      && hmClickhouse.lib.ponygirls.agenticServices.haystackConfig.value.auth == legacyHm.lib.ponygirls.agenticServices.haystackConfig.value.auth;
+      && hmClickhouse.lib.ponygirls.agenticServices.haystackConfig.value.auth == legacyHm.lib.ponygirls.agenticServices.haystackConfig.value.auth
+      # The shared setup provisions the same credentials; it only leaves out the directory of PostgreSQL's dumps.
+      && hmSetup hmClickhouse == lib.replaceStrings [ "${pkgs.coreutils}/bin/mkdir -p /home/alice/.local/state/ivm-services/{backups}\n" ] [ "" ] (hmSetup legacyHm)
+      && hmSetup hmClickhouse != hmSetup legacyHm;
     hm-check-before-haystack-migrate-on-clickhouse = lib.hasInfix " check-config " hmClickhouse.systemd.user.services.ivm-haystack-migrate.Service.ExecStartPre
       && lib.hasInfix " migrate " hmClickhouse.systemd.user.services.ivm-haystack-migrate.Service.ExecStart
       && hmClickhouse.systemd.user.services.ivm-haystack-migrate.Unit.Requires == [ "clickhouse-haystack.service" ];
@@ -272,15 +278,17 @@ let
     accounts-public-origin-required = rejects "public origin" (onWith "haystack" { smind.services.haystack.publicUrl = null; });
     hm-accounts-off = lib.all (name:
       let rendered = hmRendered legacyHm name;
-      in !(rendered ? accounts) && (user "operator" rendered.users).admin && !((user "agent" rendered.users) ? admin)) services;
+      in !(rendered ? accounts) && (user "operator" rendered.users).admin && !((user "agent" rendered.users) ? admin)
+        && !(lib.hasInfix "accounts-key" (hmSetup legacyHm))) services;
     hm-declared-admin-with-accounts-off = valid hmIndexingAdmin && lib.all (name:
       let rendered = hmRendered hmIndexingAdmin name;
       in !(rendered ? accounts) && (user "alice" rendered.users).admin && !((user "operator" rendered.users) ? admin)) services;
     hm-accounts-provisioned-key = valid hmOn && lib.all (name:
       (hmRendered hmOn name).accounts.${if name == "haystack" then "keyFile" else "key_file"} == "/home/alice/.local/state/ivm-services/credentials/${name}-accounts.key"
+      && lib.hasInfix "--${name}-accounts-key" (hmSetup hmOn)
       && (user "operator" (hmRendered hmOn name).users).admin && !(user "agent" (hmRendered hmOn name).users).admin) services;
     hm-accounts-explicit-key = let c = hmAccounts { smind.hm.services.agentic.haystack.accounts.keyFile = keyFile; };
-      in valid c && c.lib.ponygirls.agenticServices.haystackAuth.value.accounts.keyFile == keyFile
+      in valid c && c.lib.ponygirls.agenticServices.haystackAuth.value.accounts.keyFile == keyFile && !(lib.hasInfix "--haystack-accounts-key" (hmSetup c))
         && rejects "accounts.keyFile" (hmAccounts { smind.hm.services.agentic.haystack.accounts.keyFile = "/nix/store/key"; });
     hm-accounts-rules = rejects "enabled declarative admin" (hmAccounts { smind.hm.services.agentic.manure.operator.admin = false; })
       && rejects "never derived" (hm { smind.hm.services.agentic.haystack.accounts.enrollment.enable = true; })
