@@ -53,6 +53,14 @@ to an earlier entry while the entries added in between stay in the journal.
 Each append still costs one copy per reader; pi has no call for "the entries
 after the Nth".
 
+`SessionMemo.read(journalOf(ctx.sessionManager), also, compute)` is for a value a
+status shows of the journal or of the branch, such as a sum over every entry or
+pi's context usage (`getBranch()` and pi's `getContextUsage()` copy the branch
+too). It computes the value once for each state of the session: again after an
+append, a navigation (the leaf moves while the count stays), another journal, or
+another `also`, which is what else the value depends on, such as the selected
+model. A failure is kept like a value.
+
 `SessionSettingReader` keeps one setting type current this way and returns or
 throws what `sessionSetting` over the whole journal would;
 `SharedScopedToggleConfiguration.read` uses it, so a toggle can be read on every
