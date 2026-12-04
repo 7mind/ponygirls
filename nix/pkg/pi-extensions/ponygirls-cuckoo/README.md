@@ -310,7 +310,7 @@ the record current between checkpoints; one edit per call:
   instruction about one deliverable; and to add nothing for a question, for a
   request that its reply answers completely, or for the steps of one
   deliverable. This is a prose instruction, not a guarantee of model behaviour;
-  a test pins its exact text, because the wording was measured with live models.
+  the wording was measured with live models, and no test pins its text any more.
 - In the transcript a call is one line while collapsed
   (`cuckoo_update retire AO5 → retired · Superseded by the rewrite`); an error and
   the expanded form show the full text.
