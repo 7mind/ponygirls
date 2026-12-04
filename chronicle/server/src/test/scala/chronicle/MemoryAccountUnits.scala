@@ -13,11 +13,15 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   * archive's one lock. The projection of the directory, the security epoch and the owners' targets are the archive's
   * ([[MemoryAccountUnits.Archive]]): one state for every port of the archive.
   *
-  * How the port's guarantees are kept here. One unit at a time, under the archive's lock: there is nothing to share,
-  * to take or to wait for, and no unit is refused for another writer. A unit that may write keeps what the library's
-  * rows and the archive held before it and puts both back when its work throws. The library's store of a unit is
-  * `MemoryAccountRows.store` under Chronicle's rules, told to advance the security epoch for each session the unit
-  * removes, as PostgreSQL's triggers do. A user row that a write changes advances it too; a new row does not.
+  * How the port's guarantees are kept here. It serialises every unit: one unit at a time, under the archive's lock,
+  * whatever the unit takes, as every in-memory store of this repository does. So a unit that takes no mutation mutex
+  * waits for a unit that holds one, as it waits for any other unit: the port promises that two units which take one
+  * owner's mutex never overlap, and nothing of the progress of a unit that does not take it. Beyond the lock there
+  * is nothing to share, to take or to wait for, and no unit is refused for another writer. A unit that may write
+  * keeps what the library's rows and the archive held before it and puts both back when its work throws. The
+  * library's store of a unit is `MemoryAccountRows.store` under Chronicle's rules, told to advance the security
+  * epoch for each session the unit removes, as PostgreSQL's triggers do. A user row that a write changes advances it
+  * too; a new row does not.
   *
   * No unit inside a unit. A unit that the work of an open unit begins is refused ([[MemoryAccountUnits.nested]]),
   * whichever the two are: a unit that may write, one that only reads, the accounts' part of a start, the count of
