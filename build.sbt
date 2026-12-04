@@ -319,10 +319,10 @@ lazy val chronicleTestGroupingSettings: Seq[Setting[?]] = chronicleTestGrouping.
     Global / concurrentRestrictions := Seq(Tags.limitAll(EvaluateTask.SystemProcessors), Tags.limit(Tags.ForkedTestGroup, grouping.databases.size), Tags.exclusiveGroup(Tags.Clean))
   )
 }
-// Suites of ClickHouseSuites that run while no other group runs, after the other groups have ended: a case of theirs races real time against the leases it
-// gives, and what the other groups take of the host is taken from it. The owner decides which suites: none is added without his word.
+// Suites of ClickHouseSuites that run while no other group runs, before the other groups or after them as sbt orders its tasks: a case of theirs comes near
+// its bound once the other groups take of the host beside it. The owner decides which suites: none is added without his word.
 lazy val chronicleClickHouseSerialSuites = Seq(
-  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "700 claims that raced the leases of 300 s which the case gave on this leg until the owner's decision Q387 (\"T11 (25 Nov restart), flag off\"): 157 to 201 s beside five other groups, 147 to 155 s in the exclusive group; the suite 742 to 772 s. Since Q387 the case gives its own bound there (20 minutes); the suite keeps this group until it has been measured beside the others without that race")
+  IsolatedSuite("chronicle.ClaimOrderLargeClickHouseTest", "measured with the suite beside the five other groups (slice H14-4: three lanes at a14946bf4, each passed): \"T5: a Running incremental job whose lease ended ...\" took 152, 146 and 184 s of its bound of 300 s, half of the bound or more in two of the three, against 89 to 139 s in the exclusive group (eleven runs). Those three lanes are judged against the bounds of this tree: \"T5 worker run\" took 148, 178 and 164 s in them, half or more of the 300 s it had when measured in two of the three and under half of the 600 s that this slice declares for it on this leg; the three other cases stayed under half of their bounds, which did not change. The suite took 858 to 936 s beside them and 607 to 786 s in this group, the lane 986 to 1,132 s without the group and 1,246 to 1,653 s with it (ten runs that passed). The race for which the group was made is gone: since the owner's decision Q387 the leases of \"T11 (25 Nov restart), flag off\" are that case's bound on this leg")
 )
 // Suites of ClickHouseSuites that get a group (and server) of their own: slow ones bound the grouped wall time. Beside the exclusive suite there is none: with
 // six groups the five that run side by side share 2,379 s of suites (the longest group 751 s), and a group for one of the longest (PublicationClickHouseTest

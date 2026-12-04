@@ -8,6 +8,7 @@ import java.util.Properties
 import java.util.concurrent.{ScheduledThreadPoolExecutor, ThreadFactory, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import javax.sql.DataSource
+import org.postgresql.core.{BaseConnection, TransactionState}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -22,7 +23,8 @@ object JdbcConnectionFactory {
 }
 
 /** Shared synchronous transaction engine over one bounded pool (restart-robustness spec §5). Both facades own their
-  * admission; after it, a transaction borrows a pooled connection, resets it and runs on it. */
+  * admission; after it, a transaction borrows a pooled connection, resets it and runs on it. When its callback has returned
+  * its COMMIT is sent, unless PostgreSQL has marked it failed: then it fails as an SQL error of it does ([[refuseFailed]]). */
 private[runtime] final class JdbcTransactionEngine(config: JdbcConfig, factory: JdbcConnectionFactory, sizing: JdbcPoolSizing,
     watchdog: JdbcTransactionEngine.Watchdog, nanoTime: () => Long, trace: JdbcTransactionEngine.Trace) extends AutoCloseable {
   def this(config: JdbcConfig, factory: JdbcConnectionFactory, sizing: JdbcPoolSizing) = this(config, factory, sizing, JdbcTransactionEngine.scheduledWatchdog, JdbcTransactionEngine.systemNanoTime, JdbcTransactionEngine.Trace.none)
@@ -64,6 +66,7 @@ private[runtime] final class JdbcTransactionEngine(config: JdbcConfig, factory: 
         boundary(watch, end)
         val result = f(new GuardedConnection(c, () => boundary(watch, end)))
         boundary(watch, end)
+        refuseFailed(c)
         c.commit()
         settled = nanoTime() - end <= 0
         result
@@ -114,6 +117,7 @@ private[runtime] final class JdbcTransactionEngine(config: JdbcConfig, factory: 
           try {
             limit(c, bounds)
             val result = f(c)
+            refuseFailed(c)
             c.commit()
             result
           } catch {
@@ -237,6 +241,21 @@ private[runtime] final class JdbcTransactionEngine(config: JdbcConfig, factory: 
     case _: SQLException => secondary("database-unavailable", error)
     case other => other
   }
+  /** A unit of work that PostgreSQL has marked failed is not committed (owner decision Q397): a statement of it failed, and
+    * its callback returned all the same (it caught the error). The server answers the COMMIT of such a transaction with
+    * ROLLBACK and no error, and the driver does not look at that answer: the caller would be told of a success of which
+    * nothing exists. Asked between the callback's return and COMMIT, the driver's own record of the transaction (the state
+    * the server sent with its last answer; `PgConnection.commit` reads the same field) says so without a statement. The
+    * refusal is an SQL error of the unit like any other and adds no cleanup of its own: it is sanitized and ends on the
+    * caller's existing paths (the caller's `catch` rolls back, and keeps a ROLLBACK that fails as a suppressed failure; in
+    * `transactionWithin` past the deadline none is sent; then the pool's return or eviction). Its SQLSTATE is the one
+    * PostgreSQL gives an ordinary statement of such a transaction; the commands that end the transaction or take it back to
+    * a savepoint are not refused by the server. A unit that went back to a savepoint after its failed statement is not
+    * failed: it is not refused here, and its COMMIT is sent as any other unit's (and can fail as any other's). An error of
+    * the look itself (a pooled connection already closed, one that does not lead to the driver's) ends the unit the same
+    * way: nothing is committed unseen. */
+  private def refuseFailed(c: Connection): Unit =
+    if (c.unwrap(classOf[BaseConnection]).getTransactionState == TransactionState.FAILED) throw new SQLException("the unit of work was marked failed by the server", FailedTransaction)
 
   private def configure(c: Connection): Unit = {
     // Startup `options=-c ...` would override a stricter role/database timeout.
@@ -277,6 +296,9 @@ private[runtime] object JdbcTransactionEngine {
   /** A [[JdbcTransactionEngine.transactionWithin]] refused at a boundary past its deadline, or cut by its watch (with the
     * driver's SQLSTATE, if any). */
   private[runtime] val DeadlineCode = "deadline-expired"
+  /** `in_failed_sql_transaction`: what PostgreSQL answers an ordinary statement of a transaction one of whose statements
+    * failed, until the transaction is ended or taken back to a savepoint. */
+  private val FailedTransaction = "25P02"
   private val ConnectionClass = "08"
   private val PoolName = "jdbc"
   /** A pooled connection lives 22.5 to 30 minutes (the pool's variance), then a new login replaces it. */
