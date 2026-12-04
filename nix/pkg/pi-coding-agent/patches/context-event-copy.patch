@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
-index 96b2db9..0fa7b6e 100644
+index 96b2db9..012931e 100644
 --- a/packages/coding-agent/src/core/extensions/runner.ts
 +++ b/packages/coding-agent/src/core/extensions/runner.ts
 @@ -12,6 +12,7 @@ import {
@@ -10,19 +10,9 @@ index 96b2db9..0fa7b6e 100644
  import type { CacheWarmingAction } from "../cache-warmer.ts";
  import {
  	applyCompactionSettingsOverride,
-@@ -1373,8 +1374,17 @@ export class ExtensionRunner {
- 	 * handlers then see the full transcript and their output is used as returned.
+@@ -1374,7 +1375,7 @@ export class ExtensionRunner {
  	 */
  	async emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
-+		// The copy keeps handlers' edits away from the agent's messages. `before_provider_request`
-+		// handlers count too: a provider payload may hold objects of the messages it was built from.
-+		if (
-+			!this.hasHandlers("context") &&
-+			!this.hasHandlers("context_with_system") &&
-+			!this.hasHandlers("before_provider_request")
-+		) {
-+			return messages;
-+		}
  		const ctx = this.createContext();
 -		let currentMessages = structuredClone(messages);
 +		let currentMessages = cloneData(messages);
@@ -31,10 +21,10 @@ index 96b2db9..0fa7b6e 100644
  			for (const handler of handlers) {
 diff --git a/packages/coding-agent/src/utils/clone-data.ts b/packages/coding-agent/src/utils/clone-data.ts
 new file mode 100644
-index 0000000..b9929de
+index 0000000..5ba17a6
 --- /dev/null
 +++ b/packages/coding-agent/src/utils/clone-data.ts
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,60 @@
 +const NOT_PLAIN_DATA = Symbol("not plain data");
 +
 +function copyPlainData(value: unknown, copies: Map<object, unknown>): unknown {
@@ -72,12 +62,24 @@ index 0000000..b9929de
 +}
 +
 +/**
-+ * Deep copy with the result of `structuredClone()`, made without serializing strings when the
-+ * input is JSON-shaped: plain objects and dense arrays are copied directly, shared references
-+ * and cycles included. Any other value (Date, Map, typed array, class instance, function, ...)
-+ * sends the whole input to `structuredClone()`, which copies or rejects it as before. Two inputs
-+ * that `structuredClone()` rejects are copied instead: a Proxy of a plain object or array, and
-+ * nesting deeper than its recursion limit.
++ * Deep copy for message-shaped data, made without serializing strings.
++ *
++ * For a value made of ordinary objects with data properties, dense arrays and primitives (what
++ * `JSON.parse` and object or array literals give), shared references and cycles included, the
++ * result is the one `structuredClone()` gives. Any object or array with another prototype, an
++ * array with a hole, a non-index property or a non-enumerable element, a `__proto__` key, a
++ * function or a symbol sends the whole input to `structuredClone()`.
++ *
++ * An object is taken for ordinary by its prototype alone, so these differ from `structuredClone()`:
++ * - a Proxy of a plain object or array is copied where it throws (a revoked one throws
++ *   `TypeError`, not `DataCloneError`);
++ * - an `arguments` object is copied as a plain object where it throws;
++ * - a built-in whose prototype was set to `Object.prototype` (a Date, a Map, a typed array) is
++ *   copied by its enumerable own properties, not by its internal data;
++ * - an accessor property is read once by the copy, and a second time if the input then goes to
++ *   `structuredClone()`;
++ * - a key that an accessor deletes while its object is being copied is copied as `undefined`;
++ * - nesting deeper than `structuredClone()`'s limit is copied.
 + */
 +export function cloneData<T>(value: T): T {
 +	const copy = copyPlainData(value, new Map());
@@ -85,10 +87,10 @@ index 0000000..b9929de
 +}
 diff --git a/packages/coding-agent/test/clone-data.test.ts b/packages/coding-agent/test/clone-data.test.ts
 new file mode 100644
-index 0000000..911377e
+index 0000000..1acac4e
 --- /dev/null
 +++ b/packages/coding-agent/test/clone-data.test.ts
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,389 @@
 +import { afterEach, describe, expect, it, vi } from "vitest";
 +import { cloneData } from "../src/utils/clone-data.ts";
 +
@@ -181,9 +183,6 @@ index 0000000..911377e
 +	Set: () => [{ details: { seen: new Set([1, 2]) } }],
 +	"a typed array": () => [{ details: { bytes: new Uint8Array([1, 2, 3]) } }],
 +	"a class instance": () => [{ details: new Receipt() }],
-+	"an enumerable getter": () => [
-+		Object.defineProperty({ a: 1 }, "computed", { enumerable: true, get: () => ({ fresh: true }) }),
-+	],
 +	"a non-enumerable property": () => [Object.defineProperty({ a: 1 }, "hidden", { enumerable: false, value: 2 })],
 +	"a symbol key": () => [{ [Symbol("key")]: 1, a: 1 }],
 +	"frozen data": () => [Object.freeze({ list: Object.freeze([1]) })],
@@ -201,7 +200,6 @@ index 0000000..911377e
 +	"shared references",
 +	"the same message twice",
 +	"a cycle",
-+	"an enumerable getter",
 +	"a non-enumerable property",
 +	"a symbol key",
 +	"frozen data",
@@ -278,17 +276,23 @@ index 0000000..911377e
 +	return found;
 +}
 +
-+type Outcome = { value: unknown } | { thrown: unknown };
++type Outcome = { kind: "value"; value: unknown } | { kind: "thrown"; error: unknown };
 +
 +function outcome(copy: () => unknown): Outcome {
 +	try {
-+		return { value: copy() };
++		return { kind: "value", value: copy() };
 +	} catch (error) {
-+		return { thrown: error };
++		return { kind: "thrown", error };
 +	}
 +}
 +
-+describe("cloneData", () => {
++/** The constructor name of what a copy threw, or "returned". */
++function thrown(copy: () => unknown): string {
++	const result = outcome(copy);
++	return result.kind === "thrown" && result.error instanceof Error ? result.error.name : "returned";
++}
++
++describe("cloneData on plain data and on what it leaves to structuredClone", () => {
 +	afterEach(() => {
 +		vi.restoreAllMocks();
 +	});
@@ -299,13 +303,12 @@ index 0000000..911377e
 +		const expected = outcome(() => structuredClone(source));
 +		const actual = outcome(() => cloneData(source));
 +
-+		if ("thrown" in expected) {
-+			expect("thrown" in actual && actual.thrown).toBeInstanceOf(DOMException);
-+			expect("thrown" in actual && (actual.thrown as DOMException).name).toBe(
-+				(expected.thrown as DOMException).name,
-+			);
++		if (expected.kind === "thrown") {
++			expect(expected.error).toBeInstanceOf(DOMException);
++			expect(actual.kind === "thrown" && actual.error).toBeInstanceOf(DOMException);
++			expect(thrown(() => cloneData(source))).toBe("DataCloneError");
 +		} else {
-+			expect("value" in actual && differences(expected.value, actual.value)).toEqual([]);
++			expect(actual.kind === "value" && differences(expected.value, actual.value)).toEqual([]);
 +		}
 +	});
 +
@@ -357,12 +360,132 @@ index 0000000..911377e
 +		expect(differences(before, source)).toEqual([]);
 +	});
 +});
++
++/**
++ * An object is taken for ordinary by its prototype alone. Each case pins one stated difference
++ * from `structuredClone()`: what `cloneData()` does and what `structuredClone()` does for the same input.
++ */
++describe("cloneData outside the stated domain", () => {
++	it("copies a Proxy of a plain object or array, which structuredClone rejects", () => {
++		const proxied = (): unknown => [new Proxy({ a: { b: 1 } }, {}), new Proxy([1, 2], {})];
++
++		expect(thrown(() => structuredClone(proxied()))).toBe("DataCloneError");
++		expect(cloneData(proxied())).toStrictEqual([{ a: { b: 1 } }, [1, 2]]);
++	});
++
++	it("throws TypeError for a revoked Proxy, where structuredClone throws DataCloneError", () => {
++		const revoked = (): unknown => {
++			const { proxy, revoke } = Proxy.revocable({ a: 1 }, {});
++			revoke();
++			return [proxy];
++		};
++
++		expect(thrown(() => structuredClone(revoked()))).toBe("DataCloneError");
++		expect(thrown(() => cloneData(revoked()))).toBe("TypeError");
++	});
++
++	it("copies an arguments object as a plain object, which structuredClone rejects", () => {
++		function collect(..._values: unknown[]): unknown {
++			// biome-ignore lint/complexity/noArguments: the arguments object is the case
++			return [arguments];
++		}
++
++		expect(thrown(() => structuredClone(collect(1, { a: 2 })))).toBe("DataCloneError");
++		expect(cloneData(collect(1, { a: 2 }))).toStrictEqual([{ 0: 1, 1: { a: 2 } }]);
++	});
++
++	it("copies a built-in whose prototype was set to Object.prototype by its enumerable own properties", () => {
++		const builtIns = (): unknown[] => [
++			Object.setPrototypeOf(new Date(7), Object.prototype),
++			Object.setPrototypeOf(new Map([[1, 2]]), Object.prototype),
++			Object.setPrototypeOf(new Uint8Array([1, 2]), Object.prototype),
++		];
++
++		const native = structuredClone(builtIns());
++		expect(native.map((value) => Object.prototype.toString.call(value))).toEqual([
++			"[object Date]",
++			"[object Map]",
++			"[object Uint8Array]",
++		]);
++		expect(cloneData(builtIns())).toStrictEqual([{}, {}, { 0: 1, 1: 2 }]);
++	});
++
++	it("reads an accessor a second time when the input then goes to structuredClone", () => {
++		const counting = (): { reads: number; source: unknown } => {
++			const state = { reads: 0, source: undefined as unknown };
++			state.source = [
++				{
++					get sequence(): number {
++						state.reads += 1;
++						return state.reads;
++					},
++					when: new Date(0),
++				},
++			];
++			return state;
++		};
++
++		const native = counting();
++		expect(structuredClone(native.source)).toMatchObject([{ sequence: 1 }]);
++		expect(native.reads).toBe(1);
++		const copied = counting();
++		expect(cloneData(copied.source)).toMatchObject([{ sequence: 2 }]);
++		expect(copied.reads).toBe(2);
++	});
++
++	it("copies as undefined a key that an accessor deletes while its object is being copied", () => {
++		const deleting = (): unknown => [
++			{
++				get first(): number {
++					delete (this as { last?: number }).last;
++					return 1;
++				},
++				last: 2,
++			},
++		];
++
++		expect(structuredClone(deleting())).toStrictEqual([{ first: 1 }]);
++		expect(cloneData(deleting())).toStrictEqual([{ first: 1, last: undefined }]);
++	});
++
++	it("copies nesting deeper than structuredClone's limit", () => {
++		type Nested = { content?: [Nested]; leaf?: true };
++		const nested = (depth: number): Nested => {
++			let value: Nested = { leaf: true };
++			for (let level = 0; level < depth; level++) value = { content: [value] };
++			return value;
++		};
++		// The limit depends on the stack left; find the first depth structuredClone rejects from here.
++		let depth = 500;
++		while (thrown(() => structuredClone(nested(depth))) === "returned") depth += 250;
++		const source = nested(depth);
++
++		const copy = cloneData(source);
++
++		expect(thrown(() => structuredClone(source))).toBe("RangeError");
++		let levels = 0;
++		let sharedLevels = 0;
++		let from = source;
++		let to = copy;
++		while (from.content && to.content) {
++			if (from === to || from.content === to.content) sharedLevels++;
++			from = from.content[0];
++			to = to.content[0];
++			levels++;
++		}
++		expect({ levels, sharedLevels, leaf: to }).toStrictEqual({
++			levels: depth,
++			sharedLevels: 0,
++			leaf: { leaf: true },
++		});
++	});
++});
 diff --git a/packages/coding-agent/test/extensions-runner-context-copy.test.ts b/packages/coding-agent/test/extensions-runner-context-copy.test.ts
 new file mode 100644
-index 0000000..818a678
+index 0000000..91dfeb3
 --- /dev/null
 +++ b/packages/coding-agent/test/extensions-runner-context-copy.test.ts
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,242 @@
 +import * as fs from "node:fs";
 +import * as os from "node:os";
 +import * as path from "node:path";
@@ -477,18 +600,30 @@ index 0000000..818a678
 +		return runner;
 +	}
 +
-+	it("returns the list itself, uncopied, when no extension handles the request", async () => {
++	it("returns a new list sharing no object with the agent's messages when no extension handles the request", async () => {
 +		const runner = await createRunner((pi) => {
 +			pi.on("turn_end", () => undefined);
-+			pi.on("agent_end", () => {});
 +		});
 +		const messages = conversation();
++		const original = containers(messages);
 +		const structuredCloneCalls = vi.spyOn(globalThis, "structuredClone");
 +
 +		const result = await runner.emitContext(messages);
 +
-+		expect(result).toBe(messages);
 +		expect(structuredCloneCalls).not.toHaveBeenCalled();
++		expect(result).not.toBe(messages);
++		expect(result).toStrictEqual(messages);
++		expect([...containers(result)].filter((container) => original.has(container))).toEqual([]);
++	});
++
++	it("rejects a function in a tool result's details when no extension handles the request", async () => {
++		const runner = await createRunner((pi) => {
++			pi.on("turn_end", () => undefined);
++		});
++		const messages = conversation();
++		(messages[3] as unknown as { details: Record<string, unknown> }).details.callback = () => {};
++
++		await expect(runner.emitContext(messages)).rejects.toThrow(expect.objectContaining({ name: "DataCloneError" }));
 +	});
 +
 +	it("copies JSON-shaped messages without structuredClone, and a handler's edits at any depth stay out of the agent's messages", async () => {
@@ -567,22 +702,6 @@ index 0000000..818a678
 +		expect(messages).toStrictEqual(before);
 +	});
 +
-+	it("still copies when only a before_provider_request handler is registered", async () => {
-+		// The provider payload is built from the list and may hold its objects (a tool call's arguments,
-+		// the whole context for a pi-messages backend); such a handler may edit the payload in place.
-+		const runner = await createRunner((pi) => {
-+			pi.on("before_provider_request", () => undefined);
-+		});
-+		const messages = conversation();
-+		const original = containers(messages);
-+
-+		const result = await runner.emitContext(messages);
-+
-+		expect(result).not.toBe(messages);
-+		expect(result).toEqual(messages);
-+		expect([...containers(result)].filter((container) => original.has(container))).toEqual([]);
-+	});
-+
 +	it("leaves a value that is not plain data to structuredClone, once for the whole list", async () => {
 +		const runner = await createRunner((pi) => {
 +			pi.on("context", () => undefined);
@@ -606,6 +725,6 @@ index 0000000..818a678
 +		const messages = conversation();
 +		(messages[4] as unknown as { details: Record<string, unknown> }).details.onDelivered = () => {};
 +
-+		await expect(runner.emitContext(messages)).rejects.toThrow(DOMException);
++		await expect(runner.emitContext(messages)).rejects.toThrow(expect.objectContaining({ name: "DataCloneError" }));
 +	});
 +});
