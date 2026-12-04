@@ -493,6 +493,34 @@ test("the /pony overview is offered one entry: the state of the status pane, and
   assert.deepEqual(failing.facts[0].map((fact) => fact.label), ["State", "Next", "Context"]);
 });
 
+test("a status reads the journal, the branch and pi's usage once per state of the session and model, as the /pony overview needs every second", async (t) => {
+  const f = fixture(t);
+  const [entry] = collectPonyEntries(f.pi.events);
+  const reads = { entries: 0, branch: 0, usage: 0 };
+  for (const name of ["getEntries", "getBranch"]) {
+    const original = f.manager[name].bind(f.manager);
+    f.manager[name] = (...args) => { reads[name === "getEntries" ? "entries" : "branch"]++; return original(...args); };
+  }
+  f.ctx.getContextUsage = () => { reads.usage++; return { tokens: 412000 + reads.usage, contextWindow: f.ctx.model.contextWindow, percent: 41.2 }; };
+  const context = () => entry.summary(f.ctx).facts[0].find((fact) => fact.label === "Context").value[0].text;
+
+  assert.equal(context(), "412k / 1M tokens");
+  for (let i = 0; i < 20; i++) entry.summary(f.ctx);
+  assert.deepEqual(reads, { entries: 1, branch: 1, usage: 1 }, "twenty more readings of the same session");
+
+  // A session setting is an entry: the layer, the statistics and the usage are read again, and the new value counts.
+  await f.command("at 500k");
+  const afterCommand = { ...reads };
+  assert.deepEqual(entry.summary(f.ctx).state, { text: "ok · next at 500k", state: "ok" });
+  entry.summary(f.ctx);
+  assert.deepEqual(reads, afterCommand, "the command read the new state; the readings after it derive nothing");
+
+  f.ctx.model = { ...f.ctx.model };
+  entry.summary(f.ctx);
+  assert.deepEqual([reads.branch, reads.usage], [afterCommand.branch + 1, afterCommand.usage + 1], "another model: its window decides the usage");
+  assert.equal(reads.entries, afterCommand.entries, "the session's layer does not depend on the model");
+});
+
 test("shutdown removes the badge", (t) => {
   const f = fixture(t); f.emit("session_start");
   f.before("overflow"); f.fail("overflow", { errorMessage: "Context overflow recovery failed: x", stopReason: "error" });

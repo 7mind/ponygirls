@@ -10,7 +10,7 @@ import { registerContextArchive, BADGE_KEY } from "../index.ts";
 import { DEFAULT_PREFERENCES, FilePreferenceStore } from "../src/preferences.ts";
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE, sessionOverrides } from "../src/session-settings.ts";
 import { ARCHIVE_TYPE, RECALL_TOOL } from "../src/archive.ts";
-import { apply, eventBus, MemoryPreferences, productionHistory } from "./fixtures.mjs";
+import { apply, assistant, eventBus, MemoryPreferences, productionHistory } from "./fixtures.mjs";
 
 function fixture(t, backend) {
   const dir = mkdtempSync(join(tmpdir(), "archive-controller-"));
@@ -300,12 +300,34 @@ test("provider-aware usage drives both archive selection and numeric status", as
   assert.match(f.notifications.at(-1).message, /700000/);
 });
 
+test("the status reads the archive count and pi's usage once per state of the session and model, as the /pony overview needs every second", async (t) => {
+  const f = fixture(t, "memory"); productionHistory(f.manager); f.start();
+  const [entry] = collectPonyEntries(f.pi.events);
+  let usages = 0, branches = 0;
+  f.ctx.getContextUsage = () => { usages++; return { tokens: 1000 + usages, contextWindow: 80000, percent: 1 }; };
+  const getBranch = f.manager.getBranch.bind(f.manager);
+  f.manager.getBranch = (...from) => { branches++; return getBranch(...from); };
+  const context = () => entry.summary(f.ctx).facts[0].find((fact) => fact.label === "Context").value[0].text;
+
+  assert.equal(context(), "1k / 80k tokens");
+  for (let i = 0; i < 20; i++) entry.summary(f.ctx);
+  assert.deepEqual([usages, branches], [1, 1], "twenty more readings of the same session");
+  f.manager.appendMessage(assistant([{ type: "text", text: "next" }]));
+  entry.summary(f.ctx);
+  assert.deepEqual([usages, branches], [2, 2], "an entry was added");
+  f.ctx.model = { contextWindow: 80000 };
+  entry.summary(f.ctx);
+  assert.deepEqual([usages, branches], [3, 3], "another model was selected");
+});
+
 test("unknown usage falls back to the projection; resolved usage capacity wins over selected model capacity", async (t) => {
   const f = fixture(t, "memory"); productionHistory(f.manager); f.start(); await f.command("on");
   f.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 80000, percent: null });
   assert.ok(f.boundary().entries.length > 0);
   f.ctx.getContextUsage = () => ({ tokens: 80000, contextWindow: 1000000, percent: 8 });
   assert.equal(f.boundary(), undefined, "do not compare resolved usage against another model's smaller capacity");
+  // In pi the usage is another one because the session is: the response that reported it is an entry of the journal.
+  f.manager.appendMessage(assistant([{ type: "text", text: "A response routed to the larger model" }]));
   await f.command("status"); assert.match(f.notifications.at(-1).message, /80000 \/ 1000000/);
 });
 

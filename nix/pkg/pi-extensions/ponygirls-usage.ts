@@ -22,7 +22,8 @@
 
 import { CancellableLoader, matchesKey, parseKey, type Component, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, type InlinePane } from "@ponygirls/pi-ui";
+import { SessionMemo, journalOf } from "@ponygirls/pi-settings";
+import { formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, type InlinePane, type PonySummary } from "@ponygirls/pi-ui";
 
 import { TableViewport } from "./table-viewport.ts";
 import { collectUsageData, TAB_ORDER, type CollectProgress, type TabName, type UsageData } from "./ponygirls-usage-data.ts";
@@ -167,6 +168,8 @@ export default function (pi: ExtensionAPI): void {
 		},
 	});
 
+	// The overview reads its entries every second, and the sum walks a copy of the journal: once per state of the session.
+	const sessionUsage = new SessionMemo<PonySummary>();
 	// The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
 	providePonyEntry<ExtensionContext>(pi.events, {
 		id: "usage",
@@ -174,6 +177,6 @@ export default function (pi: ExtensionAPI): void {
 		glyph: USAGE_GLYPH,
 		order: PONY_ORDER.usage,
 		actions: [{ key: PONY_ENTER, label: "usage", command: "usage" }],
-		summary: (ctx) => usageOverview(ctx.sessionManager.getEntries()),
+		summary: (ctx) => sessionUsage.read(journalOf(ctx.sessionManager), null, () => usageOverview(ctx.sessionManager.getEntries())),
 	});
 }
