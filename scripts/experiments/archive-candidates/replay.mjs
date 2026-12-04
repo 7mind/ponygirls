@@ -1,0 +1,847 @@
+#!/usr/bin/env node
+/**
+ * Offline replay of real Pi sessions under variants of the context-archive policy. Protocol:
+ * docs/drafts/20261204-2330-archive-replay-protocol.md. Run with Node 24.22+ (native TypeScript):
+ *   PI_SDK_ROOT=/path/to/pi-monorepo node replay.mjs selftest ARCHIVE_TS
+ *   PI_SDK_ROOT=/path/to/pi-monorepo node replay.mjs trace ARCHIVE_TS SESSION.jsonl TRACE.json
+ *   node replay.mjs calibrate TRACE_DIR CALIBRATION.json
+ *   PI_SDK_ROOT=... node replay.mjs verify ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json
+ *   PI_SDK_ROOT=... node replay.mjs sim ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json [POLICIES|all] [SCALES]
+ *   node replay.mjs report SIM_DIR VERIFY_DIR CALIBRATION.json
+ * ARCHIVE_TS is ponygirls-context-archive/src/archive.ts; its planner runs unchanged, only its policy object varies.
+ * Reads session files, writes numbers, entry ids and model names; never message text. No model, no network.
+ */
+import assert from 'node:assert/strict';
+import { createReadStream, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { basename, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
+
+/** Pi's compaction settings on the host the sessions ran on (settings.json). */
+export const COMPACTION_SETTINGS = { enabled: true, reserveTokens: 100000, keepRecentTokens: 20000 };
+const SHIPPED_MIN_CHARS = 4096, HIGH = 0.7;
+/** The grid: size minimum of the classes already archived, and entries per batch. The first is the shipped policy. */
+export const POLICIES = [4096, 2048, 1024].flatMap((minPayloadChars) => [16, 32, 64, 256].map((maxTargets) => ({ name: `${minPayloadChars}/${maxTargets}`, minPayloadChars, maxTargets })));
+
+export async function load(archiveArg) {
+  if (!process.env.PI_SDK_ROOT || !archiveArg || basename(archiveArg) !== 'archive.ts') throw Error('Set PI_SDK_ROOT and pass ponygirls-context-archive/src/archive.ts');
+  const root = realpathSync(process.env.PI_SDK_ROOT), archiveURL = pathToFileURL(realpathSync(archiveArg)).href;
+  const costURL = pathToFileURL(join(root, 'dist/core/compaction/compaction.js')).href;
+  // archive.ts imports one value from Pi (estimateTokens); bind it to this SDK without linking node_modules.
+  registerHooks({ resolve(specifier, ctx, next) {
+    if (ctx.parentURL === archiveURL && specifier === '@earendil-works/pi-coding-agent') return { url: costURL, shortCircuit: true };
+    return next(specifier, ctx);
+  } });
+  const [session, cost, archive, transcript] = await Promise.all([import(pathToFileURL(join(root, 'dist/core/session-manager.js')).href), import(costURL), import(archiveURL),
+    import(pathToFileURL(join(root, 'node_modules/@earendil-works/pi-ai/dist/utils/transcript.js')).href)]);
+  const estimates = new WeakMap(), sizes = new WeakMap();
+  const estimate = (message) => { let value = estimates.get(message); if (value === undefined) { value = cost.estimateTokens(message); estimates.set(message, value); } return value; };
+  /** Length of a message's serialized content: what the planner compares with its size minimum. */
+  const contentChars = (message) => { let value = sizes.get(message); if (value === undefined) { value = JSON.stringify(message.content).length; sizes.set(message, value); } return value; };
+  return { SessionManager: session.SessionManager, buildSessionProjection: session.buildSessionProjection, estimate, contentChars, estimateTokens: cost.estimateTokens,
+    estimateProjectedContextTokens: cost.estimateProjectedContextTokens, calculateContextTokens: cost.calculateContextTokens, prepareCompaction: cost.prepareCompaction,
+    currentSystem: transcript.getCurrentSystemMessage, archive, sdkVersion: JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version };
+}
+
+/** The entries of a session file's final branch, root first. */
+export async function readPath(file) {
+  const entries = [];
+  for await (const line of createInterface({ input: createReadStream(file), crlfDelay: Infinity })) {
+    if (!line.trim()) continue;
+    const entry = JSON.parse(line);
+    if (entry.type !== 'session') entries.push(entry);
+  }
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const path = [];
+  for (let entry = entries[entries.length - 1]; entry; entry = entry.parentId ? byId.get(entry.parentId) : undefined) path.push(entry);
+  return path.reverse();
+}
+
+/** Which release factor a result of this serialized size takes: below 2,048 characters, below 4,096, or the shipped class. */
+const archiveClass = (chars) => chars < 2048 ? 1 : chars < SHIPPED_MIN_CHARS ? 2 : 3;
+const thinkingChars = new WeakMap();
+/** A message's readable thinking in Pi's estimate (characters / 4). */
+const thinkingEstimate = (message) => {
+  let value = thinkingChars.get(message);
+  if (value === undefined) { value = message.content.reduce((n, part) => n + (part.type === 'thinking' ? part.thinking.length : 0), 0) / 4; thinkingChars.set(message, value); }
+  return value;
+};
+/** Tokens of thinking in a response: its output less what its visible text and tool calls account for. */
+export const thinkingTokens = (assistant, visible) => assistant.valid ? Math.max(0, Math.round(assistant.out - (visible[0] * assistant.own[1] + visible[1] * assistant.own[2]) / 4)) : 0;
+const validUsage = (sdk, message) => message.role === 'assistant' && message.stopReason !== 'aborted' && message.stopReason !== 'error' && message.usage && sdk.calculateContextTokens(message.usage) > 0;
+
+/**
+ * One branch, held from the first entry its context still needs: the entries from the first one a compaction kept,
+ * each linked to the one before it, so that Pi's own projection, estimate and compaction preparation run over it as
+ * over the whole branch.
+ */
+export class World {
+  constructor(sdk) { this.sdk = sdk; this.seg = []; this.byId = new Map(); this.version = 0; this.cached = null; this.system = null; this.ledger = new sdk.archive.ArchiveLedger(); }
+  append(entry) {
+    const linked = { ...entry, parentId: this.seg.length === 0 ? null : this.seg[this.seg.length - 1].id };
+    this.seg.push(linked); this.byId.set(linked.id, linked); this.version++;
+    return linked;
+  }
+  has(id) { return this.byId.has(id); }
+  projection() {
+    if (this.cached === null || this.cached.version !== this.version) {
+      const projection = this.seg.length === 0 ? { entries: [], messages: [] } : this.sdk.buildSessionProjection(this.seg, this.seg[this.seg.length - 1].id, this.byId);
+      this.cached = { version: this.version, projection, estimate: null, measure: null };
+    }
+    return this.cached.projection;
+  }
+  /** Pi's context estimate of the persisted branch: the last provider usage plus what follows it, or the character estimate once an edit or a compaction is later than that usage. */
+  piEstimate() {
+    const projection = this.projection();
+    this.cached.estimate ??= this.seg.length === 0 ? { tokens: 0, lastUsageIndex: null } : this.sdk.estimateProjectedContextTokens(projection, this.seg);
+    return this.cached.estimate;
+  }
+  /** What ctx.getContextUsage() gives the extension: null after a compaction until an assistant with usage follows it. */
+  usageForArchive() {
+    let compactionAt = -1;
+    for (let i = this.seg.length - 1; i >= 0; i--) if (this.seg[i].type === 'compaction') { compactionAt = i; break; }
+    if (compactionAt >= 0) {
+      const projected = new Set(this.projection().entries.filter((p) => p.messages.some((m) => validUsage(this.sdk, m))).map((p) => p.sourceEntry.id));
+      if (!this.seg.slice(compactionAt + 1).some((entry) => projected.has(entry.id))) return null;
+    }
+    return this.piEstimate().tokens;
+  }
+  /**
+   * In Pi's character estimate: `sum`, what the model would be sent (the current prompt and every other message as
+   * projected); `gross`, the same with every edit undone; `archived`, the difference by what was edited (tool-call
+   * arguments, results below 2,048 characters, results below 4,096, everything else); `thinking`, the readable
+   * thinking text in it.
+   */
+  measure() {
+    const projection = this.projection();
+    if (this.cached.measure === null) {
+      const { sdk } = this, systems = projection.messages.filter((message) => message.role === 'system');
+      if (this.system === null || this.system.of.length !== systems.length || this.system.of.some((message, i) => message !== systems[i])) {
+        const current = sdk.currentSystem(projection.messages);
+        this.system = { of: systems, tokens: current ? sdk.estimateTokens(current) : 0 };
+      }
+      let sum = this.system.tokens, gross = sum, thinking = 0;
+      const archived = [0, 0, 0, 0];
+      for (const p of projection.entries) {
+        const source = p.sourceEntry;
+        let mine = 0;
+        for (const message of p.messages) if (message.role !== 'system') mine += sdk.estimate(message);
+        sum += mine;
+        if (source.type === 'message' && source.message.role === 'assistant' && p.messages.length > 0) thinking += thinkingEstimate(source.message);
+        if (source.type !== 'message' || source.message.role === 'system' || (p.messages.length === 1 && p.messages[0] === source.message)) { gross += mine; continue; }
+        const original = sdk.estimate(source.message), role = source.message.role;
+        gross += original;
+        archived[role === 'assistant' ? 0 : role !== 'toolResult' ? 3 : archiveClass(sdk.contentChars(source.message))] += original - mine;
+      }
+      this.cached.measure = { sum, gross, archived, thinking };
+    }
+    return this.cached.measure;
+  }
+  /**
+   * Applies a compaction entry: the segment restarts at the entry it keeps first. A manifest or an edit of an entry that
+   * left stays as an inert entry under its id, so that positions, and a cut that fell on it, remain what they were.
+   */
+  compact(entry) {
+    const from = this.seg.findIndex((candidate) => candidate.id === entry.firstKeptEntryId);
+    const kept = from >= 0 ? this.seg.slice(from) : [];
+    const ids = new Set(kept.map((candidate) => candidate.id));
+    const isManifest = (candidate) => candidate.type === 'custom' && candidate.customType === this.sdk.archive.ARCHIVE_TYPE;
+    const left = (candidate) => (isManifest(candidate) && !ids.has(candidate.data.entryId)) || (candidate.type === 'context_edit' && !ids.has(candidate.targetId));
+    this.seg = []; this.byId = new Map(); this.ledger = new this.sdk.archive.ArchiveLedger();
+    for (const candidate of kept) this.append(left(candidate) ? { type: 'custom', customType: 'replay.left-context', id: candidate.id, timestamp: candidate.timestamp } : candidate);
+    return this.append(entry);
+  }
+  /** The first entry at or after `id` that the model is sent: where a cut at `id` begins in the context. */
+  firstVisibleFrom(id) {
+    const from = this.seg.findIndex((candidate) => candidate.id === id);
+    const found = from < 0 ? undefined : this.seg.slice(from).find((candidate) => candidate.type === 'message' || candidate.type === 'custom_message' || candidate.type === 'branch_summary');
+    return found?.id ?? null;
+  }
+}
+
+/** What each entry of a session's final branch is to the replay. */
+export function classify(sdk, path) {
+  const manifested = new Set();
+  return path.map((entry) => {
+    if (entry.type === 'custom' && entry.customType === sdk.archive.ARCHIVE_TYPE) { manifested.add(entry.data?.entryId); return 'manifest'; }
+    if (entry.type === 'context_edit') return manifested.has(entry.targetId) ? 'archiveEdit' : 'edit';
+    if (entry.type === 'compaction') return 'compaction';
+    if (entry.type === 'message') return entry.message.role === 'assistant' ? 'assistant' : entry.message.role === 'toolResult' ? 'toolResult' : 'message';
+    return 'other';
+  });
+}
+const isMessageKind = (kind) => kind === 'assistant' || kind === 'message' || kind === 'toolResult';
+
+/** The archive batch that follows position `from` before any message or compaction: ids of its manifests, in order. */
+function batchAfter(path, kinds, from) {
+  const ids = [];
+  let end = from;
+  for (let i = from; i < path.length && !isMessageKind(kinds[i]) && kinds[i] !== 'compaction'; i++) {
+    if (kinds[i] === 'manifest') ids.push(path[i].data.entryId);
+    if (kinds[i] === 'manifest' || kinds[i] === 'archiveEdit') end = i + 1;
+  }
+  return { ids, end };
+}
+const pendingCalls = (message) => new Set(message.content.filter((part) => part.type === 'toolCall').map((part) => part.id));
+const completed = (message) => message.stopReason !== 'error' && message.stopReason !== 'aborted';
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pass 1: what the real session did, with Pi's estimates rebuilt at every point where Pi or the extension decided.
+const CONTENT = ['thinking', 'text', 'arguments', 'result <1,024', 'result 1,024-2,047', 'result 2,048-4,095', 'result 4,096+', 'images', 'other messages'];
+const textChars = (content) => typeof content === 'string' ? content.length : content.reduce((n, part) => n + (part.type === 'text' ? (part.text ?? '').length : 0), 0);
+
+export function trace(sdk, path) {
+  const kinds = classify(sdk, path), world = new World(sdk);
+  const models = [], modelIndex = new Map();
+  const modelOf = (message) => { const name = `${message.provider}/${message.model}`; if (!modelIndex.has(name)) { modelIndex.set(name, models.length); models.push(name); } return modelIndex.get(name); };
+  const turns = [], compactions = [], assistants = [];
+  let open = null, model = -1, arrived = new Array(CONTENT.length).fill(0);
+  const endTurn = (at, ok) => {
+    // `at`: index of the entry that follows the turn's last message. The archive's batch, if it made one, follows there.
+    const estimate = world.piEstimate(), real = batchAfter(path, kinds, at), wanted = new Set(real.ids), saving = [0, 0];
+    for (let i = at; i < real.end; i++) {
+      if (kinds[i] !== 'archiveEdit' || !wanted.has(path[i].targetId) || path[i].replacement === null) continue;
+      const source = world.byId.get(path[i].targetId);
+      if (source?.type === 'message') saving[source.message.role === 'assistant' ? 0 : 1] += sdk.estimate(source.message) - sdk.estimateTokens({ ...source.message, content: path[i].replacement.content });
+    }
+    turns.push({ a: open.at, end: at, ok: ok && open.ok, model: open.model, usage: world.usageForArchive(), usageBased: estimate.lastUsageIndex !== null, batch: real.ids.length, saving, ts: path[open.at].timestamp });
+    open = null;
+  };
+  for (let i = 0; i < path.length; i++) {
+    const entry = path[i], kind = kinds[i];
+    // A turn is over when each of its calls has a result; anything else that opens before that leaves it incomplete.
+    if (open !== null && (kind === 'assistant' || kind === 'message' || kind === 'compaction')) endTurn(i, false);
+    if (kind === 'compaction') {
+      const estimate = world.seg.length === 0 ? null : world.piEstimate();
+      compactions.push({ at: i, model, tokensBefore: entry.tokensBefore, estimate: estimate?.tokens ?? null, usageBased: estimate ? estimate.lastUsageIndex !== null : null,
+        keptFound: world.has(entry.firstKeptEntryId), summaryChars: (entry.summary ?? '').length, ts: entry.timestamp });
+      world.compact(entry);
+      arrived = null;
+      continue;
+    }
+    if (kind === 'assistant') {
+      // What Pi's check before this request saw.
+      const before = world.seg.length === 0 ? { tokens: 0, lastUsageIndex: null } : world.piEstimate();
+      model = modelOf(entry.message);
+      world.append(entry);
+      const own = [0, 0, 0];
+      for (const part of entry.message.content) {
+        if (part.type === 'thinking') own[0] += part.thinking.length;
+        else if (part.type === 'text') own[1] += part.text.length;
+        else if (part.type === 'toolCall') own[2] += part.name.length + JSON.stringify(part.arguments).length;
+      }
+      if (arrived !== null) for (let c = 0; c < 3; c++) arrived[c] += own[c];
+      const valid = validUsage(sdk, entry.message), measure = world.measure();
+      assistants.push({ at: i, model, valid, usage: valid ? sdk.calculateContextTokens(entry.message.usage) : 0, sum: measure.sum, gross: measure.gross, arch: measure.archived, thinking: measure.thinking,
+        seen: before.tokens, seenUsage: before.lastUsageIndex !== null, arrived, own, out: valid ? entry.message.usage.output ?? 0 : 0, ts: entry.timestamp });
+      arrived = new Array(CONTENT.length).fill(0);
+      open = { at: i, ok: completed(entry.message), model, pending: pendingCalls(entry.message) };
+      if (open.pending.size === 0) endTurn(i + 1, true);
+      continue;
+    }
+    world.append(entry);
+    if (arrived !== null && kind === 'toolResult') {
+      const size = sdk.contentChars(entry.message);
+      arrived[size < 1024 ? 3 : size < 2048 ? 4 : size < 4096 ? 5 : 6] += textChars(entry.message.content);
+      arrived[7] += entry.message.content.filter((part) => part.type === 'image').length;
+    } else if (arrived !== null && (kind === 'message' || entry.type === 'custom_message')) arrived[8] += textChars((entry.type === 'message' ? entry.message.content : entry.content) ?? '');
+    if (kind === 'toolResult' && open !== null && open.pending.delete(entry.message.toolCallId) && open.pending.size === 0) endTurn(i + 1, true);
+  }
+  if (open !== null) endTurn(path.length, false);
+  return { pathLength: path.length, models, turns, compactions, assistants };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Calibration: what the sessions themselves say about windows, thresholds and provider tokens per estimated token.
+const family = (model) => /claude/i.test(model ?? '') ? 'claude' : 'gpt';
+const GPT_WINDOWS = [272000, 500000, 872000, 1000000], CLAUDE_WINDOW = 1000000, CLAUDE_COMPACT_AT = 750000;
+const CHECK_TOLERANCE = 6000, OVERSHOOT_LIMIT = 50000;
+const largest = (windows, fits) => { const found = windows.filter(fits); return found.length > 0 ? found[found.length - 1] : null; };
+
+/**
+ * What the session shows of the limits in force, per stretch of its stream: the context window (from the usage at which
+ * the archive fired and at which Pi compacted), the level above which Pi compacted (`configured`), and the highest level
+ * Pi saw before a request without compacting (`threshold`, where that is higher: Pi pauses automatic compaction after a
+ * failed attempt, and earlier versions checked less often).
+ */
+export function regimesOf(traceData) {
+  const runs = [];
+  let from = 0;
+  for (const compaction of traceData.compactions) { runs.push({ from, to: compaction.at, compaction }); from = compaction.at + 1; }
+  runs.push({ from, to: traceData.pathLength, compaction: null });
+  let t = 0, a = 0;
+  for (const run of runs) {
+    run.turns = []; run.requests = [];
+    while (t < traceData.turns.length && traceData.turns[t].a < run.to) run.turns.push(traceData.turns[t++]);
+    while (a < traceData.assistants.length && traceData.assistants[a].at < run.to) run.requests.push(traceData.assistants[a++]);
+    const counts = new Map();
+    for (const request of run.requests) counts.set(request.model, (counts.get(request.model) ?? 0) + 1);
+    const modelIndex = [...counts.entries()].sort((x, y) => y[1] - x[1])[0]?.[0] ?? run.compaction?.model ?? -1;
+    run.model = modelIndex >= 0 ? traceData.models[modelIndex] : null;
+    run.family = family(run.model);
+    run.floor = run.turns.reduce((floor, turn) => turn.batch > 0 && turn.usage !== null ? Math.min(floor, turn.usage) : floor, Infinity);
+    const before = run.compaction?.tokensBefore;
+    run.atEnd = run.family === 'claude' || before === undefined ? null
+      : largest(GPT_WINDOWS, (window) => { const c = window - COMPACTION_SETTINGS.reserveTokens; return before > c && before - c <= OVERSHOOT_LIMIT; });
+  }
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    if (run.family === 'claude') { run.window = CLAUDE_WINDOW; run.windowFrom = 'model'; continue; }
+    const fits = (window) => window !== null && HIGH * window <= run.floor;
+    const near = (step) => { for (let j = i + step; j >= 0 && j < runs.length; j += step) if (runs[j].family === 'gpt' && (step < 0 ? runs[j].window : runs[j].atEnd) != null) return step < 0 ? runs[j].atEnd ?? runs[j].window : runs[j].atEnd; return null; };
+    if (run.atEnd !== null && fits(run.atEnd)) { run.window = run.atEnd; run.windowFrom = 'compaction'; continue; }
+    const earlier = near(-1), later = near(1);
+    if (run.atEnd !== null) { run.window = largest(GPT_WINDOWS, fits); run.windowFrom = 'batches'; continue; } // The window grew inside this run: see below.
+    if (fits(earlier)) { run.window = earlier; run.windowFrom = 'neighbour'; }
+    else if (run.floor !== Infinity) { run.window = largest(GPT_WINDOWS, fits); run.windowFrom = 'batches'; }
+    else { run.window = earlier ?? later ?? 872000; run.windowFrom = earlier ?? later ? 'neighbour' : 'default'; }
+  }
+  const parts = [], compactions = [];
+  let compactAt = false;
+  for (const run of runs) {
+    // A window that grew inside the run: the compaction came at the threshold of a larger one than the archive's batches show.
+    const mine = [{ from: run.from, window: run.window }];
+    if (run.atEnd !== null && run.atEnd > run.window) {
+      const lastOld = run.turns.findLast((turn) => turn.batch > 0 && turn.usage !== null && turn.usage < HIGH * run.atEnd);
+      mine.push({ from: lastOld.end, window: run.atEnd });
+    }
+    mine.forEach((part, n) => {
+      part.to = n + 1 < mine.length ? mine[n + 1].from : run.to;
+      const requests = run.requests.filter((request) => request.at >= part.from && request.at < part.to);
+      part.maxSeen = requests.reduce((max, request) => Math.max(max, request.seen), 0);
+      let configured = part.window - COMPACTION_SETTINGS.reserveTokens;
+      if (run.family === 'claude') {
+        // A lower level for Claude was in force in a few late runs: they compacted between it and the window's own level without having been above it before.
+        const before = run.compaction?.tokensBefore;
+        if (before !== undefined && before > CLAUDE_COMPACT_AT && before <= configured && part.maxSeen <= CLAUDE_COMPACT_AT + CHECK_TOLERANCE && before - CLAUDE_COMPACT_AT <= CHECK_TOLERANCE) compactAt = true;
+        else if (part.maxSeen > CLAUDE_COMPACT_AT + CHECK_TOLERANCE) compactAt = false;
+        if (compactAt) configured = CLAUDE_COMPACT_AT;
+      }
+      parts.push({ from: part.from, to: part.to, model: run.model, family: run.family, window: part.window, windowFrom: n === 0 ? run.windowFrom : 'compaction', high: HIGH * part.window,
+        configured, threshold: Math.max(configured, part.maxSeen), maxSeen: part.maxSeen, requests: requests.length, batches: run.turns.filter((turn) => turn.a >= part.from && turn.a < part.to && turn.batch > 0).length });
+    });
+    if (run.compaction) {
+      const last = parts[parts.length - 1];
+      compactions.push({ at: run.compaction.at, tokensBefore: run.compaction.tokensBefore, kind: run.compaction.tokensBefore > last.configured ? 'threshold' : 'other', configured: last.configured, window: last.window, family: run.family });
+    }
+  }
+  const firstBatch = traceData.turns.find((turn) => turn.batch > 0);
+  return { activeFrom: firstBatch ? firstBatch.a : null, parts, compactions };
+}
+/** The stretch of the stream an index lies in. */
+const partFinder = (regimes) => (index) => { let lo = 0, hi = regimes.parts.length - 1; while (lo < hi) { const mid = (lo + hi) >> 1; if (regimes.parts[mid].to <= index) lo = mid + 1; else hi = mid; } return regimes.parts[lo]; };
+
+const median = (values) => { const sorted = [...values].sort((x, y) => x - y); return sorted[Math.floor(sorted.length / 2)]; };
+/** Least squares with an intercept, once more without the rows whose residual is beyond four standard deviations. */
+function leastSquares(rows, width) {
+  const solve = (subset) => {
+    const n = width + 1, m = Array.from({ length: n }, () => new Array(n + 1).fill(0));
+    for (const { x, y } of subset) { const v = [1, ...x]; for (let i = 0; i < n; i++) { for (let j = 0; j < n; j++) m[i][j] += v[i] * v[j]; m[i][n] += v[i] * y; } }
+    for (let i = 0; i < n; i++) m[i][i] += 1e-9 * (m[i][i] + 1);
+    for (let c = 0; c < n; c++) {
+      let pivot = c; for (let r = c + 1; r < n; r++) if (Math.abs(m[r][c]) > Math.abs(m[pivot][c])) pivot = r;
+      [m[c], m[pivot]] = [m[pivot], m[c]];
+      for (let r = 0; r < n; r++) if (r !== c) { const f = m[r][c] / m[c][c]; for (let j = c; j <= n; j++) m[r][j] -= f * m[c][j]; }
+    }
+    return m.map((row, i) => row[n] / row[i]);
+  };
+  const residual = (beta, { x, y }) => y - beta[0] - x.reduce((s, value, i) => s + beta[i + 1] * value, 0);
+  let beta = solve(rows);
+  const sigma = Math.sqrt(rows.reduce((s, row) => s + residual(beta, row) ** 2, 0) / rows.length);
+  const kept = rows.filter((row) => Math.abs(residual(beta, row)) <= 4 * sigma);
+  beta = solve(kept);
+  const total = kept.reduce((s, row) => s + row.y, 0) / kept.length;
+  const r2 = 1 - kept.reduce((s, row) => s + residual(beta, row) ** 2, 0) / kept.reduce((s, row) => s + (row.y - total) ** 2, 0);
+  return { beta, rows: kept.length, dropped: rows.length - kept.length, r2 };
+}
+
+/**
+ * What a provider counts, per model, from the sessions' own usage figures.
+ *  - `visible`: output tokens per estimated token of a response's text and of its tool calls; the rest of the output is thinking.
+ *  - `release`: tokens per estimated token of content by archive class (arguments, results below 2,048 characters, results
+ *    below 4,096, larger results), taken from what content of that class adds to the count when it arrives.
+ *  - `growth`: the same for content in general, thinking apart.
+ *  - `theta`: the share of the thinking produced since the previous batch or compaction that leaves the count at a
+ *    batch. Providers bind preserved reasoning to the history before it and drop it when that history is edited.
+ * One regression per model of the change in usage between two requests on what arrived between them, on what a
+ * batch released and on the thinking that was alive at the batch.
+ */
+export function kappaOf(traces) {
+  const byModel = new Map();
+  const slot = (model) => { if (!byModel.has(model)) byModel.set(model, { outputs: [], pairs: [] }); return byModel.get(model); };
+  for (const traceData of traces) for (const a of traceData.assistants) if (a.valid) slot(traceData.models[a.model]).outputs.push({ y: a.out, x: a.own.map((chars) => chars / 4) });
+  const pooledOutputs = { claude: [], gpt: [] };
+  for (const [model, data] of byModel) pooledOutputs[family(model)].push(...data.outputs);
+  const visibleFrom = (rows) => rows.length >= 2000 ? leastSquares(rows, 3).beta.slice(2, 4) : null;
+  const familyVisible = Object.fromEntries(Object.entries(pooledOutputs).map(([name, rows]) => [name, visibleFrom(rows)]));
+  const visible = new Map([...byModel].map(([model, data]) => [model, visibleFrom(data.outputs) ?? familyVisible[family(model)] ?? [1, 1]]));
+  for (const traceData of traces) {
+    const compactions = traceData.compactions.map((c) => c.at), turnOf = new Map(traceData.turns.map((turn) => [turn.a, turn]));
+    let cycle = 0, alive = 0;
+    for (let k = 0; k + 1 < traceData.assistants.length; k++) {
+      const a = traceData.assistants[k], b = traceData.assistants[k + 1], model = traceData.models[a.model];
+      while (cycle < compactions.length && compactions[cycle] < a.at) { cycle++; alive = 0; }
+      alive += thinkingTokens(a, visible.get(model));
+      const turn = turnOf.get(a.at), batch = turn !== undefined && turn.batch > 0, dropped = batch ? alive : 0;
+      if (batch) alive = 0;
+      if (!a.valid || !b.valid || a.model !== b.model || b.arrived === null || (cycle < compactions.length && compactions[cycle] < b.at)) continue;
+      slot(model).pairs.push({ delta: b.usage - a.usage, arrived: b.arrived, release: batch ? turn.saving : [0, 0], dropped });
+    }
+  }
+  const estimated = (arrived) => arrived.map((chars, i) => i === 7 ? chars * 1200 : chars / 4);
+  const measure = (rows) => {
+    const batches = rows.filter((row) => row.release[0] + row.release[1] > 0).length;
+    if (rows.length < 3000) return { pairs: rows.length, batches, fit: null };
+    const width = CONTENT.length + 3, result = leastSquares(rows.map((row) => ({ y: row.delta, x: [...estimated(row.arrived), -row.release[0], -row.release[1], -row.dropped] })), width);
+    const beta = Object.fromEntries(CONTENT.map((name, i) => [name, result.beta[i + 1]])), totals = new Array(CONTENT.length).fill(0);
+    for (const row of rows) estimated(row.arrived).forEach((value, i) => { totals[i] += value; });
+    const others = CONTENT.map((name, i) => i).filter((i) => i !== 0);
+    return { pairs: rows.length, batches, fit: { intercept: result.beta[0], arrived: beta, releasedArguments: result.beta[CONTENT.length + 1], releasedResults: result.beta[CONTENT.length + 2], dropped: result.beta[CONTENT.length + 3],
+      growth: others.reduce((n, i) => n + result.beta[i + 1] * totals[i], 0) / others.reduce((n, i) => n + totals[i], 0), rows: result.rows, outliers: result.dropped, r2: result.r2 } };
+  };
+  const pooled = { claude: [], gpt: [] };
+  for (const [model, data] of byModel) pooled[family(model)].push(...data.pairs);
+  const factors = (own, fallback, visibleOf) => {
+    const fit = own.fit ?? fallback?.fit ?? null;
+    if (fit === null) return { growth: null, release: null, theta: null, visible: visibleOf, pairs: own.pairs, batches: own.batches, fit: null, from: null };
+    const thetaFit = own.fit !== null && own.batches >= 50 ? own.fit : fallback?.fit ?? fit;
+    return { growth: fit.growth, release: [fit.arrived.arguments, fit.arrived['result 1,024-2,047'], fit.arrived['result 2,048-4,095'], fit.arrived['result 4,096+']], theta: Math.min(1, Math.max(0, thetaFit.dropped)), visible: visibleOf,
+      pairs: own.pairs, batches: own.batches, fit: own.fit, from: { densities: own.fit === null ? 'family' : 'model', theta: thetaFit === own.fit ? 'model' : 'family' } };
+  };
+  const familyMeasure = Object.fromEntries(Object.entries(pooled).map(([name, rows]) => [name, measure(rows)]));
+  const families = Object.fromEntries(Object.entries(familyMeasure).map(([name, own]) => [name, factors(own, null, familyVisible[name] ?? [1, 1])]));
+  const models = Object.fromEntries([...byModel].map(([model, data]) => [model, factors(measure(data.pairs), familyMeasure[family(model)], visible.get(model))]));
+  return { families, models };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pass 2: the same stream under a policy. Each policy has its own branch; the real archive's entries exist in none.
+const USAGE_FLOOR = 0.9, SUMMARY_FALLBACK_CHARS = 100000;
+const newMetrics = () => ({ requests: 0, boundaries: 0, plannerCalls: 0, batches: 0, entries: 0, release: 0, releases: [], capBound: 0, reread: 0, prefixKept: 0, thinkingDropped: 0, thinkingProduced: 0, thinkingAlive: 0,
+  compactions: { synced: 0, later: 0, overflow: 0, other: 0 }, skipped: 0, refused: 0, cuts: 0, sameCut: 0, summarized: 0, afterCompaction: 0, deferrals: [],
+  contextTokens: 0, floorHits: 0, maxOfWindow: 0, above95: 0, byWindow: {} });
+
+/** What these drafts release, and how much of the context stands before the first entry they change. */
+function batchOf(sdk, world, drafts) {
+  const targets = new Set(drafts.filter((draft) => draft.type === 'context_edit').map((draft) => draft.targetId));
+  let saving = 0, prefix = 0, rest = 0, reached = false;
+  for (const p of world.projection().entries) {
+    reached ||= targets.has(p.sourceEntry.id);
+    for (const message of p.messages) { if (reached) rest += sdk.estimate(message); else prefix += sdk.estimate(message); }
+  }
+  for (const draft of drafts) {
+    if (draft.type !== 'context_edit') continue;
+    const source = world.byId.get(draft.targetId);
+    saving += sdk.estimate(source.message) - sdk.estimateTokens({ ...source.message, content: draft.replacement.content });
+  }
+  return { targets: targets.size, saving, prefix, rest: rest - saving };
+}
+
+/**
+ * What the provider would count for a request in a policy's branch is the session's own figure for that request, changed by
+ * what the two branches hold differently: content the policy archived and the session did not (by class), content one
+ * of them compacted away, and thinking that a batch or a compaction of one of them took out of the count.
+ * `observe(policy, event)` is told every usage, batch and compaction. `scale` multiplies the calibrated factors: `release`
+ * the four release factors, `small` those of results below the shipped minimum, `growth` the growth factor, `theta` the
+ * share of live thinking a batch removes.
+ */
+export function simulate(sdk, path, traceData, regimes, kappa, policies, scale = {}, observe = () => {}) {
+  const factor = { release: 1, small: 1, growth: 1, theta: 1, ...scale };
+  const kinds = classify(sdk, path), realAt = new Map(traceData.assistants.map((a) => [a.at, a]));
+  const partAt = partFinder(regimes), kindOf = new Map(regimes.compactions.map((compaction) => [compaction.at, compaction.kind]));
+  const factorsOf = (model) => {
+    const own = kappa.models[model], k = own?.release ? own : kappa.families[family(model)];
+    return { growth: k.growth * factor.growth, release: [k.release[0] * factor.release, k.release[1] * factor.release * factor.small, k.release[2] * factor.release * factor.small, k.release[3] * factor.release],
+      theta: Math.min(1, k.theta * factor.theta), visible: k.visible };
+  };
+  // Thinking since the last batch or compaction (`batch`) and since the last compaction (`compaction`): in the session, and in each policy's branch.
+  const session = { batch: 0, compaction: 0 }, batchAfterTurn = new Set(traceData.turns.filter((turn) => turn.batch > 0).map((turn) => turn.a));
+  const runs = policies.map((policy) => ({ policy, world: new World(sdk), ids: 0, metrics: newMetrics(), template: null, pending: [], alive: { batch: 0, compaction: 0 } }));
+  const templateFrom = (index) => { const found = regimes.compactions.find((compaction) => compaction.at >= index) ?? regimes.compactions[regimes.compactions.length - 1]; return found ? path[found.at] : null; };
+  // Where each real compaction's cut begins in the context: the first message at or after the entry it kept first.
+  const indexOf = new Map(path.map((entry, index) => [entry.id, index])), realCut = new Map();
+  for (const compaction of regimes.compactions) {
+    let at = indexOf.get(path[compaction.at].firstKeptEntryId) ?? path.length;
+    while (at < path.length && !(path[at].type === 'message' || path[at].type === 'custom_message' || path[at].type === 'branch_summary')) at++;
+    realCut.set(path[compaction.at].id, at < path.length ? path[at].id : null);
+  }
+  let request = 0;
+
+  const compact = (run, how, template, part) => {
+    const { world, metrics } = run;
+    if (world.seg.length === 0) return false;
+    const prepared = sdk.prepareCompaction(world.seg, COMPACTION_SETTINGS);
+    if (prepared === undefined) { metrics.refused++; return false; }
+    const before = world.measure().sum, system = sdk.currentSystem(world.projection().messages);
+    if ((how === 'synced' || how === 'other') && template) { metrics.cuts++; if (realCut.get(template.id) === world.firstVisibleFrom(prepared.firstKeptEntryId)) metrics.sameCut++; }
+    world.compact({ type: 'compaction', id: `sim-c${++run.ids}`, timestamp: world.seg[world.seg.length - 1].timestamp, summary: template ? template.summary ?? '' : 'x'.repeat(SUMMARY_FALLBACK_CHARS),
+      firstKeptEntryId: prepared.firstKeptEntryId, tokensBefore: world.piEstimate().tokens, ...(system ? { systemMessage: system } : {}) });
+    observe(run.policy.name, { type: 'compaction', turn: request, how });
+    metrics.compactions[how]++; metrics.summarized += before; metrics.afterCompaction += world.measure().sum;
+    const slot = metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 };
+    slot[how]++;
+    for (const since of run.pending) metrics.deferrals.push(request - since);
+    run.pending = []; run.template = null; run.alive = { batch: 0, compaction: 0 };
+    return true;
+  };
+
+  /** The extension at a completed turn. */
+  const boundary = (run, open) => {
+    const { world, metrics, policy } = run, part = open.part;
+    metrics.boundaries++;
+    const tokens = world.usageForArchive();
+    if (tokens !== null && tokens < part.high) return;
+    metrics.plannerCalls++;
+    const drafts = sdk.archive.planArchiveWith(world.ledger, world.seg, world.projection().entries, part.window,
+      { ...sdk.archive.DEFAULT_POLICY, minPayloadChars: policy.minPayloadChars, maxTargets: policy.maxTargets }, { tokens, protectedTargets: new Set() }).entries;
+    if (drafts.length === 0) return;
+    const batch = batchOf(sdk, world, drafts);
+    for (const draft of drafts) world.append({ ...draft, id: `sim-${++run.ids}`, timestamp: path[open.at].timestamp });
+    observe(policy.name, { type: 'batch', turn: request - 1, targets: batch.targets, saving: batch.saving, reread: batch.rest });
+    metrics.batches++; metrics.entries += batch.targets; metrics.release += batch.saving; metrics.releases.push(batch.saving); metrics.reread += batch.rest; metrics.prefixKept += batch.prefix;
+    if (batch.targets === policy.maxTargets) metrics.capBound++;
+    metrics.thinkingDropped += open.theta * run.alive.batch; run.alive.batch = 0;
+  };
+  const turnEnd = (open) => {
+    if (batchAfterTurn.has(open.at)) session.batch = 0;
+    if (open.ok && regimes.activeFrom !== null && open.at >= regimes.activeFrom) for (const run of runs) boundary(run, open);
+  };
+
+  let open = null;
+  for (let i = 0; i < path.length; i++) {
+    const entry = path[i], kind = kinds[i];
+    if (kind === 'assistant' || kind === 'message' || kind === 'compaction') open = null;
+    if (kind === 'manifest' || kind === 'archiveEdit') continue;
+    if (kind === 'compaction') {
+      const part = partAt(i - 1);
+      session.batch = 0; session.compaction = 0;
+      for (const run of runs) {
+        if (kindOf.get(i) === 'other') compact(run, 'other', entry, part);
+        else if (run.world.piEstimate().tokens > part.configured) compact(run, 'synced', entry, part);
+        else { run.metrics.skipped++; (run.metrics.byWindow[part.window] ??= { synced: 0, later: 0, overflow: 0, other: 0, skipped: 0 }).skipped++; run.template = entry; run.pending.push(request); }
+      }
+      continue;
+    }
+    if (kind === 'assistant') {
+      const real = realAt.get(i), part = partAt(i), k = factorsOf(`${entry.message.provider}/${entry.message.model}`), own = sdk.estimate(entry.message) - thinkingEstimate(entry.message);
+      const produced = thinkingTokens(real, k.visible), alive = (of) => (1 - k.theta) * of.compaction + k.theta * of.batch;
+      for (const run of runs) {
+        const { world, metrics } = run;
+        // Pi before the request: compaction above the threshold, as far as its estimate shows it.
+        if (world.piEstimate().tokens > part.threshold) compact(run, 'later', run.template ?? templateFrom(i), part);
+        let message = entry.message;
+        if (real.valid) {
+          const counted = () => { const m = world.measure(); return real.usage - k.release.reduce((n, each, c) => n + each * (m.archived[c] - real.arch[c]), 0)
+            - k.growth * (real.gross - real.thinking - (m.gross - m.thinking + own)) + alive(run.alive) - alive(session); };
+          let usage = counted();
+          // A request beyond the window is refused by the provider; Pi compacts and repeats it.
+          if (usage > part.window && compact(run, 'overflow', run.template ?? templateFrom(i), part)) usage = counted();
+          const floor = USAGE_FLOOR * (world.measure().sum + sdk.estimate(entry.message)), floored = usage < floor;
+          if (floored) { usage = floor; metrics.floorHits++; }
+          usage = Math.max(1, Math.round(usage));
+          message = { ...entry.message, usage: { ...entry.message.usage, input: usage, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: usage } };
+          observe(run.policy.name, { type: 'usage', usage, floored, sum: world.measure().sum + sdk.estimate(entry.message) });
+          metrics.requests++; metrics.contextTokens += usage; metrics.maxOfWindow = Math.max(metrics.maxOfWindow, usage / part.window);
+          metrics.thinkingAlive += k.theta * run.alive.batch; metrics.thinkingProduced += produced;
+          if (usage > 0.95 * part.window) metrics.above95++;
+        }
+        world.append({ ...entry, message });
+        run.alive.batch += produced; run.alive.compaction += produced;
+      }
+      session.batch += produced; session.compaction += produced;
+      request++;
+      open = { at: i, ok: completed(entry.message), pending: pendingCalls(entry.message), part, theta: k.theta };
+      if (open.pending.size === 0) { turnEnd(open); open = null; }
+      continue;
+    }
+    for (const run of runs) run.world.append(entry);
+    if (kind === 'toolResult' && open !== null && open.pending.delete(entry.message.toolCallId) && open.pending.size === 0) { turnEnd(open); open = null; }
+  }
+  return runs.map((run) => {
+    const releases = run.metrics.releases.sort((x, y) => x - y), deferrals = run.metrics.deferrals;
+    return { policy: run.policy.name, ...run.metrics, releases: undefined, deferrals: undefined, pendingAtEnd: run.pending.length,
+      releaseMedian: releases.length ? releases[Math.floor(releases.length / 2)] : 0, deferred: deferrals.length, deferralRequests: deferrals.reduce((n, d) => n + d, 0) };
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Teacher-forced check: over the real stream, does the shipped planner with the inferred limits do what the session did,
+// and does Pi's own preparation of a compaction cut where the session's compaction cut?
+export function verify(sdk, path, traceData, regimes, policy = POLICIES[0]) {
+  const kinds = classify(sdk, path), world = new World(sdk), partAt = partFinder(regimes), kindOf = new Map(regimes.compactions.map((compaction) => [compaction.at, compaction.kind]));
+  const counts = { boundaries: 0, inactive: 0, bothNone: 0, sameBatch: 0, otherBatch: 0, missedBatch: 0, extraBatch: 0, plannerCalls: 0, sameTargets: 0, realTargets: 0,
+    requests: 0, lateSmall: 0, lateLarge: 0, compactions: 0, compactionOther: 0, sameEstimate: 0, cuts: 0, sameCut: 0 };
+  const examples = [];
+  const boundary = (open, at) => {
+    const part = open.part, real = batchAfter(path, kinds, at);
+    counts.boundaries++;
+    if (regimes.activeFrom === null || open.at < regimes.activeFrom) { counts.inactive++; return; }
+    let planned = [];
+    const tokens = world.usageForArchive();
+    if (tokens === null || tokens >= part.high) {
+      counts.plannerCalls++;
+      planned = sdk.archive.planArchiveWith(world.ledger, world.seg, world.projection().entries, part.window, { ...sdk.archive.DEFAULT_POLICY, minPayloadChars: policy.minPayloadChars, maxTargets: policy.maxTargets }, { tokens, protectedTargets: new Set() }).entries
+        .filter((draft) => draft.type === 'context_edit').map((draft) => draft.targetId);
+    }
+    const same = planned.length === real.ids.length && planned.every((id, n) => id === real.ids[n]);
+    const outcome = planned.length === 0 && real.ids.length === 0 ? 'bothNone' : same ? 'sameBatch' : planned.length === 0 ? 'extraBatch' : real.ids.length === 0 ? 'missedBatch' : 'otherBatch';
+    counts[outcome]++;
+    if (real.ids.length > 0) { counts.realTargets += real.ids.length; const wanted = new Set(planned); counts.sameTargets += real.ids.filter((id) => wanted.has(id)).length; }
+    if (outcome !== 'bothNone' && outcome !== 'sameBatch' && examples.length < 30) examples.push({ outcome, at, tokens, high: part.high, planned: planned.length, real: real.ids.length });
+  };
+  let open = null;
+  for (let i = 0; i < path.length; i++) {
+    const entry = path[i], kind = kinds[i];
+    if (kind === 'assistant' || kind === 'message' || kind === 'compaction') open = null;
+    if (kind === 'compaction') {
+      counts.compactions++;
+      if (kindOf.get(i) === 'other') counts.compactionOther++;
+      if (world.seg.length > 0) {
+        if (world.piEstimate().tokens === entry.tokensBefore) counts.sameEstimate++;
+        const prepared = sdk.prepareCompaction(world.seg, COMPACTION_SETTINGS);
+        counts.cuts++; if (prepared?.firstKeptEntryId === entry.firstKeptEntryId) counts.sameCut++;
+      }
+      world.compact(entry);
+      continue;
+    }
+    if (kind === 'assistant') {
+      const part = partAt(i), seen = world.seg.length === 0 ? 0 : world.piEstimate().tokens;
+      counts.requests++;
+      if (seen > part.configured) { if (seen - part.configured <= CHECK_TOLERANCE) counts.lateSmall++; else counts.lateLarge++; }
+      world.append(entry);
+      open = { at: i, ok: completed(entry.message), pending: pendingCalls(entry.message), part };
+      if (open.pending.size === 0) { if (open.ok) boundary(open, i + 1); open = null; }
+      continue;
+    }
+    world.append(entry);
+    if (kind === 'toolResult' && open !== null && open.pending.delete(entry.message.toolCallId) && open.pending.size === 0) { if (open.ok) boundary(open, i + 1); open = null; }
+  }
+  return { counts, examples };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Scripted sessions. A plain emulation of Pi with the extension, over the whole branch through Pi's session manager, plays
+// a scripted stream of turns under any policy against a provider whose count is linear in what the context holds. The
+// replay, given only the session that the emulation produced under the shipped policy, must arrive at what the emulation
+// does under every other policy: the same usage at every request, the same batches, the same compactions.
+const FIXTURE = { window: 400000, high: 280000, threshold: 340000, offset: 20000, growth: 4, release: [1, 2, 3, 4], theta: 0.75, visible: [4, 8], summaryChars: 12000 };
+function scriptedTurns(seed, count) {
+  let state = seed;
+  const next = (n) => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return (state >>> 8) % n; };
+  const turns = [];
+  for (let t = 0; t < count; t++) {
+    const calls = 1 + (next(4) === 0 ? 1 : 0), content = [{ type: 'thinking', thinking: 'k'.repeat(4 * next(75)) }, { type: 'text', text: `step ${t} ` + 'n'.repeat(40 + next(400)) }], results = [];
+    for (let c = 0; c < calls; c++) {
+      const id = `call-${t}-${c}`, bash = next(8) === 0;
+      content.push({ type: 'toolCall', id, name: bash ? 'bash' : 'read', arguments: bash ? { command: 'c'.repeat([300, 1500, 3000, 6000][next(4)]) } : { path: `file-${t}-${c}` } });
+      results.push({ id, tool: bash ? 'bash' : 'read', chars: [600, 1500, 1500, 2500, 2500, 3000, 3000, 3500, 6000, 20000][next(10)] });
+    }
+    const aborted = next(25) === 0, bare = aborted && next(2) === 0;
+    // An aborted response without calls is long: it moves the protected suffix, and nothing may be archived at its end.
+    turns.push({ thinkingTokens: 4 * next(600), content: bare ? [content[0], { type: 'text', text: 'n'.repeat(8000) }] : content, results, aborted, silent: next(8) === 0, note: next(6) === 0, patch: next(60) === 0 });
+  }
+  return turns;
+}
+function emulate(sdk, turns, policy, exogenous, activeFrom = 0) {
+  const manager = sdk.SessionManager.inMemory('/fixture'), log = { usages: [], batches: [], compactions: [], overflows: [] };
+  const usageOf = (tokens, output) => ({ input: tokens - output, output, cacheRead: 0, cacheWrite: 0, totalTokens: tokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+  // Thinking the provider still counts: all of it since the last compaction, less the share a batch took of what it found.
+  const alive = { batch: 0, compaction: 0 };
+  const state = () => {
+    const projection = manager.buildSessionProjection(), branch = manager.getBranch(), system = sdk.currentSystem(projection.messages);
+    let sum = system ? sdk.estimateTokens(system) : 0, gross = sum, thinking = 0;
+    const archived = [0, 0, 0, 0];
+    for (const p of projection.entries) {
+      const mine = p.messages.reduce((n, message) => n + (message.role === 'system' ? 0 : sdk.estimateTokens(message)), 0), source = p.sourceEntry;
+      sum += mine;
+      if (source.type === 'message' && source.message.role === 'assistant' && p.messages.length > 0) thinking += source.message.content.reduce((n, part) => n + (part.type === 'thinking' ? part.thinking.length / 4 : 0), 0);
+      if (source.type !== 'message' || source.message.role === 'system' || (p.messages.length === 1 && p.messages[0] === source.message)) { gross += mine; continue; }
+      const original = sdk.estimateTokens(source.message), size = JSON.stringify(source.message.content).length;
+      gross += original;
+      archived[source.message.role === 'assistant' ? 0 : size < 2048 ? 1 : size < 4096 ? 2 : 3] += original - mine;
+    }
+    return { projection, branch, sum, gross, archived, thinking, seen: sdk.estimateProjectedContextTokens(projection, branch).tokens };
+  };
+  /** The provider's count of a request: the context `s` and the response, whose content other than thinking is `own` in the estimate. */
+  const counted = (s, own) => FIXTURE.offset + FIXTURE.growth * (s.gross - s.thinking + own) - FIXTURE.release.reduce((n, each, c) => n + each * s.archived[c], 0)
+    + (1 - FIXTURE.theta) * alive.compaction + FIXTURE.theta * alive.batch;
+  const compact = (how, turn) => {
+    const now = state(), prepared = sdk.prepareCompaction(now.branch, COMPACTION_SETTINGS);
+    if (prepared === undefined) return false;
+    manager.appendCompaction('x'.repeat(FIXTURE.summaryChars), prepared.firstKeptEntryId, now.seen);
+    log.compactions.push({ turn, how });
+    alive.batch = 0; alive.compaction = 0;
+    return true;
+  };
+  manager.appendMessage({ role: 'system', content: '', sections: { preamble: 'p'.repeat(8000) }, toolsAdded: [{ name: 'read', description: 'd'.repeat(2000), parameters: {} }], timestamp: 1 });
+  manager.appendMessage({ role: 'user', content: 'fixture', timestamp: 1 });
+  turns.forEach((turn, t) => {
+    if (turn.patch) manager.appendMessage({ role: 'system', content: '', sections: { extra: 'e'.repeat(1200 + t) }, timestamp: 2 + t });
+    // Pi before the request.
+    if (state().seen > FIXTURE.threshold) compact(exogenous.has(t) ? 'exogenous' : 'threshold', t); else if (exogenous.has(t)) compact('exogenous', t);
+    const message = { role: 'assistant', content: turn.content, api: 'openai-completions', provider: 'fixture', model: 'fixture', stopReason: turn.aborted ? 'aborted' : 'toolUse', timestamp: 2 + t, usage: usageOf(0, 0) };
+    // A turn the provider reported no usage for completes like any other; an aborted one ends at its response.
+    const valid = !turn.aborted && !turn.silent;
+    if (valid) {
+      const text = turn.content.reduce((n, part) => n + (part.type === 'text' ? part.text.length : 0), 0), calls = turn.content.reduce((n, part) => n + (part.type === 'toolCall' ? part.name.length + JSON.stringify(part.arguments).length : 0), 0);
+      const own = sdk.estimateTokens(message) - turn.content.reduce((n, part) => n + (part.type === 'thinking' ? part.thinking.length / 4 : 0), 0);
+      let usage = counted(state(), own);
+      if (usage > FIXTURE.window && compact('overflow', t)) { log.overflows.push(t); usage = counted(state(), own); }
+      message.usage = usageOf(usage, turn.thinkingTokens + (FIXTURE.visible[0] * text + FIXTURE.visible[1] * calls) / 4);
+      log.usages.push(usage);
+    }
+    manager.appendMessage(message);
+    if (valid) { alive.batch += turn.thinkingTokens; alive.compaction += turn.thinkingTokens; }
+    if (turn.aborted) return;
+    for (const [n, result] of turn.results.entries()) {
+      if (turn.note && n === 0) manager.appendCustomEntry('another.extension', { t });
+      manager.appendMessage({ role: 'toolResult', toolCallId: result.id, toolName: result.tool, content: [{ type: 'text', text: 'r'.repeat(result.chars) }], isError: false, timestamp: 2 + t });
+    }
+    // The extension at the completed turn, as index.ts asks Pi for the context usage. Before `activeFrom` it is switched off.
+    if (t < activeFrom) return;
+    const { projection, branch, seen } = state();
+    const compactionAt = branch.findLastIndex((entry) => entry.type === 'compaction');
+    const withUsage = new Set(projection.entries.filter((p) => p.messages.some((m) => validUsage(sdk, m))).map((p) => p.sourceEntry.id));
+    const tokens = compactionAt >= 0 && !branch.slice(compactionAt + 1).some((entry) => withUsage.has(entry.id)) ? null : seen;
+    const drafts = sdk.archive.planArchive(branch, projection.entries, FIXTURE.window, { ...sdk.archive.DEFAULT_POLICY, minPayloadChars: policy.minPayloadChars, maxTargets: policy.maxTargets }, { tokens, protectedTargets: new Set() }).entries;
+    let saving = 0, targets = 0;
+    const edited = new Set(drafts.filter((draft) => draft.type === 'context_edit').map((draft) => draft.targetId)), first = projection.entries.findIndex((p) => edited.has(p.sourceEntry.id));
+    for (const draft of drafts) {
+      if (draft.type === 'custom') { manager.appendCustomEntry(draft.customType, draft.data); continue; }
+      const source = manager.getEntry(draft.targetId);
+      saving += sdk.estimateTokens(source.message) - sdk.estimateTokens({ ...source.message, content: draft.replacement.content }); targets++;
+      manager.appendContextEdit(draft.targetId, draft.replacement);
+    }
+    // What a provider reads again uncached: everything from the first entry the batch changed.
+    const reread = targets === 0 ? 0 : manager.buildSessionProjection().entries.slice(first).reduce((n, p) => n + p.messages.reduce((m, each) => m + sdk.estimateTokens(each), 0), 0);
+    if (targets > 0) { log.batches.push({ turn: t, targets, saving, reread, dropped: FIXTURE.theta * alive.batch }); alive.batch = 0; }
+  });
+  return { manager, log };
+}
+
+async function selftest([archiveArg]) {
+  const sdk = await load(archiveArg);
+  const kappa = { families: { gpt: { growth: FIXTURE.growth, release: FIXTURE.release, theta: FIXTURE.theta, visible: FIXTURE.visible } }, models: {} };
+  const shipped = POLICIES[0], cases = [];
+  assert.deepEqual([shipped.minPayloadChars, shipped.maxTargets, HIGH], [sdk.archive.DEFAULT_POLICY.minPayloadChars, sdk.archive.DEFAULT_POLICY.maxTargets, sdk.archive.DEFAULT_POLICY.highWatermark]);
+  const totals = { runs: 0, batches: 0, compactions: 0, later: 0, skipped: 0, fewer: 0, overflow: 0, exogenous: 0, capBound: 0, deferred: 0, pending: 0, floored: 0 };
+  // The third session ran under the policy that archives most, and Pi's own level lay beyond the window: every compaction
+  // of it that was not forced is the provider's refusal, and a policy that archives less meets that refusal earlier.
+  for (const [seed, count, forced, margin, sessionPolicy] of [[7, 420, [150], 60000, shipped], [11, 420, [], 60000, shipped], [33, 520, [40, 300], -20000, POLICIES[11]]]) {
+    FIXTURE.threshold = FIXTURE.window - margin;
+    const turns = scriptedTurns(seed, count);
+    // In one session the extension is switched on late: the replay takes the session's first batch as the moment.
+    const offUntil = seed === 11 ? 120 : 0;
+    const real = emulate(sdk, turns, sessionPolicy, new Set(forced), offUntil), path = real.manager.getBranch();
+    // What the other policies meet as given: the session's compactions that were not the threshold's. A forced one that
+    // found nothing to summarize left no entry, and no replay can know of it.
+    const exogenous = new Set(real.log.compactions.filter((compaction) => compaction.how !== 'threshold').map((compaction) => compaction.turn));
+    const traced = trace(sdk, path);
+    // The trace finds the session's own requests, batches and compactions, and Pi's numbers at them.
+    assert.equal(traced.assistants.length, turns.length);
+    assert.deepEqual(traced.turns.filter((turn) => turn.batch > 0).map((turn) => [traced.assistants.findIndex((a) => a.at === turn.a), turn.batch, turn.saving[0] + turn.saving[1]]), real.log.batches.map((batch) => [batch.turn, batch.targets, batch.saving]));
+    assert.deepEqual(traced.assistants.map((a) => thinkingTokens(a, FIXTURE.visible)), turns.map((turn) => turn.aborted || turn.silent ? 0 : turn.thinkingTokens));
+    assert.deepEqual(traced.compactions.map((compaction) => traced.assistants.findIndex((a) => a.at > compaction.at)), real.log.compactions.map((compaction) => compaction.turn));
+    assert.ok(traced.compactions.every((compaction) => compaction.estimate === compaction.tokensBefore && compaction.keptFound));
+    assert.deepEqual(traced.assistants.filter((a) => a.valid).map((a) => a.usage), real.log.usages);
+    assert.ok(real.log.batches.length >= 5 && real.log.compactions.filter((compaction) => compaction.how === (margin > 0 ? 'threshold' : 'overflow')).length >= 2, `seed ${seed}: the session has batches and compactions of its kind`);
+    const firstBatch = traced.turns.find((turn) => turn.batch > 0), activeTurn = offUntil === 0 ? 0 : traced.assistants.findIndex((a) => a.at === firstBatch.a);
+    assert.ok(activeTurn >= offUntil);
+    const regimes = { activeFrom: offUntil === 0 ? 0 : firstBatch.a, parts: [{ from: 0, to: path.length, window: FIXTURE.window, high: FIXTURE.high, configured: FIXTURE.threshold, threshold: FIXTURE.threshold, model: 'fixture/fixture', family: 'gpt' }],
+      compactions: traced.compactions.map((compaction, n) => ({ at: compaction.at, kind: real.log.compactions[n].how === 'threshold' ? 'threshold' : 'other' })) };
+    // Teacher-forced: the shipped planner at every real turn end says what the session did, and Pi's preparation cuts where the session cut.
+    const checked = verify(sdk, path, traced, regimes, sessionPolicy).counts;
+    assert.deepEqual([checked.otherBatch, checked.missedBatch, checked.extraBatch, checked.lateSmall, checked.lateLarge], [0, 0, 0, 0, 0]);
+    assert.deepEqual([checked.sameBatch, checked.compactions, checked.sameEstimate, checked.sameCut], [real.log.batches.length, real.log.compactions.length, real.log.compactions.length, real.log.compactions.length]);
+    for (const policy of seed === 7 ? POLICIES : POLICIES.filter((each) => ['4096/16', '4096/256', '2048/32', '1024/16', '1024/256'].includes(each.name))) {
+      const expected = emulate(sdk, turns, policy, policy === sessionPolicy ? new Set(forced) : exogenous, activeTurn).log, seen = { usages: [], batches: [], compactions: [] };
+      const [result] = simulate(sdk, path, traced, regimes, kappa, [policy], {}, (_name, event) => {
+        if (event.type === 'usage') seen.usages.push(event.usage);
+        else if (event.type === 'batch') seen.batches.push({ turn: event.turn, targets: event.targets, saving: event.saving, reread: event.reread });
+        else seen.compactions.push([event.turn, event.how === 'other' ? 'exogenous' : event.how === 'overflow' ? 'overflow' : 'threshold']);
+      });
+      const label = `seed ${seed}, policy ${policy.name}`;
+      assert.deepEqual(seen.batches, expected.batches.map(({ dropped, ...batch }) => batch), `${label}: batches`);
+      assert.deepEqual(seen.compactions, expected.compactions.map((compaction) => [compaction.turn, exogenous.has(compaction.turn) ? 'exogenous' : compaction.how]), `${label}: compactions`);
+      assert.deepEqual(seen.usages, expected.usages, `${label}: usage at every request`);
+      assert.equal(result.floorHits, 0, label);
+      assert.deepEqual([result.batches, result.entries, result.release], [expected.batches.length, expected.batches.reduce((n, b) => n + b.targets, 0), expected.batches.reduce((n, b) => n + b.saving, 0)], label);
+      assert.equal(result.cuts, result.compactions.synced + result.compactions.other, label);
+      assert.equal(result.reread, expected.batches.reduce((n, b) => n + b.reread, 0), label);
+      assert.equal(result.thinkingDropped, expected.batches.reduce((n, b) => n + b.dropped, 0), `${label}: thinking that batches took out of the count`);
+      // The session's threshold compactions under this policy: made at the same request, or not needed there and made up for at a later one, or never.
+      const mine = new Map(expected.compactions.map((compaction) => [compaction.turn, exogenous.has(compaction.turn) ? 'exogenous' : compaction.how])), session = real.log.compactions.filter((compaction) => compaction.how === 'threshold').map((compaction) => compaction.turn);
+      const kept = session.filter((turn) => mine.get(turn) === 'threshold'), waits = session.filter((turn) => mine.get(turn) !== 'threshold').map((turn) => [...mine.keys()].find((other) => other >= turn)).map((other, n) => other === undefined ? null : other - session.filter((turn) => mine.get(turn) !== 'threshold')[n]);
+      assert.deepEqual([result.compactions.synced, result.skipped, result.deferred, result.deferralRequests, result.pendingAtEnd],
+        [kept.length, waits.length, waits.filter((wait) => wait !== null).length, waits.reduce((n, wait) => n + (wait ?? 0), 0), waits.filter((wait) => wait === null).length], `${label}: what became of the session's compactions`);
+      assert.deepEqual([result.compactions.later, result.compactions.overflow, result.compactions.other],
+        [[...mine].filter(([turn, how]) => how === 'threshold' && !session.includes(turn)).length, [...mine.values()].filter((how) => how === 'overflow').length, [...mine.values()].filter((how) => how === 'exogenous').length], `${label}: the other compactions`);
+      if (policy === sessionPolicy) assert.deepEqual([result.compactions.later, result.skipped, result.compactions.overflow, result.sameCut], [0, 0, 0, result.cuts], `${label}: the session's own policy replays the session itself`);
+      totals.runs++; totals.batches += result.batches; totals.compactions += expected.compactions.length; totals.later += result.compactions.later; totals.skipped += result.skipped;
+      totals.overflow += result.compactions.overflow; totals.exogenous += result.compactions.other; totals.capBound += result.capBound; totals.deferred += result.deferred; totals.pending += result.pendingAtEnd;
+      if (expected.compactions.length < real.log.compactions.length) totals.fewer++;
+    }
+    // A count the factors would put below what the context holds is held at the floor.
+    if (seed === 7) simulate(sdk, path, traced, regimes, { families: { gpt: { ...kappa.families.gpt, release: [30, 30, 30, 30] } }, models: {} }, [POLICIES[11]], {}, (_name, event) => {
+      if (event.type !== 'usage') return;
+      assert.ok(event.usage >= Math.round(0.9 * event.sum));
+      if (event.floored) { totals.floored++; assert.equal(event.usage, Math.round(0.9 * event.sum)); }
+    });
+    cases.push(`seed ${seed}: ${turns.length} turns under ${sessionPolicy.name}; the session has ${real.log.batches.length} batches and ${real.log.compactions.length} compactions (${real.log.overflows.length} by overflow); every policy run equal to its emulation`);
+  }
+  // The scripted sessions reach what the replay has to get right.
+  for (const [what, count] of Object.entries(totals)) assert.ok(count > 0, `the scripted sessions reach: ${what}`);
+
+  // Limits read from a trace: the window from the archive's lowest trigger and from the compaction, a window that grew inside a run, a level Pi tolerated, a compaction below the level.
+  const turn = (a, usage, batch = 0) => ({ a, end: a + 2, ok: true, model: 0, usage, usageBased: true, batch, saving: [0, batch * 5000], ts: '' });
+  const turnsOf = [turn(10, 349000), turn(20, 351000, 3), turn(30, 398000), turn(110, 640000), turn(120, 611000, 2), turn(130, 771000),
+    turn(210, 360000, 4), turn(220, 420000), turn(230, 612000, 1), turn(240, 771500), turn(310, 700000), turn(320, 790000), turn(410, 640000, 2), turn(420, 700000)];
+  const shown = regimesOf({ pathLength: 500, models: ['openai-codex/gpt-fixture'], turns: turnsOf, assistants: turnsOf.map((each) => ({ at: each.a, model: 0, valid: true, usage: each.usage, seen: each.usage - 1000 })),
+    compactions: [{ at: 100, model: 0, tokensBefore: 401000 }, { at: 200, model: 0, tokensBefore: 773000 }, { at: 300, model: 0, tokensBefore: 772400 }, { at: 400, model: 0, tokensBefore: 780000 }, { at: 450, model: 0, tokensBefore: 700500 }] });
+  assert.deepEqual(shown.parts.map((part) => [part.from, part.to, part.window, part.configured, part.threshold]),
+    [[0, 100, 500000, 400000, 400000], [101, 200, 872000, 772000, 772000], [201, 212, 500000, 400000, 400000], [212, 300, 872000, 772000, 772000], [301, 400, 872000, 772000, 789000], [401, 450, 872000, 772000, 772000], [451, 500, 872000, 772000, 772000]]);
+  assert.deepEqual(shown.compactions.map((compaction) => compaction.kind), ['threshold', 'threshold', 'threshold', 'threshold', 'other']);
+  assert.equal(shown.activeFrom, 20);
+  // The factors: a provider that counts 2 per estimated token of a large result, 3 per estimated token of readable thinking, and
+  // loses 0.6 of the live thinking at a batch, is read back as that.
+  const synthetic = { models: ['openai-codex/gpt-fixture'], compactions: [], assistants: [], turns: [] };
+  for (let n = 0, usage = 100000, live = 0; n < 4000; n++) {
+    const thinking = 100 + (n * 37) % 400, large = 500 + (n * 7919) % 6000, batch = n % 10 === 9;
+    usage += 3 * thinking + 2 * large;
+    synthetic.assistants.push({ at: n * 2, model: 0, valid: true, usage, out: 3 * thinking, own: [4 * thinking, 0, 0], arrived: [4 * thinking, 0, 0, 0, 0, 0, 4 * large, 0, 0] });
+    synthetic.turns.push({ a: n * 2, batch: batch ? 5 : 0, saving: [0, batch ? 40000 : 0] });
+    live += 3 * thinking;
+    if (batch) { usage -= 2 * 40000 + 0.6 * live; live = 0; }
+  }
+  const read = kappaOf([synthetic]).models['openai-codex/gpt-fixture'];
+  assert.ok(Math.abs(read.growth - 2) < 1e-3 && Math.abs(read.release[3] - 2) < 1e-3 && Math.abs(read.theta - 0.6) < 1e-3 && Math.abs(read.fit.releasedResults - 2) < 1e-3 && Math.abs(read.fit.arrived.thinking - 3) < 1e-3, JSON.stringify(read));
+  cases.push('limits from a trace (window by the lowest trigger and by the compaction, a window that grew inside a run, a level Pi tolerated, a compaction below its level) and factors from pairs of requests');
+  console.log(`selftest: ${cases.length} cases passed (Pi SDK ${sdk.sdkVersion}); scripted: ${totals.runs} policy runs, ${totals.batches} batches (${totals.capBound} at the cap), ${totals.compactions} compactions: `
+    + `${totals.later} at another request than the session's, ${totals.skipped} of the session's not needed, ${totals.overflow} by overflow, ${totals.exogenous} given\n- ${cases.join('\n- ')}`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+const [mode, ...rest] = process.argv.slice(2);
+const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
+if (mode === 'selftest') await selftest(rest);
+else if (mode === 'trace') {
+  const [archiveArg, sessionFile, outFile] = rest;
+  const sdk = await load(archiveArg);
+  writeFileSync(outFile, JSON.stringify({ file: basename(sessionFile), sdkVersion: sdk.sdkVersion, ...trace(sdk, await readPath(sessionFile)) }));
+} else if (mode === 'calibrate') {
+  const [traceDir, outFile] = rest;
+  const traces = readdirSync(traceDir).filter((name) => name.endsWith('.json')).sort().map((name) => readJson(join(traceDir, name)));
+  writeFileSync(outFile, JSON.stringify({ kappa: kappaOf(traces), regimes: Object.fromEntries(traces.map((traceData) => [traceData.file, regimesOf(traceData)])) }));
+} else if (mode === 'verify' || mode === 'sim') {
+  const [archiveArg, sessionFile, traceFile, calibrationFile, outFile, policyNames, scales] = rest;
+  const sdk = await load(archiveArg), traceData = readJson(traceFile), calibration = readJson(calibrationFile), regimes = calibration.regimes[basename(sessionFile)];
+  const path = await readPath(sessionFile);
+  assert.equal(path.length, traceData.pathLength);
+  if (mode === 'verify') writeFileSync(outFile, JSON.stringify({ file: basename(sessionFile), ...verify(sdk, path, traceData, regimes) }));
+  else {
+    const policies = policyNames && policyNames !== 'all' ? POLICIES.filter((policy) => policyNames.split(',').includes(policy.name)) : POLICIES;
+    const scale = Object.fromEntries((scales ?? '').split(',').filter(Boolean).map((pair) => { const [name, value] = pair.split('='); return [name, Number(value)]; }));
+    writeFileSync(outFile, JSON.stringify({ file: basename(sessionFile), scale, runs: simulate(sdk, path, traceData, regimes, calibration.kappa, policies, scale) }));
+  }
+} else throw Error('Usage: replay.mjs selftest|trace|calibrate|verify|sim|report ... (see the header)');

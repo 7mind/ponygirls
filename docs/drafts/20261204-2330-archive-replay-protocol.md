@@ -1,0 +1,144 @@
+# Context archive: replay of the 71 sessions at a lower size minimum and a higher batch cap. Protocol
+
+Written and committed before the first run of a policy other than the shipped one. Results go into a separate
+document; this file is changed after that only by dated amendments at its end.
+
+## Question
+
+The census ([results](20261204-2030-archive-candidates-results.md)) found the remaining stock below the
+4,096-character minimum of the classes the archive already takes: 19.6% more release at 2,048 characters, 28.8%
+at 1,024. It could not say what that costs. The owner's instruction (4 December 2026): replay the same 71
+sessions offline with the size minimum at 2,048 and 1,024 characters and the batch cap at 16 and higher; report
+batches, release per batch and compactions deferred; decide on a behaviour pilot from that. The extension stays
+unchanged meanwhile.
+
+## Grid
+
+Size minimum (`minPayloadChars`) 4,096, 2,048, 1,024 by batch cap (`maxTargets`) 16, 32, 64, 256: twelve cells.
+4,096 / 16 is the shipped policy. Everything else in the policy is as shipped. Every comparison is with the
+replay of the shipped cell, not with the sessions themselves, so that both sides pass through the same model.
+
+## Corpus
+
+The 71 session files of the census, each cut to the size the census's first run recorded for it (6,963,996,893
+bytes together), final branch. They hold 249,048 requests, 9,027 archive batches and 653 compactions.
+
+## Method
+
+`scripts/experiments/archive-candidates/replay.mjs`. The planner of the extension (`src/archive.ts` at
+`bcf3ffee9`) runs unchanged; only the two numbers of its policy object vary. Pi's own functions build the
+context, estimate it and prepare a compaction (Pi 1.7.0).
+
+1. **Stream.** A session's final branch, entry by entry, without the archive's own manifests and edits. Each
+   cell gets its own branch.
+2. **The extension.** At every turn that completed, from the session's first real batch on, the planner is
+   asked with what Pi's context-usage function gives for that branch: the last provider figure plus what
+   followed it, or the character estimate once an edit is later than that figure.
+3. **Pi's compaction.** Before every request Pi compares its estimate of the branch with the compaction level.
+   Above it, the branch is compacted: Pi's `prepareCompaction` decides where to cut, the prompt checkpoint is
+   the branch's current prompt, and the summary has the length of the session's real summary nearest in time. A
+   request that the model below puts beyond the window is compacted first, as after a provider's refusal. A
+   compaction of the session that was not the threshold's (manual, or below the level) is applied to every cell.
+4. **The provider's count.** What a provider would count for a request in a cell's branch is the session's real
+   figure for that request, changed by what the branch and the session hold differently: content one of them
+   archived and the other did not, by class and by that class's tokens per estimated token; content one of them
+   compacted away; thinking that a batch or a compaction took out of one count and not the other. Never below
+   0.9 of the character estimate of what the branch holds.
+5. **Limits in force.** The context window and the compaction level are not recorded in a session. They are
+   read from it per stretch: the window from the usage at which the archive fired (70% of the window) and at
+   which Pi compacted (window less 100,000); a level Pi demonstrably tolerated above that (it pauses automatic
+   compaction after a failed attempt) is taken as the level for later compactions in that stretch.
+6. **Later behaviour.** What the model did after a moment is the session's own record. A compaction that a cell
+   does not need leaves the cell with the full history where the session went on from a summary; the turns that
+   follow are still the session's.
+
+## What the calibration showed before any variant was run
+
+Between two requests the provider's count grows by what arrived. A regression of that change on what arrived
+(by kind), on what a batch released and on the thinking produced since the previous batch or compaction gives,
+per model, from 248,000 pairs of requests:
+
+| Model | Batches | Tokens per estimated token: large results arriving | the same, released by a batch | Share of live thinking that leaves the count at a batch |
+|---|---:|---:|---:|---:|
+| Claude Fable 5.2 (gateway) | 4,095 | 1.68 | 1.69 | 0.76 |
+| Claude Fable 5.2 (direct) | 133 | 1.76 | 1.87 | 0.55 |
+| Claude Opus 5.5 | 54 | 1.82 | 1.89 | 0.10 |
+| GPT-6.2 Sol | 2,903 | 0.96 | 0.96 | 0.58 |
+| GPT-6.1 Sol | 1,142 | 0.99 | 1.03 | 0.00 |
+| GPT-6 Astra | 646 | 1.01 | 1.05 | 0.00 |
+
+Without the thinking term a batch seemed to free 2.74 tokens per estimated token on Claude Fable 5.2, far more
+than the same content had cost on arrival; with it, release equals arrival, and the fit at batches improves
+from an error of 21,000 tokens to 11,000 (GPT-6.2 Sol: 4,600 to 1,900). On Claude Fable 5.2 and GPT-6.2 Sol a
+batch therefore takes most of the reasoning produced since the previous batch out of what the provider counts:
+on Claude 0.76 of the 24,000 tokens alive at an average batch, which is 43% of that batch's effect. Both providers document that preserved
+reasoning is bound to the history before it and dropped when that history is edited
+([Anthropic](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks),
+[OpenAI](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged)); GPT-6.1 Sol and GPT-6 Astra
+predate that and show none of it. The replay models it: thinking counts from its response until the next batch
+of that branch, when the model's share of it leaves; all of it leaves at a compaction.
+
+This is itself a result for the question: every batch is an event at which the model loses its own recent
+reasoning, so the number of batches is a cost and not only a count.
+
+## Checks before the grid
+
+1. Scripted sessions (`selftest`): an emulation of Pi with the extension, through Pi's session manager over the
+   whole branch, plays a scripted stream under a policy against a provider of the form in 4. The replay, given
+   only the session produced under one policy, must give for every other policy what the emulation gives: the
+   usage of every request, every batch with its release and re-read, every compaction. 22 policy runs over
+   three sessions. 46 defects planted in the replay: 44 fail a case. The two that do not: usage counted as
+   unknown right after a compaction (the estimate is then far below the trigger either way), and the number of
+   tokens a compaction keeps (a setting both sides share; check 2 tests it on the real sessions).
+2. The real stream, teacher-forced (`verify`): at every completed turn the shipped planner with the inferred
+   window must produce the session's batch or none; at every compaction Pi's estimate must equal the recorded
+   `tokensBefore` and Pi's preparation must cut where the session's compaction cut.
+3. The shipped cell, free-running, against the sessions: batches, entries, release and compactions. Reported as
+   it comes out; nothing is tuned to it.
+
+## Measures per cell
+
+Sums over the 71 sessions, and separately by context window, because with a 272,000 window the archive never
+fires (its trigger lies above the compaction level).
+
+- Batches; entries and released estimated tokens per batch (mean, median); batches that filled the cap.
+- Compactions: made where the session made one, not needed there (deferred), made at another request, forced
+  by overflow, given; the total, and the difference from the shipped cell.
+- Re-read: estimated tokens from the first entry a batch changed to the end of the context, over all batches
+  (what a prefix cache cannot serve at the next request), plus the context summarized and the context left
+  after each compaction.
+- Thinking a batch took out of the count, in provider tokens, and the live thinking an average request carries.
+- Context per request (provider tokens, mean); requests above 95% of the window; how often the floor of point 4
+  of the method applied.
+
+## Decision rule
+
+The assistant's convention, fixed here; the owner may strike it. A cell is a candidate for a behaviour pilot
+when, against the replayed shipped cell, over the sessions with a window of 500,000 or more:
+
+1. it makes at least 10% fewer compactions (all kinds), and
+2. its re-read volume is no larger, and
+3. it has no more batches, and
+4. it has no more overflow compactions and no more requests above 95% of the window.
+
+Why: a compaction is the loss the archive exists to put off, so a cell has to put off a visible share of them;
+a batch costs an uncached read of nearly the whole context and, on current models, the reasoning since the
+previous batch, so a cell may not buy its compactions with more of either. Among candidates the one with the
+fewest compactions is recommended, then the one with the fewest batches. If no cell qualifies, no pilot is
+recommended on these numbers, and the nearest miss is named with what it fails.
+
+Sensitivity, for the shipped cell and the cells that pass or come nearest: the density of results below 4,096
+characters at 0.75 and 1.25 of the calibrated value, and no thinking leaving at a batch. A recommendation that
+does not survive all three is reported as depending on the model.
+
+## Limits
+
+- A replay is a counterfactual. What the sessions' models would have done with other contexts is not known;
+  the turns after a divergence are the session's.
+- The provider's count is modelled, linear in what the two branches hold differently. The length of a summary
+  in a compaction the session never made is borrowed.
+- Windows and levels are inferred. Before a session's first batch the extension is taken to be off.
+- Estimated tokens are characters / 4 as Pi counts them; provider tokens only where stated.
+- One owner, one host, six weeks.
+- Stock and flow, not behaviour: nothing here says how a model works with more pointers. That is what the
+  pilot would have to show.
