@@ -1,6 +1,6 @@
 package manure
 
-import cats.effect.{Deferred,FiberIO,IO,Ref,Resource,Unique}
+import cats.effect.{Deferred,IO,Ref,Resource,Unique}
 import cats.syntax.all.*
 import fs2.Stream
 
@@ -35,8 +35,8 @@ import fs2.Stream
   * an effect a case completes where the order of the two sides is the subject.
   */
 private[manure] final class HeldContent(patience: IO[Unit]):
-  /** The owners that have not ended; none once the service ended. */
-  private val owners = Ref.unsafe[IO,Option[Map[Unique.Token,FiberIO[Unit]]]](Some(Map.empty))
+  /** The owners that have not ended, each as what ends it from outside; none once the service ended. */
+  private val owners = Ref.unsafe[IO,Option[Map[Unique.Token,IO[Unit]]]](Some(Map.empty))
   /** Completed when the end of the service has closed everything. */
   private val closed = Deferred.unsafe[IO,Unit]
   /** Opens `content` and answers what `answer` makes of it: the opened value, and the body over a stream that reads
@@ -67,20 +67,25 @@ private[manure] final class HeldContent(patience: IO[Unit]):
             claim.get.flatMap(begun => if begun then ended.get else IO.unit)
       }
       // Whatever ends the owner, the request that waits for the open is answered, and the owner is forgotten.
-      owner <- admitted.get.flatMap(if _ then holding else IO.unit)
-        .guarantee(opened.complete(Left(DomainError("unavailable"))).void *> owners.update(_.map(_ - token))).start
+      forgotten = opened.complete(Left(DomainError("unavailable"))).void *> owners.update(_.map(_ - token))
+      owner <- admitted.get.flatMap(if _ then holding else IO.unit).guarantee(forgotten).start
+      // What ends this open from outside: the request's own end, an answer that fails, the end of the service. An
+      // owner that is ended before its first step runs nothing of itself, its guarantee neither; so whoever ends
+      // it does what the guarantee does, once more or in its place: the request is answered and the owner is
+      // forgotten whether the owner had begun or not. It opens nothing then, and what it had opened it closes.
+      stop = owner.cancel *> forgotten
       _ <- owners.modify {
-        case Some(all) => (Some(all.updated(token,owner)),true)
+        case Some(all) => (Some(all.updated(token,stop)),true)
         case None => (None,false)
       }.flatMap(admitted.complete)
-      result <- poll(opened.get).onCancel(owner.cancel)
+      result <- poll(opened.get).onCancel(stop)
       made <- result match
         case Left(refused) => IO.raiseError(refused)
         case Right(value) =>
           val body = (read: Stream[IO,Byte]) =>
             Stream.bracket(claim.complete(true))(mine => if mine then ended.complete(()) *> owner.join.flatMap(_.embed(IO.unit)) else IO.unit)
               .flatMap(mine => if mine then read else Stream.raiseError[IO](DomainError("unavailable")))
-          IO(answer(new HeldContent.Opened(value,body))).handleErrorWith(failed => owner.cancel *> IO.raiseError(failed))
+          IO(answer(new HeldContent.Opened(value,body))).handleErrorWith(failed => stop *> IO.raiseError(failed))
     yield made
   }
   /** How many owners have not ended: the contents that are held now, and the opens in progress. Nothing after the
@@ -93,7 +98,7 @@ private[manure] final class HeldContent(patience: IO[Unit]):
     * it is open. */
   def end: IO[Unit] = IO.uncancelable { poll =>
     owners.getAndSet(None).flatMap {
-      case Some(all) => all.values.toVector.traverse_(_.cancel) *> closed.complete(()).void
+      case Some(all) => all.values.toVector.sequence_ *> closed.complete(()).void
       case None => poll(closed.get)
     }
   }
