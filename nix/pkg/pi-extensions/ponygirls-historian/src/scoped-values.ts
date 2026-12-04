@@ -3,22 +3,15 @@ import type {
   ScopedSettingsScope,
   ScopedSettingsSnapshot,
 } from '@ponygirls/pi-settings';
-import {
-  resolveScopedSetting,
-  sessionEnabled,
-  sessionSetting,
-} from '@ponygirls/pi-settings';
+import { resolveScopedSetting } from '@ponygirls/pi-settings';
 import {
   DEFAULT_FOCUS,
-  ENABLED_TYPE,
-  FOCUS_TYPE,
-  MODEL_TYPE,
   parseModel,
   type PreferenceField,
   type PreferenceOverrides,
   type UnmergedPreferenceSnapshot,
 } from './preferences.ts';
-import { object, text } from './model.ts';
+import { text } from './model.ts';
 import {
   projectOverrides,
   validateProjectChanges,
@@ -26,6 +19,7 @@ import {
   type ProjectChange,
   type ScopedConfiguration,
 } from './project-config.ts';
+import type { SessionSettings } from './session-settings.ts';
 import type { WorkerModel } from './worker.ts';
 
 export interface HistorianValues {
@@ -73,39 +67,12 @@ export function checkedHistorianChanges(
 }
 
 export function sessionHistorianOverrides(
-  ctx: ConfigurationContext,
+  session: SessionSettings,
 ): PreferenceOverrides {
-  const entries = ctx.sessionManager.getEntries();
-  const sessionId = ctx.sessionManager.getSessionId();
   const result: PreferenceOverrides = {};
-
-  const enabled = sessionEnabled(entries, sessionId, ENABLED_TYPE);
-  if (enabled !== null) result.enabled = enabled;
-
-  const model = sessionSetting(
-    entries,
-    sessionId,
-    MODEL_TYPE,
-    raw => {
-      const value = object(raw);
-      return value.model === null ? null : parseModel(value.model);
-    },
-  );
-  if (model !== null) result.model = model;
-
-  const focus = sessionSetting(
-    entries,
-    sessionId,
-    FOCUS_TYPE,
-    raw => {
-      const value = object(raw);
-      return value.focus === null
-        ? null
-        : text(value.focus, 'focus', 4000);
-    },
-  );
-  if (focus !== null) result.focus = focus;
-
+  if (session.enabled !== null) result.enabled = session.enabled;
+  if (session.model !== null) result.model = session.model;
+  if (session.focus !== null) result.focus = session.focus;
   return result;
 }
 
@@ -178,6 +145,7 @@ export function historianSettingsSnapshot(
   global: Readonly<PreferenceOverrides>,
   globalTarget: string,
   configuredJournalRoot: string,
+  session: SessionSettings,
 ): HistorianSettingsSnapshot {
   const managed: PreferenceOverrides = {};
   if (files.managed?.model != null) {
@@ -195,7 +163,7 @@ export function historianSettingsSnapshot(
     project: configuration.projectSnapshot.trusted
       ? projectOverrides(configuration.projectSnapshot.document)
       : {},
-    session: sessionHistorianOverrides(ctx),
+    session: sessionHistorianOverrides(session),
     projectTrusted: configuration.projectSnapshot.trusted,
     targets: {
       global: globalTarget,

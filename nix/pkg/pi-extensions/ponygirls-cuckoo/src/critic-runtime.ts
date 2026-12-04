@@ -53,7 +53,6 @@ import {
 import {
   INQUIRY_TYPE,
   RESUME_TYPE,
-  stateOnBranch,
 } from './state.ts';
 import type { TextDigest } from './memory-types.ts';
 
@@ -885,7 +884,7 @@ export class CuckooCritic {
     ctx: ExtensionContext,
   ): SessionBoundaryDraft[] {
     const key = this.features.ownerKey(ctx);
-    const state = stateOnBranch(ctx.sessionManager.getBranch());
+    const state = this.features.branch.stateOnBranch(ctx.sessionManager);
     const draftsContainInquiry = inquiryDrafts(event);
     const inInquiry = state !== null && state.pending !== null;
     const completed = event.outcome === 'completed' && !(ctx.signal !== undefined && ctx.signal.aborted) &&

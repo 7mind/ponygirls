@@ -17,11 +17,14 @@ import type { SearchConfig } from "./types.js";
 
 let cacheEpoch = 0;
 const commandValueCache = new Map<string, { value?: string }>();
+const warnedEnvReferences = new Set<string>();
 
 /** Invalidate cached shell-command credentials so key rotation takes effect. */
 export function clearCredentialCache(): void {
 	cacheEpoch++;
 	commandValueCache.clear();
+	// Reset warning dedup so a reloaded config may warn again.
+	warnedEnvReferences.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -88,9 +91,14 @@ export async function resolveConfigValue(reference: string | undefined, signal?:
 	if (/^[A-Z][A-Z0-9_]*$/.test(reference)) {
 		// Warn: value looks like an env var reference but the env var is unset.
 		// If this was intended as a literal key, rename it or set the env var.
-		console.warn(`[pi-search] Credential reference "${reference}" matches ALL_CAPS env-var pattern ` +
-			`but process.env.${reference} is not set. If this is a literal key, ` +
-			`use a different name to avoid confusion.`);
+		// Warn once per reference per process: resolution runs on every search
+		// call and repeating the warning floods captured output.
+		if (!warnedEnvReferences.has(reference)) {
+			warnedEnvReferences.add(reference);
+			console.warn(`[pi-search] Credential reference "${reference}" matches ALL_CAPS env-var pattern ` +
+				`but process.env.${reference} is not set. If this is a literal key, ` +
+				`use a different name to avoid confusion.`);
+		}
 		return undefined;
 	}
 

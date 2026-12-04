@@ -31,6 +31,16 @@ Completion, clear, and typing edit the draft; only **Search** applies it. The
 submitted expression is the exact visible applied text, without hidden scopes.
 Sorting and live refresh reuse the applied expression, not an unsent draft.
 
+A suggestion is preselected, and inserted by Enter, only when it continues the
+term being typed: a field or operator of which a beginning is typed, or a value
+after its field's colon. For plain text (the record keys that contain it are
+offered), after a space, for a term that is complete as typed (compared without
+case), and with the caret inside a term (an insertion replaces the whole term),
+none is preselected: Enter applies the draft as typed and closes the
+suggestions. The arrow keys and the pointer choose among them all the same.
+While the suggestions for a changed draft are fetched, the earlier ones stay in
+place and cannot be inserted.
+
 Old links with `project`, `tag`, or `archive` parameters migrate once into a
 visible, canonical `q` expression. Each constraint applies to the entire
 Boolean body, including disjunctions. If the local structural gate cannot safely

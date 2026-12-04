@@ -30,9 +30,4 @@ in runCommand "manure-posix-static-musl-acceptance" {
     cat "$out/native.log"; exit 1;
   }
   cat "$out/native.log"
-  sha256sum "$out/manure-posix-probe" "$MANURE_POSIX_LIBRARY" \
-    "$MANURE_POSIX_STATIC/libmanure_posix.a" > "$out/artifacts.sha256"
-  printf '%s\n' '${source}' > "$out/acceptance-source"
-  printf '%s\n' '${environment.tools.graal}' > "$out/toolchain"
-  printf '%s\n' 'Primitive POSIX/JNI acceptance only; no complete server, PostgreSQL migration, publish/recovery or deployment claim.' > "$out/scope"
 ''
