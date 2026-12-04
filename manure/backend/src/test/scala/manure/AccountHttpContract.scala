@@ -315,7 +315,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
     yield ()
   }}
 
-  test("an account 503 raised outside the dispatcher carries no Retry-After, except on the sign-in route") { run { f =>
+  test("an account 503 raised outside the dispatcher carries Retry-After, on the sign-in route and on every other") { run { f =>
     val h = app(f)
     val file = ownerFile(f)
     for
@@ -328,7 +328,7 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       _ <- IO.blocking(Files.writeString(file,original))
       restored <- h.app.run(withCookie(request(Method.GET,Root),cookie))
       _ <- IO {
-        answers.zip(Vector(None,None,Some("5"))).foreach { case ((status,body,response),retry) =>
+        answers.zip(Vector(Some("5"),Some("5"),Some("5"))).foreach { case ((status,body,response),retry) =>
           assert(status == 503 && body == failure("unavailable"),s"unavailable: status $status")
           assert(headerValues(response,"Retry-After") == retry.toList,"Retry-After differs")
         }
@@ -814,8 +814,8 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
         _ <- IO {
           val unavailable = (503,failure("unavailable"))
           assertEquals(Vector(first,deciding).map(a => (a._1,a._2,a._3,a._4)),Vector.fill(2)((503,failure("unavailable"),retry,Nil)),cause.getMessage)
-          // The other account routes answer the failure without Retry-After, as they did before the slice.
-          assertEquals(Vector(account,out).map(a => (a._1,a._2,a._3,a._4)),Vector.fill(2)((unavailable._1,unavailable._2,Nil,Nil)),cause.getMessage)
+          // The other account routes answer the failure with the plane's Retry-After too (owner decision Q354).
+          assertEquals(Vector(account,out).map(a => (a._1,a._2,a._3,a._4)),Vector.fill(2)((unavailable._1,unavailable._2,retry,Nil)),cause.getMessage)
           assertEquals(still._1,200,cause.getMessage)
         }
       yield () }
@@ -826,6 +826,137 @@ abstract class AccountHttpContract(leg: StoreLeg) extends FunSuite with ponygirl
       _ <- IO { assertEquals(again.status.code,200); assertEquals(setCookies(again).size,1) }
     yield ()
   }}}
+
+  // ---- A failure of the store says when to come back, at every route of the plane (slice M-R1, owner decision Q354). ----
+
+  /** Every endpoint of the account plane but the sign-in, each as a request with the session `cookie` of `user`: the
+    * four of the declared accounts, and the indexing and the imperative ones as the account library lists them, so
+    * that an endpoint the library gains is asked too. Whatever its body and its path say, such a request begins a
+    * unit of work: the session's, the credential's, or the account read's one. */
+  private def everyEndpoint(cookie: String,user: String): Vector[(String,Request[IO])] =
+    val imperativeOnes = ponygirls.auth.AccountEndpoint.values.toVector.map(endpoint => (endpoint.method,endpoint.segments.map {
+      case ponygirls.auth.AccountEndpoint.Username => "someone"
+      case ponygirls.auth.AccountEndpoint.Enrollment => "enrollment-00000000-0000-4000-8000-000000000000"
+      case segment => segment
+    }.mkString("/","/","")))
+    val indexingOnes = ponygirls.auth.IndexingAccountEndpoint.values.toVector.map(endpoint => (endpoint.method,endpoint.path))
+    val declaredOnes = Vector(("GET",""),("POST","/logout"),("POST","/tokens"),("POST","/tokens/some-token/revoke"))
+    (declaredOnes ++ indexingOnes ++ imperativeOnes).map { (method,path) =>
+      val asked = if method == "GET" then withCookie(request(Method.GET,Root + path),cookie)
+        else actor(withCookie(json(request(Method.POST,Root + path,None,Some(Origin)),"{}"),cookie),user)
+      (s"$method $Root$path",asked)
+    }
+  /** The adapter over a store that fails the units a case names, with the store's failures as `later` knows them. */
+  private def failing(f: BackendFixture,later: LaterParts,adjust: Config => Config): IO[(StoreFaults,Http)] = Gate.single.map { exclusion =>
+    val faults = new StoreFaults
+    val metadata = faults.metadata(f.metadata)
+    val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
+    val auth = new Auth(config.users,config.accounts)
+    val artifacts = new Artifacts(metadata,f.payloads,config.limits,f.clock,f.auth,f.lease,exclusion,f.faults,later)
+    val accounts = new Accounts(metadata,auth,later)
+    (faults,new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,
+      new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None),accounts,
+      new AccountPlane(metadata,auth,accounts,gate,ponygirls.auth.UnitsOpen.hasher(FastPasswordHasher),f.clock,config.loginRatePerMinutePerIp)))
+  }
+  /** The plane's one `Retry-After`: the account protocol's. */
+  private val ComeBack = List(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)
+  /** What `r` is answered when the unit of work `skip` units on fails with `cause`: the status, the body, the
+    * `Retry-After` and the cookies; and how many units of the store the request began. */
+  private def refusedAt(faults: StoreFaults,h: Http,skip: Int,cause: Throwable,point: FaultPoint,r: Request[IO]): IO[((Int,String,List[String],List[String]),Int)] = for
+    _ <- faults.units *> faults.fail("metadata",cause,point,skip)
+    (status,body,response) <- answer(h,r)
+    begun <- faults.units.map(_.count(_.startsWith("metadata.")))
+    _ <- faults.disarm
+  yield ((status,body,headerValues(response,"Retry-After"),setCookies(response)),begun)
+
+  test("a unit that the store fails is answered 503 unavailable with the plane's Retry-After at every endpoint of the account plane, whatever the class: at the first unit of work of each, and at the operation's unit; nothing of a refused unit is stored, and a unit that kept its work behind a lost answer is answered the same") { run { f =>
+    failing(f,LaterParts.classified,imperative(f)).flatMap { (faults,h) =>
+      val unavailable = (503,failure("unavailable"),ComeBack,List.empty[String])
+      val admin = "loginonly"
+      def issue(cookie: String,name: String): Request[IO] =
+        actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),s"""{"name":"$name","scopes":["api"]}"""),cookie),admin)
+      /** The account read of the session: its status, and each token's name and whether it is revoked. */
+      def tokens(cookie: String): IO[(Int,Vector[(String,Boolean)])] = answer(h,withCookie(request(Method.GET,Root),cookie)).map { (status,body,_) =>
+        (status,CurrentWire.parse(body).hcursor.downField("tokens").values.toVector.flatten.flatMap(token =>
+          (token.hcursor.get[String]("name").toOption,token.hcursor.get[Boolean]("revoked").toOption).tupled))
+      }
+      for
+        cookie <- signedIn(h,admin)
+        endpoints = everyEndpoint(cookie,admin)
+        // The first unit of work of each endpoint's request: nothing of the request has been judged yet.
+        _ <- StoreFaults.classes.traverse_ { cause => endpoints.traverse_ { (name,asked) =>
+          refusedAt(faults,h,0,cause,FaultPoint.Refused,asked).map(seen => assertEquals(seen,(unavailable,1),s"$name, its first unit, ${cause.getMessage}"))
+        }}
+        // The operation's unit, the second of a request that reaches its operation.
+        kept <- answer(h,issue(cookie,"kept")).map((_,body,_) => CurrentWire.parse(body).hcursor.downField("token").get[String]("id").toOption.get)
+        before <- tokens(cookie)
+        operations = Vector(
+          "sign-out" -> actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),cookie),admin),
+          "token issue" -> issue(cookie,"refused"),
+          "token revocation" -> actor(withCookie(json(request(Method.POST,s"$Root/tokens/$kept/revoke",None,Some(Origin)),"{}"),cookie),admin),
+          "indexing read" -> withCookie(request(Method.GET,Root + "/indexing"),cookie),
+          "indexing choice" -> actor(withCookie(json(request(Method.POST,Root + "/indexing",None,Some(Origin)),"""{"choice":"disabled"}"""),cookie),admin),
+          "indexing users" -> withCookie(request(Method.GET,Root + "/admin/indexing"),cookie),
+          "profile" -> withCookie(request(Method.GET,Root + "/profile"),cookie),
+          "users" -> withCookie(request(Method.GET,Root + "/admin/users"),cookie),
+          "enrollments" -> withCookie(request(Method.GET,Root + "/admin/enrollments"),cookie))
+        _ <- StoreFaults.classes.traverse_ { cause => operations.traverse_ { (name,asked) =>
+          refusedAt(faults,h,1,cause,FaultPoint.Refused,asked).map(seen => assertEquals(seen,(unavailable,2),s"$name, the operation's unit, ${cause.getMessage}"))
+        }}
+        // Nothing of a refused unit is stored: the session is live, the token is as it was, and no token was issued.
+        after <- tokens(cookie)
+        _ <- IO(assertEquals((before,after),((200,Vector(("kept",false))),(200,Vector(("kept",false))))))
+        // A unit that kept its work, the store's answer lost: the client is told the same, and the token is there.
+        lost <- refusedAt(faults,h,1,StoreFaults.unknown,FaultPoint.AfterCommit,issue(cookie,"behind a lost answer"))
+        issued <- tokens(cookie)
+        _ <- IO { assertEquals(lost,(unavailable,2)); assertEquals(issued._1,200); assertEquals(issued._2.toSet,Set(("kept",false),("behind a lost answer",false))) }
+      yield ()
+    }
+  }}
+  test("every 503 of the account plane carries the plane's Retry-After, whatever raised it, on routes that are no sign-in: a refusal of the store's admission, a failure of the type PostgreSQL's wiring names for its store, a refusal config or unavailable of the account rules, and a defect, each outside the dispatcher and inside it; and the request's time") { run { f =>
+    failing(f,LaterParts.classified,imperative(f)).flatMap { (faults,h) =>
+      val unavailable = (503,failure("unavailable"),ComeBack,List.empty[String])
+      val admin = "loginonly"
+      // What a unit of work can be ended with that is no class of a store's failure, each raised where the unit begins.
+      val causes: Vector[(String,Throwable)] = Vector(
+        "the admission is full" -> ponygirls.runtime.RuntimeFailure("admission-full"),
+        "the admission's wait ran out" -> ponygirls.runtime.RuntimeFailure("admission-timeout"),
+        "the admission is closed" -> ponygirls.runtime.RuntimeFailure("runtime-closed"),
+        "a failure of the JDBC runtime" -> new ponygirls.runtime.JdbcFailure("database-unavailable",Some("08006")),
+        "a refusal config of Manure's rules" -> DomainError("config"),
+        "a refusal config of the account library's" -> ponygirls.auth.AccountFailure("config"),
+        "a refusal unavailable of Manure's rules" -> DomainError("unavailable"),
+        "a refusal unavailable of the account library's" -> ponygirls.auth.AccountFailure("unavailable"),
+        "a defect" -> new IllegalStateException("a defect"))
+      for
+        cookie <- signedIn(h,admin)
+        read = withCookie(request(Method.GET,Root),cookie)
+        out = actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),cookie),admin)
+        indexing = withCookie(request(Method.GET,Root + "/indexing"),cookie)
+        profile = withCookie(request(Method.GET,Root + "/profile"),cookie)
+        // The first unit of each request is the credential's or the session's, outside the dispatcher; the second of
+        // the indexing read and of the profile is the dispatcher's own, whose refusals it answers itself.
+        places = Vector(("the account read",read,0),("a sign-out, the credential's unit",out,0),("a sign-out, its own unit",out,1),
+          ("the indexing read, the session's unit",indexing,0),("the indexing read, the dispatcher's unit",indexing,1),
+          ("the profile, the session's unit",profile,0),("the profile, the dispatcher's unit",profile,1))
+        _ <- causes.traverse_ { (cause,error) => places.traverse_ { (place,asked,skip) =>
+          refusedAt(faults,h,skip,error,FaultPoint.Refused,asked).map(seen => assertEquals(seen,(unavailable,skip+1),s"$place: $cause"))
+        }}
+        still <- answer(h,read)
+        _ <- IO(assertEquals(still._1,200))
+        // The request's time: a unit that never begins, so that the request can end by its time alone.
+        never = new Metadata:
+          def transaction[A](body: MetadataTxn => A): IO[A] = IO.never
+          def read[A](body: MetadataReads => A): IO[A] = IO.never
+        exclusion <- Semaphore[IO](1L)
+        slow = http(f,never,new Artifacts(never,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => imperative(f)(c).copy(requestTimeout=200.millis))
+        _ <- Vector("the account read" -> read,"a sign-out" -> out,"the indexing read" -> indexing,"the profile" -> profile).traverse_ { (place,asked) =>
+          answer(slow,asked).map((status,body,response) =>
+            assertEquals((status,body,headerValues(response,"Retry-After"),setCookies(response)),unavailable,s"$place: the request's time"))
+        }
+      yield ()
+    }
+  }}
 
 final class AccountHttpMemorySuite extends AccountHttpContract(MemoryLeg)
 

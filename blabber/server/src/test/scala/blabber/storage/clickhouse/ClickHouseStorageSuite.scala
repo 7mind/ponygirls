@@ -11,6 +11,7 @@ import cats.syntax.all.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.CountDownLatch
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, Engines, Fault, FaultProxy, Held, KeyRange, TestDatabase, UnitLimits, Wire, WireAnswer, WireRequest}
+import ponygirls.runtime.{AdmissionConfig, RuntimeFailure}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -170,23 +171,26 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
-  test("a pull of one process and a detach of its session by another on the same state: the detach commits, the pull fails conflict-with-writer and records nothing; made again it answers empty, and no acknowledgement of a participant that left exists") {
+  test("a pull of one process and a detach of its session by another on the same state: the detach commits, the pull is decided again in its step after it, its caller judged a second time, and answers empty and records nothing; made again it answers empty, and no acknowledgement of a participant that left exists") {
     run(two.use { (_, first, second) =>
       for {
         alice <- first.chat.transaction(session(_, "alice", "pi:a1"))
         bob <- first.chat.transaction(session(_, "bob", "pi:b1"))
         _ <- first.chat.transaction(append(_, bob, "not acknowledged by a pull that lost", "r1"))
         gate = new Gate
+        judged = new java.util.concurrent.atomic.AtomicInteger(0)
         asked = SessionPull(MainRoom, "alice", "pi:a1", 1, 10, Start.plusSeconds(5), Some(Activity.Busy))
         // The judgement is asked after the pull read its participant: the pull holds its state there.
-        pulling <- first.chat.pull(asked, _ => gate.pass()).attempt.start
+        pulling <- first.chat.pull(asked, _ => { judged.incrementAndGet(); gate.pass() }).attempt.start
         _ <- awaited(gate.opened)
         _ <- second.chat.transaction(_.leave(alice.id, Start.plusSeconds(3)))
         _ <- IO(gate.go.countDown())
         refused <- pulling.joinWithNever
         recorded <- second.chat.read(_.participants(MainRoom).find(_.id == alice.id).map(p => (p.active, p.ackedSeq, p.lastSeenAt, p.activity)))
         again <- first.chat.pull(asked, _ => ())
-        _ = assertEquals((classOf(refused), recorded, again), (Some(StorageFailureClass.ConflictWithWriter), Some((false, 0, Some(Start), Activity.Unknown)), Option.empty[Pending]))
+        // The answer was read in the state before the detach; the step, a unit that began after it, found the
+        // participant written, decided the pull again and judged its caller again: empty, and nothing of it exists.
+        _ = assertEquals((refused, judged.get, recorded, again), (Right(Option.empty[Pending]), 2, Some((false, 0, Some(Start), Activity.Unknown)), Option.empty[Pending]))
       } yield ()
     })
   }
@@ -241,6 +245,87 @@ final class ClickHouseStorageSuite extends ChatSuite {
     engine <- ClickHouseAdapter.engine(database, config.copy(endpoint = config.endpoint.copy(uri = proxy.uri)))
     built <- Resource.eval(migrated(engine))
   } yield (database, built, proxy)
+
+  // Real time: how long a unit waits for a place of the background's admission, given short through the storage's
+  // admissions; the production value is held by the next case.
+  test("the background is the same store behind an admission of its units that only read: with each of its places held by an open unit, one more read through it waits, while a read and a pull through chat are answered and a part of retention through the background commits; a read beyond those that may wait is refused admission-full at once; the one that waits fails admission-timeout when it has waited as long as the admission says, and not before; and when a place is free a read through the background is answered") {
+    val wait = 600.millis
+    val admissions = ClickHouseAdapter.Admissions.copy(background = AdmissionConfig(2, 1, wait))
+    run(ClickHouseAdapter.database.flatMap(ClickHouseAdapter.engine(_)).evalMap { engine =>
+      val built = ClickHouseAdapter.storage(engine, NoAccounts, admissions = admissions)
+      built.migrate.as(built)
+    }.use { storage =>
+      val gates = Vector.fill(2)(new Gate)
+      for {
+        alice <- storage.chat.transaction(session(_, "alice", "pi:a1"))
+        _ <- storage.chat.transaction(append(_, alice, "stored before", "r1"))
+        holding <- gates.traverse(gate => storage.background.read(_ => gate.pass()).start)
+        _ <- gates.traverse_(gate => awaited(gate.opened))
+        began <- IO.monotonic
+        waiting <- storage.background.read(_.roomIds).attempt.flatMap(outcome => IO.monotonic.map(outcome -> _)).start
+        _ <- eventually("a third unit of the background waits for a place")(storage.backgroundReads.map(_ == 3))
+        refused <- storage.background.read(_.roomIds).attempt
+        // Beside the background's held places: the requests' store reads and pulls, and the background's own unit that may write commits.
+        read <- storage.chat.read(_.roomIds)
+        pulled <- storage.chat.pull(SessionPull(MainRoom, "alice", "pi:a1", 1, 10, Start.plusSeconds(5), None), _ => ())
+        part <- storage.background.transaction(_.expire(MainRoom, Start.plusSeconds(10)))
+        timed <- waiting.joinWithNever
+        _ = assertEquals((refused.left.toOption, read, pulled.map(_.head), (part.messages, part.more), timed._1.left.toOption, timed._2 - began >= wait),
+          (Option[Throwable](RuntimeFailure("admission-full")), Vector(MainRoom), Some(1), (1, false), Option[Throwable](RuntimeFailure("admission-timeout")), true))
+        _ <- IO(gates.foreach(_.go.countDown())) *> holding.traverse_(_.joinWithNever)
+        free <- (storage.background.read(_.roomIds), storage.backgroundReads).tupled
+        _ = assertEquals(free, (Vector(MainRoom), 0))
+      } yield ()
+    })
+  }
+
+  test("a read through the background that waits for a place and is cancelled leaves the line at once, while each of the places is still held by an open unit: whoever cancelled it has returned and the background counts it no longer; a read that comes where it stood is admitted to the line, where a read beyond the line was refused admission-full before, and it is answered when one of the two units has ended, the other still open") {
+    // The wait's time is the longest an admission takes: nothing in this case is the end of a wait's time.
+    val admissions = ClickHouseAdapter.Admissions.copy(background = AdmissionConfig(2, 1, 10.minutes))
+    run(ClickHouseAdapter.database.flatMap(ClickHouseAdapter.engine(_)).evalMap { engine =>
+      val built = ClickHouseAdapter.storage(engine, NoAccounts, admissions = admissions)
+      built.migrate.as(built)
+    }.use { storage =>
+      val gates = Vector.fill(2)(new Gate)
+      for {
+        _ <- storage.chat.transaction(session(_, "alice", "pi:a1"))
+        holding <- gates.traverse(gate => storage.background.read(_ => gate.pass()).start)
+        _ <- gates.traverse_(gate => awaited(gate.opened))
+        waiting <- storage.background.read(_.roomIds).start
+        _ <- eventually("a third unit of the background waits for a place")(storage.backgroundReads.map(_ == 3))
+        beyond <- storage.background.read(_.roomIds).attempt
+        canceller <- waiting.cancel.start
+        // Asked for no longer than half the time for which the fixture lets a unit stay open: both still are then.
+        returned <- canceller.join.as(true).timeoutTo(10.seconds, IO.pure(false))
+        counted <- storage.backgroundReads
+        open <- holding.traverse(unit => unit.join.as(false).timeoutTo(1.milli, IO.pure(true)))
+        _ = assertEquals((returned, counted, open), (true, 2, Vector(true, true)), "whoever cancelled the waiting read has returned, the background counts the two open units alone, and both are open")
+        replacement <- storage.background.read(_.roomIds).attempt.start
+        _ <- eventually("the read that came where it stood waits for a place")(storage.backgroundReads.map(_ == 3))
+        // One of the two units ends; the other is still open.
+        _ <- IO(gates(0).go.countDown()) *> holding(0).joinWithNever
+        answered <- replacement.joinWithNever
+        other <- storage.backgroundReads
+        _ <- IO(gates(1).go.countDown()) *> holding(1).joinWithNever
+        free <- storage.backgroundReads
+        _ = assertEquals((beyond.left.toOption, answered, other, free), (Option[Throwable](RuntimeFailure("admission-full")), Right(Vector(MainRoom)), 1, 0))
+      } yield ()
+    })
+  }
+
+  test("a serving process's admissions follow the connections its listener takes: as many units that only read, units that may write (and 16 more for what no connection waits for) and pulls may wait as there are connections, 32 units read at once and 8 of them are the background's, each waits 30 s at the most, and the engine's configuration has the first two; the largest listener's stay within what an admission holds") {
+    run(ClickHouseAdapter.database.use { database => IO {
+      val production = EngineConfig.production(ClickHouseAdapter.config(database).endpoint)
+      val admissions = StoreAdmissions.production(1000)
+      assertEquals(admissions, StoreAdmissions(AdmissionConfig(32, 1000, 30.seconds), AdmissionConfig(1, 1016, 30.seconds), pulls = 1000, background = AdmissionConfig(8, 1000, 30.seconds)))
+      val over = admissions.over(production)
+      assertEquals((over.readers, over.writers, over.copy(readers = production.readers, writers = production.writers)), (admissions.readers, admissions.writers, production))
+      over.validate()
+      val largest = StoreAdmissions.production(65536)
+      assertEquals((largest.readers.maxQueued, largest.writers.maxQueued, largest.pulls, largest.background.maxQueued), (65536, 65536, 65536, 65536))
+      largest.over(production).validate()
+    } })
+  }
 
   // Real time: the unit's duration, given short through the engine's configuration (and the table's bound with it).
   test("a post whose commit landed while its answer was lost, the server down beyond the unit's deadline: the service is told outcome-unknown, not that nothing was stored; sent again under its request id it is answered with the stored message, and one message exists") {
@@ -402,7 +487,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
-  test("an operation is one unit of the engine, and the adapter asks for the chat rows in a handful of statements: an attach, a post and a pull each send one opening read, read the room with its participants or the participant with its room in one statement, and commit one block") {
+  test("an operation is one unit of the engine, a pull two (the unit that reads its answer, and its step), and the adapter asks for the chat rows in a handful of statements: an attach, a post and each unit of a pull send one opening read, read the room with its participants or the participant with its room in one statement, and an attach, a post and a pull's step commit one block") {
     run(ClickHouseAdapter.database.flatMap(database => ClickHouseAdapter.recorded(database)).use { (engine, wire) =>
       def sent[A](operation: IO[A]): IO[List[String]] = IO(wire.requests.size).flatMap(before => operation *> IO(wire.requests.drop(before).map(ClickHouseStorageSuite.named)))
       def chat(statements: List[String]): List[String] = statements.filterNot(_.startsWith("index: "))
@@ -421,8 +506,11 @@ final class ClickHouseStorageSuite extends ChatSuite {
         // owners' preferences; and its own row, the stage floor, where the unit records the stage of the source's chunks.
         _ = assertEquals(chat(post), List("opening read", "several reads", "key of blabber.request", "engine: floor", "engine: stage floor", "block", "read-back"))
         _ = assertEquals(post.count(_.startsWith("index: ")) > 0, true, "the message's source is put through the index in the post's unit")
-        _ = assertEquals(waiting, List("opening read", "several reads", "block", "read-back"), "a pull whose cursor is the head reads no message")
-        _ = assertEquals(pull, List("opening read", "several reads", "range of blabber.message", "block", "read-back"))
+        // A pull is two units. The first only reads its answer: the opening read, the participant with its room in
+        // one statement and, where messages lie above the cursor, their range. The second is its step: the opening
+        // read, the rows it decides its pulls from in one statement, the block and the read-back.
+        _ = assertEquals(waiting, List("opening read", "several reads", "opening read", "several reads", "block", "read-back"), "a pull whose cursor is the head reads no message")
+        _ = assertEquals(pull, List("opening read", "several reads", "range of blabber.message", "opening read", "several reads", "block", "read-back"))
         _ = assertEquals(history, List("opening read", "several reads", "range of blabber.message"))
       } yield ()
     })

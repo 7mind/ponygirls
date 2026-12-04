@@ -41,14 +41,13 @@ object PostgresFailingRoutes extends FailingRoutes {
   }
 }
 
-/** One owned ClickHouse database for the chat rows and the accounts, the store that fails between the routes and the
-  * storage's chat store. */
+/** One owned ClickHouse database for the chat rows and the accounts, the store that fails under the routes' units of
+  * work and under the steps in which the storage writes the acknowledgements of pulls
+  * ([[blabber.support.ClickHouseHeld]]): a failure the case arms for a pull meets the step. */
 object ClickHouseFailingRoutes extends FailingRoutes {
   val label = "clickhouse"
   val store: StoreAdapter = blabber.support.ClickHouseAdapter
-  def routes: Resource[IO, (Routes, FailingChatStore)] = ClickHouseLeg.backend.flatMap { backend =>
-    Routes.over(Fixtures.limits, chat => new FailingChatStore(chat), Fixtures.live, backend, told = true, SearchSetup.lexical, None)
-  }
+  def routes: Resource[IO, (Routes, FailingChatStore)] = ClickHouseHeld.routes.map((routes, held) => (routes, held.inner))
 }
 
 /** What a client is answered, and what is logged, when the chat store itself fails the unit of work of a request or of

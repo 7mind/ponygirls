@@ -25,6 +25,7 @@ chronicle.CodecFixtureTest
 chronicle.CollectorProgressDummyTest
 chronicle.ContextCoverageTest
 chronicle.CoreTest
+chronicle.CredentialsDummyTest
 chronicle.DummyAnnotationAttemptsTest
 chronicle.DummyContextWorkerRecoveryTest
 chronicle.DummyIndexCheckpointsTest
