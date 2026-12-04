@@ -1,18 +1,22 @@
 package manure
 
 import cats.effect.{Deferred,IO,Resource}
+import cats.effect.unsafe.{IORuntime,IORuntimeConfig,Scheduler}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import fs2.Stream
 import java.nio.channels.ClosedChannelException
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean,AtomicInteger}
+import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.*
 
 /** The owner of the content that answers hold open ([[HeldContent]]; slice M-R1, owner decision Q355): the claim
   * between a body's first pull and the backstop, and each way a content is closed. The content of these cases is a
   * probe that counts its opens, its closes and its reads, and refuses a read while it is closed, as an open file of
   * the payload root does. No case is decided by a clock: the backstop is an effect the case completes, and what
-  * another fiber is about to reach is waited for. The bound of a case is for a content that is never closed.
+  * another fiber is about to reach is waited for. Where the subject is the order of two fibers' steps, which no
+  * effect of a case can make, the case runs on a runtime that makes it ([[Stepwise]]). The bound of a case is for a
+  * content that is never closed.
   */
 final class HeldContentSuite extends munit.FunSuite:
   private val Bound = 30.seconds
@@ -36,6 +40,8 @@ final class HeldContentSuite extends munit.FunSuite:
     /** The content behind an open that cannot be ended once it began, and opens at its end: as a unit of work of a
       * store that opens a file cannot. */
     def after(unit: IO[Unit]): Resource[IO,Probe] = Resource.make(unit *> IO(opened()))(_ => IO(closed()))
+    /** The content whose close ends when `unit` has: a close that the case holds for as long as it needs. */
+    def closedAfter(unit: IO[Unit]): Resource[IO,Probe] = Resource.make(IO(opened()))(_ => unit *> IO(closed()))
     /** Its opens, closes, reads and refused reads. */
     def counts: (Int,Int,Int,Int) = (opens.get,closes.get,reads.get,refused.get)
     /** A stream of `blocks` reads of it. */
@@ -43,6 +49,41 @@ final class HeldContentSuite extends munit.FunSuite:
   /** An owner whose backstop runs out when the case says so, with what says so. */
   private def patient: IO[(Deferred[IO,Unit],HeldContent)] = Deferred[IO,Unit].map(ranOut => (ranOut,new HeldContent(ranOut.get)))
   private def unavailable(result: Either[Throwable,Unit]): Boolean = result.left.toOption.exists { case e: DomainError => e.code == "unavailable"; case _ => false }
+  /** A runtime of a case's own, on which the order of the fibers' steps is known. Every fiber gives way after each
+    * step it takes (the runtime checks for a cancellation at every step and lets a fiber take one step at a time);
+    * one thread takes all the steps, the one that calls [[run]]; and of the fibers that can take a step, the one
+    * this runtime saw first takes it. So a fiber takes no step while a fiber that was begun before it can take one:
+    * the fiber of the case, which is the first, is never kept waiting by a fiber it began, and a fiber it began
+    * stands still, between two of its steps, for as long as the case goes on. Nothing sleeps here; a case in which no
+    * fiber can take a step, or which takes more than [[Stepwise.Most]] steps, has failed. */
+  private final class Stepwise:
+    private val seen = new java.util.IdentityHashMap[Runnable,Integer]
+    private val ready = new java.util.ArrayList[Runnable]
+    private val steps = new ExecutionContext:
+      def execute(fiber: Runnable): Unit = Stepwise.this.synchronized { seen.putIfAbsent(fiber,seen.size); ready.add(fiber); () }
+      def reportFailure(cause: Throwable): Unit = throw cause
+    private val clock = new Scheduler:
+      def sleep(delay: FiniteDuration,task: Runnable): Runnable = throw new UnsupportedOperationException("nothing sleeps on this runtime")
+      def nowMillis(): Long = System.currentTimeMillis()
+      def monotonicNanos(): Long = System.nanoTime()
+    private val runtime = IORuntime(steps,steps,clock,() => (),IORuntimeConfig(1,2))
+    /** The fiber that takes the next step: of those that can, the one seen first. */
+    private def next(): Runnable = synchronized {
+      if ready.isEmpty then throw new IllegalStateException("no fiber can take a step")
+      val first = (0 until ready.size).minBy(index => seen.get(ready.get(index)).intValue)
+      ready.remove(first)
+    }
+    def run[A](body: IO[A]): A =
+      var outcome = Option.empty[Either[Throwable,A]]
+      body.unsafeRunAsync(result => outcome = Some(result))(using runtime)
+      var taken = 0
+      while outcome.isEmpty do
+        if taken == Stepwise.Most then throw new IllegalStateException(s"more than ${Stepwise.Most} steps")
+        taken += 1
+        next().run()
+      outcome.get.fold(failed => throw failed,identity)
+  private object Stepwise:
+    val Most = 100000
 
   test("a body that is read to its end closes its content, and has closed it when its run ends; nothing is held afterwards") { run { for
     (_,held) <- patient
@@ -215,6 +256,45 @@ final class HeldContentSuite extends munit.FunSuite:
       assertEquals(after.counts,(0,0,0,0))
     }
   yield () }}
+  test("the end of the service that comes when the owner has just told the content to its request, before the owner takes another step: the claim is decided before the content is closed, and the body that is begun afterwards fails unavailable without a read of the content") {
+    // No effect of a case stands between the owner's telling and its wait, so the owner cannot be held there by one.
+    // The order of the steps holds it: the request was begun before its owner, so from the step in which the owner
+    // tells it the content the owner takes no step until the request waits again, and the request, which has its
+    // answer by then, waits next for the end of the service, which waits for the owner.
+    val waiting = new AtomicBoolean(false)
+    val held = new HeldContent(IO(waiting.set(true)) *> IO.never)
+    val probe = new Probe
+    val (told,late) = new Stepwise().run { for
+      body <- held.open(probe.resource)(opened => opened.body(opened.value.blocks(1)))
+      told <- IO((waiting.get,probe.counts))
+      _ <- held.end
+      late <- body.compile.drain.attempt
+    yield (told,late) }
+    assertEquals(told,(false,(1,0,0,0)),"where the case stands when it ends the service: the request has the open content, and the owner has not begun its wait")
+    assert(unavailable(late),late.toString)
+    assertEquals(probe.counts,(1,1,0,0),"opened and closed once, never read, and no read refused")
+  }
+  test("a second end of the service beside a first returns when everything is closed, as the first does, and not before") {
+    // The first end is held inside the close of a content. What lets that close go is begun last of all, so on this
+    // runtime it takes its step when no fiber begun before it can take one: when the second end, the case's own,
+    // waits as well. A second end that returned at once would find the content open.
+    val held = new HeldContent(IO.never)
+    val probe = new Probe
+    val (beside,after) = new Stepwise().run { for
+      closing <- Deferred[IO,Unit]
+      release <- Deferred[IO,Unit]
+      _ <- held.open(probe.closedAfter(closing.complete(()) *> release.get))(_ => ())
+      first <- held.end.start
+      _ <- closing.get
+      _ <- release.complete(()).start
+      beside <- IO(probe.counts)
+      _ <- held.end
+      after <- IO(probe.counts)
+      _ <- first.joinWithNever
+    yield (beside,after) }
+    assertEquals(beside,(1,0,0,0),"when the second end is begun the first is closing the content")
+    assertEquals(after,(1,1,0,0),"when the second end returned")
+  }
   test("the request's time, which is how long the service keeps the file of an answer nobody reads, is 30 s where the configuration names none") {
     BackendFixture.resource(false).use(f => IO(assertEquals(f.config.requestTimeout,30.seconds))).unsafeRunSync()
   }
