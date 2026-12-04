@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { visibleWidth } from '@earendil-works/pi-tui';
 import { PLAIN_THEME } from '@ponygirls/pi-ui';
-import { historianStatusView, styleHistorianStatus, styleHistorianJournal } from '../src/presentation.ts';
+import { historianOverview, historianStatusView, styleHistorianStatus, styleHistorianJournal } from '../src/presentation.ts';
 
 const theme = { fg: (color, text) => `<${color}>${text}</${color}>`, bold: text => `<bold>${text}</bold>` };
 test('status separates groups and gives errors, coverage and enabled state distinct semantics', () => {
@@ -195,4 +195,19 @@ test('a configuration fault shows the error alone and asks for attention', () =>
   assert.match(lines[0], /^── Historian ─+ attention ──$/);
   assert.deepEqual(lines.slice(1, -2), ['  Error  Invalid Historian defaults']);
   assert.ok(view({ kind: 'fault', message: 'Invalid Historian defaults' }, COLORS).render(80)[1].includes(colored('error', 'Invalid Historian defaults')));
+});
+
+test('the /pony overview repeats the pane\'s state with the state and activity facts, and every error first', () => {
+  assert.deepEqual(historianOverview(quiet, HOME, NOW), { state: { text: 'off · global', state: 'settled' }, facts: [[
+    { label: 'State', value: [{ text: 'off (global setting)', state: 'settled' }, { text: 'not capturing this session' }] },
+    { label: 'Activity', value: [{ text: 'idle' }, { text: 'nothing pending' }, { text: 'no commits this run' }] },
+  ]] });
+  const working = historianOverview(busy, HOME, NOW);
+  assert.deepEqual(working.state, { text: 'on · session', state: 'ok' });
+  assert.deepEqual(working.facts[0][1], { label: 'Activity', value: [{ text: 'journaling', state: 'running' }, { text: '2 pending' }, { text: 'last commit 2m ago' }] });
+  const broken = historianOverview(failing, HOME, NOW);
+  assert.deepEqual(broken.state, { text: 'attention', state: 'attention' });
+  assert.deepEqual(broken.facts[0].map(fact => fact.label), ['Error', 'Markdown error', 'State', 'Chronicle error', 'Activity']);
+  assert.deepEqual(historianOverview({ kind: 'fault', message: 'Invalid historian preferences' }, HOME, NOW), { state: { text: 'attention', state: 'attention' },
+    facts: [[{ label: 'Error', value: [{ text: 'Invalid historian preferences', state: 'error' }] }]] });
 });

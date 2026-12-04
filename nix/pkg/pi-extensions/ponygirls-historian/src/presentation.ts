@@ -1,5 +1,5 @@
 import { basename, dirname } from 'node:path';
-import { FactsView, formatAgo, formatCount, homeRelative, shortId, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions, type UiTheme } from '@ponygirls/pi-ui';
+import { FactsView, formatAgo, formatCount, homeRelative, shortId, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
 import type { AttemptSummary } from './attempt.ts';
 import type { HistorianChronicleStatus, HistorianStatus } from './controller.ts';
 
@@ -104,6 +104,15 @@ export function historianFacts(status: HistorianStatus, home: string, nowMs: num
       ],
     ],
   };
+}
+
+/** The facts of the status pane that the /pony overview repeats: every error, the state and the activity. */
+const OVERVIEW_FACTS: ReadonlySet<string> = new Set(['Error', 'Markdown error', 'Chronicle error', 'State', 'Activity']);
+
+/** The status pane's state and its first facts, for the row and the widget of the /pony overview. */
+export function historianOverview(status: HistorianStatus, home: string, nowMs: number): PonySummary {
+  const { state, groups } = historianFacts(status, home, nowMs);
+  return { state, facts: [groups.flat().filter(fact => OVERVIEW_FACTS.has(fact.label))] };
 }
 
 /** What the status pane shows: the structured status and the complete text it summarises. */

@@ -2,7 +2,7 @@ import { completeArchiveArguments } from "./src/complete.ts";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { parseScopedToggleCommand, parseToggleCommand, resolveScopedSetting, sessionEnabledData, type ScopedSettingsOrigin } from "@ponygirls/pi-settings";
-import { BORDER_ORDER, CustomViewToggle, FactsView, borderBadge, borderBadgeCompact, formatCompact, formatCount, homeRelative, type BorderBadge, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, CustomViewToggle, FactsView, PONY_ENTER, PONY_ORDER, borderBadge, borderBadgeCompact, formatCompact, formatCount, homeRelative, providePonyEntry, type BorderBadge, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions, type PonySummary } from "@ponygirls/pi-ui";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { defineTool, estimateTokens, getAgentDir, type BoundaryState, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
@@ -70,6 +70,15 @@ export function archiveStatusFacts(status: ArchiveStatus, home: string): { state
     ] },
     { label: "Settings", value: [globalSettings, { text: `project ${projectSettings}${status.projectTrusted ? "" : " (ignored: untrusted)"}` }] },
   ]] };
+}
+
+/** The facts of the status pane that the /pony overview repeats; where the settings are stored stays in the pane. */
+const OVERVIEW_FACTS: ReadonlySet<string> = new Set(["State", "Context", "Thresholds"]);
+
+/** The status pane's state and its first facts, for the row and the widget of the /pony overview. */
+export function archiveOverview(status: ArchiveStatus, home: string): PonySummary {
+  const { state, groups } = archiveStatusFacts(status, home);
+  return { state, facts: groups.map((group) => group.filter((fact) => OVERVIEW_FACTS.has(fact.label))) };
 }
 
 /** What the status pane shows: the structured status and the complete text it summarises. */
@@ -316,6 +325,12 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
         else ctx.ui.notify(statusText(ctx), "info");
       } catch (error) { warn(ctx, String(error)); }
     },
+  });
+  // The /pony overview, when it is loaded, lists this entry; the commands are the ones registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "context-archive", title: "Context archive", glyph: BADGE_GLYPH, order: PONY_ORDER.archive,
+    actions: [{ key: PONY_ENTER, label: "status", command: "context-archive" }, { key: "s", label: "settings", command: "context-archive settings" }],
+    summary: (ctx) => archiveOverview(status(ctx), homedir()),
   });
   pi.on("session_start", (_event, ctx) => { statusView.dispose(); statusView = new CustomViewToggle(); settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });
   pi.on("session_tree", (_event, ctx) => { settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });

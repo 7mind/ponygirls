@@ -7,7 +7,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { PLAIN_THEME, homeRelative } from "@ponygirls/pi-ui";
 import { BADGE_KEY, archiveStatusView, registerContextArchive } from "../index.ts";
 import { ARCHIVE_TYPE } from "../src/archive.ts";
-import { apply, MemoryPreferences, productionHistory } from "./fixtures.mjs";
+import { apply, eventBus, MemoryPreferences, productionHistory } from "./fixtures.mjs";
 
 const HOME = "/home/u";
 const WIDTHS = [60, 80, 100, 120, 170];
@@ -131,7 +131,7 @@ function controller() {
   const pi = {
     on: (name, fn) => handlers.set(name, fn), registerCommand: (name, value) => commands.set(name, value),
     appendEntry: (type, data) => manager.appendCustomEntry(type, data),
-    registerTool() {}, getActiveTools: () => active, setActiveTools: (tools) => { active = tools; },
+    registerTool() {}, getActiveTools: () => active, setActiveTools: (tools) => { active = tools; }, events: eventBus(),
   };
   const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
   const ctx = { cwd: "/fixture", isProjectTrusted: () => false, hasUI: true, sessionManager: manager, mode: "tui", model: { contextWindow: 80000 }, signal: undefined,
