@@ -65,7 +65,7 @@ class McpTestModelTest extends munit.FunSuite {
       val adapter=new OpenAIMcpTestModel(http(Client.fromHttpApp(app)),configured)
       adapter.complete(identity.user.id,adapter.request(initial,definitions),definitions).map { reply =>
         assertEquals(reply.response,Some("valid final"))
-        assertEquals(adapter.metadata,McpRunModel("approved-model","pinned-revision",65536,"max"))
+        assertEquals(adapter.metadata,McpRunModel("approved-model","pinned-revision",65536,"glm-max-reasoning:responseTokens65536"))
       }
     }.unsafeRunSync()
   }
