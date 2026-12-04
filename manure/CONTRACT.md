@@ -96,8 +96,8 @@
 > early because the artifact went. A failure of the store before the file is open is `503 unavailable` with
 > `Retry-After: 5`. A request that its artifact stops authorising meanwhile (the artifact made internal, or its
 > external password rotated, after the request was authorised and before its file is open) is answered `401` with
-> `grant-required` or `password-required` in the API's envelope (owner decisions Q379 and Q383): neither the unlock page nor
-> the redirect that exchanges a dashboard session for a grant follows it, and no grant is made; both answer a
+> `grant-required` or `password-required` in the API's envelope (owner decisions Q379 and Q383): neither the unlock
+> page nor the redirect that exchanges a dashboard session for a grant follows it, and no grant is made; both answer a
 > request that is refused from its beginning, as before. A response whose body nobody reads keeps its file open for
 > `request_timeout_s` at most.
 > This is not a deployment authorization.

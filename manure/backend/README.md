@@ -336,8 +336,8 @@ lease and the single gate. Whatever the kinds, every call of `Payloads` is made 
 mutating one for everything but `open`), a start's `initialize` excepted: where the lease is shared, that alone
 keeps the file work of two operations apart.
 
-**A file's answer** (owner decisions Q355, Q379, Q383). Every route that answers the bytes of an artifact's file goes through
-`Http.serveFile`: the management download, and under the artifact's own origin the file's path, `/__manure/raw/…`,
+**A file's answer** (owner decisions Q355, Q379, Q383). Every route that answers the bytes of an artifact's file
+goes through `Http.serveFile`: the management download, and under the artifact's own origin the file's path, `/__manure/raw/…`,
 `/__manure/files/…/content` and `/__manure/view/…` with a `Range`. It takes two units of work, as it did: the one
 that authorises the artifact (`contentInfo`, or `downloadable` for a management credential) and the one that opens
 the file (`Artifacts.openContent`, which authorises again and holds the gate's reading side until the file is open).
@@ -349,8 +349,9 @@ between the two) is the open's refusal like any other, `401` `grant-required` or
 unlock page's policy (`Http.content`) and the exchange of a session for a grant (`Http.contentNavigation`) belong to
 the request's first unit and to nothing after it (Q383: "a refusal of any unit after the first is the route's
 failure answer"), so after a refusal of the open, or of the second authorisation of a request that offers a
-password beside its grant, nothing is asked for, no grant is written and no further unit is taken. A path the manifest lacks and a range that cannot be served (`416`) are answered
-before the open, and no file route answers a `HEAD`.
+password beside its grant, nothing is asked for, no grant is written and no further unit is taken. A path the
+manifest lacks and a range that cannot be served (`416`) are answered before the open, and no file route answers a
+`HEAD`.
 The dashboard's, the unlock shell's and the viewer's own assets are read whole before their answer and are
 no file of an artifact.
 
