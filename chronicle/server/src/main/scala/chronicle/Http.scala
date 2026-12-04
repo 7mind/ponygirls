@@ -15,7 +15,7 @@ import ponygirls.auth.http4s.AccountReplies
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
 
-final class Http(config: Config,auth: Auth,app: Application,archive: SessionArchive,mcp: Mcp,logger: logstage.IzLogger,webRoot: Http.WebRoot,protocol: VersionedWire,rpc: BrowserRpc,controls: BrowserControlAdmission,liveness: Http.SocketLiveness,snapshots: SnapshotAdmission,uploads: UploadStore,raw: RawStream) {
+final class Http(config: Config,auth: Auth,app: Application,archive: SessionArchive,mcp: Mcp,logger: logstage.IzLogger,webRoot: Http.WebRoot,protocol: VersionedWire,rpc: BrowserRpc,controls: BrowserControlAdmission,liveness: Http.SocketLiveness,snapshots: SnapshotAdmission,uploads: UploadStore,raw: RawStream,record: OperationRecord) {
   private val socketQueueCapacity = 32
   private val retryableCloseCode = 1013
   private val normalCloseCode = 1000
@@ -461,15 +461,11 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     execute = (envelope: ClientEnvelope,connection: McpRunConnection,control: Boolean) => closed.get.ifM(IO.unit,
       negotiated.get.flatMap { version =>
         val action=IO.blocking(auth.browser(cookie(r))).flatMap { identity =>
-          rpc.execute(identity,envelope,version.getOrElse(throw DomainError("protocol-error","Hello required")),connection)
+          record(OperationRecord.Transport.Browser,envelope.operation.getClass.getSimpleName,identity.user.id,Http.socketOutcome)(
+            rpc.execute(identity,envelope,version.getOrElse(throw DomainError("protocol-error","Hello required")),connection))
         }
         (if(control) controls.run(action) else action).flatMap(reply => enqueue(Http.SocketOutput.Reply(reply)))
-      }.handleErrorWith {
-        case d: DomainError => error(envelope.requestId,d)
-        // A unit too large for the store fails again as it is: the operation's final answer, as over REST.
-        case failure if Http.tooLarge(failure) => error(envelope.requestId,Http.tooLargeFailure)
-        case _ => error(envelope.requestId,DomainError("unavailable","operation failed"))
-      })
+      }.handleErrorWith(failure => error(envelope.requestId,Http.socketFailure(failure))))
     receive = (frame: WebSocketFrame) => closed.get.ifM(IO.unit,IO.defer {
       frame match {
         case WebSocketFrame.Text(text,true) =>
@@ -584,6 +580,19 @@ object Http {
   def tooLarge(error: Throwable): Boolean = StorageFailure.classOf(error).contains(StorageFailureClass.UnitTooLarge)
   private[chronicle] val tooLargeFailure: DomainError = DomainError("too-large","the request changes more than the store takes in one unit of work")
   val unavailableRetryAfterSeconds = 5L
+  /** What the socket answers an operation that failed. */
+  private def socketFailure(error: Throwable): DomainError = error match {
+    case d: DomainError => d
+    // A unit too large for the store fails again as it is: the operation's final answer, as over REST.
+    case _ if tooLarge(error) => tooLargeFailure
+    case _ => DomainError("unavailable","operation failed")
+  }
+  /** How a socket's operation ended, for its record: `ok`, or the code of the failure it is answered. */
+  private def socketOutcome(ended: Either[Throwable,BrowserReply]): String = ended match {
+    case Left(error) => socketFailure(error).code
+    case Right(BrowserReply.Ordinary(ServerEnvelope(_,Result.Error(failure)),_)) => failure.code
+    case Right(_) => OperationRecord.ok
+  }
   /** A sign-in attempt's response, and whether it established a session (its slot is then given back). */
   private final case class SignInAnswer(response: Response[IO],established: Boolean)
   final case class WebRoot(path: Option[String])

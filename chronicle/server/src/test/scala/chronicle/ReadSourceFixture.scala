@@ -107,7 +107,7 @@ private[chronicle] final class ReadSourceFixture(val config: Config,val db: Data
       new CollectorProgress(new PostgresCollectorProgressStore(readerDb),Clock.systemUTC()),new PostgresArchiveIndex(readerDb,reader,projected),new PostgresActivity(readerDb,Clock.systemUTC()),new PostgresExpressionHintIndex(readerDb,reader,Clock.systemUTC()),ModelFixtures.usage(projected))
   }
   val app: Application=application(config)
-  val mcp=new Mcp(app)
+  val mcp=new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO]))
   val tools=new LiveMcpRunTools(mcp)
   def publish(request: IngestRequest,chunkText: String,summary: String,tags: List[String],spans: List[Span]): IngestReceipt = {
     val receipt=archive.ingest("a",request)
