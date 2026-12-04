@@ -116,3 +116,18 @@ instrument defect, and the first run stays the reported one.
 
 Not measured by either run: what a lower minimum does to the number of batches, to the provider's cached prefix
 or to how often a model has to recall. The exploratory numbers are stock only.
+
+## Amendment 2, 4 December 2026 20:23 UTC, while the second run was finishing
+
+Observation. Nine of the 71 files belong to sessions that are still running. They grew between the two runs
+(8.5 MB together), so their last state in the second run is not the state the first run saw. The check of
+amendment 1 cannot tell that from an instrument defect. The protocol fixed the list of files, not their content.
+
+Fix. The corpus of the first run is rebuilt as a snapshot: each file cut to the size the first run recorded for
+it. Session files are append-only; all 71 cuts end at a line end and add up to the first run's 6,963,996,893
+bytes. The amended instrument is run on the snapshot (third run), and the check of amendment 1 is applied to
+that run, together with the number of entries per file. The exploratory numbers are reported from the third run.
+
+Batches. First run: live files, read 20:03 to 20:10 UTC; it decides the three classes. Second run: live files,
+read from 20:18 UTC; kept, labelled as hit by corpus drift, and reported only for what differs. Third run:
+snapshot of the first run's content.
