@@ -56,9 +56,12 @@ private[manure] final class HeldContent(patience: IO[Unit]):
       holding = content.attempt.use {
         case Left(refused) => opened.complete(Left(refused)).void
         case Right(value) =>
-          // The owner's side of the claim is taken on every way out of the wait, a cancellation included: after it
-          // the claim is decided, and the content is closed only when the body does not have it or has ended.
-          opened.complete(Right(value)) *> IO.race(claim.get,patience).guarantee(claim.complete(false).void) *>
+          // The owner's side of the claim is taken on every way out, a cancellation included, and it stands before
+          // the content is told to the request: nothing can end the owner between the telling and its wait and
+          // leave the claim undecided, for a body to take afterwards and read content that was closed. After it the
+          // claim is decided, and the content is closed only when the body does not have it or has ended. An owner
+          // that is ended before the telling has told nobody: the guarantee below answers the request `unavailable`.
+          (opened.complete(Right(value)) *> IO.race(claim.get,patience)).guarantee(claim.complete(false).void) *>
             claim.get.flatMap(begun => if begun then ended.get else IO.unit)
       }
       // Whatever ends the owner, the request that waits for the open is answered, and the owner is forgotten.
