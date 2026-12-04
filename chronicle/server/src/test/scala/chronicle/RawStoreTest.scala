@@ -5,6 +5,7 @@ import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
+import org.http4s.Status
 
 /** The raw store's port on every store that has it ([[RawStore]]; slice F6b of the storage ports): a revision's raw
   * files whole (`raw`) and, to a browser session, in byte windows (`manifest`, `pin`, `window`). A case for each
@@ -16,7 +17,13 @@ import java.util.UUID
   * that is not within its file and a pin of another store are refused. The sessions are those of a process's `Auth`
   * over the store (ContractStore.auth), and the judgement handed to the store is that `Auth`'s re-check on the view
   * of the read's unit, as [[RawStream]] hands it. The store's windows are of [[RawStoreContract.window]] bytes
-  * (ContractStore.raws). PostgreSQL's alone, in RawStreamTest and OversizeGuardTest: the routes, and what is
+  * (ContractStore.raws).
+  *
+  * The last three cases are [[RawStream]]'s over the port, without the routes: what a download answers (the
+  * headers of its file, the bytes in chunks of the store's size of a window, a range, the manifest), a body that
+  * ends short of its length when a window is refused, with the stream's log line, and the permits. They are
+  * RawStreamTest's content on both stores; that suite stays PostgreSQL's, with the routes. PostgreSQL's alone, there
+  * and in OversizeGuardTest: the routes and what the account boundary refuses before a store is asked, and what is
   * arranged or read by SQL (the layouts, a reader without the raw segments). */
 abstract class RawStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
@@ -257,6 +264,107 @@ abstract class RawStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
     val foreign=new RawStore.Pin { def id: UUID = pin.id; def revision: Int = pin.revision; def file: RawFileInfo = pin.file; def windowBytes: Int = pin.windowBytes }
     intercept[IllegalArgumentException](reader.window(foreign,0,1))
     assertEquals(reader.window(pin,0,1).toList,utf8(third.raw).take(1).toList,"the store's own pin, after the refusal")
+  }}
+
+  // ---- RawStream over the port: a raw download as the routes answer it, without the routes ----
+
+  private def stream(s: ContractStore,auth: Auth,logger: logstage.IzLogger,maxStreams: Int): RawStream = new RawStream(s.raws(window),auth,logger,RawStream.Policy(window,window,maxStreams))
+  private def response(answer: RawStream.Answer): org.http4s.Response[IO] = answer match {
+    case RawStream.Answer.Bytes(response) => response
+    case RawStream.Answer.Unsatisfiable(total) => fail(s"no byte of the range lies within the file of $total bytes")
+  }
+  private def headers(response: org.http4s.Response[IO]): Map[String,String] = response.headers.headers.map(header => header.name.toString -> header.value).toMap
+  private def chunks(response: org.http4s.Response[IO]): List[List[Byte]] = response.body.chunks.map(_.toList).compile.toList.unsafeRunSync()
+  /** The sizes of the chunks of `bytes` bytes read in windows of the store's size. */
+  private def windows(bytes: Int): List[Int] = List.fill(bytes/window)(window)++Option(bytes%window).filter(_>0)
+  private def etag(sha256: String): String = s""""sha256:$sha256""""
+  private def fileHeaders(id: UUID,revision: Int,file: Int,sha256: String,length: Int): Map[String,String] = Map("Content-Length" -> length.toString,"Content-Type" -> "application/octet-stream",
+    "Content-Disposition" -> s"""attachment; filename="chronicle-$id-r$revision-f$file.jsonl"""","ETag" -> etag(sha256),
+    "Repr-Digest" -> s"sha-256=:${java.util.Base64.getEncoder.encodeToString(java.util.HexFormat.of().parseHex(sha256))}:",
+    "Accept-Ranges" -> "bytes","Cache-Control" -> "no-store","X-Content-Type-Options" -> "nosniff")
+
+  on(StorePart.Accounts,StorePart.Raw)("a raw download over the port answers its file in chunks of the store's size of a window, with the file's headers, of each revision and of each of several files; a range is its bytes as partial content, with the file's validator or without one, and the whole file with another's; a range that no byte lies in is unsatisfiable; the manifest is the port's") { store { s =>
+    val auth=s.auth(s.config); val (_,reader)=session(auth,"a")
+    val raws=stream(s,auth,logstage.IzLogger(),2)
+    val one=lines(s); val many=files(s)
+    List(one -> List(first,second,third).map(content => List(RawFile("session.jsonl",Wire.hash(content.raw),content.raw))),many -> List(several)).foreach { (id,revisions) =>
+      revisions.zipWithIndex.foreach { (expected,index) =>
+        val revision=index+1
+        assertEquals(raws.manifest(reader,id,Some(revision)).unsafeRunSync(),RawManifest(id,revision,described(expected)),s"the manifest of revision $revision")
+        expected.zipWithIndex.foreach { (file,number) =>
+          val bytes=utf8(file.content).toList
+          val whole=response(raws.download(reader,id,revision,number,None,None).unsafeRunSync())
+          assertEquals((whole.status,headers(whole)),(Status.Ok,fileHeaders(id,revision,number,file.sha256,bytes.length)),s"file $number of revision $revision")
+          val body=chunks(whole)
+          assertEquals((body.flatten,body.map(_.size)),(bytes,windows(bytes.length)),s"file $number of revision $revision")
+          val part=response(raws.download(reader,id,revision,number,Some(RawStream.range("bytes=3-30")),None).unsafeRunSync())
+          assertEquals((part.status,chunks(part).flatten),(Status.PartialContent,bytes.slice(3,31)),s"a range of file $number of revision $revision")
+        }
+      }
+      assertEquals(raws.manifest(reader,id,None).unsafeRunSync().revision,revisions.size,"the manifest of the head")
+    }
+    val head=utf8(third.raw).toList; val total=head.length; val sha256=Wire.hash(third.raw)
+    def ranged(range: String,ifRange: Option[String]): RawStream.Answer = raws.download(reader,one,3,0,Some(RawStream.range(range)),ifRange).unsafeRunSync()
+    List(("bytes=5-40",5,41),("bytes=7-",7,total),("bytes=-10",total-10,total),(s"bytes=${total-3}-99999999999999999999",total-3,total),("BYTES=0-0",0,1)).foreach { (range,from,until) =>
+      val answer=response(ranged(range,Some(etag(sha256))))
+      assertEquals((answer.status,headers(answer)),(Status.PartialContent,fileHeaders(one,3,0,sha256,until-from)+("Content-Range" -> s"bytes $from-${until-1}/$total")),range)
+      val body=chunks(answer)
+      assertEquals((body.flatten,body.map(_.size)),(head.slice(from,until),windows(until-from)),range)
+    }
+    val ignored=response(ranged("bytes=5-40",Some(etag("another"))))
+    assertEquals((ignored.status,headers(ignored).get("Content-Range"),chunks(ignored).flatten),(Status.Ok,None,head),"If-Range of other bytes: the whole file")
+    assertEquals(ranged(s"bytes=$total-",None),RawStream.Answer.Unsatisfiable(total.toLong))
+    assertEquals(response(raws.download(reader,one,3,0,None,None).unsafeRunSync()).status,Status.Ok,"the unsatisfiable range returned its permit")
+  }}
+
+  /** Reads the body of a download of file 0, running `between` once its first window was consumed: its length, the
+    * bytes received and the code the body failed with. */
+  private def interrupted(raws: RawStream,reader: Identity,id: UUID,revision: Int)(between: => Unit): (Long,List[Byte],Option[String]) = {
+    val answer=response(raws.download(reader,id,revision,0,None,None).unsafeRunSync())
+    assertEquals(answer.status,Status.Ok)
+    val received=List.newBuilder[Byte]
+    val failed=answer.body.chunks.zipWithIndex.evalMap((chunk,index) => IO.blocking { received ++= chunk.toList; if(index==0) between }).compile.drain.attempt.unsafeRunSync()
+    (answer.contentLength.get,received.result(),failed.left.toOption.map { case refused: DomainError => refused.code; case other => throw other })
+  }
+
+  on(StorePart.Accounts,StorePart.Raw)("a raw download over the port, after its first window: an append leaves the pinned bytes as they were; a sign-out, a disabled account, a revoked sharing and a purge end the body short of its length, with the refusal of the window that was not read, each with the stream's line; the permit is returned every time") { store { s =>
+    val auth=s.auth(s.config); val log=new WorkerLog
+    val raws=stream(s,auth,log.logger,1)
+    val identity=source()
+    val id=s.archive.ingest("a",request(identity,0,first)).sessionId
+    val expected=utf8(first.raw).toList; val length=expected.length.toLong
+    s.share("a","b")
+    val (_,owner)=session(auth,"a"); val (_,another)=session(auth,"a"); val (_,sharing)=session(auth,"b")
+    assertEquals(interrupted(raws,owner,id,1)(s.archive.ingest("a",request(identity,1,second))),(length,expected,None),"an append")
+    assertEquals(log.lines,Nil)
+    assertEquals(interrupted(raws,another,id,1)(auth.logout(another)),(length,expected.take(window),Some("unauthorized")),"a sign-out")
+    val disabled=interrupted(raws,owner,id,1)(s.disable("a"))
+    s.enable("a")
+    assertEquals(disabled,(length,expected.take(window),Some("unauthorized")),"a disabled account")
+    assertEquals(interrupted(raws,sharing,id,1)(s.revokeSharing("a","b")),(length,expected.take(window),Some("not-found")),"a revoked sharing")
+    assertEquals(interrupted(raws,owner,id,1)(s.purge(id)),(length,expected.take(window),Some("not-found")),"a purge")
+    assertEquals(log.lines,List("unauthorized","unauthorized","not-found","not-found").map(code => s"raw download stopped before its end $id $code"))
+    // Each of them returned the one permit: the next download is admitted, and is refused by its pin.
+    assertEquals(refusal(raws.download(owner,id,1,0,None,None).unsafeRunSync()),sessionNotFound)
+  }}
+
+  on(StorePart.Accounts,StorePart.Raw)("the permits of raw downloads over the port: with one permit a second download is refused before any byte, and a manifest takes none; an abandoned body, a finished one, an unsatisfiable range and a refused pin return the permit") { store { s =>
+    val auth=s.auth(s.config); val (_,reader)=session(auth,"a"); val (_,ended)=session(auth,"a")
+    val raws=stream(s,auth,logstage.IzLogger(),1)
+    val id=lines(s); val total=utf8(third.raw).length
+    val taken=Some(DomainError("unavailable","all raw downloads are taken; retry later"))
+    def download(file: Int=0,range: Option[String]=None,as: Identity=reader): RawStream.Answer = raws.download(as,id,3,file,range.map(RawStream.range),None).unsafeRunSync()
+    val held=response(download())
+    assertEquals(refusal(download()),taken,"while the one permit is held")
+    assertEquals(raws.manifest(reader,id,None).unsafeRunSync().revision,3,"manifests take no permit")
+    // A client that goes away after one window: the body is abandoned after its first chunk.
+    assertEquals(held.body.chunks.take(1).compile.toList.unsafeRunSync().map(_.size),List(window))
+    assertEquals(download(range=Some("bytes=999999-")),RawStream.Answer.Unsatisfiable(total.toLong))
+    assertEquals(refusal(download(file=1)),fileNotFound,"a pin that is refused: a file the revision lacks")
+    auth.logout(ended)
+    assertEquals(refusal(download(as=ended)),sessionRefused,"a pin that is refused: a session that has ended")
+    assertEquals(chunks(response(download())).flatten,utf8(third.raw).toList,"a download after the refused ones")
+    assertEquals(response(download()).status,Status.Ok,"the finished download returned its permit")
   }}
 }
 object RawStoreContract {
