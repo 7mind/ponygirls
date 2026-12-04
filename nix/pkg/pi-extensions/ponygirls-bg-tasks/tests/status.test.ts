@@ -90,11 +90,11 @@ test("/pony overview: without tasks it says who starts them; finished tasks are 
   // A task stopped on request is not a failure, as in the /bg pane; neither is one whose outcome is unknown.
   assert.deepEqual(bgOverview({ ...REACHABLE, tasks: [task("completed"), failed("terminated"), task("dead")] }, NOW), {
     state: { text: "3 finished", state: "settled" },
-    facts: [[{ label: "Finished", value: [{ text: "3 finished" }] }]],
+    facts: [[{ label: "Finished", value: [{ text: "3 this session" }] }]],
   });
   assert.deepEqual(bgOverview({ ...REACHABLE, tasks: [failed("exit_nonzero"), task("completed"), failed("session_shutdown"), failed("terminated")] }, NOW), {
     state: { text: "4 finished", state: "settled" },
-    facts: [[{ label: "Finished", value: [{ text: "4 finished" }, { text: "2 failed", state: "error" }] }]],
+    facts: [[{ label: "Finished", value: [{ text: "4 this session" }, { text: "2 failed", state: "error" }] }]],
   });
 });
 
@@ -103,7 +103,7 @@ test("/pony overview: unfinished tasks are running; the widget names the newest 
     state: { text: "1 running", state: "running" },
     facts: [[
       { label: "Running", value: [{ text: "nix build .#verify-chronicle 4m12s" }] },
-      { label: "Finished", value: [{ text: "2 finished" }, { text: "1 failed", state: "error" }] },
+      { label: "Finished", value: [{ text: "2 this session" }, { text: "1 failed", state: "error" }] },
     ]],
   });
   // Newest first, as the list the badge is published from; a task not started yet counts from its admission.
@@ -112,7 +112,7 @@ test("/pony overview: unfinished tasks are running; the widget names the newest 
     state: { text: "4 running", state: "running" },
     facts: [[
       { label: "Running", value: [{ text: "lint 4m12s" }, { text: "tests 12s" }, { text: "build 1h5m" }] },
-      { label: "Finished", value: [{ text: "1 finished" }] },
+      { label: "Finished", value: [{ text: "1 this session" }] },
     ]],
   });
   const long = bgOverview({ ...REACHABLE, tasks: [unfinished("x".repeat(200), "2026-10-06T00:04:00.000Z")] }, NOW);
@@ -126,7 +126,7 @@ test("/pony overview: a status-backend outage asks for attention and says why, a
     facts: [[
       { label: "State", value: [{ text: "status unavailable", state: "attention" }, { text: "SUPERVISOR_LOST: the task supervisor exited" }] },
       { label: "Running", value: [{ text: "sleepy 12s" }] },
-      { label: "Finished", value: [{ text: "1 finished" }] },
+      { label: "Finished", value: [{ text: "1 this session" }] },
     ]],
   });
   // Nothing is known about tasks: the reason stands alone, without the hint of an empty list.

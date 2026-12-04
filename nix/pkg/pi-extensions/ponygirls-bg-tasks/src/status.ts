@@ -72,7 +72,8 @@ export function bgOverview(source: BgOverviewSource, now: number): PonySummary {
     facts.push({ label: "Running", value: named.map((task) => ({ text: `${shorten(task.label, OVERVIEW_TEXT_CHARS)} ${elapsed(task, now)}` })) });
   }
   if (finished > 0) {
-    const total = { text: `${formatCount(finished)} finished` };
+    // The label says finished; the session's tasks are the list the count is of.
+    const total = { text: `${formatCount(finished)} this session` };
     facts.push({ label: "Finished", value: failed > 0 ? [total, { text: `${formatCount(failed)} failed`, state: "error" }] : [total] });
   }
   if (facts.length === 0) facts.push({ label: "State", value: [{ text: "no tasks" }, { text: "the model starts them with bg_task" }] });
