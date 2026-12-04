@@ -43,4 +43,10 @@ assert !(hasExtension remote);
 assert !(hasExtension disabled);
 assert !(hasExtension noMcp);
 assert builtins.length astGrep == 1;
-pkgs.runCommandLocal "pi-codegraph-wiring-test" { } "touch $out"
+pkgs.runCommandLocal "pi-codegraph-wiring-test" { } ''
+  grep -F 'PONYGIRLS_CODEGRAPH_BIN' ${local.programs.pi.package}/bin/pi | grep -F '/bin/codegraph'
+  grep -F 'PONYGIRLS_CODEGRAPH_FLOCK_BIN' ${local.programs.pi.package}/bin/pi | grep -F '${pkgs.flock}/bin/flock'
+  # The default subagent grant must name the tool the extension registers.
+  grep -F 'const TOOL_NAME = "ast_grep_search";' ${builtins.head astGrep}/index.ts
+  touch $out
+''
