@@ -808,8 +808,22 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     case _: wire.ContentCommand.GetManifest =>
       artifacts.contentInfo(id,presented(req,ctx,id),header(req,"X-Manure-Password"),None)
         .map(a => envelope(requestId,wire.Result.ArtifactManifest(CurrentWire.manifest(a))))
-  /** `navigated`: the artifact `contentNavigation` has just authorised with this request's grant alone. */
-  private def content(req: Request[IO],ctx: Context,id: String,navigated: Option[Artifact]): IO[Response[IO]] =
+  /** What the request's first authorisation found, where a document navigation made it before [[content]] is
+    * entered ([[contentNavigation]]). A fallback, the unlock page's policy or the exchange of a session for a grant,
+    * is chosen by this result and by nothing that a later unit of the request finds (owner decisions Q379, Q383). */
+  private enum First:
+    /** No navigation asked: `content`'s own authorisation is the request's first unit. */
+    case Here
+    /** Authorised with this request's grant alone: the artifact. */
+    case Authorised(a: Artifact)
+    /** Refused `password-required`: the unlock page's policy is the answer, by this refusal and without another
+      * authorisation. */
+    case Locked(refusal: DomainError)
+    /** Refused, and nothing led on from it: every authorisation `content` makes is a later unit of the request, and
+      * its refusal is the route's failure answer. */
+    case Refused
+  /** `first`: what a document navigation's authorisation found before this is entered, if one was made. */
+  private def content(req: Request[IO],ctx: Context,id: String,first: First): IO[Response[IO]] =
     val path = req.uri.path.renderString.stripPrefix(ctx.mount)
     if req.method == Method.GET && ctx.mount.nonEmpty && path.isEmpty then
       IO.pure(Response[IO](Status.SeeOther).putHeaders(raw("Location",ctx.mount + "/")))
@@ -854,7 +868,10 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       val (file,trailing) = decoded("/" + path.stripPrefix("/__manure/view/"))
       val password = filePassword(req,ctx)
       // The navigation's authorisation is this one unless the request also offers a password.
-      navigated.filter(_ => password.isEmpty).fold(artifacts.contentInfo(id,presented(req,ctx,id),password,None))(IO.pure).flatMap { a =>
+      (first match
+        case First.Authorised(a) if password.isEmpty => IO.pure(a)
+        case _ => artifacts.contentInfo(id,presented(req,ctx,id),password,None)
+      ).flatMap { a =>
         Require(!trailing && a.manifest.exists(e => !e.directory && e.path == file) && viewerKind(file).nonEmpty, "not-found")
         if header(req,"Range").nonEmpty || config.viewerDir.isEmpty then serveFile(req,ctx,a,file,false,None)
         else viewerShell(ctx,a,file)
@@ -866,11 +883,17 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       artifacts.externalInfo(id).flatMap(_ => unlockPage(ctx))
     else if req.method == Method.GET && !path.startsWith("/__manure/") then
       val (file,trailing) = decoded(if path.isEmpty then "/" else path)
-      // The unlock page's policy belongs to this first authorisation and to nothing after it (owner decisions Q379
-      // and Q383). What any later unit of the request refuses, a second authorisation with a password or the open of
-      // the file, is the route's failure answer as it is, `401` with the refusal's code: no page, and no `404` in
-      // its place.
-      navigated.fold(artifacts.contentInfo(id,presented(req,ctx,id),None,None))(IO.pure).attempt.flatMap {
+      // The unlock page's policy belongs to the request's first authorisation and to nothing after it (owner
+      // decisions Q379 and Q383): to the one made here when no navigation made one, and to a navigation's refusal,
+      // which is answered without asking again. What any later unit of the request refuses, an authorisation made
+      // here after a navigation's was refused and led nowhere, a second authorisation with a password or the open
+      // of the file, is the route's failure answer as it is, `401` with the refusal's code: no page, and no `404`
+      // in its place.
+      (first match
+        case First.Authorised(a) => IO.pure(Right(a))
+        case First.Locked(refusal) => IO.pure(Left(refusal))
+        case First.Here | First.Refused => artifacts.contentInfo(id,presented(req,ctx,id),None,None).attempt
+      ).flatMap {
         case Right(a) =>
           val isDirectory = a.kind == ArtifactKind.Directory && (file.isEmpty ||
             a.manifest.exists(e => e.path.startsWith(file + "/") || e.directory && e.path == file))
@@ -891,7 +914,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
               else if filePassword(req,ctx).isEmpty then serveFile(req,ctx,a,target,false,None)
               else serveFile(req,ctx,id,target,false,None)
               response.map(r => if negotiates then r.putHeaders(raw("Vary","Accept")) else r)
-        case Left(d: DomainError) if d.code == "password-required" =>
+        case Left(d: DomainError) if d.code == "password-required" && first != First.Refused =>
           // Only the external entry point is a password page. Preserve the
           // locked-path contract: trusted shell siblings or 404 JSON, never
           // turn an unknown file or revoked file grant into a 200 HTML body.
@@ -912,7 +935,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     val document = req.method == Method.GET && header(req,"Sec-Fetch-Mode").contains("navigate") &&
       header(req,"Sec-Fetch-Dest").contains("document")
     val target = !path.startsWith("/api/") && (!path.startsWith("/__manure/") || path.startsWith("/__manure/view/"))
-    if config.contentMode != "path" || !document || !target then content(req,ctx,id,None)
+    if config.contentMode != "path" || !document || !target then content(req,ctx,id,First.Here)
     else
       // The fallbacks belong to the request's first unit and to nothing after it (owner decisions Q379 and Q383):
       // what a refusal leads on to, the unlock page's policy or the exchange of the session for a grant, is decided
@@ -920,10 +943,11 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       // a password or the open of the file, is the route's failure answer as it is: it asks for no credential,
       // writes no grant and takes no further unit.
       artifacts.contentInfo(id,presented(req,ctx,id),None,None).attempt.flatMap {
-        case Right(a) => content(req,ctx,id,Some(a))
+        case Right(a) => content(req,ctx,id,First.Authorised(a))
         // External navigation belongs to the existing unlock-page/path policy,
-        // not to the internal management-session exchange.
-        case Left(d: DomainError) if d.code == "password-required" => content(req,ctx,id,None)
+        // not to the internal management-session exchange. The policy answers by this refusal: the content is
+        // not asked for its own authorisation again.
+        case Left(d: DomainError) if d.code == "password-required" => content(req,ctx,id,First.Locked(d))
         case Left(d: DomainError) if d.code == "grant-required" =>
           IO {
             // Validate before either the inert continuation or grant effects.
@@ -949,7 +973,8 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
                   (if continued then "Sign in on dashboard" else "Continue") + "</a></main></body></html>")
                 .putHeaders(raw("Content-Type","text/html; charset=utf-8"),raw("Referrer-Policy","no-referrer"),
                   raw("Content-Security-Policy","default-src 'none'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")))
-            else if c.kind != "cookie" then content(req,ctx,id,None)
+            // No session to exchange: the request is the content's, whose authorisations are later units now.
+            else if c.kind != "cookie" then content(req,ctx,id,First.Refused)
             else
               IO {
                 val identity = required(c)
