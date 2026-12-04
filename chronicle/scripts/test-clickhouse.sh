@@ -37,6 +37,9 @@
 # after the fork, also one that came just before it, finds the run started, and it is ended with the others. A run
 # that ends while the others are still being started ends the lane like any other: the runs are asked of, not waited
 # for in the order of their ends.
+# A shell cannot trap a signal that it inherited as ignored, and such a signal ends nothing here. A shell without job
+# control starts a background command with SIGINT and SIGQUIT ignored: a caller that starts the lane so ends it with
+# SIGTERM, or restores the signal's default action before it starts bash.
 #
 # How the runs that are left are ended. A run of the fixture must not be signalled while it creates its server (it could
 # end without removing what was just created), so:
@@ -45,9 +48,11 @@
 #   stopped before the other servers go. Before that this script waits for the file, or for that run to end;
 #   the other runs get no signal at all: the pipe is closed, a holding command ends at once, also one that only
 #   starts later, and its run removes its server.
-# This script waits for every run before it ends, so a lane that is told to end while servers start ends only when each
-# start has succeeded or failed: at most the fixture's bound on a start later (READY_SECONDS, 120 s, for a server that
-# does not answer; with --docker also DOCKER_SECONDS, 300 s, for each docker command of the start).
+# This script waits for every run before it ends, and a run of the fixture ends only after its cleanup: a lane that is
+# told to end while servers start ends when each start has succeeded or failed and each cleanup has ended. Neither of
+# the fixture's times is a deadline for that: READY_SECONDS (120 s) is its budget for a server to answer, and with
+# --docker DOCKER_SECONDS (300 s) bounds each docker command, not a start or a cleanup. A docker command of the cleanup
+# that fails or runs out of its time can leave a container, also one whose creation the fixture recorded.
 # The runs are in sessions of their own so that what a terminal sends to this script's process group (SIGINT, SIGQUIT,
 # SIGHUP) reaches the runs through this script only.
 # What this script cannot guarantee:
@@ -56,6 +61,10 @@
 #   with --docker, a container whose creation was done but not answered within the fixture's bound on a docker command:
 #   the fixture ends without having recorded the container and removes nothing, and this script must not remove a
 #   container that it cannot know to be its own (the fixture's limit: that container is left);
+#   the one SIGTERM to the run of group 0, inside the fixture's own window: the fixture looks for a recorded signal and
+#   then arms the wait for its command (two statements), and a signal that it handles between the two is only recorded.
+#   That run then goes on until its command has ended or the fixture's bound on a command (3,600 s) has passed; this
+#   script sends it no second SIGTERM and waits for it;
 #   the SIGTERM to the run of group 0 names its process by its number, checked just before as this shell's child: a
 #   number that the system gave to another process between the two commands (the run ended and was reaped there, and
 #   its number was taken again at once) would get the signal;
