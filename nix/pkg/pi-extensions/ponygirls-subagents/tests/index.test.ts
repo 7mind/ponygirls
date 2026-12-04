@@ -179,7 +179,7 @@ test("capacity tool descriptions explain descendant authority and reclaimable op
     assert.match(descriptions.get("close_agent")!, new RegExp(`\\(default cap ${DEFAULT_LIMITS.maxOpenAgents}\\)`));
     const cap = new RegExp(`default ${DEFAULT_LIMITS.maxOpenAgents}-agent cap`);
     assert.match(descriptions.get("spawn_agent")!, cap);
-    assert.match(childToolSpec<TSchema>(Type, "spawn_agent").description, cap);
+    assert.match(childToolSpec<TSchema>(Type, "spawn_agent", "worktree").description, cap);
     assert.match(descriptions.get("close_agent")!, /cumulative usage.*preserved/);
     for (const name of ["spawn_agent", "send_message", "close_agent"]) assert.doesNotMatch(descriptions.get(name)!, /lifetime.*cap|cannot refund/);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
@@ -434,7 +434,7 @@ test("the governing send_message forwards the spawn gate schema and does not exp
   const { schemas, tools, handlers, ctx } = await loadExtension(agentDir);
   try {
     assert.deepEqual(schemas.get("send_message")!.properties!["gate"], schemas.get("spawn_agent")!.properties!["gate"]);
-    assert.equal((childToolSpec<TSchema>(Type, "send_message").parameters as Schema).properties?.["gate"], undefined);
+    assert.equal((childToolSpec<TSchema>(Type, "send_message", "worktree").parameters as Schema).properties?.["gate"], undefined);
     const result = await tools.get("send_message")!("id", {
       target: "missing", mode: "note", message: "not a task", gate: { model: { provider: "p", id: "m" }, thinkingLevel: "low", prompt: "rubric" },
     }, undefined, undefined, ctx);
@@ -582,7 +582,7 @@ test("repo_path is exposed only by the governing schema and mapped to source sel
   try {
     assert.ok(extension.schemas.get("spawn_agent")!.properties!["repo_path"]);
     assert.match(extension.descriptions.get("spawn_agent")!, /repo_path selects a committed Git top-level/);
-    const childSchema = childToolSpec<TSchema>(Type, "spawn_agent").parameters as Schema;
+    const childSchema = childToolSpec<TSchema>(Type, "spawn_agent", "worktree").parameters as Schema;
     assert.equal(childSchema.properties!["repo_path"], undefined);
     const spawn = extension.tools.get("spawn_agent")!;
     const relative = await spawn("relative", { task_name: "relative", message: "m", profile: "writer", repo_path: "child" }, undefined, undefined, ctx);

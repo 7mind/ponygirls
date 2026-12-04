@@ -17,7 +17,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { parseParentModel, type ProviderRequestAuth } from "./parent-models.ts";
 import { parseInstructionSet } from "./instructions.ts";
 import { RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX } from "./tools.ts";
-import { PROTOCOL_VERSION, type InstructionSet } from "./types.ts";
+import { ISOLATION_LEVELS, PROTOCOL_VERSION, type InstructionSet, type Isolation } from "./types.ts";
 
 export const MAX_PAYLOAD_BYTES = 256 * 1024;
 export const MAX_TEXT_BYTES = 64 * 1024;
@@ -295,6 +295,12 @@ export interface InitializePayload {
   /** First task to prompt, or null to load the session without inference. */
   taskText: string | null;
   profile: "reader" | "writer";
+  /**
+   * The agent's isolation (its record's grants.isolation), which decides whether the supervisor runs its tool jobs
+   * in the sandbox view or on the host: the worker describes the file and shell tools to its model accordingly.
+   * Omitted is as "none", the description that promises neither a boundary nor a directory of the agent's own.
+   */
+  isolation?: Isolation;
   instructionHash: string;
   /** Skills and context files the child's session lists (its loader discovers none). */
   instructions: InstructionSet;
@@ -393,6 +399,9 @@ export function validateInitializePayload(raw: unknown): { ok: true; value: Init
   }
   if (p["profile"] !== "reader" && p["profile"] !== "writer") {
     return { ok: false, error: err("INVALID", "initialize.profile must be reader/writer") };
+  }
+  if (p["isolation"] !== undefined && !(ISOLATION_LEVELS as readonly unknown[]).includes(p["isolation"])) {
+    return { ok: false, error: err("INVALID", "initialize.isolation must be none/worktree/sandbox") };
   }
   const model = p["model"] as Record<string, unknown> | undefined;
   if (!model || !isNonEmptyString(model["provider"]) || !isNonEmptyString(model["id"])) {
