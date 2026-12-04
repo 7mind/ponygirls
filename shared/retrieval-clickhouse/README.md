@@ -133,8 +133,16 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
   object (a start of the process) reads the whole queue once. A unit that failed moves nothing: it may have read its own deletes.
 - **What a claim sends**: the unit's opening read, the statement over the queue (and over the owners' preferences
   in an account-controlled index), the job's row and its source's in one read (`getAll`), the chunks of the head,
-  the block, its read-back. **A poll that finds nothing due** sends the opening read and the statement, and no
-  block: it takes no slot of the log. The same at 10 and at 10 000 jobs in the queue, and whatever the namespace
+  the block, its read-back. Since every read of the engine checks the floor of collection, the statement over
+  the queue and each read of staged chunks are followed on the wire by the engine's statement that reads the
+  recorded floor (`shared/clickhouse-runtime/README.md`, "Every read checks the floor"): one statement more after
+  each statement over declared tables and after each read of staged rows, here and wherever this README counts
+  the index's own statements; a read of keys or of a range of keys carries the check in itself. And a unit that
+  records a stage, as `putAll` and `put` do for a head's chunks, reads the engine's own row once, the stage floor
+  of its head ("The stage floor" there; `ClickHouseProjectedAgainSuite` has that read after the unit's first
+  staged `INSERT`). **A poll that finds nothing due** sends the opening read and the statement (with the engine's
+  read of the floor after it, three statements on the wire), and no block: it takes no slot of the log. The same
+  at 10 and at 10 000 jobs in the queue, and whatever the namespace
   holds beside them. The first claim of an object also reads the namespace's layout row, and where there is none,
   every job of the namespace once (below). This is `claim` in a unit of the caller. The indexing worker's poll is
   the store's own claim, which sends the same two statements for a poll that finds nothing due, from a unit that
@@ -329,7 +337,8 @@ is what the store does with them.
   sends the statement of the query without them: it reads the namespace, which is always right and costs what the
   namespace holds. Nothing is refused, and a hint never fails a query that would be answered without it.
 - **Statements and fields.** A query is one statement beside its unit's opening read, whatever the number of its
-  prefixes. Its request has the fields of the query without prefixes (today 51 for a query by one word in an index
+  prefixes, and the engine's read of the recorded floor after it (three statements on the wire for a query in a unit
+  of its own, where they were two). Its request has the fields of the query without prefixes (today 51 for a query by one word in an index
   without account control and 54 with it; 54 and 57 for a semantic query; 56 and 59 for a hybrid one of one word)
   and, for each kind it reads under P prefixes in T tables, P + T - 2 more. The largest: 568 fields by words under
   512 prefixes, 571 for a hybrid query under 256; in a unit that wrote rows of those kinds, where each table reads the
@@ -465,7 +474,7 @@ One small source (3 chunks of 150 words), each step a unit of work of its own, 5
 | Unit | 768 dimensions | 3 dimensions | What it is |
 |---|---|---|---|
 | `put` | 49 / 66 ms | 52 / 85 ms | opening read, one point read, one synced staged `INSERT` (chunks), the synced block, its read-back |
-| `claim` | 57 / 70 ms | 59 / 83 ms | opening read, the due job's statement, the chunks' read, the block, its read-back |
+| `claim` | 57 / 70 ms | 59 / 83 ms | opening read, the due job's statement, the chunks' read, the block, its read-back (measured before every read checked the floor: the engine's read of the floor follows the statement and the chunks' read since) |
 | `accept` | 64 / 83 ms | 63 / 106 ms | opening read, three reads, one synced staged `INSERT` (vectors), the block, its read-back |
 | `publish` | 48 / 56 ms | 49 / 64 ms | opening read, three reads, the block, its read-back |
 | the four together | 220 / 273 ms | 221 / 340 ms | |
@@ -544,7 +553,11 @@ By `scripts/measure-queue.sh 1000 30` and `scripts/measure-queue.sh 100000 30 10
 sources), 2026-12-02, the same server and host, through `index.units(engine)` with the engine's production bounds;
 an index with a profile of 768 dimensions and without account control. The program waits while the host's 1-minute
 load is 64 or more (twenty minutes at the most); the load was 59 to 64 when each line of the larger run was taken
-and 61 to 80 for the smaller. One host at one time, not a benchmark.
+and 61 to 80 for the smaller. One host at one time, not a benchmark. The statements counted in this section and in
+the two after it are the index's own, and the times were taken before every read of the engine checked the floor
+of collection: on the wire the engine's read of the recorded floor follows each statement over declared tables
+and each read of staged rows since, so that a poll that finds nothing due is three statements where the tables
+say 2 (`shared/clickhouse-runtime/README.md`, "What the check costs", has what such a statement takes).
 
 The polls and the claims of this section and of the next were made in a unit of the caller
 (`store.unit(_.claim(...))`), as the worker polled when they were taken: the time of such a unit is how long it
@@ -746,7 +759,8 @@ they fail without its environment.
 - **The worker's poll** (`ClickHousePollSuite`, ten cases, beside the contract's cases of a claim): the store's own
   claim, read on the engine's wire and against a queue of writers that is held. A poll that finds nothing due, the
   store's and the worker's, in a queue that holds an expired source's job, a claimed job and a returned one: the
-  opening read and the statement over the queue, in an engine whose writer has not registered and sends no block;
+  opening read and the statement over the queue, with the engine's read of the recorded floor after it, in an
+  engine whose writer has not registered and sends no block;
   three polls of each return while a unit that writes is held open in that engine and a second one waits behind it,
   which has not run when they have returned; the look leaves the index the bound it found, and the next look
   declares the queue from it. A job that the look found due and another caller's unit took before the unit that

@@ -100,6 +100,65 @@ final class ClickHouseRetrievalSuite extends ServerSuite {
     })
   }
 
+  // Real time against the server's clock, with horizons of seconds: the engine's collection pass removes what is
+  // older than its horizon, and the rows of a stage that nothing names once the stage is twice the staging horizon old.
+  store.test("a collection pass in the middle of the index's work: every answer is what it was, the staged rows that no row names are gone and no other, and the work goes on") { db =>
+    val shared = index("collected")
+    val config = Engines.collecting(db, 2.seconds, 4.seconds, 4.seconds)
+    val wanted = List(0.6, 0.8, 0.0)
+    val engines = for {
+      first <- ClickHouseEngine.resource(config).evalTap(_.createTables(shared.tables))
+      second <- ClickHouseEngine.resource(config)
+    } yield (first, second)
+    run(engines.use { (first, second) =>
+      val (here, beside) = (shared.units(first), shared.units(second))
+      val one = source("one", "alpha one", Set("reader"))
+      /** Every kind of read of the index: by words, by vectors, one source's visibility, the accepted vectors of a claim. */
+      def answers(claim: WorkClaim): IO[(List[(String, String)], Long, List[(String, String)], Long, List[Boolean], Option[List[List[Double]]])] = for {
+        words <- lexical(here)
+        near <- semantic(here, wanted)
+        rest <- here.read(view => (List("one", "two", "gone", "loser", "winner").map(view.visible(query(RetrievalMode.Lexical), _)), view.accepted(claim, 0, 1)))
+      } yield (words.hits.map(hit => (hit.id, hit.version)), words.total, near.hits.map(hit => (hit.id, hit.version)), near.pending, rest._1, rest._2)
+      for {
+        _ <- here.unit(_.put(one))
+        _ <- here.unit { unit => val claim = unit.claim(30, Instant.now()).get; unit.accept(claim, 0, List(wanted)); unit.publish(claim) }
+        _ <- here.unit(_.put(source("two", "alpha two", Set("reader"))))
+        _ <- here.unit(_.put(source("gone", "alpha gone", Set("reader"))))
+        _ <- here.unit(_.remove("gone"))
+        // A newer head of a published source, its vector accepted and not published: its chunks and the earlier head's.
+        _ <- here.unit(_.put(one.copy(version = "version-2", chunks = List(InputChunk("second", "alpha newer", provenance)))))
+        newer <- here.unit { unit => val claim = unit.claim(30, Instant.now()).get; unit.accept(claim, 0, List(List(0.0, 0.0, 1.0))); claim }
+        // A unit that staged its chunks and then lost its slot: rows under a stage that nothing names.
+        lost <- here.unit { unit =>
+          unit.put(source("loser", "alpha loser", Set("reader")))
+          beside.unit(_.put(source("winner", "alpha winner", Set("reader")))).unsafeRunSync()
+        }.attempt
+        before <- answers(newer)
+        staged <- IO.blocking(count(db, Names.Chunks.name, "1"))
+        _ <- IO.sleep(8500.millis)
+        done <- first.collect(shared.tables)
+        after <- answers(newer)
+        left <- IO.blocking(count(db, Names.Chunks.name, "1"))
+        // The work goes on: the newer head is published by the claim taken before the pass, and a source is added.
+        _ <- here.unit(_.publish(newer))
+        _ <- here.unit(_.put(source("three", "alpha three", Set("reader"))))
+        later <- lexical(here)
+        near <- semantic(here, List(0.0, 0.0, 1.0))
+      } yield {
+        assertEquals(lost, Left(conflict))
+        assertEquals(after, before)
+        assertEquals(before._1.map(_._1).sorted, List("one", "two", "winner"))
+        assertEquals((done.ended, done.unfinished, done.floorAfter > 0), (Nil, Nil, true))
+        assert(done.superseded.getOrElse(Names.Source, 0L) >= 1 && done.headers >= 5, done.line)
+        // The loser's chunk went, with the chunks of the source that was removed; every chunk a query can reach is there.
+        assertEquals(count(db, Names.Chunks.name, "body = 'alpha loser'"), 0L)
+        assert(done.staged.getOrElse(Names.Chunks.name, 0L) >= 1 && left == staged - done.staged(Names.Chunks.name), done.line)
+        assertEquals(later.hits.map(hit => (hit.id, hit.version)).sorted, List(("one", "version-2"), ("three", "version-1"), ("two", "version-1"), ("winner", "version-1")))
+        assertEquals(near.hits.map(hit => (hit.id, hit.version)).headOption, Some(("one", "version-2")))
+      }
+    })
+  }
+
   store.test("the vectors accepted for a newer head are read by no query until that head is published: the earlier publication is ranked by its own") { db =>
     val shared = index("accepted-not-published")
     val wanted = List(0.6, 0.8, 0.0)

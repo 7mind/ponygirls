@@ -128,7 +128,7 @@ final class ClickHouseWaitSuite extends ServerSuite {
     assertEquals(line(ClickHouseWaitFailure("clickhouse-516", timedOut = false), ClickHouseStart.known),
       "service failure stage=database-wait code=clickhouse-516 error=ClickHouseWaitFailure message=\"database-unavailable\"")
     assertEquals(ClickHouseFailure.Kind.values.toVector.map(kind => line(new IllegalStateException("wrapped", ClickHouseFailure(kind)), ClickHouseStart.known)),
-      Vector("lease-ended", "store-unavailable", "store-fault").map(code => s"service failure stage=database-wait code=$code error=ClickHouseFailure message=\"$code\""))
+      Vector("lease-ended", "store-unavailable", "store-fault", "store-layout").map(code => s"service failure stage=database-wait code=$code error=ClickHouseFailure message=\"$code\""))
     assertEquals(line(ClickHouseFailure(ClickHouseFailure.Kind.Unavailable), PartialFunction.empty),
       "service failure stage=database-wait code=internal error=ClickHouseFailure message=\"unexpected failure\"")
   }

@@ -37,10 +37,10 @@ final class RequestLimitsSuite extends ServerSuite {
       * out for it, and the same read again. */
     def atTheLimit(unit: ReadView): (Vector[Long], Int, String, Int, Vector[Long]) = {
       unit.select(counting(2))(_.whole("rows"))
-      val last = 2 + 1000 - wire.requests.last.query.size
+      val last = 2 + 1000 - wire.read.query.size
       val answered = unit.select(counting(last))(_.whole("rows"))
-      asked.add(wire.requests.last)
-      val (fields, sent) = (wire.requests.last.query.size, wire.requests.size)
+      asked.add(wire.read)
+      val (fields, sent) = (wire.read.query.size, wire.requests.size)
       val refused = intercept[IllegalArgumentException](unit.select(counting(last + 1))(_.whole("rows"))).getMessage
       (answered, fields, refused, wire.requests.size - sent, unit.select(counting(last))(_.whole("rows")))
     }
@@ -54,7 +54,7 @@ final class RequestLimitsSuite extends ServerSuite {
           unit.put(row("item", "p001/own", "own"))
           val seen = atTheLimit(unit)
           unit.put(row("item", "after", "written after the refusal"))
-          (seen, wire.requests.last.query.count((name, _) => name == "query" || name.startsWith("snapshot_own_")))
+          (seen, wire.read.query.count((name, _) => name == "query" || name.startsWith("snapshot_own_")))
         }
         after <- engine.read(_.get("item", "after").map(_.body))
       } yield {
@@ -152,9 +152,9 @@ final class RequestLimitsSuite extends ServerSuite {
         alone <- engine.read { unit =>
           // Alone, the statement is the body of its request.
           ask(unit, padded(0, 0))
-          val room = 262144 - wire.requests.last.body.length
+          val room = 262144 - wire.read.body.length
           val answered = ask(unit, padded(room % 2, room / 2))
-          val (asked, sent) = (wire.requests.last, wire.requests.size)
+          val (asked, sent) = (wire.read, wire.requests.size)
           val refused = refusal(ask(unit, padded(room % 2 + 1, room / 2)))
           (answered, room, asked, refused, wire.requests.size - sent, ask(unit, padded(1, 1)))
         }
@@ -162,9 +162,9 @@ final class RequestLimitsSuite extends ServerSuite {
           // With a row of the unit's own under the declared table, the statement is the field `query` of the line.
           unit.put(row("item", "c", "own"))
           ask(unit, padded(0, 0))
-          val room = 131072 - encoded(wire.requests.last.query.toMap.apply("query"))
+          val room = 131072 - encoded(wire.read.query.toMap.apply("query"))
           val answered = ask(unit, padded(room, 0))
-          val (asked, sent) = (wire.requests.last, wire.requests.size)
+          val (asked, sent) = (wire.read, wire.requests.size)
           val refused = refusal(ask(unit, padded(room + 1, 0)))
           (answered, room, asked, refused, wire.requests.size - sent, ask(unit, padded(1, 1)))
         }
@@ -272,7 +272,7 @@ final class RequestLimitsSuite extends ServerSuite {
           val room = 4096 - measured(wire.requests.last, "own").head + 2
           unit.put(row("item", "own", body(room)))
           val (range, lineBesideRange, statement) = (ranged(unit), measured(wire.requests.last, "own"), selected(unit))
-          val lineBesideStatement = measured(wire.requests.last, "own")
+          val lineBesideStatement = measured(wire.read, "own")
           // The row's line in the block is longer than beside a read: the unit commits with a smaller row.
           unit.put(row("item", "own", "small"))
           (room, range, statement, lineBesideRange ++ lineBesideStatement)

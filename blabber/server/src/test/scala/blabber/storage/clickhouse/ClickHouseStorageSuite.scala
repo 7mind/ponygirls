@@ -501,7 +501,10 @@ final class ClickHouseStorageSuite extends ChatSuite {
         pull <- sent(world.pull(Bob, "pi:b1", after = 0))
         history <- sent(world.history(Alice))
         _ = assertEquals(chat(attach), List("opening read", "several reads", "block", "read-back"), "the room, its head, the counter, the creator's identity and the participants in one statement")
-        _ = assertEquals(chat(post), List("opening read", "several reads", "key of blabber.request", "block", "read-back"))
+        // The engine's two statements in the post's unit are of the index's work on the message's source: its statement
+        // that holds the recorded floor of collection against the unit's head, after the index's statement over the
+        // owners' preferences; and its own row, the stage floor, where the unit records the stage of the source's chunks.
+        _ = assertEquals(chat(post), List("opening read", "several reads", "key of blabber.request", "engine: floor", "engine: stage floor", "block", "read-back"))
         _ = assertEquals(post.count(_.startsWith("index: ")) > 0, true, "the message's source is put through the index in the post's unit")
         // A pull is two units. The first only reads its answer: the opening read, the participant with its room in
         // one statement and, where messages lie above the cursor, their range. The second is its step: the opening
@@ -822,6 +825,10 @@ object ClickHouseStorageSuite {
     else if (text.startsWith("SELECT groupArray(commit_id)")) "read-back"
     else if (text.startsWith("SELECT arrayMap(link -> link.1, links) AS slots")) "chain page"
     else if (text.startsWith("INSERT INTO retrieval_")) "index: staged insert"
+    // The engine's own: its statement after each statement over declared tables and each staged read, and its row
+    // as a unit that records a stage reads it.
+    else if (text.startsWith("SELECT (SELECT throwIf(max(n1) > {head:UInt64}, {snapshot_collected:String})")) "engine: floor"
+    else if (parameters.get("param_kind").contains("engine.floor")) "engine: stage floor"
     else if (parameters.contains("param_kind") && parameters.contains("param_key")) owner(s"key of ${parameters("param_kind")}")
     else if (parameters.contains("param_kind") && parameters.contains("param_limit")) owner(s"range of ${parameters("param_kind")}")
     else if (count("param_k") + count("param_r") > 0) owner("several reads")

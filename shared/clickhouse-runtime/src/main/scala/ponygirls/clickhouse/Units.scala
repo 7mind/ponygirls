@@ -3,6 +3,7 @@ package ponygirls.clickhouse
 import io.circe.Json
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletableFuture
+import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass
 import scala.concurrent.duration.*
 import scala.util.control.NonFatal
@@ -64,15 +65,16 @@ object ReadLimits {
     * The server's limit is on the fields of a request ([[RequestLimits.fields]], 1 000), which every statement keeps;
     * the two numbers are what a caller can count beforehand, and they are held against that limit by the count itself
     * ([[LargestCallFields]]). A call's request has the fields of every such statement of the engine (its settings and
-    * its query id), three for the snapshot and the bound, and its parameters: one for each kind among the keys, one
-    * for each key, and three for each range, or four when it has a bound.
+    * its query id), three for the snapshot and the bound, two for the messages of the engine's checks of the
+    * snapshot ([[Statements.Refusals]]), and its parameters: one for each kind among the keys, one for each key,
+    * and three for each range, or four when it has a bound.
     *
     * The first form of these bounds, 1 024 keys and 128 ranges, had not been sent to a server. Sent, that call is
     * refused: it has 1 449 fields. */
   val MaxKeys = 256
   val MaxRanges = 64
   /** The fields of the request of a call at the two bounds in its largest form, every key of a kind of its own and
-    * every range beyond a key: 808 today. Counted on the statement the engine builds for that call, as the client
+    * every range beyond a key: 812 today. Counted on the statement the engine builds for that call, as the client
     * counts the fields of every request it sends, so that it follows whatever the engine comes to send with every
     * statement; were it more than the server takes, the two bounds would promise a call that is then refused, and
     * no engine starts. */
@@ -118,7 +120,12 @@ object SnapshotTable {
 /** An adapter's own `SELECT` at a unit's snapshot (design 5.5): a filter, an order, an aggregate or a join over the
   * typed columns, a search over staged rows. `text` is one `SELECT` without a `FORMAT` clause; it reads the state
   * through `tables`, by their names, and takes its values through `parameters` (`{name:Type}` in the text; names that
-  * start with `snapshot_` are the engine's). See [[ReadView.select]] for what it may assume and must not do.
+  * start with `snapshot_` are the engine's). The text takes neither `{snapshot_expired:…}` nor
+  * `{snapshot_collected:…}`: those are the parameters under which the engine's own checks of the snapshot take
+  * their messages, and a statement whose text has a substitution of one, however it is spelled, is refused before
+  * it is sent ([[Statements.Refusals]], [[Substitutions]]). The names themselves are no parameter: a literal, an
+  * alias or a comment that holds one, or the whole spelling of a substitution, is the statement's own text and
+  * is sent. See [[ReadView.select]] for what it may assume and must not do.
   *
   * `within` is a bound of its own for this statement, in whole milliseconds: the server ends the statement once it has
   * run that long, and the read then fails `unit-too-long`, as a read after the snapshot's deadline does (it ends the
@@ -146,6 +153,11 @@ final case class SnapshotQuery(text: String, tables: List[SnapshotTable], parame
     tables.foreach(table => require(("\\b" + table.name + "\\b").r.findFirstIn(text).nonEmpty, "the statement does not read a table it declares"))
     parameters.foreach((name, _) => require(name.matches(Endpoint.Identifier) && !name.startsWith(SnapshotQuery.Reserved), "invalid parameter name"))
     require(parameters.map(_._1).distinct.size == parameters.size, "duplicate parameter")
+    // The message of each check of the engine's own travels as a parameter of the request, under a name of the
+    // engine's. A text that takes such a parameter, by a substitution in whatever spelling the server reads one,
+    // is refused, so that no `throwIf` of an adapter's has that parameter for its message. The name in a literal,
+    // as an alias or in a comment takes nothing, and is the adapter's to write.
+    require(!Substitutions.takes(text, Statements.Refusals.map(_._1).toSet), "a snapshot statement takes no message of the engine's own checks for a parameter")
   }
 }
 object SnapshotQuery {
@@ -156,12 +168,30 @@ object SnapshotQuery {
 /** What a unit of work reads: one state of the store, the state at the head the unit opened at (invariant I4: per kind
   * and key the version with the greatest slot not above the head, unless it is deleted).
   *
-  * Guarantees. Every read of the unit sees that state, whatever commits meanwhile, in this process or another, and
-  * sees no part of any other unit. Reads are exact.
+  * Guarantees. Every read of the unit that is answered sees that state, whatever commits meanwhile, in this
+  * process or another, and sees no part of any other unit. Reads are exact. Time is no fence for it: a read of the
+  * store's history is refused once a collection pass has recorded a floor above the unit's head (below), and what
+  * a unit at or above the floor is answered is that state provided no block is published after the server has
+  * forgotten the token of the slot it was sent for (the README's "What remains believed": no fence is built for
+  * it in this engine).
   *
-  * Limits. A snapshot is usable until the unit's deadline (the engine's unit duration from the opening read, by the
-  * server's clock): a later read fails `unit-too-long`. A read that the server or the network fails ends the unit
-  * `store-unavailable`; a unit whose read failed never commits, whatever its `work` returns.
+  * Limits. A read of the snapshot is admitted until the unit's deadline (the engine's unit duration from the opening
+  * read, by the server's clock): a statement that the server evaluates later fails `unit-too-long`, and one that it
+  * admitted before can be answered after. A read that sends no statement, because the unit's own writes
+  * answer it ([[get]] of a key the unit wrote, [[getAll]] of such keys alone), is held to the same duration by the
+  * engine's own clock, read before the opening statement was sent, as the beginning of the unit's commit is: a unit
+  * that outlived its duration is admitted no further read, whichever side would answer. The duration bounds no more
+  * than that: `work` can run on past it, and a unit that only reads, or wrote nothing, returns what `work` returns
+  * whenever it does, where none of its reads failed. A read that the server or the network fails ends the
+  * unit `store-unavailable`; a unit whose read failed never commits, whatever its `work` returns.
+  *
+  * The floor of collection. A snapshot is usable only while no collection pass has recorded a floor above its head:
+  * every read that the store answers checks the recorded floor, whatever the clock says, and fails `unit-too-long`
+  * below it, which ends the unit as a read after the deadline does ([[get]], [[range]] and [[getAll]] in their own
+  * statement; [[staged]] and [[select]] by a statement of the engine that follows them). A read that the unit's own
+  * writes answer is not checked: it sends nothing and tells nothing of the store's history, and its unit commits
+  * nothing. The check is no fence against a block that lands late below the floor (the README's "Every read checks
+  * the floor").
   */
 trait ReadView {
   /** The slot of the newest header when the unit opened, 0 for an empty log. */
@@ -203,13 +233,15 @@ trait ReadView {
     * holds and a caller cannot know it beforehand: an adapter matches that type and reads the same keys and ranges by
     * [[get]] and [[range]]. Neither refusal is a failed read: the unit goes on.
     *
-    * Failures. Those of [[get]] and [[range]]: `unit-too-long` after the snapshot's deadline, `store-unavailable`
-    * otherwise; each ends the unit. */
+    * Failures. Those of [[get]] and [[range]]: `unit-too-long` after the snapshot's deadline and below a recorded
+    * floor of collection, `store-unavailable` otherwise; each ends the unit. */
   def getAll(keys: Seq[(String, String)], ranges: Seq[KeyRange]): Found
   /** The rows of one stage of a staged table from ordinal `from` on, in ordinal order, at most `limit`. A staged row is
     * part of the unit's state only through a row of that state that names its stage (invariant I5): the caller passes
-    * stage ids it read from such rows and no others. The namespace, the source and the stage travel as the kind and
-    * the key of [[get]] do, within the same limit. */
+    * stage ids it read from such rows and no others. A stage that only a write of this unit's own names, recorded
+    * here and not yet committed, is not kept from a collection pass by that name: a read of it that succeeds can
+    * lack some or all of its rows ([[WriteView.record]]). The namespace, the source and the stage travel as
+    * the kind and the key of [[get]] do, within the same limit. */
   def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow]
   /** Runs the adapter's own `SELECT` at the unit's snapshot and reads each row of its answer by `decode`.
     *
@@ -224,7 +256,8 @@ trait ReadView {
     * predicate it would see versions of other snapshots, deleted rows and headers. It may read a staged table by its
     * name, but only the rows of stages that rows of its declared tables name, in the same statement (for example
     * `WHERE (source, stage) IN (SELECT key, body FROM heads)`): rows under any other stage are not part of any state
-    * (invariant I5). It must not rely on the server's clock (`now()`): the unit's clock is [[stamp]], passed as a
+    * (invariant I5), and the rows of a stage that only a put of this unit's own names can be gone, as for [[staged]].
+    * It must not rely on the server's clock (`now()`): the unit's clock is [[stamp]], passed as a
     * parameter. It cannot write: the statement runs read-only.
     *
     * Limits. The snapshot's deadline is enforced through the declared tables, so every declared table must be read
@@ -239,7 +272,8 @@ trait ReadView {
     * limit is refused here with an `IllegalArgumentException` that names the limit, before anything is sent, and the
     * unit goes on: the caller asked too much.
     *
-    * Failures. `unit-too-long` after the snapshot's deadline, and when the statement ran for the bound it was given
+    * Failures. `unit-too-long` after the snapshot's deadline, below a recorded floor of collection (told by the
+    * engine's statement that follows this one: `decode` is given no row then), and when the statement ran for the bound it was given
     * ([[SnapshotQuery.within]]; a bound above the engine's bound for every statement, or less than a second below
     * the client's wait, is refused here with an `IllegalArgumentException`, before anything is sent).
     * `store-unavailable` when the server or the network
@@ -252,9 +286,12 @@ trait ReadView {
 /** What a unit of work that may write does. Its writes are the unit's own until the commit: its later reads see them
   * (design 5.5), nobody else does.
   *
-  * Guarantees. All writes of the unit become visible together, in one block of `control`, or not at all (I1). The unit
-  * commits only in the slot after the head it read, so nothing committed between its reads and its writes: they are one
-  * serial step (I6). A unit that writes nothing commits nothing and takes no slot.
+  * Guarantees. All writes of the unit become visible together, in one block of `control`, or not at all (I1). The
+  * unit's block names the head it read as its `prev` and is sent first for the slot after that head, and for the next
+  * slot, with the same `prev`, only after it was acknowledged and its slot read back empty ([[Writer]]). Under the
+  * protocol's assumptions (the README's "The commit protocol" and "What remains believed") nothing committed between
+  * the unit's reads and its writes: they are one serial step (I6). A unit that writes nothing commits nothing and
+  * takes no slot.
   *
   * Limits. One block: the unit's row versions and their bytes are bounded, and so is the JSON form of each
   * ([[UnitLimits.rowJson]]: `unit-too-large`), and the unit's duration from the opening read (`unit-too-long`).
@@ -275,7 +312,58 @@ trait WriteView extends ReadView {
     * refuses the unit's block once the earliest such instant has passed (`lease-ended`). */
   def relyOnLease(until: Long): Unit
   /** Records a stage: returns its id for the row that will name it. The stage takes no more rows, and no other unit can
-    * record it, whatever becomes of this one. */
+    * record it, whatever becomes of this one.
+    *
+    * The stage is one that this unit's engine opened ([[staging]], [[ClickHouseEngine.staging]]): its rows are in that
+    * engine's database, where a reader of the row that names it will look for them. A stage opened through another
+    * engine (another database, on this server or elsewhere, though the staged table has the same name there) is
+    * refused with an `IllegalArgumentException`, like a malformed row: nothing is sent, the unit can go on, and the
+    * stage is as it was, for a unit of its own engine to record.
+    *
+    * The stage is young, and not below the stage floor of this unit's head: two checks, in this order. One whose stamp is
+    * longer before this unit's opening read than the staging horizon ([[CollectionLimits.stagingHorizon]], an hour
+    * in production; both by the server's clock) is refused with [[StageTooOld]], at no cost: nothing is read of the
+    * store for it. Only then is the stage's opening stamp held against the stage floor which the store records at
+    * this unit's head ([[Floor.stages]]): one below it is refused with [[StageTooOld]] as well, and an equal one
+    * passes; the rows of the stages below it that no version in `control` names are a collection pass's to remove,
+    * and one may have removed this one's. The unit reads that instant once, by one read of the engine's row at its snapshot, the first time
+    * it records a stage whose age passes, and keeps it: a stage floor that a pass records while the unit is open is
+    * not read. Recording is not publication: the id returned here is named by a put of this unit, which is the
+    * unit's own until its block lands, and a pass's delete reads the names in `control` alone: until then the name
+    * keeps none of the stage's rows from a pass, and a read of the stage by it that succeeds can lack some or all of
+    * them ([[ReadView.staged]]). That read of the stage floor is
+    * what keeps a published row
+    * from naming a stage without rows, whatever the staging horizons of the engines over the store are, under
+    * one proviso: no row names a stage whose rows a pass removed, provided no block is published after the
+    * server has forgotten the token of the slot it was sent for. Under it every published header names as its
+    * `prev` the newest header below its slot, and no slot holds more than one, so a unit whose block is published
+    * above the slot of a pass's unit had that slot or a later one for its head, and where it recorded a stage whose
+    * age passed it read that pass's stage floor, or a later one. (A block is sent for the slot after the head its
+    * unit read, and
+    * past a slot only after it was acknowledged and that slot read back empty: while the caller waits, only
+    * where the slot is read empty once more beside no recorded floor above it, a token used up without a block;
+    * after the caller was told `outcome-unknown` at its deadline, by the empty read-back alone, where the
+    * server's bound on a block's age and the slot's token keep it from being published past a slot that a pass
+    * emptied, and the engine does not.) The proviso fails by a block that the
+    * server holds from its constraints until that token is forgotten, which happens when the window has passed
+    * it, whatever was collected, and when a pass has deleted the slot's part; and by a clock set back under a
+    * block on its way. No fence is built for it in this engine ([[Collector.remove]]; the README's "What remains
+    * believed"). A stage so refused
+    * is spent, as
+    * after an `INSERT` that was not acknowledged: it takes no more rows and no unit records it, its rows are
+    * staged again under a new stage, and the unit can go on. The new stage is judged by the same two checks of
+    * the unit that records it: passing one says nothing of the other, and who kept a stage's stamp, a unit or
+    * the one reading of a staging call, plays no part in either. [[StageTooOld]] says which of the two refused,
+    * and for the stage floor the instant and how far it is ahead of this unit's opening read
+    * ([[StageTooOld.ahead]]: of that read and not of the clock when `record` runs, so that no refusal says whether
+    * a stage opened by the clock as it is then passes). A stamp that this unit or a staging call kept from a clock
+    * that had stepped forward can be at or above the stage floor and is not guaranteed to be (the README's "The
+    * stage floor"). A floor row
+    * of a layout that is not this engine's, read for a stage whose age passed, makes `record` throw `store-layout`,
+    * and the unit sends no block, also where its `work` catches that; its caller is told what escapes `work`, else
+    * the first failure that a read of the unit kept. The rules hold together and in this order: a stage of another
+    * engine is
+    * refused as that, whatever its age, and is not spent. */
   def record(stage: Stage): String
   /** Stages opened here are used as any other; staging inside a unit holds the queue while it lasts. */
   def staging: Staging
@@ -297,8 +385,10 @@ trait WriteView extends ReadView {
     * `record` returned must not be written. The put that would have named the stage is dropped, so no committed row
     * names it and no reader that keeps invariant I5 (stage ids are taken from rows of the state) ever reads its rows;
     * [[ReadView.staged]] and an adapter's statement would read them for a caller that passed the id all the same. They
-    * stay in the table until collection removes the rows of stages that nothing names (design 5.8: not built). A
-    * stage that was opened inside the scope and not recorded is open as before.
+    * stay in the table until a collection pass removes the rows of stages that nothing names
+    * ([[ClickHouseEngine.collect]]), which one may do only in a table that declares what names its stages
+    * ([[StagedTable.named]]), and only below a recorded stage floor. A stage that was opened inside the scope and
+    * not recorded is open as before.
     *
     * Limits. A scope does not undo what `work` did elsewhere, and it is no unit: nothing is committed when it ends, and
     * a failure of the store inside it is the unit's. A read that failed inside a scope ends the unit as any failed
@@ -310,7 +400,9 @@ trait WriteView extends ReadView {
 /** The bounds of a unit of work.
   *
   * @param duration how long a unit may last from its opening read; equal to the `not_stale` bound of the `control`
-  *   table, which is what the server enforces
+  *   table, which is what the server enforces. At most [[ControlTable.MaxStaleSeconds]] (159 s): a slot's token must
+  *   outlive every block for that slot that can still land, and the window covers no longer bound
+  *   ([[ControlTable.covers]]). (An hour was admitted, beside the same window.)
   * @param rows the row versions of one block, header included
   * @param bytes the engine's measure of one block (an upper bound of what ClickHouse counts for it)
   * @param repeatPause the pause between two attempts while a commit is in doubt
@@ -332,7 +424,10 @@ final case class UnitLimits(duration: FiniteDuration, rows: Int, bytes: Long, re
   private[clickhouse] def jsonObject: (String, String) = "input_format_json_max_object_size" -> (rowJson.toLong + UnitLimits.RowJsonRoom).toString
   def validate(): Unit = {
     require(rowJson >= 1024 && rowJson <= UnitLimits.MaxRowJson, "invalid row bound")
-    require(duration >= 1.second && duration <= 1.hour && duration.toMillis % 1000 == 0, "invalid unit duration")
+    require(duration >= 1.second && duration.toMillis % 1000 == 0, "invalid unit duration")
+    // The unit's duration is the `not_stale` bound of the table the engine makes: no longer than the window covers.
+    require(duration.toSeconds <= ControlTable.MaxStaleSeconds && ControlTable.covers(duration.toSeconds, ControlTable.DeduplicationWindow),
+      s"a unit's duration is at most ${ControlTable.MaxStaleSeconds} s: the deduplication window covers no longer bound")
     require(rows >= 2 && rows <= UnitLimits.MaxRows, "invalid row bound")
     require(bytes >= 1 && bytes <= UnitLimits.MaxBytes, "invalid byte bound")
     require(repeatPause >= 1.millis && repeatPause <= 1.minute, "invalid repeat pause")
@@ -379,15 +474,98 @@ private[clickhouse] final class FaultLatch {
   def whenRaised: CompletableFuture[Unit] = told
 }
 
-/** The opening read of a unit: the head, the server's stamp, the local reading before it was sent and the snapshot's
-  * deadline on the server's clock. */
-private[clickhouse] final case class Snapshot(head: Long, stamp: Long, openedAt: Long, deadline: Long)
+/** The server's clock as one engine reads it, and the engine's fault when it goes back (owner decision Q317: "the
+  * engine also raises its fault when it sees the server's clock go back").
+  *
+  * Every reading of the server's clock by an engine passes here: the opening read of every unit, which reads the
+  * head and the clock in one statement, the same read in each round of a close and in a pass that goes on at the
+  * recorded floor, and the reading for the stages of a staging call outside a unit.
+  *
+  * What compares. A stamp with the greatest stamp that this engine had accepted when the stamp's reading began,
+  * whichever of its threads read either: the writer's, a reader's, a pass's. That baseline is sampled once, before
+  * the reading's statement is executed ([[reading]]), and not at the moment the request leaves. A statement that is
+  * sent after the sample is read by the server after the statements of the stamps in it, so on a clock that does
+  * not go back its stamp is not the earlier one. Stamps of readings that were under way together are not compared,
+  * also where one was answered between the other's sample and its sending: several connections are answered in any
+  * order, and the later answer may hold the earlier stamp. So no order of answers raises the fault, and the
+  * tolerance has nothing of that kind to cover; and a stamp is not held against one that was accepted after its own
+  * reading's sample, however far below that one it is.
+  *
+  * The tolerance ([[ServerClock.Tolerance]], 100 ms): a stamp earlier by more than it is a clock that was stepped
+  * back. A clock that is slewed never goes back at all, however fast it is corrected. What sets a clock back is a
+  * step: ntpd steps where it is off by more than 128 ms, systemd-timesyncd by more than 400 ms, chrony where its
+  * configuration lets it (`makestep`: more than a second in its first three corrections, as distributed), and a
+  * leap second that is not smeared is a second; each is beyond the tolerance. Below it is what is no step of an
+  * administrator or a time service: a virtual machine moved to a host whose own clock is some milliseconds behind
+  * continues from that clock, and is slewed from there. (A machine that was suspended resumes behind the time and
+  * is set forward.) What a step within the tolerance does is lengthen what the clock bounds, a snapshot's deadline,
+  * a block's life and a lease, by less than a tenth of the shortest unit an engine may have, a second.
+  *
+  * The fault is the engine's and not the store's ([[ClickHouseEngine.faulted]]): the units this engine has open
+  * carry stamps of a clock that is no longer the server's. Every later unit fails `store-fault` and the service
+  * stops; an engine opened anew reads the clock as it is and serves. A unit whose block was sent when its close
+  * reads the earlier stamp is told `outcome-unknown`, as for everything that goes wrong after a block was sent.
+  *
+  * What the fault does not do. It ends no unit that is open: the latch is asked where a unit starts
+  * ([[Writer.run]], [[Reader.run]]). A unit that was open when another reading raised it runs to its end, sends its
+  * block with the stamp of its opening read, and goes on sending a commit in doubt again; the engine's sending ends
+  * when its service stops. What bounds such a block is `not_stale` by its stamp, on a clock that went back by the
+  * step, and the server's check of the head at every commit once that is built (slice X7). The fence in the commit
+  * path, which would tell a block that was not sent from a commit in doubt, is that slice's, which rewrites the
+  * resending.
+  *
+  * What it does not see: a step while the engine reads nothing (between two units, or under units that send no
+  * opening read meanwhile: a step back that the clock has made up for at the next reading shows no earlier stamp);
+  * a step forward, which no reading tells from time that passed; and a step back under an engine that has read
+  * nothing yet. A request that an intermediary kept is not reached by a fault of the engine that sent it. */
+private[clickhouse] final class ServerClock(client: ClickHouseClient, fault: FaultLatch, tolerance: FiniteDuration = ServerClock.Tolerance) {
+  private val latest = new java.util.concurrent.atomic.AtomicLong(Long.MinValue)
+
+  /** The head and the server's clock in one statement ([[Statements.headAndStamp]]), awaited as every statement or,
+    * with `within`, for that long.
+    * @throws ClickHouseFailure `store-fault`, raised here, when the stamp is earlier, by more than the tolerance,
+    *   than the greatest stamp the engine had accepted when this reading began */
+  def headAndStamp(within: Option[FiniteDuration] = None): Answer[(Long, Long)] = reading[(Long, Long)](_._2) {
+    def read(row: Record): (Long, Long) = (row.whole("head"), row.whole("stamp"))
+    within.fold(client.bounded(Statements.headAndStamp, Statements.OneRowAnswer)(read))(wait => client.bounded(Statements.headAndStamp, Statements.OneRowAnswer, wait)(read))
+  }
+  /** The server's clock alone ([[Statements.stamp]]). */
+  def stamp(): Answer[Long] = reading[Long](identity)(client.bounded(Statements.stamp, Statements.OneRowAnswer)(_.whole("stamp")))
+
+  private def reading[A](stamp: A => Long)(statement: => Answer[A]): Answer[A] = {
+    val before = latest.get
+    val answer = statement
+    answer match {
+      case Answer.Done(Vector(read)) =>
+        val now = stamp(read)
+        if (before != Long.MinValue && now < before - tolerance.toMillis) throw fault.raise()
+        latest.accumulateAndGet(now, (one, other) => one.max(other))
+      case _ => ()
+    }
+    answer
+  }
+}
+private[clickhouse] object ServerClock {
+  /** How much earlier than a stamp read before a stamp may be without the clock having been stepped back. */
+  val Tolerance: FiniteDuration = 100.millis
+}
+
+/** The opening read of a unit: the head, the server's stamp, the local reading before it was sent, the snapshot's
+  * deadline on the server's clock, and the clock the local reading is of. */
+private[clickhouse] final case class Snapshot(head: Long, stamp: Long, openedAt: Long, deadline: Long, pace: Pace = Pace.system) {
+  /** Whether the unit has outlived its duration by the engine's own clock, counted from before the opening statement
+    * was sent: so not later than the server ends the snapshot, where the two clocks run alike. What a read that
+    * sends no statement is held to ([[Reads.own]]); the commit is refused by the same count before its block is
+    * sent ([[Writer.run]]). It ends no `work` and no unit: a unit that only reads, or wrote nothing, returns its
+    * result whenever its `work` returns. */
+  def outlived: Boolean = pace.nanos() - openedAt >= (deadline - stamp) * 1000000L
+}
 private[clickhouse] object Snapshot {
   /** The opening read (5.2 step 1): one statement returns the head and the server's clock. */
-  def open(client: ClickHouseClient, limits: UnitLimits, pace: Pace): Snapshot = {
+  def open(clock: ServerClock, limits: UnitLimits, pace: Pace): Snapshot = {
     val openedAt = pace.nanos()
-    client.rows(Statements.headAndStamp)(row => (row.whole("head"), row.whole("stamp"))) match {
-      case Answer.Done(Vector((head, stamp))) => Snapshot(head, stamp, openedAt, stamp + limits.duration.toMillis)
+    clock.headAndStamp() match {
+      case Answer.Done(Vector((head, stamp))) => Snapshot(head, stamp, openedAt, stamp + limits.duration.toMillis, pace)
       case other => throw Statements.unavailable(other)
     }
   }
@@ -396,21 +574,124 @@ private[clickhouse] object Snapshot {
 private[clickhouse] object Statements {
   private val Point = List("max_threads" -> "1")
   private val Commit = "'" + Rows.HeaderKind + "'"
-  /** `throwIf` raises this exception code; only the snapshot's deadline does so in the engine's statements. */
+  /** `throwIf` raises this exception code, whoever wrote the `throwIf`: the engine's two checks of a snapshot, its
+    * deadline and the recorded floor ([[Kept]]), and any `throwIf` of an adapter's own statement. So the code alone
+    * does not say that a snapshot was refused, and neither do words in the error's text, which an adapter's message
+    * can hold as well: the engine's checks are told by messages that are made for one sending of one statement
+    * ([[refusals]], [[Answer.Expired]]). */
   val Expired = 395
+  /** The word of the engine's check of a snapshot's deadline, and of its check of the recorded floor: what an
+    * operator reads in the server's log. Neither says by itself that the engine refused anything. */
+  val Deadline = "snapshot-expired"
+  val Floored = "snapshot-collected"
+  /** The engine's two checks, each by the parameter under which a statement takes its message, with its word. A
+    * check is written `throwIf(<condition>, {<name>:String})`: the message is no text of the statement but a value
+    * that the client gives at each sending ([[refusals]]). `throwIf` takes it, as it takes any constant; a message
+    * read from a row it refuses (observed on 26.10.4.207, probe `p01` of X9-2). The parameters are the engine's:
+    * an adapter's statement whose text takes either by a substitution is refused before it is sent
+    * ([[SnapshotQuery]]). */
+  private[clickhouse] val Refusals: List[(String, String)] = List("snapshot_expired" -> Deadline, "snapshot_collected" -> Floored)
+  /** The checks that `statement` carries, by the parameters of [[Refusals]] that its text takes by a substitution
+    * ([[Substitutions]]: the name in a literal or a comment of an adapter's text is no check), each with its
+    * message for one sending: the check's word and `mark`, which is drawn once for the sending and only if the
+    * statement carries a check. What the client sends as the parameters, and what alone it takes for the engine's
+    * refusal of that sending: an error that begins with one of these messages. So the refusal is tied to the check
+    * that was sent: a statement without the floor's check is never told a collected snapshot by its own answer,
+    * and an error that holds the words, the mark of another sending, or anything else is the statement's own. */
+  private[clickhouse] def refusals(statement: Statement, mark: () => String): List[(String, String)] = {
+    val carried = Refusals.filter((name, _) => Substitutions.takes(statement.text, Set(name)))
+    if (carried.isEmpty) Nil else { val drawn = mark(); carried.map((name, word) => name -> s"$word $drawn") }
+  }
   /** The server ended a statement at its `max_execution_time` (observed on 26.10.4.207: HTTP 408 with this code). */
   val TimedOut = 159
   /** A scalar subquery is evaluated whatever the rest of the statement selects (observed: a plain condition is not
     * when no row reaches it). */
-  private def alive(deadline: String): String = s"(SELECT throwIf(now64(3) > fromUnixTimestamp64Milli({$deadline:Int64}), 'snapshot-expired')) = 0"
+  private def alive(deadline: String): String = s"(SELECT throwIf(now64(3) > fromUnixTimestamp64Milli({$deadline:Int64}), {${Refusals(0)._1}:String})) = 0"
   private val Alive = alive("deadline")
+
+  /** The recorded floor against a snapshot's head (owner decision Q317: every read checks the floor): true while no
+    * collection pass has recorded a floor above the head named by the parameter `head`; where one has, the statement
+    * fails as it does after the snapshot's deadline ([[Expired]]: `unit-too-long`). A scalar subquery, as the deadline
+    * is and for the same reason: it is evaluated whatever rows the statement finds, so that an empty result is always
+    * the result of a snapshot that was not refused. `max(n1)` over the versions of the engine's row is the newest
+    * floor: floors only rise ([[Collector.move]]), and no pass removes the newest version of a key that is no delete,
+    * as the engine's row never is. A store that no
+    * pass has collected has no such row: the aggregate over nothing is one row with 0, and nothing is refused.
+    *
+    * Why reading the floor in the same statement is enough for rows of `control`.
+    *  1. A pass records its floor before it removes anything: the floor's unit is committed and read back before the
+    *     first delete is sent ([[ClickHouseEngine.collect]]), and a delete removes a row by writing a part anew, later
+    *     still. So a set of parts of `control` that lacks a row which a delete at floor F removed was made after
+    *     the block with F's row was added: it holds that row, or a later floor's. (A row is gone for a read only
+    *     with its part: [[OneState]] sends `apply_mutations_on_fly = 0`. With that setting on in a profile the
+    *     server applies a delete it has taken and not yet written, where its condition is a plain one, to what a
+    *     statement reads: a header below the floor was gone before its part was replaced; and it fails every read
+    *     of a table for which a delete with a subquery waits, with code 36. Observed, probe `p02`.)
+    *  2. The statement reads its rows and the floor from one set of parts. The server gives every read of a table
+    *     inside one statement the same snapshot of the table (`enable_shared_storage_snapshot_in_query`, its
+    *     default; [[OneState]] sends it with the statement, so that no profile decides it).
+    *  3. So when the floor the statement reads is at most its head, every delete whose work its rows can show was
+    *     sent at a floor at most its head, and such a delete removes nothing of the state at that head: a version
+    *     that a newer one at or below the floor supersedes is not the newest at or below a head from the floor on,
+    *     and a delete that is alone there is told by its key not being there.
+    * Observed on 26.10.4.207, with a statement held at each snapshot it takes while a second connection moves the
+    * floor and waits for the delete (`.local/storage-ports/evidence/engine-floor-check/probes/p01`): with the shared
+    * snapshot the statement answers the rows and the floor of one instant, both before the pass or both after; with
+    * it off the server takes the snapshot of a statement's table before that of the subquery in its condition, so
+    * the floor is read after the rows, which is sound as well (a floor at most the head afterwards was at most the
+    * head before). In no arrangement were rows of after the pass answered beside a floor of before it.
+    *
+    * It is not enough for rows of another table, which the server reads at an instant of its own: a staged read and
+    * an adapter's statement are followed by a statement that reads the floor again ([[stillKept]]). */
+  private def kept(head: String): String =
+    s"(SELECT throwIf(max(n1) > {$head:UInt64}, {${Refusals(1)._1}:String}) FROM control WHERE kind = '${Rows.FloorKind}' AND key = '${Rows.FloorKey}') = 0"
+  private val Kept = kept("head")
+  /** Travels with every statement that reads a table of the engine's, `control` or a staged table: a row is gone
+    * for the statement only when a delete has replaced its part, whatever a profile of the server says. With
+    * `apply_mutations_on_fly` on in a profile the server applies a delete that it has taken and not yet written to
+    * what a statement reads, where the delete's condition is a plain one, and fails every read of a table for
+    * which a delete with a subquery waits, with code 36: a pass's deletes are of both kinds. The reads that carry
+    * the floor's check sent it from the first ([[OneState]]); the engine's other reads took the profile's value, and
+    * under such a profile a unit failed `store-unavailable` at a head that nothing was wrong with while a delete
+    * waited: at its opening read, before any checked read was reached, at an adapter's statement, at a staged read
+    * beside a delete of its staged table, at the read-back of its block, and a start at its read of the recorded
+    * floor (the second review of slice X8, its third round; `ProfileSuite` holds each beside deletes that the
+    * server holds back). It is sent by every read of the engine's now: these, the slot read with the floor, and a
+    * pass's counts. Not by the clock alone, which reads no table, nor by the server's list of unfinished deletes,
+    * which is the server's own. */
+  private[clickhouse] val ByParts = List("apply_mutations_on_fly" -> "0")
+  /** Travels with every statement that carries [[Kept]]: its rows and the floor are read from one set of parts
+    * (the shared snapshot), and a row is gone from that set only when a delete has replaced its part
+    * ([[ByParts]]'s setting, in the place it had before every read sent it). */
+  private val OneState = List("enable_shared_storage_snapshot_in_query" -> "1", "apply_mutations_on_fly" -> "0")
   private val Own = "seq, key, deleted, body, s1, s2, n1, n2, t1, a1, a2"
   private val Version = "seq, key, deleted, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1) AS t1, a1, a2"
 
-  /** The head (the newest header, void or not) and the server's clock, in one statement (design 5.2 step 1). */
+  /** What the answers of the protocol's own reads may be, each by its form: they travel with a bound of their own
+    * ([[ClickHouseClient.bounded]]) and not under the engine's bound for an answer's rows
+    * ([[EngineConfig.maxAnswerBytes]]), which is for data: an engine that reads its data in small answers still has
+    * to open its units, check its chain and resolve its commits (the second review of slice X8: with answers bounded
+    * at 40 bytes the read-back of a slot, 53 bytes with one header, was a lost answer at every attempt).
+    *
+    * One row of numbers: the head and the clock ([[headAndStamp]]: two numbers of twenty digits at the most, in
+    * quotes under a profile that writes them so, 61 bytes), the clock alone ([[stamp]]), the floor's statement
+    * ([[stillKept]], 11 bytes) and the newest header older than the horizon ([[olderThan]], 35 bytes). */
+  val OneRowAnswer = 128L
+  /** A slot's read-back ([[slot]]): the commit ids of its headers. A slot holds one header, whose id is 41 bytes at
+    * the most; the allowance takes some ninety, so that a slot with several is read, and told as the fault it is. */
+  val SlotAnswer = 4096L
+  /** A page of the chain ([[headers]]) of `limit` headers: a slot and a `prev` each, of twenty digits at the most, in
+    * quotes and with a comma, 46 bytes a header, and the row around them: 460 128 bytes in production. */
+  def pageAnswer(limit: Int): Long = OneRowAnswer + 46L * limit
+
+  /** The head (the newest header, void or not) and the server's clock, in one statement (design 5.2 step 1): the
+    * opening read of a unit, and the read of each round of the close, whose void header carries its stamp and is sent
+    * only while its head is the one the unit read. */
   val headAndStamp: Statement = Statement(
     s"SELECT ifNull((SELECT seq FROM control WHERE kind = $Commit ORDER BY key DESC LIMIT 1), 0) AS head, toUnixTimestamp64Milli(now64(3)) AS stamp FORMAT JSONEachRow",
-    Nil, Point, Payload.Alone)
+    Nil, ByParts ++ Point, Payload.Alone)
+  /** The server's clock alone: what the stages of a staging call outside a unit take their ids from, read once for
+    * the call ([[Staging]]). A unit, and the close of one, read the clock with the head ([[headAndStamp]]). */
   val stamp: Statement = Statement("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp FORMAT JSONEachRow", Nil, Point, Payload.Alone)
 
   def register(session: String): Statement = Statement("INSERT INTO incarnation FORMAT JSONEachRow", Nil, Nil,
@@ -436,36 +717,46 @@ private[clickhouse] object Statements {
     * whatever the slot holds: an empty slot is a row with no id, and a 200 without a row is no answer at all (what an
     * intermediary, or a statement broken off at a limit, can return). */
   def slot(slot: Long): Statement = Statement(s"SELECT groupArray(commit_id) AS holders FROM control WHERE kind = $Commit AND key = {key:String} FORMAT JSONEachRow",
-    List("key" -> Parameter.Text(Rows.slotKey(slot))), Point, Payload.Alone)
+    List("key" -> Parameter.Text(Rows.slotKey(slot))), ByParts ++ Point, Payload.Alone)
 
   /** The headers after `after` (all of them: `None`) up to `head`, in slot order, at most `limit`: one row of two
     * arrays, for the same reason as [[slot]]: "no header" is a row with empty arrays. */
   def headers(after: Option[Long], head: Long, limit: Int): Statement = Statement(
     "SELECT arrayMap(link -> link.1, links) AS slots, arrayMap(link -> link.2, links) AS prevs FROM (SELECT arraySort(groupArray((seq, prev))) AS links FROM (" +
-      s"SELECT seq, prev FROM control WHERE kind = $Commit AND key > {after:String} AND key <= {head:String} ORDER BY key ASC LIMIT {limit:UInt64})) FORMAT JSONEachRow",
-    List("after" -> Parameter.Text(after.fold("")(Rows.slotKey)), "head" -> Parameter.Text(Rows.slotKey(head)), "limit" -> Parameter.Whole(limit.toLong)), Point, Payload.Alone)
+      s"SELECT seq, prev FROM control WHERE kind = $Commit AND key > {after:String} AND key <= {head:String} AND ${kept("slot")} ORDER BY key ASC LIMIT {limit:UInt64})) FORMAT JSONEachRow",
+    List("after" -> Parameter.Text(after.fold("")(Rows.slotKey)), "head" -> Parameter.Text(Rows.slotKey(head)), "limit" -> Parameter.Whole(limit.toLong), "slot" -> Parameter.Whole(head)),
+    OneState ++ Point, Payload.Alone)
 
   private def snapshot(at: Snapshot): List[(String, Parameter)] = List("head" -> Parameter.Whole(at.head), "deadline" -> Parameter.Whole(at.deadline))
 
   /** The newest version of one key at the snapshot (design 5.5). */
   def point(at: Snapshot, kind: String, key: String): Statement = Statement(
-    s"SELECT $Version FROM control WHERE kind = {kind:String} AND key = {key:String} AND seq <= {head:UInt64} AND $Alive ORDER BY seq DESC LIMIT 1 FORMAT JSONEachRow",
-    List("kind" -> Parameter.Text(kind), "key" -> Parameter.Text(key)) ++ snapshot(at), Point, Payload.Alone)
+    s"SELECT $Version FROM control WHERE kind = {kind:String} AND key = {key:String} AND seq <= {head:UInt64} AND $Alive AND $Kept ORDER BY seq DESC LIMIT 1 FORMAT JSONEachRow",
+    List("kind" -> Parameter.Text(kind), "key" -> Parameter.Text(key)) ++ snapshot(at), OneState ++ Point, Payload.Alone)
 
   /** The newest version per key of a range at the snapshot, over the committed versions and the unit's own of that
     * kind, which travel beside the statement as the table `overlay` (design 5.5). */
   def range(at: Snapshot, range: KeyRange, own: Vector[Change], limits: UnitLimits = UnitLimits.production): Statement = {
     val direction = if (range.reverse) "DESC" else "ASC"
     val keys = "startsWith(key, {prefix:String})" + range.beyond.fold("")(_ => if (range.reverse) " AND key < {beyond:String}" else " AND key > {beyond:String}")
-    val committed = s"SELECT $Version FROM control WHERE kind = {kind:String} AND $keys AND seq <= {head:UInt64} AND $Alive"
+    val committed = s"SELECT $Version FROM control WHERE kind = {kind:String} AND $keys AND seq <= {head:UInt64} AND $Alive AND $Kept"
     val versions = if (own.isEmpty) committed else s"$committed UNION ALL SELECT $Own FROM overlay WHERE $keys"
     Statement(
       s"SELECT key, body, s1, s2, n1, n2, t1, a1, a2 FROM (SELECT * FROM ($versions) ORDER BY key $direction, seq DESC LIMIT 1 BY key) WHERE deleted = 0 ORDER BY key $direction LIMIT {limit:UInt64} FORMAT JSONEachRow",
       List("kind" -> Parameter.Text(range.kind), "prefix" -> Parameter.Text(range.prefix), "limit" -> Parameter.Whole(range.limit.toLong)) ++
         range.beyond.map(key => "beyond" -> Parameter.Text(key)) ++ snapshot(at),
-      if (own.isEmpty) Nil else List(limits.jsonObject),
+      if (own.isEmpty) OneState else OneState :+ limits.jsonObject,
       if (own.isEmpty) Payload.Alone else Payload.Tables(List(ExternalTable("overlay", Rows.OverlayStructure, Rows.overlay(at.head + 1, own, limits.rowJson)))))
   }
+
+  /** The newest header at the snapshot whose stamp (`issued_at`) is before `before` (the server's clock,
+    * milliseconds): what a collection pass takes for the candidate of its floor. A unit's header carries its opening
+    * read, a void header the reading of the close's round that sent it. One row with the slot, or with none. */
+  def olderThan(at: Snapshot, before: Long): Statement = Statement(
+    s"SELECT groupArray(seq) AS slots FROM (SELECT seq FROM control WHERE kind = $Commit AND key <= {head:String} AND issued_at < fromUnixTimestamp64Milli({before:Int64}) " +
+      s"AND $Alive AND ${kept("slot")} ORDER BY key DESC LIMIT 1) FORMAT JSONEachRow",
+    List("head" -> Parameter.Text(Rows.slotKey(at.head)), "before" -> Parameter.Whole(before.max(0L)), "deadline" -> Parameter.Whole(at.deadline), "slot" -> Parameter.Whole(at.head)),
+    OneState ++ Point, Payload.Alone)
 
   /** The columns of an answer of [[all]], in the order of the tuple a row travels in inside the statement. */
   val Columns = List("kinds", "keys", "bodies", "s1s", "s2s", "n1s", "n2s", "t1s", "a1s", "a2s")
@@ -497,14 +788,14 @@ private[clickhouse] object Statements {
       s"SELECT arrayConcat(${picks.mkString(", ")}) AS found FROM (" +
       "SELECT kind, key, (toString(kind), key, newest.2, newest.3, newest.4, newest.5, newest.6, newest.7, newest.8, newest.9) AS row FROM (" +
       "SELECT kind, key, argMax((deleted, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1), a1, a2), seq) AS newest FROM control " +
-      s"WHERE ($wanted) AND seq <= {head:UInt64} AND $Alive GROUP BY kind, key) WHERE newest.1 = 0)))) FORMAT JSONEachRow"
+      s"WHERE ($wanted) AND seq <= {head:UInt64} AND $Alive AND $Kept GROUP BY kind, key) WHERE newest.1 = 0)))) FORMAT JSONEachRow"
     val parameters = kinds.toList.sortBy(_._2).map((kind, index) => s"k$index" -> Parameter.Text(kind)) ++
       keys.zipWithIndex.map { case ((_, key), index) => s"v$index" -> Parameter.Text(key) } ++
       ranges.zipWithIndex.flatMap { case ((range, reach), index) =>
         List(s"rk$index" -> Parameter.Text(range.kind), s"rp$index" -> Parameter.Text(range.prefix)) ++ range.beyond.map(bound => s"rb$index" -> Parameter.Text(bound)) ++
           List(s"rl$index" -> Parameter.Whole(reach))
       } ++ List("most" -> Parameter.Whole(most)) ++ snapshot(at)
-    Statement(text, parameters, Point, Payload.Alone)
+    Statement(text, parameters, OneState ++ Point, Payload.Alone)
   }
 
   /** An adapter's statement at the snapshot: each declared table is a common table expression, the newest version per
@@ -528,7 +819,7 @@ private[clickhouse] object Statements {
     val external = tables.flatMap(_._3)
     Statement(s"WITH ${tables.map(_._1).mkString(", ")} ${query.text.trim} FORMAT JSONEachRow",
       query.parameters ++ tables.flatMap(_._2) ++ List("snapshot_head" -> Parameter.Whole(at.head), "snapshot_deadline" -> Parameter.Whole(at.deadline)),
-      ("readonly" -> "2") :: query.within.map(bound => "max_execution_time" -> BigDecimal(bound.toMillis, 3).bigDecimal.toPlainString).toList ++
+      ("readonly" -> "2") :: query.within.map(bound => "max_execution_time" -> BigDecimal(bound.toMillis, 3).bigDecimal.toPlainString).toList ++ ByParts ++
         (if (external.isEmpty) Nil else List(limits.jsonObject)),
       if (external.isEmpty) Payload.Alone else Payload.Tables(external))
   }
@@ -542,11 +833,33 @@ private[clickhouse] object Statements {
     s"SELECT ordinal, ${table.columns.map(_.name).mkString(", ")} FROM ${table.name} WHERE namespace = {namespace:String} AND source = {source:String} AND stage = {stage:String} " +
       s"AND ordinal >= {from:UInt32} AND $Alive ORDER BY ordinal ASC LIMIT {limit:UInt64} FORMAT JSONEachRow",
     List("namespace" -> Parameter.Text(namespace), "source" -> Parameter.Text(source), "stage" -> Parameter.Text(stage), "from" -> Parameter.Whole(from),
-      "limit" -> Parameter.Whole(limit.toLong), "deadline" -> Parameter.Whole(at.deadline)), Nil, Payload.Alone)
+      "limit" -> Parameter.Whole(limit.toLong), "deadline" -> Parameter.Whole(at.deadline)), ByParts, Payload.Alone)
+
+  /** The recorded floor against the snapshot's head, by itself ([[Kept]]): one row, or the refusal. What follows a
+    * read of rows that are not `control`'s, a staged read and an adapter's statement.
+    *
+    * Why a statement of its own. A staged table is another table: a statement that reads it and the floor reads two
+    * tables, each at the instant the server takes its snapshot, which the statement does not choose. The check is
+    * sound when the floor is read after the rows: a floor that is at most the head afterwards was at most the head
+    * when the rows were read, since floors only rise; so every delete of staged rows that the rows could show was
+    * judged against a `control` in which every version the snapshot reads was still there, and the stages those
+    * versions name are not unnamed. (A stage that only a write of the unit's own names, not yet published, is unnamed
+    * to a pass, and this check does not cover it: [[WriteView.record]].) Read before the rows, a floor says nothing
+    * of them: a pass may record a floor
+    * and remove rows in between. One statement cannot hold the server to the order. For the engine's own staged
+    * read the server was seen to take the staged table's snapshot first (the same probe); a statement of an
+    * adapter's shape, with the check written into its declared table and its staged table in a subquery of a
+    * condition, had the floor read first and answered without the staged rows that a pass removed in between (the
+    * probe's `ABSENT`). A second statement, sent when the first was answered, is after it whatever the server does.
+    * The engine cannot tell what an adapter's text reads beside its declared tables, so every such statement that
+    * is answered with its rows is followed by this one ([[Reads]] has the other answers that it follows), and
+    * carries no check of the floor of its own. */
+  def stillKept(at: Snapshot): Statement = Statement(s"SELECT $Kept AS kept FORMAT JSONEachRow", List("head" -> Parameter.Whole(at.head)), OneState ++ Point, Payload.Alone)
 
   /** A statement outside a commit did not run to its end: nothing is in doubt, the caller may try again. */
   def unavailable(answer: Answer[Any]): ClickHouseFailure = answer match {
     case Answer.Failed(_, exception) => ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, exception)
+    case Answer.Expired => ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, Some(Expired))
     case Answer.Refused(_) => ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, Some(Answer.ViolatedConstraint.toInt))
     case _ => ClickHouseFailure(ClickHouseFailure.Kind.Unavailable)
   }
@@ -563,21 +876,84 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
   private def beside(statement: => Statement): Statement =
     try statement catch { case large: ponygirls.storage.StorageFailure => if (first.isEmpty) first = Some(large); throw large }
 
+  /** Before a read that the unit's own writes answer, without a statement. The server holds every statement of a unit
+    * to the snapshot's deadline; no statement, no check (the independent review's finding 9). The engine holds such a
+    * read to the unit's duration on its own clock ([[Snapshot.outlived]]): it fails `unit-too-long`, and the unit with
+    * it, as a read of the store at that time does.
+    *
+    * It is not held against the recorded floor ([[Statements.Kept]]), and is given no statement for it (the
+    * governor's ruling on the second review of slice X8). The check is one more piece of a statement that reads
+    * the store; this read has none. What it answers is the unit's own write, which no floor makes wrong: a floor
+    * removes versions of the store's history, and none of those is told here. And the unit that asked commits
+    * nothing: a floor above its head is a header above its head, and a block sent for the slot after its head is
+    * dropped under that slot's token while the server retains it and refused by `not_stale` afterwards
+    * (`CollectionSuite`); what its caller is told depends on what resolved the call (the README's
+    * "What it guarantees"). A
+    * block that lands in a collected slot all the same is the commit path's matter, as for a
+    * unit that reads nothing (the README's "What remains believed"). */
+  def own(): Unit = if (at.outlived) {
+    val failure = ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
+    if (first.isEmpty) first = Some(failure)
+    throw failure
+  }
+
   private def rows[A](statement: Statement, bounded: Boolean = false)(decode: Record => A): Vector[A] = client.rows(statement)(decode) match {
     case Answer.Done(rows) => rows
     case other => failed(other, bounded)
   }
+  /** One row of the protocol's own, under the bound of its form and not under the bound for an answer's rows. */
+  private def one[A](statement: Statement)(decode: Record => A): Vector[A] = client.bounded(statement, Statements.OneRowAnswer)(decode) match {
+    case Answer.Done(rows) => rows
+    case other => failed(other)
+  }
+  /** The rows of a read that the floor's statement follows ([[stillKept]]): a staged read, an adapter's statement.
+    * It follows an answer with rows, an answer longer than the engine takes, and an error of the server that is not
+    * the unit's end already. It follows no other: not the engine's own refusal by
+    * the snapshot's deadline, nor, for a statement with a time bound of its own, its end at that bound, which end
+    * the unit `unit-too-long` as they are ([[ends]]); and not a statement without an answer, which fails the read
+    * `store-unavailable`.
+    *
+    * Where the server answered with more than the engine takes of an answer, the floor is asked all the same,
+    * before the read fails: the rows of such an answer are not read, so nothing of them is accepted, but the server
+    * did answer at the snapshot, and a snapshot below the floor is refused as that, `unit-too-long`, which is the
+    * verified refusal; only at or above the floor is the read the failure it was, `store-unavailable`. (The floor
+    * was not asked then: below a floor, a statement whose answer grew beyond the bound because a pass had removed
+    * the row it reads failed as a store that may answer later: the second review of slice X8.) The statement
+    * travels with the engine's bound for an answer as a bound of its own, so that the wire tells a longer answer
+    * with its status and not as a lost one; a refusal's code is told either way. */
+  private def followed[A](statement: Statement, bounded: Boolean = false)(decode: Record => A): Vector[A] = client.bounded(statement, client.answers)(decode) match {
+    case Answer.Done(rows) => rows
+    case Answer.Beyond =>
+      stillKept()
+      failed(Answer.Beyond)
+    // The server answered with an error that is not the unit's end already: the floor is asked before the read
+    // fails. A statement can fail because of what a pass removed: one that divides by the number of rows it reads
+    // reads none below the floor, and so does one that throws of its own where it finds no row (`throwIf`, by the
+    // code of the engine's own refusal, whatever its message: the engine's is told by the mark of this sending,
+    // [[Answer.Expired]]). Such a unit is one that a floor has passed, `unit-too-long`, and was told
+    // `store-unavailable`, of a store that answers and whose floor says why (the second review of slice X8, its
+    // third round). Only the floor's own refusal says so: where the floor is at most the head, and where its
+    // statement has no answer, the read fails as it did, with the server's code for the statement's own error.
+    case error @ Answer.Failed(_, _) if !ends(error, bounded) =>
+      if (collected()) refuse(ClickHouseFailure.common(StorageFailureClass.UnitTooLong))
+      failed(error, bounded)
+    case other => failed(other, bounded)
+  }
+  /** Whether an answer is the end of the unit as the server tells it: the engine's own refusal of the snapshot, by
+    * its deadline or by the recorded floor ([[Answer.Expired]]: the server's answer to the statement, whose text
+    * begins with the message that this sending gave a check of the engine's), and, for a statement with a time bound of its own (`bounded`), its end at that
+    * bound, which is told as the snapshot's deadline is ([[Answer.of]] tells that code of no other answer). The
+    * code of `throwIf` by itself is not: an adapter's statement that throws of its own is that statement's error
+    * ([[followed]]). */
+  private def ends(answer: Answer[Any], bounded: Boolean): Boolean = answer match {
+    case Answer.Expired => true
+    case Answer.Failed(_, Some(Statements.TimedOut)) => bounded
+    case _ => false
+  }
   /** The read has no answer: it fails, and the unit with it. `bounded`: the statement had a time bound of its own,
     * and the server's end of it at that bound is told as the snapshot's deadline is. */
-  private def failed(answer: Answer[Any], bounded: Boolean = false): Nothing = {
-    val failure = answer match {
-      case Answer.Failed(_, Some(Statements.Expired)) => ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
-      case Answer.Failed(_, Some(Statements.TimedOut)) if bounded => ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
-      case _ => Statements.unavailable(answer)
-    }
-    if (first.isEmpty) first = Some(failure)
-    throw failure
-  }
+  private def failed(answer: Answer[Any], bounded: Boolean = false): Nothing =
+    refuse(if (ends(answer, bounded)) ClickHouseFailure.common(StorageFailureClass.UnitTooLong) else Statements.unavailable(answer))
 
   /** The rows of [[Statements.all]] for `keys` and `ranges`, by kind and key: a key that is not among them has no row
     * in the unit's snapshot, and each range's first rows, as many as the number beside it, are among them. `keys` and
@@ -622,19 +998,70 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
       val most = client.bound
       require(bound <= most, s"a statement's own bound is at most the engine's bound for a statement, ${if (most.toMillis % 1000 == 0) s"${most.toSeconds} s" else s"${most.toMillis} ms"}")
     }
-    rows(beside(Statements.select(at, query, own, units)), bounded = query.within.nonEmpty)(record => try decode(record) finally record.close())
+    // The rows are read once the floor was: `decode` sees no row of a snapshot that is refused.
+    val answer = followed(beside(Statements.select(at, query, own, units)), bounded = query.within.nonEmpty)(identity)
+    stillKept()
+    try answer.map(record => try decode(record) finally record.close())
+    catch { case _: UnreadableAnswer => failed(Answer.Unreadable) }
+  }
+  /** After a read of rows that are not `control`'s alone (a staged read, an adapter's statement): the recorded floor
+    * is read again, and a snapshot below it is refused ([[Statements.stillKept]]: `unit-too-long`, which ends the
+    * unit as a read after the deadline does). One row says that the snapshot is whole; anything else is no answer. */
+  private def stillKept(): Unit = one(Statements.stillKept(at))(_.whole("kept")) match {
+    case Vector(1L) => ()
+    case _ => failed(Answer.Unreadable)
+  }
+  /** Whether a collection pass has recorded a floor above the unit's head, asked where a read's first statement was
+    * failed by the server ([[followed]]): the floor's statement, and true only for its refusal. Any other answer,
+    * and none, says nothing of the floor, and is no failure of its own: the failure of the read is the first
+    * statement's. */
+  private def collected(): Boolean = client.bounded(Statements.stillKept(at), Statements.OneRowAnswer)(_.whole("kept")) match {
+    case Answer.Expired => true
+    case _ => false
   }
   def point(kind: String, key: String): Option[Row] =
     rows(Statements.point(at, kind, key))(record => (record.whole("deleted"), row(kind, record))).headOption.collect { case (0, found) => found }
+  /** The engine's own row in the unit's state: the recorded floor and the stage floor as the unit's head has them.
+    * What a collection pass reads in its floor's unit and a unit reads the first time it records a stage whose age
+    * passes.
+    *
+    * A read of the protocol. Its statement is the read of a key at the unit's snapshot, with the unit's head, its
+    * deadline and the floor's check as every read of the unit has them, and nothing of a floor read otherwise: the
+    * row is the one the unit's state holds. Its answer travels under the bound of the row's form
+    * ([[Floor.RowBytes]]) and not under the engine's bound for an answer of data: an engine that reads its data in
+    * small answers still runs its passes and records its stages. (Read as a key is read, the row, some 130 bytes
+    * of an answer, was a lost answer to an engine bounded at 40: it recorded its first floor, since there is no row
+    * to read then, and every pass after it failed `store-unavailable`; so did every unit of it that recorded a
+    * stage. The second review of slice X8, its third round.) A row longer than this layout writes one is a later
+    * engine's, as one that names another layout is: the unit fails `store-layout`. */
+  def floor(): Option[Floor] = client.bounded(Statements.point(at, Rows.FloorKind, Rows.FloorKey), Floor.RowBytes)(record => (record.whole("deleted"), row(Rows.FloorKind, record))) match {
+    case Answer.Done(rows) => rows.headOption.collect { case (0, found) => Floor.of(found) }
+    case Answer.Beyond => refuse(ClickHouseFailure(ClickHouseFailure.Kind.Layout))
+    case other => failed(other)
+  }
+  /** What a read of the unit found of the store ends the unit: the failure is kept, as that of a read which had no
+    * answer is, and the unit does not commit, whatever its `work` does with what is thrown here. */
+  def refuse(failure: RuntimeException): Nothing = {
+    if (first.isEmpty) first = Some(failure)
+    throw failure
+  }
+  /** The slot of the newest header of the snapshot whose stamp is before `before`, 0 when there is none. */
+  def olderThan(before: Long): Long = one(Statements.olderThan(at, before))(_.wholes("slots")) match {
+    case Vector(Vector()) => 0L
+    case Vector(Vector(slot)) => slot
+    case _ => failed(Answer.Unreadable)
+  }
   def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(beside(Statements.range(at, range, own, units)))(row(range.kind, _))
   def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow] = {
     require(limit >= 1, "a staged read is bounded")
-    rows(Statements.staged(at, table, namespace, source, stage, from, limit)) { record =>
+    val found = followed(Statements.staged(at, table, namespace, source, stage, from, limit)) { record =>
       StagedRow(record.whole("ordinal"), table.columns.map {
         case StagedColumn.Vector(name, _) => StagedValue.Vector(record.decimals(name))
         case column => StagedValue.Text(record.text(column.name))
       })
     }
+    stillKept()
+    found
   }
 }
 
@@ -644,12 +1071,15 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
   * order of a unit's rows, in its block and beside a set read, is the order of each key's last write. A scope
   * ([[attempt]]) keeps the map it began with and puts it back when it is dropped, which restores versions and order at
   * once and at no cost to a unit without scopes. */
-private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging: Staging, writing: Boolean, limits: ReadLimits) extends WriteView {
+private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging: Staging, writing: Boolean, limits: ReadLimits,
+  stagingHorizon: FiniteDuration = CollectionLimits.production.stagingHorizon) extends WriteView {
   private var own = Map.empty[(String, String), UnitView.Written]
   private var writes = 0L
   private var validUntil = Rows.Forever
   /** The stages this unit recorded, the last one first. */
   private var recorded = List.empty[Stage]
+  /** The stage floor of the unit's head, once the unit has read it: the first time it records a stage whose age passes. */
+  private var stageFloor: Option[Long] = None
   private var open = true
 
   def changes: Vector[Change] = UnitView.ordered(own.valuesIterator)
@@ -672,8 +1102,8 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
     live()
     Rows.requireName(kind)
     own.get((kind, key)).map(_.change) match {
-      case Some(Change.Put(row)) => Some(row)
-      case Some(Change.Delete(_, _)) => None
+      case Some(Change.Put(row)) => reads.own(); Some(row)
+      case Some(Change.Delete(_, _)) => reads.own(); None
       case None => reads.point(kind, key)
     }
   }
@@ -695,7 +1125,7 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
     // What is asked of the server: the keys the unit did not write, and of each range as many rows as its limit and
     // the unit's own writes inside it, each of which can take one of the committed rows out of the range.
     val asked = points.filterNot(own.contains).distinct
-    val state = if (asked.isEmpty && spans.isEmpty) Map.empty[(String, String), Row] else reads.all(asked, spans.zip(reached).map((range, changes) => range -> (range.limit.toLong + changes.size)))
+    val state = if (asked.isEmpty && spans.isEmpty) { reads.own(); Map.empty[(String, String), Row] } else reads.all(asked, spans.zip(reached).map((range, changes) => range -> (range.limit.toLong + changes.size)))
     val committed = state.valuesIterator.toVector.groupBy(_.kind).withDefaultValue(Vector.empty)
     Found(
       points.map(point => own.get(point).map(_.change) match {
@@ -739,9 +1169,56 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
   }
   def record(stage: Stage): String = {
     mine()
+    // The rows of a stage are in the database of the engine that opened it, and nowhere else.
+    require(staging.opened(stage), "a stage is recorded by a unit of the engine that opened it")
+    // Nothing is asked of the store for a stage that no unit can record.
+    require(stage.recordable, "the stage is abandoned or already recorded")
+    // A stage that old may be taken by a collection pass for one that nothing will ever name: refused by the
+    // engine's own staging horizon first, which costs nothing, and then by the stage floor that the store records
+    // at this unit's head, below which a pass may have removed the stage's rows already.
+    val age = (at.stamp - stage.opened).millis
+    // By which of the two the stage is refused: the store's stage floor where the engine's own horizon admits it.
+    val below = if (age > stagingHorizon) None else Some(stagesFrom()).filter(stage.opened < _)
+    if (age > stagingHorizon || below.nonEmpty) {
+      stage.abandon()
+      throw new StageTooOld(age, stagingHorizon, below, below.fold(Duration.Zero)(floor => (floor - at.stamp).max(0L).millis))
+    }
     val id = stage.record()
     recorded = stage :: recorded
     id
+  }
+  /** The stage floor as the store records it at the unit's head: read once, by one read of the engine's row at the
+    * unit's snapshot, the first time the unit records a stage whose age passes. A floor row of a layout that is not this engine's
+    * says nothing this engine can read: `store-layout` is thrown here ([[Reads.refuse]]), and the unit sends no
+    * block, also where its `work` catches that; its caller is told what escapes `work`, else the first failure that
+    * a read of the unit kept. (It was thrown and
+    * not kept: a `work` that caught it and put another row committed that row to a store collected under rules this
+    * engine does not know. The second review of the stage floor's branch.) */
+  private def stagesFrom(): Long = stageFloor.getOrElse {
+    val row = floor
+    if (row.exists(_.layout != Floor.Layout.toString)) reads.refuse(ClickHouseFailure(ClickHouseFailure.Kind.Layout))
+    val from = row.fold(0L)(_.stages)
+    stageFloor = Some(from)
+    from
+  }
+  /** The engine's own row in the unit's state, which no adapter reads: the recorded floor. */
+  private[clickhouse] def floor: Option[Floor] = {
+    live()
+    own.get((Rows.FloorKind, Rows.FloorKey)).map(_.change) match {
+      case Some(Change.Put(row)) => Some(Floor.of(row))
+      case Some(Change.Delete(_, _)) => None
+      case None => reads.floor()
+    }
+  }
+  /** The newest header of the unit's snapshot whose stamp is before `before`, 0 when there is none. */
+  private[clickhouse] def olderThan(before: Long): Long = {
+    live()
+    reads.olderThan(before)
+  }
+  /** The engine's own row, written by the unit of a collection pass that moves the floor. */
+  private[clickhouse] def moveFloor(floor: Floor): Unit = {
+    mine()
+    write(Change.Put(floor.row))
   }
   def attempt[A](work: => A): A = {
     mine()
@@ -776,13 +1253,15 @@ private[clickhouse] final class Delivery[A](answer: CompletableFuture[A]) {
 }
 
 /** Units that only read: the opening read and `work`, at a snapshot, without the queue and without registration. */
-private[clickhouse] final class Reader(client: ClickHouseClient, limits: UnitLimits, pace: Pace, staging: Staging, fault: FaultLatch,
-  readLimits: ReadLimits = ReadLimits.of(EngineConfig.ProductionAnswerBytes)) {
+private[clickhouse] final class Reader(client: ClickHouseClient, limits: UnitLimits, pace: Pace, staging: Staging, fault: FaultLatch, clock: ServerClock,
+  readLimits: ReadLimits = ReadLimits.of(EngineConfig.ProductionAnswerBytes), collection: CollectionLimits = CollectionLimits.production) {
+  /** A reader by itself, which holds the server's clock against its own readings alone. */
+  def this(client: ClickHouseClient, limits: UnitLimits, pace: Pace, staging: Staging, fault: FaultLatch) = this(client, limits, pace, staging, fault, new ServerClock(client, fault))
   def run[A](work: ReadView => A): A = {
     fault.check()
-    val at = Snapshot.open(client, limits, pace)
+    val at = Snapshot.open(clock, limits, pace)
     val reads = new Reads(client, at, readLimits, limits)
-    val view = new UnitView(reads, at, staging, writing = false, readLimits)
+    val view = new UnitView(reads, at, staging.within(at.stamp), writing = false, readLimits, collection.stagingHorizon)
     val result = try work(view) finally view.close()
     reads.failure.foreach(throw _)
     result
@@ -798,22 +1277,30 @@ private[clickhouse] final class Reader(client: ClickHouseClient, limits: UnitLim
   * registered before its snapshot was read.
   */
 private[clickhouse] final class Writer(client: ClickHouseClient, statements: StatementLimits, limits: UnitLimits, pace: Pace, ids: () => String,
-  staging: Staging, fault: FaultLatch, stopping: () => Boolean, readLimits: ReadLimits = ReadLimits.of(EngineConfig.ProductionAnswerBytes)) {
+  staging: Staging, fault: FaultLatch, clock: ServerClock, stopping: () => Boolean, readLimits: ReadLimits = ReadLimits.of(EngineConfig.ProductionAnswerBytes),
+  collection: CollectionLimits = CollectionLimits.production) {
   private var session: Option[String] = None
   /** The last header up to which the chain was checked. */
   private var known: Option[Long] = None
+  /** The recorded floor the chain was last checked from: 0 while no check had to begin at one. */
+  private var anchor = 0L
+  /** The writer met a floor row of a layout that is not this engine's where it decided a slot by the floor: the
+    * store is collected under rules this engine does not know, and every later unit of the writer is refused
+    * `store-layout` before anything of it is sent, as a start on that store is. */
+  private var foreign = false
 
   /** Runs one unit to its end and completes `answer` once: with the result of `work` after the unit committed (or wrote
     * nothing), else with the failure. It returns only when the unit is resolved, which can be after the answer: a
     * commit in doubt is told `outcome-unknown` at the unit's deadline and resolved afterwards (5.2 step 6). */
-  def run[A](work: WriteView => A, answer: CompletableFuture[A]): Unit = {
+  def run[A](work: UnitView => A, answer: CompletableFuture[A]): Unit = {
     val delivery = new Delivery(answer)
     try {
       fault.check()
+      if (foreign) throw ClickHouseFailure(ClickHouseFailure.Kind.Layout)
       if (session.isEmpty) register()
       val at = open()
       val reads = new Reads(client, at, readLimits, limits)
-      val view = new UnitView(reads, at, staging, writing = true, readLimits)
+      val view = new UnitView(reads, at, staging.within(at.stamp), writing = true, readLimits, collection.stagingHorizon)
       val result = try work(view) finally view.close()
       reads.failure.foreach(throw _)
       val changes = view.changes
@@ -825,9 +1312,10 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     } catch { case NonFatal(error) => delivery.fail(error) }
   }
 
-  private def register(): Unit = {
+  /** `wait`: how long the registration is awaited; a statement's own wait, unless a caller is waiting for less. */
+  private def register(wait: FiniteDuration = statements.deadline): Unit = {
     val id = ids()
-    client.command(Statements.register(id)) match {
+    client.command(Statements.register(id), wait) match {
       case Answer.Done(_) => session = Some(id)
       case other => throw Statements.unavailable(other)
     }
@@ -839,45 +1327,129 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     * a long pause beside another writer) first checks the chain up to the head it read, outside any unit, and then
     * reads the head anew. So the scan of a long log is never charged to a unit's duration: the unit that follows checks
     * at most the page of headers that landed meanwhile. The scan is bounded by its own statements' deadlines; when a
-    * page fails, the unit fails `store-unavailable` before its `work` ran, and what was checked stays checked. */
+    * page fails, the unit fails `store-unavailable` before its `work` ran, and what was checked stays checked.
+    *
+    * The scan has no end of its own beside writers that move the head by more than a page between two readings of it
+    * (the independent review's finding 8). A closing engine ends it between two of its statements, before a further
+    * page and before a further reading of the head: the unit, whose `work` has not run, is answered `runtime-closed`,
+    * as the units that still wait are. So closing waits for no more of an opening than the statement in flight. A unit
+    * whose opening is its reading of the head and one page is not ended: it runs, as before. */
   private def open(): Snapshot = {
-    var at = Snapshot.open(client, limits, pace)
+    var at = Snapshot.open(clock, limits, pace)
     while (at.head - known.getOrElse(0L) > limits.chainPage) {
       verifyChain(at.head)
-      at = Snapshot.open(client, limits, pace)
+      closing()
+      at = Snapshot.open(clock, limits, pace)
     }
     verifyChain(at.head)
     at
   }
 
+  /** Between two statements of an opening's scan: a closing engine reads no further. */
+  private def closing(): Unit = if (stopping()) throw RuntimeFailure(WriteQueue.Closed)
+
+  /** One page of headers after `after` (from the first that is there: `None`) up to `head`, in slot order. */
+  private def page(after: Option[Long], head: Long): Vector[Chain.Link] = {
+    val page = client.bounded(Statements.headers(after, head, limits.chainPage), Statements.pageAnswer(limits.chainPage)) { row =>
+      val (slots, prevs) = (row.wholes("slots"), row.wholes("prevs"))
+      if (slots.size != prevs.size) throw new UnreadableAnswer("a page of headers with uneven columns")
+      slots.zip(prevs).map(Chain.Link(_, _))
+    }
+    // One row is the page, also an empty one; any other number of rows is no answer.
+    page match {
+      case Answer.Done(Vector(links)) => links
+      // The recorded floor is above the head the page ends at ([[Statements.Kept]]): as where the check does not
+      // reach that head ([[passed]]), the unit is too old to go on, and nothing is wrong with the log.
+      case Answer.Expired => throw ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
+      case other => throw Statements.unavailable(other)
+    }
+  }
+
   /** The headers since the last known head form a chain that ends at `head`; a break is the engine's fault. A writer
     * that has checked nothing yet starts at the first header that is there. Every page that was checked moves the last
-    * known head. */
+    * known head.
+    *
+    * The log's beginning moves when a collection pass records a floor and removes the headers below it (the Chronicle
+    * design's 3.3): a writer that was last here before that finds no header after its last known one, or headers with
+    * some of them gone, and a writer that begins at the first header may begin below the floor, among headers a
+    * delete has only partly reached or beside a void header that landed there late. So before a break is the engine's
+    * fault, the writer reads the recorded floor as the store holds it now: a break at or below it is the beginning
+    * moving, and the check goes on from the floor's own header, which no pass removes. Only a break above the
+    * recorded floor is the fault, and so is a floor whose header is not there. A pass records its floor before it
+    * removes a header, so a break that collection made is at or below the floor read after it. Headers below the
+    * floor that are still there and still a chain pass the check like any others: the floor is where the check
+    * begins anew after a break, and nothing is promised of what is below it.
+    *
+    * When the read is sent: where a break was found, and where the pages end before the head the unit read
+    * ([[passed]]), on any store, collected or not. A store that no pass has collected has no floor row, and both are
+    * then the fault: a writer over such a store sends this read once, on its way to the fault, and never in a unit
+    * that goes on. */
   private def verifyChain(head: Long): Unit = if (!known.contains(head)) {
     if (known.exists(_ > head)) throw fault.raise()
     var more = head > 0
+    var pages = 0
     while (more) {
-      val page = client.rows(Statements.headers(known, head, limits.chainPage)) { row =>
-        val (slots, prevs) = (row.wholes("slots"), row.wholes("prevs"))
-        if (slots.size != prevs.size) throw new UnreadableAnswer("a page of headers with uneven columns")
-        slots.zip(prevs).map(Chain.Link(_, _))
-      }
-      // One row is the page, also an empty one; any other number of rows is no answer.
-      val links = page match {
-        case Answer.Done(Vector(links)) => links
-        case other => throw Statements.unavailable(other)
-      }
+      if (pages > 0) closing()
+      pages += 1
+      val links = page(known, head)
       Chain.check(known, links) match {
-        case Left(_) => throw fault.raise()
-        case Right(last) => known = last
+        case Left(break) =>
+          fromFloor(break, head)
+          more = !known.contains(head)
+        case Right(last) =>
+          known = last
+          more = links.size == limits.chainPage
       }
-      more = links.size == limits.chainPage
     }
-    if (head > 0 && !known.contains(head)) throw fault.raise()
+    if (head > 0 && !known.contains(head)) throw passed(head)
     known = Some(head)
   }
 
+  /** The check did not reach the head the unit read, or met a floor above it. A recorded floor above that head is
+    * one that a pass recorded after the unit's opening read: as where the unit was held up between its opening read
+    * and this check for longer than a floor is behind the clock (a suspended process), while a pass of another
+    * process recorded the floor and removed the headers. A pause by itself, without such a floor, changes nothing.
+    * The unit is too old to go on, `unit-too-long`, and nothing is wrong with the log, so no fault is raised, and a
+    * later unit whose check breaks at or below the floor goes on from it. Without such a floor a head that the chain
+    * does not reach is the engine's fault. */
+  private def passed(head: Long): RuntimeException = {
+    val recorded = Floor.read(client)
+    Floor.check(recorded, limits)
+    if (recorded.exists(_.slot > head)) ClickHouseFailure.common(StorageFailureClass.UnitTooLong) else fault.raise()
+  }
+
+  /** The chain broke at `break`: the check begins anew at the recorded floor when the break is at or below it, and is
+    * the engine's fault otherwise. Afterwards the floor's header is the last known one. */
+  private def fromFloor(break: Chain.Break, head: Long): Unit = {
+    val recorded = Floor.read(client)
+    Floor.check(recorded, limits)
+    val floor = recorded.fold(0L)(_.slot)
+    // The floor only rises: a break above it, or at a floor the check began from already, is no beginning that moved.
+    if (floor > head) throw ClickHouseFailure.common(StorageFailureClass.UnitTooLong)
+    if (floor <= anchor || break.slot > floor) throw fault.raise()
+    page(Some(floor - 1), head).headOption match {
+      case Some(first) if first.slot == floor && first.prev < floor =>
+        anchor = floor
+        known = Some(floor)
+      // The floor's own header is gone, or is not one: unless a later pass moved the floor meanwhile, which the next
+      // break finds, the log has no beginning.
+      case _ => if (Floor.read(client).exists(_.slot > floor)) known = None else throw fault.raise()
+    }
+  }
+
   private object Abandoned extends RuntimeException("the engine is closing", null, false, false)
+  private object Commit {
+    /** The most a writer sleeps between two looks at whether the engine closes, inside the pause between two attempts. */
+    val PauseSlice: FiniteDuration = 100.millis
+    /** What a slot holds, as its reading with the recorded floor tells it: a header, by its commit id; nothing, and
+      * no pass had removed a header from it; or nothing where a pass may have removed one, or beside a floor row
+      * that this engine cannot read. */
+    enum Held {
+      case Header(id: String)
+      case Empty
+      case Unknown
+    }
+  }
 
   /** The commit of one unit: steps 3 to 6. */
   private final class Commit[A](at: Snapshot, changes: Vector[Change], validUntil: Long, result: A, delivery: Delivery[A]) {
@@ -907,16 +1479,65 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     private def unresolved(): Unit =
       if (sent && pace.nanos() - deadline >= 0) delivery.fail(ClickHouseFailure.common(StorageFailureClass.OutcomeUnknown))
     /** Before a statement is sent again. A closing engine stops here: what is left is what a writer that crashed after
-      * its `INSERT` leaves (design 5.3). */
+      * its `INSERT` leaves (design 5.3).
+      *
+      * The pause does not carry a waiting caller past the unit's deadline: where the deadline falls inside it, the
+      * pause is cut there, the caller is told `outcome-unknown`, and the rest of the pause follows, so that two
+      * statements are a whole pause apart as before. (The pause used to be slept whole first: after a statement
+      * that failed just before the deadline the caller was told one pause late, a minute at the longest pause
+      * [[UnitLimits]] admits.)
+      *
+      * The time until the deadline is a second reading of the clock, after the one that found the deadline not
+      * passed: a thread that is held up between the two, across the deadline, reads a time that is past, and there
+      * is nothing to sleep before the caller is told. (The difference used to be slept as it was: a negative time,
+      * which the system's sleep refuses with an exception, and an exception after a block was sent is the engine's
+      * fault. `UnitMachineSuite` holds the thread up between the two readings.)
+      *
+      * A closing engine is not held for the pause, and nothing is sent after it: the pause is slept in slices of
+      * [[Commit.PauseSlice]] at the most, the closing is asked for before each and once more when the pause has
+      * passed. (It used to be asked for once, before the pause: a close that began inside a pause waited for the
+      * rest of it, a minute at the longest pause [[UnitLimits]] admits, and the attempt after it was sent to a
+      * store the engine had been told to leave.) */
     private def again(): Unit = {
       unresolved()
-      if (stopping()) throw Abandoned
-      pace.pause(limits.repeatPause)
+      var left = limits.repeatPause
+      if (sent && !delivery.done) {
+        val until = (deadline - pace.nanos()).nanos.max(Duration.Zero)
+        if (until < left) {
+          // Up to a whole millisecond, which is what the engine's pause sleeps: it must not end before the deadline.
+          val first = ((until.toNanos + 999999L) / 1000000L).millis
+          pausing(first)
+          unresolved()
+          left -= first
+        }
+      }
+      pausing(left)
     }
-    /** While the caller waits, a statement is not awaited beyond the unit's deadline. */
+    /** Sleeps `time` unless the engine closes meanwhile, which ends it within a slice. */
+    private def pausing(time: FiniteDuration): Unit = {
+      var left = time
+      while (left > Duration.Zero) {
+        if (stopping()) throw Abandoned
+        val slice = left.min(Commit.PauseSlice)
+        pace.pause(slice)
+        left -= slice
+      }
+      if (stopping()) throw Abandoned
+    }
+    /** While the caller waits, a statement is not awaited beyond the unit's deadline.
+      *
+      * One reading of the clock says both whether the caller's deadline has passed and how long is left until it:
+      * at or past the deadline the caller is told `outcome-unknown` here, and a statement that is sent for it from
+      * then on is awaited as any statement; before it, the wait is what that same reading leaves. (They were two
+      * readings: a thread held up between them, across the deadline, left the caller untold with a remainder that
+      * had run out, which became a wait of a millisecond, and the read of a slot with the floor was sent after the
+      * deadline by the engine's own account, where the guard says that nothing is read for a caller whose deadline
+      * has passed. The second review of the combined tree.) A thread that is held up after the reading sends its
+      * statement late with the wait the reading left: no reading of a clock says when a statement leaves. */
     private def within(): FiniteDuration = {
-      unresolved()
-      if (delivery.done) statements.deadline else statements.deadline.min((deadline - pace.nanos()).nanos.max(1.milli))
+      val now = pace.nanos()
+      if (sent && now - deadline >= 0) delivery.fail(ClickHouseFailure.common(StorageFailureClass.OutcomeUnknown))
+      if (delivery.done) statements.deadline else statements.deadline.min((deadline - now).nanos.max(1.milli))
     }
 
     private def committed(): Unit = {
@@ -925,6 +1546,92 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     }
     /** Nothing of the unit exists: its caller is told why. */
     private def absent(why: RuntimeException): Unit = delivery.fail(why)
+    /** What became of the unit cannot be known any more. */
+    private def unknown(): Unit = delivery.fail(ClickHouseFailure.common(StorageFailureClass.OutcomeUnknown))
+
+    /** One reading of the unit's slot together with the recorded floor, by one statement and so in one reading of
+      * `control` ([[Floor.held]]): what an empty slot is decided by. None where the statement had no answer.
+      *
+      * An empty slot says that no block of the unit is in it only while no collection pass has removed its header,
+      * and a pass removes the headers below its floor: a unit whose block landed, and whose process was then held up
+      * for longer than a floor is behind the clock by a pause its own clock does not count (a suspended host), finds
+      * the slot empty where its header was, with its caller still waiting. (It was told that nothing of the unit
+      * exists, of a unit that had committed and been read: the first review's advisory A2 of the combined slice.)
+      * Read with the floor: empty beside no floor, or beside one at or below the slot, the slot was empty at that
+      * reading, since a floor is recorded before a header goes; empty beside a floor above it, the header may have
+      * been there, and nothing is known. A header that is in the slot decides the unit as it always does, whatever
+      * the floor. A floor row of another layout, or one longer than this layout writes, is evidence of nothing: the
+      * outcome is not known, and the writer refuses the store from then on ([[foreign]]).
+      *
+      * The floor is of the same reading as the slot, and of no other statement: a floor that passes the slot after
+      * the slot was read says nothing of that read. So wherever an empty slot leads to the report that nothing of
+      * the unit exists, this is the first read of the slot and the only one ([[decisive]]): the restart exit, the
+      * close after the head moved, and after an acknowledged void header. (Each read the slot by a statement of its
+      * own first and then so: a floor that passed the slot between the two made a unit unknown that was absent when
+      * the first ran. The second review of the stage floor's branch; the first review's A1.) The read-back of an
+      * acknowledged block stays a statement of its own, which nearly always finds the unit's header, and reads so
+      * only a slot it found empty ([[emptied]]), with that residual: a pause between the two that is longer than a
+      * floor is behind the clock, with the slot taken and collected meanwhile, ends in `outcome-unknown` for a unit
+      * that had not landed; never in a report that an existing unit is absent. */
+    private def floored(wait: FiniteDuration): Option[Commit.Held] = Floor.held(client, slot, wait) match {
+      case Answer.Done(Vector((holders, _))) if holders.size > 1 => throw fault.raise()
+      case Answer.Done(Vector((Vector(id), _))) => Some(Commit.Held.Header(id))
+      case Answer.Done(Vector((_, None))) => Some(Commit.Held.Empty)
+      case Answer.Done(Vector((_, Some((floor, layout))))) if layout == Floor.Layout.toString => Some(if (floor > slot) Commit.Held.Unknown else Commit.Held.Empty)
+      case Answer.Done(Vector(_)) | Answer.Beyond =>
+        foreign = true
+        Some(Commit.Held.Unknown)
+      case _ => None
+    }
+    /** The read of the slot where an empty slot leads to the report that nothing of the unit exists: with the
+      * recorded floor, in one statement ([[floored]]), while the caller waits; awaited no longer than the unit's
+      * deadline, and made again after a pause when it was not answered, as every statement of the commit.
+      *
+      * No caller, no floor. A caller that was told at its deadline is told nothing more, so the floor is not read
+      * for it, also where the deadline passes just here, while the wait for the statement is computed: the slot is
+      * then read by itself, as before a floor existed ([[holder]]), for what the writer needs of it. */
+    private def decisive(): Commit.Held = {
+      var found: Option[Commit.Held] = None
+      while (found.isEmpty) {
+        val wait = within()
+        if (delivery.done) found = Some(holder().fold(Commit.Held.Empty)(Commit.Held.Header(_)))
+        else {
+          found = floored(wait)
+          if (found.isEmpty) again()
+        }
+      }
+      found.get
+    }
+    /** What a slot is that the read-back of an acknowledged block has just found empty, before the unit goes on to
+      * the next slot: read once more, with the floor ([[floored]]).
+      *
+      * No caller, no reading. A caller that was told at its deadline is told nothing more, so nothing is read for
+      * it, also where the deadline passes just here, while the wait for the statement is computed: the slot is then
+      * taken as it was read, as it was before a floor existed, and the writer is not held for a statement that
+      * changes nothing. So after its caller was told, a unit's block goes on to the next slot also past a slot
+      * that a pass emptied. What keeps that block from being published there is the server and not this writer:
+      * the table's bound on a block's age, on a clock that keeps time, and the token of the slot it is sent for
+      * while the server retains it (the README's "The stage floor", what it rests on). */
+    private def emptied(): Commit.Held = {
+      var found: Option[Commit.Held] = None
+      while (found.isEmpty) {
+        val wait = within()
+        if (delivery.done) found = Some(Commit.Held.Empty)
+        else {
+          found = floored(wait)
+          if (found.isEmpty) again()
+        }
+      }
+      found.get
+    }
+    /** The end of a unit none of whose attempts can land any more, by the read that decides its slot
+      * ([[decisive]]): the unit's own header is the unit committed; an empty slot where a pass may have removed a
+      * header is a unit whose outcome is not known; anything else is the unit absent, for the reason `why`. */
+    private def ended(why: RuntimeException): Unit = decisive() match {
+      case Commit.Held.Header(id) if id == commitId => committed()
+      case Commit.Held.Unknown => unknown()
+      case _ => absent(why)
+    }
     private def unavailable: RuntimeException = ClickHouseFailure(ClickHouseFailure.Kind.Unavailable)
     /** What a block refused by `lease` or by `not_stale` is told as. */
     private def refusal(constraint: String): RuntimeException =
@@ -934,7 +1641,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       * such a row says that the slot is empty; a 200 without a row is no answer. Two headers in one slot break I2. */
     private def holder(): Option[String] = {
       var found: Option[Option[String]] = None
-      while (found.isEmpty) client.rows(Statements.slot(slot), within())(_.texts("holders")) match {
+      while (found.isEmpty) client.bounded(Statements.slot(slot), Statements.SlotAnswer, within())(_.texts("holders")) match {
         case Answer.Done(Vector(holders)) if holders.size <= 1 => found = Some(holders.headOption)
         case Answer.Done(Vector(_)) => throw fault.raise()
         case _ => again()
@@ -957,12 +1664,20 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
             holder() match {
               case Some(id) if id == commitId => committed(); resolved = true
               case Some(_) => absent(ClickHouseFailure.common(StorageFailureClass.ConflictWithWriter)); resolved = true
-              case None =>
-                // The token is used up without a block: the next slot, the same prev. Taken as a repeat is sent: after
-                // a pause, with the caller told at the unit's deadline, and not at all by a closing engine. A store
-                // that shows every slot empty is thereby met as one that loses every answer.
-                slot += 1
-                again()
+              case None => emptied() match {
+                case Commit.Held.Header(id) if id == commitId => committed(); resolved = true
+                case Commit.Held.Header(_) => absent(ClickHouseFailure.common(StorageFailureClass.ConflictWithWriter)); resolved = true
+                // A pass may have removed the unit's header from the slot: the unit is not sent for another one.
+                case Commit.Held.Unknown => unknown(); resolved = true
+                case Commit.Held.Empty =>
+                  // Empty. While the caller waited, the slot was read so beside no floor above it: the token is
+                  // used up without a block. After the caller was told, the read-back alone says so, of a slot
+                  // that a pass may have emptied as well ([[emptied]]). The next slot, the same prev. Taken as a repeat is sent:
+                  // after a pause, with the caller told at the unit's deadline, and not at all by a closing engine. A
+                  // store that shows every slot empty is thereby met as one that loses every answer.
+                  slot += 1
+                  again()
+              }
             }
           case Answer.Refused(ControlTable.Registered) if !doubt =>
             // Step 5. The server restarted since the writer registered: the next unit registers a fresh id.
@@ -987,46 +1702,120 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     }
 
     /** The restart exit: the server that answered does not know the id the unit's blocks carry and never will, so no
-      * attempt of the unit can land any more. A fresh id, then one read of the slot. No void header. */
+      * attempt of the unit can land any more. A fresh id, then one read of the slot, which is the read with the
+      * recorded floor while the caller waits ([[decisive]]). No void header.
+      *
+      * While the caller waits, the registration is awaited no longer than the unit's deadline, as every statement of
+      * the commit is ([[within]]): one that is not answered by then is given up, its id abandoned, the caller told
+      * `outcome-unknown`, and the registration made again under a fresh id. (It used to be awaited for a statement's
+      * whole wait, and a caller whose unit met a restart just before its deadline was told nothing for that long:
+      * the independent review's finding 8.) */
     private def restartExit(): Unit = {
       session = None
       while (session.isEmpty) {
-        try register()
+        try register(within())
         catch { case _: ClickHouseFailure => again() }
       }
-      if (holder().contains(commitId)) committed() else absent(unavailable)
+      ended(unavailable)
     }
 
     /** The close: the server that refused may be the one that knows the id, so an earlier attempt may still land there.
-      * The slot is decided for good, by a void header under the same token and session id if it is empty, before the
-      * unit is reported as not committed, by what the constraint that refused it means. */
+      * The slot is decided before the unit is reported as not committed, by what the constraint that refused it
+      * means: by the header it holds; or, while it is empty and still the slot after the head the unit read, by a
+      * void header under the same token and session id; or by the head having moved past it.
+      *
+      * A void header is sent only on a read that shows its slot to be the one after the head. Each round reads the
+      * head and the server's clock in one statement, the unit's opening read again; the void header carries that
+      * stamp and is sent only if that head is the one the unit read, its `prev`. So every block the engine sends
+      * carries the stamp of the statement that saw its `prev` as the head, the unit's block that of the opening read
+      * and a void header that of its own round, and `not_stale` ends the life of both alike, the table's bound after
+      * that reading.
+      *
+      * What that achieves and what it does not (the independent review's finding 1). A void header used to be sent
+      * with a fresh stamp in any round, however long after the head had left its slot behind: a writer cut off for
+      * long enough, whose slot other writers had passed over a used-up token, wrote it into that slot once the token
+      * had left the window, with a `prev` that the header after it does not name. Now a void header's exposure is an
+      * ordinary block's: it can land only for the table's `not_stale` bound after the read that showed its slot to
+      * follow the head, and for what the server then takes to publish it. What the read proves is the head at that
+      * read, and nothing of the moment at which the void header is sent or published. Within that life nothing but
+      * the token of its slot keeps it out of a slot that the head passes meanwhile: no read of a client is a fence
+      * at the publication. So the finding is reduced to the protocol's base assumption (design 5.2, I2), on which every block
+      * rests, and is not closed beyond it: ''a slot's token outlives every attempt for that slot that can still
+      * arrive'', the relation of [[ControlTable.covers]] between the window, the stale bound and the rate at which
+      * blocks land. The engine holds the two sides it controls: the bound and the window of the table it starts on
+      * ([[TableCheck]]) and the bound it can be configured with ([[UnitLimits]]). It does not hold the rate, the
+      * server's clock, or what the server takes between a block's constraints and its part. `FaultSuite` has the
+      * relation broken: beside a window of three blocks a void header on its way lands in a slot passed meanwhile.
+      *
+      * When the head has moved, no void header is sent, since its `prev` would not be the head, and the slot is read
+      * once more, since a block may have landed in it between the two reads: the unit's own commit id is the unit
+      * committed, anything else is the unit absent, an empty slot too, unless a collection pass has recorded a floor
+      * above the slot and may have removed the unit's header from it. That read, and the read after an acknowledged
+      * void header, is the one with the recorded floor ([[decisive]]).
+      *
+      * Why nothing of the unit lands afterwards. On a store that no pass has collected, the head moves past an empty
+      * slot only by a writer that was acknowledged a block under the slot's token and then read the slot empty: the
+      * token is used up and holds no block. The attempts of the unit that could still land are those the server
+      * evaluated before the refusal that began the close and has not published yet: each meets the used-up token,
+      * for as long as the server retains it. Every attempt evaluated later is refused as the first was, and a void
+      * header of an earlier round was sent on a read that showed the slot to follow the head, so it meets the same
+      * token, or is refused `not_stale` by its own stamp. (A head in a slot that the unit itself had found used up
+      * takes a token that the server lost in a restart, after which the unit's session id is unknown and no attempt
+      * of it passes, or one that left the window.) On a collected store a slot behind the head is also empty where
+      * a pass removed its header: such a slot is below a recorded floor, and it is kept empty by `not_stale` and
+      * the horizon, not by its token. How long a token lasts, by the window and by the part that held its block,
+      * is told once, in the README's "Collection" ("The life of a slot's token, and what keeps a collected slot
+      * empty").
+      *
+      * What this rests on, by name. ''The relation'' above. ''The server's clock does not step back'': a constraint
+      * that refused a block once refuses it at every later evaluation. ''One incarnation'': a block is evaluated by
+      * the incarnation of the server that knows its session id or is refused `registered` (5.2). ''An acknowledged
+      * duplicate shows the block'': an `INSERT` answered under a token implies that the block holding the token is
+      * visible (5.2, I6; read in the server's source and not proven: the design's section 10), so that another
+      * writer's empty read-back means that no block holds the token. ''Every sender into `control` keeps 5.2'': a
+      * header put beyond a slot by anything else leaves that slot's token unused. Of these the engine enforces its
+      * part of the first and nothing else.
+      *
+      * A head below the one the unit read contradicts the log, whose end is never removed: the engine's fault. */
     private def close(constraint: String): Unit = {
       def why: RuntimeException = refusal(constraint)
       var resolved = false
-      while (!resolved) holder() match {
-        case Some(id) if id == commitId => committed(); resolved = true
-        case Some(_) => absent(why); resolved = true
-        case None =>
-          client.rows(Statements.stamp, within())(_.whole("stamp")) match {
-            case Answer.Done(Vector(fresh)) =>
-              val void = Rows.block(header(Rows.voidId(commitId), void = true, fresh, Rows.Forever), Nil)
-              client.command(Statements.commit(slot, void, limits), within()) match {
-                case Answer.Done(_) =>
-                  holder() match {
-                    case Some(id) if id == commitId => committed()
-                    case Some(id) if id == Rows.voidId(commitId) =>
-                      known = Some(slot)
-                      absent(why)
-                    case _ => absent(why) // another writer's commit, or the token is used up without a block
-                  }
-                  resolved = true
-                case Answer.Refused(ControlTable.Registered) =>
-                  restartExit()
-                  resolved = true
-                case _ => again()
-              }
-            case _ => again()
-          }
+      var moved = false
+      while (!resolved) {
+        // The head has moved: no attempt of the unit lands in the slot any more, and what the slot holds, read after
+        // it, is the unit's end. Whether a header had landed there and gone with a pass, the floor of that reading says.
+        if (moved) { ended(why); resolved = true }
+        else holder() match {
+          case Some(id) if id == commitId => committed(); resolved = true
+          case Some(_) => absent(why); resolved = true
+          case None =>
+            clock.headAndStamp(Some(within())) match {
+              case Answer.Done(Vector((head, fresh))) if head == at.head =>
+                val void = Rows.block(header(Rows.voidId(commitId), void = true, fresh, Rows.Forever), Nil)
+                client.command(Statements.commit(slot, void, limits), within()) match {
+                  case Answer.Done(_) =>
+                    decisive() match {
+                      case Commit.Held.Header(id) if id == commitId => committed()
+                      case Commit.Held.Header(id) if id == Rows.voidId(commitId) =>
+                        known = Some(slot)
+                        absent(why)
+                      case Commit.Held.Header(_) => absent(why) // another writer's commit
+                      // The token is used up without a block, and the slot is empty.
+                      case Commit.Held.Empty => absent(why)
+                      // Empty where a pass may have removed the unit's own header.
+                      case Commit.Held.Unknown => unknown()
+                    }
+                    resolved = true
+                  case Answer.Refused(ControlTable.Registered) =>
+                    restartExit()
+                    resolved = true
+                  case _ => again()
+                }
+              case Answer.Done(Vector((head, _))) if head > at.head => moved = true
+              case Answer.Done(Vector(_)) => throw fault.raise()
+              case _ => again()
+            }
+        }
       }
     }
   }

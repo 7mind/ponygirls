@@ -1097,7 +1097,12 @@ pulls leave are read by every read of a room's participants.
   the caller's identity row and the room's participants, the block and its read-back. **A post** is the opening
   read, the same statement for the room and its participants, a point read of the request row, the index's four
   statements for the message's source (one of them a staged `INSERT`), the block and its read-back: nine, where the
-  design counted eight to ten. **A pull** is two units: the one that only reads its answer (the opening read, its
+  design counted eight to ten. Since the engine checks the floor of collection in every read and records a stage
+  floor, a post is **eleven** (fifteen where the table says thirteen): the engine's statement that reads the
+  recorded floor after the index's statement over the owners' preferences, and its own row where the unit records
+  the stage of the source's chunks (`ClickHouseStorageSuite` holds the list;
+  `shared/clickhouse-runtime/README.md`, "Collection"). The other operations send what the table says, and its
+  times, which are of its counts, were not measured again. **A pull** is two units: the one that only reads its answer (the opening read, its
   participant's two rows and its room's two in one statement and, where messages lie above its cursor, one range of
   them), outside the queue of units that write, and its step (the opening read, the rows of every pull the step took
   in one statement, the block and its read-back), which it shares with the pulls that wait with it. Alone it lasts
@@ -1146,6 +1151,16 @@ figure names the load when its group began and ended. One host at one time, not 
 100 000 messages of twenty words (a word of the 2 000 is in 1 % of them) in 1 024 rooms, four of 10 000 messages,
 twenty of 1 000, a hundred of 200 and nine hundred of 22 or 23, spread over the key order; `limits.bodyBytes` 8 192,
 so a page of messages is 256 rows; an index without a profile and account-controlled, as every index of Blabber is.
+
+The counts and times of this section were measured before the engine checked the floor of collection in every read
+and recorded a stage floor, and were not measured again. On this engine a start's statement over the messages'
+columns, which its first unit sends, is followed by the engine's statement that reads the recorded floor: one
+statement more a start (9 278 where the table below says 9 277), and a poll of the worker that finds nothing due is
+three statements where it was two (`ClickHouseSearchSuite` holds both lists). A source that is put gains that
+statement after the index's statement over the owners' preferences, and a unit that records the stage of a
+source's chunks reads the engine's own row once, as a post does ("An attach" above): a source that the figures
+below count at five statements is six, with one more for its unit
+(`shared/clickhouse-runtime/README.md`, "Collection").
 
 *The projection at a start.* `SearchService.reproject` gives the store a batch's projections in one call
 (`ChatTransaction.indexSources`); this store asks the index which of them it does not hold as projected
