@@ -920,6 +920,14 @@ beside the branch and are not in its history; arm B (`540f79c3c`) and arm BC (`b
   files, 67,897 requests) `manage_gate` would have been undeclared in 50% of the requests: 48% are in sessions that
   never use a gate or a review, 2% come before the first one in the seven sessions that do (their first gated call
   is request 28 to 533).
+- **A limit of the simulated error rates** (noted 2026-12-04, after the run). `decide-gate.mjs rates` draws every
+  session independently at the rate of its cell. Amendment 10 saw one text's rate move between processes and
+  between hours; that is not simulated, so both figures for an unchanged candidate (21% without the second run,
+  none of 4,000 with it) may be too low. In the run itself one of 408 readings failed, and it failed again.
+- **Who writes gates here.** In the same saved sessions all 381 gates and reviews were written by
+  `claude-fable-5-2`, and 5% of the 5,964 governing calls came from `gpt-6.2-sol` and `gpt-6.2-astra`; no small
+  model governed a session. The rule that turned every shape down counts every subject alike, as the owner decided
+  (Q364, Q369); asked afterwards whether to go on under this or a narrower rule, the owner chose to stop (Q381).
 
 ## Deviation in how one tool is declared
 
