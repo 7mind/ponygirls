@@ -17,7 +17,10 @@ import java.util.UUID
   *    `conflict-with-writer` and nothing of it exists. The same holds of a unit of [[mutate]] and a unit of the
   *    account units that takes the owner's mutation mutex ([[AccountUnit.mutex]]), as a unit of the imperative
   *    account core does for each owner it excludes: the exclusion of [[mutate]] is that mutex, taken before its
-  *    work begins. Of units of two owners the port promises nothing.
+  *    work begins. Of units of two owners the port promises nothing. Here and wherever the port says that of two
+  *    units one takes effect after the other, a store that makes the later one wait may bound the wait: a unit
+  *    that waits longer fails with the store's own failure for that bound, which is not `conflict-with-writer`
+  *    (on PostgreSQL its lock timeout, [[StorageFailureClass.LockTimeout]]), and nothing of it exists.
   *  - '''Atomic.''' What a unit changes takes effect together when its work returns, for every reader at once: a
   *    receipt, a group, a membership, an invitation, a job, a source, through its `accounts` a token or a session,
   *    and the epochs these advance. Nothing of it exists when its work throws, and what the work threw is thrown;
@@ -30,7 +33,10 @@ import java.util.UUID
   *    its work has shared the user's projection row ([[AccountUnit.shared]]) and pinned the credential (the
   *    library's `pin`), no unit that disables or rewrites the user and none that ends, revokes, rewrites or removes
   *    the credential takes effect before this one ends; such a unit takes effect after it, or one of the two fails
-  *    with the store's `conflict-with-writer`. The port judges no credential by itself.
+  *    with the store's `conflict-with-writer`. That is so of a row shared and a credential pinned outside a step
+  *    that the work attempts ([[OwnerUnit.attempt]]): a hold taken inside a step ends with the step when the step
+  *    is undone, so work that needs a hold until the unit's end takes it outside such a step. The port judges no
+  *    credential by itself.
   *  - '''A request id is bound to the digest of its operation''' ([[OwnerUnit.receipted]]). The first unit of an
   *    owner that takes effect with a result under a request id binds the id to the digest it was given. A later
   *    unit of the owner that asks under the id with that digest is answered the stored result, and what it was to
@@ -92,7 +98,8 @@ trait OwnerMutations {
     * for an owner that is not enabled and `forbidden` while the owner's indexing is off. */
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview
   /** The plan of a switch of the owner's target to the deployment's preferred profile, which
-    * [[OwnerUnit.profileSwitch]] applies. */
+    * [[OwnerUnit.profileSwitch]] applies. A store that has no model of the profile switch refuses the call, and
+    * answers no plan. */
   def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview
   /** How far the rebuild that the owner's request `request` began has come; `not-found` for a request that began
     * none. */
@@ -132,7 +139,10 @@ trait OwnerUnit extends AccountUnit {
     * the unit exists. A work that catches such a failure and goes on is outside the port's use: the port promises
     * nothing of what a store then keeps of the step or of the unit, nor that the unit's call answers what that
     * work returned. `refusal` takes what the step's own judgement of the values it read raised; a failure of the
-    * store in the step is none, and is not to be taken. */
+    * store in the step is none, and is not to be taken. What a step took for the unit (a row it shared, a
+    * credential it pinned, a group it took by [[held]], an invitation it took by [[invitation]]) is held until
+    * the step is undone, and until the unit ends when it is not: a caller that needs such a hold until the unit's
+    * end takes it outside a step that can be undone. */
   def attempt[A](step: => A)(refusal: PartialFunction[Throwable,A]): A
 
   // ---- groups and invitations ----
@@ -143,7 +153,7 @@ trait OwnerUnit extends AccountUnit {
   def created(group: UUID,name: String): Unit
   /** Whether the group is the owner's, and the group taken until the unit ends: of this unit and a unit that deletes
     * the group or makes a user a member of it, one takes effect after the other, or one fails with the store's
-    * `conflict-with-writer`. */
+    * `conflict-with-writer`. Taken inside a step that is undone, it is held until then ([[attempt]]). */
   def held(group: UUID): Boolean
   /** Whether the group is the owner's: a plain check, which holds nothing. */
   def owns(group: UUID): Boolean
@@ -156,7 +166,8 @@ trait OwnerUnit extends AccountUnit {
   def invited(invitation: UUID,group: UUID,target: String): Unit
   /** The group of the invitation `invitation` when it is to the owner and open, and the invitation taken until the
     * unit ends: of two units that take one invitation, one takes effect after the other, or one fails with the
-    * store's `conflict-with-writer`. None for any other invitation, and for none. */
+    * store's `conflict-with-writer`. Taken inside a step that is undone, it is held until then ([[attempt]]). None
+    * for any other invitation, and for none. */
   def invitation(invitation: UUID): Option[UUID]
   /** The owner a member of the group, as it was when it is one already, and the invitation accepted: no longer
     * open. */
@@ -192,7 +203,8 @@ trait OwnerUnit extends AccountUnit {
   /** The owner's target moved to the profile that `request` names, at its next epoch, when the request's selection
     * is [[OwnerMutations.profileSwitchPlan]]'s now; the owner's unfinished jobs of other profiles end. Refused
     * `conflict` when the selection is another or the target is that profile already, `unavailable` when the two
-    * profiles are not of one embedding space. */
+    * profiles are not of one embedding space. A store that has no model of the profile switch refuses the call,
+    * and changes nothing. */
   def profileSwitch(request: OwnerProfileSwitch.Apply): Unit
   /** The owner's purge of a source: whether `source` is a source of the owner's. If it is, it is purged in the unit:
     * unreadable for every reader and claim, its live upload ended, its revisions, generations and jobs gone

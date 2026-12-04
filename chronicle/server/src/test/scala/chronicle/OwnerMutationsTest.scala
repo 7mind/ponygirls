@@ -14,12 +14,12 @@ import ponygirls.auth.{AccountFailure,AccountJson}
   * result holds a secret; a step that is refused is undone and its refusal recorded in the same unit. Of the logic,
   * through a process's `Auth` (ContractStore.auth): receipts; groups, invitations and the sharing they give, with
   * their refusals and limits, and an invitation's end by the store's clock (ContractStore.endInvitation makes it
-  * pass); a mint and a revocation by the WebSocket's mutation and by the account plane, neither
-  * of which advances an epoch and of which the account plane's keep no receipt; the WebSocket's sign-out; that nine
-  * operations judge no browser's session in their unit and five do; a token's job mutation, which is refused for a
-  * process whose declaration is older than the last start's (design amendment A4) and holds its owner's projection
-  * row to its end; the charge of such a mutation, for every fresh attempt whatever its outcome and for no repeat;
-  * the retry of an owner's failed jobs and an owner's rebuild, each applied by the plan it was previewed with and
+  * pass); a mint and a revocation by the WebSocket's mutation and by the account plane, neither of which advances
+  * an epoch and of which the account plane's keep no receipt; the WebSocket's sign-out; that nine operations judge
+  * no browser's session in their unit and five do; a token's job mutation, which is refused for a process whose
+  * declaration is older than the last start's (design amendment A4) and holds its owner's projection row to its
+  * end; the charge of such a mutation, for every fresh attempt whatever its outcome and for no repeat; the retry
+  * of an owner's failed jobs and an owner's rebuild, each applied by the plan it was previewed with and
   * refused, with the refusal recorded, for another; of the rebuild also the refusal of an apply that is not valid,
   * the repeat under a request id that began one, whatever the owner's indexing is by then, and the plan that the
   * owner's indexing, turned off and on, made stale; the owner's purge.
@@ -27,15 +27,17 @@ import ponygirls.auth.{AccountFailure,AccountJson}
   * The in-memory leg has cases of its own (OwnerMutationsDummyTest): what that store refuses of a unit of the
   * owner's mutations as of every unit of its own; that a step which ends by a failure its work did not name ends
   * the unit there, whatever the work then does; the profile switch, of which it has no model; and its hook that
-  * empties the store's sharing whole, which removes the members of the owners' groups as well. Not here,
-  * PostgreSQL's alone: the profile switch (OwnerProfileSwitchHttpTest); the rows a mutation holds, shown by a lock
-  * that does not wait (JobOperationsHttpTest); the replies of the routes (JobOperationsHttpTest,
-  * AccountHttpCharacterisationTest, DashboardOperationsTest). Held by no suite, on either store: the limit of a
-  * group's members, which takes a hundred users. */
+  * empties the store's sharing whole, which removes the members of the owners' groups as well. PostgreSQL's leg
+  * has one (OwnerMutationsPostgresTest): a hold that the work takes inside a step ends with the step when the step
+  * is undone, as a savepoint gives back what was taken after it. Not here, PostgreSQL's alone: the profile switch
+  * (OwnerProfileSwitchHttpTest); the rows a mutation holds, shown by a lock that does not wait
+  * (JobOperationsHttpTest); the replies of the routes (JobOperationsHttpTest, AccountHttpCharacterisationTest,
+  * DashboardOperationsTest). Held by no suite, on either store: the limit of a group's members, which takes a
+  * hundred users. */
 abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
   import AccountFixtures.*
-  import ArchiveStateFixtures.{question,revision,source}
+  import ArchiveStateFixtures.{answered,question,revision,source}
   import OwnerMutationsContract.*
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private def started(s: ContractStore,declared: Config): Unit = s.lifecycle.start(s.declaration(declared),_ => ())
@@ -102,7 +104,7 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     val stored=Result.Token(token.copy(secret=None))
     assertEquals((auth.mutate(a,mint),auth.receipt(a,mint.requestId),auth.tokens(a).tokens.map(_.info.id)),(stored,stored,List(token.token.id)))
   }}
-  on(StorePart.Accounts,StorePart.Content)("a group shares its members' sessions with each other: an invitation gives nothing until its target accepts it, with the confirmation and once; a member that leaves or is removed, and a group that is deleted, end the sharing; each membership added or removed advances the security epoch, a group and an invitation advance none; only the owner invites, removes and deletes, and the owner neither leaves nor is removed") { store { s =>
+  on(StorePart.Accounts,StorePart.Content)("a group shares its members' sessions with each other: an invitation gives nothing until its target accepts it, with the confirmation and once, and a member that accepts another stays the member it was; a member that leaves or is removed, and a group that is deleted, end the sharing; each membership added or removed advances the security epoch, a group and an invitation advance none; only the owner invites, removes and deletes, and the owner neither leaves nor is removed") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a"); val (_,b)=session(auth,"b"); val (_,c)=session(auth,"c")
     val (ofA,ofB)=(ingested(s,"a").sessionId,ingested(s,"b").sessionId)
@@ -130,6 +132,10 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals((shared,reads(s,"c",ofA)),((true,true),false))
     assertEquals((auth.groups(b),auth.groups(a)),(GroupsResult(List(GroupInfo(group,"readers","a",List("a","b"))),Nil),GroupsResult(List(GroupInfo(group,"readers","a",List("a","b"))),Nil)))
     assertEquals(refusal(auth.mutate(b,asked(Operation.AcceptInvite(invitation,true)))),Some(DomainError("not-found","invitation not found")))
+    // A member that accepts another invitation to its group is the member it was, and the invitation is open no longer.
+    val again=made(auth,a,Operation.Invite(group,"b"))
+    leaves("an invitation that a member of its group accepts")(assertEquals(made(auth,b,Operation.AcceptInvite(again,true)),group))
+    assertEquals((auth.groups(b),shared),(GroupsResult(List(GroupInfo(group,"readers","a",List("a","b"))),Nil),(true,true)))
     // The owner's alone, and what the owner may not do.
     leaves("what a group's rules refuse") {
       List[(Identity,Operation,DomainError)]((b,Operation.Invite(group,"c"),DomainError("not-found","group not found")),(b,Operation.RemoveMember(group,"a"),DomainError("not-found","group not found")),
@@ -355,9 +361,15 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a")
     val failed=List(failedJob(s,"a"),failedJob(s,"a")); val (waiting,foreign)=(ingested(s,"a").jobId,failedJob(s,"b"))
+    // A failed job of a revision that is no longer its source's head: the plan counts it apart, and no retry is its.
+    val moved=source()
+    val superseded=s.archive.ingest("a",revision(moved,0,question)).jobId
+    s.plant(superseded)(_.copy(state=JobState.Failed,attempts=Jobs.attemptLimit,until=None,error=Some("model-http")))
+    val head=s.archive.ingest("a",revision(moved,1,answered)).jobId
+    val older=s.queueRow(superseded)
     val fences=failed.map(s.queueRow(_).fence)
     val plan=auth.previewRetryFailed(a)
-    assertEquals((plan.targetProfile,plan.counts),(s.config.profile,RetryFailedCounts(2L,0L,0L,0L,1L,0L,0L)))
+    assertEquals((plan.targetProfile,plan.counts,older.state),(s.config.profile,RetryFailedCounts(2L,1L,0L,0L,2L,0L,0L),JobState.Failed))
     assertEquals(auth.previewRetryFailed(a),plan,"a plan is the same while nothing changed")
     assertEquals(refusal(auth.mutate(a,asked(Operation.ApplyRetryFailed(plan.targetProfile,plan.selectionHash,false)))),Some(DomainError("invalid","valid retry hash and explicit confirmation required")))
     assertEquals((failed.map(s.queueRow(_).state),s.receipts("a")),(List(JobState.Failed,JobState.Failed),0))
@@ -366,8 +378,9 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     assertEquals(auth.mutate(a,apply),applied)
     assertEquals(failed.map(job => (s.queueRow(job).state,s.queueRow(job).attempts,s.queueRow(job).bulk)),List((JobState.Queued,0,Some(true)),(JobState.Queued,0,Some(true))))
     assertEquals((failed.map(s.queueRow(_).fence),s.queueRow(waiting).state,s.queueRow(foreign).state),(fences.map(_+1),JobState.Queued,JobState.Failed))
+    assertEquals((s.queueRow(superseded),s.queueRow(head).state),(older,JobState.Queued),"the failed job of the older revision is as it was")
     assertEquals((auth.mutate(a,apply),auth.receipt(a,apply.requestId),failed.map(s.queueRow(_).fence),s.receipts("a")),(applied,applied,fences.map(_+1),1))
-    assertEquals(auth.previewRetryFailed(a).counts,RetryFailedCounts(0L,0L,0L,0L,3L,0L,0L))
+    assertEquals(auth.previewRetryFailed(a).counts,RetryFailedCounts(0L,1L,0L,0L,4L,0L,0L))
     // The plan is no longer the selection: refused, recorded, and the request's result from then on.
     val stale=asked(Operation.ApplyRetryFailed(plan.targetProfile,plan.selectionHash,true))
     assertEquals((auth.mutate(a,stale),auth.mutate(a,stale),auth.receipt(a,stale.requestId),s.receipts("a")),(retryRefused,retryRefused,retryRefused,2))
@@ -719,4 +732,26 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
     assertEquals((read,s.epochs.security(),kept._1),(List(false,false,false),before+3,(true,0,1)))
   }
 }
-final class OwnerMutationsPostgresTest extends OwnerMutationsContract(PostgresAdapter)
+/** PostgreSQL's leg, and what only PostgreSQL has of the owner's mutations (PostgresOwnerMutations): a step is a
+  * savepoint of the unit's transaction, so what the step took is given back when the step is undone. */
+final class OwnerMutationsPostgresTest extends OwnerMutationsContract(PostgresAdapter) {
+  import AccountFixtures.{refusal,session,sessionRefused}
+  import OwnerMutationsContract.Refused
+  test("on PostgreSQL a hold that the work takes inside a step ends with the step when the step is undone: after a refused step in which the unit shared its user's row and pinned its session, a sign-out of that session takes effect while the unit is still open, and the unit reads the session ended") { PostgresAdapter.store(Fixtures.config()) { s =>
+    val auth=s.auth(s.config)
+    val (cookie,a)=session(auth,"a")
+    val (signedOut,live)=s.mutations.mutate("a") { unit =>
+      val users=unit.accounts.directory(None,auth.declared)
+      unit.attempt[Unit] {
+        assert(unit.shared("a") && unit.accounts.pin(users,Credentials.credential(a)),"the step shares the row and pins the session")
+        throw new Refused
+      } { case _: Refused => () }
+      // The savepoint of the step was rolled back to. The sign-out is a unit of the account units, on a thread of
+      // its own: it is waited for here, inside the open unit, and no longer than the hooks' patience.
+      val (_,signOut)=UploadHooks.started("owner-mutations-step-hold")(auth.logout(a))
+      (scala.util.Try(UploadHooks.outcome(signOut)),unit.accounts.live(users,Credentials.credential(a)))
+    }
+    assert(signedOut.isSuccess,s"the sign-out took effect while the unit was open: $signedOut")
+    assertEquals((live,refusal(auth.browser(cookie))),(false,sessionRefused))
+  }}
+}
