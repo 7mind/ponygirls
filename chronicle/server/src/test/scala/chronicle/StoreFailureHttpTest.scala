@@ -79,7 +79,7 @@ abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite 
     val failures=new ArmedFailures; val log=new WorkerLog
     val auth=new Auth(db,config)
     val collectors=new CollectorProgress(new FailingCollectors(store.collectors,failures),Clock.systemUTC())
-    val app=new Application(pg.postgres,pg.postgres,pg.search,embedder,auth,db,pg.epochs,collectors,pg.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,pg.postgres,Clock.systemUTC()),ModelFixtures.usage(config))
+    val app=new Application(pg.postgres,pg.postgres,pg.search,embedder,auth,pg.epochs,collectors,pg.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,pg.postgres,Clock.systemUTC()),ModelFixtures.usage(config))
     val protocol=new VersionedWire; val wire=new McpTestWire(protocol)
     (for {
       tools <- Resource.eval(McpTestFixtures.ordinaryTools)
