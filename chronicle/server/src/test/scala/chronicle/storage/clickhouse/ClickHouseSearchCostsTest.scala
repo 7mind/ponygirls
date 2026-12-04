@@ -146,7 +146,7 @@ final class ClickHouseSearchCostsTest extends munit.FunSuite {
       measured(size, "a semantic search")(() => ranked(SearchMode.Semantic, "", SessionScope.none))
       measured(size, "a semantic search, a scope of 10 sessions")(() => ranked(SearchMode.Semantic, "", ten))
       measured(size, "a hybrid search, two words")(() => ranked(SearchMode.Hybrid, words(), SessionScope.none))
-      measured(size, "a lexical search, two words, a tag and a project")(() => storage.search("a", SearchQuery(words().take(4), SearchMode.Lexical, none.copy(project = Some(s"project-${random.nextInt(10)}"), tags = List(s"tag-${random.nextInt(50)}")), 20, 0), None).total)
+      measured(size, "a lexical search, one word, a tag and a project")(() => storage.search("a", SearchQuery(words().take(4), SearchMode.Lexical, none.copy(project = Some(s"project-${random.nextInt(10)}"), tags = List(s"tag-${random.nextInt(50)}")), 20, 0), None).total)
       measured(size, "facets")(() => storage.facets("a", none.copy(project = Some(s"project-${random.nextInt(10)}"))).tags.size)
       measured(size, "a tag page")(() => storage.tags("a", TagSearchQuery(s"tag-${random.nextInt(5)}", none, None, 100, SessionScope.none)).size)
       // Every read is answered: the corpus is whole at this size.

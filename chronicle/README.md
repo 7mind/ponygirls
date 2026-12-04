@@ -656,11 +656,12 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
       statement tells; their at most 300 and 100 values are measured in the process before one is returned.
       Every statement of an admitted read is ended after 5 seconds (`DeadlineExceeded`).
 
-**What an operation costs** (statements on the engine's wire, each row held by one of the eight suites that
+**What an operation costs** (statements on the engine's wire, each row held by one of the nine suites that
 "Tests." below names for it: `ClickHouseStartTest`, `ClickHouseIngestTest`, `ClickHouseSessionReadsTest`,
 `ClickHouseFindTest`, `ClickHouseJobCostsTest` for a claim and the operations of a claimed job,
 `ClickHousePublicationCostsTest` for a publication, a retirement, a sweep and the reads of a generation,
-`ClickHouseCollectorsTest` and `ClickHouseActivityTest`; a unit
+`ClickHouseCollectorsTest`, `ClickHouseActivityTest` and `ClickHouseSearchCostsTest` for the reads of the search
+index; a unit
 that only reads is its opening read and its reads, a unit that writes adds
 its block and the block's read-back when it put a row). Three statements are the engine's own beside the
 storage's: `clock`, its one read of the server's clock for the stages of a staging call outside a unit; the read of
@@ -668,7 +669,8 @@ the engine's row by a unit that records a stage (the stage floor of its head); a
 each statement of the storage's own and each staged read, which holds the recorded floor of collection against
 the unit's head (the engine's README, "Collection"). The times are of one run each on the suites' owned server, on
 a shared host whose 1-minute load was 75 for the ingests, 44 for the reads and 56 for the claims and the operations
-of a claimed job: they show the order and no more.
+of a claimed job: they show the order and no more. The reads of the search index have a table of their own under
+this one, with the rows the server read for them at two sizes of an owner.
 
 | Operation | Units | Statements | Time |
 |---|---|---|---|
@@ -677,7 +679,7 @@ of a claimed job: they show the order and no more.
 | `start`, laid out, the declaration as the store holds it | 1, writing nothing | the 12 and the engine's read of what collection recorded (15 in all: the definitions were read at this engine's first start), then 2: the opening read, the reads; no block | |
 | `start`, laid out, a user changed | 1, writing | the 12 and that read, then 4 (17 in all) | |
 | a user enabled or disabled (the building block of the account plane's projection; a test hook today) | 1, writing | 4: the opening read, the user and the counter in one statement, the block, its read-back; 2 when the user is as asked | |
-| `ingest`, a source's first revision (one message) | 1 reading, 1 writing | 13: 2 (the opening read; the owner, its target and the source key in one statement); the clock, once, and 5 staged `INSERT`s (messages, raw, records, fragments, metadata fragments); 5 (the opening read, one statement for the owner, the source, the receipt, the head's description and the source's jobs, the engine's row, the block of 11 rows, its read-back) | 197 ms |
+| `ingest`, a source's first revision (one message) | 1 reading, 1 writing | 13: 2 (the opening read; the owner, its target and the source key in one statement); the clock, once, and 5 staged `INSERT`s (messages, raw, records, fragments, metadata fragments); 5 (the opening read, one statement for the owner, the source, the receipt, the head's description and the source's jobs, the engine's row, the block of 12 rows, its read-back; 11 rows before the search's: the twelfth is the source under its producer's session id, `ch.producer`) | 197 ms |
 | `ingest`, a revision that extends its head | 1 reading, 1 writing | 13: 3 (a second statement for the source's rows), the clock and 4 staged `INSERT`s (the metadata fragments are the head's), 5; the block is 14 rows where it ends the head's Queued job | 178 ms |
 | `ingest`, a revision that replaces its head, with other metadata | 1 reading, 1 writing | 14: 3, the clock and 5, 5 | 180 ms |
 | `ingest`, 10 000 messages and 4 MiB of raw in a request of 8 MiB (the example configuration's bounds) | 1 reading, 1 writing | 14: 2, the clock and 6 staged `INSERT`s (the messages in two), 5 | 940 ms |
@@ -715,9 +717,57 @@ of a claimed job: they show the order and no more.
 | `publishProblems`, a root of 1 000 passages and 10 000 pieces of 1 024 dimensions | 41, writing | 356: 82 staged `INSERT`s, the engine's `clock` before those of each of the 38 parts that stage rows, 6 units of 5 (the parts of the passages that stage rows; the engine's row where a unit records its part's stages), 32 units of 6 (the parts of the pieces, each with the staged counts of its tags), 2 units of 4 (the start and the passages' last step, which stages nothing) and the switch's of 6; 7 parts of the passages, 32 of the pieces, which the 8 MiB cut at 322 pieces; no block above the switch's 30 rows (14 and two for each of the pieces' 8 tags) | 7.8 s, of which the units 3.3 s (passages 70 ms, pieces 79 ms at the median, the switch 95 ms) and the staged `INSERT`s 4.6 s (load 65 to 69; before the search's rows: 322 statements, no block above 12 rows, 7.3 s at a load of 27 to 36) |
 | `retire`, the maintenance's `retire`: nothing to retire; a replaced lineage of one part | 1, reading; and 1, writing, for each 500 recorded parts | 2: the opening read, the entries; 9 with a unit of 7 (the entry; the source and a range of the replaced lineage's tag counts, in one statement; the parts that name vectors and `floor` after them; the block, its read-back: a unit removes at most 500 names and counts together) | 37 ms; 141 ms (load 65; 72) |
 | `sweepStaged`: nothing staged; one staged generation whose job ended | 2, reading; and 2, writing | 4: the staged generations, then the entries; 14: the staged generations and their jobs (3), the unit that deletes the staged generation (4: it reads the staged generation, its job and the security epoch again), the entries (2), the unit that deletes its recorded parts and its staged changes of tag counts (5) | 80 ms; 202 ms (load 65; 73) |
+| `SearchIndex.search`, in each of its three modes: a page with hits; no hit | 2, reading | 9: the opening read; the reader's row and the indexing epoch in one statement (for a semantic or a hybrid search also the reader's target and one row of its sources); the statement that ranks, counts and cuts the page (the corpus from the scope rows and, of the staged tables, the runs they name) and `floor` after it; the rows of the page's sources in one statement (each hit's view, charged and refused before a row is fetched); the revisions' rows in one; the chunks of the page's hits by a statement of the storage's and `floor`; the last step's opening read. 5 without a hit: nothing is fetched. Four of the nine are the engine's own, which a change of its protocol moves: the opening read of each of the two units and `floor` after each of the two statements of the storage's; each of the three reads by key is one statement of the engine's for what the storage asks | 196 to 413 ms: the table below |
+| `SearchIndex.search` under a scope | 2, reading | 11, and 7 without a hit: before the ranking, the scope's sessions by one statement of the storage's (the ids' keys under `ch.srcby`, the producers' prefixes under `ch.producer`; at most 1 001 rows) and `floor` | 159 to 281 ms: below |
+| `SearchIndex.facets`; `SearchIndex.tags` | 2, reading | 5 each: the opening read, the reader's row and the indexing epoch, the one statement that counts or lists and `floor`, the last step's opening read; 7 under a scope. Where a refusal of the corpus as a whole comes before that of a malformed scope or filter, the corpus is asked first by a statement of the storage's ("facts of the corpus"): 4 statements, then the refusal | 78 to 83 ms; 64 to 66 ms: below |
+| `ExpressionHintStore.read`, a tag field of the archive | 2, reading | the read of a field above and, after the reader's row and before the page of its heads, one statement of the storage's over the tags' rows (the published generations' tags by the fold of the prefix, bounded and ordered by the server) with `floor` after it; the read ends with the last step's opening read | |
 | `pageChunks`, a page of the published generation; admitted | 2, reading | 8: the opening read, the source, the generation's key, then the extent of the view's revision and the chunks, each followed by `floor`, and the last step; 10 (the costs first, and `floor` after them) | 148 ms; 192 ms (load 27) |
 | `passages`; `passageSpans` | 2, reading | 8 (the passages in the chunks' place); 10 (the passage by its id, then its spans, `floor` after each) | 165 ms; 164 ms (load 27) |
 | `readSession` of the default view, a generation published | 2, reading | 7: the opening read, the source, the generation's key, the revision's key, the chunks and `floor` after them, the last step | 116 ms (load 27) |
+
+**The reads of the search index at two sizes of an owner** (`ClickHouseSearchCostsTest`, which pins the statements
+of each read in a case of its own and prints these: an owner of 100 published sessions of 20 pieces each, 2 000
+pieces, and then of 400, 8 000 pieces; a piece of twelve words of a vocabulary of 300, two tags of 50 and a vector of
+1 024 dimensions; a page of 20 hits; five reads each, the median; one run on the suites' owned server, at a 1-minute
+load of 42 to 44). "Rows" are what the server says it read for a statement (`read_rows`): at these sizes a table is
+one granule or a few, so a statement reads every row of each table it names, whatever its scope or filter leaves of
+them; what a larger owner's statement reads is not shown here. "In all" is of the read's statements together, the
+engine's own among them, with the bytes of their answers.
+
+| Read | Statements | At 2 000 pieces: the statement that ranks or counts; in all; the read | At 8 000 pieces |
+|---|---|---|---|
+| `search`, lexical, two words | 9 | 4 648 rows in 95 ms; 11 004 rows, 2 978 bytes; 259 ms | 18 671 rows in 100 ms; 46 177 rows, 17 481 bytes; 238 ms |
+| `search`, lexical, the empty text (every session is a hit) | 9 | 4 768 rows in 71 ms; 11 119 rows, 42 311 bytes; 204 ms | 18 691 rows in 80 ms; 45 194 rows, 42 313 bytes; 196 ms |
+| `search`, lexical, one word, a tag and a project | 9 | 5 451 rows in 97 ms; 11 807 rows, 5 044 bytes; 203 ms | 22 417 rows in 99 ms; 49 923 rows, 36 131 bytes; 201 ms |
+| `search`, lexical, two words, under a scope of 10 sessions | 7 (the read measured found no hit; 11 with one) | the scope 820 rows in 19 ms, then 2 729 rows in 85 ms; 5 527 rows, 1 137 bytes; 159 ms | the scope 3 228 rows in 15 ms, then 11 212 rows in 86 ms; 24 284 rows, 1 139 bytes; 171 ms |
+| `search`, semantic | 9 | 4 729 rows in 102 ms; 11 888 rows, 42 998 bytes; 229 ms | 19 212 rows in 144 ms; 46 879 rows, 42 989 bytes; 269 ms |
+| `search`, semantic, under a scope of 10 sessions | 11 | the scope 1 623 rows in 29 ms, then 4 710 rows in 108 ms; 13 493 rows, 22 599 bytes; 269 ms | the scope 6 454 rows in 27 ms, then 19 133 rows in 121 ms; 53 255 rows, 22 613 bytes; 281 ms |
+| `search`, hybrid, two words | 9 | 10 672 rows in 261 ms; 17 851 rows, 43 000 bytes; 413 ms | 43 195 rows in 270 ms; 70 862 rows, 43 042 bytes; 385 ms |
+| `facets`, a project | 5 | 1 626 rows in 45 ms; 3 603 rows, 1 232 bytes; 83 ms | 6 457 rows in 45 ms; 16 300 rows, 1 289 bytes; 78 ms |
+| `tags`, a page | 5 | 1 624 rows in 30 ms; 3 601 rows, 672 bytes; 64 ms | 6 455 rows in 32 ms; 16 298 rows, 685 bytes; 66 ms |
+
+**What the rows of the search cost a writer** (the rows of the first table; `ClickHouseIngestTest` and
+`ClickHousePublicationCostsTest` pin them). The ingest of a source's first revision puts one row more, the source
+under its producer's session id (`ch.producer`: a block of 11 rows, now 12), and no statement more. The record of a
+part of pieces reads the staged counts of the tags it changes and puts a row version for each (a unit of 5
+statements, now 6, and one more for each 256 tags beyond the first 256); for a version it first reads the tags of
+the parent's pieces at its ordinals by a statement of the storage's (8). A root's switch computes the runs of pieces
+its generation holds by a statement of the storage's (a unit of 4 statements, now 6) and puts the scope row, the
+tags' row and, for each tag of the generation, its count of the lineage and the deletion of its staged change (12
+row versions, now 14 and two a tag). A version's switch also reads its lineage's counts, a range (7 statements, now
+10; 18 rows for the append to a root that the suite measures, now 26: the scope row, the tags' row and the counts
+that changed). So a root of 3 passages and 12 pieces is 28 statements
+where it was 25, and one of 10 000 pieces 356 where it was 322. A retirement's unit is 7 statements as before (the
+source's row and a range of the replaced lineage's counts are one statement) and a sweep 14.
+
+**For the owner's questions on what a read scans** (the design's Q-C6 to Q-C8, which are not asked yet: these are
+the figures to ask them with, of the two sizes above and of no larger one; nothing is decided here).
+
+| Question | What is built | At 2 000 pieces | At 8 000 pieces | What the figures do not show |
+|---|---|---|---|---|
+| Q-C6, the semantic leg at Chronicle's size | The design's (a): the exact scan, the cosine distance of every vector of the corpus's runs in the statement that ranks; no vector index and no bound on a scope's vectors | the statement 102 ms (4 729 rows read), the read 229 ms; under a scope of 10 sessions 108 ms and 269 ms; a hybrid search 261 ms and 413 ms | 144 ms (19 212 rows), 269 ms; under the scope 121 ms and 281 ms; hybrid 270 ms and 385 ms | An owner beyond 8 000 pieces (by these two sizes 7 ms for each 1 000 pieces more: some 0.45 s at 50 000 if that held, which the design's estimate is too); a reader whose groups reach other owners (A5); real vectors; what a scope spares, since at these sizes a statement under a scope reads the whole table as one without it does |
+| Q-C7, a source's owner | Nothing changes an owner. This slice adds three rows that are keyed under the owner, beside the staged pieces and vectors the design names: the scope row, the tags' row and the row under the producer's session id (`ch.pub`, `ch.pubtag`, `ch.producer`) | no figure: not a scan | | What a change of owner would cost: those three rows written again and the source's pieces and vectors staged again |
+| Q-C8, the literal search at an archive's size | Not this slice's: the archive's text operands are the archive index's (A4b-2) and Find's scan is slice A4a's ("What Find and the context answer" below). What is built here is the lexical leg by words, which asks the text index of the stored words and scans no text | the statement 95 ms for two words (4 648 rows read), 71 ms for the empty text; the read 259 ms and 204 ms | 100 ms (18 671 rows), 80 ms; 238 ms and 196 ms | Anything of a literal's scan; how the text index prunes at a size where the pieces are many granules |
 
 **What Find and the context answer** (`ClickHouseFindTest`: the bytes of the answers, and the server's own count
 of what a statement read, `read_bytes` of its summary). In a session of 300 messages of 1.1 KiB a page of Find is
