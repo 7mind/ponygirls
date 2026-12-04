@@ -59,13 +59,17 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   * and the archive's sources and jobs with what hangs on them), and puts all of it back when its work throws, with
   * the library's rows. A step that the work attempts keeps the same at its own start, and the library's rows by a
   * unit of the rows inside the unit's: for a refusal that the work named both are put back, and the unit goes on
-  * with what it held before the step. A step that ends by a failure the work did not name ends the unit, whether
-  * or not the work catches the failure, as a refused activation does: a later use of the unit's view by that work
-  * is refused ([[MemoryAccountUnits.ended]]), the unit's call raises that failure whatever the work returns, or
-  * what the work threw, and nothing of the unit is kept. (PostgreSQL's adapter keeps of such a unit what its
-  * transaction held when the work returned: the port promises nothing of it.) A step inside a step passes such a
-  * failure to the step around it, undone itself, as a savepoint inside a savepoint does: the unit ends by it when
-  * no step around named it either. The receipts, the groups and the invitations are the archive's rows
+  * with what it held before the step. A failure by which a step ended, and which that step did not name, is
+  * remembered until a step around that step takes this very failure as its own named refusal: that step is then
+  * undone whole, the failed step with it, and the unit goes on, as it does when a savepoint around a savepoint is
+  * rolled back to. A step is around another while its own work runs: a step that the refusal of a step begins has
+  * that step around it no longer, and a step that begins when a failure is remembered already is not around the
+  * step that failed. A failure that is remembered when no step is open has ended the unit, whether or not the
+  * work catches it or lets a step around return, as a refused activation ends it: a later use of the unit's view
+  * by that work is refused ([[MemoryAccountUnits.ended]]), the unit's call raises that failure whatever the work
+  * returns, or what the work threw, and nothing of the unit is kept. (PostgreSQL's adapter keeps of such a unit
+  * what its transaction held when the work returned: the port promises nothing of it.) The receipts, the groups
+  * and the invitations are the archive's rows
   * (MemoryOwnerRows), the operations on an owner's jobs and sources the archive's own. The units that only read
   * are units too: one state for all that one of them reads, as under the lock there is no other. Of the profile
   * switch the archive has no model (the selection its plan names, the rule of one embedding space, the jobs of
@@ -107,9 +111,10 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   private class Writing extends Reading with AccountUnit {
     /** Whether an activation of this unit was refused: such a refusal ends the unit, whatever its work then does. */
     var refused=false
-    /** The failure by which a step of this unit ended that its work did not name (OwnerUnit.attempt): such a failure
-      * ends the unit, whatever its work then does. */
-    var broken=Option.empty[Throwable]
+    /** A failure by which a step of this unit ended and which that step did not name (OwnerUnit.attempt), remembered
+      * until a step around that step takes it as its named refusal. One that is remembered when no step is open
+      * has ended the unit, whatever its work then does. */
+    var unnamed=Option.empty[Throwable]
     // A serving unit installs nothing: its library's store tells of the sessions it removes alone.
     private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),() => live())
     override def accounts: AccountStore = { live(); store }
@@ -139,22 +144,29 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
         owned.record(owner,request,digest,response,token)
         Receipted(response,false,token)
     }
-    /** How many steps of this unit are open, one inside another. */
+    /** How many steps of this unit are open, one inside another: a step is open while its own work runs, and no
+      * longer when its refusal is asked. */
     private var steps=0
     /** What the step may change is kept at its start: the archive's own state, and the library's rows by a unit of
       * the rows inside the unit's, which undoes them when the step throws. A step that throws is undone whole: the
       * archive's state is put back too. For a refusal that the work named the unit then goes on. Any other failure
-      * passes: to the step around this one, if there is one, and from the outermost step to the work, where it has
-      * ended the unit, whether or not the work lets it pass (`broken`). */
+      * is remembered (`unnamed`) and passes on. A step around this one that ends by this very failure, as its own
+      * named refusal, forgets it: such a step began when no failure was remembered. When the step has ended, a
+      * failure that is remembered while no step is open can be taken by no step any more: the unit has ended. */
     def attempt[A](step: => A)(refusal: PartialFunction[Throwable,A]): A = {
       live()
-      val before=archive.keptWhole()
+      val (before,around)=(archive.keptWhole(),unnamed.isEmpty)
       steps+=1
-      try rows.unit(step) catch { case failure: Throwable =>
+      val outcome=try Right(rows.unit(step)) catch { case failure: Throwable => Left(failure) }
+      steps-=1
+      val named=outcome.left.exists(refusal.isDefinedAt)
+      outcome.left.foreach { failure =>
         before()
-        if(refusal.isDefinedAt(failure)) refusal(failure)
-        else { if(steps==1) { broken=Some(failure); end() }; throw failure }
-      } finally steps-=1
+        if(!named) { if(unnamed.isEmpty) unnamed=Some(failure) }
+        else if(around && unnamed.exists(_ eq failure)) unnamed=None
+      }
+      if(steps==0 && unnamed.nonEmpty) end()
+      outcome match { case Right(answer) => answer; case Left(failure) => if(named) refusal(failure) else throw failure }
     }
     def memberships(user: String): Int = owned.memberships(user)
     def created(group: UUID,name: String): Unit = owned.create(group,owner,name)
@@ -176,11 +188,11 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   }
   /** One unit that may write, with `view` as its view: `before` puts back what the unit may change of the archive's
     * own state, the library's rows undo themselves, when its work throws, an activation of it was refused or a
-    * step of it ended by a failure that its work did not name. */
+    * step of it ended by a failure that no step around it took as its named refusal. */
   private def unit[U <: Writing,A](before: () => Unit,view: U)(work: U => A): A =
-    // Work that returns after a step of it ended by a failure it did not name: that failure is the unit's.
+    // Work that returns while a failure of a step of it is remembered: that failure is the unit's.
     // Work that returns after an activation of it was refused: its answer is the unit's, and nothing of it is kept.
-    try rows.unit { val answer=work(view); view.broken.foreach(failure => throw failure); if(view.refused) throw new Unkept(answer) else answer } catch {
+    try rows.unit { val answer=work(view); view.unnamed.foreach(failure => throw failure); if(view.refused) throw new Unkept(answer) else answer } catch {
       case unkept: Unkept => before(); unkept.answer.asInstanceOf[A]
       case failure: Throwable => before(); throw failure
     } finally view.end()

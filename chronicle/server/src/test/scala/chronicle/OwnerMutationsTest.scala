@@ -703,6 +703,63 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
     }
     assertEquals((answered,auth.groups(a).groups.map(_.name)),(("the refusal of the step around",true,false,false),List("before the steps")))
   }}
+  test("in memory a failure by which a step ended unnamed is remembered until a step around that step takes it as its named refusal, and ends the unit otherwise, though the work catches it and returns: a step that the refusal of another step begins; a step inside a step whose failure the step around catches and returns from; one whose failure the step around catches and ends by another failure, which it names; one whose failure a later step beside it ends by and names; of each the unit's call raises that failure, a use of the unit's view afterwards is refused, and the group made before the steps does not exist") { memory { s =>
+    val auth=s.auth(s.config)
+    val a=session(auth,"a")._2
+    def state()=(s.epochs.security(),s.epochs.indexing(),s.receipts("a"),auth.groups(a))
+    val before=state()
+    assertEquals(before._4,GroupsResult(Nil,Nil))
+    /** A unit whose work makes a group, runs `steps`, catches what they throw and returns: what its work caught.
+      * The unit's call is to raise `failure`, and nothing of the unit is to be kept. */
+    def ended(failure: Abandoned)(steps: OwnerUnit => Any)(using munit.Location): Option[Throwable] = {
+      var caught=Option.empty[Throwable]
+      val raised=intercept[Abandoned](s.mutations.mutate("a") { unit =>
+        unit.created(UUID.randomUUID(),"before the steps")
+        try steps(unit) catch { case unnamed: Abandoned => caught=Some(unnamed) }
+        // The work goes on, which is outside the port's use: its unit has ended.
+        List[() => Any](() => unit.memberships("a"),() => unit.attempt(())(PartialFunction.empty)).foreach(use => refused(MemoryAccountUnits.ended)(use()))
+        "the work returned"
+      })
+      assert(raised eq failure,"the unit's call raises the failure that no step named")
+      assertEquals(state(),before,"nothing is kept of the unit: the group made before the steps does not exist")
+      caught
+    }
+    val (first,second,third,fourth)=(new Abandoned,new Abandoned,new Abandoned,new Abandoned)
+    // A step that the refusal of another step begins: the refused step is over, and no step is around this one.
+    val caught=ended(first) { unit =>
+      unit.attempt[Any] { unit.created(UUID.randomUUID(),"in the step that is refused"); throw new Refused } { case _: Refused =>
+        unit.attempt[Any] { unit.created(UUID.randomUUID(),"in the step that the refusal began"); throw first } { case _: Refused => () }
+      }
+    }
+    assert(caught.exists(_ eq first),"the work caught the failure of the step that the refusal began")
+    // A step inside a step: the step around catches the failure, does not name it, and returns.
+    val swallowed=ended(second) { unit =>
+      unit.attempt[Any] {
+        unit.created(UUID.randomUUID(),"in the step around")
+        try unit.attempt[Any] { unit.created(UUID.randomUUID(),"in the step inside"); throw second } { case _: Refused => () } catch { case _: Abandoned => () }
+        "the step around returned"
+      } { case _: Refused => () }
+    }
+    assertEquals(swallowed,None,"the step around returned, and the work caught nothing")
+    // A step inside a step: the step around catches the failure and ends by another, which it names. It took
+    // another failure than the remembered one as its refusal, and forgives nothing.
+    val renamed=ended(third) { unit =>
+      unit.attempt[Any] {
+        unit.created(UUID.randomUUID(),"in the step around")
+        try unit.attempt[Any] { unit.created(UUID.randomUUID(),"in the step inside"); throw third } { case _: Refused => () } catch { case _: Abandoned => throw new Refused }
+      } { case _: Refused => "the step around was refused" }
+    }
+    // Two steps inside a step, one after the other: the step around catches the failure of the first, and the
+    // second ends by that same failure and names it. The second began when the failure was remembered already:
+    // it is not around the step that failed, and forgives nothing.
+    val beside=ended(fourth) { unit =>
+      unit.attempt[Any] {
+        try unit.attempt[Any] { unit.created(UUID.randomUUID(),"in the step that fails"); throw fourth } { case _: Refused => () } catch { case _: Abandoned => () }
+        unit.attempt[Any] { unit.created(UUID.randomUUID(),"in the step beside it"); throw fourth } { case _: Abandoned => "the step beside it named the same failure" }
+      } { case _: Refused => () }
+    }
+    assertEquals((renamed,beside),(None,None),"each step around returned, and the work caught nothing")
+  }}
   test("in memory the profile switch is refused by name, its plan and its apply, and leaves nothing: no receipt under the request's id, which stays free") { memory { s =>
     val auth=s.auth(s.config)
     val a=session(auth,"a")._2
