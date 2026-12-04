@@ -87,11 +87,13 @@ object ClickHouseWait {
   private def named(status: Int, exception: Option[Int]): String = exception.fold(s"clickhouse-http-$status")(code => s"clickhouse-$code")
   private def met(answer: Answer[Long]): Met = answer match {
     case Answer.Done(Vector(1L)) => Met.Ready
-    case Answer.Done(_) | Answer.Unreadable => Met.Waited(Unreadable)
+    case Answer.Done(_) | Answer.Unreadable | Answer.Beyond => Met.Waited(Unreadable)
     case Answer.Lost(WireLost.Reason.Credential) => throw RuntimeFailure(CredentialFile)
     case Answer.Lost(_) => Met.Waited(Unreachable)
     case Answer.Failed(status, exception) if Away(status) => Met.Waited(named(status, exception))
     case Answer.Failed(status, exception) => Met.Refused(named(status, exception))
+    // The probe names no snapshot: it cannot be refused one. Told as the failure it would be.
+    case Answer.Expired => Met.Refused(named(500, Some(Statements.Expired)))
     // A constraint refuses a block, never this statement: told as the failure it would be.
     case Answer.Refused(_) => Met.Refused(named(500, Some(Answer.ViolatedConstraint.toInt)))
   }

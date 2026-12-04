@@ -3,7 +3,8 @@ package ponygirls.auth.clickhouse
 import cats.effect.unsafe.implicits.global
 import java.time.{Clock, Instant, ZoneOffset}
 import ponygirls.auth.{AccountFailure, AccountRepository, AccountScopes, IndexingChoice, IndexingPolicy, IndexingPreference, IndexingService, Secrets, StoredSession, StoredToken, StoredUser}
-import ponygirls.clickhouse.{Columns, KeyRange, Row, SnapshotQuery, SnapshotTable, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, Row, SnapshotQuery, SnapshotTable, WriteView}
+import scala.concurrent.duration.*
 import scala.util.Try
 
 /** What the ClickHouse account storage adds to the contracts it shares with the other stores: the rows it writes and
@@ -158,6 +159,39 @@ final class ClickHouseAccountRowsSuite extends munit.FunSuite {
       // A unit that only reads raises the refusal too, instead of an answer made after it.
       val read = storage.read { store => Try(store.tokens("ali\u0000ce")); "an answer after a failed read" }.attempt.unsafeRunSync()
       assert(read.left.exists(_.getMessage.contains("text with U+0000")), s"the reading unit ended $read")
+    }
+  }
+
+  // Real time against the server's clock: the engine's collection pass removes what is older than its horizon, which
+  // is four seconds for this case's engine.
+  test("a collection pass in the middle of the accounts' work: the account rows are what they were, the versions and the deletes that no unit can read are gone, and the accounts go on") {
+    TestStores.database { db =>
+      val (engine, release) = ClickHouseEngine.resource(Engines.collecting(db, 2.seconds, 4.seconds, 4.seconds)).evalTap(_.createTables(Nil)).allocated.unsafeRunSync()
+      try {
+        val storage = TestStores.storage(engine, clock)
+        storage.transaction(_.installDeclared(declared, users)).unsafeRunSync()
+        val ended = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None)).unsafeRunSync().session
+        val issued = storage.transaction(_.issue(users, ended.credential, "Synthetic client")).unsafeRunSync()
+        storage.transaction(_.revoke(users, ended.credential, issued.token.id)).unsafeRunSync()
+        storage.transaction(_.logout(users, ended.secret)).unsafeRunSync()
+        val session = storage.transaction(_.loginReplacing(users, "alice", Synthetic.Secret, verified, None)).unsafeRunSync().session
+        def versions: Long = db.rows("SELECT count() AS rows FROM control WHERE startsWith(kind, 'account.')").head.whole("rows")
+        val (before, written, last) = (state(db), versions, head(db))
+        assert(written > before.size + 4, "the work left versions that are superseded and deletes")
+        Thread.sleep(4500)
+        val done = engine.collect(Nil).unsafeRunSync()
+        assertEquals((done.floorBefore, done.floorAfter, done.headers, done.ended, done.unfinished), (0L, last, last - 1, Nil, Nil))
+        assertEquals(state(db), before)
+        // One version of each row is left: the revoked token's earlier versions and the ended session's rows are gone.
+        assertEquals((versions, written - versions), (before.size.toLong, done.superseded.values.sum + done.tombstones.values.sum))
+        assert(done.tombstones.getOrElse("account.session", 0L) == 1 && done.superseded.getOrElse("account.token", 0L) >= 1, done.line)
+        // The accounts go on over the collected store: the session of before the pass issues a token and ends.
+        val later = storage.transaction(_.issue(users, session.credential, "Later client")).unsafeRunSync()
+        storage.transaction(_.logout(users, session.secret)).unsafeRunSync()
+        assertEquals(state(db).map(_._1).distinct, Vector("account.layout", "account.token", "account.token-id", "account.token-owner", "account.user"))
+        assertEquals(state(db).count(_._1 == "account.token"), 2)
+        assert(later.token.id != issued.token.id)
+      } finally release.unsafeRunSync()
     }
   }
 

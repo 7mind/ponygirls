@@ -54,6 +54,8 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     storage -> wire
   }
   private def statements(wire: MeasuredWire)(read: => Any): List[MeasuredWire#Sent] = { val before = wire.sent.size; read; wire.sent.drop(before) }
+  /** The engine's statement after each statement of the storage's own: the recorded floor against the unit's head. */
+  private val floor = ClickHouseFixture.Floor
   private def tried[A](body: => A): Either[StorageFailureClass, A] = try Right(body) catch { case error: Throwable if StorageFailure.classOf(error).nonEmpty => Left(StorageFailure.classOf(error).get) }
 
   test("an Activity read reads all of an owner's rows in statements that each answer within a bound, however many the owner has: with 300 jobs of 150 sources and pages of at most 20,000 bytes, the heads and the jobs come page after page by key and the revisions' rows by key in two statements; the page, the total, the cursor and the counts are those of all of them") { ClickHouseFixture { fixture =>
@@ -67,7 +69,9 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     assertEquals((first.total, first.jobs.size, first.jobs.map(_.job.id), first.nextCursor.nonEmpty), (300L, 100, planted.sortBy(_.toString).take(100).toList, true))
     val pages = sent.filter(_.name == "statement: a page of rows")
     assert(pages.size >= 10 && pages.forall(_.answered <= 2 * limits.rowBytes), s"the pages of rows: ${pages.map(_.answered)}")
-    assertEquals(sent.map(_.name).filterNot(_ == "statement: a page of rows"), List("opening read", "several reads", "key of ch.profile", "range of ch.collector", "several reads", "several reads"))
+    // The engine's statement follows each page: as many as there are pages.
+    assertEquals(sent.map(_.name).filterNot(_ == "statement: a page of rows"),
+      List("opening read", "several reads", "key of ch.profile", "range of ch.collector") ++ List.fill(pages.size)(floor) ++ List("several reads", "several reads"))
     // An engine that answers 600 KiB at the most: the 256 revisions' rows of one statement measure more than a sixth
     // of that, so they are read one by one, and no statement of the read is beyond what the engine answers.
     val (small, bounds) = fixture.configured(_.copy(maxAnswerBytes = 600L * 1024))
@@ -180,8 +184,8 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
       assertEquals(sent.map(_.name), expected, what)
     }
     val page = "statement: a page of rows"
-    cost("ExpressionHintStore.read, the archive's projects", List("opening read", "key of ch.user", page, "several reads"))(values("a", archive, HintField.Project))
-    cost("ExpressionHintStore.read, the job list's reasons", List("opening read", "several reads", "range of ch.collector", page, page, "several reads"))(values("a", jobs(ActivityJobScope.All), HintField.Reason))
+    cost("ExpressionHintStore.read, the archive's projects", List("opening read", "key of ch.user", page, floor, "several reads"))(values("a", archive, HintField.Project))
+    cost("ExpressionHintStore.read, the job list's reasons", List("opening read", "several reads", "range of ch.collector", page, floor, page, floor, "several reads"))(values("a", jobs(ActivityJobScope.All), HintField.Reason))
     cost("ExpressionHintStore.read, no field", List("opening read", "key of ch.user"))(assertEquals(hints.read("a", archive, None, "", 20), HintValues(at, Nil, false)))
     // A value too long to be offered is left out, and the read tells that it left one out.
     val long = of("gamma", "host/two")
@@ -211,12 +215,13 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     val listed: () => Any = () => hints.read("a", ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), Some(HintField.Reason), "", 20)
     val reported: () => Any = () => hints.read("a", ExpressionHintTarget.ActivityCollectors(), Some(HintField.Collector), "", 20)
     val list: () => Any = () => index.jobs("a", jobs(10))
-    bounds("ExpressionHintStore.read, a field of the archive", List("opening read" -> engines, "key of ch.user" -> engines, page -> own, "several reads" -> engines))(archive())
-    val ofActivity = List("opening read" -> engines, "several reads" -> engines, "range of ch.collector" -> engines, page -> own, page -> own, "several reads" -> engines)
+    // The engine's statement after each page travels under the engine's bound, whatever the page's own.
+    bounds("ExpressionHintStore.read, a field of the archive", List("opening read" -> engines, "key of ch.user" -> engines, page -> own, floor -> engines, "several reads" -> engines))(archive())
+    val ofActivity = List("opening read" -> engines, "several reads" -> engines, "range of ch.collector" -> engines, page -> own, floor -> engines, page -> own, floor -> engines, "several reads" -> engines)
     bounds("ExpressionHintStore.read, a field of the job list", ofActivity)(listed())
     bounds("ExpressionHintStore.read, the collectors", ofActivity)(reported())
     // The same pages in an Activity read have the engine's bound, as every statement that states none.
-    bounds("ActivityIndex.jobs", List("opening read" -> engines, "several reads" -> engines, "key of ch.profile" -> engines, "range of ch.collector" -> engines, page -> engines, page -> engines, "several reads" -> engines))(list())
+    bounds("ActivityIndex.jobs", List("opening read" -> engines, "several reads" -> engines, "key of ch.profile" -> engines, "range of ch.collector" -> engines, page -> engines, floor -> engines, page -> engines, floor -> engines, "several reads" -> engines))(list())
     // A page that the server ended: at a hint's own bound the read has run too long; at the engine's the store is unavailable.
     List("a field of the archive" -> archive, "a field of the job list" -> listed, "the collectors" -> reported).foreach { (what, read) =>
       wire.ending = Some(page)
@@ -285,7 +290,7 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     new ClickHouseCollectorProgress(storage).update("a", CollectorProgressUpdate("collector", 1, UUID.randomUUID(), CollectorPhase.Uploading, Instant.now().toString, CollectorCounters(1, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 7L), 100L, 90L, Some(10L), None), Instant.now())
     val index = activity(storage)
     val page = "statement: a page of rows"
-    val ordinary = List("opening read", "several reads", "key of ch.profile", "range of ch.collector", page, page, "several reads")
+    val ordinary = List("opening read", "several reads", "key of ch.profile", "range of ch.collector", page, floor, page, floor, "several reads")
     def cost(what: String, expected: List[String])(read: => Any): Unit = {
       val sent = statements(wire)(read)
       val started = System.nanoTime(); read; val millis = (System.nanoTime() - started) / 1000000
@@ -294,7 +299,7 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     }
     cost("ActivityIndex.jobs, a page of an owner's 5 jobs", ordinary)(assertEquals(index.jobs("a", jobs(50)).total, 5L))
     cost("ActivityIndex.summary, an owner's collectors", ordinary)(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
-    val queue = ordinary ++ List("range of ch.target", "range of ch.user", page, "several reads", "several reads")
+    val queue = ordinary ++ List("range of ch.target", "range of ch.user", page, floor, "several reads", "several reads")
     cost("ActivityIndex.claimOrderSummary", queue)(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
     cost("ActivityIndex.claimOrderJobs", queue)(assertEquals(index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(50), None)).jobs.size, 5))
   }}

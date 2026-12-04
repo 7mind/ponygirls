@@ -153,8 +153,9 @@ object FaultProxy {
   def token(call: WireCall): Option[String] = call.parameter("insert_deduplication_token")
   /** The read of a slot: the read-back, and the slot reads of the close and of the restart exit. */
   def slotRead(call: WireCall): Boolean = call.text.startsWith("SELECT groupArray(commit_id) AS holders FROM control")
-  /** The fresh stamp of the close. */
-  def stampRead(call: WireCall): Boolean = call.text.startsWith("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp")
+  /** The head and the server's clock in one statement: the opening read of a unit, and the read of each round of the
+    * close. */
+  def headRead(call: WireCall): Boolean = call.text.startsWith("SELECT ifNull((SELECT seq FROM control")
   /** A point read at a snapshot. */
   def pointRead(call: WireCall): Boolean = call.text.startsWith("SELECT seq, key, deleted")
   /** Several reads in one statement at a snapshot (ReadView.getAll). */

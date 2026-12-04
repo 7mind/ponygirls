@@ -402,7 +402,9 @@ class DockerServer(Server):
         if not self.created:
             # The password reaches the container through a private file, not through a command line.
             environment=self.root/'container.env'
-            environment.write_text(f'CLICKHOUSE_PASSWORD={self.password.read_text().strip()}\n')
+            # The suites make users of their own (a collection pass as a user without what its deletes need): the image's
+            # default user manages access only when the container is started so. The native server's does by itself.
+            environment.write_text(f'CLICKHOUSE_PASSWORD={self.password.read_text().strip()}\nCLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1\n')
             self.docker('create','--name',self.name,'--label',f'{DOCKER_LABEL}={self.token}','--memory',DOCKER_MEMORY,'--cpus',DOCKER_CPUS,
                 '--ulimit','nofile=262144:262144','-p',f'127.0.0.1:{self.port}:{DOCKER_HTTP_PORT}','--env-file',str(environment),DOCKER_IMAGE)
             self.created=True

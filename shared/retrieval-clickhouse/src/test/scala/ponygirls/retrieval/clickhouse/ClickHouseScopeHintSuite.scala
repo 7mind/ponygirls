@@ -25,14 +25,15 @@ final class ClickHouseScopeHintSuite extends ServerSuite with SentStatements {
     RetrievalQuery(Principals.of(labels.toSet), "alpha", mode, Vector.empty, includeArchived = false, 0, 100, EpochSeconds(BigDecimal("4102444800")))
   private def publishAll(unit: RetrievalUnit): Unit =
     Iterator.continually(unit.claim(60, Instant.now())).takeWhile(_.nonEmpty).flatten.foreach { claim => unit.accept(claim, 0, List(vector)); unit.publish(claim) }
-  /** The page of a query asked in a unit that only reads, and the request of its one statement beside the unit's opening read. */
+  /** The page of a query asked in a unit that only reads, and the request of its one statement beside the unit's opening read and the
+    * engine's read of the floor after it. */
   private def asked(store: RetrievalStore, wire: RecordingWire, query: RetrievalQuery): IO[(RetrievalPage, WireRequest)] =
     for {
       before <- IO(wire.requests.size)
       page <- store.read(_.search(query, Option.when(query.mode != RetrievalMode.Lexical)(vector)))
       sent <- IO(wire.requests.drop(before))
     } yield {
-      assertEquals(sent.map(named).take(1) -> sent.size, List("opening read") -> 2, query.mode)
+      assertEquals((sent.map(named).take(1), sent.map(named).drop(2)), (List("opening read"), List(Floor)), query.mode)
       (page, sent(1))
     }
   /** For each kind a statement declares tables of, the number of beginnings of keys of each table. */
@@ -41,9 +42,10 @@ final class ClickHouseScopeHintSuite extends ServerSuite with SentStatements {
     val tables = request.query.collect { case (name, kind) if name.startsWith("param_snapshot_kind_") => name.stripPrefix("param_snapshot_kind_") -> kind }
     tables.groupMap(_._2) { (table, _) => parameters.keysIterator.count(name => name == s"param_snapshot_prefix_$table" || name.startsWith(s"param_snapshot_prefix_${table}_")) }
   }
-  /** A request without what every unit's statement has of its own: the query id it travels under and its snapshot's deadline. */
+  /** A request without what every unit's statement has of its own: the query id it travels under, its snapshot's deadline,
+    * and the message that the engine gives its check of that deadline for this sending. */
   private def statementOf(request: WireRequest): (List[(String, String)], String) =
-    (request.query.filterNot((name, _) => name == "query_id" || name == "param_snapshot_deadline"), new String(request.body, UTF_8))
+    (request.query.filterNot((name, _) => name == "query_id" || name == "param_snapshot_deadline" || name == "param_snapshot_expired"), new String(request.body, UTF_8))
   private val preferences = TestPreferences.Kind -> List(1)
 
   store.test("a query that gives id prefixes is one statement whatever their number, with a field for each prefix and for each table of 128 of them: by words it declares the sources' rows under them, by vectors the publications as well; where they do not fit its statement it sends the statement of the query without them; in a unit that wrote rows of those kinds the largest such statement is answered") { db =>
@@ -88,9 +90,10 @@ final class ClickHouseScopeHintSuite extends ServerSuite with SentStatements {
           (pages, wire.requests.drop(before))
         }
       } yield {
-        val (pages, sent) = inside
+        // Each query's statement, and the engine's read of the floor after each, which is apart here.
+        val (pages, sent) = (inside._1, inside._2.filterNot(request => named(request) == Floor))
         pages.foreach((hinted, plain) => assertEquals((hinted, hinted.hits.map(_.id).contains("room1:4")), (plain, true)))
-        assertEquals(sent.size, 6)
+        assertEquals((sent.size, inside._2.size), (6, 12))
         sent.foreach { request =>
           // The statement travels in the request's line then, as a field of at most 131 072 bytes; a request has at most 1 000 fields.
           val text = request.query.toMap.getOrElse("query", fail("a statement with rows of its unit travels beside them"))
