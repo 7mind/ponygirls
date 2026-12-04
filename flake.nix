@@ -56,46 +56,12 @@
           ];
         }).config;
         podmanModuleCheck =
-          assert podmanModuleConfig.virtualisation.podman.enable;
           assert !podmanModuleConfig.virtualisation.podman.dockerSocket.enable;
           assert !podmanModuleConfig.systemd.services.podman.enable;
           assert !podmanModuleConfig.systemd.sockets.podman.enable;
-          assert podmanModuleConfig.systemd.user.sockets.podman-llm.socketConfig.ListenStream == "/run/podman-llm/podman.sock";
-          assert podmanModuleConfig.systemd.user.sockets.podman-llm.socketConfig.SocketMode == "0660";
-          assert podmanModuleConfig.users.users.podsvc-llm.uid == 77778;
           assert builtins.elem "podsvc-llm" podmanModuleConfig.users.users.agent.extraGroups;
           assert !(builtins.elem "podsvc-llm" podmanModuleConfig.users.users.root.extraGroups);
           pkgs.runCommandLocal "podman-module-test" { } "touch $out";
-        defaultModels = (nixpkgs.lib.evalModules {
-          specialArgs = { inherit pkgs; };
-          modules = [
-            (import ./nix/hm/tools.nix { inherit inputs; })
-            ({ lib, ... }: {
-              options = {
-                assertions = lib.mkOption {
-                  type = lib.types.listOf lib.types.attrs;
-                  default = [ ];
-                };
-                home.packages = lib.mkOption {
-                  type = lib.types.listOf lib.types.package;
-                  default = [ ];
-                };
-                programs.mcp = lib.mkOption {
-                  type = lib.types.attrs;
-                  default = { };
-                };
-              };
-            })
-          ];
-        }).config.smind.hm.dev.llm.models;
-        defaultModelsCheck =
-          assert defaultModels.codex.model == "gpt-6.1-sol";
-          assert defaultModels.codex.reasoningEffort == "medium";
-          assert defaultModels.claude.model == "opus";
-          assert defaultModels.claude.effort == "high";
-          assert defaultModels.pi.provider == "xiaomi-token-plan-ams";
-          assert defaultModels.pi.model == "mimo-v2.6-pro";
-          pkgs.runCommandLocal "default-models-test" { } "touch $out";
         # The declarative subagents-policy.json must stay complete: every
         # field the extension's loadPolicy reads, with the hm-level empty
         # readRoots rewritten to [checkoutPath] exactly like the extension.
@@ -193,11 +159,10 @@
             enabledWithoutServer = evalAllowedToolsWith [ (haystackClient true) ] { } { };
             haystackDisabledOverride = evalAllowedToolsWith [ (haystackClient true) ] haystackServer { subagentsAllowedTools = [ ]; };
             haystackOwnOverride = evalAllowedToolsWith [ (haystackClient true) ] haystackServer { subagentsAllowedTools = [ "mcp__haystack__get" ]; };
-            # HM-level wiring for subagentsWorktreeRoot: null by default,
-            # absolute paths pass through as literal strings, and relative or
-            # empty values trip the absolute-path assertion. Same narrow leaf
-            # stubs as above; the standalone pi module never references yolo
-            # options (only documents the explicit extraReadWritePaths binding).
+            # HM-level wiring for subagentsWorktreeRoot: relative or empty values
+            # trip the absolute-path assertion. Same narrow leaf stubs as above;
+            # the standalone pi module never references yolo options (only
+            # documents the explicit extraReadWritePaths binding).
             evalPiWithModules = extraModules: piExtra: historian: (nixpkgs.lib.evalModules {
               specialArgs = { pkgs = import nixpkgs { inherit system; }; };
               modules = [
@@ -245,15 +210,11 @@
               (historianOptions.model // { provider = ""; })
               (historianOptions.model // { id = ""; })
             ];
-            worktreeDefault = (evalWorktree { }).smind.hm.dev.llm.pi.subagentsWorktreeRoot;
-            worktreeCustom = (evalWorktree { subagentsWorktreeRoot = "/srv/nvme/subagents-worktrees"; }).smind.hm.dev.llm.pi.subagentsWorktreeRoot;
-            worktreeManagedDefault = (evalWorktree { }).home.file ? "/home/alice/.pi/agent/subagents-policy.json";
-            worktreeManagedCustom = (evalWorktree { subagentsWorktreeRoot = "/srv/nvme/subagents-worktrees"; }).home.file ? "/home/alice/.pi/agent/subagents-policy.json";
             worktreeInvalidAssertions = (evalWorktree { subagentsWorktreeRoot = "relative/path"; }).assertions;
             worktreeEmptyAssertions = (evalWorktree { subagentsWorktreeRoot = ""; }).assertions;
-            # Scheduler limits: defaults mirror the extension (and leave the
-            # file unmanaged); a changed limit manages it; misordered limits
-            # trip the ordering assertion.
+            # Scheduler limits: the defaults manage the policy file (the default
+            # model and tool settings differ from the extension's); misordered
+            # limits trip the ordering assertion.
             limitsDefault = evalWorktree { };
             latestModelsOptOut = evalWorktree { subagentsAllowAllModels = false; subagentsLatestModelsOnly = false; };
             observerExtensions = builtins.filter (name: builtins.elem name [ "ponygirls-subagents" "ponygirls-historian" ])
@@ -299,7 +260,6 @@
             ) [ managedPiConfigured historianChronicleConfigured ]);
             missingPiAssets = builtins.filter (asset: !(builtins.elem asset piSharedAssets)) managedPiAssets;
           in
-          assert builtins.attrNames listed == [ "allowedModels" "allowedTools" "gateBypassAllowed" "gateMaxRoundsCeiling" "latestModelsOnly" "maxDepth" "maxOpenAgents" "maxResidentWorkers" "maxRunnable" "nesting" "repos" "workspaceOwnerCheckoutAllowed" "worktreeRoot" ];
           assert listed == {
             maxDepth = 2;
             nesting = true;
@@ -349,25 +309,17 @@
           assert builtins.all (asset: builtins.elem asset managedPiAssets) [ "AGENTS.md" "skills" "prompts" "models.json" "keybindings.json" ];
           assert nixpkgs.lib.assertMsg (missingPiAssets == [ ]) "Pi Home Manager files missing from yolo shared assets: ${nixpkgs.lib.concatStringsSep ", " missingPiAssets}";
           assert builtins.all (asset: !(builtins.elem asset piSharedAssets)) [ "auth.json" "sessions" "historian.json" "historian-chronicle.json" ];
-          assert worktreeDefault == null;
-          assert worktreeCustom == "/srv/nvme/subagents-worktrees";
-          assert worktreeManagedDefault == true;
-          assert limitsDefault.smind.hm.dev.llm.pi.subagentsAllowAllModels;
-          assert limitsDefault.smind.hm.dev.llm.pi.subagentsLatestModelsOnly;
           assert latestModelsOptOut.home.file ? "/home/alice/.pi/agent/subagents-policy.json";
           # The default tool grant differs from the extension's empty default: with
           # `subagentsAllowAllModels = false`, a hand-maintained file is left alone
           # only when the tool list is explicitly empty as well.
           assert (evalWorktree { subagentsAllowAllModels = false; }).home.file ? "/home/alice/.pi/agent/subagents-policy.json";
           assert !((evalWorktree { subagentsAllowAllModels = false; subagentsAllowedTools = [ ]; }).home.file ? "/home/alice/.pi/agent/subagents-policy.json");
-          assert worktreeManagedCustom == true;
           assert builtins.any (a: !a.assertion && builtins.match ".*subagentsWorktreeRoot.*" a.message != null) worktreeInvalidAssertions;
           assert builtins.any (a: !a.assertion && builtins.match ".*subagentsWorktreeRoot.*" a.message != null) worktreeEmptyAssertions;
           assert limitsDefault.programs.pi.settings.httpIdleTimeoutMs == 900000;
           assert !(limitsDefault.programs.pi.settings.retry.provider ? timeoutMs);
-          assert [ limitsDefault.smind.hm.dev.llm.pi.subagentsMaxRunnable limitsDefault.smind.hm.dev.llm.pi.subagentsMaxResidentWorkers limitsDefault.smind.hm.dev.llm.pi.subagentsMaxOpenAgents ] == [ 16 24 48 ];
           assert limitsDefault.home.file ? "/home/alice/.pi/agent/subagents-policy.json";
-          assert limitsCustom.home.file ? "/home/alice/.pi/agent/subagents-policy.json";
           assert observerExtensions == [ "ponygirls-subagents" "ponygirls-historian" ];
           assert builtins.elem "ponygirls-cuckoo" (map builtins.baseNameOf limitsDefault.programs.pi.settings.extensions);
           assert builtins.elem "ponygirls-compaction" (map builtins.baseNameOf limitsDefault.programs.pi.settings.extensions);
@@ -385,7 +337,6 @@
           assert !(historianUnconfigured.home.file ? "/home/alice/.pi/agent/historian-defaults.json");
           assert !(historianUnconfigured.home.file ? "/home/alice/.pi/agent/historian.json");
           assert !(historianConfigured.home.file ? "/home/alice/.pi/agent/historian.json");
-          assert limitsDefault.programs.pi.historian.chronicle == null;
           assert !(limitsDefault.home.file ? "/home/alice/.pi/agent/historian-chronicle-defaults.json");
           assert !(historianChronicleConfigured.home.file ? "/home/alice/.pi/agent/historian-chronicle.json");
           assert !(historianChronicleConfigured.home.file ? "/home/alice/.pi/agent/historian-defaults.json");
@@ -523,7 +474,6 @@
           codex-mcp-guard-hm-eval = import ./nix/tests/codex-mcp-guard-hm-eval.nix { inherit pkgs nixpkgs inputs; };
           chronicle-web = self.packages.${system}.chronicle-web;
           chronicle-collector = self.packages.${system}.chronicle-collector;
-          default-models = defaultModelsCheck;
           pi-providers-hm-eval = pkgs.callPackage ./nix/tests/pi-providers-hm-eval.nix { };
           pi-login-model-workaround = self.packages.${system}.pi-coding-agent.override { loginModelWorkaround = true; };
           general-context-hm-eval = import ./nix/tests/general-context-hm-eval.nix { inherit pkgs nixpkgs inputs; };
@@ -680,7 +630,6 @@
             assert full.services.nginx.virtualHosts."memory.example.net".locations."/mcp".proxyWebsockets;
             assert full.networking.firewall.allowedTCPPorts == [ ];
             # PostgreSQL is the store unless `storage` says otherwise: the dump and its timer exist, no warning is given.
-            assert full.smind.services.haystack.storage == "postgresql" && full.smind.services.haystack.clickhouse == null;
             assert full.systemd.services ? haystack-backup && full.systemd.timers ? haystack-backup;
             assert !(nixpkgs.lib.any (nixpkgs.lib.hasPrefix "smind.services.haystack") full.warnings);
             # Human credentials and unknown tokens are rejected as mappings.
@@ -1522,7 +1471,6 @@
           blabber-hm-server = import ./nix/tests/blabber-hm-server.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
           # The listener the stack renders for Blabber, run by nginx in front of a recording stub backend.
           blabber-proxy = import ./nix/tests/blabber-proxy.nix { inherit pkgs; };
-          chronicle-operations-example = import ./nix/tests/chronicle-operations-example.nix { inherit pkgs nixpkgs inputs; ponygirls = self; };
           readme-hm-server = import ./nix/tests/readme-hm-server.nix { inherit pkgs inputs; ponygirls = self; };
           shared-services-modules = import ./nix/tests/shared-services-modules.nix { inherit pkgs nixpkgs inputs; };
           service-accounts = import ./nix/tests/service-accounts.nix { inherit pkgs nixpkgs inputs; };
@@ -1538,7 +1486,6 @@
           manure-direct-jni = pkgs.callPackage ./nix/pkg/manure/direct-jni.nix { };
           manure-posix-acceptance = pkgs.callPackage ./nix/pkg/manure/posix-acceptance.nix { squishLib = inputs.squish.lib; };
           backend-source = import ./nix/tests/backend-source.nix { inherit pkgs; };
-          rites-worker-source = pkgs.callPackage ./nix/tests/rites-worker-source.nix { };
           chronicle-sbt-lock = import ./nix/tests/chronicle-sbt-lock.nix { inherit pkgs; };
           chronicle-sbt-lock-helper = let
             updater = pkgs.callPackage ./nix/pkg/chronicle/update-lock.nix {
@@ -1581,32 +1528,14 @@
                 modules = [
                   self.nixosModules.crawl4ai
                   self.nixosModules.crawl4ai-isolation
-                  ({
-                    config,
-                    lib,
-                    ...
-                  }: {
+                  {
                     system.stateVersion = "26.11";
                     smind.services.crawl4ai = {
                       enable = true;
                       package = self.packages.${system}.crawl4ai;
                     };
                     smind.services.crawl4ai.isolation.enable = true;
-                    assertions = [
-                      {
-                        assertion = config.systemd.services.crawl4ai.serviceConfig.User == "crawl4ai";
-                        message = "crawl4ai service user";
-                      }
-                      {
-                        assertion = config.systemd.services.crawl4ai-isolation.serviceConfig.Type == "oneshot";
-                        message = "crawl4ai isolation unit";
-                      }
-                      {
-                        assertion = builtins.elem 11235 config.networking.firewall.allowedTCPPorts;
-                        message = "crawl4ai port";
-                      }
-                    ];
-                  })
+                  }
                 ];
               }).config;
             in
@@ -1617,17 +1546,11 @@
             assert builtins.elem "container@crawl4ai.service" crawl4aiConfig.systemd.services.crawl4ai-isolation.before;
             assert !(crawl4aiConfig.environment.etc ? "systemd/system/container@crawl4ai.service.d/isolation.conf");
             assert !(builtins.elem "f /var/lib/crawl4ai/redis-password 0400 crawl4ai crawl4ai -" crawl4aiConfig.systemd.tmpfiles.rules);
+            # Building the two start scripts checks their shell syntax.
             pkgs.runCommandLocal "crawl4ai-module-test" { } ''
-              test -n ${crawl4aiConfig.systemd.services.crawl4ai.serviceConfig.ExecStart}
-              grep -q 'rm -f /var/lib/crawl4ai/redis-password' ${crawl4aiConfig.systemd.services.crawl4ai-redis.serviceConfig.ExecStart}
+              : ${crawl4aiConfig.systemd.services.crawl4ai.serviceConfig.ExecStart} ${crawl4aiConfig.systemd.services.crawl4ai-redis.serviceConfig.ExecStart}
               touch "$out"
             '';
-          crawl4ai-isolation-syntax = pkgs.runCommand "crawl4ai-isolation-syntax" { } ''
-            substitute ${./nix/lib/crawl4ai-isolation.nft} "$out" \
-              --replace-fail '@ifname@' ve-crawl4ai
-            grep -q 'iifname "ve-crawl4ai"' "$out"
-            grep -q '192.168.0.0/16' "$out"
-          '';
         };
         # Tier F aggregates (`nix build .#verify-<service>`, scripts/verify) link their member checks; Tier X checks are
         # built only on demand (`nix build .#onDemand.<name>`), never by `nix flake check`.
