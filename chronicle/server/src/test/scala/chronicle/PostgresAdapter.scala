@@ -202,12 +202,9 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   private val units=new PostgresAccountUnits(db)
   def accounts: AccountUnits = { synchronized { baseline(); asked=true }; units }
   def auth(declared: Config): Auth = { synchronized { baseline(); asked=true }; new Auth(db,declared) }
-  def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult =
-    auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,scopes))) match {
-      case Result.Token(minted) => minted
-      case other => throw DomainError("test",s"a mint was to answer its token: ${other.getClass.getSimpleName}")
-    }
-  def revoke(auth: Auth,session: Identity,token: UUID): Unit = { auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(token))); () }
+  def auth(declared: Config,jobs: JobBudget): Auth = { synchronized { baseline(); asked=true }; new Auth(db,declared,jobs,java.time.Clock.systemUTC()) }
+  def mutations: OwnerMutations = { synchronized { baseline(); asked=true }; new PostgresOwnerMutations(units) }
+  def receipts(owner: String): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_mutations WHERE owner=?",owner)(_.getInt(1)).get)
   def now: Instant = db.transaction(c => Sql.one(c,"SELECT clock_timestamp()")(_.getTimestamp(1).toInstant).get)
   /** The database's clock runs on by itself: every stored end of a lease or a hold moves back instead, and with them
     * the lease ends of the Open upload attempts and the times at which the ended ones ended. */
