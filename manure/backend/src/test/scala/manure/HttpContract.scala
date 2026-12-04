@@ -1632,6 +1632,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   private final class OpenedFiles(underlying: Payloads) extends Payloads:
     private val files = new ConcurrentLinkedQueue[manure.storage.ConfinedFile]
     @volatile var afterOpen: () => Unit = () => ()
+    /** When a file was last opened, on the clock of `IO.monotonic`, for a case that asks `afterOpen` to note it. */
+    @volatile var openedAt: FiniteDuration = Duration.Zero
     export underlying.{open as _,*}
     def open(a: Artifact,path: String): manure.storage.ConfinedFile =
       val file = underlying.open(a,path)
@@ -1705,6 +1707,14 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   private def eventually(condition: IO[Boolean]): IO[Unit] =
     def asked: IO[Unit] = condition.flatMap(held => if held then IO.unit else IO.sleep(5.millis) *> asked)
     asked.timeout(Within)
+  /** The request's time of the cases whose subject that time is. It is real time: the service counts it on the
+    * clock, from three places (the request, the open of an answer's file, the first pull of a body), and no case
+    * can complete it by an effect. What such a case does not time is the store: the units of work of its requests
+    * end inside the same time, since a request whose units outlast it is answered `503` before it opens anything.
+    * So this time is seconds longer than those units take, on a loaded host too, and each case counts from the
+    * event its sentence names (the open, the first block read, the request) and asserts what the time does there:
+    * not before it, and closed in the end. */
+  private val RequestTime = 5.seconds
 
   test("every route that answers a file's bytes opens the file before it answers, in the last unit of work of its request: the answer holds one open file and no side of the gate, and the file is closed when the body was read; a range of it likewise; and a file that was opened is sent whole when its artifact is deleted before the body is read") { leg.resource.use { f => fileRoutes(f).flatMap { routes =>
     val content = Exact.utf8("0123456789")
@@ -1842,25 +1852,27 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   }}.unsafeRunSync() }
 
   test("an answer nobody reads keeps its file for the request's time, counted from the open, and no longer: the file is closed then and not before, and a body that is begun afterwards fails unavailable") { leg.resource.use { f =>
-    val time = 1.second
+    val time = RequestTime
     fileRoutes(f,_.copy(requestTimeout=time)).flatMap { routes => for
       id <- served(f,Exact.utf8("0123456789"))
-      began <- IO.monotonic
+      // What is timed begins at the open, which the payloads tell the case; the request's units before it are not in it.
+      _ <- IO { routes.files.afterOpen = () => routes.files.openedAt = System.nanoTime().nanos }
       dropped <- routes.http.app.run(request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content"))
       opened <- IO(routes.files.opened)
       _ <- eventually(IO(routes.files.stillOpen == 0))
       closed <- IO.monotonic
       late <- dropped.body.compile.drain.attempt
       _ <- IO {
+        val kept = closed-routes.files.openedAt
         assertEquals((dropped.status.code,opened),(200,1))
-        assert(closed-began >= time,s"the file was closed ${(closed-began).toMillis} ms after the request began, before the request's time of ${time.toMillis} ms had passed")
+        assert(kept >= time,s"the file was closed ${kept.toMillis} ms after it was opened, before the request's time of ${time.toMillis} ms had passed")
         assertEquals(late.left.toOption,Option[Throwable](DomainError("unavailable")))
       }
     yield () }
   }.unsafeRunSync() }
 
   test("a body that is read more slowly than the request's time is cut at that time, and its file is closed when the reader comes back; a reader that does not wait has the whole file") { leg.resource.use { f =>
-    val time = 2.seconds
+    val time = RequestTime
     val content = Array.tabulate[Byte](3*65536)(index => (index % 251).toByte)
     fileRoutes(f,_.copy(requestTimeout=time)).flatMap { routes => for
       id <- served(f,content)
@@ -1868,7 +1880,8 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
       prompt <- routes.http.app.run(asked).flatMap(_.body.compile.to(Array))
       slow <- routes.http.app.run(asked)
       received <- cats.effect.Ref.of[IO,Int](0)
-      // The reader takes a block and then stays away for longer than the request's time.
+      // What is timed begins at the body's first block, when the request's units have ended: the reader takes a
+      // block and then stays away for longer than the request's time.
       _ <- slow.body.chunks.evalMap(chunk => received.update(_ + chunk.size) *> IO.sleep(time + 1.second)).compile.drain
       bytes <- received.get
       _ <- IO {
@@ -1880,7 +1893,7 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   }.unsafeRunSync() }
 
   test("the request's time that runs out while the file is being opened is answered 503, and the file that the unit opened all the same is closed") { leg.resource.use { f =>
-    val time = 500.millis
+    val time = RequestTime
     fileRoutes(f,_.copy(requestTimeout=time)).flatMap { routes =>
       val release = new java.util.concurrent.CountDownLatch(1)
       (for
@@ -1890,9 +1903,12 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         asking <- routes.http.app.run(request(Method.GET,s"/api/current/artifacts/$id/files/a.txt/content")).flatMap { response =>
           response.body.compile.to(Array).map(body => (response.status.code,failureCode(body),headerOf(response,"Retry-After")))
         }.start
+        // What is timed is the request, from its beginning. Its first unit has seconds of that time to end in; the
+        // open, once the case has seen it begun, is held until the time has run out with a second to spare (the
+        // request began before its open did).
         _ <- eventually(IO(routes.files.opened == 1))
         held <- IO(routes.files.stillOpen)
-        _ <- IO.sleep(time*2) *> IO(release.countDown())
+        _ <- IO.sleep(time + 1.second) *> IO(release.countDown())
         answer <- asking.joinWithNever
         _ <- eventually(IO(routes.files.stillOpen == 0))
         _ <- IO {
@@ -1975,13 +1991,14 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   }}.unsafeRunSync() }
 
   test("through a server's socket, an answer that the server begins to send after the request's time: the file was closed by then, the body fails at its first pull, the client is sent nothing and the connection ends") { leg.resource.use { f =>
-    val time = 500.millis
+    val time = RequestTime
     fileRoutes(f,_.copy(requestTimeout=time)).flatMap { routes =>
       // The service's app; the server is given the answer of a file when the answer's owner has given the file up.
       val app = org.http4s.HttpApp[IO](req => routes.http.app.run(req).flatTap(_ => eventually(IO(routes.files.stillOpen == 0))))
       EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withShutdownTimeout(1.second).withHttpApp(app).build.use { server => for
         id <- served(f,Exact.utf8("0123456789"))
-        began <- IO.monotonic
+        // What is timed begins at the open, which the payloads tell the case; the request's units before it are not in it.
+        _ <- IO { routes.files.afterOpen = () => routes.files.openedAt = System.nanoTime().nanos }
         // Everything the server sends until it ends the connection; a server that kept it open would end the case.
         received <- IO.blocking(new java.net.Socket("127.0.0.1",server.address.getPort)).bracket { socket => IO.blocking {
           socket.setSoTimeout(20000)
@@ -1990,8 +2007,9 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         }}(socket => IO.blocking(socket.close()))
         ended <- IO.monotonic
         _ <- IO {
+          val kept = ended-routes.files.openedAt
           assertEquals((received,routes.files.opened,routes.files.stillOpen),(0,1,0))
-          assert(ended-began >= time,s"the connection ended ${(ended-began).toMillis} ms after the request, before the request's time had passed")
+          assert(kept >= time,s"the connection ended ${kept.toMillis} ms after the file was opened, before the request's time of ${time.toMillis} ms had passed")
         }
       yield () }
     }
