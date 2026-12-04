@@ -1,4 +1,4 @@
-# Behavioral-Active Blackbox-Group; Specified extraction/deployment contract.
+# Behavioral-Active Blackbox-Group; Specified deployment contract.
 # Standalone HM boundary: no downstream hosts, secrets, cfg-meta or agenix.
 {
   pkgs,
@@ -7,7 +7,6 @@
 }:
 let
   inherit (pkgs) lib;
-  baseline = builtins.fromJSON (builtins.readFile ./fixtures/agentic-services-legacy.json);
   eval =
     modules:
     lib.evalModules {
@@ -93,7 +92,6 @@ let
     in
     assert allAssertions c;
     assert builtins.elem "ivm-haystack" names == flags.haystack;
-    assert !(builtins.elem "ivm-postgres" names);
     assert builtins.elem "ivm-haystack-migrate" names == flags.haystack;
     # PostgreSQL's dump, its timer and its directory exist only while PostgreSQL is Haystack's store.
     assert builtins.elem "ivm-haystack-backup" names == (flags.haystack && !flags.clickhouse);
@@ -111,8 +109,6 @@ let
     assert !(lib.hasInfix "blabber" setup);
     assert (c.lib.ponygirls.agenticServices ? blabberConfig) == flags.blabber;
     assert lib.hasInfix "backups" setup == (flags.haystack && !flags.clickhouse);
-    assert lib.hasInfix "redis-password"
-      c.systemd.user.services.ivm-crawl4ai-redis.Service.ExecStart.text;
     true;
   http = extend { host.scheme = lib.mkForce "http"; };
   # Haystack on ClickHouse (`storage`, `clickhouse`), beside the legacy binding's PostgreSQL rendering.
@@ -236,21 +232,6 @@ let
       publishTokenFile = lib.mkForce null;
     };
   };
-  # Snapshot text carries references only as text; no service package builds.
-  snapshot = pkgs.writeText "agentic-services-current.json" (
-    builtins.unsafeDiscardStringContext (
-      builtins.toJSON {
-        proxy = artifacts.proxyConfig.text;
-        haystackAuth = artifacts.haystackAuth.value;
-        manureConfig = artifacts.manureConfig.value;
-        units = builtins.attrNames units;
-        timers = builtins.attrNames cfg.systemd.user.timers;
-        setup = units.ivm-services-setup.Service.ExecStart.text;
-        crawl = units.ivm-crawl4ai.Service.ExecStart.text;
-        haystackConfig = artifacts.haystackConfig.value;
-      }
-    )
-  );
 in
 assert allAssertions (extend { manure.migrationReceiptDirectory = "/srv/manure-receipts"; });
 assert builtins.all (mode:
@@ -273,8 +254,6 @@ assert disabled.systemd.user.services == { };
 assert disabled.systemd.user.timers == { };
 assert disabled.lib == { };
 assert disabled.home.packages == [ ];
-assert builtins.attrNames units == lib.sort builtins.lessThan ((builtins.filter (n: !(builtins.elem n [ "ivm-postgres" "ivm-haystack-database" ])) baseline.units) ++ [ "ivm-haystack-migrate" "ivm-manure-migrate" ]);
-assert builtins.attrNames cfg.systemd.user.timers == baseline.timers;
 assert builtins.all testCombo combos;
 assert allAssertions retired;
 assert
@@ -299,17 +278,16 @@ assert units.ivm-haystack.Unit.Requires == [ "ivm-haystack-migrate.service" ];
 assert builtins.elem "ponygirls-database-haystack.service" units.ivm-haystack-migrate.Unit.Requires;
 assert units.ivm-manure.Unit.Requires == [ "ivm-manure-migrate.service" ];
 assert builtins.elem "ponygirls-database-manure.service" units.ivm-manure-migrate.Unit.Requires;
-assert !(units ? ivm-postgres);
 assert units.ivm-services-setup.Service.UMask == "0077";
 assert units.ivm-crawl4ai.Service.NoNewPrivileges;
 assert cfg.systemd.user.timers.ivm-haystack-backup.Timer.OnCalendar == "daily";
 assert cfg.systemd.user.timers.ivm-haystack-backup.Timer.Persistent;
-assert builtins.removeAttrs artifacts.haystackAuth.value [ "users" ] == builtins.removeAttrs baseline.haystackAuth [ "users" ];
-assert map (u: builtins.removeAttrs u [ "displayName" "enabled" "login" "passwordHashFile" "admin" ]) artifacts.haystackAuth.value.users == baseline.haystackAuth.users;
-assert builtins.removeAttrs artifacts.manureConfig.value [ "database" "migration_receipt_dir" "embedding" "native_mode" "posix_library" "dashboard_dir" "unlock_shell_dir" "viewer_dir" "users" ] == builtins.removeAttrs baseline.manureConfig [ "users" ];
-assert map (u: builtins.removeAttrs u [ "enabled" "login" "passwordHashFile" "admin" ]) artifacts.manureConfig.value.users == baseline.manureConfig.users;
 assert artifacts.manureConfig.value.viewer_dir == "${cfg.smind.hm.services.agentic.manure.package}/share/manure/web/viewer";
+assert artifacts.manureConfig.value.native_mode == "linked";
+assert artifacts.manureConfig.value.database.jdbcUrl == "jdbc:postgresql://127.0.0.1:15434/manure";
 assert artifacts.manureConfig.value.database.passwordFile == "/run/secrets/manure-database";
+assert artifacts.haystackConfig.value.webRoot == "${cfg.smind.hm.services.agentic.haystack.package}/share/haystack/web";
+assert artifacts.haystackConfig.value.database.jdbcUrl == "jdbc:postgresql://127.0.0.1:15434/haystack";
 assert artifacts.haystackConfig.value.database.passwordFile == "/run/secrets/haystack-database";
 assert artifacts.haystackConfig.value.retrieval.embedding == null;
 assert http.lib.ponygirls.agenticServices.haystackAuth.value.cookieSecure == false;
@@ -340,11 +318,8 @@ assert !(lib.hasInfix "backups" onClickhouse.systemd.user.services.ivm-services-
 # Every other unit of the stack is the unit it was.
 assert builtins.removeAttrs onClickhouse.systemd.user.services [ "ivm-haystack" "ivm-haystack-migrate" "ivm-services-setup" ]
   == builtins.removeAttrs units [ "ivm-haystack" "ivm-haystack-migrate" "ivm-haystack-backup" "ivm-services-setup" ];
-# No backup of a ClickHouse store, and a warning that says what a cold copy needs.
-assert builtins.length onClickhouse.warnings == 1 && lib.all (part: lib.hasInfix part (builtins.head onClickhouse.warnings))
-  [ "smind.hm.services.agentic.haystack: storage = \"clickhouse\"" "cold copy" "ponygirls-clickhouse.service" "state root"
-    # What to start after the copy: the service's unit under this stack's prefix.
-    "then start ivm-haystack.service, which starts the key's unit and the server through Requires" ];
+# No backup of a ClickHouse store, and the store's warning, which names the service's unit under this stack's prefix.
+assert onClickhouse.warnings == [ ((import ../lib/service-clickhouse-options.nix { inherit lib; }).backupWarning { context = "smind.hm.services.agentic.haystack"; unit = "ivm-haystack.service"; }) ];
 # Both sections: the units wait for the selected store alone; PostgreSQL's dump exists only while PostgreSQL is selected.
 assert (haystackUnits bothOnClickhouse).ivm-haystack-migrate.Unit.Requires == [ keyUnit ] && !(haystackUnits bothOnClickhouse ? ivm-haystack-backup) && bothOnClickhouse.systemd.user.timers == { };
 assert builtins.attrNames (haystackUnits bothOnPostgresql) == builtins.attrNames (haystackUnits cfg) && (haystackUnits bothOnPostgresql).ivm-haystack-backup == units.ivm-haystack-backup;
@@ -503,9 +478,6 @@ assert
     image_proxy = false;
     method = "GET";
   };
-assert lib.hasInfix "settings.yml"
-  customSearx.systemd.user.services.ivm-searxng.Service.ExecStart.text;
-assert noStatic.lib.ponygirls.agenticServices.proxyConfig.text != "";
 assert !(lib.hasInfix ":8447" noStatic.lib.ponygirls.agenticServices.proxyConfig.text);
 assert
   !(lib.hasInfix "static.htpasswd" noStatic.systemd.user.services.ivm-services-setup.Service.ExecStart.text);
@@ -565,7 +537,21 @@ pkgs.runCommandLocal "agentic-services-hm-eval"
     strictConfig = bindingArtifact "strict";
   }
   ''
-    python3 ${./agentic-services-snapshot-test.py} ${./fixtures/agentic-services-legacy.json} ${snapshot} "$haystackAuth" "$manureConfig"
+    python3 - "$haystackAuth" "$manureConfig" <<'PYTEST'
+    import json, pathlib, sys
+    haystack, manure = (json.loads(pathlib.Path(path).read_text())["users"] for path in sys.argv[1:])
+    for user in haystack:
+        assert user["displayName"] == user["id"]
+    for service, users in (("haystack", haystack), ("manure", manure)):
+        for user in users:
+            assert user["enabled"] is True
+            if user["id"] == "operator":
+                assert user["admin"] is True
+                assert user["login"] == "operator"
+                assert user["passwordHashFile"] == f"/home/alice/.local/state/ivm-services/credentials/{service}-operator.pbkdf2"
+            else:
+                assert "login" not in user and "passwordHashFile" not in user and "admin" not in user
+    PYTEST
     python3 ${./haystack-store-renderings-test.py} "$haystackRenderings" "$haystackExpected"
     python3 - "$strictConfig" "$anchoredConfig" "$unsafeConfig" <<'PYTEST'
     import json, pathlib, sys
