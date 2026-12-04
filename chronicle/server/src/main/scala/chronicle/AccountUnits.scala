@@ -100,13 +100,25 @@ trait AccountUnit extends AccountReading {
     * target at the profile the deployment prefers. Insert only: an id or a login that a projection row holds is
     * refused `username-unavailable` (a ponygirls.auth.AccountFailure), so that nothing is ever adopted. That refusal
     * ends the unit, whether or not its work catches it, and three things then hold. Nothing of the unit exists, of
-    * what the work did before the refusal or does after it. A later use of the unit by that work fails, with a
-    * failure of the store's own: a use of this view, and of the library's store and sessions that the view gave the
-    * work before the refusal. And the unit's call answers what the work returned, exactly as it answers for a
-    * unit that took effect, or throws what the work threw: nothing in the answer tells that the unit was not kept,
-    * so work that catches this refusal must not go on, and must not answer, as if it were. It is the one refusal of
-    * this view: a store may learn of the held id or login only as it writes the row (on PostgreSQL the statement
-    * that failed has ended the transaction). No other member of the view refuses. */
+    * what the work did before the refusal or does after it. A later use of the unit by that work that reaches the
+    * store fails, with a failure of the store's own: whatever reads, writes or takes anything of it through this
+    * view, or through the library's store and sessions that the view gave the work before the refusal. A use of them
+    * that reaches nothing of the store is not promised to fail (to obtain the library's store from this view or
+    * sessions from that store; a call that is answered without the store): on PostgreSQL only what sends a statement
+    * fails, and the in-memory store, the stricter of the two, refuses every later use of the view, of that
+    * store and of those sessions. And the unit's call throws, whatever its work then does: a unit of which nothing
+    * exists is not answered as one that took effect. When the work lets the refusal out, the call throws that
+    * refusal. When the work caught the refusal and returned, the call raises a failure of the store's own (the
+    * owner's decision Q397), a [[StorageFailure]] of the class [[StorageFailureClass.Fault]], and what the work
+    * returned is answered to nobody. On PostgreSQL that failure is the JDBC runtime's, which sends no COMMIT for a
+    * transaction that the server has marked failed (`database-unavailable`, with the SQLSTATE 25P02 as the
+    * failure's state), in the class that [[PostgresFailures.classify]] gives it; the in-memory store raises a
+    * failure of the same class. On either store it is a failure after which nothing of the unit exists (on PostgreSQL
+    * the server had ended the transaction; the in-memory unit keeps nothing): an exception to the summary's rule that
+    * any other failure of the store leaves the outcome unknown, the whole unit or nothing ([[AccountUnits]],
+    * ''Failures of the store''). It is the one refusal of this view: a store may learn of the held id or login only
+    * as it writes the row (on PostgreSQL the statement that failed has ended the transaction). No other member of
+    * the view refuses. */
   def activated(user: String,login: String,credential: String): Unit
   /** Writes the credential of the user's projection row and whether it is enabled; answers whether the store has a
     * row of the user (false: nothing was written). A row that this changes advances the security epoch in the
