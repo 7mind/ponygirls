@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Offline replay of real Pi sessions under variants of the context-archive policy. Protocol:
- * docs/drafts/20261204-2330-archive-replay-protocol.md. Run with Node 24.22+ (native TypeScript):
+ * docs/drafts/20261204-2255-archive-replay-protocol.md. Run with Node 24.22+ (native TypeScript):
  *   PI_SDK_ROOT=/path/to/pi-monorepo node replay.mjs selftest ARCHIVE_TS
  *   PI_SDK_ROOT=/path/to/pi-monorepo node replay.mjs trace ARCHIVE_TS SESSION.jsonl TRACE.json
  *   node replay.mjs calibrate TRACE_DIR CALIBRATION.json
