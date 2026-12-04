@@ -4,6 +4,7 @@ import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { eventBus } from "./fixtures.ts";
 
 type BadgeFactory = () => { render(width: number): string[]; renderCompact?: (width: number) => string; handleMouse?: (event: unknown) => unknown };
 type StatusEntry = [string, BadgeFactory | undefined, ({ placement: "borderBottomLeft"; order: number } | undefined)?];
@@ -43,6 +44,7 @@ test("border goal badge follows create, pause, resume, and complete", async (t) 
     sendMessage: () => {},
     sendUserMessage: () => {},
     appendEntry: () => {},
+    events: eventBus(),
   };
   const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
   mod.default(pi);

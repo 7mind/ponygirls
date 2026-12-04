@@ -12,6 +12,15 @@ export class MemoryPreferences {
   write(defaults) { if (this.failure !== null) throw new Error(this.failure); this.defaults = validatePreferences(defaults); this.overrides = { enabled: this.defaults.enabled, thresholds: validateThresholds(this.defaults) }; }
 }
 
+/** Pi's event bus between extensions, for a hand-made `pi`: every listener of a channel hears what is emitted on it. */
+export function eventBus() {
+  const listeners = new Map();
+  return {
+    on: (channel, handler) => { listeners.set(channel, [...(listeners.get(channel) ?? []), handler]); return () => {}; },
+    emit: (channel, data) => { for (const handler of listeners.get(channel) ?? []) handler(data); },
+  };
+}
+
 export const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 export function assistant(content, overrides = {}) {
   return { role: "assistant", content, api: "openai-completions", provider: "fixture", model: "fixture", usage, stopReason: content.some((p) => p.type === "toolCall") ? "toolUse" : "stop", timestamp: 1, ...overrides };

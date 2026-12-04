@@ -56,6 +56,20 @@ new FactsView({
 });
 ```
 
+`factLines` gives the same facts as lines, for a pane that shows them beside
+other content.
+
+## Overview entries
+
+`pony.ts` is the contract between the `/pony` overview (`ponygirls-pony`) and
+the extensions it lists. An extension calls `providePonyEntry(pi.events, entry)`;
+the overview calls `collectPonyEntries(pi.events)` and checks what `summary`
+returns with `checkPonySummary`. The request travels on pi's event bus, so
+neither side imports the other. `checkPonyEntry` and `checkPonySummary` copy
+what they accept and replace control characters with blanks; an entry or a
+summary they refuse is named in the Error they throw. What an entry should say
+is in [CONVENTIONS.md](CONVENTIONS.md), section "Overview entries".
+
 `ReadOnlyBodyPager` is the base for other read-only panes that supply their own
 header, body and footer. It handles scrolling both with a structurally allocated
 viewport and in a flat editor slot.

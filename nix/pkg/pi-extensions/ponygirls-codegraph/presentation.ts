@@ -1,9 +1,11 @@
 import { Key, Text, matchesKey, sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
-  HINT, MARKER_WIDTH, PanelLayout, columnCells, columnHeader, formatAgo, formatBytes, formatCount, frameRule, frameTitle, homeRelative,
+  HINT, MARKER_WIDTH, PanelLayout, columnCells, columnHeader, cutText, formatAgo, formatBytes, formatCount, frameRule, frameTitle, homeRelative,
   keyHints, listRow, stateColor,
-  type BorderBadge, type Column, type FrameTitle, type KeyHint, type PanelParts, type UiFg, type UiState, type UiTheme,
+  type BorderBadge, type Column, type Fact, type FactSegment, type FactsState, type FrameTitle, type KeyHint, type PanelParts, type PonySummary,
+  type UiFg, type UiState, type UiTheme,
 } from "@ponygirls/pi-ui";
+import type { ScopedToggleSource } from "@ponygirls/pi-settings";
 import type { State } from "./runtime.ts";
 import { reportText, scopeState, type ScopeState, type ScopeStatus, type StatusSnapshot } from "./workspace.ts";
 
@@ -17,6 +19,12 @@ export interface StateNotice {
   level: "info" | "error";
 }
 
+/** The first line of a failure that says something, without JavaScript's `Error: ` prefixes; `failed` when no line does. */
+function failureLine(detail: string): string {
+  const first = detail.split("\n").map((line) => line.replace(ERROR_PREFIX, "").trim()).find((line) => line !== "");
+  return first === undefined ? "failed" : first.replace(/:$/, "");
+}
+
 /**
  * One line per state change that needs the user's attention; the full detail
  * (status JSON, CLI output) stays in the state and is shown by /cg status.
@@ -24,9 +32,12 @@ export interface StateNotice {
 export function stateNotice(state: State): StateNotice | null {
   if (state.phase === "empty") return { text: EMPTY_NOTICE, level: "info" };
   if (state.phase !== "error") return null;
-  const first = state.detail.split("\n").map((line) => line.replace(ERROR_PREFIX, "").trim()).find((line) => line !== "");
-  const summary = first === undefined ? "failed" : first.replace(/:$/, "");
-  return { text: `Codegraph: ${summary} · ${DETAILS_HINT}`, level: "error" };
+  return { text: `Codegraph: ${failureLine(state.detail)} · ${DETAILS_HINT}`, level: "error" };
+}
+
+/** The phase the badge reports: with automatic work off, only work in progress is still shown as such. */
+export function badgePhase(phase: State["phase"], automatic: boolean): State["phase"] {
+  return !automatic && phase !== "working" ? "skipped" : phase;
 }
 
 /**
@@ -427,4 +438,85 @@ export class CodegraphStatusPane extends PanelLayout {
     if (event.type === "wheel" && event.wheelDelta) this.scrollBy(event.wheelDelta);
     return super.handleMouse(event);
   }
+}
+
+// ---- /pony overview ----------------------------------------------------------
+
+/** Why automatic preparation and routing are off. */
+export type AutomaticOff =
+  | { kind: "setting"; source: ScopedToggleSource }
+  | { kind: "launch" }
+  | { kind: "unreadable"; detail: string };
+
+/** What the extension holds in memory about its runtime: all that the /pony overview reads. */
+export interface CodegraphOverviewStatus {
+  /** The runtime's state, as the badge reads it. */
+  state: State;
+  /** Why automatic preparation and routing are off; null while they are on. */
+  off: AutomaticOff | null;
+  /** Codegraph tool calls running now. */
+  queries: number;
+  /** The scope queries use when they name none; null when there is none, or several and none selected. */
+  defaultScope: Pick<ScopeStatus, "root" | "phase" | "busyElsewhere"> | null;
+  /** Scopes in the inventory. */
+  scopes: number;
+  /** The user's home directory, shown as `~`. */
+  home: string;
+}
+
+/** Longest path or failure text in a fact of the overview; the rest is cut. */
+const OVERVIEW_TEXT_LIMIT = 80;
+const OFF_WORD = "off";
+/** The environment setting that switches automatic work off for one launch. */
+const LAUNCH_OFF = "SMIND_CODEGRAPH_DISABLED=1";
+const NO_PROJECTS: Fact = { label: "Projects", value: [{ text: "none listed" }, { text: "/cg discover PATH finds them" }] };
+
+interface OffOrigin {
+  /** After `off` on the overview's row. */
+  row: string;
+  /** After `off` in the widget, with what is wrong. */
+  widget: FactSegment[];
+  /** Settings that cannot be read are a fault only the user can clear. */
+  state: UiState;
+}
+
+function offOrigin(off: AutomaticOff): OffOrigin {
+  switch (off.kind) {
+    case "setting": return { row: off.source, widget: [{ text: `${off.source} setting` }], state: "settled" };
+    case "launch": return { row: "this launch", widget: [{ text: `this launch (${LAUNCH_OFF})` }], state: "settled" };
+    case "unreadable": return { row: "settings unreadable", state: "attention",
+      widget: [{ text: "settings unreadable", state: "attention" }, { text: cutText(failureLine(off.detail), OVERVIEW_TEXT_LIMIT) }] };
+  }
+}
+
+/**
+ * The row and the widget of the /pony overview. The row is classified as the badge classifies the runtime, in the
+ * status pane's words, where a ready index is healthy; the widget names the default project, why automatic work is
+ * off, the failure and the queries that run now.
+ */
+export function codegraphOverview(status: CodegraphOverviewStatus): PonySummary {
+  const { state, off, queries, defaultScope, scopes } = status;
+  const phase = badgePhase(state.phase, off === null);
+  const origin = off === null ? null : offOrigin(off);
+  const look = STATE_LOOK[phase];
+  // Without one default project the row says how many there are; none is said only once discovery has settled.
+  const inventory = defaultScope !== null ? [] : scopes > 0 ? [`${formatCount(scopes)} projects`] : phase === "idle" ? ["no projects"] : [];
+  let row: FactsState;
+  if (queries > 0) {
+    const badge = codegraphBadge(phase, queries);
+    row = { text: badge.label, state: badge.state };
+  } else if (origin !== null && phase === "skipped") row = { text: `${OFF_WORD} · ${origin.row}`, state: origin.state };
+  else row = { text: [look.word, ...inventory].join(" · "), state: look.state };
+
+  const facts: Fact[] = [];
+  if (origin !== null) facts.push({ label: "Automatic", value: [{ text: OFF_WORD, state: "settled" }, ...origin.widget] });
+  if (defaultScope !== null) {
+    const scope = STATE_LOOK[scopeState(defaultScope)];
+    facts.push({ label: "Project", value: [{ text: cutText(homeRelative(defaultScope.root, status.home), OVERVIEW_TEXT_LIMIT) }, { text: scope.word, state: scope.state }] });
+  } else if (scopes > 0) {
+    facts.push({ label: "Projects", value: [{ text: `${formatCount(scopes)} listed` }, { text: "no default" }, { text: "/cg use PATH selects one" }] });
+  } else if (phase === "idle") facts.push(NO_PROJECTS);
+  if (phase === "error") facts.push({ label: "Failure", value: [{ text: cutText(failureLine(state.detail), OVERVIEW_TEXT_LIMIT), state: "error" }] });
+  if (queries > 0) facts.push({ label: "Queries", value: [{ text: `${formatCount(queries)} running`, state: "running" }] });
+  return { state: row, facts: [facts] };
 }

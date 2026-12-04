@@ -5,7 +5,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { Type } from 'typebox';
 import { getAgentDir, type BoundaryResult, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, type TurnEndEvent } from '@earendil-works/pi-coding-agent';
 import { parseToggleCommand } from '@ponygirls/pi-settings';
-import { homeRelative } from '@ponygirls/pi-ui';
+import { PONY_ENTER, PONY_ORDER, homeRelative, providePonyEntry } from '@ponygirls/pi-ui';
 import { CuckooPreferences, FilePreferenceStore, type PreferenceScope, type PreferenceStore } from './src/preferences.ts';
 import { FEATURES, featureId } from './src/features.ts';
 import { CuckooFeatures } from './src/feature-runtime.ts';
@@ -23,7 +23,7 @@ import { COMMENT_RESPONSE, COMMENT_RESPONSE_TYPE, COMMENT_TYPE, commentDelivery,
 import { BUILT_IN_QUESTIONS, FileQuestionStore, QUESTIONS_FILE, SessionQuestionStore, StandingQuestions, questionsText, resolveQuestions, type AskedQuestion, type BuiltInQuestion, type QuestionScope, type QuestionStore, type VisibleQuestion } from './src/questions.ts';
 import { RECALL_TOOL, RECALL_NOTICE, CURRENT_NOTICE, MODEL_GUIDANCE, DEFAULT_LIST_ITEMS, MAX_LIST_ITEMS, DEFAULT_READ_CHARS, MAX_READ_CHARS, MAX_RESPONSE_BYTES, recallRounds, type RecallRequest } from './src/recall.ts';
 import { INQUIRY_TYPE, RESUME, RESUME_TYPE, STATE_TYPE, closedInquiryText, inquiryDue, inquiryText, observe, type State } from './src/state.ts';
-import { CuckooView, REPORTS_SHORTCUT, type CommentHost } from './src/view.ts';
+import { BADGE_GLYPH, CuckooView, REPORTS_SHORTCUT, cuckooOverview, type CommentHost, type CuckooOverviewStatus } from './src/view.ts';
 import { CuckooSettingsView, bindSettingsCallbacks } from './src/settings-view.ts';
 import { QuestionsController, type QuestionsHost } from './src/questions-controller.ts';
 import { CuckooQuestionsView } from './src/questions-view.ts';
@@ -110,6 +110,8 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
   let questionsView = new CuckooQuestionsView();
   let manualRequested = false;
   let fault: string | null = null;
+  /** What the last refresh read beside the state behind the badge, for the /pony overview; null until a session was refreshed. */
+  let refreshed: Pick<CuckooOverviewStatus, 'settings' | 'lastCheckpointAt'> | null = null;
   const stateDraft = (state: State): SessionBoundaryDraft => ({ type: 'custom', customType: STATE_TYPE, data: state });
   function warn(ctx: ExtensionContext, error: unknown): void {
     const message = String(error);
@@ -130,7 +132,8 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
       try { standing.read(ctx); } catch (error) { problem = error; }
       if (problem === null) fault = null; else warn(ctx, problem);
       view.publish(ctx, reports, current.set, config.enabled, fault, display.showJson !== previous);
-    } catch (error) { warn(ctx, error); view.publish(ctx, [], EMPTY_SET, false, fault, display.showJson !== previous); }
+      refreshed = { settings: { enabledSource: config.enabledSource, policy: config.policy }, lastCheckpointAt: branch.lastCheckpointTime(ctx.sessionManager) };
+    } catch (error) { warn(ctx, error); view.publish(ctx, [], EMPTY_SET, false, fault, display.showJson !== previous); refreshed = { settings: null, lastCheckpointAt: null }; }
   }
   /** `recordFault` is why the current set cannot be shown, or null. */
   function statusIntro(ctx: ExtensionContext, recordFault: string | null): string {
@@ -355,6 +358,16 @@ export function registerCuckoo(pi: ExtensionAPI, preferences: PreferenceStore, q
         }
         refresh(ctx); ctx.ui.notify(terminalText(status(ctx).plain), 'info');
       } catch (error) { warn(ctx, error); }
+    },
+  });
+  // The /pony overview, when it is loaded, lists this entry; the commands are the ones registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: 'cuckoo', title: 'Cuckoo', glyph: BADGE_GLYPH, order: PONY_ORDER.cuckoo,
+    actions: [{ key: PONY_ENTER, label: 'reports', command: 'cuckoo' }, { key: 's', label: 'settings', command: 'cuckoo settings' },
+      { key: 'h', label: 'history', command: 'cuckoo history' }, { key: '?', label: 'questions', command: 'cuckoo questions' }],
+    summary: () => {
+      if (refreshed === null) throw new Error('Cuckoo is unavailable for this session');
+      return cuckooOverview({ ...view.published(), ...refreshed }, now());
     },
   });
   pi.registerShortcut(REPORTS_SHORTCUT.key, { description: 'View Cuckoo objectives and progress', handler: async ctx => {

@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	classifyOutcome, DAY_MS, isUsableRecord, parseStatsLine, pruneRecords,
-	serializeStatsRecord, WEEK_MS, type StatsRecord,
+	serializeStatsRecord, WEEK_MS, type ResponseSample, type StatsRecord,
 } from "./ponygirls-model-stats-state.ts";
 
 const PRUNE_EVERY = 64;
@@ -73,10 +73,17 @@ function oldestTimestamp(path: string): number | undefined {
 	}
 }
 
-export function registerStatsCollector(pi: ExtensionAPI, agentDir: string): void {
+/** What a collector holds in memory of the responses it measured. */
+export interface StatsCollector {
+	/** The last response sampled, undefined before the first. A failed response is counted in the file and leaves this one in place. */
+	lastSample(): ResponseSample | undefined;
+}
+
+export function createStatsCollector(pi: ExtensionAPI, agentDir: string): StatsCollector {
 	const path = join(agentDir, "model-stats.jsonl");
 	let attempt: { startedAt: number; firstTokenAt?: number } | undefined;
 	let writesSincePrune = 0;
+	let lastSample: ResponseSample | undefined;
 	pi.on("before_provider_headers", () => {
 		attempt = { startedAt: Date.now() };
 	});
@@ -97,6 +104,7 @@ export function registerStatsCollector(pi: ExtensionAPI, agentDir: string): void
 				totalMs: finishedAt - open.startedAt, outputTokens: message.usage.output, ...effort }
 			: { type: "fail", ts: finishedAt, key, kind: outcome, ...effort };
 		if (!isUsableRecord(record)) return;
+		if (record.type === "ok") lastSample = record;
 		try {
 			mkdirSync(dirname(path), { recursive: true });
 			appendFileSync(path, `${serializeStatsRecord(record)}\n`, "utf-8");
@@ -112,4 +120,10 @@ export function registerStatsCollector(pi: ExtensionAPI, agentDir: string): void
 			// Stats are best-effort; a storage failure must not disturb the turn.
 		}
 	});
+	return { lastSample: () => lastSample };
+}
+
+/** The collector of a session that reads nothing back from it: an isolated worker's. */
+export function registerStatsCollector(pi: ExtensionAPI, agentDir: string): void {
+	createStatsCollector(pi, agentDir);
 }

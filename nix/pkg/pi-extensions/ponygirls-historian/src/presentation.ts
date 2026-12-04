@@ -1,5 +1,5 @@
 import { basename, dirname } from 'node:path';
-import { FactsView, formatAgo, formatCount, homeRelative, shortId, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions, type UiTheme } from '@ponygirls/pi-ui';
+import { FactsView, formatAgo, formatCount, homeRelative, shortId, type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions, type PonySummary, type UiTheme } from '@ponygirls/pi-ui';
 import type { AttemptSummary } from './attempt.ts';
 import type { HistorianChronicleStatus, HistorianStatus } from './controller.ts';
 
@@ -104,6 +104,23 @@ export function historianFacts(status: HistorianStatus, home: string, nowMs: num
       ],
     ],
   };
+}
+
+/** The facts of the status pane that the /pony overview repeats, in its order: every error, then the state and the activity. */
+const OVERVIEW_FACTS: readonly string[] = ['Error', 'Markdown error', 'Chronicle error', 'State', 'Activity'];
+/** A widget of the overview holds at most this many facts; with three errors the activity is left to the pane. */
+const OVERVIEW_FACT_LIMIT = 4;
+
+/**
+ * The status pane's state and its first facts, for the row and the widget of the /pony overview. While a journal
+ * pass runs the row is at work, as the border badge is; the pane's title has no such state. Attention outranks it.
+ */
+export function historianOverview(status: HistorianStatus, home: string, nowMs: number): PonySummary {
+  const { state, groups } = historianFacts(status, home, nowMs);
+  const shown = groups.flat();
+  const facts = OVERVIEW_FACTS.flatMap(label => shown.filter(fact => fact.label === label));
+  const journaling = status.kind === 'ready' && status.activity === 'journaling' && state.state !== 'attention';
+  return { state: journaling ? { text: 'journaling', state: 'running' } : state, facts: [facts.slice(0, OVERVIEW_FACT_LIMIT)] };
 }
 
 /** What the status pane shows: the structured status and the complete text it summarises. */

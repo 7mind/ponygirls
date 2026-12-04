@@ -4,6 +4,7 @@ import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
 import { counting } from './fixtures/counting-session.mjs';
+import { eventBus } from './fixtures/event-bus.mjs';
 import { UPDATE_TOOL, currentSet, knownIds, nextNumbers } from '../src/current.ts';
 import { PREFERENCES_TYPE } from '../src/preferences.ts';
 import { REPORT_TYPE, capturedCheckpoint } from '../src/report.ts';
@@ -26,7 +27,7 @@ function fixture() {
   const handlers = new Map(); const activeTools = new Set(); const notices = []; let preferenceReads = 0;
   const pi = { registerTool(tool) { if (tool.defaultActive !== false) activeTools.add(tool.name); }, getActiveTools: () => [...activeTools], setActiveTools(names) { activeTools.clear(); for (const name of names) activeTools.add(name); },
     sendMessage() { assert.fail('no message is expected'); }, enqueueMessage() { assert.fail('no message is expected'); }, on: (name, fn) => handlers.set(name, fn),
-    registerCommand() {}, registerShortcut() {}, appendEntry: (type, data) => manager.appendCustomEntry(type, data) };
+    registerCommand() {}, registerShortcut() {}, appendEntry: (type, data) => manager.appendCustomEntry(type, data), events: eventBus() };
   const ctx = { cwd: '/fixture', isProjectTrusted: () => false, sessionManager: counted, isIdle: () => true, mode: 'rpc', signal: undefined, model: { provider: 'fixture', id: 'fixture' },
     getContextUsage: () => ({ tokens: 20000, contextWindow: 200000, percent: 10 }), ui: { notify: (...args) => notices.push(args), setWidget() {} } };
   for (let index = 0; index < 40; index++) {

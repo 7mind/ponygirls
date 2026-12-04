@@ -4,6 +4,7 @@ import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { stream as streamAnthropic } from '@earendil-works/pi-ai/api/anthropic-messages';
 import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
+import { eventBus } from './fixtures/event-bus.mjs';
 import { MODEL_GUIDANCE, RECALL_NOTICE } from '../src/recall.ts';
 
 const raw = JSON.stringify({ objectives: [{ objective: 'Ship recall', progress: 'Testing', issues: ['Validation'], eta: 'Unknown: tests pending' }], rules: [{ rule: 'Review before merging', source: 'assistant', scope: 'This change' }] });
@@ -12,7 +13,7 @@ function fixture() {
   const preferences = { path: 'memory:cuckoo', read: () => ({ enabled: false, policy: { kind: 'window', value: 15 } }), write() { assert.fail('recall must not write preferences'); } };
   const activeTools = new Set();
   const pi = { registerTool: tool => { tools.set(tool.name, tool); if (tool.defaultActive !== false) activeTools.add(tool.name); }, getActiveTools: () => [...activeTools], setActiveTools(names) { activeTools.clear(); for (const name of names) activeTools.add(name); }, on: (name, fn) => handlers.set(name, fn), registerCommand() {}, registerShortcut() {},
-    sendMessage() { assert.fail('recall must not request inference'); }, appendEntry() { assert.fail('recall must not append entries'); } };
+    sendMessage() { assert.fail('recall must not request inference'); }, appendEntry() { assert.fail('recall must not append entries'); }, events: eventBus() };
   const ctx = { cwd: '/fixture', isProjectTrusted: () => false, sessionManager: manager, ui: { notify() {}, setWidget() {} } };
   registerCuckoo(pi, preferences, { place: 'memory:questions', read: () => ({ questions: [], enabled: {} }), write() { assert.fail('standing questions write not expected'); } }, [], inertNetworkServices());
   handlers.get('session_start')({}, ctx);

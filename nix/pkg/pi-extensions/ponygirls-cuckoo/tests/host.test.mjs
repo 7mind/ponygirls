@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'no
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import * as sdk from '@earendil-works/pi-coding-agent';
-import { homeRelative } from '@ponygirls/pi-ui';
+import { collectPonyEntries, homeRelative } from '@ponygirls/pi-ui';
 import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai';
 import { checkpoints, historyText } from '../src/report.ts';
 import { COMMENT_RESPONSE_TYPE, COMMENT_TYPE, COMMENTS_TYPE, commentRecord, savedComments, undeliveredComments } from '../src/comments.ts';
@@ -172,6 +172,40 @@ test('real Pi enables automatic inquiries by default at 15% of context window, n
   f.replies.push({ text: 'Window threshold', tokens: 50000 }, { text: report, tokens: 50100 }); await f.session.prompt('Continue');
   assert.equal(checkpoints(f.manager.getBranch()).length, 1); assert.equal(f.contexts.length, 4); assert.deepEqual(f.errors, []);
   assert.equal(existsSync(join(f.dir, 'cuckoo.json')), false);
+});
+
+test('real Pi: an overview extension loaded beside it collects the entry; its actions are commands of the session', { timeout: 20000 }, async t => {
+  const seen = [];
+  const overview = pi => {
+    pi.registerCommand('overview', { description: 'Collect the entries', handler: async (_args, ctx) => {
+      const commands = new Set(pi.getCommands().filter(command => command.source === 'extension').map(command => command.name));
+      for (const entry of collectPonyEntries(pi.events)) {
+        seen.push({ id: entry.id, unregistered: entry.actions.filter(action => !commands.has(action.command.split(' ')[0])), summary: entry.summary(ctx) });
+      }
+    } });
+  };
+  const f = await configuredFixture(t, false, false, false, false, [overview]);
+  await f.session.prompt('/overview');
+  assert.deepEqual(f.errors, []);
+  assert.deepEqual(seen.map(({ id, unregistered }) => ({ id, unregistered })), [{ id: 'cuckoo', unregistered: [] }]);
+  const policy = { text: '15% of context-window capacity in additional tokens' };
+  assert.deepEqual(seen[0].summary, { state: { text: 'on', state: 'ok' }, facts: [[
+    { label: 'Checkpoints', value: [{ text: 'on (default)', state: 'ok' }, policy] },
+    { label: 'Record', value: [{ text: 'no reports on this branch yet' }, { text: '/cuckoo inquire now requests a checkpoint' }] },
+  ]] });
+  f.replies.push({ text: 'Baseline', tokens: 20000 }, { text: report, tokens: 20100 });
+  await f.session.prompt('Work'); await f.session.prompt('/cuckoo inquire now'); await f.session.waitForIdle();
+  assert.equal(checkpoints(f.manager.getBranch()).length, 1);
+  seen.length = 0; await f.session.prompt('/overview');
+  assert.deepEqual(seen[0].summary, { state: { text: 'on · 1 objective', state: 'ok' }, facts: [[
+    { label: 'Checkpoints', value: [{ text: 'on (default)', state: 'ok' }, policy, { text: 'last just now' }] },
+    { label: 'Record', value: [{ text: '1 objective' }, { text: '2 rules' }] },
+  ]] });
+  await f.session.prompt('/cuckoo off');
+  seen.length = 0; await f.session.prompt('/overview');
+  assert.deepEqual(seen[0].summary.state, { text: 'off · 1 objective', state: 'settled' });
+  assert.deepEqual(seen[0].summary.facts[0][0].value[0], { text: 'off (session)', state: 'settled' });
+  assert.deepEqual(f.errors, []); assert.equal(f.replies.length, 0);
 });
 
 // Specified Behavioral-Active / Effectual-GoodCommunication: real Pi loader, model loop, JSONL, commands and reload; scripted provider is not a semantic-quality test.

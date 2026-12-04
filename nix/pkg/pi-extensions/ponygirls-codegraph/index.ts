@@ -2,15 +2,15 @@ import { readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BORDER_ORDER, CustomViewToggle, ScopedSettingsView, borderBadge, borderBadgeCompact, type CustomViewFactory, type UiTheme } from "@ponygirls/pi-ui";
-import type { ScopedToggleSnapshot } from "@ponygirls/pi-settings";
+import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, ScopedSettingsView, borderBadge, borderBadgeCompact, providePonyEntry, type CustomViewFactory, type UiTheme } from "@ponygirls/pi-ui";
+import type { ScopedToggleSnapshot, ScopedToggleSource } from "@ponygirls/pi-settings";
 import { localBoundary } from "./runtime.ts";
 import type { State } from "./runtime.ts";
 import { localCatalog } from "./projects.ts";
 import { CodegraphWorkspace, reportText, type StatusSnapshot } from "./workspace.ts";
 import { CG_HELP, completeCommand, parseCommand, type DirectoryLister } from "./commands.ts";
 import type { CgCommand, WorkspaceCommand } from "./commands.ts";
-import { CodegraphStatusPane, codegraphBadge, stateNotice, type StatusPaneOptions } from "./presentation.ts";
+import { BADGE_GLYPH, CodegraphStatusPane, badgePhase, codegraphBadge, codegraphOverview, stateNotice, type AutomaticOff, type StatusPaneOptions } from "./presentation.ts";
 import { codegraphSettings, codegraphSettingsController, policyText, SETTINGS_TITLE } from "./settings.ts";
 
 const WIDGET = "ponygirls-codegraph";
@@ -55,6 +55,8 @@ export default function codegraphExtension(pi: ExtensionAPI): void {
   let showingSettings: ScopedSettingsView | undefined;
   let launchDisabled = false;
   let settingsError: string | null = null;
+  /** The scope of the setting the runtime was last started with; null until it was read, and when it could not be read. */
+  let settingSource: ScopedToggleSource | null = null;
   let workspace: CodegraphWorkspace | undefined;
   const toolCalls = new Set<string>();
   let currentContext: ExtensionContext | undefined;
@@ -69,8 +71,7 @@ export default function codegraphExtension(pi: ExtensionAPI): void {
     const ctx = currentContext;
     const runtime = workspace;
     if (ctx === undefined || ctx.mode !== "tui" || runtime === undefined) return;
-    const phase = runtime.routingSignal === null && state.phase !== "working" ? "skipped" : state.phase;
-    const badge = codegraphBadge(phase, toolCalls.size);
+    const badge = codegraphBadge(badgePhase(state.phase, runtime.routingSignal !== null), toolCalls.size);
     ctx.ui.setWidget(WIDGET, (_tui, theme) => ({
       render: (width) => [borderBadge(theme, badge, width)],
       renderCompact: (width) => borderBadgeCompact(theme, badge, width),
@@ -113,6 +114,7 @@ export default function codegraphExtension(pi: ExtensionAPI): void {
       if (settingsError !== detail) notify(ctx, `Codegraph automatic preparation/routing is off: ${detail}`, true);
       settingsError = detail;
     }
+    settingSource = snapshot === null ? null : snapshot.sources.enabled;
     void runtime.start(snapshot !== null && snapshot.values.enabled && !launchDisabled).catch((error: unknown) => {
       if (workspace === runtime) notify(ctx, String(error), true);
     });
@@ -291,5 +293,25 @@ export default function codegraphExtension(pi: ExtensionAPI): void {
     description: "Code index: status, settings, sync, choose project",
     getArgumentCompletions: (prefix) => completeCommand(prefix, listDirectories),
     handler: handle,
+  });
+  /** Why the runtime was last started with automatic work off. */
+  const automaticOff = (): AutomaticOff => {
+    if (settingsError !== null) return { kind: "unreadable", detail: settingsError };
+    if (launchDisabled) return { kind: "launch" };
+    if (settingSource === null) throw new Error("Codegraph automatic work is off without a setting that says so");
+    return { kind: "setting", source: settingSource };
+  };
+  // The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
+  providePonyEntry<ExtensionContext>(pi.events, {
+    id: "codegraph", title: "Code index", glyph: BADGE_GLYPH, order: PONY_ORDER.codegraph,
+    actions: [{ key: PONY_ENTER, label: "status", command: "cg" }, { key: "s", label: "settings", command: "cg settings" }],
+    summary: () => {
+      const runtime = workspace;
+      if (runtime === undefined) throw new Error("No active Codegraph session");
+      return codegraphOverview({
+        state: runtime.state, off: runtime.routingSignal === null ? automaticOff() : null, queries: toolCalls.size,
+        defaultScope: runtime.defaultScope, scopes: runtime.scopeCount, home: homedir(),
+      });
+    },
   });
 }

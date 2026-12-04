@@ -92,6 +92,8 @@ fail rather than being ignored.
   symlinks are not followed and incomplete measurements are explicitly partial.
   A targeted report shows that scope; otherwise the inventory and total are shown.
   In the TUI the report is a pane (below); other clients receive it as text.
+  A scope at work (`indexing`) is not probed again, and nothing is probed while a
+  batch runs: the report shows what is known.
 - `sync --all` processes the current inventory sequentially, reports individual
   failures/busy skips, and continues other roots. One operation per project; no
   implicit queue of another write behind an already busy project.

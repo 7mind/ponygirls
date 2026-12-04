@@ -4,6 +4,7 @@ import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { stream as streamAnthropic } from '@earendil-works/pi-ai/api/anthropic-messages';
 import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
+import { eventBus } from './fixtures/event-bus.mjs';
 import { EDIT_TYPE, UPDATE_TOOL, currentSet } from '../src/current.ts';
 import { INQUIRY_TYPE, STATE_TYPE } from '../src/state.ts';
 
@@ -15,7 +16,7 @@ function fixture(enabled = true) {
   const preferences = { path: 'memory:cuckoo', read: () => ({ ...defaults }), write: value => { defaults = { ...value }; } };
   const pi = { registerTool: tool => { tools.set(tool.name, tool); if (tool.defaultActive !== false) activeTools.add(tool.name); }, getActiveTools: () => [...activeTools],
     setActiveTools(names) { activeTools.clear(); for (const name of names) activeTools.add(name); }, on: (name, fn) => handlers.set(name, fn), registerCommand: (name, command) => commands.set(name, command), registerShortcut() {},
-    sendMessage() {}, appendEntry: (type, data) => manager.appendCustomEntry(type, data) };
+    sendMessage() {}, appendEntry: (type, data) => manager.appendCustomEntry(type, data), events: eventBus() };
   const ctx = { cwd: '/fixture', isProjectTrusted: () => false, sessionManager: manager, isIdle: () => true, mode: 'rpc', model: { provider: 'fixture', id: 'fixture' },
     getContextUsage: () => ({ tokens, contextWindow: 200000, percent: tokens / 2000 }), ui: { notify: (...args) => notifications.push(args), setWidget() {} } };
   registerCuckoo(pi, preferences, { place: 'memory:questions', read: () => ({ questions: [], enabled: {} }), write() { assert.fail('standing questions write not expected'); } }, [], inertNetworkServices());

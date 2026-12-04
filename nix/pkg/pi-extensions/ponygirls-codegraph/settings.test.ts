@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONFIG_DIR_NAME, createEventBus, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 import codegraph from "./index.ts";
 import { isolateAgentConfig } from "./test-fixtures.ts";
 
@@ -26,11 +27,13 @@ async function fixture(t: TestContext, launchDisabled = false) {
   const notices: { text: string; level: string }[] = [];
   const handlers = new Map<string, Handler>();
   let command: ((args: string, ctx: ExtensionContext) => Promise<void>) | undefined;
+  const commands: string[] = [];
+  const events = createEventBus();
   codegraph({
     on: (event: string, handler: Handler) => handlers.set(event, handler),
-    registerCommand(_name: string, entry: { handler: typeof command }) { command = entry.handler; },
+    registerCommand(name: string, entry: { handler: typeof command }) { commands.push(name); command = entry.handler; },
     appendEntry(type: string, data: unknown) { session.appendCustomEntry(type, data); },
-    events: createEventBus(),
+    events,
   } as unknown as ExtensionAPI);
   assert.ok(command);
   const ctx = {
@@ -48,7 +51,7 @@ async function fixture(t: TestContext, launchDisabled = false) {
     await rm(root, { recursive: true, force: true });
   });
   return {
-    global: join(agent, "codegraph.json"), project: join(config, "codegraph.json"), ctx, notices, emit,
+    global: join(agent, "codegraph.json"), project: join(config, "codegraph.json"), ctx, notices, emit, events, commands,
     trust: (value: boolean) => { trusted = value; },
     newSession: () => { session = SessionManager.inMemory(root); },
     cg: (args: string, context = ctx) => command!(args, context),
@@ -142,4 +145,54 @@ test("the launch veto survives all saved preferences and settings are text only 
   await f.cg("settings", json);
   assert.equal(stdout.mock.calls.length, 0);
   assert.match(String(diagnostics.mock.calls[0]?.arguments[0]), /SMIND_CODEGRAPH_DISABLED=1/);
+});
+
+test("the /pony overview is offered one entry: the runtime's state with why automatic work is off, and status and settings by this extension's command", async (t) => {
+  const f = await fixture(t);
+  const [entry, ...others] = collectPonyEntries<ExtensionContext>(f.events);
+  assert.deepEqual(others, []);
+  assert.ok(entry);
+  const { id, title, glyph, order, actions } = entry;
+  assert.deepEqual({ id, title, glyph, order, actions }, { id: "codegraph", title: "Code index", glyph: "🕸️", order: PONY_ORDER.codegraph,
+    actions: [{ key: PONY_ENTER, label: "status", command: "cg" }, { key: "s", label: "settings", command: "cg settings" }] });
+  for (const action of actions) assert.ok(f.commands.includes(action.command.split(" ")[0]!), `${action.command} is a registered command`);
+  const summary = () => entry.summary(f.ctx);
+  assert.throws(summary, { message: "No active Codegraph session" }, "before its session starts there is nothing to report");
+
+  f.emit("session_start", { reason: "startup" });
+  assert.deepEqual(summary(), { state: { text: "indexing", state: "running" }, facts: [[]] }, "the projects are being checked");
+  await f.inventory();
+  assert.deepEqual(summary(), { state: { text: "idle · no projects", state: "settled" },
+    facts: [[{ label: "Projects", value: [{ text: "none listed" }, { text: "/cg discover PATH finds them" }] }]] }, "the scratch directory is no checkout");
+
+  const off = { text: "off", state: "settled" };
+  await f.cg("off");
+  assert.deepEqual(summary(), { state: { text: "off · session", state: "settled" }, facts: [[{ label: "Automatic", value: [off, { text: "session setting" }] }]] });
+  await f.cg("inherit");
+  await f.cg("global off");
+  assert.deepEqual(summary(), { state: { text: "off · global", state: "settled" }, facts: [[{ label: "Automatic", value: [off, { text: "global setting" }] }]] });
+  await f.cg("global inherit");
+  await f.inventory();
+  assert.deepEqual(summary().state, { text: "idle · no projects", state: "settled" }, "switched on again");
+
+  // Settings that cannot be read switch automatic work off and are a fault the user has to clear.
+  await writeFile(f.project, '{"enabled": bad}\n');
+  await f.inventory();
+  const unreadable = summary();
+  assert.deepEqual(unreadable.state, { text: "off · settings unreadable", state: "attention" });
+  assert.deepEqual(unreadable.facts.map((group) => group.map((fact) => fact.label)), [["Automatic"]]);
+  assert.deepEqual(unreadable.facts[0]![0]!.value.slice(0, 2), [off, { text: "settings unreadable", state: "attention" }]);
+  assert.match(unreadable.facts[0]![0]!.value[2]!.text, /^Invalid project toggle preferences in /);
+
+  await f.emit("session_shutdown", { reason: "quit" });
+  assert.throws(summary, { message: "No active Codegraph session" });
+});
+
+test("the /pony overview names the launch veto as the reason automatic work is off", async (t) => {
+  const f = await fixture(t, true);
+  f.emit("session_start", { reason: "startup" });
+  await f.cg("on");
+  const [entry] = collectPonyEntries<ExtensionContext>(f.events);
+  assert.deepEqual(entry!.summary(f.ctx), { state: { text: "off · this launch", state: "settled" },
+    facts: [[{ label: "Automatic", value: [{ text: "off", state: "settled" }, { text: "this launch (SMIND_CODEGRAPH_DISABLED=1)" }] }]] });
 });

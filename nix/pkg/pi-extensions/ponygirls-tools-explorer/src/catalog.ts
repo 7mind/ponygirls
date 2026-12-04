@@ -68,7 +68,7 @@ const NO_PROMPT_LINES: PromptLines = { snippet: null, guidelines: [] };
  */
 const TOOL_SEARCH_TOOL = "tool_search";
 const CODEMODE_TOOL = "codemode";
-const INACTIVE_STATE: Readonly<Record<ToolExposure, ToolState>> = {
+export const INACTIVE_STATE: Readonly<Record<ToolExposure, ToolState>> = {
   direct: "off",
   "model-only": "off",
   codemode: "codemode",

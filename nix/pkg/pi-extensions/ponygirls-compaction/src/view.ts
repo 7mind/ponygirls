@@ -5,7 +5,7 @@
 import { isAbsolute, relative } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { FactsView, formatAgo, formatCompact, formatCount, homeRelative,
-  type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions } from "@ponygirls/pi-ui";
+  type Fact, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions, type PonySummary } from "@ponygirls/pi-ui";
 import type { ScopedSettingsOrigin } from "@ponygirls/pi-settings";
 import { requestCount, tokensIn, totalChars, type Attempt, type BranchStatistics, type UsageFacts } from "./records.ts";
 import type { ManagedSource, Resolution, ResolvedCompactAt } from "./resolve.ts";
@@ -239,6 +239,15 @@ export function compactionFacts(status: CompactionStatus): { state: FactsState; 
     { text: "Pi uses settings.json alone until the fault is repaired" }, ...settingsPaths(status).map((text) => ({ text })),
   ] }];
   return { state, groups: [first, settings, branchGroup(statistics)] };
+}
+
+/** The facts of the status pane that the /pony overview repeats: how it is doing, when the next attempt comes, how full the context is. */
+const OVERVIEW_FACTS: ReadonlySet<string> = new Set(["State", "Next", "Context"]);
+
+/** The status pane's state and its first facts, for the row and the widget of the /pony overview. */
+export function compactionOverview(status: CompactionStatus): PonySummary {
+  const { state, groups } = compactionFacts(status);
+  return { state, facts: [groups[0].filter((fact) => OVERVIEW_FACTS.has(fact.label))] };
 }
 
 function pathInProject(status: CompactionStatus): string {

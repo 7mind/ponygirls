@@ -29,6 +29,7 @@ import {
 	effortTitle,
 	formatTokenCount,
 	groupDigits,
+	modelOverview,
 	modelRow,
 } from "./ponygirls-model-picker-view.ts";
 
@@ -975,4 +976,37 @@ test("compact controls: model id, coloured ◆ and the level, abbreviated only w
 	assert.deepEqual(short.hits[1], { line: 0, start: 10, end: 15, action: "thinking" });
 	const queued = compactControls(PLAIN_THEME, 80, { modelId: "gpt-6.1", level: "medium", queuedModelId: "kimi-k3", queuedLevel: "high" });
 	assert.equal(queued.line, "gpt-6.1 → kimi-k3 · ◆ medium → high");
+});
+
+test("the /pony overview names the model and the effort in force", () => {
+	assert.deepEqual(modelOverview({ provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", api: "anthropic-messages" }, "max"), {
+		state: { text: "claude-sonnet-4-5 · max", state: "settled" },
+		facts: [[
+			{ label: "Model", value: [{ text: "anthropic/claude-sonnet-4-5" }] },
+			{ label: "Effort", value: [{ text: "max" }] },
+		]],
+	});
+});
+
+test("the /pony overview asks for attention while no model is selected, and says how to select one", () => {
+	const unselected = {
+		state: { text: "no model", state: "attention" },
+		facts: [[{ label: "Model", value: [{ text: "none selected", state: "attention" }, { text: "/pick-model selects one" }] }]],
+	};
+	assert.deepEqual(modelOverview(undefined, "medium"), unselected);
+	// What a Pi session holds until a model is selected: pi-agent-core's default model.
+	const standIn = { id: "unknown", name: "unknown", api: "unknown", provider: "unknown", reasoning: false, contextWindow: 0, maxTokens: 0 };
+	assert.deepEqual(modelOverview(standIn, "off"), unselected);
+	// A configured model is a model, whatever it is called.
+	assert.deepEqual(modelOverview({ ...standIn, api: "openai-completions" }, "off").state, { text: "unknown · off", state: "settled" });
+});
+
+test("the /pony overview cuts a model name longer than 80 characters", () => {
+	const id = `accounts/fireworks/models/${"llama-".repeat(12)}instruct`;
+	const summary = modelOverview({ provider: "fireworks", id, api: "openai-completions" }, "off");
+	assert.equal(id.length, 106);
+	assert.equal(summary.state.text, `${id.slice(0, 79)}… · off`);
+	assert.deepEqual(summary.facts[0]![0]!.value, [{ text: `fireworks/${id.slice(0, 69)}…` }]);
+	const exact = "m".repeat(80);
+	assert.equal(modelOverview({ provider: "p", id: exact, api: "openai-completions" }, "off").state.text, `${exact} · off`);
 });

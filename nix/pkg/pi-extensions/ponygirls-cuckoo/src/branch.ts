@@ -2,7 +2,7 @@ import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import { COMMENTS_TYPE, COMMENT_TYPE, savedComments, undeliveredComments, type SavedComment } from './comments.ts';
 import { CurrentSetFold, type CurrentSet } from './current.ts';
 import { QUESTIONS_TYPE } from './questions.ts';
-import { REPORT_TYPE, checkpointRequestIds, checkpoints, closedCheckpoints, type Checkpoint } from './report.ts';
+import { REPORT_TYPE, checkpointRequestIds, checkpoints, closedCheckpoints, lastCheckpointTime, type Checkpoint } from './report.ts';
 import { INQUIRY_TYPE, STATE_TYPE, stateOnBranch, type State } from './state.ts';
 
 /** The part of pi's session manager the reader uses. */
@@ -75,6 +75,7 @@ class BranchRecords {
   checkpoints(): readonly Checkpoint[] { return settled(this.decoded); }
   closedCheckpoints(): ReadonlyMap<string, Checkpoint | null> { return this.closed; }
   checkpointRequestIds(): Set<string> { return checkpointRequestIds(this.reports); }
+  lastCheckpointTime(): string | null { return lastCheckpointTime(this.reports); }
   currentSet(): CurrentSet {
     if (this.set === null) this.set = attempt(() => this.fold.set());
     return settled(this.set);
@@ -136,6 +137,7 @@ export class CuckooBranch {
   checkpoints(source: BranchSource): readonly Checkpoint[] { return this.at(source).checkpoints(); }
   closedCheckpoints(source: BranchSource): ReadonlyMap<string, Checkpoint | null> { return this.at(source).closedCheckpoints(); }
   checkpointRequestIds(source: BranchSource): Set<string> { return this.at(source).checkpointRequestIds(); }
+  lastCheckpointTime(source: BranchSource): string | null { return this.at(source).lastCheckpointTime(); }
   currentSet(source: BranchSource): CurrentSet { return this.at(source).currentSet(); }
   savedComments(source: BranchSource): SavedComment[] { return this.at(source).savedComments(); }
   undeliveredComments(source: BranchSource): readonly SavedComment[] { return this.at(source).undeliveredComments(); }

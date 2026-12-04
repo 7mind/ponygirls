@@ -15,6 +15,7 @@ import {
 	keyHints,
 	zebra,
 	type KeyHint,
+	type PonySummary,
 	type RenderedTitle,
 	type Span,
 	type UiFg,
@@ -928,5 +929,33 @@ export function renderStatsScreen(theme: UiTheme, width: number, summaries: Brea
 		tabSpans: title.tabSpans,
 		lineCount,
 		scrollTop,
+	};
+}
+
+const LAST_RESPONSE_FACT = "Last response";
+/** Longest model label a fact of the /pony overview shows; a longer one is shortened as in the table. */
+const OVERVIEW_MODEL_WIDTH = 80;
+const OVERVIEW_STATE_SEPARATOR = " · ";
+
+/**
+ * The /pony overview's line for /perf: the last response a collector sampled, which it holds in memory. The
+ * stored records are tens of megabytes and are read by the pane only.
+ */
+export function performanceOverview(sample: ResponseSample | undefined): PonySummary {
+	if (sample === undefined) {
+		return {
+			state: { text: "no response measured yet", state: "settled" },
+			facts: [[{ label: LAST_RESPONSE_FACT, value: [{ text: "none measured yet" }, { text: "/perf shows the last week by model" }] }]],
+		};
+	}
+	const firstToken = `${seconds(sample.ttftMs)}s to first token`;
+	// A response without output tokens has no decode rate.
+	const decodeRate = sample.outputTokens > 0 ? [`${rate(tokensPerSecond(sample))} tok/s`] : [];
+	return {
+		state: { text: [...decodeRate, firstToken].join(OVERVIEW_STATE_SEPARATOR), state: "settled" },
+		facts: [[{
+			label: LAST_RESPONSE_FACT,
+			value: [shortenModelLabel(sample.key, OVERVIEW_MODEL_WIDTH), firstToken, ...decodeRate].map((text) => ({ text })),
+		}]],
 	};
 }

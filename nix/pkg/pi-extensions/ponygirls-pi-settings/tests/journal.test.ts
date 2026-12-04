@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { JournalTail, SessionSettingReader, journalOf, type JournalSource } from "../src/journal.ts";
+import { JournalTail, SessionMemo, SessionSettingReader, journalOf, type JournalSource } from "../src/journal.ts";
 import { sessionEnabled, sessionEnabledData, sessionSetting } from "../src/session-settings.ts";
 import { SharedScopedToggleConfiguration } from "../src/scoped-toggle.ts";
 import type { ToggleOverrideStore } from "../src/toggle.ts";
@@ -196,4 +196,97 @@ test("reading a toggle again in an idle session copies nothing; a new record is 
   assert.deepEqual([settings.read(ctx).values.enabled, settings.read(ctx).sources.enabled], [true, "session"], "a setting spans branches");
   manager.branch(anchor);
   assert.equal(settings.read(ctx).values.enabled, true);
+});
+
+// A status that is read on a timer derives values from the journal (a sum over every entry) and from the branch
+// (what lies between the root and the leaf). Deriving them again at every reading walks a copy of the session.
+test("a memo computes its value once per state of the session: again after an append, a navigation, another journal", (t) => {
+  const manager = SessionManager.inMemory(), memo = new SessionMemo<string[]>();
+  let computed = 0;
+  const branchTexts = (): string[] => { computed++; return manager.getBranch().map((entry) => entry.id); };
+  const read = (): string[] => memo.read(journalOf(manager), null, branchTexts);
+
+  const anchor = user(manager, "anchor");
+  assert.deepEqual(read(), [anchor]);
+  for (let i = 0; i < 50; i++) read();
+  assert.equal(computed, 1, "an unchanged session is not derived again");
+
+  const side = user(manager, "side");
+  assert.deepEqual(read(), [anchor, side], "an append");
+  assert.equal(computed, 2);
+
+  // Navigation adds no entry: the count stays, the leaf moves, and the branch is another one.
+  manager.branch(anchor);
+  assert.deepEqual(read(), [anchor], "a navigation back");
+  assert.equal(computed, 3);
+  read();
+  assert.equal(computed, 3);
+
+  // An entry appended and then left behind by navigation back: the leaf is the one of the reading before, the
+  // journal is longer. A value of the whole journal is another one.
+  const journal = new SessionMemo<number>();
+  let sizes = 0;
+  const size = (): number => journal.read(journalOf(manager), null, () => { sizes++; return manager.getEntries().length; });
+  const before = size(), leaf = manager.getLeafId()!;
+  user(manager, "left behind");
+  manager.branch(leaf);
+  assert.equal(manager.getLeafId(), leaf);
+  assert.equal(size(), before + 1);
+  assert.equal(sizes, 2, "the count tells what the leaf does not");
+
+  // The same file loaded again holds the same ids and the same count in other objects.
+  const dir = mkdtempSync(join(tmpdir(), "pi-memo-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stored = SessionManager.create(dir, dir), file = stored.getSessionFile()!;
+  // pi writes a session file with its first assistant message.
+  user(stored, "first");
+  stored.appendMessage({ role: "assistant", content: [{ type: "text", text: "answer" }], api: "openai-completions", provider: "fixture", model: "fixture",
+    usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 1 });
+  const reloaded = new SessionMemo<number>();
+  let loads = 0;
+  const count = (): number => reloaded.read(journalOf(stored), null, () => { loads++; return stored.getEntries().length; });
+  assert.equal(count(), 2);
+  stored.setSessionFile(file);
+  assert.equal(count(), 2);
+  assert.equal(loads, 2, "a journal loaded again is derived again, though its ids and its count are the same");
+});
+
+test("a memo computes again when what else the value depends on is another one, and keeps a failure like a value", () => {
+  const manager = SessionManager.inMemory(), memo = new SessionMemo<string>();
+  user(manager, "one");
+  let computed = 0;
+  const small = { window: 100 }, large = { window: 1000 };
+  const read = (model: { window: number }): string => memo.read(journalOf(manager), model, () => { computed++; return `${manager.getEntryCount()} of ${model.window}`; });
+  assert.equal(read(small), "1 of 100");
+  assert.equal(read(small), "1 of 100");
+  assert.equal(computed, 1);
+  assert.equal(read(large), "1 of 1000", "another model");
+  assert.equal(read({ window: 1000 }), "1 of 1000");
+  assert.equal(computed, 3, "what else it depends on is told apart by identity, not by content");
+
+  // Another manager, or another session in the same one, is another state though header, count and leaf agree.
+  const twin = new SessionMemo<number>();
+  let derivations = 0;
+  const state = { sessionId: "a" };
+  const header = {};
+  const fake = (): Parameters<typeof twin.read>[0] => ({ getSessionId: () => state.sessionId, getHeader: () => header, getEntryCount: () => 3, getLeafId: () => "leaf", getEntries: () => [] });
+  const first = fake(), second = fake();
+  const derive = (source: Parameters<typeof twin.read>[0]): number => twin.read(source, null, () => ++derivations);
+  assert.equal(derive(first), 1);
+  assert.equal(derive(first), 1);
+  assert.equal(derive(second), 2, "another manager");
+  state.sessionId = "b";
+  assert.equal(derive(second), 3, "another session");
+  assert.equal(derive(second), 3);
+
+  // A derivation that fails for a state of the session fails for it at every reading, without being run again.
+  const failing = new SessionMemo<number>();
+  let attempts = 0;
+  const unreadable = (): number => failing.read(journalOf(manager), null, () => { attempts++; throw new Error(`entry ${manager.getEntryCount()} cannot be read`); });
+  assert.throws(unreadable, /entry 1 cannot be read/);
+  assert.throws(unreadable, /entry 1 cannot be read/);
+  assert.equal(attempts, 1);
+  user(manager, "two");
+  assert.throws(unreadable, /entry 2 cannot be read/, "after the session changed it is run again");
+  assert.equal(attempts, 2);
 });
