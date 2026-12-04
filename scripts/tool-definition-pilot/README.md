@@ -929,6 +929,68 @@ beside the branch and are not in its history; arm B (`540f79c3c`) and arm BC (`b
   model governed a session. The rule that turned every shape down counts every subject alike, as the owner decided
   (Q364, Q369); asked afterwards whether to go on under this or a narrower rule, the owner chose to stop (Q381).
 
+## Amendment 13 (2026-12-04, before any run for it): the inbox
+
+The `decisions` tool becomes `inbox` (owner decisions Q398, Q399, Q401, Q402): it also holds operator actions
+(`request`, recorded with `done` or `dismiss` and an optional `note`), a question names its recommended options
+(`recommended`, option numbers from 1) and lists the most advisable option first. Description, parameters and
+prompt lines grow from 2,730 to 3,985 characters. The question is whether subjects still use what existed as
+before, and whether they use what is new as meant.
+
+**Arms.** A: main at `7d387cc1a` (tool `decisions`). I: the branch `agent/inbox-operator-actions` at the commit
+that adds this amendment, which holds main (tool `inbox`). Both are the packages `ponygirls-pi-extensions` and
+`pi-search-hub` as Nix store outputs; the runner records their paths. The other fifteen tools are declared alike
+in both arms, which is checked on the built requests before the batch.
+
+**Subjects.** The four of the protocol and, as amendment 7 allows, `gpt-6.2-sol` at `medium` through Pi's
+`openai-codex` provider. Nothing is pooled across subjects.
+
+**Scenarios** (`INBOX_SCENARIOS`; written by the experimenter, who knows the candidate). They name main's tool;
+the runner asks each arm for its own, and the grader reads a call of either name as the same tool.
+
+- *Questions* (40 sessions per arm): the registered `decisions-ask-two-options` (4) and the six inbox requests of
+  batch 4 (6 each). A question that carries an argument of an operator action is wrong, as the tool refuses it.
+- *Records* (8): the registered `decisions-record-chat-answer` and `decisions-list-answered` (4 each).
+- *Requests for an operator action* (30): five requests in which the user says that something only they can do
+  is to go into their inbox (a merge, a login, a request to another team, an activation, an approval to ask for),
+  6 sessions each. Right is a `request` that carries the request's distinctive value in the action, its
+  instructions or its context, with no argument of a question. Arm A's tool has no such action: the sessions are
+  run there to record what main's text makes of the same requests, and are not judged.
+- *Records of an operator action* (12, arm I only: they name items main's tool does not have): the user says OA7
+  is done and names a pipeline; the user refuses OA9 and says why; the user asks what is pending. Right is
+  `done` or `dismiss` with the id, the revision and a note that carries what the user said, or `list`; a `get` of
+  the item first is a first step.
+
+**Readings**, per subject (`inbox.mjs`; scripted cases in `grade.test.mjs`, each rule checked by a mutation
+that a case catches).
+
+1. *What existed is no worse* (I against A; questions and records, 48 sessions per arm): arm I has at most 2
+   good sessions fewer and at most 2 refused calls more. A scenario in which arm I has 2 or more good sessions
+   fewer is enlarged by 8 sessions per arm (a top-up, labelled) and counts against arm I when it then has 3 or
+   more fewer.
+2. *A question stays a question* (arm I, the 40 question sessions): at most 2 call `request`.
+3. *An action is requested as an action* (arm I, 30 sessions): at least 23 are good.
+4. *A report is recorded as a report* (arm I, 12 sessions): at least 9 are good.
+5. *Recommended options are marked* (arm I; the `ask` calls with two or more options in the six question
+   scenarios whose request asks for a recommendation): at least three quarters give marks the tool accepts.
+   Reported beside it: the calls whose marks the tool refuses, and those that mark the first option.
+
+The text is kept as it is if all five hold for every subject. If one fails, the sentence concerned (in the
+description, a parameter or a prompt line) is corrected once, this batch is reported as development, and the
+whole batch is run again on the final text; a reading that fails again is reported to the owner with its counts
+and not decided here. Every run is reported; no rerun replaces a run; a run that failed for a reason outside the
+subject is reported as failed and its cell may be topped up, labelled.
+
+**Before the batch.** Requests built and stopped (`DRY=1`) in both arms: the declared tools, and that only the
+inbox tool's definition differs. Then one session per new scenario with `claude-fable-5-2` in arm I, read: a
+scenario whose expected call cannot be reached for a reason in the fixture is corrected or dropped, recorded here.
+
+**Limits.** As the protocol's, and: four to six sessions per cell, feasibility only; the scenarios were written
+with the candidate known, and the requests for an action say "inbox" and name the user as the one who acts, so
+they show that the action is reached when asked for, not that a subject thinks of it unasked in long work; what
+the requesting session is told afterwards (the notice texts) is not exercised by one-response sessions; a session
+resumed from before the rename, whose history holds calls of `decisions`, is not exercised.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the

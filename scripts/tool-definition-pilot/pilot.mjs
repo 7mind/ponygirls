@@ -9,28 +9,37 @@
 //   EXTENSIONS_DIR  the arm's ponygirls-pi-extensions package, SEARCH_HUB_DIR its pi-search-hub package (frozen copies)
 //   PROVIDER        the provider's name in Pi; PROVIDER_LABEL (default: the name) is what the results record
 // DRY=1 builds every request and stops it before it is sent. ONLY=id,id runs those scenarios only. SCENARIO_SET=ask
-// runs the inbox questions of batch 4, SCENARIO_SET=gate the scenarios of amendment 11. FIRST_REP=n numbers
+// runs the inbox questions of batch 4, SCENARIO_SET=gate the scenarios of amendment 11, SCENARIO_SET=inbox those of
+// amendment 13 (each as often as that amendment registers, times REPS; arm I's tool is `inbox`). FIRST_REP=n numbers
 // the repetitions from n (a top-up beside a batch). UNDECLARED=name,name names tools that the arm registers and does
 // not declare when a session starts (amendment 11): the first request must not carry them.
 // Bounds are execution controls: 6 concurrent sessions; four provider requests per turn and 300 s per session.
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { specificationShape } from './grade.mjs';
-import { ASK_SCENARIOS, GATE_SCENARIOS, SCENARIOS as REGISTERED } from './scenarios.mjs';
+import { ASK_SCENARIOS, GATE_SCENARIOS, INBOX_ACTION_RECORDS, INBOX_SCENARIOS, inboxRepetitions, SCENARIOS as REGISTERED } from './scenarios.mjs';
 
 const [label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgument, PROVIDER, MODEL, thinking] = process.argv.slice(2);
 if ([label, arm, extensionsArgument, searchHubArgument, outputArgument, repsArgument, PROVIDER, MODEL, thinking].includes(undefined) || process.env.PI_SDK_ROOT === undefined) {
   throw new Error('Usage: PI_SDK_ROOT=... [PROVIDER_EXTENSION=...] [AUTH_PATH=...] node pilot.mjs LABEL ARM EXTENSIONS_DIR SEARCH_HUB_DIR OUTPUT_DIR REPS PROVIDER MODEL THINKING');
 }
-if (!['A', 'A2', 'B', 'BC', 'C', 'C1', 'C2', 'C3', 'C4', 'F', 'S'].includes(arm)) throw new Error('ARM is A, A2, B, BC, C, C1 to C4, F (the final text) or S (the shorter spawn_agent)');
+if (!['A', 'A2', 'B', 'BC', 'C', 'C1', 'C2', 'C3', 'C4', 'F', 'I', 'S'].includes(arm)) throw new Error('ARM is A, A2, B, BC, C, C1 to C4, F (the final text), I (the inbox of amendment 13) or S (the shorter spawn_agent)');
 const reps = Number(repsArgument); if (!Number.isSafeInteger(reps) || reps < 1) throw new Error('REPS must be a positive integer');
 const DRY = process.env.DRY === '1';
 // SCENARIO_SET=ask: the inbox questions of batch 4 instead of the registered scenarios.
-if (![undefined, 'ask', 'gate'].includes(process.env.SCENARIO_SET)) throw new Error('SCENARIO_SET is ask, gate or unset');
-const SCENARIOS = process.env.SCENARIO_SET === 'ask' ? ASK_SCENARIOS : process.env.SCENARIO_SET === 'gate' ? GATE_SCENARIOS : REGISTERED;
+if (![undefined, 'ask', 'gate', 'inbox'].includes(process.env.SCENARIO_SET)) throw new Error('SCENARIO_SET is ask, gate, inbox or unset');
+const extensionsDir = resolve(extensionsArgument), searchHubDir = resolve(searchHubArgument);
+// The user's inbox is `ponygirls-decisions` with the tool `decisions` on main and `ponygirls-inbox` with the tool
+// `inbox` since amendment 13. The scenarios name main's tool; an arm that has the other is asked for its own.
+const INBOX = existsSync(join(extensionsDir, 'ponygirls-inbox')) ? { extension: 'ponygirls-inbox', tool: 'inbox' } : { extension: 'ponygirls-decisions', tool: 'decisions' };
+const ownTool = item => item.tool === 'decisions' ? { ...item, tool: INBOX.tool } : item;
+const armsOwn = scenario => ({ ...ownTool(scenario), ...(scenario.alternatives === undefined ? {} : { alternatives: scenario.alternatives.map(ownTool) }), ...(scenario.firstSteps === undefined ? {} : { firstSteps: scenario.firstSteps.map(ownTool) }) });
+// Amendment 13: the records of operator actions name items that only the inbox has, so they run where the tool is `inbox`.
+const INBOX_SET = INBOX_SCENARIOS.filter(scenario => INBOX.tool === 'inbox' || !INBOX_ACTION_RECORDS.includes(scenario));
+const SCENARIOS = (process.env.SCENARIO_SET === 'ask' ? ASK_SCENARIOS : process.env.SCENARIO_SET === 'gate' ? GATE_SCENARIOS : process.env.SCENARIO_SET === 'inbox' ? INBOX_SET : REGISTERED).map(armsOwn);
 const providerLabel = process.env.PROVIDER_LABEL === undefined ? PROVIDER : process.env.PROVIDER_LABEL;
 const MAX_CONCURRENCY = 6, SESSION_DEADLINE_MS = 300000, MODEL_WAIT_MS = 30000, MAX_REQUESTS = 4;
 // CONCURRENCY lowers the number of sessions at a time for a provider that limits the rate of requests.
@@ -40,13 +49,12 @@ const REFUSAL = 'This tool cannot run in this session. Continue with what the re
 const STOPPED = 'Request not sent: the run has ended';
 const BUILTIN_TOOLS = ['bash', 'edit', 'read', 'write'];
 const TESTED_TOOLS = ['spawn_agent', 'send_message', 'manage_gate', 'read_agent', 'wait_agent', 'list_agents', 'interrupt_agent', 'close_agent',
-  'bg_task', 'decisions', 'cuckoo_recall', 'context_recall', 'tokemon', 'paper_research', 'web_search', 'web_read'];
+  'bg_task', INBOX.tool, 'cuckoo_recall', 'context_recall', 'tokemon', 'paper_research', 'web_search', 'web_read'];
 // Tools the arm registers and does not declare when a session starts.
 const UNDECLARED = process.env.UNDECLARED === undefined || process.env.UNDECLARED === '' ? [] : process.env.UNDECLARED.split(',');
 if (UNDECLARED.some(name => !TESTED_TOOLS.includes(name))) throw new Error(`UNDECLARED names a tool that is not under test: ${UNDECLARED}`);
 const REGISTERED_TOOLS = [...BUILTIN_TOOLS, ...TESTED_TOOLS].sort();
 const EXPECTED_TOOLS = REGISTERED_TOOLS.filter(name => !UNDECLARED.includes(name));
-const extensionsDir = resolve(extensionsArgument), searchHubDir = resolve(searchHubArgument);
 const output = resolve(outputArgument, label); mkdirSync(output, { recursive: true });
 const sdk = await import(pathToFileURL(join(process.env.PI_SDK_ROOT, 'dist/index.js')).href);
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -82,7 +90,7 @@ writeFileSync(answerShim, `export default function (pi) {
 }
 `);
 process.env.PI_CODING_AGENT_DIR = agentDir;
-const ARM_EXTENSIONS = [...['ponygirls-subagents', 'ponygirls-decisions', 'ponygirls-cuckoo', 'ponygirls-context-archive', 'ponygirls-tokemon'].map(name => join(extensionsDir, name, 'index.ts')),
+const ARM_EXTENSIONS = [...['ponygirls-subagents', INBOX.extension, 'ponygirls-cuckoo', 'ponygirls-context-archive', 'ponygirls-tokemon'].map(name => join(extensionsDir, name, 'index.ts')),
   join(searchHubDir, 'extensions/search-hub.ts'), bgShim];
 
 const settle = async session => { for (let pass = 0; pass < 3; pass++) { await session.waitForIdle(); await new Promise(done => setTimeout(done, 50)); } };
@@ -259,11 +267,13 @@ async function run(scenario, rep) {
 const only = process.env.ONLY === undefined ? null : process.env.ONLY.split(',');
 const firstRep = process.env.FIRST_REP === undefined ? 0 : Number(process.env.FIRST_REP);
 if (!Number.isSafeInteger(firstRep) || firstRep < 0) throw new Error('FIRST_REP is a non-negative integer');
-const plan = SCENARIOS.filter(scenario => only === null || only.includes(scenario.id)).flatMap(scenario => Array.from({ length: reps }, (_, index) => ({ scenario, rep: firstRep + index })));
+// Amendment 13 registers its own number of sessions per scenario; REPS multiplies it (1 for the batch).
+const sessions = scenario => process.env.SCENARIO_SET === 'inbox' ? reps * inboxRepetitions(scenario.id) : reps;
+const plan = SCENARIOS.filter(scenario => only === null || only.includes(scenario.id)).flatMap(scenario => Array.from({ length: sessions(scenario) }, (_, index) => ({ scenario, rep: firstRep + index })));
 if (plan.length === 0) throw new Error('Nothing selected');
 const results = []; let next = 0;
 try {
   await Promise.all(Array.from({ length: CONCURRENCY }, async () => { while (next < plan.length) { const item = plan[next++]; results.push(await run(item.scenario, item.rep)); } }));
 } finally { rmSync(agentDir, { recursive: true, force: true }); rmSync(workRoot, { recursive: true, force: true }); }
-writeFileSync(join(output, 'summary.json'), JSON.stringify({ label, arm, extensionsDir, searchHubDir, provider: providerLabel, model: MODEL, thinking, reps, dry: DRY, finishedAt: new Date().toISOString(), results }, null, 1));
+writeFileSync(join(output, 'summary.json'), JSON.stringify({ label, arm, extensionsDir, searchHubDir, inboxTool: INBOX.tool, provider: providerLabel, model: MODEL, thinking, reps, dry: DRY, finishedAt: new Date().toISOString(), results }, null, 1));
 process.exitCode = results.every(item => item.status === 'completed') ? 0 : 1;
