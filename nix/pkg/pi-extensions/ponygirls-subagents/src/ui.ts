@@ -15,9 +15,10 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { VStack, Input, Key, matchesKey, sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { HINT, KEY, MARKER_WIDTH, PLAIN_THEME, PanelLayout, type BodyPagerHost, type PanelParts, columnCells, columnHeader, formatCompact, formatCount, frameRule, frameTitle, keyHints, listRow, stateColor, type BorderBadge, type Column, type KeyHint, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
+import { HINT, KEY, MARKER_WIDTH, PLAIN_THEME, PanelLayout, type BodyPagerHost, type PanelParts, columnCells, columnHeader, formatCompact, formatCount, frameRule, frameTitle, keyHints, listRow, stateColor, type BorderBadge, type Column, type Fact, type FactSegment, type KeyHint, type PonySummary, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
 import { thinkingColor } from "../../ponygirls-model-picker-view.ts";
 import { AGENT_GLYPH, OUTCOME_GLYPH, PHASE_GLYPH, PLAIN_STYLE, homeRelative, outcomeTone, sanitizeDisplay, type AgentPhase, type UiStyle } from "./display.ts";
+import type { StoreFailure } from "./store.ts";
 import type { AgentToolsView, AgentView, TranscriptSource } from "./supervisor.ts";
 import { AgentToolsPane } from "./tool-access-view.ts";
 import { parseTranscript, renderConversation, type ReviewBlock, type TranscriptItem } from "./transcript.ts";
@@ -148,7 +149,7 @@ const LIVE_PHASES: readonly AgentPhase[] = ["running", "queued", "asking"];
 /** Order of the title's counts. */
 const PHASES: readonly AgentPhase[] = [...LIVE_PHASES, "settled"];
 /** Identity glyph of the border badge. */
-const BADGE_GLYPH = "👥";
+export const BADGE_GLYPH = "👥";
 const PHASE_TONE: Readonly<Record<AgentPhase, UiFg>> = { running: stateColor("running"), queued: "muted", asking: stateColor("attention"), settled: stateColor("settled") };
 /** The state text an outcome stands in for. */
 const SETTLED = "settled";
@@ -181,6 +182,70 @@ export function agentsBadge(views: AgentView[]): BorderBadge {
     label: [String(views.length), ...live.map(({ phase, count }) => `${PHASE_GLYPH[phase]}${count}`)].join(" "),
     compact: `${views.length}${asking ? PHASE_GLYPH.asking : ""}`,
   };
+}
+
+/** Running agents the /pony overview names. */
+const OVERVIEW_RUNNING_MAX = 3;
+/** Longest agent name, question or failure text in a fact of the /pony overview. */
+const OVERVIEW_TEXT_MAX = 80;
+/** What every agent's path starts with. */
+const ROOT_PATH_PREFIX = "/root/";
+/** The /pony overview's state without agents. */
+const NO_AGENTS = "none this session";
+
+/** `text` in at most OVERVIEW_TEXT_MAX characters, a cut marked with `…`; counted in code points, so a surrogate pair stays whole. */
+function overviewText(text: string): string {
+  const characters = Array.from(text);
+  return characters.length > OVERVIEW_TEXT_MAX ? `${characters.slice(0, OVERVIEW_TEXT_MAX - ELLIPSIS.length).join("")}${ELLIPSIS}` : text;
+}
+
+/** An agent as the /pony overview names it: its path below the root. */
+function overviewName(v: AgentView): string {
+  return overviewText(v.path.startsWith(ROOT_PATH_PREFIX) ? v.path.slice(ROOT_PATH_PREFIX.length) : v.path);
+}
+
+/** A live phase as the /pony overview's row counts it: `2 running`, `1 queued`, `1 asks you`. */
+function overviewCount(phase: AgentPhase, count: number): string {
+  if (phase !== "asking") return `${formatCount(count)} ${phase}`;
+  return `${formatCount(count)} ${count === 1 ? "asks" : "ask"} you`;
+}
+
+/** Who runs, the first open question with who asks it, and how the agents whose state is an outcome ended: an outcome of the error class is a failure. */
+function overviewFacts(views: AgentView[]): Fact[] {
+  const facts: Fact[] = [];
+  const running = views.filter((v) => phaseOf(v) === "running");
+  if (running.length > 0) facts.push({ label: "Running", value: running.slice(0, OVERVIEW_RUNNING_MAX).map((v) => ({ text: overviewName(v) })) });
+  for (const v of views) {
+    if (v.openQuestion === null) continue;
+    facts.push({ label: "Asks you", value: [{ text: overviewName(v) }, { text: overviewText(v.openQuestion.text) }] });
+    break;
+  }
+  const tones = views.filter(showsOutcome).map((v) => outcomeTone(v.taskOutcome!));
+  const failed = tones.filter((tone) => tone === "error").length;
+  const ended: FactSegment[] = [];
+  if (tones.length > failed) ended.push({ text: `${formatCount(tones.length - failed)} done` });
+  if (failed > 0) ended.push({ text: `${formatCount(failed)} failed`, state: "error" });
+  if (ended.length > 0) facts.push({ label: "Settled", value: ended });
+  return facts;
+}
+
+/**
+ * The row and the widget of the /pony overview. The state is the badge's;
+ * its text counts the live agents by phase, or else the settled ones. A
+ * failed store is the state and the first fact: what the agents' facts tell
+ * is then the last known.
+ */
+export function agentsOverview(views: AgentView[], storageFailure: StoreFailure | null): PonySummary {
+  const facts = overviewFacts(views);
+  if (storageFailure !== null) {
+    return { state: { text: "storage failed", state: "error" }, facts: [[{ label: "Error", value: [{ text: overviewText(storageFailure.message), state: "error" }] }, ...facts]] };
+  }
+  if (views.length === 0) {
+    return { state: { text: NO_AGENTS, state: "settled" }, facts: [[{ label: "State", value: [{ text: NO_AGENTS, state: "settled" }, { text: "the model starts them with spawn_agent" }] }]] };
+  }
+  const live = phaseCounts(views, LIVE_PHASES);
+  const text = live.length > 0 ? live.map(({ phase, count }) => overviewCount(phase, count)).join(" · ") : `${formatCount(views.length)} settled`;
+  return { state: { text, state: agentsBadge(views).state }, facts: [facts] };
 }
 
 /** A settled agent's state is its outcome. */
