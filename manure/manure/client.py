@@ -1493,11 +1493,12 @@ def _ascii_json(text: str) -> str:
         f"\\u{unit:04x}" for (unit,) in struct.iter_unpack(">H", found.group().encode("utf-16-be", "surrogatepass"))), text)
 
 
-def dumps_json(value: Any, *, ensure_ascii: bool = True, allow_nan: bool = False, **options: Any) -> str:
+def dumps_json(value: Any, *, ensure_ascii: bool = True, **options: Any) -> str:
     """`json.dumps` of `value`, in which every `JsonText` stands as JSON of its own: the text as it is, so a number
     keeps every digit, except that with `ensure_ascii` (the default, as in `json.dumps`) its characters outside ASCII
     are written as `\\u` escapes, which is the same value. What is not JSON is refused: a `JsonText` that holds none
-    (`TypeError`) and, unless `allow_nan`, a float that is not finite (`ValueError`)."""
+    (`TypeError`) and a float that is not finite (`ValueError`). `options` are those of `json.dumps` for layout
+    (`sort_keys`, `indent`, `separators`); `default` and `allow_nan` are this function's own."""
     # The marker is made after `value` exists, so no string of `value` holds it.
     marker = uuid4().hex
     texts: list[str] = []
@@ -1507,14 +1508,14 @@ def dumps_json(value: Any, *, ensure_ascii: bool = True, allow_nan: bool = False
             raise TypeError("not JSON")
         texts.append(item.text if not ensure_ascii else _ascii_json(item.text))
         return f"{marker}:{len(texts) - 1}"
-    dumped = json.dumps(value, default=text_of, ensure_ascii=ensure_ascii, allow_nan=allow_nan, **options)
+    dumped = json.dumps(value, default=text_of, ensure_ascii=ensure_ascii, allow_nan=False, **options)
     return re.sub(f'"{marker}:([0-9]+)"', lambda found: texts[int(found.group(1))], dumped)
 
 
 def _value_text(value: Any) -> str:
     """A value as the JSON text the server stores for it."""
     try:
-        return dumps_json(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return dumps_json(value, ensure_ascii=False, separators=(",", ":"))
     except (TypeError, ValueError, RecursionError):
         raise ManureError("bad-envelope", "a value is not JSON as Python writes it; pass JsonText for other JSON") from None
 

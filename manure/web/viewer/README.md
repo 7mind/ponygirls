@@ -182,8 +182,8 @@ control with a `name`, or a task-list item) asks once for the values of its arti
 - The rules of the mapping are free of the DOM and tested as such: `fields.js` (keys, kinds, groups, what a control
   shows, which keys are unsaved, what was entered while a save was on its way), `session.js` (saving, refusals),
   `status.js` (the words), `values.js` (the content protocol). `dom-fields.js` reads and writes real controls:
-  what a control shows as the document declares it, what it shows of a value (a field of one line has no line
-  breaks), a choice the document declares on a copy of a radio or checkbox, the document's own `disabled`.
+  what a control shows as the document declares it, and what it shows of a value (a field of one line has no line
+  breaks). It changes nothing of a control until a value is shown in it; the form sets `disabled` itself.
 - A value that is no string is shown in a text field as its stored JSON text, never as JavaScript would write the
   parsed number again.
 - Closed with values: the controls show the values, disabled. Not a form (not editable, no value): the document
