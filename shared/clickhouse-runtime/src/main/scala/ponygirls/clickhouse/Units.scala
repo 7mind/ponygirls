@@ -1570,7 +1570,8 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       * The floor is of the same reading as the slot, and of no other statement: a floor that passes the slot after
       * the slot was read says nothing of that read. So wherever an empty slot leads to the report that nothing of
       * the unit exists, this is the first read of the slot and the only one ([[decisive]]): the restart exit, the
-      * close after the head moved, and after an acknowledged void header. (Each read the slot by a statement of its
+      * close after the head moved, after an acknowledged void header, and a repeat that the server's check of the
+      * head refused. (Each of the first three read the slot by a statement of its
       * own first and then so: a floor that passed the slot between the two made a unit unknown that was absent when
       * the first ran. The second review of the stage floor's branch; the first review's A1.) The read-back of an
       * acknowledged block stays a statement of its own, which nearly always finds the unit's header, and reads so
@@ -1666,13 +1667,25 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
 
     /** Steps 3 to 6: the same block under the same token and session id until the server answers.
       *
-      * What the server answers to a block, and what follows (the README's "The commit protocol" has the table):
-      * a 200 is followed by the read-back, whether the block was published or dropped under its slot's token; a
-      * refusal by [[ControlTable.FollowsHead]] says that the head was no longer the unit's `prev` when the server
-      * judged the block, so that this attempt and every later one is refused; any other answer leaves the attempt
-      * in doubt. After a refusal by the head check nothing of the unit exists where no earlier attempt is in doubt.
-      * Where one is, it may have been published, and then it is what moved the head: the slot is read
-      * ([[ended]]), and the unit's own header there is the unit committed. */
+      * What the server answers to a block, and what follows (the README's "The server's check of the head" has the
+      * same as a table, with a void header's answers):
+      *  - 200, the block published: the read-back finds the unit's header, and the unit is committed.
+      *  - 200, the block dropped under its slot's token, the server having judged it while its `prev` was the head:
+      *    the read-back finds another unit's header (`conflict-with-writer`); or the unit's own, where an earlier
+      *    attempt landed; or nothing, a token used up without a block ([[emptied]], then the next slot).
+      *  - 469 `registered`: the only attempt, `store-unavailable` and a fresh registration next; else
+      *    [[restartExit]].
+      *  - 469 [[ControlTable.FollowsHead]]: the head was not the unit's `prev` when the server judged the block,
+      *    and every later attempt is refused the same way. The only attempt: `conflict-with-writer`, and nothing
+      *    is read. After an attempt in doubt, that attempt may have been published, and is then what moved the
+      *    head: the slot is read ([[ended]]), and the unit's own header there is the unit committed.
+      *  - 469 `not_stale`, `lease`: the only attempt, `unit-too-long`, `lease-ended`; else [[close]].
+      *  - Anything else leaves the attempt in doubt, and the block is sent again: no answer; a 200 or a refusal
+      *    that does not name the statement's query id; and every other error, those that the server answers at
+      *    every attempt among them (the user's `INSERT` revoked, 403 with code 497; a memory limit below the block,
+      *    500 with code 241; a constraint that is none of the engine's, 469 under another name; `control` renamed
+      *    away, 404 with code 60; a profile under which the read of the head check fails): the README's "Open
+      *    points". */
     private def attempts(): Unit = {
       var resolved = false
       while (!resolved) if (fenced()) resolved = true else {
