@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { appendField, appendFilter, completionEdit, completionRange, hasConjunct, toggleConjunct } from "../src/query-edit.ts";
+import { appendField, appendFilter, completionEdit, completionRange, hasConjunct, NO_SUGGESTION, suggestionList, toggleConjunct } from "../src/query-edit.ts";
 
 test("legacy scope edits conjoin the entire OR body and encode exact literals", () => {
   assert.equal(appendFilter("type:todo OR type:fact", "tag", 'a b:"\\🐎'), '(type:todo OR type:fact) tag:"a b:\\\"\\\\🐎"');
@@ -38,6 +38,42 @@ test("completion inserts a separator after operators but never exceeds the query
   assert.deepEqual(completionEdit("(type:f)", { start: 1, end: 7 }, "type:fact"), { query: "(type:fact)", caret: 10 });
   assert.deepEqual(completionEdit("ty fact", { start: 0, end: 2, fragment: "ty" }, "type:"), { query: "type: fact", caret: 5 });
   assert.equal(completionEdit("a".repeat(4091) + " ty", { start: 4092, end: 4094, fragment: "ty" }, "type:"), null);
+});
+
+test("a suggestion is preselected only when it continues what is typed of the token", () => {
+  /** The list for `query` with the caret at `caret` (its end when omitted). */
+  const list = (query: string, suggestions: string[], caret = query.length) => suggestionList(query, completionRange(query, caret, caret)!, suggestions, 20);
+  const keys = ['id:"corporate:no-test-pins"', 'id:"ui:test"'];
+  assert.deepEqual(list("test", keys), { values: keys, preselected: NO_SUGGESTION }, "plain text: the keys that contain it are offered, none continues it");
+  assert.deepEqual(list("test ", ["project:", "id:", "type:"]), { values: ["project:", "id:", "type:"], preselected: NO_SUGGESTION }, "nothing of the next token is typed");
+  assert.deepEqual(list("", ["project:", "id:"]), { values: ["project:", "id:"], preselected: NO_SUGGESTION });
+  assert.deepEqual(list("ty", ["type:"]), { values: ["type:"], preselected: 0 });
+  assert.deepEqual(list("TY", ["type:"]), { values: ["type:"], preselected: 0 }, "field names ignore case");
+  assert.deepEqual(list("type", ["type:"]), { values: ["type:"], preselected: 0 }, "the colon continues a whole field name");
+  assert.deepEqual(list("pro", ["project:", 'id:"project-x:item"']), { values: ["project:", 'id:"project-x:item"'], preselected: 0 });
+  assert.deepEqual(list("x an", ["AND"]), { values: ["AND"], preselected: 0 });
+  // The server offers every value of type, status and importance, whatever is typed of the value.
+  assert.deepEqual(list("type:t", ["type:fact", "type:todo"]), { values: ["type:fact", "type:todo"], preselected: 1 }, "the first that continues the token, not the first");
+  assert.deepEqual(list("type:x", ["type:fact", "type:todo"]), { values: ["type:fact", "type:todo"], preselected: NO_SUGGESTION }, "no value continues the token");
+  assert.deepEqual(list("tag:a", ['tag:"a b"', "tag:c"]), { values: ['tag:"a b"', "tag:c"], preselected: 0 }, "a quoted value continues its unquoted beginning");
+  assert.deepEqual(list("type:f", ["type:Fact"]), { values: ["type:Fact"], preselected: 0 }, "texts are compared without case");
+  // A field prefix offers its values, not itself; the first value is preselected.
+  assert.deepEqual(list("type:", ["type:", "type:fact", "type:todo"]), { values: ["type:fact", "type:todo"], preselected: 0 });
+  assert.deepEqual(list("TYPE:", ["type:", "TYPE:fact"]), { values: ["type:", "TYPE:fact"], preselected: 1 }, "the same prefix in another case is not a continuation");
+  // A token that already is a suggested term is applied as typed, also when a longer term is offered beside it.
+  assert.deepEqual(list("type:fact", ["type:fact", "type:factoid"]), { values: ["type:fact", "type:factoid"], preselected: NO_SUGGESTION });
+  assert.deepEqual(list("type:fact status:actual", ["type:fact", "type:factoid"], 9), { values: ["type:factoid"], preselected: NO_SUGGESTION }, "also when inserting it would change nothing");
+  assert.deepEqual(list("x and", ["AND"]), { values: ["AND"], preselected: NO_SUGGESTION }, "keywords ignore case");
+  assert.deepEqual(list("type:fact", ["type:Fact"]), { values: ["type:Fact"], preselected: NO_SUGGESTION }, "a suggestion that differs only in case adds nothing");
+  assert.deepEqual(list('tag:a/b', ['tag:"a/b"', 'tag:"a/b/c"']), { values: ['tag:"a/b"', 'tag:"a/b/c"'], preselected: NO_SUGGESTION }, "a quoted suggestion is the token it quotes");
+  // The caret inside a token: an insertion replaces the whole token, so none is made unasked.
+  assert.deepEqual(list("typEXTRA", ["type:"], 2), { values: ["type:"], preselected: NO_SUGGESTION });
+  assert.deepEqual(list("type:todo", ["type:"], 2), { values: ["type:"], preselected: NO_SUGGESTION }, "Enter does not take the value from a term");
+  assert.deepEqual(list("tag:foo", ["tag:", "tag:alpha"], 4), { values: ["tag:", "tag:alpha"], preselected: NO_SUGGESTION });
+  assert.deepEqual(list("type:fact", ["type:fact", "type:factoid"], 7), { values: ["type:fact", "type:factoid"], preselected: NO_SUGGESTION });
+  // Suggestions that cannot be inserted are not listed, and the list is bounded.
+  assert.deepEqual(suggestionList("a".repeat(4091) + " ty", { start: 4092, end: 4094, fragment: "ty" }, ["type:", "tag:"], 20), { values: ["tag:"], preselected: NO_SUGGESTION }, "past the query limit");
+  assert.deepEqual(suggestionList("t", { start: 0, end: 1, fragment: "t" }, ["type:", "tag:", "tags:"], 2), { values: ["type:", "tag:"], preselected: 0 });
 });
 
 test("filter shortcuts toggle a top-level conjunct and append field prefixes to the draft", () => {
