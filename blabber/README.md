@@ -754,6 +754,11 @@ It is verified through the ports' contract suites and a suite that starts `Main`
 chat's size ("Search at a chat's size" below); the pull that writes its acknowledgement with others' and the reads in
 few statements are to come. The design is `docs/drafts/20261202-0055-blabber-clickhouse-design.md`.
 
+A store that was laid out before the engine's `control` had the server's check of the head is refused at the
+start (`store-layout`), and no upgrade is built: an operator of a test store has an administrator of the server
+drop the store's tables and starts the server again, whose start lays the store out; nothing of the old store is
+carried over (`shared/clickhouse-runtime/README.md`, "The tables it starts on").
+
 ### Selecting it
 
 ```json
