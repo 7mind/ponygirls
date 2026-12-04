@@ -78,28 +78,44 @@ function digest(message: AgentMessage): string {
   return payloadDigest(json(message));
 }
 type LatestEdit = ContextEditableContent | null | undefined;
+/** A branch read from its root up to some entry. */
+interface BranchFold {
+  entries: SessionEntry[];
+  /** Message entries by id; null under an id met twice. */
+  sources: Map<string, SessionMessageEntry | null>;
+  /** The latest edit of each target; null for an omission. */
+  edits: Map<string, ContextEditableContent | null>;
+  /** Verified manifests by the id of their original, in branch order. */
+  records: Map<string, ArchiveRecord>;
+}
 /** Where what is derived from a branch comes from, and what is told when an original handed out no longer has its digest. */
 export interface Verifier {
+  fold(branch: SessionEntry[]): BranchFold;
   digest(message: AgentMessage): string;
   /** The archive of a manifest, its original, and the latest edit of that original on the branch (undefined: none). */
   archive(record: ArchiveRecord, source: SessionMessageEntry, edit: LatestEdit): Archive;
   forget(): void;
 }
-/** Nothing remembered: every original is serialised and hashed, every stub built and compared, whenever asked for. */
-const SCAN: Verifier = { digest, archive: deriveArchive, forget() {} };
+/** Nothing remembered: every entry is read, every original serialised and hashed, every stub built and compared, whenever asked for. */
+const SCAN: Verifier = { fold: (branch) => foldEntries(emptyFold(), branch, digest), digest, archive: deriveArchive, forget() {} };
 /**
  * What one extension instance has verified of the session entries it was shown.
  *
  * An original is serialised and hashed once per message object. Pi keeps a session's message objects for the life
  * of the process and documents entries as never modified; a reload, a resume or another session brings new objects,
  * which are hashed again. The archive derived from a manifest is kept under the manifest object for as long as it
- * meets the same original entry and the same latest edit. Nothing is remembered under an id, a position or a
- * length. What a ledger does not notice is an entry changed in place after it was read: whatever hands an original
- * out (read, find, restore) therefore hashes it at that moment, and a difference found there makes the ledger
- * forget everything.
+ * meets the same original entry and the same latest edit. The entries of the branch last read are kept, and a
+ * branch that begins with those very objects is read from where they end. Nothing is remembered under an id, a
+ * position or a length. What a ledger does not notice is an entry changed in place after it was read: whatever
+ * hands an original out (read, find, restore) therefore hashes it at that moment, and a difference found there
+ * makes the ledger forget everything.
  */
 export class ArchiveLedger implements Verifier {
   private known = nothingKnown();
+  fold(branch: SessionEntry[]): BranchFold {
+    if (!this.known.fold.entries.every((entry, index) => branch[index] === entry)) this.known.fold = emptyFold();
+    return foldEntries(this.known.fold, branch, (message) => this.digest(message));
+  }
   digest(message: AgentMessage): string {
     // A malformed journal can hold a message that is no object: it cannot be a key, and is hashed each time.
     if (typeof message !== "object" || message === null) return digest(message);
@@ -122,7 +138,10 @@ export class ArchiveLedger implements Verifier {
   }
 }
 function nothingKnown() {
-  return { digests: new WeakMap<AgentMessage, string>(), archives: new WeakMap<ArchiveRecord, { archive: Archive; edit: LatestEdit }>() };
+  return { fold: emptyFold(), digests: new WeakMap<AgentMessage, string>(), archives: new WeakMap<ArchiveRecord, { archive: Archive; edit: LatestEdit }>() };
+}
+function emptyFold(): BranchFold {
+  return { entries: [], sources: new Map(), edits: new Map(), records: new Map() };
 }
 function verifiedPayload({ record, source }: Archive, verifier: Verifier): string {
   const payload = json(source.message);
@@ -185,23 +204,30 @@ function hasArchiveStub(content: ContextEditableContent, entryId: string): boole
   });
 }
 
-function archivesOnBranch(branch: SessionEntry[], verifier: Verifier): Archive[] {
+// Reads into `fold` the entries of `branch` after those it holds. A manifest that is refused changes nothing:
+// the fold then ends at the entry before it.
+function foldEntries(fold: BranchFold, branch: SessionEntry[], digestOf: (message: AgentMessage) => string): BranchFold {
   // An ambiguous ID cannot identify a hash-verified original (including a duplicate
   // appended after its manifest). Leave unrelated, unmanifested entries alone.
-  const sources = new Map<string, SessionMessageEntry | null>();
-  const edits = new Map<string, ContextEditableContent | null>();
-  const records = new Map<string, ArchiveRecord>();
-  for (const entry of branch) {
+  const { sources, edits, records } = fold;
+  for (const entry of branch.slice(fold.entries.length)) {
     if (entry.type === "message") sources.set(entry.id, sources.has(entry.id) ? null : entry);
     if (entry.type === "context_edit") edits.set(entry.targetId, entry.replacement === null ? null : entry.replacement.content);
-    if (entry.type !== "custom" || entry.customType !== ARCHIVE_TYPE) continue;
-    const record = parseRecord(entry.data);
-    const source = sources.get(record.entryId);
-    if (!source || verifier.digest(source.message) !== record.sha256 || records.has(record.entryId)) {
-      throw new Error(`Context archive original missing, changed, or duplicated: ${record.entryId}`);
+    if (entry.type === "custom" && entry.customType === ARCHIVE_TYPE) {
+      const record = parseRecord(entry.data);
+      const source = sources.get(record.entryId);
+      if (!source || digestOf(source.message) !== record.sha256 || records.has(record.entryId)) {
+        throw new Error(`Context archive original missing, changed, or duplicated: ${record.entryId}`);
+      }
+      records.set(record.entryId, record);
     }
-    records.set(record.entryId, record);
+    fold.entries.push(entry);
   }
+  return fold;
+}
+
+function archivesOnBranch(branch: SessionEntry[], verifier: Verifier): Archive[] {
+  const { sources, edits, records } = verifier.fold(branch);
   for (const [entryId, content] of edits) {
     if (!records.has(entryId) && content !== null && hasArchiveStub(content, entryId)) throw new Error(`Context archive manifest missing: ${entryId}`);
   }

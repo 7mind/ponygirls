@@ -186,15 +186,17 @@ before sending unverifiable stubs; it is not replaced by an invented summary or 
 fresh file read. Enablement and threshold commands change **settings only**, not
 corrupt archive evidence.
 
-A running extension instance serialises and hashes an original once per message
-object, when it first sees the manifest on a branch, not again at every request
-and boundary. Whatever hands an original's content out (`read`, `find`, and
-restoration while OFF) hashes it at that moment, every time. A changed session
-file, a reload, a resume or a fork brings new objects and is verified in full.
-One case is no longer refused in advance: Pi documents session entries as never
-modified, but if other code in the same process changes an already hashed
-message in place, its stub keeps being sent until the original is next used,
-and that use fails visibly; from then on every request is refused as before.
+A running extension instance reads each entry of a branch once and serialises
+and hashes an original once per message object, when it first meets the manifest,
+not again at every request and boundary. Whatever hands an original's content
+out (`read`, `find`, and restoration while OFF) hashes it at that moment, every
+time. A changed session file, a reload, a resume, a fork or another branch
+brings other objects, which are read and verified in full. One case is no
+longer refused in advance: Pi documents session entries as never modified, but
+if other code in the same process changes in place an entry already read, the
+stub of an original changed that way keeps being sent until the original is
+next used; that use fails visibly, and from then on every request is refused
+as before.
 For session corruption, retain the file, investigate, or navigate to an intact
 branch; do not hand-delete manifests/edits as an automatic recovery policy.
 
@@ -203,6 +205,10 @@ branch; do not hand-delete manifests/edits as an automatic recovery policy.
 `node --test tests/*.test.mjs` and `tsc -p tsconfig.json`, with peers linked to the
 pinned Pi package; Nix: `nix build .#checks.x86_64-linux.ponygirls-context-archive`.
 
+The cost of an event is tested by counting its work (hashes, serialisations,
+copies, entries and branches read), not by timing it, and what an extension
+instance remembers is compared with a scan that remembers nothing, entry by
+entry and over damaged variants of a branch.
 Behavioral blackbox tests cover policy, branch/protocol/hash/paging invariants;
 preference/controller tests run against both a manual in-memory port and the real
 filesystem. Real SDK tests exercise the loader, native boundaries/JSONL, provider
