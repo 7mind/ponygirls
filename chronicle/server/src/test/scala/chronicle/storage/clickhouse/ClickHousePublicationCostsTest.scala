@@ -182,7 +182,7 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
     println(f"chronicle-clickhouse rate: publications beside 4 workers that renew: ${median(beside)._1} ms each, ${runs * 1000.0 / elapsed}%.1f publications and ${renewed.get * 1000.0 / elapsed}%.1f renewals a second (load $from to $load)")
   }}
 
-  test("a large generation: a root of 1 000 passages and 10 000 pieces of 1 024 dimensions is published in parts of at most 500 rows or 8 MiB, each a unit of four statements after its staged INSERTs; no block of it holds more than the switch's 12 row versions; its last pages are read as its first") { ClickHouseFixture { fixture =>
+  test("a large generation: a root of 1 000 passages and 10 000 pieces of 1 024 dimensions is published in parts of at most 500 rows or 8 MiB, each a unit of five statements after its staged INSERTs and the engine's read of the clock before them, four where it staged nothing; no block of it holds more than the switch's 12 row versions; its last pages are read as its first") { ClickHouseFixture { fixture =>
     val wide = config.copy(embedding = config.embedding.copy(dimensions = 1024))
     val (engine, wire) = fixture.recorded()
     val seam = new RecordedUnits(wire)
@@ -200,7 +200,10 @@ final class ClickHousePublicationCostsTest extends munit.FunSuite with ClickHous
       s"pieces ${median(made.filter(_._1 == Units.PublishPieces).map(_._3))._1} ms (${made.count(_._1 == Units.PublishPieces)}), switch ${made.filter(_._1 == Units.PublishSwitch).map(_._3).mkString} ms; " +
       s"the staged INSERTs took the rest: ${milliseconds - made.map(_._3).sum} ms")
     val pieces = sentNow.count(_ == "staged ch_pieces")
-    assertEquals((sentNow.count(_ == "staged ch_vectors_1024"), made.forall(_._2 == unit), blocks.max, blocks.last), (pieces, true, 12L, 12L))
+    // A part that staged rows is the engine's one read of the clock, its INSERTs and a unit that records its stages; a
+    // unit before which nothing was staged (the start, the passages' last step, the switch) is the four statements.
+    val stagings = sentNow.count(_ == clock)
+    assertEquals((sentNow.count(_ == "staged ch_vectors_1024"), made.count(_._2 == recording), made.count(_._2 == unit), blocks.max, blocks.last), (pieces, stagings, made.size - stagings, 12L, 12L))
     // A part of pieces is cut at 8 MiB by the port's measure of a piece, which counts 24 bytes for each of its vector's numbers.
     assert(pieces >= 20 && made.count(_._1 == Units.PublishPieces) >= pieces && made.count(_._1 == Units.PublishPieces) <= pieces + 1, s"$pieces parts of pieces")
     val (page, reading) = timed(storage.pageChunks("c", claim.sessionId, 9900, 100, None))
