@@ -1,6 +1,9 @@
 # Behavioral-Active / Blackbox-GoodCommunication: real systemd public lifecycle.
 # Specified matrix. Synthetic app CLIs are explicit; PG, module units/configs,
 # role authentication and switch-to-configuration are real inside one owned VM.
+# Manual stop/start is deliberately distinguished from restart: stop leaves apps
+# down; starting the provider alone must not resurrect them; explicitly starting
+# selected consumers restores their own chains.
 import json,shlex,time
 
 APPS=['chronicle.service','haystack.service','manure.service']
