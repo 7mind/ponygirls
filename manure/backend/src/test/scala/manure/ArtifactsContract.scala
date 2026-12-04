@@ -12,8 +12,8 @@ import munit.FunSuite
   * dummy; BOTH legs use actual no-follow filesystem payloads. BG + controlled
   * Good-Communication. Exact PostgreSQL locks are separately tested, not faked.
   */
-abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
-  private def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(postgres).use(body).unsafeRunSync()
+abstract class ArtifactsContract(leg: StoreLeg) extends FunSuite:
+  private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
   private val bytes = Exact.utf8("durable 馬 payload")
   private def request(visibility: Visibility = Visibility.Internal,data: Array[Byte] = bytes): InitUpload =
     InitUpload("name\u0000É",ArtifactKind.File,visibility,Vector(ManifestEntry("資料/file.txt",false,data.length,SecretCodec.sha256(data))),None,Vector.empty,None,None)
@@ -556,10 +556,10 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
     // holds the gate, so the mark a pass meets is of one that is not.
     val deletes = Map("expired" -> true,"idle" -> true,"publishing" -> false,"expired publishing" -> true,"ready" -> false,"fresh" -> false)
     // The leg's store answers every id: a unit for every artifact of the page, as before the port had the call.
-    val (deleted,units,removed) = BackendFixture.resource(postgres).use(swept).unsafeRunSync()
+    val (deleted,units,removed) = leg.resource.use(swept).unsafeRunSync()
     assertEquals((deleted,removed),(deletes,3))
     assertEquals(units,deletes.map((label,_) => label -> 1))
-    if !postgres then
+    if leg.memory then
       val (dueDeleted,dueUnits,dueRemoved) = BackendFixture.memory(MemoryChoices(dueOnly=true,part=None)).use(swept).unsafeRunSync()
       assertEquals((dueDeleted,dueRemoved),(deletes,3))
       assertEquals(dueUnits,Map("expired" -> 1,"idle" -> 1,"publishing" -> 0,"expired publishing" -> 1,"ready" -> 0,"fresh" -> 1))
@@ -598,9 +598,9 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
     val kept = (Option((bytes.length.toLong,0.0)),true,0,1,true)
     val deleted = (Option((bytes.length.toLong,1.0)),false,1,1,false)
     // The leg's store answers every id, as PostgreSQL does: the unit's clock decides, as before the port had `due`.
-    assertEquals(BackendFixture.resource(postgres).use(idleAgain(past=false)).unsafeRunSync(),kept)
-    assertEquals(BackendFixture.resource(postgres).use(idleAgain(past=true)).unsafeRunSync(),deleted)
-    if !postgres then
+    assertEquals(leg.resource.use(idleAgain(past=false)).unsafeRunSync(),kept)
+    assertEquals(leg.resource.use(idleAgain(past=true)).unsafeRunSync(),deleted)
+    if leg.memory then
       // An upload is among the ids that may be due whatever its age: its unit is opened there too, and decides.
       val dueOnly = MemoryChoices(dueOnly=true,part=None)
       assertEquals(BackendFixture.memory(dueOnly).use(idleAgain(past=false)).unsafeRunSync(),kept)
@@ -653,12 +653,12 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
     * removes two a call. */
   private def wholeAndParts[A](scenario: Parted => IO[A])(whole: A => Unit,parts: A => Unit): Unit = wholeAndPartsOf(twoACall)(scenario)(whole,parts)
   private def wholeAndPartsOf[A](choices: MemoryChoices)(scenario: Parted => IO[A])(whole: A => Unit,parts: A => Unit): Unit =
-    whole(BackendFixture.resource(postgres).use(parted(_)(scenario)).unsafeRunSync())
-    if !postgres then parts(BackendFixture.memory(choices).use(parted(_)(scenario)).unsafeRunSync())
+    whole(leg.resource.use(parted(_)(scenario)).unsafeRunSync())
+    if leg.memory then parts(BackendFixture.memory(choices).use(parted(_)(scenario)).unsafeRunSync())
   /** A case of the in-memory legs alone, on a store that removes two a call: PostgreSQL removes everything in one
     * unit and has no later part to fail. */
   private def inParts(name: String)(body: Parted => IO[Unit]): Unit =
-    if !postgres then test(name) { BackendFixture.memory(twoACall).use(parted(_)(body)).unsafeRunSync() }
+    if leg.memory then test(name) { BackendFixture.memory(twoACall).use(parted(_)(body)).unsafeRunSync() }
   /** Each later unit of an operation of three units, failed both ways: its place, how it failed, and how many of
     * the operation's six grants are stored after it. */
   private val laterUnits = Vector((1,FaultPoint.Refused,4),(1,FaultPoint.AfterCommit,2),(2,FaultPoint.Refused,2),(2,FaultPoint.AfterCommit,0))
@@ -880,7 +880,7 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
       }
     yield () }
   }
-  if !postgres then test("a later part of a rotation that fails: a failure of the store is discarded with one line that says the operation and the failure's code, and the rotation's answer is its new password; anything else is raised, the rotation standing") {
+  if leg.memory then test("a later part of a rotation that fails: a failure of the store is discarded with one line that says the operation and the failure's code, and the rotation's answer is its new password; anything else is raised, the rotation standing") {
     BackendFixture.memory(twoACall).use { f => Gate.single.flatMap { gate =>
       val faults = new StoreFaults
       val lines = new java.util.concurrent.ConcurrentLinkedQueue[String]
@@ -954,8 +954,8 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
   }
   test("an expiry that passes during a pass, after its page was read: a store that answers every id deletes the artifact in that pass, a store that answers only what may be due leaves it to the next pass, which deletes it; it is refused to every reader from its expiry on either way") {
     // The leg's store answers every id, and the artifact's unit judges by the clock as it is then: as at the base.
-    assertEquals(BackendFixture.resource(postgres).use(crossed).unsafeRunSync(),((false,false),2,("not-found","not-found"),0,false))
-    if !postgres then
+    assertEquals(leg.resource.use(crossed).unsafeRunSync(),((false,false),2,("not-found","not-found"),0,false))
+    if leg.memory then
       assertEquals(BackendFixture.memory(MemoryChoices(dueOnly=true,part=None)).use(crossed).unsafeRunSync(),((false,true),1,("expired","not-found"),1,false))
   }
   test("a finish that finds the artifact publishing and whose recovery the store fails answers state-conflict, whatever the class, as it answers every recovery, and leaves the artifact publishing; a later finish completes it") { run { f => failing(f).flatMap { (faults,service) =>
@@ -988,5 +988,5 @@ abstract class ArtifactsContract(postgres: Boolean) extends FunSuite:
     assertEquals((refused(limits.copy(maxRequestBodyBytes=16777216)),refused(limits.copy(maxRequestBodyBytes=16777217))),(None,Some("config")))
   }
 
-final class ArtifactsMemorySuite extends ArtifactsContract(false)
-final class ArtifactsPostgresSuite extends ArtifactsContract(true)
+final class ArtifactsMemorySuite extends ArtifactsContract(MemoryLeg)
+final class ArtifactsPostgresSuite extends ArtifactsContract(PostgresLeg)
