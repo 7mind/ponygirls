@@ -132,10 +132,10 @@ describe("search tool service", () => {
       refreshConfig(cwd, true);
       return { kind: "rejected", reason: `Unknown timeouts key: ${key}` };
     };
-    expect(() => service.resolution()).toThrow("Search engines are unavailable before discovery");
+    expect(service.resolution()).toEqual({ kind: "pending" });
     // A cancelled discovery says nothing about the configuration: it leaves what the service held.
     await expect(service.refresh(ctx, cancelled)).rejects.toBe(cancelled.reason);
-    expect(() => service.resolution()).toThrow("Search engines are unavailable before discovery");
+    expect(service.resolution()).toEqual({ kind: "pending" });
     const first = misspell("overalMs");
     await expect(service.refresh(ctx, new AbortController().signal)).rejects.toThrow(first.reason);
     expect(service.resolution()).toEqual(first);
@@ -328,8 +328,9 @@ describe("search tool service", () => {
     }]);
     for (const action of entries[0].actions) expect(commands, `${action.command} is a registered command`).toContain(action.command.split(" ")[0]);
 
-    // Until the session's first refresh has finished there is nothing to report.
-    expect(() => entries[0].summary(ctx)).toThrow("Search engines are unavailable before discovery");
+    // Until the session's first refresh has finished the row says so; that is a state, not a failure.
+    expect(entries[0].summary(ctx)).toEqual({ state: { text: "engines not resolved yet", state: "settled" },
+      facts: [[{ label: "Engines", value: [{ text: "engines not resolved yet" }, { text: "a search or /websearch resolves them" }] }]] });
     await handlers.get("session_start")!({}, ctx);
     const configured = { state: { text: "6 engines · 5 fetchers", state: "settled" }, facts: [[
       { label: "Engines", value: [{ text: "a" }, { text: "b" }, { text: "c" }, { text: "3 more" }] },

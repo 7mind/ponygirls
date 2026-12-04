@@ -55,7 +55,7 @@ export class SearchService {
   }
   resolution(): SearchResolution {
     if (this.rejection !== null) return { kind: "rejected", reason: this.rejection };
-    if (this.policySnapshot === null) throw new Error("Search engines are unavailable before discovery");
+    if (this.policySnapshot === null) return { kind: "pending" };
     return { kind: "resolved", engines: this.descriptors };
   }
   async refresh(ctx: ExtensionContext, signal: AbortSignal | undefined, overallDeadline?: number): Promise<void> {
