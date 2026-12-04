@@ -87,28 +87,31 @@ final class ClickHouseSearchTest extends munit.FunSuite {
   }}
 
   test("the tag counts of a lineage are of the pieces its published generation holds, each once: after an uninterrupted root, after a part of the pieces that was repeated, after discarded embedding parts made the staged pieces be written again, and after a version of the lineage; no staged change of a count is left") { store { s =>
-    def tags(index: Int): List[String] = List("all", s"fifth-${index % 5}") ++ (if (index >= 495 && index < 505) List("boundary") else Nil)
-    val refusal = StoreFault(StoreOperation.StagePieces(510), StorageFailureClass.DeadlineExceeded, FaultEffect.Refused, 1)
-    // An uninterrupted root of 520 pieces, in two parts of pieces.
-    val (whole, wholeRows) = staged(s, "a", 520, tags)
-    assert(s.archive.publishProblems(whole, wholeRows))
+    // 60 steps of nine pieces each, 540 pieces: a part of the pieces is cut at 500 rows, inside the step of the
+    // pieces 495 to 503, so a repeat that starts at that step stages the pieces 495 to 499 again, in one part with
+    // pieces it adds. Each piece carries `synthetic` and one of seven tags by its step.
+    def rows(claim: Claim): ProblemRows = new SyntheticRows(claim, 60, 9, s.config.embedding.dimensions)
+    def claimed(): Claim = { s.archive.ingest("a", Fixtures.snapshot()); claim(s, "a") }
+    val refusal = StoreFault(StoreOperation.StagePieces(520), StorageFailureClass.DeadlineExceeded, FaultEffect.Refused, 1)
+    // An uninterrupted root, in two parts of pieces.
+    val whole = claimed()
+    assert(s.archive.publishProblems(whole, rows(whole)))
     val expected = consistent(s, "a", whole.sessionId, "an uninterrupted root")
-    assertEquals((expected.counts("all"), expected.counts("fifth-0"), expected.counts("boundary"), expected.pieces), (520L, 104L, 10L, 520L))
+    assertEquals((expected.counts("synthetic"), expected.counts.size, expected.pieces), (540L, 8, 540L))
     // The second part of the pieces is refused once: the repeat stages the last step of the first part again.
-    val (repeated, repeatedRows) = staged(s, "a", 520, tags)
+    val repeated = claimed()
     s.failing(refusal)
-    assertEquals(intercept[StorageFailure](s.archive.publishProblems(repeated, repeatedRows)).failureClass, StorageFailureClass.DeadlineExceeded)
+    assertEquals(intercept[StorageFailure](s.archive.publishProblems(repeated, rows(repeated))).failureClass, StorageFailureClass.DeadlineExceeded)
     assert(stagedCounts(s) > 0, "the first part of the pieces recorded its changes of the counts")
-    assert(s.archive.publishProblems(repeated, repeatedRows))
+    assert(s.archive.publishProblems(repeated, rows(repeated)))
     assertEquals(consistent(s, "a", repeated.sessionId, "a repeated part").counts, expected.counts)
     // Discarded embedding parts after the first part: the staged pieces are written again from the first step.
-    val (discarded, discardedRows) = staged(s, "a", 520, tags)
+    val discarded = claimed()
     s.failing(refusal)
-    intercept[StorageFailure](s.archive.publishProblems(discarded, discardedRows))
-    val before = stagedCounts(s)
-    assert(before > 0)
+    intercept[StorageFailure](s.archive.publishProblems(discarded, rows(discarded)))
+    assert(stagedCounts(s) > 0)
     s.archive.discardCheckpoints(discarded, IndexingStage.Embedding, 0)
-    assert(s.archive.publishProblems(discarded, discardedRows))
+    assert(s.archive.publishProblems(discarded, rows(discarded)))
     assertEquals(consistent(s, "a", discarded.sessionId, "discarded embedding parts").counts, expected.counts)
   }}
 
