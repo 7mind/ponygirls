@@ -13,8 +13,11 @@ export type RetainedAnswers = Map<string, { revision: number; text: string }>;
 export interface DecisionsPaneCallbacks {
   tui: TUI;
   retainedAnswers: RetainedAnswers;
-  /** All questions in inbox order, including answered and dismissed ones. */
-  load(): Decision[];
+  /**
+   * All questions in inbox order, including answered and dismissed ones. Called on every frame and key press:
+   * return the same array while nothing changed, and the pane does no work for the rows it does not show.
+   */
+  load(): readonly Decision[];
   /** Must throw on a stale revision or failed save; the pane retains the draft. */
   resolve(decision: Decision, status: "answered" | "dismissed" | "pending", answer: string | null): void;
   close(): void;
@@ -56,6 +59,8 @@ const STATUS_WIDTH = 11;
 const COLUMN_GAP = "   ";
 const SECTION_INDENT = "  ";
 const MAX_LIST_ROWS = 8;
+/** Lines of the pane's height that every listed row is given; taller rows reduce the number of rows shown. */
+const MIN_ROW_BUDGET = 3;
 const MAX_WARNING_LINES = 2;
 const MAX_HINT_LINES = 4;
 
@@ -91,7 +96,9 @@ interface Section {
 export class DecisionsPane extends PanelLayout implements Component, Focusable {
   get capturesViewportInput(): boolean { return this.draft?.mode !== "confirm"; }
 
-  private items: Decision[] = [];
+  private items: readonly Decision[] = [];
+  /** What the tab lists, derived once per loaded array and tab; frames only read it. */
+  private listing: { items: readonly Decision[]; all: boolean; list: readonly Decision[]; pending: number; idWidth: number } | null = null;
   private selectedId: string | null;
   private all = false;
   private detail = false;
@@ -150,20 +157,37 @@ export class DecisionsPane extends PanelLayout implements Component, Focusable {
 
   /** Also called on every render and key event; does not replace an active draft. */
   refresh(): void {
-    const before = this.visible();
-    const index = Math.max(0, before.findIndex((d) => d.id === this.selectedId));
     try {
-      this.items = this.callbacks.load();
+      const items = this.callbacks.load();
       this.loadError = "";
-      const after = this.visible();
-      if (!after.some((d) => d.id === this.selectedId)) {
-        this.selectedId = after[Math.min(index, after.length - 1)]?.id ?? null;
-        if (!this.draft) this.scroll = 0;
-      }
+      // The same array means that nothing changed: no row is looked at again.
+      if (items === this.items) return;
+      const index = Math.max(0, this.visible().findIndex((d) => d.id === this.selectedId));
+      this.items = items;
+      this.keepSelection(index);
     } catch (error) { this.loadError = `Cannot load decisions: ${String(error)}`; }
   }
 
-  private visible(): Decision[] { return this.all ? this.items : this.items.filter((d) => d.status === "pending"); }
+  /** Selects the row at `index` when the selected question is no longer listed. */
+  private keepSelection(index: number): void {
+    const list = this.visible();
+    if (list.some((d) => d.id === this.selectedId)) return;
+    this.selectedId = list[Math.min(index, list.length - 1)]?.id ?? null;
+    if (!this.draft) this.scroll = 0;
+  }
+
+  private listed(): { list: readonly Decision[]; pending: number; idWidth: number } {
+    if (this.listing === null || this.listing.items !== this.items || this.listing.all !== this.all) {
+      const pending = this.items.filter((d) => d.status === "pending");
+      const list = this.all ? this.items : pending;
+      let idWidth = 0;
+      for (const item of list) idWidth = Math.max(idWidth, visibleWidth(oneLine(item.id)));
+      this.listing = { items: this.items, all: this.all, list, pending: pending.length, idWidth };
+    }
+    return this.listing;
+  }
+
+  private visible(): readonly Decision[] { return this.listed().list; }
   private current(): Decision | undefined { return this.items.find((d) => d.id === this.selectedId); }
   private latest(): Decision | undefined { return this.items.find((d) => d.id === this.draft?.base.id); }
   private changed(): boolean { return !!this.draft && this.latest()?.revision !== this.draft.base.revision; }
@@ -334,7 +358,7 @@ export class DecisionsPane extends PanelLayout implements Component, Focusable {
       if (this.detail) { this.detail = false; this.scroll = 0; }
       else { this.callbacks.close(); return; }
     } else if (matchesKey(data, Key.tab)) {
-      this.all = !this.all; this.refresh(); this.scroll = 0;
+      this.all = !this.all; this.refresh(); this.keepSelection(0); this.scroll = 0;
     } else if (data === "r") this.notice = "Refreshed.";
     else if (matchesKey(data, Key.enter)) { this.detail = true; this.scroll = 0; }
     else if (data === "a" || data === "e") this.start("editor", "answered", 0);
@@ -438,7 +462,7 @@ export class DecisionsPane extends PanelLayout implements Component, Focusable {
       ...hints.flatMap((group) => keyHints(this.theme, w, group).lines).slice(0, MAX_HINT_LINES),
     ].slice(0, Math.max(0, height - (draft?.mode === "editor" ? 3 : 1) - 1));
     const bottom = foot.length ? [frameRule(this.theme, w), ...foot] : [];
-    const pending = this.items.filter((item) => item.status === "pending").length;
+    const { pending } = this.listed();
     const out = [frameTitle(this.theme, w, {
       title: "Decisions",
       tabs: { labels: [`pending ${pending}`, "all"], active: this.all ? 1 : 0 },
@@ -446,18 +470,22 @@ export class DecisionsPane extends PanelLayout implements Component, Focusable {
     }, "none").line];
     let rows = Math.max(0, height - bottom.length - 1);
     if (rows && !draft && !this.detail) {
-      const list = this.visible();
+      const { list, idWidth } = this.listed();
       const rowWidth = Math.max(0, w - MARKER_WIDTH);
-      const idWidth = Math.max(0, ...list.map((item) => visibleWidth(oneLine(item.id))));
-      const rowHeight = Math.max(1, ...list.map((item) => this.row(item, false, idWidth, rowWidth).length));
-      const count = Math.min(Math.max(1, Math.floor(rows / Math.max(3, rowHeight))), MAX_LIST_ROWS, Math.max(1, list.length));
       const index = Math.max(0, list.findIndex((item) => item.id === this.selectedId));
-      const from = Math.max(0, Math.min(index - Math.floor(count / 2), list.length - count));
-      const shown = list.slice(from, from + count);
-      const listLines = shown.flatMap((item) => {
-        const selected = item.id === this.selectedId;
-        return this.row(item, selected, idWidth, rowWidth).map((line) => listRow(this.theme, w, line, selected));
-      });
+      const available = rows;
+      const around = (count: number): readonly Decision[] => {
+        const from = Math.max(0, Math.min(index - Math.floor(count / 2), list.length - count));
+        return list.slice(from, from + count);
+      };
+      const fitting = (rowHeight: number): number =>
+        Math.min(Math.max(1, Math.floor(available / Math.max(MIN_ROW_BUDGET, rowHeight))), MAX_LIST_ROWS, Math.max(1, list.length));
+      // Only rows that can be shown are drawn, however many the tab holds. Rows of up to MIN_ROW_BUDGET lines
+      // do not reduce the count, so the widest window is drawn and narrowed if one of its rows is taller.
+      const drawn = around(fitting(1)).map((item) => ({ item, lines: this.row(item, item.id === this.selectedId, idWidth, rowWidth) }));
+      const shown = new Set(around(fitting(Math.max(1, ...drawn.map((row) => row.lines.length)))));
+      const listLines = drawn.filter((row) => shown.has(row.item)).flatMap((row) =>
+        row.lines.map((line) => listRow(this.theme, w, line, row.item.id === this.selectedId)));
       out.push(...(listLines.length ? listLines : [dim(`No pending decisions. ${KEY.tab} shows history.`)]));
       rows -= listLines.length || 1;
       if (d && rows > 1) { out.push(frameRule(this.theme, w)); rows--; }

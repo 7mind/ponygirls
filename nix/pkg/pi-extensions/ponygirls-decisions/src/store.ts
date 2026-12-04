@@ -1,6 +1,6 @@
 import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, chmodSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 export type QuestionStatus = "pending" | "answered" | "dismissed";
 
@@ -38,6 +38,11 @@ export interface DecisionStore {
 	ask(project: string, input: AskInput): Decision;
 	/** Every successful compare-and-swap increments revision, including a same-value edit. */
 	resolve(project: string, id: string, revision: number, status: QuestionStatus, answer: string | null): Decision;
+	/**
+	 * Differs after every committed change to any project's questions, through this store or another connection.
+	 * While it is equal, a list read at the earlier value is still current; reading it does not read the questions.
+	 */
+	generation(): string;
 	close(): void;
 }
 
@@ -144,6 +149,7 @@ function checkRevision(decision: Decision, revision: number): void {
 /** A strict in-memory implementation for consumers and the shared contract tests. */
 export class MemoryDecisionStore implements DecisionStore {
 	private readonly projects = new Map<string, Decision[]>();
+	private changes = 0;
 	private closed = false;
 
 	private ensureOpen(): void {
@@ -173,6 +179,7 @@ export class MemoryDecisionStore implements DecisionStore {
 		const decision = makeDecision(project, decisions.length + 1, input);
 		decisions.push(decision);
 		this.projects.set(project, decisions);
+		this.changes++;
 		return copy(decision);
 	}
 
@@ -183,7 +190,13 @@ export class MemoryDecisionStore implements DecisionStore {
 		checkRevision(decision, revision);
 		const updated = { ...decision, status, answer, revision: revision + 1, updatedAt: new Date().toISOString() };
 		this.projects.get(project)![decision.number - 1] = updated;
+		this.changes++;
 		return copy(updated);
+	}
+
+	generation(): string {
+		this.ensureOpen();
+		return String(this.changes);
 	}
 
 	close(): void {
@@ -250,6 +263,8 @@ function privateDatabasePath(path: string): string {
 
 export class SqliteDecisionStore implements DecisionStore {
 	private readonly database: DatabaseSync;
+	private readonly dataVersion: StatementSync;
+	private commits = 0;
 	private closed = false;
 
 	constructor(path: string) {
@@ -258,6 +273,7 @@ export class SqliteDecisionStore implements DecisionStore {
 			// A write reservation before reading sequences or revisions prevents deferred-transaction races.
 			this.database.exec("PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON;");
 			this.transaction(() => this.initialize());
+			this.dataVersion = this.database.prepare("PRAGMA data_version");
 		} catch (cause) {
 			this.database.close();
 			const reason = cause instanceof Error ? cause.message : String(cause);
@@ -316,6 +332,7 @@ export class SqliteDecisionStore implements DecisionStore {
 		try {
 			const result = operation();
 			this.database.exec("COMMIT");
+			this.commits++;
 			return result;
 		} catch (error) {
 			try { this.database.exec("ROLLBACK"); } catch { /* Preserve the original failure. */ }
@@ -369,6 +386,12 @@ export class SqliteDecisionStore implements DecisionStore {
 				.run(status, answer, new Date().toISOString(), project, decision.number, revision);
 			return this.get(project, id);
 		});
+	}
+
+	generation(): string {
+		this.ensureOpen();
+		// data_version moves with other connections' commits and not with this one's, so the two are combined.
+		return `${this.dataVersion.get()!.data_version}.${this.commits}`;
 	}
 
 	close(): void {

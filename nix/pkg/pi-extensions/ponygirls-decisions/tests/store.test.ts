@@ -247,6 +247,35 @@ for (const adapter of [
 			assert.throws(() => store.list("a"), errorCode("closed"));
 			assert.throws(() => store.get("a", "Q1"), errorCode("closed"));
 			assert.throws(() => store.resolve("a", "Q1", 1, "pending", null), errorCode("closed"));
+			assert.throws(() => store.generation(), errorCode("closed"));
+		});
+
+		test("the generation stays while questions are only read and differs after every stored change", (t) => {
+			const store = fresh(t);
+			const seen = [store.generation()];
+			const unchanged = (step: string) => assert.equal(store.generation(), seen.at(-1), step);
+			const changed = (step: string) => {
+				const next = store.generation();
+				assert.ok(!seen.includes(next), step);
+				seen.push(next);
+			};
+			store.list("a");
+			assert.throws(() => store.get("a", "Q1"), errorCode("not_found"));
+			unchanged("reads of an empty store");
+			const first = store.ask("a", input());
+			changed("a new question");
+			store.get("a", "Q1");
+			store.list("a");
+			store.list("b");
+			unchanged("reads");
+			store.resolve("a", first.id, first.revision, "answered", "Use SQLite");
+			changed("an answer");
+			store.resolve("a", first.id, first.revision + 1, "answered", "Use SQLite");
+			changed("a same-value save, which moves the revision");
+			store.ask("b", input());
+			changed("a question of another project");
+			store.list("a");
+			unchanged("reads after changes");
 		});
 	});
 }
@@ -254,6 +283,22 @@ for (const adapter of [
 // Targeted SQLite semantics: persistence, process contention, rollback, and safe
 // handling of on-disk files. These deliberately do not grow the memory dummy.
 describe("SQLite durability and exact semantics", () => {
+	test("another connection's commit moves the generation; its reads do not", (t) => {
+		const path = databasePath(t);
+		const here = new SqliteDecisionStore(path), there = new SqliteDecisionStore(path);
+		t.after(() => { here.close(); there.close(); });
+		const empty = here.generation();
+		const asked = there.ask("a", input());
+		const afterAsk = here.generation();
+		assert.notEqual(afterAsk, empty);
+		there.list("a");
+		there.get("a", "Q1");
+		assert.equal(here.generation(), afterAsk);
+		there.resolve("a", asked.id, asked.revision, "dismissed", null);
+		assert.notEqual(here.generation(), afterAsk);
+		assert.deepEqual(here.list("a").map((d) => d.status), ["dismissed"]);
+	});
+
 	test("reload preserves resolutions, idempotency, and sequences", (t) => {
 		const path = databasePath(t);
 		let store = new SqliteDecisionStore(path);
