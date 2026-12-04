@@ -124,9 +124,11 @@ private[chronicle] object PostgresRawStore {
     Check(next==until,"internal","raw segments end before the window")
     window
   }
-  /** Bytes `[from,until)` of file `file` of the legacy revision: every read detoasts the snapshot, so windows are larger. */
+  /** Bytes `[from,until)` of file `file` of the legacy revision: every read detoasts the snapshot, so windows are larger.
+    * The cut takes its positions as PostgreSQL integers: a window that ends beyond 2^31-1 is refused before the
+    * statement, as a window that is not within its file (a snapshot, one value of at most 1 GiB, holds no such file). */
   private def legacyWindow(c: Connection,content: RevisionContent.Legacy,file: Int,from: Long,until: Long): Array[Byte] = {
-    Check(0<=from && from<until && until-from<=Int.MaxValue,"internal","raw window out of range")
+    Check(0<=from && from<until && until<=Int.MaxValue,"internal","raw window out of range")
     val window=Sql.one(c,"SELECT substring(convert_to(snapshot->'files'->(?)->>'content','UTF8') FROM (?+1)::int FOR ?::int) FROM ch_revisions WHERE session_id=? AND revision=?",file,from,until-from,content.id,content.revision)(r => Option(r.getBytes(1))).flatten
     Check(window.exists(_.length==until-from),"internal","raw file ends before the window")
     window.get
