@@ -848,6 +848,26 @@ final class PoolSuite extends FunSuite {
     trace.floors()
   } }
 
+  test("M1 a unit whose statement failed (its callback caught the error) and that returns past D ends deadline-expired as every unit past D, not 25P02: D is asked before the transaction's state (owner decision Q397); no ROLLBACK, evicted") { configured { base =>
+    val config = m1(base)
+    // The callback moves the engine's clock past D before it returns; the watch never fires.
+    val skew = new java.util.concurrent.atomic.AtomicLong(0); val rollbacks = new AtomicInteger
+    val counted = new Counting((_, c) => proxy(classOf[Connection], c) { (m, a) => if (m.getName == "rollback" && a.isEmpty) rollbacks.incrementAndGet(); None })
+    Using.resources(plain(config), engine(config, 8.seconds, counted, never, () => System.nanoTime() + skew.get)) { (admin, pool) =>
+      execute(admin, "DROP TABLE IF EXISTS m1_failed; CREATE TABLE m1_failed(id int PRIMARY KEY); INSERT INTO m1_failed VALUES (1)")
+      val used = new AtomicInteger; val refused = new AtomicReference[String]()
+      val failure = intercept[JdbcFailure](pool.transactionWithin(Deadline.now + within) { c =>
+        used.set(pid(c)); execute(c, "INSERT INTO m1_failed VALUES (2)")
+        try execute(c, "INSERT INTO m1_failed VALUES (1)") catch { case e: java.sql.SQLException => refused.set(e.getSQLState) }
+        skew.set((within + 1.second).toNanos)
+      })
+      skew.set(0)
+      assertEquals((refused.get, failure, rollbacks.get, integer(admin, "SELECT count(*)::int FROM m1_failed")), ("23505", JdbcFailure("deadline-expired", None), 0, 1))
+      assertNotEquals(pool.transaction(pid), used.get, "evicted")
+      execute(admin, "DROP TABLE m1_failed")
+    }
+  } }
+
   test("M1 T4b-i after a restart the stale pooled connections fail their resets at once and are evicted; the try then takes the next new login") { configured { base =>
     val config = m1(base)
     val limits = config.limits.copy(maxConnections = 5)
