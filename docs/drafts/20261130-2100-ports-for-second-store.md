@@ -2204,6 +2204,143 @@ shared runtime's admission, in whose line a cancelled waiter stays until its wai
 table measured again (Q327); whether the 30 s of the queue becomes a member of the configuration; the standings of
 a step's pulls in one statement (shared); group commit, in which a step is one member with its one read declared.
 
+### 9.19 One participant's pulls are written in the order in which they reached the storage (slice S2-B2-5b, 2026-12-04, owner decision Q405)
+
+Branch `agent/blabber-pull-order`, base `4a03f15a3`. The diagnosis is D4
+(`.local/storage-ports/evidence/blabber-pull-report-order/REPORT.md`); what is built is its form "per participant"
+(its 5 (a)), by the owner's decision Q405, the part that is this slice's: "(b), an adapter correction in Blabber's
+ClickHouse chain, no test changed: the reports of one session's overlapping pulls are written in the order in which
+the pulls reached the store, as before S2-B2." The decision's other part, the waiting condition of the contract's
+R34 case, is another slice's and is not in this slice's base. No sentence of a port changed, nothing under `shared/`
+changed, no existing case changed, and no statement is added, removed or reordered on either store: the pinned
+lists of `ClickHouseStorageSuite` and `ClickHousePullSuite` stand. Main sources: `PullSteps.scala` (39 lines of code
+added, 10 removed), and an accessor in `ClickHouseChatStore` and in `ClickHouseBlabberStorage`. Evidence:
+`.local/storage-ports/evidence/blabber-pull-order/` (`STATE.md` is its index).
+
+**What was wrong.** Since S2-B2 (9.18) a pull took its place in the steps' queue when its answer *had been read*.
+The reads of several pulls run at once and end in no order, so of two pulls of one session that overlapped the later
+one could be written first, and the earlier one's sight and activity then stood: within the port's sentence, which
+promises no order among the pulls of one participant, and against the wire contract's comment ("so that the report
+that arrived last stands"). D4 measured the contract's R34 case failing in 50 and in 55 of 200 unforced runs on the
+two trees that have S2-B2, and in none of 200 on the tree before it.
+
+**What is built.** A pull stands in the *line* of its participant from the moment it is admitted, before it reads
+anything: the line of the room, the owner and the session key it names, under the number it came as. (Not under the
+storage's key of a participant, which is refused for parts that no key holds: a pull of such parts finds no
+participant, and has its line as every pull has.) When its answer is read it joins the queue once every pull that
+stood in that line before it has joined or has ended without an answer: it answered empty, it failed, or it was
+cancelled while it read. Until then it waits in the line with what it decided, outside the queue, and the
+participant's later pulls behind it. The lines are in the one `State` with the queue (`PullSteps.State.lines`: for
+each participant that has a pull outside the queue, those pulls by their numbers, each with what it decided once
+its answer is read), and every change of a line is one step of that state, in which the pulls whose turn has come
+with the change join the queue in their order: those of the line whose answers are read, up to the first that
+reads still (`turned`). So who joins, and after whom, is decided once, with the change that lets them, and not by
+which fiber ran first afterwards. Four things change a line: a pull comes; its answer is read; it ends without one;
+it is cancelled where it waits. The queue, the steps, a step's two bounds and what a step does with what it took
+are as 9.18 has them, and "in the order in which they came" is true of the calls again where the pulls are one
+participant's.
+
+**Cancellation.** A pull that waits in its line is cancelable there, and leaves nothing: it stands in the line no
+longer, and whoever cancelled it returns at once. A pull that is cancelled in the instant in which it joins the
+queue has joined: in the one state it either still stood in its line, and left it, or it did not, and then it waits
+for its step, as a pull that is cancelled in the queue always did. 9.18's "not cancelable from its answer to its
+step's end" is now "from the moment it joins the queue".
+
+**What a waiting pull holds, and for how long.** Its place among the pulls the storage holds
+(`StoreAdmissions.pulls`), and nothing of the engine: its unit that only reads has ended, so it has no reader's
+place, and it is not in the queue, so no step takes it. It waits for as long as the pulls before it read, and a
+read is bounded as every unit that only reads is: in a serving process 30 s for a reader's place
+(`StoreAdmissions.Wait`), then a unit that reads within 60 s of its opening read (`EngineConfig.production`), each
+statement, the opening one too, awaited 25 s: about two minutes at the most, were a read to spend all of it. That
+an earlier pull is cancelled does not shorten the wait: see "Found, and not changed", 1. So a slow read holds back
+the later pulls of its own session, which are that client's own overlapping requests, and no other session's.
+
+**What is not promised.** Nothing of pulls of different participants: each joins the queue when its answer is
+read, whatever a pull of another participant does, as since S2-B2. The form that orders all pulls (D4's 5 (a) "as
+asked") was not taken: there a slow read at the head holds back every later pull of every session for up to that
+bound, while the pulls the storage holds fill up. And nothing new of the port: `ChatStore.pull` says "in an order
+that is the store's and need not be that of their calls" as before, and the test store that writes later
+(`BatchingPullStore`) keeps the order of its reads' ends; it no longer models the adapter in this one respect.
+
+**Cases** (8, appended to `ClickHousePullSuite`, which has 27; the ClickHouse leg alone). Nothing holds the steps in
+them, so a pull that is in the queue is written and answered. An earlier pull's read is held by a judgement at
+which its unit that only reads stays open, or by a unit of the case's own in the engine's one reader's place, each
+bounded by the engine fixtures' wait. No case sleeps to let something happen: what a case waits for is a state of
+the storage (`ClickHouseBlabberStorage.pullsLined`: how many pulls read still, and how many have read and wait in a
+line), by the suite's own bounded poll, and a pull is awaited the same way, so each fails by an assertion.
+
+1. *Two pulls of one participant, the earlier one's read open.* The later one reads its answer and waits in the
+   line: not answered, nothing in the queue, no step, nothing written. When the earlier read ends one step takes
+   the two, the earlier first: one version of the acknowledged state in one block, with the earlier pull's
+   sequence and the later pull's sight and activity.
+2. *The earlier pull answers empty* (it read a state in which the session had no participant; the session attaches
+   while its unit is open): the later pull joins the queue when it has ended, and its report stands.
+3. *The earlier pull fails* (its judgement throws): the same, and nothing of the earlier pull exists.
+4. *The earlier pull is cancelled while it reads*, its unit waiting for the engine's one reader's place: it ends
+   when the place is given to it, its caller never judged; the later pull then reads, joins and is answered, and
+   nothing of the earlier one exists. The case asks for the cancellation before it has the place given, by the
+   first, synchronous step of the fiber's `cancel` (`syncStep`): whoever calls `cancel` returns only when the fiber
+   has ended, and that is what the case then brings about ("Found, and not changed", 1 and 2).
+5. *A pull that waits in its line is cancelled.* Whoever cancelled it has returned while the earlier pull reads
+   still, the line holds the earlier pull alone, and nothing of the cancelled pull is written, then or later; a
+   third pull of the participant waits for the earlier one alone, and one step writes those two.
+6. *The order is each participant's own.* While a pull's read is open, a pull of another session of the same
+   account in the room and a pull of another account's session are each written by a step and answered.
+7. *Three pulls of one participant whose reads end in the reverse of the order in which they were admitted.* The
+   third and the second wait in the line with their answers; one step then writes the three in the order of
+   admission: of the six orders in which a step could write them, the one that leaves the sight and the activity
+   the case reads.
+8. *What a waiting pull holds.* With two pulls held at once and two readers' places: while the earlier pull reads
+   and the later one waits, a pull of another participant fails `admission-full` before it reads, and a unit that
+   only reads has the second reader's place at once.
+
+**Mutations** (`mutations/summary.txt`; 11, each applied alone to `PullSteps.scala` and reverted, with
+`ClickHousePullSuite` and `ClickHouseHeldPullSuite` run on each, 42 cases; the numbers are the cases' above). The
+six that were asked for: *the registration left out* (a pull that comes stands in no line, and so joins the queue
+when its answer is read: the behaviour before this slice) fails case 1, where the later pull is written and
+answered while the earlier read is open, and the seven other cases with it; *the release after an empty answer left
+out* fails case 2 and no other; *after a failure*, case 3; *after a cancellation while it reads*, case 4: in each
+of the three the later pull is never answered; *the waiting pull's own cancellation leaving its place in the line*
+fails case 5, and with it the held suite's pull that is cancelled while it waits for its step; *the order made
+global*, one line for all pulls, fails case 6, where the other participants' pulls wait. Five more: a pull that
+waits in its line not cancelable there (case 5); a pull that is cancelled when it has joined the queue not waiting
+for its step (the held suite's case, which S2-B2's mutation of the same failed: 9.18); the line without the session
+key (case 6); a change of a line letting its first pull join and not those behind it (cases 1, 5, 7 and 8, and the
+existing case of three hundred pulls of one session, whose pulls then never all reach the queue: that case crosses
+the lines too, and passes); the pulls that join with one change joining in the reverse of their order (cases 1, 5
+and 7, each by the values it reads at its end).
+
+**Found, and not changed.**
+
+1. *"A pull is cancelable while it reads" is true of less than it says* (9.18, and the Scaladoc until this
+   slice). A pull's read is the engine's `read`: the shared runtime's `Admission.run` over a blocking effect. By
+   the library as the build has it, cats-effect 3.7.1 (the bytecode of `IOFiber`, kept in the evidence), a fiber
+   acts on a cancellation where its runloop takes its next effect unmasked, and not where a masked region ends;
+   from the end of the blocking effect through the admission's two brackets to the pull's own continuation there is
+   no such place. So a cancellation that arrives *while the pull's unit runs* is not acted on in the read: the unit
+   runs to its end and the pull goes on, masked. Before this slice it then waited for its step as a pull that is
+   cancelled after its answer; now it does that where it has joined the queue, and where it waits in its line it is
+   cancelled there and leaves nothing. A cancellation that arrives *while the unit waits for a reader's place* is
+   acted on when the admission gives the place or when that wait has passed (9.18, "the shared runtime's admission
+   is the same expression"), and then the unit never runs. A probe without a store, on the shape of a pull's
+   read, shows both (`probe/CancellationProbe.scala`, `runs/probe-2-cancellation.*`): asked for while the unit
+   ran, in 500 rounds of 500 the unit ran to its end, the read's own finalizer did not run and the effect went on
+   after the read; asked for while the unit waited for the admission's one place, in 200 rounds of 200 the unit
+   never ran and the read's finalizer ran. The Scaladoc's paragraph on cancellation says it now. Nothing of it is
+   against the port, which lets a store defer a cancellation.
+2. *Whoever cancels a fiber cannot know when the cancellation is asked for*: `cancel` returns when the fiber has
+   ended. With the cancellation started in a fiber of its own and the cancelled fiber let go at once, the fiber
+   was past its next poll in 119 and in 130 of 2 000 rounds (the same probe, its two runs); asked for through
+   `syncStep`, which runs the first step of `cancel`, the one that marks the fiber, on the calling thread, in none
+   of 2 000. So the fourth case asks so; were another version of the library to mark the fiber later, the case
+   would find the cancelled pull's caller judged, and fail.
+3. *The contract's R34 case can still be made to fail, on every leg*: held before `ChatStore.pull` is called, its
+   condition "the older pull waits" already holds and the newer pull reaches the store first (D4, 2.1). That is the
+   case's waiting condition, the other part of Q405.
+4. *"The first pull that waits starts them"* (the Scaladoc's "Who runs the steps") is as it was. The steps begin
+   when a pull joins the queue while none runs, and the fiber that makes it join can now be that of an earlier
+   pull of its participant, whose end let it; the steps run in a fiber of their own either way.
+
 ## 10. Chronicle's existing ports (slice S2-PC1, 2026-12-02)
 
 Branch `agent/chronicle-ports-second-store`, from `4ca41490`. The rows C1 to C9 of section 2.6 of

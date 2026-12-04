@@ -108,8 +108,8 @@ object StepHook {
   * step takes it. It waits no longer than the pulls before it read, and each of them reads as long as a unit that
   * only reads may, whatever it ends with: in a serving process about two minutes at the most (30 s for a reader's
   * place; a unit reads within 60 s of its opening read, and each statement, the opening one too, is awaited 25 s).
-  * A pull before it that is cancelled while its unit waits for a reader's place leaves the line when the engine's
-  * admission lets it go: when it is given the place, or when that wait has passed.
+  * That a pull before it is cancelled does not shorten the wait: such a pull leaves the line when its read lets it
+  * go ("Cancellation" below).
   *
   * '''A step that cannot begin.''' A step takes its pulls when its work begins, so a step whose unit ends before
   * that has taken none: one that the engine's queue of units that write refused or kept waiting too long, one whose
@@ -121,10 +121,13 @@ object StepHook {
   *
   * '''Cancellation.''' A pull is cancelable while it reads its answer and while it waits in its line for a pull of
   * its participant that came before it: either leaves nothing, the pull stands in its line no longer, and what
-  * waited behind it there waits for it no longer. It is not cancelable from the moment it joins the queue to the
-  * end of its step: what it decided is written, and no answer is given without it. A pull that is cancelled in
-  * the instant in which it joins has joined: its cancellation ends with its step. So nothing may leave a pull
-  * waiting for ever, and nothing does: the two paragraphs that follow.
+  * waited behind it there waits for it no longer. Where it reads, a cancellation is acted on before its unit runs:
+  * at once, or, where the unit waits for a reader's place, when the engine's admission gives it the place or that
+  * wait has passed. A unit that runs runs to its end, and a cancellation that came meanwhile finds the pull where
+  * it stands after its read: in its line, or in the queue. In the queue a pull is not cancelable, from the moment
+  * it joins to the end of its step: what it decided is written, and no answer is given without it, so a
+  * cancellation that finds it there, also in the instant in which it joins, ends with its step. So nothing may
+  * leave a pull waiting for ever, and nothing does: the two paragraphs that follow.
   *
   * '''A step that is cancelled.''' The effect of a step's unit can end by a cancellation raised inside it (a suite's
   * hook does that; nothing of a serving process does). The engine lets a unit that runs run to its end whatever
