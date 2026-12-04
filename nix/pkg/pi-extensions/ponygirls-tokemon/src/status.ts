@@ -6,7 +6,7 @@
  * Bars take their window state's colour, as in the /tokemon table.
  */
 
-import { formatAgo, formatCount, type Fact, type FactSegment, type FactsState, type PonySummary, type UiState } from "@ponygirls/pi-ui";
+import { cutText, formatAgo, formatCount, type Fact, type FactSegment, type FactsState, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { formatResets, formatUsedLimit, sortResults, usedPercent, windowState, type WindowState } from "./format.ts";
 import { staleLabel } from "./freshness.ts";
 import type { QuotaWindow } from "./quota.ts";
@@ -97,8 +97,7 @@ function usageText(window: QuotaWindow): string {
 }
 
 function providerFact({ result, window }: WorstWindow, now: Date): Fact {
-  const name = window.name.length <= OVERVIEW_NAME_LIMIT ? window.name : `${window.name.slice(0, OVERVIEW_NAME_LIMIT - 1)}…`;
-  const text = `${name} ${usageText(window)}`;
+  const text = `${cutText(window.name, OVERVIEW_NAME_LIMIT)} ${usageText(window)}`;
   const state = OVERVIEW_STATE[windowState(window)];
   const value: FactSegment[] = [state === null ? { text } : { text, state }];
   // As on the border: a reset that is due has no countdown.

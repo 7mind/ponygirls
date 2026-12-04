@@ -1,6 +1,6 @@
 import { Key, Text, matchesKey, sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
-  HINT, MARKER_WIDTH, PanelLayout, columnCells, columnHeader, formatAgo, formatBytes, formatCount, frameRule, frameTitle, homeRelative,
+  HINT, MARKER_WIDTH, PanelLayout, columnCells, columnHeader, cutText, formatAgo, formatBytes, formatCount, frameRule, frameTitle, homeRelative,
   keyHints, listRow, stateColor,
   type BorderBadge, type Column, type Fact, type FactSegment, type FactsState, type FrameTitle, type KeyHint, type PanelParts, type PonySummary,
   type UiFg, type UiState, type UiTheme,
@@ -471,11 +471,6 @@ const OFF_WORD = "off";
 const LAUNCH_OFF = "SMIND_CODEGRAPH_DISABLED=1";
 const NO_PROJECTS: Fact = { label: "Projects", value: [{ text: "none listed" }, { text: "/cg discover PATH finds them" }] };
 
-function cutText(text: string): string {
-  const characters = Array.from(text);
-  return characters.length > OVERVIEW_TEXT_LIMIT ? `${characters.slice(0, OVERVIEW_TEXT_LIMIT - 1).join("")}…` : text;
-}
-
 interface OffOrigin {
   /** After `off` on the overview's row. */
   row: string;
@@ -490,7 +485,7 @@ function offOrigin(off: AutomaticOff): OffOrigin {
     case "setting": return { row: off.source, widget: [{ text: `${off.source} setting` }], state: "settled" };
     case "launch": return { row: "this launch", widget: [{ text: `this launch (${LAUNCH_OFF})` }], state: "settled" };
     case "unreadable": return { row: "settings unreadable", state: "attention",
-      widget: [{ text: "settings unreadable", state: "attention" }, { text: cutText(failureLine(off.detail)) }] };
+      widget: [{ text: "settings unreadable", state: "attention" }, { text: cutText(failureLine(off.detail), OVERVIEW_TEXT_LIMIT) }] };
   }
 }
 
@@ -517,11 +512,11 @@ export function codegraphOverview(status: CodegraphOverviewStatus): PonySummary 
   if (origin !== null) facts.push({ label: "Automatic", value: [{ text: OFF_WORD, state: "settled" }, ...origin.widget] });
   if (defaultScope !== null) {
     const scope = STATE_LOOK[scopeState(defaultScope)];
-    facts.push({ label: "Project", value: [{ text: cutText(homeRelative(defaultScope.root, status.home)) }, { text: scope.word, state: scope.state }] });
+    facts.push({ label: "Project", value: [{ text: cutText(homeRelative(defaultScope.root, status.home), OVERVIEW_TEXT_LIMIT) }, { text: scope.word, state: scope.state }] });
   } else if (scopes > 0) {
     facts.push({ label: "Projects", value: [{ text: `${formatCount(scopes)} listed` }, { text: "no default" }, { text: "/cg use PATH selects one" }] });
   } else if (phase === "idle") facts.push(NO_PROJECTS);
-  if (phase === "error") facts.push({ label: "Failure", value: [{ text: cutText(failureLine(state.detail)), state: "error" }] });
+  if (phase === "error") facts.push({ label: "Failure", value: [{ text: cutText(failureLine(state.detail), OVERVIEW_TEXT_LIMIT), state: "error" }] });
   if (queries > 0) facts.push({ label: "Queries", value: [{ text: `${formatCount(queries)} running`, state: "running" }] });
   return { state: row, facts: [facts] };
 }

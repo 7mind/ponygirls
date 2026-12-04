@@ -15,7 +15,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { VStack, Input, Key, matchesKey, sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type Focusable, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { HINT, KEY, MARKER_WIDTH, PLAIN_THEME, PanelLayout, type BodyPagerHost, type PanelParts, columnCells, columnHeader, formatCompact, formatCount, frameRule, frameTitle, keyHints, listRow, stateColor, type BorderBadge, type Column, type Fact, type FactSegment, type KeyHint, type PonySummary, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
+import { HINT, KEY, MARKER_WIDTH, PLAIN_THEME, PanelLayout, type BodyPagerHost, type PanelParts, columnCells, columnHeader, cutText, formatCompact, formatCount, frameRule, frameTitle, keyHints, listRow, stateColor, type BorderBadge, type Column, type Fact, type FactSegment, type KeyHint, type PonySummary, type UiFg, type UiTheme } from "@ponygirls/pi-ui";
 import { thinkingColor } from "../../ponygirls-model-picker-view.ts";
 import { AGENT_GLYPH, OUTCOME_GLYPH, PHASE_GLYPH, PLAIN_STYLE, homeRelative, outcomeTone, sanitizeDisplay, type AgentPhase, type UiStyle } from "./display.ts";
 import type { StoreFailure } from "./store.ts";
@@ -193,15 +193,9 @@ const ROOT_PATH_PREFIX = "/root/";
 /** The /pony overview's state without agents. */
 const NO_AGENTS = "none this session";
 
-/** `text` in at most OVERVIEW_TEXT_MAX characters, a cut marked with `…`; counted in code points, so a surrogate pair stays whole. */
-function overviewText(text: string): string {
-  const characters = Array.from(text);
-  return characters.length > OVERVIEW_TEXT_MAX ? `${characters.slice(0, OVERVIEW_TEXT_MAX - ELLIPSIS.length).join("")}${ELLIPSIS}` : text;
-}
-
 /** An agent as the /pony overview names it: its path below the root. */
 function overviewName(v: AgentView): string {
-  return overviewText(v.path.startsWith(ROOT_PATH_PREFIX) ? v.path.slice(ROOT_PATH_PREFIX.length) : v.path);
+  return cutText(v.path.startsWith(ROOT_PATH_PREFIX) ? v.path.slice(ROOT_PATH_PREFIX.length) : v.path, OVERVIEW_TEXT_MAX);
 }
 
 /** A live phase as the /pony overview's row counts it: `2 running`, `1 queued`, `1 asks you`. */
@@ -217,7 +211,7 @@ function overviewFacts(views: AgentView[]): Fact[] {
   if (running.length > 0) facts.push({ label: "Running", value: running.slice(0, OVERVIEW_RUNNING_MAX).map((v) => ({ text: overviewName(v) })) });
   for (const v of views) {
     if (v.openQuestion === null) continue;
-    facts.push({ label: "Asks you", value: [{ text: overviewName(v) }, { text: overviewText(v.openQuestion.text) }] });
+    facts.push({ label: "Asks you", value: [{ text: overviewName(v) }, { text: cutText(v.openQuestion.text, OVERVIEW_TEXT_MAX) }] });
     break;
   }
   const tones = views.filter(showsOutcome).map((v) => outcomeTone(v.taskOutcome!));
@@ -238,7 +232,7 @@ function overviewFacts(views: AgentView[]): Fact[] {
 export function agentsOverview(views: AgentView[], storageFailure: StoreFailure | null): PonySummary {
   const facts = overviewFacts(views);
   if (storageFailure !== null) {
-    return { state: { text: "storage failed", state: "error" }, facts: [[{ label: "Error", value: [{ text: overviewText(storageFailure.message), state: "error" }] }, ...facts]] };
+    return { state: { text: "storage failed", state: "error" }, facts: [[{ label: "Error", value: [{ text: cutText(storageFailure.message, OVERVIEW_TEXT_MAX), state: "error" }] }, ...facts]] };
   }
   if (views.length === 0) {
     return { state: { text: NO_AGENTS, state: "settled" }, facts: [[{ label: "State", value: [{ text: NO_AGENTS, state: "settled" }, { text: "the model starts them with spawn_agent" }] }]] };
