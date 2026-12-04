@@ -159,6 +159,17 @@ and to pass a whole file with `context_files` only when most of it applies
 to the child. The survey of saved sessions and the live comparison behind
 that wording are in `scripts/subagent-brief-pilot/` (repository root).
 
+What earlier sessions recorded reaches a child the same way: it inherits
+neither its owner's texts nor its history, and it has Haystack's tools only
+where its grant holds them. A further `spawn_agent` prompt guideline
+(governing session and nesting
+children alike) asks the delegating side to retrieve the earlier records
+that bear on the task and put their keys and the relevant content into the
+brief, to say so in the brief and name the granted tools when the child
+should look for itself, and to take what the child learned from its result
+and decide what to save. This wording has not been compared in live
+sessions.
+
 ## Compaction settings of children
 
 A child's pi session runs on an agent directory of its own
@@ -405,9 +416,11 @@ depth 2), `...Repos` (`repoId`, `checkoutPath`, optional `readRoots`,
 `allowWriters`), `...GateBypassAllowed`, `...GateMaxRoundsCeiling`
 (`null` for unlimited), `...AllowedTools` (explicit full-name allowlist for
 governing-session external tools; empty default denies all; Home Manager
-grants the read-only `ast_grep_search` by default, and
+grants the read-only `ast_grep_search` by default,
 `mcp__codegraph__codegraph_explore` only when the
-`codegraph` MCP server is configured; that default grant alone manages the
+`codegraph` MCP server is configured, and Haystack's read tools
+(`mcp__haystack__get`, `mcp__haystack__search`, `mcp__haystack__retrieve`)
+only when the Haystack client is enabled; that default grant alone manages the
 file), `...WorktreeRoot` (null default keeps
 the home layout; an absolute path pools writer worktrees per session as
 above; setting it manages the file),
