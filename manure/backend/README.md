@@ -266,8 +266,8 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
     sweeper ends, a start ends with the stage and the class's code. One exception: recovery passes by an upload whose
     repair the store ends as `unit-too-long`, and the start says how many it left
     (`manure warning stage=reconcile left=N code=unit-too-long`). PostgreSQL raises none of the classes.
-  - *What a client is answered when the store fails* (owner decisions Q354, Q355 and Q373). Every route answers a
-    failure of the store `503 unavailable` with `Retry-After: 5`, whichever unit of the request failed. On the
+  - *What a client is answered when the store fails* (owner decisions Q354, Q355, Q373 and Q378). Every route answers
+    a failure of the store `503 unavailable` with `Retry-After: 5`, whichever unit of the request failed. On the
     account plane (`/api/account/v1…`) that is one rule with no condition, `Http.planeAnswer`: every `503` the plane
     answers carries the account protocol's `Retry-After` (`ImperativeAccountApi.UnavailableRetryAfterSeconds`),
     whatever raised it: a unit that the store or its admission refused, the request's time, a credential file that
@@ -279,8 +279,11 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
     recovery could not be made now. That is a failure of the store, for which the service has one word,
     `LaterParts.ofStore` (the four classes and the failure type the wiring names for its store,
     `StorageWiring.laterParts`; on PostgreSQL `JdbcFailure`), or a refusal of the store's admission (`RuntimeFailure`
-    `admission-full`, `admission-timeout`, `runtime-closed`). The artifact stays `publishing` then, and the finish
-    made again recovers it.
+    `admission-full`, `admission-timeout`, `runtime-closed`). After such a `503` the artifact is `publishing` when
+    the store refused the recovery's unit, and may be `ready` when the unit committed and its answer was lost (owner
+    decision Q378): the client cannot tell and makes the finish again, which answers the ready artifact or recovers
+    it. Nothing is retried or undone in place. (A recovery that takes the artifact back to `uploading` leaves it
+    `uploading` behind a lost answer likewise.)
 - `AuthReads` and `AuthTxn` (`Auth.scala`), the accounts inside a unit of either port: what a unit reads
   (`StoreAuthReads` over the account library's reads of the unit, `ponygirls.auth.AccountReads`) and the view of a
   unit that may write. `AuthTxn` has one implementation on every store:
@@ -333,16 +336,21 @@ lease and the single gate. Whatever the kinds, every call of `Payloads` is made 
 mutating one for everything but `open`), a start's `initialize` excepted: where the lease is shared, that alone
 keeps the file work of two operations apart.
 
-**A file's answer** (owner decision Q355). Every route that answers the bytes of an artifact's file goes through
+**A file's answer** (owner decisions Q355, Q379). Every route that answers the bytes of an artifact's file goes through
 `Http.serveFile`: the management download, and under the artifact's own origin the file's path, `/__manure/raw/…`,
 `/__manure/files/…/content` and `/__manure/view/…` with a `Range`. It takes two units of work, as it did: the one
 that authorises the artifact (`contentInfo`, or `downloadable` for a management credential) and the one that opens
 the file (`Artifacts.openContent`, which authorises again and holds the gate's reading side until the file is open).
 The head is made when the second has ended. So an artifact that was deleted between the two is `404 not-found`, a
 failure of the store in the second is `503` with `Retry-After`, and no head is sent of whose `Content-Length`
-nothing arrives; a file that was opened is sent whole, also when its artifact is deleted meanwhile. A path the
-manifest lacks and a range that cannot be served (`416`) are answered before the open, and no file route answers a
-`HEAD`. The dashboard's, the unlock shell's and the viewer's own assets are read whole before their answer and are
+nothing arrives; a file that was opened is sent whole, also when its artifact is deleted meanwhile. An authorisation
+that the artifact gave the first unit and gives no more (it was made internal, or its external password was rotated,
+between the two) is the open's refusal like any other, `401` `grant-required` or `password-required` (Q379): the
+unlock page's policy (`Http.content`) and the exchange of a session for a grant (`Http.contentNavigation`) follow a
+refusal of the request's first unit only, so after a refusal of the open nothing is asked for, no grant is written
+and no further unit is taken. A path the manifest lacks and a range that cannot be served (`416`) are answered
+before the open, and no file route answers a `HEAD`.
+The dashboard's, the unlock shell's and the viewer's own assets are read whole before their answer and are
 no file of an artifact.
 
 An answer is a value that a server may drop without running its body, so the open file is never handed to it:
@@ -403,7 +411,11 @@ fixture's own service runs over, fails a call of the payloads made outside the g
 the gate's two kinds, the wiring's choice and the thread that closes a shared lease. `HeldContentSuite` holds the
 owner of the files that answers hold open: the claim between a body's first pull and the time after which nobody is
 expected to begin, in both orders and together, and each way a content is closed; its content is a probe and its
-time an effect the case completes. The fixture closes the payload root at the end of every case, and the root
+time an effect the case completes. Two of its cases are about the order of two fibers' steps, which no effect of a
+case can make (the end of the service at the step after the owner told its content to the request, and a second end
+beside a first): they run on a runtime of the suite on which one thread takes one step of one fiber at a time, and
+the fiber it saw first goes first (`Stepwise`).
+The fixture closes the payload root at the end of every case, and the root
 refuses to close while a file of it is open (`OpenFileHandles`): a case that takes a file's answer reads its body
 or ends the service's answers. `BackendFixture.deployment` starts the service through `Main.resources` on
 PostgreSQL and through the same root claims and `Main.startup` over one `MemoryStore` in memory; its

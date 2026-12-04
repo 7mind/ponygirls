@@ -73,7 +73,8 @@
 > table (`rate_map_max_entries`, shared with the mutation and navigation keys) is full, so a client can still be
 > refused because others filled it. This is not a deployment authorization.
 
-> **Replies when the store fails, and a file beside a deletion (owner decisions Q354, Q355 and Q373, 2026-12-03):**
+> **Replies when the store fails, and a file beside a deletion (owner decisions Q354, Q355 and Q373, 2026-12-03;
+> Q378 and Q379, 2026-12-04):**
 > "The store fails" means that a unit of work of the metadata store was refused or ended by the store, or that its
 > answer was lost: nothing the client sent is wrong, and the same request is to be made again. Three replies follow.
 > (1) Every `503 unavailable` carries `Retry-After: 5`. §7.4 said so of the artifact routes; it now holds on the
@@ -83,14 +84,22 @@
 > (2) §6.3, "`publishing` → 409 `state-conflict`": a publish that finds the artifact `publishing` recovers it by the
 > table above and answers `409 state-conflict` when that recovery succeeded (the conflict is real: this request
 > completed another publish; asked again it is answered `ready`) or failed with a file error. When the store failed
-> the recovery, or refused it a connection, the answer is `503 unavailable` with `Retry-After: 5`: the artifact is
-> still `publishing`, and the same request made again recovers it.
+> the recovery, or refused it a connection, the answer is `503 unavailable` with `Retry-After: 5`. After it the
+> artifact is `publishing` when the store refused the recovery's unit, and may be `ready` when the unit committed and
+> its answer was lost (owner decision Q378, 2026-12-04): the client cannot tell and makes the same request again,
+> which answers the ready artifact or recovers it. Nothing is retried or undone in place. (Where the table takes the
+> artifact back to `uploading`, a lost answer leaves it `uploading` likewise.)
 > (3) §7.2 and §7.3, a file's bytes (`…/files/<p>/content` of the API, and under the artifact's origin the file's
 > own path, `/__manure/raw/<p>`, `/__manure/files/<p>/content` and `/__manure/view/<p>` with a `Range`): the file is
 > opened before the head of the response is made. A request for a file of an artifact that is deleted meanwhile is
 > answered `404 not-found`, or `200`/`206` with every byte its head announces; it is never a head whose body ends
 > early because the artifact went. A failure of the store before the file is open is `503 unavailable` with
-> `Retry-After: 5`. A response whose body nobody reads keeps its file open for `request_timeout_s` at most.
+> `Retry-After: 5`. A request that its artifact stops authorising meanwhile (the artifact made internal, or its
+> external password rotated, after the request was authorised and before its file is open) is answered `401` with
+> `grant-required` or `password-required` in the API's envelope (owner decision Q379): neither the unlock page nor
+> the redirect that exchanges a dashboard session for a grant follows it, and no grant is made; both answer a
+> request that is refused from its beginning, as before. A response whose body nobody reads keeps its file open for
+> `request_timeout_s` at most.
 > This is not a deployment authorization.
 
 # manure — file & directory hosting (v0.2.0, amended)
