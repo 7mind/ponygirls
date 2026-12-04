@@ -246,6 +246,13 @@ data deletion. Polling starts with the session, stops at shutdown/reload, and
 refreshes other sessions' changes approximately once a second. While automation is enabled, a storage failure retains the last badge instead of
 claiming the inbox is empty. Disabling still clears it even during a storage outage.
 
+A poll, a frame or a key press that finds nothing changed reads neither the
+questions nor the session journal. The store reports a generation (SQLite's
+`data_version` for other connections' commits, a counter for its own), and the
+project's questions are read again only after it moved. The journal is read
+whole once per session, then only its new entries. The badge is repainted when
+its counts change, and the list draws only the rows it shows.
+
 The database and its immediate directory are private to the Unix user. Questions,
 context, and answers remain plaintext local data and appear in relevant session
 transcripts. Do not put credentials in questions. Back up the database with

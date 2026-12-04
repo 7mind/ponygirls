@@ -28,6 +28,7 @@ function fixture(t) {
   let watching = false;
   let unavailable = false;
   let projectFailure = false;
+  const reads = { list: 0, journal: 0 };
   const pi = {
     on: (name, fn) => handlers.set(name, fn),
     registerTool: (value) => { tool = value; if (value.exposure === undefined || value.exposure === "direct") active = [...new Set([...active, value.name])]; },
@@ -41,7 +42,9 @@ function fixture(t) {
   };
   const ctx = {
     cwd: dir, isProjectTrusted: () => false, mode: "rpc", hasUI: true, isIdle: () => true,
-    sessionManager: { getSessionId: () => "origin", getBranch: () => entries, getEntries: () => entries },
+    // As in pi, every appended entry moves the leaf and getEntries() hands out the whole journal.
+    sessionManager: { getSessionId: () => "origin", getBranch: () => entries, getLeafId: () => (entries.length === 0 ? null : `entry-${entries.length}`),
+      getEntries: () => { reads.journal++; return entries; } },
     ui: {
       notify: (message, level) => notifications.push({ message, level }),
       setWidget: (...args) => widgets.push(args),
@@ -51,13 +54,19 @@ function fixture(t) {
     const store = new SqliteDecisionStore(file);
     const list = store.list.bind(store);
     const get = store.get.bind(store);
+    const generation = store.generation.bind(store);
     store.get = (project, id) => {
       if (unavailable) throw new Error("test storage unavailable");
       return get(project, id);
     };
     store.list = (project) => {
       if (unavailable) throw new Error("test storage unavailable");
+      reads.list++;
       return list(project);
+    };
+    store.generation = () => {
+      if (unavailable) throw new Error("test storage unavailable");
+      return generation();
     };
     return store;
   }, projectFor: () => { if (projectFailure) throw new Error("test project resolution failed"); return "project-a"; },
@@ -65,6 +74,7 @@ function fixture(t) {
   t.after(() => { handlers.get("session_shutdown")({}, ctx); rmSync(dir, { recursive: true, force: true }); });
   const start = () => handlers.get("session_start")({}, ctx);
   return { path, pi, ctx, entries, messages, widgets, notifications, preferences, shortcuts, start, tick: () => tick(), watching: () => watching,
+    reads: () => ({ ...reads }),
     setActive: (value) => { active = value; },
     active: () => active, tool: () => tool, completions: (prefix) => commands.get("decisions").getArgumentCompletions(prefix),
     setUnavailable: (value) => { unavailable = value; }, failProject: () => { projectFailure = true; },
@@ -895,6 +905,69 @@ test("a stale badge click stops its old owner without notifying through its UI",
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.watching(), false);
   assert.deepEqual(f.notifications, [], "expired context cleanup must not call its UI");
+});
+
+// Regression: every poll (one per second in every open session) reloaded all questions, copied and rescanned
+// the whole session journal twice, and repainted the interface whether or not anything had changed.
+test("an idle poll reads neither the stored questions nor the session journal, and repaints nothing", async (t) => {
+  const f = fixture(t), mounted = mountedBadges(f);
+  f.start();
+  await f.call({ action: "ask", question: "Wait for me" }, "own");
+  f.tick();
+  const reads = f.reads(), widgets = f.widgets.length, renders = mounted.renders();
+  for (let i = 0; i < 20; i++) f.tick();
+  assert.deepEqual(f.reads(), reads, "nothing changed: no list and no journal copy");
+  assert.equal(f.widgets.length, widgets);
+  assert.equal(mounted.renders(), renders, "an unchanged badge is not repainted");
+  const external = new SqliteDecisionStore(f.path);
+  t.after(() => external.close());
+  external.resolve("project-a", "Q1", 1, "answered", "External answer");
+  f.tick();
+  assert.equal(f.reads().list, reads.list + 1, "one reload after a stored change");
+  assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0].message.content, /External answer/);
+  const settled = f.widgets.length;
+  assert.equal(f.widgets.at(-1)[1], undefined, "the last pending question is gone: the badge is withdrawn");
+  for (let i = 0; i < 20; i++) f.tick();
+  assert.equal(f.widgets.length, settled, "an absent badge is not withdrawn again on every poll");
+  assert.equal(f.reads().list, reads.list + 1);
+  f.entries.push({ type: "custom_message", ...f.messages[0].message });
+  f.tick();
+  assert.equal(f.reads().journal, reads.journal + 2, "the journal is read when it grew: once by the settings, once by the receipts");
+  assert.equal(f.messages.length, 1);
+});
+
+test("the badge is repainted when its counts change", async (t) => {
+  const f = fixture(t), mounted = mountedBadges(f);
+  f.start();
+  await f.call({ action: "ask", question: "First" }, "first");
+  const renders = mounted.renders();
+  const external = new SqliteDecisionStore(f.path);
+  t.after(() => external.close());
+  external.ask("project-a", { question: "Other", context: "", options: [], recommendation: "", sessionId: "other", toolCallId: "other" });
+  f.tick();
+  assert.equal(mounted.renders(), renders + 1);
+  assert.match(mounted.current().render(100)[0], /📥 2/);
+  f.tick(); f.tick();
+  assert.equal(mounted.renders(), renders + 1);
+});
+
+test("scrolling the open inbox and completing ids read the stored questions once", async (t) => {
+  const f = fixture(t);
+  f.ctx.mode = "tui";
+  const theme = { bg: (_color, text) => text, fg: (_color, text) => text, bold: (text) => text, italic: (text) => text, underline: (text) => text, strikethrough: (text) => text };
+  let pane;
+  f.ctx.ui.custom = (factory) => new Promise((resolve) => { pane = factory({ terminal: { rows: 30 }, requestRender() {} }, theme, {}, resolve); });
+  f.start();
+  for (let i = 0; i < 12; i++) await f.call({ action: "ask", question: `Question ${i}` }, `ask-${i}`);
+  const command = f.command("");
+  const lists = f.reads().list;
+  for (let i = 0; i < 10; i++) { pane.handleInput("\x1b[B"); pane.render(100); }
+  assert.match(pane.render(100).join("\n"), /▌ Q11/);
+  f.completions("Q"); f.completions("answer ");
+  assert.equal(f.reads().list, lists, "frames, key presses and completions reuse the questions read last");
+  pane.handleInput("\x1b");
+  await command;
 });
 
 // BG regression: toggle grammar must use the same full-prefix replacement as IDs.

@@ -10,7 +10,7 @@ import { DecisionsPane, type RetainedAnswers } from "./src/pane.ts";
 import { CONTEXT_TYPE, contextLine, summarizeContext } from "./src/context.ts";
 import { completeDecisionArguments } from "./src/complete.ts";
 import { currentSessionFirst } from "./src/order.ts";
-import { decisionVersion, deliveryHistory, fullToolVersion, indexMessage, NOTICE_LIMIT, NOTICE_TYPE, receipt, versionKey } from "./src/delivery.ts";
+import { decisionVersion, DeliveryLedger, fullToolVersion, indexMessage, NOTICE_LIMIT, NOTICE_TYPE, receipt, versionKey } from "./src/delivery.ts";
 
 const POLL_MS = 1000;
 const STATUS_KEY = "decisions";
@@ -77,12 +77,29 @@ interface BadgeRegistration {
   requestRender: (() => void) | null;
 }
 
+/** The project's questions as last read, reused until the store reports a change. */
+interface Snapshot {
+  generation: string;
+  /** Store order: ascending number. */
+  questions: readonly Decision[];
+  /** Inbox order: this session's questions first. */
+  ordered: readonly Decision[];
+  /** Pending questions of this session and of the project's other sessions. */
+  here: number;
+  other: number;
+  /** This session's questions that left their first revision: the only ones a notice can be owed for. */
+  resolved: readonly Decision[];
+}
+
 interface Binding {
   ctx: ExtensionContext;
   project: string;
   sessionId: string;
   store: DecisionStore | null;
-  delivered: Set<string>;
+  snapshot: Snapshot | null;
+  ledger: DeliveryLedger;
+  /** Revisions whose notice this binding enqueued; the journal shows them only once pi has delivered them. */
+  admitted: Set<string>;
   stop: () => void;
   repaint: (() => void) | null;
   pane: CustomViewToggle;
@@ -128,20 +145,43 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
       const active = pi.getActiveTools().filter((name) => name !== "decisions");
       pi.setActiveTools(enabled ? [...active, "decisions"] : active);
     }
-    if (!enabled) {
-      if (binding !== null) revokeBadge(binding);
+    // setWidget repaints the whole interface: the badge is withdrawn when it is shown, not on every poll.
+    if (!enabled && binding !== null && binding.badge !== null) {
+      revokeBadge(binding);
       ctx.ui.setWidget(STATUS_KEY, undefined);
     }
     return enabled;
   };
 
   const storeFor = (b: Binding): DecisionStore => {
-    if (b.store === null) b.store = deps.openStore(deps.databasePath);
+    if (b.store === null) {
+      b.store = deps.openStore(deps.databasePath);
+      b.snapshot = null;
+    }
     return b.store;
   };
 
-  const listForSession = (b: Binding): Decision[] =>
-    storeFor(b).list(b.project).toSorted(currentSessionFirst(b.sessionId));
+  /** Polls, key presses and frames all come here; the questions are read again only after a stored change. */
+  const snapshot = (b: Binding): Snapshot => {
+    const store = storeFor(b);
+    // Read before the list: a commit between the two leaves a stale generation, which only costs another read.
+    const generation = store.generation();
+    if (b.snapshot === null || b.snapshot.generation !== generation) {
+      const questions = store.list(b.project);
+      for (const q of questions) { Object.freeze(q.options); Object.freeze(q); }
+      const pending = questions.filter((q) => q.status === "pending");
+      const here = pending.filter((q) => q.sessionId === b.sessionId).length;
+      b.snapshot = {
+        generation, here, other: pending.length - here,
+        questions: Object.freeze(questions),
+        ordered: Object.freeze(questions.toSorted(currentSessionFirst(b.sessionId))),
+        resolved: Object.freeze(questions.filter((q) => q.sessionId === b.sessionId && q.revision !== 1)),
+      };
+    }
+    return b.snapshot;
+  };
+
+  const listForSession = (b: Binding): readonly Decision[] => snapshot(b).ordered;
 
   const dispose = (b: Binding): void => {
     revokeBadge(b);
@@ -169,18 +209,19 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
     try {
       if (!refreshSettings(b.ctx, false)) { b.repaint?.(); return; }
       const hasUI = b.ctx.hasUI;
-      const questions = storeFor(b).list(b.project);
+      const { here, other, resolved } = snapshot(b);
       if (hasUI) {
-        const pending = questions.filter((q) => q.status === "pending");
-        const here = pending.filter((q) => q.sessionId === b.sessionId).length;
-        const other = pending.length - here;
-        if (pending.length === 0) {
-          revokeBadge(b);
-          b.ctx.ui.setWidget(STATUS_KEY, undefined);
+        if (here + other === 0) {
+          if (b.badge !== null) {
+            revokeBadge(b);
+            b.ctx.ui.setWidget(STATUS_KEY, undefined);
+          }
         } else if (b.badge !== null) {
-          b.badge.here = here;
-          b.badge.other = other;
-          if (b.badge.requestRender !== null) b.badge.requestRender();
+          if (b.badge.here !== here || b.badge.other !== other) {
+            b.badge.here = here;
+            b.badge.other = other;
+            if (b.badge.requestRender !== null) b.badge.requestRender();
+          }
         } else {
           const badge: BadgeRegistration = { here, other, active: true, requestRender: null };
           const look = (): BorderBadge => {
@@ -211,18 +252,17 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
           b.badge = badge;
         }
       }
-      const history = deliveryHistory(b.ctx.sessionManager.getEntries(), b.project, b.sessionId);
-      for (const key of history.full) b.delivered.add(key);
+      const delivered = b.ledger.read(b.ctx.sessionManager).full;
       let admitted = 0;
-      for (const q of questions) {
-        if (!notifyAnswers || admitted >= NOTICE_LIMIT || q.sessionId !== b.sessionId || q.revision === 1) continue;
+      for (const q of notifyAnswers ? resolved : []) {
+        if (admitted >= NOTICE_LIMIT) break;
         const key = versionKey(q);
-        if (b.delivered.has(key)) continue;
+        if (delivered.has(key) || b.admitted.has(key)) continue;
         pi.enqueueMessage({
           customType: NOTICE_TYPE, content: notice(q, b.sessionId), display: true,
           details: { ...receipt(b.project, b.sessionId, "full", [q]), id: q.id, revision: q.revision, status: q.status },
         }, { triggerTurn: true, deliverAs: "steer" });
-        b.delivered.add(key);
+        b.admitted.add(key);
         admitted++;
       }
       b.repaint?.();
@@ -271,8 +311,11 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
     refreshSettings(ctx, true);
     try {
       const project = deps.projectFor(ctx.cwd);
-      const delivered = deliveryHistory(ctx.sessionManager.getEntries(), project, ctx.sessionManager.getSessionId()).full;
-      const b: Binding = { ctx, project, sessionId: ctx.sessionManager.getSessionId(), store: null, delivered,
+      const sessionId = ctx.sessionManager.getSessionId();
+      const ledger = new DeliveryLedger(project, sessionId);
+      // An invalid receipt in the journal fails the start, before anything is published.
+      ledger.read(ctx.sessionManager);
+      const b: Binding = { ctx, project, sessionId, store: null, snapshot: null, ledger, admitted: new Set(),
         stop: () => {}, repaint: null, pane: new CustomViewToggle(), retainedAnswers: new Map(), badge: null, failure: null };
       binding = b;
       refresh(b);
@@ -342,10 +385,9 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
   pi.on("before_agent_start", (_event, ctx) => {
     if (!refreshSettings(ctx, false)) return;
     const b = active(ctx);
-    const questions = storeFor(b).list(b.project);
+    const { questions } = snapshot(b);
     if (questions.length === 0) return;
-    const history = deliveryHistory(ctx.sessionManager.getEntries(), b.project, b.sessionId);
-    const update = indexMessage(questions, b.sessionId, history);
+    const update = indexMessage(questions, b.sessionId, b.ledger.read(ctx.sessionManager));
     if (update === null) return;
     return { message: {
       customType: CONTEXT_TYPE, display: true, content: update.content,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { deliveryHistory, fullToolVersion, indexMessage, receipt, versionKey, type IndexMessage, type JournalEntry } from "../src/delivery.ts";
+import type { JournalSource } from "@ponygirls/pi-settings";
+import { DeliveryLedger, deliveryHistory, fullToolVersion, indexMessage, receipt, versionKey, type DeliveryHistory, type IndexMessage, type JournalEntry } from "../src/delivery.ts";
 import type { Decision } from "../src/store.ts";
 
 function decision(number: number, patch: Partial<Decision>): Decision {
@@ -123,4 +124,38 @@ test("own answer notices and tool receipts are distinct from discovery and survi
   assert.equal(indexMessage([q], "s", history), null);
   assert.equal(deliveryHistory([entry], "p", "fork").full.size, 0);
   assert.throws(() => deliveryHistory([{ ...entry, details: { ...receipt("p", "s", "full", [q]), records: [{}] } }], "p", "s"), /Invalid decisions delivery record/);
+});
+
+// The poll and every prompt read the history; a session's journal reaches tens of thousands of entries.
+test("the ledger reads the journal once, then only what was appended, and agrees with a scan of the whole journal", () => {
+  const entries: JournalEntry[] = [];
+  let copies = 0;
+  const journal = { getSessionId: () => "s", getLeafId: () => (entries.length === 0 ? null : `entry-${entries.length}`),
+    getEntries: () => { copies++; return entries; } } as unknown as JournalSource;
+  const ledger = new DeliveryLedger("p", "s");
+  const plain = (history: DeliveryHistory) => ({ initialized: history.initialized, versions: [...history.versions], full: [...history.full].sort() });
+  const outcome = (read: () => DeliveryHistory) => { try { return plain(read()); } catch (error) { return String(error); } };
+  const agree = (step: string) => assert.deepEqual(outcome(() => ledger.read(journal)), outcome(() => deliveryHistory(entries, "p", "s")), step);
+  agree("empty journal");
+  const pending = decision(1, {}), answered = decision(2, { status: "answered", answer: "yes", revision: 2, sessionId: "s" });
+  entries.push({ type: "message", message: { role: "user" } }, persisted(indexMessage([pending, answered], "s", empty())!));
+  agree("index receipt");
+  entries.push({ type: "custom_message", customType: "decisions-answer", details: { ...receipt("p", "s", "full", [answered]), id: answered.id, revision: answered.revision } });
+  agree("full notice");
+  const read = decision(1, { status: "dismissed", revision: 3 });
+  entries.push({ type: "message", message: { role: "toolResult", toolName: "decisions", details: read, content: [{ type: "text", text: JSON.stringify(read) }] } });
+  agree("tool result");
+  entries.push({ type: "custom_message", customType: "decisions-answer", details: { ...receipt("another-project", "s", "full", [decision(9, { revision: 4 })]), id: "Q9", revision: 4 } },
+    { type: "custom_message", customType: "decisions-answer", details: { ...receipt("p", "fork", "full", [decision(8, { revision: 5 })]), id: "Q8", revision: 5 } });
+  agree("another project and another session");
+  const before = copies;
+  for (let i = 0; i < 50; i++) assert.ok(ledger.read(journal).full.has("Q1:3"));
+  assert.equal(copies, before, "an unchanged journal is not read again");
+  entries.push({ type: "custom_message", customType: "decisions-context", details: { ...receipt("p", "s", "changes", []), records: [{}] } });
+  assert.throws(() => ledger.read(journal), /Invalid decisions delivery record/);
+  agree("an invalid receipt is a fault");
+  entries.push({ type: "custom_message", customType: "decisions-answer", details: { ...receipt("p", "s", "full", [decision(3, { revision: 2 })]), id: "Q3", revision: 2 } });
+  agree("the fault stays: the invalid receipt is still in the journal");
+  entries.length = 0;
+  agree("a journal that does not continue the one read starts again");
 });
