@@ -1301,7 +1301,8 @@ test("overview: a settings fault asks for attention and is said with its message
   assert.deepEqual(inboxOverview(SETTINGS_FAULT, { kind: "unread" }),
     { state: { text: "not read · settings error", state: "attention" }, facts: [[UNREAD_FACT, FAULT_FACT]] });
   const long = inboxOverview({ state: "fault", source: `settings error: ${"y".repeat(100)}` }, { kind: "unread" });
-  assert.deepEqual(long.facts[0][1].value[1], { text: `settings error: ${"y".repeat(64)}…` });
+  // Cut to 80 characters, the ellipsis included: 16 of the prefix, 63 of the message.
+  assert.deepEqual(long.facts[0][1].value[1], { text: `settings error: ${"y".repeat(63)}…` });
 });
 
 test("overview: a store that fails is an error with its message, whatever the automation", () => {
