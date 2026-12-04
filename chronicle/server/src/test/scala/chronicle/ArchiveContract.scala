@@ -17,8 +17,8 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
   override def toString: String = "MemoryAttempt"
 }
 /** The in-memory archive's pin of a raw file ([[RawStore.Pin]]): the files of the pinned revision as the pin's call
-  * found them, and the archive that answered it. */
-private final class MemoryRawPin(val archive: DummyArchive,val id: UUID,val revision: Int,val file: RawFileInfo,val windowBytes: Int,val files: List[RawFile]) extends RawStore.Pin
+  * found them, and the store that answered it (one `raws` of an archive). */
+private final class MemoryRawPin(val issuer: RawStore,val id: UUID,val revision: Int,val file: RawFileInfo,val windowBytes: Int,val files: List[RawFile]) extends RawStore.Pin
 /** The in-memory archive: one object and one lock for every port of the archive, as the PostgreSQL adapters share one
   * database. `clock` is the store's clock: leases and holds are judged by it alone, as PostgreSQL judges them by the
   * database's. It stands as the first start of `config` with `catalog` left it: the users `config` declares, each with
@@ -734,8 +734,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   private def judging[A](judged: AccountReading => Unit)(read: => A): A = accounts.read { unit => judged(unit); read }
   /** The raw files in windows of `windowBytes` ([[RawStore]]), over this archive's state: the same sources, revisions,
     * users and sharing that every other port of the archive answers from. `raw` is the archive's own. Strict: it
-    * refuses a window that is not within its file, a window larger than its pin's size, and a pin that this archive
-    * did not answer. */
+    * refuses a window that is not within its file, a window larger than its pin's size, and a pin that this store
+    * did not answer: a fabricated one, and the pin of another `raws` of the same archive. */
   def raws(windowBytes: Int): RawStore = {
     require(windowBytes>=1,"a window holds at least one byte")
     new RawStore {
@@ -748,11 +748,11 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         head(reader,id)
         val files=rawFiles(id,revision)
         val found=described(files).find(_.index==file).getOrElse(throw DomainError("not-found","raw file not found"))
-        new MemoryRawPin(DummyArchive.this,id,revision,found,windowBytes,files)
+        new MemoryRawPin(this,id,revision,found,windowBytes,files)
       }
       def window(reader: String,judged: AccountReading => Unit,pin: RawStore.Pin,from: Long,until: Long): Array[Byte] = {
         val pinned=pin match {
-          case own: MemoryRawPin if own.archive eq DummyArchive.this => own
+          case own: MemoryRawPin if own.issuer eq this => own
           case _ => throw new IllegalArgumentException("a raw window of a pin that this store did not answer")
         }
         judging(judged) {

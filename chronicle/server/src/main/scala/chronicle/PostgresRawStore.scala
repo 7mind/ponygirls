@@ -20,7 +20,8 @@ import scala.util.Using
   * store) and is stated in each pin; a window larger than its pin's size is answered as any other, up to 2^31-1
   * bytes. ''The raw read bound'' is judged of the revision's size as the store keeps it (an epoch revision's column,
   * the sum of the sizes of a legacy snapshot's files), before a file is built. Nothing is kept between calls: no
-  * cursor, no lock, and no transaction spans two windows.
+  * cursor, no lock, and no transaction spans two windows. A pin is bound to the adapter that answered it: `window`
+  * refuses any other pin before it opens its transaction, a pin of another adapter over the same database among them.
   *
   * The statements are those that `PostgresArchive.raw` and `RawStream` sent on their own transactions before the raw
   * files had a port, each text, order and unit as it was. */
@@ -60,12 +61,12 @@ private[chronicle] final class PostgresRawStore(db: Database,archive: PostgresAr
   def pin(reader: String,judged: AccountReading => Unit,id: UUID,revision: Int,file: Int): RawStore.Pin = authorized(reader,judged,id) { c =>
     val stored=content(c,id,revision)
     val found=rawFiles(c,stored).find(_.index==file).getOrElse(throw DomainError("not-found","raw file not found"))
-    Pinned(stored,found,stored match { case _: RevisionContent.Epoch => policy.epochWindowBytes; case _: RevisionContent.Legacy => policy.legacyWindowBytes })
+    Pinned(this,stored,found,stored match { case _: RevisionContent.Epoch => policy.epochWindowBytes; case _: RevisionContent.Legacy => policy.legacyWindowBytes })
   }
   /** Each window holds exactly its bytes or fails: the caller's response then ends short of its length, never with other bytes. */
   def window(reader: String,judged: AccountReading => Unit,pin: RawStore.Pin,from: Long,until: Long): Array[Byte] = {
     val pinned=pin match {
-      case own: Pinned => own
+      case own: Pinned if own.store eq this => own
       case _ => throw new IllegalArgumentException("a raw window of a pin that this store did not answer")
     }
     authorized(reader,judged,pinned.content.id) { c =>
@@ -79,8 +80,9 @@ private[chronicle] final class PostgresRawStore(db: Database,archive: PostgresAr
 }
 
 private[chronicle] object PostgresRawStore {
-  /** PostgreSQL's pin: where the pinned revision's content is stored, as the pin's call resolved it. */
-  private final case class Pinned(content: RevisionContent,file: RawFileInfo,windowBytes: Int) extends RawStore.Pin {
+  /** PostgreSQL's pin: where the pinned revision's content is stored, as the pin's call resolved it, and the adapter
+    * that answered it, whose windows alone it is good for (another adapter over the same database states other sizes). */
+  private final case class Pinned(store: PostgresRawStore,content: RevisionContent,file: RawFileInfo,windowBytes: Int) extends RawStore.Pin {
     def id: UUID = content.id
     def revision: Int = content.revision
   }
