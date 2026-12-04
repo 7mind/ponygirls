@@ -5,6 +5,13 @@ import { toHast } from 'mdast-util-to-hast';
 import { raw } from 'hast-util-raw';
 import { toHtml } from 'hast-util-to-html';
 
+/** On a control of the document that has a `name`: that name, the key of the control's value. */
+export const KEY_ATTRIBUTE = 'data-manure-key';
+/** On the glyph of a task-list item: its number in the document, from 1. */
+export const TASK_ATTRIBUTE = 'data-manure-task';
+export const COMPLETED_TASK = 'Completed task';
+const NAMED_CONTROLS = new Set(['input', 'textarea', 'select', 'button']);
+
 /** @typedef {{start:number, end:number, markdown:boolean}} SourceRange */
 /** @typedef {{kind:'section'|'table', start:number, end:number}} MarkdownSource */
 
@@ -33,7 +40,8 @@ function htmlLines(node, text) {
   });
 }
 
-/** Render with original UTF-16 offsets. Returned HTML still requires sanitization. */
+/** Render with original UTF-16 offsets. Returned HTML still requires sanitization. A control with a `name` carries
+ * it as `data-manure-key`, the glyph of a task-list item its number as `data-manure-task`. */
 export function renderMarkdown(text) {
   // Match the existing GFM dialect: footnote-like syntax is a reference link,
   // not a generated footnote section with no original heading source.
@@ -44,13 +52,15 @@ export function renderMarkdown(text) {
   const htmlMaps = [];
   // Uploaded attributes cannot impersonate generated nodes during HTML repair.
   const nonce = [...crypto.getRandomValues(new Uint32Array(4))].map(value => value.toString(16)).join('-');
+  let tasks = 0;
   visit(html, node => {
     if (node.type === 'raw') htmlMaps.push(...htmlLines(node, text));
     if (node.type !== 'element') return;
     if (node.tagName === 'input') {
       const checked = node.properties.checked;
       node.tagName = 'span';
-      node.properties = {role:'img', ariaLabel:checked ? 'Completed task' : 'Incomplete task'};
+      // Only the task-list items of the Markdown itself are numbered: raw HTML has not been parsed yet.
+      node.properties = {role:'img', ariaLabel:checked ? COMPLETED_TASK : 'Incomplete task', dataManureTask:`${nonce}-${++tasks}`};
       node.children = [{type:'text', value:checked ? '☑' : '☐'}];
     }
     if (node.position) {
@@ -78,6 +88,14 @@ export function renderMarkdown(text) {
       saved = generated.get(node.properties.dataManureGenerated);
       delete node.properties.dataManureGenerated;
       delete node.properties.dataManureSource;
+      // What the document declares for editing, whatever the upload wrote in these attributes itself.
+      const task = node.properties.dataManureTask;
+      delete node.properties.dataManureTask;
+      delete node.properties.dataManureKey;
+      if (typeof task === 'string' && task.startsWith(`${nonce}-`)) node.properties.dataManureTask = task.slice(nonce.length + 1);
+      else if (NAMED_CONTROLS.has(node.tagName) && typeof node.properties.name === 'string' && node.properties.name !== '') {
+        node.properties.dataManureKey = node.properties.name;
+      }
     }
     if (saved) ranges.set(node, saved);
     else if (node.position && node.position.start && node.position.end) ranges.set(node, {start:originalOffset(node.position.start.offset, false), end:originalOffset(node.position.end.offset, true), markdown:false});
