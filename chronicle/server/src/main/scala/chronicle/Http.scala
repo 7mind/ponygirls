@@ -16,7 +16,7 @@ import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
 
 final class Http(config: Config,auth: Auth,app: Application,archive: SessionArchive,mcp: Mcp,logger: logstage.IzLogger,webRoot: Http.WebRoot,protocol: VersionedWire,rpc: BrowserRpc,controls: BrowserControlAdmission,liveness: Http.SocketLiveness,snapshots: SnapshotAdmission,uploads: UploadStore,raw: RawStream,record: OperationRecord) {
-  private val socketQueueCapacity = 32
+  private[chronicle] val socketQueueCapacity = 32
   private val retryableCloseCode = 1013
   private val normalCloseCode = 1000
   private def header(r: Request[IO],key: String): Option[String] = r.headers.get(CIString(key)).map(_.head.value)
@@ -458,11 +458,14 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         case _ => send(envelope)
       }
     }
+    // An operation answered with a handle ends when the outgoing stream reads the handle: it has no record.
+    recorded = (identity: Identity,envelope: ClientEnvelope,operation: IO[BrowserReply]) =>
+      if(rpc.answersWithHandle(envelope.operation)) operation
+      else record(OperationRecord.Transport.Browser,envelope.operation.getClass.getSimpleName,identity.user.id,Http.socketOutcome)(operation)
     execute = (envelope: ClientEnvelope,connection: McpRunConnection,control: Boolean) => closed.get.ifM(IO.unit,
       negotiated.get.flatMap { version =>
         val action=IO.blocking(auth.browser(cookie(r))).flatMap { identity =>
-          record(OperationRecord.Transport.Browser,envelope.operation.getClass.getSimpleName,identity.user.id,Http.socketOutcome)(
-            rpc.execute(identity,envelope,version.getOrElse(throw DomainError("protocol-error","Hello required")),connection))
+          recorded(identity,envelope,rpc.execute(identity,envelope,version.getOrElse(throw DomainError("protocol-error","Hello required")),connection))
         }
         (if(control) controls.run(action) else action).flatMap(reply => enqueue(Http.SocketOutput.Reply(reply)))
       }.handleErrorWith(failure => error(envelope.requestId,Http.socketFailure(failure))))
@@ -488,7 +491,8 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
                     case _: Operation.Ping => rpc.ordinary(identity,envelope,ready.get).flatMap(result => enqueue(Http.SocketOutput.Reply(BrowserReply.Ordinary(ServerEnvelope(envelope.requestId,result),identity))))
                     case operation =>
                       val selected=if(rpc.isControl(operation)) controlQueue else operations
-                      selected.tryOffer(envelope).flatMap(accepted => if(accepted) IO.unit else error(envelope.requestId,DomainError("unavailable","socket operation queue is full")))
+                      // Refused, the operation ends here: recorded, then answered below as before.
+                      selected.tryOffer(envelope).flatMap(accepted => if(accepted) IO.unit else recorded(identity,envelope,IO.raiseError(DomainError("unavailable","socket operation queue is full"))).void)
                   }
                 }
               }).handleErrorWith { case d: DomainError => error(envelope.requestId,d); case _ => error(envelope.requestId,DomainError("unavailable","operation failed")) }
