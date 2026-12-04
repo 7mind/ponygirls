@@ -39,6 +39,41 @@ test("a malformed summary and a throw without a displayable message are failed r
   assert.deepEqual(rows.map((row) => row.summary.facts[0]![0]!.value[0]!.text), ["summary.state.state is not a state", "no message", "no message"]);
 });
 
+// A throw is foreign code's: it need not be an Error, and an Error need not have a message that is a text.
+test("whatever a summary throws is that entry's failed row: the reading itself never throws", () => {
+  const thrower = (id: string, thrown: () => unknown) => ({ ...entry(id, id, "◆", PONY_ORDER.tools, []), summary: (): never => { throw thrown(); } });
+  const hostile = [
+    thrower("bare", () => Object.create(null)),
+    thrower("number", () => Object.assign(new Error("x"), { message: 42 })),
+    thrower("getter", () => Object.defineProperty(new Error("x"), "message", { get() { throw new Error("no message for you"); } })),
+    thrower("nothing", () => undefined),
+    thrower("symbol", () => Symbol("a text form after all")),
+  ];
+  const rows = readRows([...hostile, ENTRIES[1]!], board());
+  assert.deepEqual(rows.slice(0, 5).map((row) => row.summary.state), hostile.map(() => ({ text: FAILED_STATE, state: "error" })));
+  assert.deepEqual(rows.slice(0, 5).map((row) => row.summary.facts), ["no message", "no message", "no message", "no message", "Symbol(a text form after all)"]
+    .map((text) => [[{ label: "Error", value: [{ text, state: "error" }] }]]));
+  assert.equal(rows[5]!.summary.state.text, "nothing pending", "the entry after them is read");
+});
+
+// The contract's summary is synchronous. One that returns a promise is malformed, and a rejection nobody
+// handles ends the process: the overview takes it.
+test("a summary that returns a promise is a failed row, and its rejection is nobody else's", async () => {
+  const unhandled: unknown[] = [];
+  const listen = (reason: unknown): void => { unhandled.push(reason); };
+  process.on("unhandledRejection", listen);
+  try {
+    const eager = { ...entry("eager", "Eager", "◆", PONY_ORDER.tools, []), summary: (() => Promise.reject(new Error("rejected later"))) as never };
+    const rows = readRows([eager, ENTRIES[1]!], board());
+    assert.deepEqual(rows[0]!.summary, { state: { text: FAILED_STATE, state: "error" },
+      facts: [[{ label: "Error", value: [{ text: "summary returned a promise: it must be synchronous", state: "error" }] }]] });
+    assert.equal(rows[1]!.summary.state.text, "nothing pending");
+    // Node reports an unhandled rejection after the microtasks of the turn it was made in.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+  } finally { process.off("unhandledRejection", listen); }
+});
+
 test("the title counts what is not quiet, worst first, in the singular and the plural", () => {
   const state = board();
   assert.deepEqual(stateCounts(readRows(ENTRIES, state)), [{ text: "1 needs you", state: "attention" }]);

@@ -4,7 +4,7 @@
  * hint line. While it is open it reads every summary again once a second. All
  * texts come checked from the kit's contract, which removes control characters.
  */
-import { Key, decodeKittyPrintable, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { Key, decodeKittyPrintable, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeyId, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
   HINT, KEY, MARKER_WIDTH, PONY_ENTER, PONY_GROUP_SPAN, PanelLayout, factLines, frameRule, frameTitle, hintAt, keyHints, listRow, stateColor,
   type InlinePane, type KeyHint, type PanelParts, type PonyAction, type PonyEntry, type Span, type UiState, type UiTheme,
@@ -63,6 +63,16 @@ interface Geometry {
   hintRow: number;
   hintSpans: readonly (readonly Span[])[];
   hints: readonly Hint[];
+}
+
+/**
+ * Whether the input is an action's key. A character arrives as itself, or as an escape sequence from a
+ * terminal that reports every key that way: kitty's protocol, or xterm's modifyOtherKeys, which pi switches
+ * on where kitty's is missing. A shifted character such as `?` comes with or without the key it is typed on.
+ */
+function pressed(data: string, key: string): boolean {
+  if (key === PONY_ENTER) return matchesKey(data, Key.enter);
+  return data === key || decodeKittyPrintable(data) === key || matchesKey(data, key as KeyId);
 }
 
 export class PonyPane<Context> extends PanelLayout implements InlinePane {
@@ -158,9 +168,7 @@ export class PonyPane<Context> extends PanelLayout implements InlinePane {
     else if (matchesKey(data, Key.end)) this.select(this.rows.length - 1);
     else if (matchesKey(data, Key.tab)) this.toggleAll();
     else if (row !== null) {
-      // A terminal that reports every key as an escape sequence sends letters that way too.
-      const typed = matchesKey(data, Key.enter) ? PONY_ENTER : decodeKittyPrintable(data) ?? data;
-      const action = row.entry.actions.find((candidate) => candidate.key === typed);
+      const action = row.entry.actions.find((candidate) => pressed(data, candidate.key));
       if (action !== undefined) this.run(action);
     }
     this.deps.requestRender();
