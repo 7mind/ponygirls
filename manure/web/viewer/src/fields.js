@@ -55,22 +55,19 @@ export function controlKind({ tag, type, valued, multiple }) {
 }
 
 /**
- * The controls of a document, in its order (`{ key, kind, scope }`; `scope`: of a radio, what the browser groups it
- * by beside its name: the form it belongs to), as groups by key: `groups` maps a key to its kind and to the indices
- * of its controls, in the order in which keys first occur; `unbound` are the indices of the controls that take no
- * part (no key, no kind, a second control of a kind that admits one, a kind other than its key's, a radio in another
- * scope than the first radio of its key). Controls of one key with one value are one choice shown more than once.
+ * The controls of a document, in its order (`{ key, kind }`), as groups by key: `groups` maps a key to its kind and
+ * to the indices of its controls, in the order in which keys first occur; `unbound` are the indices of the controls
+ * that take no part (no key, no kind, a second control of a kind that admits one, a kind other than its key's).
  */
 export function groupControls(controls) {
   const groups = new Map();
-  const scopes = new Map();
   const unbound = [];
-  controls.forEach(({ key, kind, scope }, index) => {
+  controls.forEach(({ key, kind }, index) => {
     const group = groups.get(key);
     if (key === null || kind === null) unbound.push(index);
-    else if (!group) { groups.set(key, { kind, members: [index] }); scopes.set(key, scope); }
-    else if (group.kind !== kind || !SEVERAL.has(kind) || (kind === RADIO && scopes.get(key) !== scope)) unbound.push(index);
-    else group.members.push(index);
+    else if (!group) groups.set(key, { kind, members: [index] });
+    else if (group.kind === kind && SEVERAL.has(kind)) group.members.push(index);
+    else unbound.push(index);
   });
   return { groups, unbound };
 }
@@ -100,19 +97,10 @@ export function shownValue(kind, choices, value, declared, text) {
 function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 
 /**
- * Whether the controls of `key` show something of their reader's that is not `reference`. Radios of which none is
- * chosen show nothing of anybody's: there is no value to write for them, and nothing to keep.
- */
-export function entered(fields, key, reference) {
-  const current = fields.read(key);
-  return !(fields.kind(key) === RADIO && current === null) && !same(current, reference);
-}
-
-/**
  * The state of a form over the stored values of its artifact. `fields` is the form: `keys` (those of every kind but
- * buttons), and for a key `kind(key)`, `choices(key)`, `declared(key)` (what its controls show as the document
- * declares them), `read(key)` (what they show now), `show(key, value)` and `normal(key, value)` (what they show
- * when `value` is shown in them: a single-line field has no line breaks).
+ * buttons), and for a key `kind(key)`, `choices(key)`, `read(key)` (what its controls show now), `show(key, value)`
+ * and `normal(key, value)` (what they show when `value` is shown in them: a single-line field has no line breaks).
+ * What the controls show when the form is created is what the document declares.
  *
  * A key is unsaved while somebody changed its controls and they show another value than the stored one would;
  * only unsaved keys are written, so a reader who changes nothing writes nothing, whatever the document declares.
@@ -121,11 +109,8 @@ export class FormState {
   #fields; #declared; #base; #touched = new Set(); #sent = new Map();
   constructor(fields) {
     this.#fields = fields;
-    this.#declared = new Map(fields.keys.map(key => [key, fields.declared(key)]));
+    this.#declared = new Map(fields.keys.map(key => [key, fields.read(key)]));
     this.#base = new Map(this.#declared);
-    // What a control shows beyond what the document declares was entered before the form existed (while the page
-    // or its values loaded, or by the browser restoring a page): somebody's change, and unsaved.
-    for (const key of fields.keys) if (entered(fields, key, this.#declared.get(key))) this.#touched.add(key);
   }
   /**
    * Takes `values` as the stored ones (`json`: their JSON texts). A key whose reader changed its controls since the
@@ -135,8 +120,9 @@ export class FormState {
    */
   apply(values, json) {
     for (const key of this.#fields.keys) {
+      const current = this.#fields.read(key);
       const accounted = this.#sent.has(key) ? this.#sent.get(key) : this.#base.get(key);
-      const kept = this.#touched.has(key) && entered(this.#fields, key, accounted);
+      const kept = this.#touched.has(key) && !same(current, accounted);
       const stored = Object.hasOwn(values, key);
       // The value as the controls show it: what a reader's untouched control is compared with.
       const shown = this.#fields.normal(key, shownValue(this.#fields.kind(key), this.#fields.choices(key), stored ? values[key] : undefined,
@@ -144,14 +130,13 @@ export class FormState {
       this.#base.set(key, shown);
       if (kept) continue;
       this.#touched.delete(key);
-      // A control that shows the value already is left alone: of choices with one value the document's own stays.
-      if (!same(this.#fields.read(key), shown)) this.#fields.show(key, shown);
+      if (!same(current, shown)) this.#fields.show(key, shown);
     }
     this.#sent.clear();
   }
   /** Somebody changed the controls of `key`. */
   touch(key) { if (this.#base.has(key)) this.#touched.add(key); }
-  #unsaved(key) { return this.#touched.has(key) && entered(this.#fields, key, this.#base.get(key)); }
+  #unsaved(key) { return this.#touched.has(key) && !same(this.#fields.read(key), this.#base.get(key)); }
   /** The unsaved keys, in the order of the document. */
   unsaved() { return this.#fields.keys.filter(key => this.#unsaved(key)); }
   /** What a save writes: the unsaved keys with what their controls show. The form remembers what it gave until the

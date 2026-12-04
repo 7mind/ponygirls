@@ -151,8 +151,7 @@ manure editable <id> off                                # close; the values stay
   named button saves at once with its own value. A key exists only after a
   reader changed its control.
 - **HTML**: `import { load, save } from './__manure/editable.js'` reads and
-  writes any JSON; `<body data-manure-bind>` with a `<button data-manure-save>`
-  binds the page's named controls without code.
+  writes any JSON from the page's own code.
 - Limits per artifact: 256 keys, 64 KiB a value, 1 MiB of values, 20,000 edits
   or 16 MiB of history (then edits are refused; history is never dropped); 60
   writes a minute per client from content pages.

@@ -74,21 +74,14 @@ Spaced: <input type="text" name=" spaced ">
 
 <input type="radio" name="a" value="1" checked> <input type="radio" name="manure-choice-1" value="2" checked>
 
-<input type="checkbox" name="dup" value="v" checked> <input type="checkbox" name="dup" value="v">
-
-<select name="same"><option value="s">first</option><option value="s" selected>second</option><option value="c">third</option></select>
-
 <textarea name="LONGNAME"></textarea>
 
 <textarea name=""></textarea>
 
-<input type="radio" name="twice" value="s" checked> <input type="radio" name="twice" value="s" checked>
-
-Fixed: <input type="text" name="fixed" value="shown" readonly> <input type="text" name="off" value="declared off" disabled>
+Off: <input type="text" name="off" value="declared off" disabled>
 
 <select name="none" size="2"><option>Q</option><option>A</option></select>
 
-<select name="multi" multiple><option value="a">A1</option><option value="b">B</option><option value="a" selected>A2</option></select>
 """.replace(b"LONGNAME", b"x" * 129)
 
 # A field of one line and a text area, for stored values that they show differently from how they are stored.
@@ -145,96 +138,6 @@ NESTED = b"""<!doctype html><meta charset="utf-8"><title>Nested</title><pre id="
 </script>
 """
 
-BOUND = b"""<!doctype html><meta charset="utf-8"><title>Bound</title>
-<body data-manure-bind>
-<form action="https://attacker.invalid/submit"><input type="text" name="reviewer"></form>
-<label><input type="checkbox" name="approved"> Approved</label>
-<label><input type="radio" name="size" value="s"> S</label> <label><input type="radio" name="size" value="m" checked> M</label>
-<select name="colour"><option>red</option><option selected>blue</option></select>
-<input type="number" name="count" value="3">
-<button id="save" data-manure-save>Save</button> <span id="status" data-manure-status></span>
-<button name="decision" value="ship">Ship</button>
-<script type="module" src="__manure/editable.js"></script>
-</body>
-"""
-
-
-# A form whose root is a form element with a control named as one of its own members, and controls that were changed
-# before the script bound them.
-EARLY = b"""<!doctype html><meta charset="utf-8"><title>Early</title>
-<form data-manure-bind action="https://attacker.invalid/submit">
-<input type="text" name="early"> <input type="text" name="querySelectorAll"> <input type="text" name="addEventListener">
-<select name="tone"><option>low</option><option selected>mid</option><option>high</option></select>
-<label><input type="checkbox" name="kept" checked> Kept</label>
-<button id="send">Send</button> <span id="status" data-manure-status></span>
-</form>
-<script>
-  document.querySelector('[name=early]').value = 'typed early';
-  document.querySelector('[name=tone]').value = 'high';
-  // What became of each submission of the form, read once every listener has had it. On the document: this form
-  // has a control named addEventListener, which stands before the form's own method of that name.
-  document.addEventListener('submit', event => setTimeout(() => {
-    document.body.dataset.submits = (document.body.dataset.submits ?? '') + (event.defaultPrevented ? 'held ' : 'sent ');
-  }));
-</script>
-<script type="module" src="__manure/editable.js"></script>
-"""
-
-# Radios of one name in two forms of one bound element: the browser makes two groups of them, and the form is the
-# first one's. The page declares the radio of the second form chosen.
-GROUPS = b"""<!doctype html><meta charset="utf-8"><title>Groups</title>
-<body data-manure-bind>
-<form><label><input type="radio" name="r" value="a"> A</label> <label><input type="radio" name="r" value="c"> C</label></form>
-<form><label><input type="radio" name="r" value="b" checked> B</label></form>
-<button id="save" data-manure-save>Save</button>
-<script type="module" src="__manure/editable.js"></script>
-</body>
-"""
-
-# What takes no part in a form of a page, and what the page decides before the values are read: two radios of one
-# value, a name that is no key, a button around a save element, a control inside a save element, a control that the
-# page adds after the script ran, and a start value that the page computes while the values are read (the second
-# module runs once the first has started to read them).
-RULES = b"""<!doctype html><meta charset="utf-8"><title>Rules</title>
-<body data-manure-bind>
-<input type="radio" name="twice" value="s" checked> <input type="radio" name="twice" value="s" checked>
-<input type="text" name="fixed" value="shown" readonly>
-<input type="text" name="k">
-<input type="text" name="computed">
-<input type="text" name="">
-<button id="around" name="d" value="yes"><span id="inner" data-manure-save>Save</span></button>
-<div data-manure-save><input type="text" name="inside"></div>
-<span id="status" data-manure-status></span>
-<script type="module" src="__manure/editable.js"></script>
-<script type="module">
-  document.body.append(Object.assign(document.createElement('input'), { type: 'text', name: 'late' }));
-  document.querySelector('[name=computed]').defaultValue = 'computed by the page';
-</script>
-</body>
-"""
-
-# A page whose values cannot be read: its controls stay as the page made them.
-FAILING = b"""<!doctype html><meta charset="utf-8"><title>Failing</title>
-<body data-manure-bind>
-<input type="checkbox" name="c" value="v"> <input type="checkbox" name="c" value="v" checked>
-<input type="text" name="t" value="as written" disabled>
-<script type="module" src="__manure/editable.js"></script>
-</body>
-"""
-
-# A page that follows the state of its form by the event alone.
-FOLLOWING = b"""<!doctype html><meta charset="utf-8"><title>Following</title>
-<body data-manure-bind>
-<input type="text" name="note"> <span id="status" data-manure-status></span>
-<script>
-  document.body.addEventListener('manure:state', event => {
-    document.body.dataset.seen = (document.body.dataset.seen ?? '') + event.detail.phase + ':' + event.detail.error + ' ';
-  });
-</script>
-<script type="module" src="__manure/editable.js"></script>
-</body>
-"""
-
 
 class EditableBrowserTests(unittest.TestCase):
     def run_editable(self, mode):
@@ -280,12 +183,11 @@ class EditableBrowserTests(unittest.TestCase):
         current(bf.cp.Command_SetEditable(records["emptied"]["artifact_id"], False))
         upload("pdf", {"controls.md": PDF_FORM})
         current(bf.cp.Command_PutValues(records["pdf"]["artifact_id"], bf.cp.ValueChange([bf.cp.ValueEntry("k", '"Alice"')], [])))
-        upload("forms", {"early.html": EARLY, "groups.html": GROUPS, "following.html": FOLLOWING, "rules.html": RULES, "failing.html": FAILING}, kind="dir")
         # Stored as an agent may store them: an object written over several lines, and a string with a carriage return.
         upload("lines", {"lines.md": LINES})
         current(bf.cp.Command_PutValues(records["lines"]["artifact_id"], bf.cp.ValueChange(
             [bf.cp.ValueEntry("k", '{\n"n":1\n}'), bf.cp.ValueEntry("t", '"a\\r\\nb"')], [])))
-        upload("page", {"index.html": INDEX, "sub/page.html": NESTED, "bound.html": BOUND}, kind="dir")
+        upload("page", {"index.html": INDEX, "sub/page.html": NESTED}, kind="dir")
         payload = {"base": fix.api_base, "token": fix.identity.token, "core": bf.playwright_core_path(), "browser": bf.chromium_bin(),
                    "mode": mode, "resolver": bf.HOST_RESOLVER_RULES, "records": records}
         result = subprocess.run([bf.node_bin(), str(Path(__file__).resolve().parent / "browser/editable.mjs")],
@@ -295,7 +197,7 @@ class EditableBrowserTests(unittest.TestCase):
             output = output.replace(secret, "[REDACTED]")
         self.assertEqual(result.returncode, 0, output[-12000:])
         report = json.loads(result.stdout)
-        self.assertEqual(len(report), 21, report)
+        self.assertEqual(len(report), 16, report)
         self.assertTrue(all(item["ok"] for item in report), report)
         for item in report:
             print("ok - " + mode + " editable: " + item["name"])

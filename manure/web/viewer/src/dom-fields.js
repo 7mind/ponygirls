@@ -12,24 +12,12 @@ function describe(element) {
   const tag = element.tagName.toLowerCase();
   return { tag, type: tag === 'input' ? element.type : null, valued: element.hasAttribute('value'), multiple: tag === 'select' && element.multiple };
 }
-/** A text control or a select as the document declares it: a copy without what a reader, a script or the browser's
- * restoring of a page did to the original. A copy of an input or a textarea takes the original's text along; a copy
- * of a select starts from its options' `selected` attributes. */
-function asDeclared(element) {
-  const copy = element.cloneNode(true);
-  if (copy.tagName !== 'SELECT') copy.value = copy.defaultValue;
-  return copy;
-}
 /** Values without repetition, in their order: controls or options of one value are one choice. */
 function distinct(values) { return [...new Set(values)]; }
 const valuesOf = options => distinct([...options].map(option => option.value));
 
 export function domFields(controls) {
-  const { groups, unbound } = groupControls(controls.map(({ key, element }) => {
-    const kind = controlKind(describe(element));
-    // The browser groups radios by their name and their form.
-    return { key, kind, scope: kind === RADIO ? element.form : undefined };
-  }));
+  const { groups, unbound } = groupControls(controls.map(({ key, element }) => ({ key, kind: controlKind(describe(element)) })));
   const elementsOf = key => groups.get(key).members.map(index => controls[index].element);
   const kind = key => groups.get(key).kind;
   const keys = [...groups.keys()].filter(key => kind(key) !== ACTION);
@@ -42,19 +30,6 @@ export function domFields(controls) {
       const elements = elementsOf(key);
       if (kind(key) === OPTION || kind(key) === OPTIONS) return valuesOf(elements[0].options);
       return kind(key) === RADIO || kind(key) === SET ? distinct(elements.map(element => element.value)) : [];
-    },
-    /** What the controls of `key` show as the document declares them now. */
-    declared(key) {
-      const elements = elementsOf(key);
-      switch (kind(key)) {
-        case TEXT: case OPTION: return asDeclared(elements[0]).value;
-        case OPTIONS: return valuesOf(asDeclared(elements[0]).selectedOptions);
-        // Of radios of one group that are declared checked the browser checks the last.
-        case RADIO: return elements.filter(element => element.defaultChecked).at(-1)?.value ?? null;
-        case FLAG: return elements[0].defaultChecked;
-        case SET: return distinct(elements.filter(element => element.defaultChecked).map(element => element.value));
-        default: throw new Error(`A control of kind ${kind(key)} declares no value.`);
-      }
     },
     read(key) {
       const elements = elementsOf(key);
@@ -94,9 +69,9 @@ export function domFields(controls) {
     keyOf: element => keyOf.get(element),
     /** Whether `key` is that of buttons. */
     isAction: key => actions.includes(key),
-    /** The controls that take no part: no key, no kind, a name another control had first, a radio of another form. */
+    /** The controls that take no part: no key, no kind, or a name another control had first. */
     unbound: unbound.map(index => controls[index].element),
-    /** The form sets whether its controls accept input, whatever the document declares. `closed`: none does.
+    /** The form sets the `disabled` property of its controls itself. `closed`: none accepts input.
      * `saving`: the buttons do not, since a save takes no second one; the other controls stay open, and what is
      * entered meanwhile is unsaved after the save. */
     setDisabled(closed, saving) {
