@@ -4,8 +4,8 @@ SessionManager.getBranch() walked from the leaf to the root by id on
 every call. buildSessionProjection() copied all entries, walked the same
 path twice and scanned it twice. Both run many times per turn (compaction
 checks, context usage, boundary previews, extensions). With 30,000
-entries on the branch a projection took 12 to 15 ms and a branch 3 to
-4 ms.
+entries on the branch a projection took 7.5 to 9.2 ms and a branch
+2.4 ms.
 
 SessionManager now keeps the entries from a root to its current leaf.
 Entries appended to the leaf extend the kept path. Any other move of the
@@ -14,13 +14,13 @@ session drops the path. getBranch() returns a copy, so the array is still
 the caller's own. The exported buildSessionProjection() and
 buildContextEntries() walk once instead of twice.
 
-The results are those of the walk because an entry and its parent do not
-change once appended. Two cases where that does not suffice take the old
-path:
+The kept path is the walk's result as long as an entry's id and parent id
+do not change once it is appended. Two cases take the old path:
 - A path whose first entry names a parent that is not in the index is
   returned and not kept, so the next call walks again and finds a parent
   appended since.
-- When the leaf id is neither null nor an indexed entry's (a session file
-  whose last entry has an empty or missing id), buildSessionProjection()
-  calls the original function, which falls back to the last entry.
+- buildSessionProjection() uses the kept path only when the leaf id is
+  `null` or the non-empty id of an indexed entry. For every other leaf id
+  (a session file whose last entry has an empty or missing id) it calls
+  the original function, which falls back to the last entry.
 

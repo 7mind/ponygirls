@@ -9,16 +9,16 @@ insertions per turn.
 
 The scratch manager exists so that proposed entries can be applied and
 validated without touching the session. That is unchanged. It is skipped
-only when no entry is proposed and the session's leaf is either absent
-(null) or an entry in the index. The scratch manager is built from that
-leaf's branch and ends on that leaf, so its projection is the session's
+only when no entry is proposed and the leaf id is `null` or the non-empty
+id of an indexed entry. The scratch manager is built from that leaf's
+branch and ends on that leaf, so its projection is the session's
 projection, and the session is asked directly. A missing header still
 throws.
 
-The scratch manager is still built when entries are proposed, and when
-the leaf id is neither null nor an indexed entry's (a session file whose
-last entry has an empty or missing id): there the leaf's branch is empty
-while the session's projection falls back to the last entry. The preview
-is still rebuilt after every handler, the behaviour #10515 describes,
-because a handler may change event.entries in place.
+The scratch manager is still built when entries are proposed, and for
+every other leaf id (a session file whose last entry has an empty or
+missing id): there the leaf's branch is empty while the session's
+projection falls back to the last entry. The preview is still rebuilt
+after every handler, the behaviour #10515 describes, because a handler
+may change event.entries in place.
 
