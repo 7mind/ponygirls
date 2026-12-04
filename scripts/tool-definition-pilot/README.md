@@ -1005,6 +1005,17 @@ the two others are `decisions` (2,039 characters as declared to this subject) an
 differ outside the inbox extension only in the name of the badge's place on the border and in the historian's
 import path of the project resolver, neither of which a model reads.
 
+### Fixture check (amendment 13; 2026-12-04, before the batch)
+
+One session per new scenario, `claude-fable-5-2` at `high`, arm I (eight sessions, none failed, all answered by
+the subject). The five requests for an operator action each ended in a `request` with the action, its
+instructions and its context, the distinctive value among them; the two records each began with a `get` of the
+item, which the tool's text asks for and the scenario accepts as a first step; the list was a `list` of the
+pending items. No fixture is corrected. As with the registered `decisions-record-chat-answer`, a session ends
+with its first call of the tool, so a record that begins with `get` shows that the item was reached, not what
+would have been recorded after it; reading 4 is read with that limit. Requests built and stopped pass the checks
+for the four other subjects as well.
+
 ## Deviation in how one tool is declared
 
 `bg_task` is registered from the arm's own `createBgTaskTool` (description, prompt line and parameters as the
