@@ -55,7 +55,14 @@ final class HeldContentSuite extends munit.FunSuite:
     * this runtime saw first takes it. So a fiber takes no step while a fiber that was begun before it can take one:
     * the fiber of the case, which is the first, is never kept waiting by a fiber it began, and a fiber it began
     * stands still, between two of its steps, for as long as the case goes on. Nothing sleeps here; a case in which no
-    * fiber can take a step, or which takes more than [[Stepwise.Most]] steps, has failed. */
+    * fiber can take a step, or which takes more than [[Stepwise.Most]] steps, has failed.
+    *
+    * It rests on how cats-effect 3.7.1 runs fibers: with a `cancelationCheckThreshold` of 1 and an
+    * `autoYieldThreshold` of 2 a fiber takes one step of its run loop a turn and then hands itself, the same object
+    * every time, back to the executor, which is how this runtime knows the fibers apart and takes them in the order
+    * it saw them. A case on it asserts first where it stands, before it asserts what follows from standing there:
+    * that assertion is what fails when a later version runs fibers otherwise, so no such case passes for want of
+    * its order. It is test code of this suite and of nothing else. */
   private final class Stepwise:
     private val seen = new java.util.IdentityHashMap[Runnable,Integer]
     private val ready = new java.util.ArrayList[Runnable]
