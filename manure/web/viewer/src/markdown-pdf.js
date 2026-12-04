@@ -29,6 +29,17 @@ const SPACE = /[\t\n\f\r ]+/g;
 const INTEGER_ATTRIBUTE = /^[\t\n\f\r ]*[+-]?\d/;
 const styleMargin = [0, 0, 0, 6];
 const omitted = node => node.hasAttribute('hidden') || node.hasAttribute(VIEWER_UI_ATTRIBUTE);
+const CONTROLS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON']);
+const BLANK_FIELD = '________';
+/** A control of the document as the text of what it shows now: a box or a ring for a choice, the text of a field
+ * or a blank line for an empty one, the chosen options, a button's label in brackets. */
+function controlText(node) {
+  if (node.tagName === 'INPUT' && node.type === 'checkbox') return node.checked ? '☑ ' : '☐ ';
+  if (node.tagName === 'INPUT' && node.type === 'radio') return node.checked ? '◉ ' : '○ ';
+  if (node.tagName === 'INPUT' || node.tagName === 'TEXTAREA') return node.value.replaceAll('\t', '    ') || BLANK_FIELD;
+  if (node.tagName === 'SELECT') return [...node.selectedOptions].map(option => option.text).join(', ') || BLANK_FIELD;
+  return `[${node.textContent.replace(SPACE, ' ').trim()}]`;
+}
 
 export class PdfExportError extends Error {}
 
@@ -134,7 +145,15 @@ function documentDefinition(article, fileName) {
   function blocks(parent, width, depth, inherited) {
     if (omitted(parent)) return [{text:''}];
     const result = [], runs = [];
+    // A choice with its label is a row of its own, as on the page: what follows it starts a line.
+    let rowEnded = false;
+    function add(run) {
+      if (rowEnded && runs.length) runs.push({text:'\n'});
+      rowEnded = false;
+      runs.push(run);
+    }
     function flush() {
+      rowEnded = false;
       if (!runs.length) return;
       runs.at(-1).text = runs.at(-1).text.replace(/ +$/, '');
       if (runs.some(run => run.text.trim())) result.push({ text:[...runs], margin:styleMargin });
@@ -146,13 +165,26 @@ function documentDefinition(article, fileName) {
       if (node.nodeType === Node.TEXT_NODE) {
         checkText(node.data);
         let text = node.data.replace(SPACE, ' ');
-        if (!runs.length || /[ \n]$/.test(runs.at(-1).text)) text = text.replace(/^ +/, '');
-        if (text) runs.push({ text, ...marks });
+        if (rowEnded || !runs.length || /[ \n]$/.test(runs.at(-1).text)) text = text.replace(/^ +/, '');
+        if (text) add({ text, ...marks });
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE || omitted(node)) return;
       const tag = node.tagName;
-      if (tag === 'BR') { runs.push({text:'\n', ...marks}); return; }
+      if (tag === 'BR') { add({text:'\n', ...marks}); return; }
+      if (CONTROLS.has(tag)) {
+        const text = controlText(node);
+        checkText(text);
+        // What was chosen is the content: the button whose value is stored is set in bold.
+        add({ text, ...marks, ...(tag === 'BUTTON' && node.getAttribute('aria-pressed') === 'true' ? {bold:true} : {}) });
+        return;
+      }
+      if (tag === 'LABEL' && node.querySelector(':scope > input[type="checkbox"], :scope > input[type="radio"]') !== null) {
+        if (runs.length && !/\n$/.test(runs.at(-1).text)) rowEnded = true;
+        for (const child of node.childNodes) visit(child, marks, level + 1);
+        rowEnded = true;
+        return;
+      }
       if (tag === 'IMG') {
         flush();
         const alt = node.alt.replace(SPACE, ' ').trim();
