@@ -31,7 +31,7 @@ index 96b2db9..0fa7b6e 100644
  			for (const handler of handlers) {
 diff --git a/packages/coding-agent/src/utils/clone-data.ts b/packages/coding-agent/src/utils/clone-data.ts
 new file mode 100644
-index 0000000..3ef5b0b
+index 0000000..b9929de
 --- /dev/null
 +++ b/packages/coding-agent/src/utils/clone-data.ts
 @@ -0,0 +1,48 @@
@@ -44,14 +44,14 @@ index 0000000..3ef5b0b
 +	const known = copies.get(value);
 +	if (known !== undefined) return known;
 +	if (Array.isArray(value)) {
-+		// As many enumerable keys as elements, and every index present (checked below): no named property, no hole.
++		// As many enumerable keys as elements, and every index among them (checked below): no named property, no hole.
 +		if (Object.getPrototypeOf(value) !== Array.prototype || Object.keys(value).length !== value.length) {
 +			return NOT_PLAIN_DATA;
 +		}
 +		const copy: unknown[] = new Array(value.length);
 +		copies.set(value, copy);
 +		for (let index = 0; index < value.length; index++) {
-+			if (!Object.hasOwn(value, index)) return NOT_PLAIN_DATA;
++			if (!Object.prototype.propertyIsEnumerable.call(value, index)) return NOT_PLAIN_DATA;
 +			const item = copyPlainData(value[index], copies);
 +			if (item === NOT_PLAIN_DATA) return NOT_PLAIN_DATA;
 +			copy[index] = item;
@@ -85,10 +85,10 @@ index 0000000..3ef5b0b
 +}
 diff --git a/packages/coding-agent/test/clone-data.test.ts b/packages/coding-agent/test/clone-data.test.ts
 new file mode 100644
-index 0000000..80f955b
+index 0000000..911377e
 --- /dev/null
 +++ b/packages/coding-agent/test/clone-data.test.ts
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,268 @@
 +import { afterEach, describe, expect, it, vi } from "vitest";
 +import { cloneData } from "../src/utils/clone-data.ts";
 +
@@ -123,6 +123,13 @@ index 0000000..80f955b
 +	// One hole and one named property: as many keys as elements.
 +	// biome-ignore lint/suspicious/noSparseArray: the hole is the case
 +	return [{ details: Object.assign([1, , 3], { extra: "x" }) }];
++}
++
++function hiddenElementAndNamedProperty(): unknown {
++	// One element that is not enumerable and one named property: again as many keys as elements.
++	const list = Object.assign([1, 2, 3], { extra: "x" });
++	Object.defineProperty(list, 1, { enumerable: false });
++	return [{ details: list }];
 +}
 +
 +function nullPrototype(): unknown {
@@ -164,6 +171,7 @@ index 0000000..80f955b
 +	"a hole": hole,
 +	"a named property on an array": namedProperty,
 +	"a hole and a named property at once": holeAndNamedProperty,
++	"an element that is not enumerable and a named property": hiddenElementAndNamedProperty,
 +	"an array subclass": () => [{ details: new (class Rows extends Array<number> {})(3).fill(7) }],
 +	"a __proto__ key": () => [JSON.parse('{"__proto__": {"polluted": true}, "a": 1}')],
 +	"a null-prototype object": nullPrototype,
