@@ -57,7 +57,8 @@ let
     "chronicle/scripts/down-026-staged-generations.sql" "chronicle/scripts/down-027-window-reuse.sql" "chronicle/scripts/down-028-generation-lineage.sql"
     "chronicle/scripts/down-029-transient-failures.sql" "chronicle/scripts/down-031-annotation-partials.sql" "chronicle/scripts/down-033-claim-order.sql"
     "chronicle/scripts/annotation-counts.sql" "chronicle/scripts/check-start-time-domain.sql"
-    "chronicle/scripts/check-shared-credentials.sql" "chronicle/scripts/down-034-shared-sessions.sql" ];
+    "chronicle/scripts/check-shared-credentials.sql" "chronicle/scripts/down-034-shared-sessions.sql"
+    "chronicle/scripts/down-035-shared-tokens.sql" ];
   sharedModuleTests = [ "shared/lossless-json/src/test"
     "shared/service-runtime/src/test" "shared/service-auth/src/test" "shared/model-http/src/test"
     "shared/retrieval-core/src/test" "shared/retrieval-postgres/src/test" ];

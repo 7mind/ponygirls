@@ -12,8 +12,8 @@ import ponygirls.auth.AccountSql
   * earlier release left, with Chronicle's three triggers on the sessions' table and nothing else of its own, and
   * writes the fingerprints of the declared users; a later start with the same declaration writes nothing of them and
   * makes none again; they come and go with the phase, whose unit they are part of, behind the start lock. The browser
-  * sessions are rows of them (the move itself: SharedSessionsMigrationTest); until the tokens move, no token is read
-  * from them and no account operation writes one there.
+  * sessions are rows of them (the move itself: SharedSessionsMigrationTest), and since migration 035 the tokens are
+  * (SharedTokensMigrationTest).
   *
   * Each case has a database of its own in the runner's cluster (OwnedDatabase): a new database is the subject. The
   * definition the tables are compared with is not written out: it is what AccountSql.initialize makes
@@ -56,7 +56,7 @@ final class SharedAccountTablesTest extends munit.FunSuite {
   }}
   private def code(body: => Any): String = intercept[DomainError](body).code
 
-  test("a new database: the first start makes the shared account tables as the library defines them, with Chronicle's three triggers on the sessions' table, and writes the fingerprints of the declared users; a second start makes and writes none of them; sign-ins, a mint, a revocation, sign-outs and starts leave the tokens' table empty, and the sessions that the sign-ins made there are ended by the sign-outs") { created { config => service(config) { db =>
+  test("a new database: the first start makes the shared account tables as the library defines them, with Chronicle's three triggers on the sessions' table and none on the tokens', and writes the fingerprints of the declared users; a second start makes and writes none of them; a mint's token is a row of the tokens' table, which a start keeps and a revocation keeps, revoked; the sessions that the sign-ins made there are ended by the sign-outs") { created { config => service(config) { db =>
     connected(config)(c => assertEquals(stored(c),Nil,"a new database has none of them"))
     db.initialize()
     val first=db.transaction(c => (defined(c),stored(c),counts(c)))
@@ -68,7 +68,8 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     db.initialize()
     assertEquals(db.transaction(c => (defined(c),stored(c),counts(c))),first,"after a second start")
     // The account operations, with a start among them: the sessions are rows of the shared table while they last, and
-    // no token is a row there until the tokens move.
+    // since the tokens moved (migration 035) a minted token is a row of the tokens' table, which no start and no
+    // revocation removes. (Until that move this case pinned that table empty through all of it.)
     val auth=new Auth(db,config)
     val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val session=auth.browser(cookie)
     val (_,other)=Fixtures.admitted(auth.accountLogin(_,"b","synthetic"))
@@ -76,13 +77,15 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     assertEquals(auth.bearer(minted.secret.get).user.id,"a")
     auth.refreshBrowser(cookie)
     db.initialize()
-    assertEquals(db.transaction(counts),installed+("ponygirls_account_sessions"->2),"the two sessions, kept by a start")
+    assertEquals(db.transaction(counts),installed+("ponygirls_account_sessions"->2)+("ponygirls_account_tokens"->1),"the two sessions and the token, kept by a start")
+    assertEquals(auth.bearer(minted.secret.get).token.map(_.id),Some(minted.token.id))
     auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(minted.token.id)))
     auth.logout(session); auth.accountLogout(auth.browser(other),Vector(ponygirls.auth.AccountJson.actor("b")))
-    assertEquals(db.transaction(c => (defined(c),stored(c),counts(c))),first,"after the account operations")
+    assertEquals(db.transaction(c => (defined(c),stored(c),counts(c))),(first._1,first._2,installed+("ponygirls_account_tokens"->1)),"after the account operations: the tables as they were made, the sessions ended, the token's row there")
+    assertEquals(db.transaction(c => Sql.rows(c,"SELECT id||' '||owner||' '||revoked FROM ponygirls_account_tokens")(_.getString(1))),List(s"${minted.token.id} a true"))
   }}}
 
-  test("a database that an earlier release left, with a session and a token of its own and without the shared tables: a start makes them, moves the session into them, makes no other table again, and the session and the token are as they were") { created { config => service(config) { db =>
+  test("a database that an earlier release left, with a session and a token of its own and without the shared tables: a start makes them, moves the session and the token into them, makes no other table again, and the session and the token are as they were") { created { config => service(config) { db =>
     db.initialize()
     val auth=new Auth(db,config)
     val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
@@ -90,13 +93,19 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     def credentials: (String,Option[UUID],List[TokenInfo]) = (auth.browser(cookie).user.id,auth.bearer(minted.secret.get).token.map(_.id),auth.tokens(auth.browser(cookie)).tokens.map(_.info))
     val held=credentials
     assertEquals((held._1,held._2,held._3.map(_.id)),("a",Some(minted.token.id),List(minted.token.id)))
-    // What the release before the shared tables leaves: its own table of sessions under the name, holding the session,
-    // and none of the library's tables (no such release can be run here: the state is put in place of this one's).
+    // What the release before the shared tables leaves: its own tables of sessions and of tokens under their names,
+    // holding the session and the token (the token's row as that release's server writes one: its `info` with the
+    // time of creation in the text this release listed), and none of the library's tables (no such release can be
+    // run here: the state is put in place of this one's). Until the tokens moved (migration 035) this release had the
+    // table of tokens itself, and this case moved the session alone.
     db.transaction { c =>
       Sql.exec(c,"DROP VIEW ch_sessions")
       Sql.exec(c,"CREATE TABLE ch_sessions(hash text PRIMARY KEY, owner text NOT NULL REFERENCES ch_users(id), expires timestamptz)")
       Sql.exec(c,"INSERT INTO ch_sessions(hash,owner) SELECT digest,owner FROM ponygirls_account_sessions")
-      Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=34")
+      Sql.exec(c,"DROP VIEW ch_tokens")
+      Sql.exec(c,"CREATE TABLE ch_tokens(id uuid PRIMARY KEY, owner text NOT NULL REFERENCES ch_users(id), hash text UNIQUE NOT NULL, info jsonb NOT NULL, revoked boolean NOT NULL DEFAULT false, static_config boolean NOT NULL DEFAULT false, operate_jobs boolean NOT NULL DEFAULT false)")
+      assertEquals(Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info) SELECT id::uuid,owner,digest,?::jsonb FROM ponygirls_account_tokens",Wire.encode(TokenInfo.codecJson,held._3.head).noSpaces),1)
+      Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version IN(34,35)")
       Sql.exec(c,s"DROP TABLE ${tables.mkString(",")}"); ()
     }
     val before=db.transaction(c => (stored(c),others(c)))
@@ -104,12 +113,12 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     assert(before._2.exists(_._1=="ch_sessions") && before._2.exists(_._1=="ch_tokens") && before._2.exists(_._1=="ponygirls_imperative_users"),before._2.map(_._1).toString)
     db.initialize()
     val after=db.transaction(c => (defined(c).filterNot(_.contains(" trigger ")),stored(c).map(_._1),counts(c),others(c)))
-    assertEquals((after._1,after._2,after._3),(library,tables,installed+("ponygirls_account_sessions"->1)))
-    assertEquals(after._4,before._2.filterNot(_._1=="ch_sessions"),"the other tables, each the one it was; the sessions' own table is gone")
+    assertEquals((after._1,after._2,after._3),(library,tables,installed+("ponygirls_account_sessions"->1)+("ponygirls_account_tokens"->1)))
+    assertEquals(after._4,before._2.filterNot(table => table._1=="ch_sessions" || table._1=="ch_tokens"),"the other tables, each the one it was; the sessions' and the tokens' own tables are gone")
     assertEquals(credentials,held)
   }}}
 
-  test("a token row that the shared tables hold is kept by a start as it is and authenticates nothing: no token is read from them before the tokens move; a session row there that no sign-in made authenticates nothing either, and a start removes it") { created { config => service(config) { db =>
+  test("a token row that the shared tables hold is read: it authenticates as its row says, is listed to its owner and is kept by a start as it is; a session row there that no sign-in made authenticates nothing, and a start removes it") { created { config => service(config) { db =>
     db.initialize()
     val auth=new Auth(db,config)
     val (cookie,bearer)=(Wire.secret(),Wire.secret())
@@ -119,15 +128,19 @@ final class SharedAccountTablesTest extends munit.FunSuite {
     db.transaction { c =>
       // A session under a password identity that is not its owner's: what the library holds dead.
       Sql.exec(c,"INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity) VALUES('session-synthetic','a',?,?)",Wire.hash(cookie),Wire.hash("synthetic identity"))
-      Sql.exec(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at) VALUES(?,'a',?,'synthetic',now())",token,Wire.hash(bearer)); ()
+      // A token as a mint leaves one, with a scope of Chronicle's. Since the tokens moved (migration 035) the tokens are
+      // read from this table: until then this case pinned that such a row authenticated nothing and was listed to
+      // nobody. (A row whose scopes are none of Chronicle's, as the library's default `api`: AccountHttpCharacterisationTest.)
+      Sql.exec(c,"INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,scopes) VALUES(?,'a',?,'synthetic','2026-12-01T10:00:00Z','{Read}')",token,Wire.hash(bearer)); ()
     }
     val before=db.transaction(c => (held(c),stored(c)))
     assertEquals(before._1,List("session session-synthetic a",s"token $token a synthetic false"))
-    assertEquals((code(auth.browser(cookie)),code(auth.bearer(bearer))),("unauthorized","unauthorized"))
+    def authenticated: Either[String,(String,Option[UUID],List[Scope])] = try { val identity=auth.bearer(bearer); Right((identity.user.id,identity.token.map(_.id),identity.user.scopes)) } catch { case refusal: DomainError => Left(refusal.code) }
+    assertEquals((code(auth.browser(cookie)),authenticated),("unauthorized",Right(("a",Some(UUID.fromString(token)),List(Scope.Read)))))
     db.initialize()
     assertEquals(db.transaction(c => (held(c),stored(c),defined(c).filterNot(_.contains(" trigger ")))),(List(s"token $token a synthetic false"),before._2,library))
-    assertEquals((code(auth.browser(cookie)),code(auth.bearer(bearer))),("unauthorized","unauthorized"))
-    assertEquals(auth.tokens(auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)).tokens,Nil)
+    assertEquals((code(auth.browser(cookie)),authenticated),("unauthorized",Right(("a",Some(UUID.fromString(token)),List(Scope.Read)))))
+    assertEquals(auth.tokens(auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)).tokens,List(ListedToken(TokenInfo(UUID.fromString(token),"synthetic",List(Scope.Read),"2026-12-01T10:00:00Z",false),TokenSource.Issued)))
   }}}
 
   test("a start that is refused after its first phase made the shared tables leaves none of them, nor anything else; the next start that is not refused makes them") { created { config =>
