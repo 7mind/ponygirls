@@ -21,8 +21,9 @@ function failure(error: unknown): PonySummary {
     state: { text: FAILED_STATE, state: "error" },
     facts: [[{ label: "Error", value: [{ text, state: "error" }] }]],
   });
-  // A message with nothing displayable in it is refused like any other empty text.
-  try { return because(error instanceof Error ? error.message : String(error)); } catch { return because(NO_MESSAGE); }
+  const reported = because(error instanceof Error ? error.message : String(error));
+  // A message with nothing displayable in it leaves no fact.
+  return reported.facts.flat().length === 0 ? because(NO_MESSAGE) : reported;
 }
 
 export function readRows<Context>(entries: readonly PonyEntry<Context>[], context: Context): OverviewRow<Context>[] {

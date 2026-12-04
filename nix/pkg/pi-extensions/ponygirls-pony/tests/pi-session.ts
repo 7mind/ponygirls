@@ -123,6 +123,8 @@ export async function startPiSession(t: TestContext, options: PiSessionOptions):
   };
   t.after(async () => {
     release();
+    // As pi does when it quits: extensions stop their timers and background work on this event.
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     await session.abort();
     session.dispose();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
