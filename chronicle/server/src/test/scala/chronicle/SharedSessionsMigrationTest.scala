@@ -153,6 +153,21 @@ FOR EACH ROW WHEN (
       Await.result(running,30.seconds)
     } finally { try holder.rollback() finally holder.close() }
   }
+  /** Whether the session of this id waits for a lock (how many locks it waits for). */
+  private val waits="SELECT count(*) FROM pg_locks WHERE pid=? AND NOT granted"
+  /** A connection of a case's own, outside the service's pool, in a transaction; and its session's id. */
+  private def barrier(config: Config): (Connection,Int) = {
+    val c=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+    c.setAutoCommit(false)
+    val pid=Sql.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
+    c.commit()
+    (c,pid)
+  }
+  /** Each barrier's transaction ended and its connection closed, whatever the one before it raised. */
+  private def let(barriers: Connection*): Unit = barriers.toList match {
+    case Nil => ()
+    case barrier::rest => try { try barrier.rollback() finally barrier.close() } finally let(rest*)
+  }
   private def printed(lines: List[String]): Map[String,String] = lines.map(_.split('|')).collect { case Array(key,value) => key->value }.toMap
   private def downApplied(config: Config): Map[String,String] = {
     val (preflightExit,preflight)=down(config)
@@ -515,11 +530,15 @@ FOR EACH ROW WHEN (
   // before the move, a view is identified (the case above), and every other relation is refused, as
   // down-035-shared-tokens.sql refuses one. Nothing is read from it: the script asks pg_class alone. Put there while
   // the apply or the dry run waits for its lock, such a relation meets the same refusal with the same two lines: one
-  // that LOCK TABLE takes (a partitioned table) from the check inside the transaction, one that it does not take (a
-  // materialized view) from the lock statement, whose SQLSTATE 42809 the script catches, and no other. Without its
-  // lock the script goes no further, whatever the name holds afterwards. A name that holds nothing when the lock is
-  // taken is PostgreSQL's own error, 42P01, and no refusal of the script's. Either way nothing has changed.
-  test("down-034 refuses, in every mode and before a plan, a relation under the name that is neither a table nor a view, here a materialized view: DOWN034.relation|m, DOWN034.result|refused-another-relation, exit 3, and nothing changes; one put there while the apply or the dry run waits for its lock is refused with the same lines, whether LOCK TABLE takes it or not, and stays refused when the view of 034 is under the name again afterwards; a name that holds nothing by then ends the script with PostgreSQL's own error") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
+  // that LOCK TABLE takes (a partitioned table) from the check inside the transaction, one that it does not take
+  // (each of the six other kinds) from the lock statement, whose SQLSTATE 42809 the script catches, and no other. The
+  // kind in the line is then the one that LOCK TABLE refused, which the script takes from that error's detail and not
+  // from the name: the refused relation is not held, and the name can hold another thing a statement later. Each of
+  // PostgreSQL's six texts is met here, so a server that words one otherwise fails this case (the script would print
+  // `?` for it). Without its lock the script goes no further, whatever the name holds afterwards. A name that holds
+  // nothing when the lock is taken is PostgreSQL's own error, 42P01, and no refusal of the script's. Either way
+  // nothing has changed.
+  test("down-034 refuses, in every mode and before a plan, a relation under the name that is neither a table nor a view, here a materialized view: DOWN034.relation|m, DOWN034.result|refused-another-relation, exit 3, and nothing changes; one put there while the apply or the dry run waits for its lock (a partitioned table, a materialized view, a sequence, a composite type, a foreign table, an index, a partitioned index) is refused with the same lines and named by its kind, whether LOCK TABLE takes it or refuses it, and stays refused, under the kind that was refused, when the view of 034 is under the name again as soon as another session can know of the refusal; a name that holds nothing by then ends the script with PostgreSQL's own error") { OwnedDatabase.created("shared_sessions") { config => service(config) { db =>
     db.initialize()
     val auth=new Auth(db,config)
     assert(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2.nonEmpty)
@@ -534,9 +553,15 @@ FOR EACH ROW WHEN (
       assertEquals(state(),before,s"$variables: nothing changed")
     }
     /** Whatever is under the name is dropped. */
-    def clear(c: Connection): Unit = kindUnder(c).foreach(kind => exec(c,kind match { case "v" => "DROP VIEW ch_sessions"; case "m" => "DROP MATERIALIZED VIEW ch_sessions"; case _ => "DROP TABLE ch_sessions" }))
+    def clear(c: Connection): Unit = kindUnder(c).foreach(kind => exec(c,kind match { case "v" => "DROP VIEW ch_sessions"; case "m" => "DROP MATERIALIZED VIEW ch_sessions"; case "S" => "DROP SEQUENCE ch_sessions"
+      case "c" => "DROP TYPE ch_sessions"; case "i"|"I" => "DROP INDEX ch_sessions"; case "f" => "DROP FOREIGN TABLE ch_sessions"; case _ => "DROP TABLE ch_sessions" }))
+    // What a foreign table and a partitioned index stand on: a wrapper without a handler and its server, a partitioned table.
+    db.transaction(c => exec(c,"CREATE FOREIGN DATA WRAPPER shared_sessions_wrapper","CREATE SERVER shared_sessions_server FOREIGN DATA WRAPPER shared_sessions_wrapper","CREATE TABLE shared_sessions_partitioned(x int) PARTITION BY LIST (x)"))
     val materialized="CREATE MATERIALIZED VIEW ch_sessions AS SELECT 'x'::text AS moved"
     val partitioned="CREATE TABLE ch_sessions(moved text) PARTITION BY LIST (moved)"
+    /** The kinds that LOCK TABLE refuses (the experiment of round 5: SQLSTATE 42809 for each, and for no other). */
+    val refusedByTheLock=List("m"->materialized,"S"->"CREATE SEQUENCE ch_sessions","c"->"CREATE TYPE ch_sessions AS (moved text)","f"->"CREATE FOREIGN TABLE ch_sessions(moved text) SERVER shared_sessions_server",
+      "i"->"CREATE INDEX ch_sessions ON ch_users(login)","I"->"CREATE INDEX ch_sessions ON shared_sessions_partitioned(x)")
     /** The view of 034 again and its preflight; then the apply with that preflight's plan, or the dry run, which waits
       * for its lock while the holder does `during` (`behindItsLock`). The script's exit, its lines, and the SQLSTATE
       * of each error that it ended with. */
@@ -552,28 +577,38 @@ FOR EACH ROW WHEN (
       * own error (P0001), not one of PostgreSQL's. */
     def refused(kind: String)=(3,List(s"DOWN034.database|$database",s"DOWN034.relation|$kind","DOWN034.result|refused-another-relation"),List("P0001"))
     List(false,true).foreach { dryRun =>
-      // Put under the name behind the lock: a relation that LOCK TABLE takes, and one that it does not take.
-      List("p"->partitioned,"m"->materialized).foreach { (kind,make) =>
+      // Put under the name behind the lock: a relation that LOCK TABLE takes, and each kind that it refuses.
+      (("p"->partitioned)::refusedByTheLock).foreach { (kind,make) =>
         assertEquals((waiting(dryRun)(holder => exec(holder,"DROP VIEW ch_sessions",make)),state()),(refused(kind),before.copy(_1=Some(kind))),s"$make, dry run $dryRun")
       }
       // The view dropped behind the lock and nothing put there: PostgreSQL's own error, and no refusal of the script's.
       assertEquals((waiting(dryRun)(holder => exec(holder,"DROP VIEW ch_sessions")),state()),((3,List(s"DOWN034.database|$database"),List("42P01")),before.copy(_1=None)),s"nothing under the name, dry run $dryRun")
-      // The refusal stands whatever the name holds afterwards: without its lock the script goes no further. A writer
-      // holds ch_users, the table that a script which went on would ask for next, and wait. The materialized view is
-      // put under the name behind the lock; once the script has ended, or waits for ch_users, the view of 034 is put
-      // back and the writer ends. A script that had gone on would now find the view of 034 and take the move back.
-      val writer=java.sql.DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Config.credential(config.databasePasswordFile))
+      // The refusal stands, under the kind that was refused, whatever the name holds afterwards: without its lock the
+      // script goes no further. The name is changed back at the earliest instant at which another session can know
+      // that the lock was refused. A witness asks for the view shared while the script waits for it: its request
+      // queues behind the script's and is answered only when the script's refused attempt has let the old view's
+      // lock go (answered 42809 itself: the name holds the materialized view). Then the view of 034 is put back. A
+      // writer holds ch_users, the table that a script which went on would ask for next, and wait: it ends once the
+      // script has ended or waits there. A script that had gone on would now find the view of 034 and take the move
+      // back. (No barrier can stand between the lock's answer and the script's record of the kind, one statement of
+      // one session without a wait: that the record does not come from the name is the script's construction, which
+      // no case can fail.)
+      val (writer,writerPid)=barrier(config); val (witness,witnessPid)=barrier(config)
       try {
-        writer.setAutoCommit(false)
         exec(writer,"LOCK TABLE ch_users IN ROW EXCLUSIVE MODE")
-        val pid=Sql.one(writer,"SELECT pg_backend_pid()")(_.getInt(1)).get
+        var witnessed=Future.successful(Option.empty[String])
         val ran=waiting(dryRun,released = running => {
-          McpTestFixtures.await(IO.blocking(running.isCompleted || waitingFor(db,pid)>=1))(identity).unsafeRunSync()
+          assertEquals(Await.result(witnessed,30.seconds),Some("42809"),"the witness's own request for the name")
           db.transaction { c => clear(c); migrate(c) }
+          McpTestFixtures.await(IO.blocking(running.isCompleted || waitingFor(db,writerPid)>=1))(identity).unsafeRunSync()
           writer.commit()
-        })(holder => exec(holder,"DROP VIEW ch_sessions",materialized))
+        })(holder => {
+          witnessed=Future(try { exec(witness,"LOCK TABLE ch_sessions IN ACCESS SHARE MODE"); None } catch { case failure: SQLException => Some(failure.getSQLState) })(scala.concurrent.ExecutionContext.global)
+          McpTestFixtures.await(IO.blocking(db.transaction(c => Sql.one(c,waits,witnessPid)(_.getInt(1)).get)))(_>=1).unsafeRunSync()
+          exec(holder,"DROP VIEW ch_sessions",materialized)
+        })
         assertEquals((ran,db.transaction(under),state()),(refused("m"),(Some("v"),Some(view)),before.copy(_1=Some("v"))),s"the view of 034 under the name again after the refused lock, dry run $dryRun")
-      } finally { try writer.rollback() finally writer.close() }
+      } finally let(writer,witness)
     }
   }}}
 
