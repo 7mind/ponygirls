@@ -10,12 +10,14 @@ import functools
 import hashlib
 import http.client
 import json
+import math
 import os
 import posixpath
 import re
 import selectors
 import socket
 import stat
+import struct
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
@@ -1432,15 +1434,121 @@ class ExpressionSearch:
         return pending_note(self.page.get("pending", 0))
 
 
+@dataclass(frozen=True)
+class JsonText:
+    """One JSON value as its text: what Manure stores for a key, character for character.
+
+    Values are handed over as texts because Python cannot hold every JSON number (an integer of more than 4,300
+    digits, a number beyond a double). `value()` decodes one when that is wanted; `dumps_json` writes a result that
+    holds texts as JSON. `set_values` sends a `JsonText` as it is and any other value as Python's JSON encoder writes
+    it.
+    """
+    text: str
+
+    def value(self) -> Any:
+        """The value as Python holds it: a number without fraction or exponent as an `int`, any other as the nearest
+        `float`. A number Python cannot hold (an integer beyond its conversion limit, a number beyond a double)
+        raises `ValueError`."""
+        return json.loads(self.text, parse_float=_finite, parse_constant=_no_constant)
+
+
+def _no_constant(_: str) -> Any:
+    raise ValueError("not JSON")
+
+
+def _finite(text: str) -> float:
+    number = float(text)
+    if math.isinf(number):
+        raise ValueError("a number beyond a double")
+    return number
+
+
+def _unique_names(pairs: list[tuple[str, Any]]) -> None:
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names):
+        raise ValueError("a name twice")
+
+
+def is_json_text(text: Any) -> bool:
+    """Whether `text` is one JSON value in which no object has a name twice. No number is converted, so the answer
+    does not depend on what Python can hold."""
+    if not isinstance(text, str):
+        return False
+    try:
+        json.loads(text, object_pairs_hook=_unique_names, parse_int=_no_number, parse_float=_no_number,
+                   parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _no_number(_: str) -> None:
+    return None
+
+
+def _ascii_json(text: str) -> str:
+    """JSON text with every character outside ASCII written as its escape. JSON has such characters in strings
+    only, so the value is the same."""
+    return re.sub(r"[^\x00-\x7f]", lambda found: "".join(
+        f"\\u{unit:04x}" for (unit,) in struct.iter_unpack(">H", found.group().encode("utf-16-be", "surrogatepass"))), text)
+
+
+def dumps_json(value: Any, *, ensure_ascii: bool = True, **options: Any) -> str:
+    """`json.dumps` of `value`, in which every `JsonText` stands as JSON of its own: the text as it is, so a number
+    keeps every digit, except that with `ensure_ascii` (the default, as in `json.dumps`) its characters outside ASCII
+    are written as `\\u` escapes, which is the same value. What is not JSON is refused: a `JsonText` that holds none
+    (`TypeError`) and a float that is not finite (`ValueError`). `options` are those of `json.dumps` for layout
+    (`sort_keys`, `indent`, `separators`); `default` and `allow_nan` are this function's own."""
+    # The marker is made after `value` exists, so no string of `value` holds it.
+    marker = uuid4().hex
+    texts: list[str] = []
+
+    def text_of(item: Any) -> str:
+        if not isinstance(item, JsonText) or not is_json_text(item.text):
+            raise TypeError("not JSON")
+        texts.append(item.text if not ensure_ascii else _ascii_json(item.text))
+        return f"{marker}:{len(texts) - 1}"
+    dumped = json.dumps(value, default=text_of, ensure_ascii=ensure_ascii, allow_nan=False, **options)
+    return re.sub(f'"{marker}:([0-9]+)"', lambda found: texts[int(found.group(1))], dumped)
+
+
+def _value_text(value: Any) -> str:
+    """A value as the JSON text the server stores for it."""
+    try:
+        return dumps_json(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError):
+        raise ManureError("bad-envelope", "a value is not JSON as Python writes it; pass JsonText for other JSON") from None
+
+
+def _stored_text(text: str) -> JsonText:
+    """A value of a response. The server stores JSON only; anything else is no answer of it."""
+    if not is_json_text(text):
+        raise ManureError("bad-envelope", "invalid current response")
+    return JsonText(text)
+
+
+def _value_change(values: dict[str, Any] | None, remove: list[str] | None) -> cp.ValueChange:
+    """One edit: the keys to set, with their values, and the keys to remove."""
+    values = {} if values is None else values
+    remove = [] if remove is None else remove
+    if not isinstance(values, dict) or not isinstance(remove, list) or \
+            any(not isinstance(key, str) for key in [*values, *remove]):
+        raise ManureError("bad-envelope", "values must be an object and remove a list of keys")
+    if not values and not remove:
+        raise ManureError("bad-envelope", "nothing to set or remove")
+    return cp.ValueChange([cp.ValueEntry(key, _value_text(value)) for key, value in values.items()], list(remove))
+
+
 # ----------------------------------------------------------------- client
 
 # Management commands that may be sent a second time. All but the last only read (docs/current-api.md
 # "Command/result mapping"; CONTRACT §6.4: reads and status never advance activity); FinishUpload is idempotent
-# by CONTRACT §6.3. The request ID is correlation, not deduplication, so no other command is ever repeated.
+# by CONTRACT §6.3. The request ID is correlation, not deduplication, so no other command is ever repeated:
+# PutValues and SetEditable in particular, whose second copy would undo what another writer did in between.
 _REPLAYABLE_COMMANDS = (
     cp.Command_Version, cp.Command_GetCapabilities, cp.Command_Whoami, cp.Command_ListArtifacts,
     cp.Command_GetArtifact, cp.Command_GetManifest, cp.Command_GetUploadStatus, cp.Command_Search,
-    cp.Command_FinishUpload)
+    cp.Command_GetValues, cp.Command_ListEdits, cp.Command_FinishUpload)
 
 
 def _keeps_connections[**P, T](
@@ -1826,6 +1934,43 @@ class ManureClient:
         self._require_token(); self._check_id(artifact_id)
         return cp.local(self._current(cp.Command_CreateGrant(artifact_id), cp.Result_GrantCreated))
 
+    # ------------------------------------------------- values and edits
+    @staticmethod
+    def _values_result(values: cp.ArtifactValues) -> dict[str, Any]:
+        return {"artifact_id": values.artifactId, "editable": values.editable, "revision": values.revision,
+                "updated_at": values.updatedAt,
+                "values": {entry.key: _stored_text(entry.json) for entry in values.entries}}
+
+    def get_values(self, artifact_id: str) -> dict[str, Any]:
+        """What readers entered: every key with its value as `JsonText`, the revision and whether the artifact is
+        editable."""
+        self._require_token(); self._check_id(artifact_id)
+        return self._values_result(self._current(cp.Command_GetValues(artifact_id), cp.Result_ValuesInfo).values)
+
+    def set_values(self, artifact_id: str, values: dict[str, Any] | None = None,
+                   remove: list[str] | None = None) -> dict[str, Any]:
+        """One edit of an editable artifact: `values` are set, `remove` are removed, together. Sent at most once.
+        A value is a `JsonText`, sent as it is, or anything `json.dumps` writes (a float is a double)."""
+        self._require_token(); self._check_id(artifact_id)
+        change = _value_change(values, remove)
+        return self._values_result(self._current(cp.Command_PutValues(artifact_id, change), cp.Result_ValuesInfo).values)
+
+    def set_editable(self, artifact_id: str, editable: bool) -> dict[str, Any]:
+        """Open the artifact for editing by its readers, or close it; closing keeps the values."""
+        self._require_token(); self._check_id(artifact_id)
+        if type(editable) is not bool:
+            raise ManureError("bad-envelope", "editable must be a boolean")
+        return self._values_result(self._current(cp.Command_SetEditable(artifact_id, editable), cp.Result_ValuesInfo).values)
+
+    def list_edits(self, artifact_id: str, limit: int = 50, before: int | None = None) -> dict[str, Any]:
+        """The history of the values, newest first; continue with `before=next_before` while it is not None."""
+        self._require_token(); self._check_id(artifact_id)
+        page = self._current(cp.Command_ListEdits(artifact_id, before, limit), cp.Result_EditHistory).page
+        return {"edits": [{"revision": edit.revision, "created_at": edit.createdAt, "author": edit.author,
+                           "set": {entry.key: _stored_text(entry.json) for entry in edit.change.set},
+                           "remove": list(edit.change.remove)} for edit in page.edits],
+                "next_before": page.nextBefore}
+
     def search(self, query: str, mode: str = "lexical", *, limit: int = 50,
                cursor: str | None = None, visibility: str | None = None,
                kind: str | None = None, created_by_user: str | None = None,
@@ -1952,8 +2097,29 @@ class ManureClient:
                     name: str | None = None, expires_in_s: str | int | None = None,
                     resume_id: str | None = None, fresh: bool = False, *,
                     tags: list[str] | None = None, hostname: str | None = None,
-                    project_path: str | None = None) -> dict[str, Any]:
+                    project_path: str | None = None, editable: bool = False) -> dict[str, Any]:
+        """Upload and publish. With `editable` the artifact is also opened for editing by its readers
+        (`set_editable`), and the result says so; without it the flag is left as it is."""
+        if type(editable) is not bool:
+            raise ManureError("bad-envelope", "editable must be a boolean")
+        result = self._upload_session(local_path, access, name, expires_in_s, resume_id, fresh, tags=tags,
+                                      hostname=hostname, project_path=project_path, editable=editable)
+        if editable:
+            result["editable"] = True
+        return result
+
+    def _upload_session(self, local_path: str | os.PathLike, access: str,
+                        name: str | None, expires_in_s: str | int | None,
+                        resume_id: str | None, fresh: bool, *,
+                        tags: list[str] | None, hostname: str | None,
+                        project_path: str | None, editable: bool) -> dict[str, Any]:
         tags = _checked_metadata(tags, hostname, project_path)
+
+        def opened(session_id: str) -> None:
+            # Opened as soon as the session is known and before any chunk: a refusal leaves a resumable session
+            # and no published artifact that is closed. Without `editable` the flag is left as it is.
+            if editable:
+                self.set_editable(session_id, True)
         if access not in ("internal", "external", "public"):
             raise ManureError("invalid-visibility", "--access must be internal|external|public")
         exp: int | None = None
@@ -1997,6 +2163,7 @@ class ManureClient:
                 generated_pw = init.get("external_password")
                 self._write_cache(artifact_id, norm_local, msha, access, tags, hostname, project_path)
                 status = None
+                opened(artifact_id)
             elif resume_id is not None:
                 rec = self._read_cache(resume_id)
                 if rec is None:
@@ -2020,6 +2187,7 @@ class ManureClient:
                     raise ManureError("invalid-visibility", "resume visibility mismatch")
                 # B5: validate server manifest before any mutation/success.
                 self._validate_resume_manifest(artifact_id, entries, str(rec.get("manifest_sha256")))
+                opened(artifact_id)
                 # B5: handle terminal states without invalid chunk PUTs.
                 state = str(status.get("state", ""))
                 if state == "ready":
@@ -2057,6 +2225,7 @@ class ManureClient:
                     if actual_vis and actual_vis != access:
                         raise ManureError("invalid-visibility", "resume visibility mismatch")
                     self._validate_resume_manifest(cand, entries, str(matches[0].get("manifest_sha256")))
+                    opened(cand)
                     state = str(st.get("state", ""))
                     if state == "ready":
                         result = self._checked_result(info, None, True)
@@ -2095,6 +2264,7 @@ class ManureClient:
                     self._write_cache(artifact_id, norm_local, msha, access, tags, hostname, project_path)
                     status = None
                     server_info = None
+                    opened(artifact_id)
             # build received map
             received: dict[str, list[list[int]]] = {}
             if status is not None:

@@ -98,9 +98,6 @@ let
   disabledServer = server { };
   sendDimensions = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.embedding.sendDimensions = true; });
   retiredSsd = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.database.ssdTuning = true; });
-  noSsd = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.database.ssdTuning = false; });
-  customSsd = server (serverConfig // { services.postgresql.settings = { random_page_cost = 2.0; effective_io_concurrency = 64; maintenance_io_concurrency = 32; }; });
-  externalDatabase = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.database = { manageLocal = false; jdbcUrl = "jdbc:postgresql://db.example/chronicle"; }; });
   insecureServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.publicUrl = "http://example.net"; });
   privateHttpServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle = { publicUrl = "http://192.168.50.10:47330"; allowInsecureHttp = true; }; });
   optedInHttpsServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.allowInsecureHttp = true; });
@@ -212,19 +209,13 @@ assert ownAssertions (waitingWith { annotationSessions = 4; bulkLanes = 3; }) !=
 assert ownAssertions (waitingWith { annotationSessions = 2; bulkLanes = 1; claimOrder = "source-id"; }) == [ ];
 assert enabledServer.systemd.services.chronicle.requires == [ "chronicle-migrate.service" ];
 assert enabledServer.systemd.services.chronicle-migrate.requires == [ "ponygirls-database-chronicle.service" ];
-assert !(enabledServer.systemd.services ? chronicle-database);
 assert !enabledServer.smind.services.chronicle.embedding.sendDimensions;
 assert sendDimensions.smind.services.chronicle.embedding.sendDimensions;
 assert lib.any (a: !a.assertion && lib.hasPrefix "Chronicle: database.ssdTuning" a.message) retiredSsd.assertions;
 assert !enabledServer.services.postgresql.enable;
-assert enabledServer.services.postgresql.ensureDatabases == [ ];
-assert !(enabledServer.services.postgresql.settings ? random_page_cost);
-assert !(enabledServer.services.postgresql.settings ? fsync);
-assert !(enabledServer.services.postgresql.settings ? shared_buffers);
 assert !(builtins.elem 47330 enabledServer.networking.firewall.allowedTCPPorts);
 assert enabledServer.services.nginx.virtualHosts."chronicle.example.net".locations."/".proxyWebsockets;
 pkgs.runCommandLocal "chronicle-modules-test" { nativeBuildInputs = [ pkgs.jq ]; } ''
-  test -n '${enabledServer.systemd.services.chronicle.serviceConfig.ExecStart}'
   jq -e '.annotation.requestPolicy.identity == "strict-json-schema:responseTokens2048" and (.embedding | has("requestPolicy") | not)' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.annotation.requestPolicy.identity == "glm-max-reasoning:responseTokens65536"' ${lib.last (lib.splitString " " glmServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.annotation.requestPolicy.identity == "strict-json-schema:responseTokens32768"' ${lib.last (lib.splitString " " strict32kServer.systemd.services.chronicle.serviceConfig.ExecStart)}

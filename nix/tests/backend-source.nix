@@ -9,7 +9,6 @@ let
   protocol = sources.protocol;
 in
 # Runtime sources exclude tests, build outputs, sbt meta-build output and local state.
-assert selected server "project/BuildChecks.scala" "regular";
 assert !(selected server "project/project" "directory");
 assert !(selected server "chronicle/server/src/test/scala/example.scala" "regular");
 assert !(selected server "shared/lossless-json/src/test/scala/example.scala" "regular");

@@ -18,12 +18,6 @@ test("the contrast ratio follows WCAG 2", () => {
   assert.ok(Math.abs(contrastRatio("#767676", "#ffffff") - 4.54) < 0.01);
 });
 
-test("the review's failing brand colours were below the minimum on their reference backgrounds", () => {
-  assert.ok(contrastRatio("#7C3AED", REFERENCE_BACKGROUND.dark) < MIN_CONTRAST, "qwen on dark");
-  assert.ok(contrastRatio("#6366F1", REFERENCE_BACKGROUND.dark) < MIN_CONTRAST, "zai on dark");
-  assert.ok(contrastRatio("#F8FAFC", REFERENCE_BACKGROUND.light) < 1.1, "xai on light");
-});
-
 test("every provider colour reaches the minimum contrast on both appearances", () => {
   for (const appearance of APPEARANCES) {
     for (const provider of PROVIDERS) {

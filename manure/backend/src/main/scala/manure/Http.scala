@@ -42,6 +42,10 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     * services (`Main.buildResources`); it may be run more than once, and beside itself: every call returns when
     * everything is closed. */
   def end: IO[Unit] = held.end
+  /** Edits of one artifact's values from its content pages, per client (§5.8) and minute. A reader of a public
+    * artifact needs no credential, so this and the limits of the values and of their history are what bound such
+    * writes. A manager's edits count against the manager's mutations instead. */
+  private val contentEditsPerMinute = 60
   private case class Context(origin: ApiOrigin,contentId: Option[String],mount: String):
     def content: Boolean = contentId.nonEmpty
     def insecure: Boolean = origin.insecure
@@ -380,6 +384,12 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       case wire.Command.FinishUpload(id) => IO(mutation(req,ctx,c)) *> artifacts.finish(required(c),id).map(a => wire.Result.UploadFinished(id,CurrentWire.state(a.state),url(ctx,id)))
       case wire.Command.CreateGrant(id) => IO(mutation(req,ctx,c)) *> artifacts.createGrant(required(c),id).map(g => wire.Result.GrantCreated(g,config.limits.oneTimeGrantTtl.toInt))
       case wire.Command.Search(q) => search.query(required(c),q,ctx.origin).map(wire.Result.SearchResults.apply)
+      case wire.Command.GetValues(id) => artifacts.values(required(c),id).map(v => wire.Result.ValuesInfo(CurrentWire.values(v)))
+      case wire.Command.PutValues(id,change) => IO(mutation(req,ctx,c)) *> artifacts.putValues(required(c),id,CurrentWire.change(change)).map(v => wire.Result.ValuesInfo(CurrentWire.values(v)))
+      case wire.Command.SetEditable(id,editable) => IO(mutation(req,ctx,c)) *> artifacts.setEditable(required(c),id,editable).map(v => wire.Result.ValuesInfo(CurrentWire.values(v)))
+      case wire.Command.ListEdits(id,before,limit) => artifacts.edits(required(c),id,before,limit).map { (page,next) =>
+        wire.Result.EditHistory(wire.EditPage(page.map(CurrentWire.edit).toList,next))
+      }
     result.map { result =>
       val response = envelope(e.requestId,result)
       if e.command.isInstanceOf[wire.Command.Logout] then response.putHeaders(raw("Set-Cookie",sessionCookie(ctx,"",true))) else response
@@ -631,9 +641,12 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     "<link rel=\"icon\" type=\"image/svg+xml\" href=\"" + ctx.mount + "/__manure/viewer/favicon.svg\">"
   private val viewerAssets = Set("viewer.js","graphviz-worker.js","pdf.worker.min.mjs","pdf.renderer.min.mjs","styles.css",
     "asciinema-player.js","asciinema-player.css","markdown-pdf-worker.js")
+  /** The script for the pages of an editable artifact: a file of the viewer directory, served to whoever reads the
+    * artifact at `<mount>/__manure/editable.js`, an address a page names relative to itself. */
+  private val editableScript = "editable.js"
   private def viewerBytes(name: String): IO[Array[Byte]] = IO.blocking {
     val root = config.viewerDir.getOrElse(throw DomainError("not-found"))
-    Require(name == "index.html" || viewerAssets(name), "not-found")
+    Require(name == "index.html" || name == editableScript || viewerAssets(name), "not-found")
     val file = root.resolve(name)
     Require(Files.isRegularFile(file) && Files.size(file) <= 16777216L, "not-found")
     // Bound the read too: a concurrently replaced asset cannot bypass the cap.
@@ -808,6 +821,15 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     case _: wire.ContentCommand.GetManifest =>
       artifacts.contentInfo(id,presented(req,ctx,id),header(req,"X-Manure-Password"),None)
         .map(a => envelope(requestId,wire.Result.ArtifactManifest(CurrentWire.manifest(a))))
+    case _: wire.ContentCommand.GetValues =>
+      artifacts.contentValues(id,presented(req,ctx,id),header(req,"X-Manure-Password"))
+        .map(v => envelope(requestId,wire.Result.ValuesInfo(CurrentWire.values(v))))
+    case wire.ContentCommand.PutValues(change) =>
+      IO {
+        Require(originHeader(req).contains(ctx.contentOrigin), "forbidden")
+        Require(throttle.allow("edit:" + id + ":" + ClientBucket.of(clientAddress(req)),contentEditsPerMinute), "rate-limited")
+      } *> artifacts.putContentValues(id,presented(req,ctx,id),header(req,"X-Manure-Password"),CurrentWire.change(change))
+        .map(v => envelope(requestId,wire.Result.ValuesInfo(CurrentWire.values(v))))
   /** What the request's first authorisation found, where a document navigation made it before [[content]] is
     * entered ([[contentNavigation]]). A fallback, the unlock page's policy or the exchange of a session for a grant,
     * is chosen by this result and by nothing that a later unit of the request finds (owner decisions Q379, Q383). */
@@ -861,6 +883,9 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
         Require(viewerAssets(name), "not-found")
         viewerBytes(name).map(bytes => Response[IO](Status.Ok).withEntity(bytes).putHeaders(raw("Content-Type",mime(name))))
       }
+    else if req.method == Method.GET && path == "/__manure/" + editableScript then
+      artifacts.contentInfo(id,presented(req,ctx,id),header(req,"X-Manure-Password"),None) *>
+        viewerBytes(editableScript).map(bytes => Response[IO](Status.Ok).withEntity(bytes).putHeaders(raw("Content-Type",mime(editableScript))))
     else if req.method == Method.GET && path.startsWith("/__manure/raw/") then
       val (file,trailing) = decoded("/" + path.stripPrefix("/__manure/raw/"))
       Require(!trailing, "not-found")

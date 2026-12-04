@@ -234,7 +234,7 @@ stream framing, and uncertain-operation recovery.
 
 | Package | What it is |
 |---|---|
-| `llm-skills` | The shared **skill set** — progressive-disclosure instruction documents (SKILL.md with metadata) every agent can be handed: baboon, constructive-test-taxonomy, dual-tests, environment, flake-mass-upgrade, flake-upgrade, haystack-skills-sort, independent-mutation-review, izumi, query-filters, resilient-ws-ui, subagent-campaign, tass, tui-testing. Metadata is validated at build time. |
+| `llm-skills` | The shared **skill set** — progressive-disclosure instruction documents (SKILL.md with metadata) every agent can be handed: baboon, code-quality-review, constructive-test-taxonomy, dual-tests, environment, flake-mass-upgrade, flake-upgrade, haystack-skills-sort, independent-mutation-review, izumi, query-filters, resilient-ws-ui, subagent-campaign, tass, tui-testing. Metadata is validated at build time. |
 | `llm-contexts` | The shared **context fragments**: the general context every agent reads (CLAUDE.md / AGENTS.md memory) and Pi's repo-agnostic operating manual (appended into Pi's system prompt). |
 | `llm-context-with-env` | The general context combined with the sandbox-environment skill, for hosts running agents inside `yolo`. |
 
@@ -956,7 +956,7 @@ Haystack and Manure.
   deployed copies, no `home-manager switch` needed. Everything else (packages,
   settings) matches your live `~/.pi/agent`.
 - **`nix flake check`** — module evaluation assertions (podman wiring, crawl4ai
-  wiring, default models, module boundaries) plus the unit/integration test
+  wiring, the harness and service modules) plus the unit/integration test
   suites for every Pi extension, `tokemon`, and the yolo scripts.
 - **`nix/tests/test-yolo-vm.sh`** — host acceptance test for the KVM VM
   capability; run after activating a configuration with

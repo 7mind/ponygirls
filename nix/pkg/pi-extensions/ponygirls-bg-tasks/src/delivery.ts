@@ -116,14 +116,23 @@ export function buildCompletionMessage(sessionId: SessionId, tasks: readonly Tas
   };
 }
 
+/** Bytes of the session file read at a time. A line may span several reads. */
+export const RECEIPT_READ_BYTES = 8 * 1024 * 1024;
+
 /**
  * Incremental scan of complete JSONL lines in the native session file. It keeps
  * the entry tree (id -> parentId) so that an answer is credited only to the
  * notices it descends from.
+ *
+ * The file is read in pieces of `readBytes` and every complete line becomes a
+ * string of its own. One string for the whole unread part cannot exist beyond
+ * V8's limit of 536,870,888 characters, and session files grow past that; the
+ * first scan of a session covers the whole file.
  */
 export class SessionFileReceipts implements ReceiptSource {
   private readonly file: string;
   private readonly sessionId: SessionId;
+  private readonly readBytes: number;
   private offset = 0;
   private inode = -1;
   private readonly found = new Set<string>();
@@ -134,15 +143,20 @@ export class SessionFileReceipts implements ReceiptSource {
   /** Entries already known to be ancestors of a successful assistant response. */
   private readonly answeredAncestors = new Set<string>();
 
-  constructor(file: string, sessionId: SessionId) {
+  constructor(file: string, sessionId: SessionId, readBytes: number = RECEIPT_READ_BYTES) {
+    if (!Number.isSafeInteger(readBytes) || readBytes < 1) throw new Error("readBytes must be a positive integer");
     this.file = file;
     this.sessionId = sessionId;
+    this.readBytes = readBytes;
   }
 
   scan(eventIds: Iterable<string>): Receipts {
-    this.read();
     const out: Receipts = { present: new Set(), answered: new Set() };
-    for (const id of eventIds) {
+    const ids = [...eventIds];
+    // Nothing to look up: the file is not read. A session that never ran a background task never reads it.
+    if (ids.length === 0) return out;
+    this.read();
+    for (const id of ids) {
       if (this.found.has(id)) out.present.add(id);
       if (this.answered.has(id)) out.answered.add(id);
     }
@@ -173,19 +187,25 @@ export class SessionFileReceipts implements ReceiptSource {
         this.reset();
       }
       if (st.size === this.offset) return;
-      const buffer = Buffer.alloc(st.size - this.offset);
-      let read = 0;
-      while (read < buffer.length) {
-        const n = readSync(fd, buffer, read, buffer.length - read, this.offset + read);
+      const chunk = Buffer.allocUnsafe(Math.min(this.readBytes, st.size - this.offset));
+      // The pieces of a line whose end is not read yet. The offset moves only past complete lines, so an
+      // incomplete last line is read again by the next scan.
+      let partial: Buffer[] = [];
+      for (let position = this.offset; position < st.size;) {
+        const n = readSync(fd, chunk, 0, Math.min(chunk.length, st.size - position), position);
         if (n === 0) break;
-        read += n;
-      }
-      const last = buffer.lastIndexOf(0x0a, read - 1);
-      if (last < 0) return;
-      const complete = buffer.subarray(0, last + 1).toString("utf8");
-      this.offset += last + 1;
-      for (const line of complete.split("\n")) {
-        if (line) this.entry(line);
+        const read = chunk.subarray(0, n);
+        let start = 0;
+        for (let end = read.indexOf(0x0a); end !== -1; end = read.indexOf(0x0a, start)) {
+          const piece = read.subarray(start, end);
+          const line = (partial.length === 0 ? piece : Buffer.concat([...partial, piece])).toString("utf8");
+          partial = [];
+          start = end + 1;
+          this.offset = position + start;
+          if (line) this.entry(line);
+        }
+        if (start < n) partial.push(Buffer.from(read.subarray(start)));
+        position += n;
       }
     } finally {
       closeSync(fd);

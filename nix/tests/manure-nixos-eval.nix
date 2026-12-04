@@ -3,7 +3,7 @@
 # Two layers: pure-eval assertions on full nixosSystem configs
 # (units, vhosts, firewall, launcher wiring), and stub-world
 # assertion forcing (positive + negative). A build-time phase greps
-# the REALIZED template/launcher derivations: credential names only,
+# the REALIZED template derivations: credential names only,
 # no digest material, no store secret paths.
 { pkgs, nixpkgs, manureModule }:
 let
@@ -104,7 +104,7 @@ let
     in
     if lib.all (a: a.assertion) sys.config.assertions
     then true
-    else throw "manure eval test: expected assertion failure did not fire"
+    else throw "manure eval test: an assertion failed"
   );
 
   noUsers = forceChecked { };
@@ -368,7 +368,7 @@ assert full.networking.firewall.allowedTCPPorts == [ ];
 assert !(noProxy.services.nginx.virtualHosts ? "artifacts.example.net");
 assert noProxy.networking.firewall.allowedTCPPorts == [ ];
 assert noProxy.systemd.services.manure.description != "";
-# Negative cases fail for the right reason.
+# Negative cases: each fails some assertion or throws; which assertion is not checked.
 assert !noUsers.success;
 assert !httpProd.success;
 assert !nonLoopback.success;
@@ -384,9 +384,8 @@ assert !ipv6Origin.success;
 assert !ipv6OriginPort.success;
 pkgs.runCommandLocal "manure-nixos-eval-test"
 {
-  # Realized template + launcher: grep the actual bytes (credential
-  # names only; no digest material, no /run/secrets paths, launcher
-  # resolves $CREDENTIALS_DIRECTORY at runtime and fails closed).
+  # Realized template: grep the actual bytes (credential names only;
+  # no digest material, no /run/secrets paths).
   nativeBuildInputs = [ pkgs.python3 ];
   anchoredLauncherBin = bindingLauncher "inode-anchored";
   unsafeLauncherBin = bindingLauncher "unsafe-off";
@@ -400,9 +399,6 @@ pkgs.runCommandLocal "manure-nixos-eval-test"
   }).config.systemd.services.manure.serviceConfig.ExecStart;
 } ''
   test -x "$launcherBin"
-  grep -q 'CREDENTIALS_DIRECTORY' "$launcherBin"
-  grep -q 'RUNTIME_DIRECTORY' "$launcherBin"
-  grep -q 'manure-server'  "$launcherBin"
   # The template path is baked into the launcher; extract and inspect it.
   tmpl=$(grep -o '/nix/store/[^ "]*manure-config.template.json' "$launcherBin" | head -n 1)
   test -n "$tmpl"

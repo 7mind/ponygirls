@@ -5,6 +5,7 @@ import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
 import { EDIT_TYPE, MAX_CLOSED_SHOWN, currentSet, editRecord, knownIds, nextNumbers } from '../src/current.ts';
 import { REPORT_TYPE, capturedCheckpoint } from '../src/report.ts';
+import { CURRENT_NOTICE } from '../src/recall.ts';
 
 function fixture() {
   const manager = SessionManager.inMemory(); const tools = new Map(); const handlers = new Map(); const activeTools = new Set();
@@ -48,7 +49,7 @@ test('current returns the record of this branch: active entries in full, closed 
   const empty = await readCurrent(f);
   assert.deepEqual(empty.document, { objectives: [], rules: [], closed: [], olderClosed: 0 });
   assert.deepEqual([empty.summary.activeObjectives, empty.summary.activeRules, empty.summary.closed], [0, 0, 0]);
-  assert.match(empty.summary.notice, /own account/); assert.match(empty.summary.notice, /authorization/);
+  assert.equal(empty.summary.notice, CURRENT_NOTICE);
 
   f.checkpoint('r1', { objectives: [objective(null, 'Parser'), objective(null, 'Docs'), objective(null, 'Cache')], rules: [{ id: null, rule: 'Mockups first', source: 'user', scope: 'This UI change' }, { id: null, rule: 'British spelling', source: 'assistant', scope: 'Notes' }] });
   f.edit({ action: 'add_objective', id: 'AO4', objective: 'Release', progress: null, issues: null, eta: null });
@@ -95,5 +96,4 @@ test('current follows the branch, bounds its closed entries and rejects argument
   await assert.rejects(f.call({ action: 'current', before: 'x' }), /does not accept .*before/);
   await assert.rejects(f.call({ action: 'current', offset: 99999 }), /offset must be an integer from 0 to/);
   await assert.rejects(f.call({ action: 'current', limit: 0 }), /limit must be an integer from 1 to 8000/);
-  assert.match(f.tools.get('cuckoo_recall').description, /current/);
 });

@@ -167,7 +167,7 @@ class ArchiveSearchTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](call(query("needle").copy(limit=11))).code,"invalid"); assertEquals(queries,2)
     assertEquals(intercept[DomainError](call(query("needle").copy(cursor=Some("invalid")))).code,"invalid"); assertEquals(queries,2)
     assertEquals(intercept[DomainError](call(query("mode:lexical OR needle"))).code,"invalid")
-    assert(!new Mcp(app).tools.asArray.get.exists(_.hcursor.get[String]("name").exists(_.contains("archive"))))
+    assert(!new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])).tools.asArray.get.exists(_.hcursor.get[String]("name").exists(_.contains("archive"))))
     var fresh=0
     val access=ReadAccess(IO { fresh+=1; Check(fresh<3,"unauthorized","synthetic revocation before delivery"); identity },ReadBudget.unrestricted)
     assertEquals(intercept[DomainError](app.read(access,Operation.ArchiveSearch(query("mode:lexical needle"))).unsafeRunSync()).code,"unauthorized")

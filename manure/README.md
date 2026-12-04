@@ -37,6 +37,11 @@ summary, not a second contract. Where they disagree, `CONTRACT.md` wins.
   returned at issuance and retrievable by every registered user; older
   hash-only passwords need one explicit rotation first) /
   `public` (anonymous reads); optional TTL on upload.
+- **Editable artifacts**: an artifact opened for editing (`upload --editable`)
+  collects **values** from its readers, kept beside the unchanged files with
+  their full history; the agent reads them with `manure values <id>`. A
+  Markdown document becomes a form, an HTML page uses a small script
+  ([Editable artifacts](#editable-artifacts)).
 
 ## Optional tags and provenance metadata
 
@@ -122,6 +127,36 @@ directory (development default `manure/web/viewer/dist`); explicit JSON `null`
 disables viewers and preserves raw serving. Missing configured assets produce a
 visible error, not a silent fallback. This feature does not remove path mode's
 shared-origin trust limitation or authorize deploying a new server.
+
+## Editable artifacts
+
+Normative text: [`docs/editable-artifacts.md`](docs/editable-artifacts.md).
+
+```bash
+manure upload ./review.md --access public --editable   # publish and open for editing
+manure values <id>                                      # what readers entered
+manure edits <id>                                       # every edit, newest first
+manure set-values <id> verdict='"done"' --remove draft  # the agent's own edit
+manure editable <id> off                                # close; the values stay readable
+```
+
+- Whoever can read the artifact can fill it in while it is open: anyone with
+  the link for `public`, whoever has the password for `external`, signed-in
+  users for `internal`. Of two edits of a key the later holds; every edit is
+  kept; nothing of the artifact's files changes.
+- **Markdown**: write HTML controls with a `name` (`<input type="text">`,
+  `<textarea>`, `<select>`, radios, checkboxes, `<button name value>`) and GFM
+  task lists (`- [ ] …`, keys `task-1`, `task-2`, …). The viewer shows an
+  editing toolbar; changes are saved by **Save** (Ctrl+S) as one edit, and a
+  named button saves at once with its own value. A key exists only after a
+  reader changed its control.
+- **HTML**: `import { load, save } from './__manure/editable.js'` reads and
+  writes any JSON from the page's own code.
+- Limits per artifact: 256 keys, 64 KiB a value, 1 MiB of values, 20,000 edits
+  or 16 MiB of history (then edits are refused; history is never dropped); 60
+  writes a minute per client from content pages.
+- Values are as readable as the artifact, and in path mode a script of any
+  artifact can reach them, as everything else on the shared origin.
 
 ## Opt-in LOW-SECURITY path hosting (TRUSTED CONTENT ONLY)
 
@@ -485,9 +520,13 @@ sorts, state/expiry toggles and pagination do not apply to retrieval.
 The draft is marked distinct from the URL-applied query; Search applies it.
 The fragment carries search mode and filters through reload, detail and back,
 but retrieval results on a fresh deep link require Search. Ctrl/Meta+K focuses
-the input when the workspace list is visible. Arrow keys select suggestions,
-Enter inserts one without submitting, and Escape dismisses suggestions before
-clearing the draft. Completion is local and provider-free. No browser storage is used. Confirmed logout
+the input when the workspace list is visible. Arrow keys choose a suggestion,
+Enter inserts the chosen one without submitting, and Escape dismisses suggestions
+before clearing the draft. A suggestion is preselected only when it continues the
+term being typed (a field of whose name a beginning is typed, or a value after
+its field's colon); after a space, and with the caret inside a term, none is,
+and Enter applies the draft as typed.
+Completion is local and provider-free. No browser storage is used. Confirmed logout
 or loss of an authenticated session removes the prior identity's URL query and
 creator filter. Incoming unauthenticated shared links survive login but do not
 auto-submit retrieval.
@@ -577,10 +616,11 @@ oldest-first order and legacy cursors. See `CONTRACT.md` §7 for details.
 
 Real JSON-RPC 2.0 over stdio, one object per line, protocol
 `2025-11-25`: `initialize` → `notifications/initialized` → `ping` /
-`tools/list` / `tools/call`; same env auth as the CLI. Nine tools:
+`tools/list` / `tools/call`; same env auth as the CLI. Twelve tools:
 `whoami`, `list_artifacts`, `search`, `get_artifact`, `get_manifest`,
 `upload_artifact`, `fetch_artifact`, `delete_artifact`,
-`rotate_external_password` (`tools/list`-verified). A tool call uses one
+`rotate_external_password`, `get_values`, `set_values`, `set_editable`
+(`tools/list`-verified). A tool call uses one
 connection per origin and none stays open between calls
 ([Connections](#connections)). Host entries use
 file-backed credentials only — never `MANURE_TOKEN` beside

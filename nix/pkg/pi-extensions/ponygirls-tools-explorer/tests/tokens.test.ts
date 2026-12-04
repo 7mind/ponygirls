@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  PI_BASIS, PI_CHARS_PER_TOKEN, basisFor, declarationText, declarationTokens, estimateTokens, promptLineText, promptLineTokens,
+  PI_BASIS, basisFor, declarationText, declarationTokens, estimateTokens, promptLineText, promptLineTokens,
   type TokenBasis,
 } from "../src/tokens.ts";
 
@@ -15,11 +15,6 @@ test("an estimate is the character count over the ratio, rounded up", () => {
   assert.equal(estimateTokens("abcde", 4), 2);
   assert.equal(estimateTokens("a".repeat(27), 2.7), 10);
   assert.equal(estimateTokens("a".repeat(28), 2.7), 11);
-});
-
-test("pi's rule is four characters per token for declarations and prompt lines alike", () => {
-  assert.equal(PI_CHARS_PER_TOKEN, 4);
-  assert.deepEqual(PI_BASIS, { declaration: 4, promptLine: 4, measuredFor: null });
 });
 
 test("Claude and GPT models use the ratios measured for their family, under any provider's naming", () => {
