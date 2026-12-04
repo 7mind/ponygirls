@@ -131,3 +131,9 @@ that run, together with the number of entries per file. The exploratory numbers 
 Batches. First run: live files, read from 20:03 UTC; it decides the three classes. Second run: live files,
 read from 20:18 UTC; kept, labelled as hit by corpus drift, and reported only for what differs. Third run:
 snapshot of the first run's content.
+
+## Correction to amendment 2, 4 December 2026 20:36 UTC
+
+The nine files had grown by 6.8 MB when the second run read them and by 8.5 MB when the snapshot was cut;
+amendment 2 gave the second figure for the first. Outcome of its check: the third run equals the first in every
+value the first run wrote, in all 71 files and 723 states.
