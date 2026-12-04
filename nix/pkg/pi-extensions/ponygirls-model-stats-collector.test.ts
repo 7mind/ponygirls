@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readStatsRecords, registerStatsCollector } from "./ponygirls-model-stats-collector.ts";
-import { summarize } from "./ponygirls-model-stats-state.ts";
+import { DAY_MS, HOUR_MS, summarize, WEEK_MS } from "./ponygirls-model-stats-state.ts";
 
 function session(dir: string): (name: string, event: unknown) => void {
 	const handlers = new Map<string, (event: unknown) => void>();
@@ -49,4 +49,47 @@ test("parent and worker collectors keep independent anchors and aggregate the sa
 	assert.equal(row.responses, 2);
 	assert.equal(row.effort, "high");
 	assert.deepEqual(row.failures, { aborted: 1, timeout: 1, error: 1 });
+});
+
+// Regression: every 64th response of every pi process read, pruned and rewrote the whole file, whether or not a
+// record had left the retention period: 655 ms for the 42 MB (301,000 records) one week of work had left there.
+test("the stats file is rewritten only once its oldest record is a day past retention", (ctx) => {
+	const dir = mkdtempSync(join(tmpdir(), "perf-collectors-"));
+	ctx.after(() => rmSync(dir, { recursive: true, force: true }));
+	const now = Date.parse("2026-06-15T12:00:00Z");
+	ctx.mock.timers.enable({ apis: ["Date"], now });
+	const path = join(dir, "model-stats.jsonl");
+	const stored = (ts: number) => `${JSON.stringify({ type: "ok", ts, key: "provider/model", ttftMs: 100, totalMs: 300, outputTokens: 10 })}\n`;
+	const message = { role: "assistant", provider: "provider", model: "model", stopReason: "stop", usage: { output: 10 } };
+	const respond = (emit: ReturnType<typeof session>, times: number) => {
+		for (let i = 0; i < times; i++) { emit("before_provider_headers", {}); ctx.mock.timers.tick(10); emit("message_end", { message }); }
+	};
+	const timestamps = () => readStatsRecords(path).map((record) => record.ts);
+
+	// The oldest record left retention an hour ago: it stays in the file, and the file is appended to, not replaced.
+	const justPast = now - WEEK_MS - HOUR_MS;
+	writeFileSync(path, stored(justPast) + stored(now - DAY_MS));
+	const inode = statSync(path).ino;
+	respond(session(dir), 200);
+	assert.equal(statSync(path).ino, inode, "200 responses rewrote nothing");
+	assert.deepEqual(timestamps().slice(0, 2), [justPast, now - DAY_MS]);
+	assert.equal(timestamps().length, 202);
+	assert.equal(summarize(readStatsRecords(path), Date.now(), "model").at(-1)!.models[0]!.responses, 201, "the week's summary leaves the record past retention out");
+
+	// A day and an hour past retention: the next check prunes, and keeps what is within retention.
+	const longPast = now - WEEK_MS - DAY_MS - HOUR_MS;
+	writeFileSync(path, stored(longPast) + stored(justPast) + stored(now - DAY_MS));
+	const before = statSync(path).ino;
+	respond(session(dir), 63);
+	assert.equal(statSync(path).ino, before, "not before the 64th response of a process");
+	respond(session(dir), 64);
+	assert.notEqual(statSync(path).ino, before, "the file was replaced");
+	assert.deepEqual(timestamps().slice(0, 1), [now - DAY_MS], "both records past retention are gone");
+	assert.equal(timestamps().length, 1 + 63 + 64);
+
+	// A first line that is no record is repaired by the rewrite, as before.
+	writeFileSync(path, `not a record\n${stored(now - DAY_MS)}`);
+	respond(session(dir), 64);
+	assert.equal(timestamps().length, 65);
+	assert.equal(timestamps()[0], now - DAY_MS);
 });
