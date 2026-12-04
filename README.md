@@ -956,7 +956,7 @@ Haystack and Manure.
   deployed copies, no `home-manager switch` needed. Everything else (packages,
   settings) matches your live `~/.pi/agent`.
 - **`nix flake check`** — module evaluation assertions (podman wiring, crawl4ai
-  wiring, default models, module boundaries) plus the unit/integration test
+  wiring, the harness and service modules) plus the unit/integration test
   suites for every Pi extension, `tokemon`, and the yolo scripts.
 - **`nix/tests/test-yolo-vm.sh`** — host acceptance test for the KVM VM
   capability; run after activating a configuration with

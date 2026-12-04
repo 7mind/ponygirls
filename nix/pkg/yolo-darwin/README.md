@@ -327,8 +327,10 @@ The `yolo-darwin-profile` flake check covers deterministic SBPL generation,
 CLI and declarative path grants, the canonical Podman socket grant and URI,
 and environment/secret/hook propagation through a hand-written sandbox
 adapter, profile-wide asset materialization, the per-profile directory layout,
-and the `$PWD==$HOME` guard. It also asserts that the pinned upstream base
-carries the shared MCP and direnv grants. Live Seatbelt execution must run
+and the `$PWD==$HOME` guard. It does not read the pinned upstream base, for
+which the adapter returns a stub: it asserts that yolo's own rules deny the
+base's `~/.config/mcp` grant ahead of any configured grant, and that a failing
+base renderer stops the launch. Live Seatbelt execution must run
 outside the Nix Darwin builder because macOS rejects nested `sandbox-exec` with
 `sandbox_apply: Operation not permitted`.
 

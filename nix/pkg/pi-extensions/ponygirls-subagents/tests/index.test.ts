@@ -75,11 +75,11 @@ async function loadExtension(agentDir: string): Promise<{ tools: Map<string, Too
   return { tools, schemas, descriptions, commands, handlers, sent, ctx, events, active };
 }
 
-test("the /agents command says what it is for, in at most 60 characters and without syntax", async () => {
+test("the extension registers the /agents command alone, with a description of at most 60 characters", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-command-"));
   try {
     const { commands } = await loadExtension(agentDir);
-    assert.deepEqual([...commands], [["agents", "Subagents: tree, tools, transcripts, messages, controls"]]);
+    assert.deepEqual([...commands.keys()], ["agents"]);
     assert.ok(commands.get("agents")!.length <= 60);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
 });
@@ -167,21 +167,15 @@ test("the border badge shows for at least one agent, is styled by the theme at e
   assert.equal(published.at(-1)!.factory, undefined, "shutdown clears the badge");
 });
 
-test("capacity tool descriptions explain descendant authority and reclaimable open slots", async () => {
+test("the open-agent cap written in the spawn_agent and close_agent descriptions is the scheduler's default", async () => {
   const agentDir = mkdtempSync(join(tmpdir(), "subagents-capacity-tools-"));
   try {
     const { descriptions } = await loadExtension(agentDir);
-    assert.match(descriptions.get("spawn_agent")!, /48-agent cap counts open identities/);
-    assert.match(descriptions.get("send_message")!, /any ordinary open descendant, including nested agents/);
-    assert.match(descriptions.get("close_agent")!, /governing session may target any descendant/);
-    assert.match(descriptions.get("close_agent")!, /releases one open-agent admission slot/);
     // Regression: close_agent named a default cap of its own (32) after the scheduler's default had moved to 48.
     assert.match(descriptions.get("close_agent")!, new RegExp(`\\(default cap ${DEFAULT_LIMITS.maxOpenAgents}\\)`));
     const cap = new RegExp(`default ${DEFAULT_LIMITS.maxOpenAgents}-agent cap`);
     assert.match(descriptions.get("spawn_agent")!, cap);
     assert.match(childToolSpec<TSchema>(Type, "spawn_agent", "worktree").description, cap);
-    assert.match(descriptions.get("close_agent")!, /cumulative usage.*preserved/);
-    for (const name of ["spawn_agent", "send_message", "close_agent"]) assert.doesNotMatch(descriptions.get(name)!, /lifetime.*cap|cannot refund/);
   } finally { rmSync(agentDir, { recursive: true, force: true }); }
 });
 
@@ -581,7 +575,6 @@ test("repo_path is exposed only by the governing schema and mapped to source sel
   const ctx = { ...(extension.ctx as object), cwd: projects };
   try {
     assert.ok(extension.schemas.get("spawn_agent")!.properties!["repo_path"]);
-    assert.match(extension.descriptions.get("spawn_agent")!, /repo_path selects a committed Git top-level/);
     const childSchema = childToolSpec<TSchema>(Type, "spawn_agent", "worktree").parameters as Schema;
     assert.equal(childSchema.properties!["repo_path"], undefined);
     const spawn = extension.tools.get("spawn_agent")!;

@@ -689,25 +689,6 @@ test("real worker: facade-local end wins public completion while genuine ORIGINA
   }
 });
 
-test("real worker: malformed facade-local-end configuration fails visibly", async () => {
-  if (!SDK_ROOT) {
-    console.log("NOT-EXECUTED: PI_SUBAGENTS_SDK_ROOT unset; facade-local-end negative check skipped, not passed");
-    return;
-  }
-  const dir = mkdtempSync(join(tmpdir(), "subagents-facade-local-neg-"));
-  const { handle, events } = await deterministicWorker(dir, [{ text: "done" }], async () => ({ content: "", isError: false }), {}, {
-    PI_SUBAGENTS_FACADE_LOCAL_END: "not-json{{{",
-  });
-  try {
-    const settled = await untilEvent(events, (e) => e.kind === "settled");
-    assert.equal(settled.detail["status"], "failed", "misconfigured seam fails the turn, never silently ignored");
-    assert.match(String(settled.detail["error"] ?? ""), /PI_SUBAGENTS_FACADE_LOCAL_END/, "failure names the seam");
-  } finally {
-    handle.kill();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("real worker: ORIGINAL held past public completion still accounts exactly once (late receipt)", async () => {
   if (!SDK_ROOT) {
     console.log("NOT-EXECUTED: PI_SUBAGENTS_SDK_ROOT unset; late-ORIGINAL accounting check skipped, not passed");

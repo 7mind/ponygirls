@@ -56,7 +56,6 @@ function contract(name: string, makeExec: () => Promise<Exec>, binary: string, s
     assert.doesNotMatch(zero, /not searched|reads this file as/);
     assert.match(zero, /type_conversion_expression/);
     assert.match(zero, /selector call_expression/);
-    assert.match(zero, /Cross-check with grep/);
   });
 }
 

@@ -9,10 +9,7 @@
  * through `GoverningToolDispatcher` with broker-owned IDs/signals and the
  * pinned fifth-context adapter.
  *
- * Scope vs `governing-parent-sdk.test.ts` (runtime author's harness, kept):
- * that file proves capture-after-return dispatch, owned IDs, no parent
- * `nestedCalls`, and basic scoped/cancel/revoke-flag behavior. This file
- * proves the production surface instead:
+ * This file proves the production surface:
  *
  * - the ACTUAL exported SDK wrapper (`wrapToolDefinition` from the pinned
  *   dist) prefers a provided fifth ctx over its factory ctx (never a

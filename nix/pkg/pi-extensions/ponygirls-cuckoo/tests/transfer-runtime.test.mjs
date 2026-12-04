@@ -139,7 +139,7 @@ for (const storage of ['dummy', 'native']) {
     assert.equal(readMemory(destination.native.view(), 'branch').length, 0);
     destination.manager.appendMessage({ role: 'user', content: 'Ordinary later source message', timestamp: 5 });
     const result = await destination.call({ action: 'list', packetId });
-    assert.equal(result.records.length, 2); assert.match(result.notice, /not current|not.*current/);
+    assert.equal(result.records.length, 2);
     assert.ok(result.records.every(record => record.state === 'historical-external' && record.authority === 'none'));
     const inspected = await destination.call({ action: 'inspect', packetId, recordId: selected.artifactId });
     assert.equal(inspected.body.textOmitted, true);

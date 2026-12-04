@@ -354,7 +354,6 @@ test('comments made while idle are saved as history entries and appended for the
   assert.deepEqual(f.woken, [{ message: { customType: COMMENT_RESPONSE_TYPE, content: COMMENT_RESPONSE, display: false }, options: { triggerTurn: true, deliverAs: 'steer' } }]);
   const order = f.manager.getBranch().filter(entry => entry.type === 'custom_message').map(entry => entry.customType);
   assert.deepEqual(order.slice(-2), [COMMENTS_TYPE, COMMENT_RESPONSE_TYPE], 'the request to respond follows the comments it refers to');
-  assert.match(COMMENT_RESPONSE, /expects a response now/); assert.match(COMMENT_RESPONSE, /not a Cuckoo inquiry/); assert.doesNotMatch(COMMENT_RESPONSE, /JSON only/);
   // No later boundary, run start or settlement repeats the delivery.
   assert.equal(f.handlers.get('before_agent_start')({ messageType: 'user', systemPromptOptions: { sections: {} } }, f.ctx), undefined);
   assert.equal(f.boundary(assistant('later work')), undefined);

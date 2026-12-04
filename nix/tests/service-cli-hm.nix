@@ -71,14 +71,10 @@ assert lib.all (module: module.config.programs.mcp.servers.unrelated.command == 
 assert haystack.config.programs.mcp.servers.haystack == { url = "https://haystack.example.test/mcp"; headers.Authorization = "Bearer \${HAYSTACK_TOKEN}"; };
 assert chronicle.config.programs.mcp.servers.chronicle == { url = "https://chronicle.example.test/mcp"; headers.Authorization = "Bearer \${CHRONICLE_TOKEN}"; };
 pkgs.runCommand "service-cli-hm-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-  mkdir "$out"
   export CHRONICLE_CLI=${chronicleCLI}/bin/chronicle
   export HAYSTACK_CLI=${haystackCLI}/bin/haystack
-  export RECEIPT="$out/receipt.json"
   python3 - <<'PY'
   import json, os, subprocess
-  from pathlib import Path
-  cases = []
   for service in ('chronicle', 'haystack'):
       prefix = service.upper()
       executable = os.environ[prefix + '_CLI']
@@ -91,38 +87,23 @@ pkgs.runCommand "service-cli-hm-test" { nativeBuildInputs = [ pkgs.python3 ]; } 
           assert result.stderr == "", result.stderr
           return result.stdout
       assert run(['--help'], {}) == service + ' help\n'
-      cases.append(service + ':help-with-unreadable-default-token')
       default = {'URL': 'https://' + service + '.example.test', 'TOKEN': None,
                  'TOKEN_FILE': '/not-readable/' + service + '.token'}
       assert json.loads(run([], {})) == default
-      cases.append(service + ':configured-fallback')
       assert json.loads(run([], {'TOKEN': 'synthetic-literal'})) == {
           **default, 'TOKEN': 'synthetic-literal', 'TOKEN_FILE': None}
-      cases.append(service + ':runtime-literal-overrides-file-fallback')
       assert json.loads(run([], {'TOKEN_FILE': '/runtime/explicit.token'})) == {
           **default, 'TOKEN_FILE': '/runtime/explicit.token'}
-      cases.append(service + ':runtime-file-overrides-file-fallback')
       assert json.loads(run([], {'TOKEN': 'synthetic-literal', 'TOKEN_FILE': '/runtime/explicit.token'})) == {
           **default, 'TOKEN': 'synthetic-literal', 'TOKEN_FILE': '/runtime/explicit.token'}
-      cases.append(service + ':ambiguous-runtime-pair-left-for-client-validation')
       explicit_file = {**default, 'TOKEN_FILE': None} if service == 'chronicle' else default
       assert json.loads(run(['whoami', '--token-file', '/runtime/cli.token'], {})) == explicit_file
-      cases.append(service + ':explicit-cli-file-overrides-configured-fallback')
       assert json.loads(run(['whoami', '--token-file=/runtime/cli.token'], {})) == explicit_file
-      cases.append(service + ':equals-cli-file-overrides-configured-fallback')
       assert json.loads(run(['whoami', '--token-file', '/runtime/cli.token'], {'TOKEN_FILE': '/runtime/env.token'})) == {
           **default, 'TOKEN_FILE': '/runtime/env.token'}
-      cases.append(service + ':explicit-cli-file-keeps-runtime-conflict-for-client')
       assert json.loads(run(['search', '--', '--token-file'], {})) == default
-      cases.append(service + ':literal-token-file-is-not-a-credential-option')
       assert json.loads(run([], {'URL': 'https://runtime.example.test'})) == {
           **default, 'URL': 'https://runtime.example.test'}
-      cases.append(service + ':runtime-url-overrides-configured-default')
-  assert len(cases) == 20 and len(cases) == len(set(cases))
-  Path(os.environ['RECEIPT']).write_text(json.dumps({
-      'tests': cases, 'runtimeCases': len(cases), 'moduleCases': 4,
-      'failures': 0, 'errors': 0, 'skips': 0,
-      'scope': 'Configured wrapper precedence/laziness with controlled underlying CLI, enabled/disabled module composition; not actual client/server behavior.'
-  }, indent=2) + '\n')
   PY
+  touch "$out"
 ''

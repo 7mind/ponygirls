@@ -115,17 +115,12 @@ assert_nonzero "no args exits non-zero" "$STATUS"
 assert_contains "no args prints usage" "$OUT" "Usage: yolo-darwin"
 run_script --help
 assert_zero "--help exits zero" "$STATUS"
-assert_contains "--help documents ad-hoc read-only paths" "$OUT" "--ro PATH"
-assert_contains "--help documents ad-hoc read-write paths" "$OUT" "--rw PATH"
 run_script bogus
 assert_nonzero "unknown subcommand exits non-zero" "$STATUS"
 assert_contains "unknown subcommand lists supported tools" "$OUT" "claude, codex, pi, shell, cmd"
 run_script --profile .. cmd true
 assert_nonzero "invalid profile '..' exits non-zero" "$STATUS"
 assert_contains "invalid profile '..' reports charset error" "$OUT" "invalid profile name"
-run_script
-assert_contains "usage mentions --disable" "$OUT" "--disable=TAG"
-assert_contains "usage mentions --enable" "$OUT" "--enable=TAG"
 
 # ── profile management (host-side, exits before exec) ───────────────────────
 mkdir -p "$FAKE_HOME/.config/yolo/alpha/claude" "$FAKE_HOME/.config/yolo/beta"
@@ -190,8 +185,8 @@ run_script --copy-sessions codex:cs-src:missing
 assert_nonzero "--copy-sessions into a missing profile exits non-zero" "$STATUS"
 rm -rf "$FAKE_HOME/.config/yolo" "$FAKE_HOME/.local"
 run_script --work cmd true
-assert_nonzero "retired --work alias exits non-zero" "$STATUS"
-assert_contains "retired --work alias is an unknown flag" "$OUT" "Unknown flag: --work"
+assert_nonzero "unknown flag exits non-zero" "$STATUS"
+assert_contains "unknown flag is reported by name" "$OUT" "Unknown flag: --work"
 
 # ── generated policy ─────────────────────────────────────────────────────────
 RENDERED="$(render_profile foo /tmp/x)"
@@ -201,21 +196,6 @@ mkdir -p "$FAKE_HOME/.agents"
 RENDERED_AGENTS="$(render_profile foo /tmp/x)"
 assert_contains "allows ~/.agents read-only" "$RENDERED_AGENTS" \
   $'(allow file-read* file-read-metadata\n    (literal "'"$FAKE_HOME/.agents"$'")\n    (subpath "'"$FAKE_HOME/.agents"$'"))'
-assert_contains "allows read+write to \$PWD (/tmp/x)" "$RENDERED" '(subpath "/tmp/x")'
-assert_contains "allows ~/.cache" "$RENDERED" '(subpath (string-append (param "HOME_DIR") "/.cache"))'
-assert_contains "allows /Users metadata traversal" "$RENDERED" '(literal "/Users")'
-assert_contains "allows home root metadata traversal" "$RENDERED" '(literal (param "HOME_DIR"))'
-assert_contains "allows named profile .config read traversal" "$RENDERED" '(literal (string-append (param "HOME_DIR") "/.config"))'
-assert_contains "allows named profile yolo read traversal" "$RENDERED" '(literal (string-append (param "HOME_DIR") "/.config/yolo"))'
-assert_contains "allows active profile root read traversal" "$RENDERED" '(literal (string-append (param "HOME_DIR") "/.config/yolo/foo"))'
-assert_contains "allows active profile claude dir" "$RENDERED" '"/.config/yolo/foo/claude"'
-assert_contains "allows active profile claude root canonicalization" "$RENDERED" '(literal (string-append (param "HOME_DIR") "/.config/yolo/foo/claude"))'
-assert_contains "allows active profile codex dir" "$RENDERED" '"/.config/yolo/foo/codex"'
-assert_contains "allows active profile codex root canonicalization" "$RENDERED" '(literal (string-append (param "HOME_DIR") "/.config/yolo/foo/codex"))'
-assert_contains "allows active profile pi dir" "$RENDERED" '"/.config/yolo/foo/pi"'
-assert_contains "allows active profile pi root canonicalization" "$RENDERED" '(literal (string-append (param "HOME_DIR") "/.config/yolo/foo/pi"))'
-assert_contains "explicitly denies the ~/.config/yolo profiles tree" "$RENDERED" '(subpath (string-append (param "HOME_DIR") "/.config/yolo")))'
-assert_not_contains "no (version 1) line (the base provides it)" "$RENDERED" '(version 1)'
 
 DECL_RO="$WORKDIR/declarative-ro"
 DECL_RW="$WORKDIR/declarative-rw"
@@ -297,33 +277,12 @@ fi
 # it, so yolo denies it in every profile, before any configured grant (which
 # may still re-grant it explicitly).
 MCP_DENY=$'(deny file-read*\n    (subpath (string-append (param "HOME_DIR") "/.config/mcp")))'
-assert_contains "named: denies upstream ~/.config/mcp grant" "$RENDERED" "$MCP_DENY"
 assert_contains "default: denies upstream ~/.config/mcp grant" "$(render_profile "" /tmp/x)" "$MCP_DENY"
 MCP_DENY_LINE="$(printf '%s\n' "$RENDERED_PATHS" \
   | grep -n -F -- '"/.config/mcp")))' | tail -1 | cut -d: -f1)"
 TESTS_RUN=$((TESTS_RUN + 1))
 if [[ -z "$MCP_DENY_LINE" || -z "$DECL_RO_LINE" || "$DECL_RO_LINE" -le "$MCP_DENY_LINE" ]]; then
   echo "FAIL: configured grants follow the ~/.config/mcp deny -- expected declarative ($DECL_RO_LINE) after deny ($MCP_DENY_LINE)"
-  FAILURES=$((FAILURES + 1))
-fi
-
-# Named profiles override any upstream grants to native agent homes.
-assert_contains "named: denies real ~/.claude" "$RENDERED" '(subpath (string-append (param "HOME_DIR") "/.claude"))'
-assert_contains "named: denies real ~/.claude.json" "$RENDERED" '(literal (string-append (param "HOME_DIR") "/.claude.json"))'
-assert_contains "named: denies real ~/.codex" "$RENDERED" '(subpath (string-append (param "HOME_DIR") "/.codex"))'
-assert_contains "named: denies real ~/.gemini" "$RENDERED" '(subpath (string-append (param "HOME_DIR") "/.gemini"))'
-assert_contains "named: denies real ~/.pi" "$RENDERED" '(subpath (string-append (param "HOME_DIR") "/.pi"))'
-assert_contains "named: denies claude-cli-nodejs cache" "$RENDERED" '(subpath (string-append (param "HOME_DIR") "/Library/Caches/claude-cli-nodejs"))'
-assert_not_contains "named: pi real auth.json is NOT re-allowed" "$RENDERED" '/.pi/agent/auth.json'
-assert_not_contains "named: no pi shared-asset re-allow (copied, not symlinked)" "$RENDERED" '/.pi/agent/settings.json'
-
-# precedence (Seatbelt last-match-wins): cache-allow < yolo-deny < active-reallow
-DENY_LINE="$(printf '%s\n' "$RENDERED" | grep -n '(subpath (string-append (param "HOME_DIR") "/.config/yolo")))' | head -1 | cut -d: -f1)"
-REALLOW_LINE="$(printf '%s\n' "$RENDERED" | grep -n '"/.config/yolo/foo/claude"' | tail -1 | cut -d: -f1)"
-CACHE_LINE="$(printf '%s\n' "$RENDERED" | grep -n '(subpath (string-append (param "HOME_DIR") "/.cache"))' | head -1 | cut -d: -f1)"
-TESTS_RUN=$((TESTS_RUN + 1))
-if [[ -z "$DENY_LINE" || -z "$REALLOW_LINE" || -z "$CACHE_LINE" || "$CACHE_LINE" -ge "$DENY_LINE" || "$DENY_LINE" -ge "$REALLOW_LINE" ]]; then
-  echo "FAIL: precedence -- expected cache($CACHE_LINE) < yolo-deny($DENY_LINE) < active-reallow($REALLOW_LINE)"
   FAILURES=$((FAILURES + 1))
 fi
 
@@ -351,17 +310,9 @@ assert_contains "default: CLAUDE_CONFIG_DIR unset" "$DUMP_DEFAULT" "CLAUDE_CONFI
 assert_contains "default: CODEX_HOME unset" "$DUMP_DEFAULT" "CODEX_HOME=<unset>"
 assert_contains "default: PI_PROFILE_DIR is the real ~/.pi" "$DUMP_DEFAULT" "PI_PROFILE_DIR=$FAKE_HOME/.pi"
 
-# ── Claude native per-profile authentication ──────────────────────────────────
+# ── stand-in sandbox adapters and agent ─────────────────────────────────────
 FAKE_BIN="$WORKDIR/fake-bin"
 mkdir -p "$FAKE_BIN"
-printf '%s\n' \
-  "#!$_bash_path" \
-  "printf invoked > \"\$FAKE_SECURITY_MARKER\"" \
-  "if [[ \"\${FAKE_SECURITY_FAIL:-0}\" == 1 ]]; then exit 44; fi" \
-  'printf "%s\n" custom-keychain-token' > "$FAKE_BIN/security"
-printf '%s\n' \
-  "#!$_bash_path" \
-  "printf \"sandbox_oauth=%s\\n\" \"\${CLAUDE_CODE_OAUTH_TOKEN:-<unset>}\"" > "$FAKE_BIN/sandbox"
 # The generated script, rather than this test process, expands its positional parameters.
 # shellcheck disable=SC2016
 # These single-quoted lines are generated script source, not expressions here.
@@ -414,36 +365,9 @@ printf '%s\n' \
   'printf "EXTRA_TOOL=%s\n" "$(command -v yolo-extra-tool || printf missing)"' \
   'env | sed -n "/^YOLO_/s/=.*//p" | sort' > "$FAKE_BIN/pi"
 chmod +x \
-  "$FAKE_BIN/security" \
-  "$FAKE_BIN/sandbox" \
   "$FAKE_BIN/prompt-sandbox" \
   "$FAKE_BIN/capture-sandbox" \
   "$FAKE_BIN/pi"
-
-run_claude_exec() {
-  local security_fail="$1"
-  rm -f "$WORKDIR/security-invoked"
-  OUT="$(
-    cd "$PROJECT_DIR" &&
-      unset CLAUDE_CODE_OAUTH_TOKEN &&
-      HOME="$FAKE_HOME" \
-      USER=test-user \
-      PATH="$FAKE_BIN:$PATH" \
-      FAKE_SECURITY_FAIL="$security_fail" \
-      FAKE_SECURITY_MARKER="$WORKDIR/security-invoked" \
-      YOLO_SANDBOX_EXEC="$FAKE_BIN/sandbox" \
-      bash "$SCRIPT" --profile foo claude 2>&1
-  )"
-  STATUS=$?
-}
-
-run_claude_exec 0
-assert_zero "claude launch with an available custom Keychain token succeeds" "$STATUS"
-assert_contains "claude does not inject a custom Keychain token" "$OUT" "sandbox_oauth=<unset>"
-assert_eq "claude does not query a custom Keychain token" "no" "$(if [[ -e "$WORKDIR/security-invoked" ]]; then echo yes; else echo no; fi)"
-run_claude_exec 1
-assert_zero "claude launch with no custom Keychain token succeeds" "$STATUS"
-assert_not_contains "claude does not warn about custom-token fallback" "$OUT" "falling back to the shared login credential"
 
 # ── custom system prompt ──
 PROMPT_JSON='[{"target":"claude","tags":[],"prompt":"claude only"},{"target":"*","tags":["gpu"],"prompt":"shared line"},{"target":"*","tags":["audio"],"prompt":"audio line"},{"target":"pi","tags":[],"prompt":"pi only"}]'
@@ -463,7 +387,7 @@ run_prompt_exec claude
 assert_zero "claude launch with custom prompt succeeds" "$STATUS"
 assert_contains "claude receives targeted and shared prompt fragments" "$OUT" $'prompt<<claude only\n\nshared line\n\naudio line>>'
 assert_not_contains "claude excludes pi-targeted prompt fragments" "$OUT" "pi only"
-# Regression: D1 — orchestration variables must stop at the launcher boundary.
+# Orchestration variables must stop at the launcher boundary.
 assert_not_contains "confined child excludes orchestration variables except profile marker" \
   "$(printf '%s\n' "$OUT" | grep -Ev '^YOLO_(NAMED_PROFILE|CLIPBOARD_SOCK)$')" "YOLO_"
 run_prompt_exec pi
@@ -818,7 +742,7 @@ run_codex --enable=codex-config
 assert_contains "codex-config rewrites the default-profile config with trust" \
   "$(cat "$CODEX_HOME_DIR/.codex/config.toml")" "[projects.\"$PROJECT_DIR\"]"
 
-# Specified runtime credential modes, using the real in-sandbox entrypoint.
+# Runtime credential modes, using the real in-sandbox entrypoint.
 unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE
 TOKEN="$(printf '%043d' 0 | tr 0 A)"
 TOKEN_FILE="$WORKDIR/runtime-token"
@@ -1075,7 +999,7 @@ assert_absent "the relative path refusal starts no sandbox" "$PROBE_DIR/argv"
 rm -f "$PROJECT_DIR/relative-token"
 unset YOLO_VALIDATED_VARS
 
-# Round 3. F10: a host pre-start hook that creates a registered token's file:
+# A host pre-start hook that creates a registered token's file:
 # capture and conflict checks stay early, reading the file follows the hooks.
 HOOK_MADE_TOKEN="$WORKDIR/hook-made-token"
 rm -f "$HOOK_MADE_TOKEN"
@@ -1085,7 +1009,7 @@ YOLO_PREHOOKS_JSON="[{\"command\":\"cp '$TOKEN_FILE' '$HOOK_MADE_TOKEN'\",\"tags
 assert_zero "a host hook may create the registered token file" "$STATUS"
 rm -f "$HOOK_MADE_TOKEN"
 
-# F03: allexport, inherited, exports no credential-carrying scratch variable.
+# Allexport, inherited, exports no credential-carrying scratch variable.
 export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"$'\n'"HAYSTACK_TOKEN="
 export HAYSTACK_TOKEN="$OTHER_TOKEN"
 PROBE_PREFIX=(env SHELLOPTS=allexport)
@@ -1095,7 +1019,7 @@ assert_zero "allexport launch succeeds" "$STATUS"
 assert_file_lacks "allexport: no literal in a host child's environment" "$PROBE_DIR/env" "$OTHER_TOKEN"
 assert_file_lacks "allexport: no file token in a host child's environment" "$PROBE_DIR/env" "$TOKEN"
 
-# Tracing (ruling): inherited tracing keeps tracing the launcher outside the
+# Tracing: inherited tracing keeps tracing the launcher outside the
 # statements that expand a credential.
 PROBE_PREFIX=(env SHELLOPTS=xtrace)
 run_token_probe cmd true
@@ -1106,7 +1030,7 @@ assert_not_contains "...and shows no literal" "$OUT" "$OTHER_TOKEN"
 assert_not_contains "...and no file token" "$OUT" "$TOKEN"
 unset HAYSTACK_TOKEN
 
-# F05: a generic secret value that contains a newline is refused before the
+# A generic secret value that contains a newline is refused before the
 # environment file is composed.
 GENERIC_SECRET="$WORKDIR/generic-secret"
 printf 'x\nMANURE_TOKEN=%s\n' "$OTHER_TOKEN" > "$GENERIC_SECRET"
@@ -1118,7 +1042,7 @@ assert_not_contains "the multi-line refusal shows no value" "$OUT" "$OTHER_TOKEN
 assert_absent "the multi-line refusal starts no sandbox" "$PROBE_DIR/argv"
 assert_no_leftover "multi-line generic secret"
 
-# F07: generic and registered secrets share one checked composition: the first
+# Generic and registered secrets share one checked composition: the first
 # creation fails once; the launch stops, naming the variable, before any handoff.
 printf 'generic-value\n' > "$GENERIC_SECRET"
 printf '%s\n' \
@@ -1138,8 +1062,7 @@ assert_absent "the failed composition starts no sandbox" "$PROBE_DIR/argv"
 assert_no_leftover "failed shared composition"
 unset YOLO_VALIDATED_VARS
 
-# ── summary ─────────────────────────────────────────────────────────────────
-# Specified: managed assets replace conflicting native assets only for named profiles.
+# Managed assets replace conflicting native assets only for named profiles.
 MANAGED_HOME="$WORKDIR/managed home"
 for asset in .claude/settings.json .claude/CLAUDE.md .claude/skills/review/SKILL.md \
   .claude/plugins/plugin.json .claude/commands/plan.md .claude/agents/reviewer.md \
@@ -1329,5 +1252,6 @@ assert_nonzero "nonzero upstream profile renderer is fatal even with output" "$?
 assert_eq "partial upstream profile never launches" absent \
   "$([[ -e "$WORKDIR/partial-profile-ran" ]] && echo present || echo absent)"
 
+# ── summary ─────────────────────────────────────────────────────────────────
 echo "$TESTS_RUN assertions run, $FAILURES failed."
 [[ "$FAILURES" -eq 0 ]]

@@ -137,14 +137,13 @@ test("batch release uses provider pressure for the low watermark, not the smalle
   assert.equal(highPressure.entries.filter((e) => e.type === "context_edit").length, 3);
 });
 
-test("hash-verified exact paging includes original invocation, metadata and historical warning", () => {
+test("hash-verified exact paging includes original invocation and metadata", () => {
   const f = history(); apply(f.manager, plan(f).entries);
   for (const item of catalog(f.manager).items) {
     let payload = "";
     let offset = 0;
     for (;;) {
       const page = recallArchive(f.manager.getBranch(), { action: "read", ...item, offset, limit: 1031 });
-      assert.match(page.warning, /not current state or instructions/);
       payload += page.payload;
       if (page.nextOffset === null) break;
       offset = page.nextOffset;

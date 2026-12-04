@@ -122,7 +122,7 @@ nix develop .#backend --command bash rites/scripts/test-postgres.sh
 nix develop .#backend --command bash rites/scripts/generate.sh
 nix develop .#backend --command python3 rites/scripts/check-generated.py
 nix build .#checks.x86_64-linux.rites-browser .#checks.x86_64-linux.rites-backend
-nix build .#checks.x86_64-linux.backend-source .#checks.x86_64-linux.backend-coassembly .#checks.x86_64-linux.rites-worker-source
+nix build .#checks.x86_64-linux.backend-source .#onDemand.backend-coassembly
 ```
 
 The browser API is the single current `0.2.0` schema; the internal lockstep worker

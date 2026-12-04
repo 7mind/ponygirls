@@ -16,13 +16,12 @@ interface RegisteredTool {
 const THEME = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text, bold: (text: string) => text };
 const WIDTH = 100;
 
-async function load(): Promise<{ renderers: Map<string, MessageRenderer>; tool: RegisteredTool; commands: Map<string, string> }> {
+async function load(): Promise<{ renderers: Map<string, MessageRenderer>; tool: RegisteredTool }> {
   const renderers = new Map<string, MessageRenderer>();
-  const commands = new Map<string, string>();
   let tool: RegisteredTool | null = null;
   const pi = {
     registerTool: (definition: RegisteredTool) => { tool = definition; },
-    registerCommand: (name: string, command: { description: string }) => { commands.set(name, command.description); },
+    registerCommand: () => {},
     registerMessageRenderer: (type: string, renderer: MessageRenderer) => { renderers.set(type, renderer); },
     on: () => {},
     sendMessage: () => {},
@@ -30,7 +29,7 @@ async function load(): Promise<{ renderers: Map<string, MessageRenderer>; tool: 
   const mod = (await import("../index.ts")) as { default: (api: unknown) => void };
   mod.default(pi);
   assert.ok(tool);
-  return { renderers, tool, commands };
+  return { renderers, tool };
 }
 
 const COMPLETION = {
@@ -77,11 +76,6 @@ test("status notice: the no-session line is whole at 120 columns and narrows bet
   }
   // Expanded, pi renders the content itself: the complete original text with the error code.
   assert.equal(render(message, { expanded: true, outputPad: 1 }, THEME), undefined);
-});
-
-test("/bg describes itself in a few words", async () => {
-  const { commands } = await load();
-  assert.equal(commands.get("bg"), "Background tasks: output, terminate, signal");
 });
 
 test("bg_task: the call line until the result, then one combined line; expanded is pi's generic text", async () => {

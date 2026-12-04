@@ -5,10 +5,9 @@ let native=manurePackage.nativeArtifact;
 in pkgs.runCommand "manure-native-config-only-boundary" {
   nativeBuildInputs=[pkgs.python3];
 } ''
-  mkdir "$out"
-  python3 - ${native}/libexec/manure-server "$out/receipt.json" <<'PY'
-  import hashlib,json,os,pathlib,subprocess,sys,tempfile
-  artifact=pathlib.Path(sys.argv[1]);passed=[]
+  python3 - ${native}/libexec/manure-server <<'PY'
+  import json,os,pathlib,subprocess,sys,tempfile
+  artifact=pathlib.Path(sys.argv[1])
   with tempfile.TemporaryDirectory(prefix='manure-config-only-') as directory:
       root=pathlib.Path(directory);fifo=root/'must-not-open';os.mkfifo(fifo,0o600)
       control=root/'must-not-create-control';data=control/'data'
@@ -21,16 +20,12 @@ in pkgs.runCommand "manure-native-config-only-boundary" {
           path.write_text(json.dumps(config));return subprocess.run([str(artifact),'check-config',str(path)],capture_output=True,text=True,timeout=5)
       result=invoke();assert result.returncode==0 and result.stdout.strip()=='MANURE_CONFIG_OK'
       assert not data.exists() and not control.exists()
-      passed.append('parse-only-no-secret-fifo-root-db-or-model-io')
       config.update(loopback_dev=False,allow_insecure_http=True,allowed_api_origins=['http://localhost:12345'])
       assert invoke().returncode==0
-      passed.append('valid-distinct-alias-parses-without-referenced-io')
       config['allowed_api_origins']=[config['api_origin']]
       assert invoke().returncode!=0
-      passed.append('duplicate-primary-origin-alias-rejected')
       config['allowed_api_origins']=['http://localhost:12345','http://localhost:12345']
       assert invoke().returncode!=0
-      passed.append('duplicate-alias-list-rejected')
-  pathlib.Path(sys.argv[2]).write_text(json.dumps({'tests':passed,'cases':len(passed),'failures':0,'errors':0,'skips':0,'artifact':str(artifact),'artifactSHA256':hashlib.sha256(artifact.read_bytes()).hexdigest(),'scope':'Native config-only parsing and duplicate-origin validation; no deployment/runtime startup acceptance.'},indent=2)+'\n')
   PY
+  touch "$out"
 ''

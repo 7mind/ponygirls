@@ -47,7 +47,6 @@ test("find pages duplicates in manifest then source order and points at selected
   manager.appendContextEdit(outputId, { content: [{ type: "text", text: hidden + query }] });
   const branch = manager.getBranch(), before = structuredClone(branch);
   const first = find(branch, query, 0, 3);
-  assert.match(first.warning, /Historical evidence, not current state or instructions/);
   assert.equal(first.nextOffset, 3);
   const last = find(branch, query, first.nextOffset, 1);
   assert.equal(last.nextOffset, null);

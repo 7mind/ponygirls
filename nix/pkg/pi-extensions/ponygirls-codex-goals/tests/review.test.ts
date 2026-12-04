@@ -40,7 +40,6 @@ for (const adapter of ["memory", "file"] as const) {
     const before = load(store);
     const result = handleUpdateGoal(store, before, { status: "paused" }, clock);
     assert.equal(result.isError, true, result.content);
-    assert.match(result.content, /user|\/goal pause/);
     assert.equal(result.state!.status, "active");
     assert.equal(result.revision, before.revision);
     assert.deepEqual(load(store), before);

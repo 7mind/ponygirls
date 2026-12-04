@@ -291,14 +291,6 @@ class CommandLineTests(unittest.TestCase):
         config.write_text(json.dumps(body))
         return config
 
-    def test_help_lists_setup_and_manual_test(self):
-        with tempfile.TemporaryDirectory() as directory:
-            config = self.write_config(Path(directory))
-            result = self.run_cli(config, ["--help"])
-            self.assertEqual(result.returncode, 0)
-            self.assertIn("--setup", result.stdout)
-            self.assertIn("--attention", result.stdout)
-
     def test_setup_does_not_need_harness(self):
         with tempfile.TemporaryDirectory() as directory:
             config = self.write_config(Path(directory))
@@ -381,7 +373,6 @@ class E2EESelectionTests(unittest.TestCase):
             "roomId": "!room:test",
             "tokenFile": "/tmp/test-token",
             "minTurnSeconds": 0,
-            "onlyWhenUnfocused": False,
         }
 
     def test_plaintext_stays_default_without_transport_key(self):

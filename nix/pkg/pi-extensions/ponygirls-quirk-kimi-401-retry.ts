@@ -187,7 +187,6 @@ export const __test = {
 	KIMI_SOFT_401_PATTERN,
 	isKimiSoft401ErrorMessage,
 	delayMs,
-	MAX_ATTEMPTS,
 	BASE_DELAY_MS,
 	MAX_DELAY_MS,
 	CUSTOM_TYPE,

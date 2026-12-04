@@ -17,9 +17,6 @@ EOF
       chmod +x "$out/bin/$service-server"
     done
   '';
-  observer = pkgs.writeTextDir "sitecustomize.py" (builtins.readFile ./service-unit-graph-diagnostic.py);
-  paths=[../nixos/service-postgres.nix ../hm/service-postgres.nix ../nixos/chronicle.nix ../nixos/haystack.nix ../nixos/manure.nix ../postgres/options.nix ../postgres/policy.nix ../postgres/provider.py ./service-unit-graph-vm.nix ./service-unit-graph-adapter.py ./service-unit-graph-snapshot.py ./service-unit-graph-vm.py ./service-unit-graph-controller.py ./service-unit-graph-diagnostic.py ./provider-loaded-systemd-contract.py ./service-unit-graph-restart-evidence.py];
-  sourceManifest=pkgs.writeText "service-unit-graph-source-inputs.sha256" (lib.concatMapStrings (path:"${builtins.hashFile "sha256" path}  ${lib.removePrefix "${toString ../..}/" (toString path)}\n") paths);
   connection=name:{jdbcUrl="jdbc:postgresql://127.0.0.1:15434/${name}";user=name;passwordFile="/etc/unit-graph/${name}-database";readinessUnit="ponygirls-database-${name}.service";};
 in pkgs.testers.runNixOSTest {
   name="shared-provider-actual-module-unit-lifecycle";
@@ -83,12 +80,10 @@ in pkgs.testers.runNixOSTest {
       "unit-graph/restart-evidence"={source=pkgs.writeShellScript "unit-graph-restart-evidence" ''exec ${pkgs.python3}/bin/python3 ${./service-unit-graph-restart-evidence.py} "$@"'';mode="0555";};
       "unit-graph/snapshot"={source=pkgs.writeShellScript "unit-graph-snapshot" ''exec ${pkgs.python3}/bin/python3 ${./service-unit-graph-snapshot.py} "$@"'';mode="0555";};
     };
-    # Add metadata-only observation to the ACTUAL database units. ExecStart,
+    # Run the production loaded-credential reader in the ACTUAL database units. ExecStart,
     # credentials, UID, dependency graph and production generic errors stay as-is.
     systemd.services=lib.genAttrs (map (name: "ponygirls-database-${name}") ["chronicle" "haystack" "manure"]) (unitName: {
-      environment={ PYTHONPATH="${observer}"; PONYGIRLS_TEST_EXPECTED_CREDENTIAL_DIRECTORY="/run/credentials/${unitName}.service"; };
       serviceConfig.ExecStartPre=[
-        "${pkgs.python3}/bin/python3 ${./service-unit-graph-diagnostic.py} ${config.ponygirls.servicePostgres.manifestFile}"
         "${pkgs.python3}/bin/python3 ${./provider-loaded-systemd-contract.py} ${../postgres/provider.py} ${config.ponygirls.servicePostgres.manifestFile} ${lib.removePrefix "ponygirls-database-" unitName}"
       ];
     });
@@ -98,8 +93,6 @@ in pkgs.testers.runNixOSTest {
     };
   };
   testScript=''
-    SOURCE_MANIFEST = "${sourceManifest}"
-    CONTROLLER_SOURCE_PATH = "${./service-unit-graph-controller.py}"
     exec(compile(open("${./service-unit-graph-vm.py}").read(), "service-unit-graph-vm.py", "exec"))
   '';
 }
