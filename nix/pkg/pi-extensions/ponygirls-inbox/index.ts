@@ -248,7 +248,7 @@ export function registerDecisions(pi: ExtensionAPI, deps: DecisionsDependencies)
                 return { handled: true };
               },
             };
-          }, { placement: "borderBottomLeft", order: BORDER_ORDER.decisions });
+          }, { placement: "borderBottomLeft", order: BORDER_ORDER.inbox });
           b.badge = badge;
         }
       }

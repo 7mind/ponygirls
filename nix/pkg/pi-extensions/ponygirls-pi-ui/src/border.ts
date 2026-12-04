@@ -8,7 +8,7 @@ export const BORDER_ORDER = {
   goal: 10,
   agents: 20,
   tasks: 30,
-  decisions: 40,
+  inbox: 40,
   blabber: 45,
   cuckoo: 50,
   historian: 60,
