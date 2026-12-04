@@ -61,7 +61,12 @@ final class ClickHouseSearchTest extends munit.FunSuite {
   test("the lexical rule of the store is the port's reference of it, chronicle.SearchWords, over generated texts: the same sessions by the same pieces with the same scores, in the port's order") { store { s =>
     val random = new scala.util.Random(20261204L)
     val words = Vector("copper", "Copper", "COPPER", "bridge", "brücke", "Brücke", "BRÜCKE", "ΣΟΦΟΣ", "σοφος", "σοφοσ", "İstanbul", "i̇stanbul", "istanbul", "straße", "STRASSE", "x1", "1x", "42", "٤٢", "½",
-      "中文", "日本語", "naïve", "e\u0301te\u0301", "été", "a_b", "a-b", "a.b", "rock'n'roll", "🙂", "key=value", "C++", "ǅ", "ǆ", "Ω", "ω", "tab\there", "\u00e9", "E\u0301")
+      "中文", "日本語", "naïve", "e\u0301te\u0301", "été", "a_b", "a-b", "a.b", "rock'n'roll", "🙂", "key=value", "C++", "ǅ", "ǆ", "Ω", "ω", "tab\there", "\u00e9", "E\u0301",
+      // Three words that the port's fold and `java.lang.String.toLowerCase` fold differently, so that words cut from
+      // a plain lower-casing are not the rule's: a capital sigma after a digit, which the fold does not pass (alpha, 1,
+      // sigma: not final, and final for Java), and one before a digit and before a modifier letter (final for the
+      // fold, not final for Java).
+      "\u0391\u0031\u03a3", "\u0391\u03a3\u0031\u0391", "\u0391\u03a3\u02b0")
     val separators = Vector(" ", "  ", ",", "; ", "\n", "\t", " - ", "/", "… ", " — ", "\u00a0", " (", ") ", "\"", "' ", "!", "? ")
     def text(count: Int): String = List.fill(count)(words(random.nextInt(words.size)) + separators(random.nextInt(separators.size))).mkString
     val sessions = List.fill(6) {
