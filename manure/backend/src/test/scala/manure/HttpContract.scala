@@ -1590,6 +1590,40 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     yield ()
   }}.unsafeRunSync() }
 
+  test("a finish that finds its artifact publishing and whose recovery's unit committed behind a lost answer of the store is answered the same 503 unavailable with Retry-After 5: the artifact is ready, as the unit left it, and the finish made again is answered the ready artifact, 200") { leg.resource.use { f => failingApp(f).flatMap { (faults,h) =>
+    val content = Exact.utf8("left publishing")
+    /** The status, the failure's code and the Retry-After of a finish of `id`. */
+    def answered(id: String): IO[(Int,Option[wire.ErrorCode],Option[String])] = h.app.run(command(wire.Command.FinishUpload(id),Some(f.token))).flatMap { response =>
+      response.body.compile.to(Array).map(body => (response.status.code,failureCode(body),headerOf(response,"Retry-After")))
+    }
+    /** An upload with all its bytes that a publication marked `publishing` and left there. */
+    val left: IO[String] = for
+      a <- f.artifacts.init(f.identity,InitUpload("left",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
+      _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"a.txt",0,content,SecretCodec.sha256(content))
+      _ <- f.metadata.transaction(_.put(a.artifact.copy(state=UploadState.Publishing)))
+    yield a.artifact.id
+    def state(id: String): IO[Option[UploadState]] = f.metadata.transaction(_.artifact(id).map(_.state))
+    for
+      // The units of a recovering finish that nothing fails: the last of them is the recovery's.
+      first <- left
+      units <- faults.units *> answered(first) *> faults.units.map(_.count(_.startsWith("metadata.")))
+      _ <- IO(assert(units >= 3,s"a recovering finish's units: $units"))
+      // The store's outcome is unknown to the service when the recovery's unit has committed (owner decision Q378):
+      // the answer is the 503 of a unit the store refused, and the client, which cannot tell the two apart, makes
+      // the finish again. Nothing was retried or undone in place: the artifact is what the unit made it.
+      id <- left
+      _ <- faults.fail("metadata",StoreFaults.unknown,FaultPoint.AfterCommit,units-1)
+      lost <- answered(id)
+      between <- state(id)
+      again <- answered(id)
+      after <- state(id)
+      _ <- IO {
+        assertEquals((lost,between),((503,Option[wire.ErrorCode](wire.ErrorCode.Unavailable),Option("5")),Option(UploadState.Ready)))
+        assertEquals((again,after),((200,Option.empty[wire.ErrorCode],Option.empty[String]),Option(UploadState.Ready)))
+      }
+    yield ()
+  }}.unsafeRunSync() }
+
   // ---- The file route opens its file before it answers (slice M-R1, owner decision Q355). ----
 
   /** The payloads of a case, remembering every file they opened: how a case sees that a file an answer held is
