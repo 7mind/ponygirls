@@ -3,10 +3,11 @@ import chronicle.api.*
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.UUID
-/** `rawArchive`: the whole-file read of GetRaw, which is on no port yet (the raw reads get theirs with the raw stream).
-  * A browser's credential is read again, in the two context reads, through `auth` (Auth.currentBrowser: each re-check
-  * a unit of the account units that only reads); the epochs are read through `epochs`. */
-final class Application(archive: SessionReads,rawArchive: PostgresArchive,searchIndex: SearchIndex,embedder: Embedder,auth: Auth,epochs: AccessEpochs,collectors: CollectorProgress,archiveIndex: ArchiveIndex,activityIndex: ActivityIndex,hints: ExpressionHintIndex,usage: ModelUsageView) {
+/** `rawArchive`: the raw files' port ([[RawStore]]), whose whole-file read is GetRaw's; the windows of a raw download
+  * are read through the same port by the raw stream. A browser's credential is read again, in the two context reads,
+  * through `auth` (Auth.currentBrowser: each re-check a unit of the account units that only reads); the epochs are
+  * read through `epochs`. */
+final class Application(archive: SessionReads,rawArchive: RawStore,searchIndex: SearchIndex,embedder: Embedder,auth: Auth,epochs: AccessEpochs,collectors: CollectorProgress,archiveIndex: ArchiveIndex,activityIndex: ActivityIndex,hints: ExpressionHintIndex,usage: ModelUsageView) {
   def collectorProgress(i: Identity,r: CollectorProgressUpdate): CollectorProgressAck = collectors.update(i,r)
   private val emptyFilter = SearchFilter(None,None,None,None,Nil)
   def operationVersion(i: Identity,e: ClientEnvelope,version: String): IO[Result] = {
