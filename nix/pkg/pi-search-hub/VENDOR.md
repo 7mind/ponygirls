@@ -335,6 +335,34 @@ The former `showStatus` setting has no effect. `/search-setup` and the textual
 `/search-status` remain available. The tool advertises configured engines directly;
 the separate backend-rewriting extension has been removed.
 
+## `/pony` overview
+
+The extension answers the overview's request on Pi's event bus
+(`providePonyEntry` of `@ponygirls/pi-ui`) with one entry: `search`, "Web
+search", whose Enter action is `/websearch`. Neither side imports the other;
+without the overview nothing is asked.
+
+The row and its widget show what the web service's last refresh made of the
+configuration (`SearchService.resolution()`, mapped by `searchOverview`).
+Reading them sends no request, discovers nothing and reads no file:
+
+- resolved: `N engines · M fetchers`. `Engines` names the first three in the row
+  order of the statistics tabs (main, always include, native) and `Fetchers` the
+  first three readers; each then counts the rest. With no engine the row reads
+  `no engines · M fetchers` and the fact says that `/search-setup` adds one.
+- rejected (a refresh threw on the configuration, for example on an unknown
+  `timeouts` key): `configuration rejected`, asking for attention, with the
+  refresh's error as the `Error` fact. A cancelled refresh changes nothing.
+- before the session's first refresh has finished the summary throws, which the
+  overview shows as a failed row.
+
+The state is as old as the service's last refresh. One runs at session start,
+before each agent run, within a web search and when `/websearch` opens, and it
+re-reads the `search.json` files at most every ten seconds. Paper sources and
+per-source statistics are not part of the entry; a native discovery that failed
+shows only as the native engines it leaves out. A `search.json` that is not valid
+JSON is still ignored by the loader, so the row reads as if that file were absent.
+
 ## Validation
 
 ```bash

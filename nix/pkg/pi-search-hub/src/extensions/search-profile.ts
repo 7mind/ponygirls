@@ -10,3 +10,7 @@ export interface SearchViewProfile {
   search(query: string, signal: AbortSignal): Promise<string>;
 }
 export interface SearchViewProfiles { web: SearchViewProfile; papers: SearchViewProfile }
+/** What a service's refresh made of the loaded configuration: the engines it resolved to, or why it rejected it. */
+export type SearchResolution =
+  | { kind: "resolved"; engines: readonly EngineDescriptor[] }
+  | { kind: "rejected"; reason: string };

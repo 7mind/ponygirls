@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 import searchHub from "../extensions/search-hub.js";
 import { Value } from "typebox/value";
 import type { NativeEngine } from "../extensions/native.js";
@@ -13,6 +14,7 @@ import { SearchService } from "../extensions/search-service.js";
 
 import { SharedRuntime } from "../extensions/engine/runtime.js";
 import { DEFAULT_CONCURRENCY } from "../extensions/engine/policy.js";
+import { eventBus } from "./fixtures.js";
 
 interface EngineRequest { name: string; count: number }
 const state = vi.hoisted(() => ({ native: [] as NativeEngine[], calls: [] as string[], requests: [] as EngineRequest[], failMain: false }));
@@ -120,6 +122,33 @@ describe("search tool service", () => {
     await expect(service.refresh(ctx, undefined)).rejects.not.toThrow("fixture-private-value");
     expect(() => service.policy()).toThrow("before discovery");
     await expect(service.search({ query: "q" }, undefined, ctx)).rejects.toThrow("Invalid combineMode");
+    expect(state.calls).toEqual([]);
+  });
+  it("holds what its last refresh that was not cancelled made of the configuration: the engines, or why it was rejected", async () => {
+    const service = new SearchService(new SharedRuntime(DEFAULT_CONCURRENCY));
+    const cancelled = AbortSignal.abort();
+    const misspell = (key: string) => {
+      writeFileSync(join(cwd, ".pi/search.json"), JSON.stringify({ timeouts: { [key]: 1000 }, backends: { a: { enabled: true } } }));
+      refreshConfig(cwd, true);
+      return { kind: "rejected", reason: `Unknown timeouts key: ${key}` };
+    };
+    expect(() => service.resolution()).toThrow("Search engines are unavailable before discovery");
+    // A cancelled discovery says nothing about the configuration: it leaves what the service held.
+    await expect(service.refresh(ctx, cancelled)).rejects.toBe(cancelled.reason);
+    expect(() => service.resolution()).toThrow("Search engines are unavailable before discovery");
+    const first = misspell("overalMs");
+    await expect(service.refresh(ctx, new AbortController().signal)).rejects.toThrow(first.reason);
+    expect(service.resolution()).toEqual(first);
+    configure({});
+    await expect(service.refresh(ctx, cancelled)).rejects.toBe(cancelled.reason);
+    expect(service.resolution()).toEqual(first);
+    await service.refresh(ctx, undefined);
+    expect(service.resolution()).toEqual({ kind: "resolved", engines: service.engines() });
+    expect(service.engines().map(engine => engine.name)).toEqual(["a", "b", "c", "d", "free", "native:openai", "reader:jina", "reader:sofya", "reader:firecrawl", "reader:exa", "reader:exa_mcp"]);
+    // A rejection is not the caller's cancellation, although the signal is aborted.
+    const second = misspell("sourceMS");
+    await expect(service.refresh(ctx, cancelled)).rejects.toThrow(second.reason);
+    expect(service.resolution()).toEqual(second);
     expect(state.calls).toEqual([]);
   });
   it("exposes detached effective source caps, timeouts and boosts without provider work", async () => {
@@ -234,7 +263,7 @@ describe("search tool service", () => {
     const tools = new Map<string, Parameters<ExtensionAPI["registerTool"]>[0]>();
     const pi = {
       registerTool: (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => tools.set(tool.name, tool),
-      registerCommand: () => {}, on: () => {},
+      registerCommand: () => {}, on: () => {}, events: eventBus(),
     } as unknown as ExtensionAPI;
     searchHub(pi);
     const search = tools.get("web_search")!.parameters;
@@ -267,7 +296,7 @@ describe("search tool service", () => {
     const pi = {
       registerTool: (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => { tools.set(tool.name, tool); if (!active.includes(tool.name)) active.push(tool.name); },
       registerCommand: () => {}, on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => handlers.set(event, handler),
-      getActiveTools: () => [...active], setActiveTools: (names: string[]) => { active = names; },
+      getActiveTools: () => [...active], setActiveTools: (names: string[]) => { active = names; }, events: eventBus(),
     } as unknown as ExtensionAPI;
     const setStatus = vi.fn(); const ui = { setStatus, notify: vi.fn() };
     ctx = { ...ctx, mode: "print", hasUI: false, ui } as unknown as ExtensionContext;
@@ -278,6 +307,46 @@ describe("search tool service", () => {
     expect(active).not.toContain("web_search");
     const result = await tools.get("web_search")!.execute("id", { query: "q" }, new AbortController().signal, undefined, ctx as ExtensionToolContext);
     expect(result.content[0].type).toBe("text"); expect(setStatus).not.toHaveBeenCalled();
+    await handlers.get("session_shutdown")!({}, ctx);
+  });
+  it("offers the /pony overview one entry: what the last refresh made of the configuration, and the pane by this extension's command", async () => {
+    const commands = new Set<string>();
+    const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+    let active: string[] = [];
+    const events = eventBus();
+    const pi = {
+      registerTool: (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => { if (!active.includes(tool.name)) active.push(tool.name); },
+      registerCommand: (name: string) => { commands.add(name); },
+      on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => handlers.set(event, handler),
+      getActiveTools: () => [...active], setActiveTools: (names: string[]) => { active = names; }, events,
+    } as unknown as ExtensionAPI;
+    searchHub(pi);
+    const entries = collectPonyEntries<ExtensionContext>(events);
+    expect(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions }))).toEqual([{
+      id: "search", title: "Web search", glyph: "🔎", order: PONY_ORDER.search,
+      actions: [{ key: PONY_ENTER, label: "websearch", command: "websearch" }],
+    }]);
+    for (const action of entries[0].actions) expect(commands, `${action.command} is a registered command`).toContain(action.command.split(" ")[0]);
+
+    // Until the session's first refresh has finished there is nothing to report.
+    expect(() => entries[0].summary(ctx)).toThrow("Search engines are unavailable before discovery");
+    await handlers.get("session_start")!({}, ctx);
+    const configured = { state: { text: "6 engines · 5 fetchers", state: "settled" }, facts: [[
+      { label: "Engines", value: [{ text: "a" }, { text: "b" }, { text: "c" }, { text: "3 more" }] },
+      { label: "Fetchers", value: [{ text: "jina" }, { text: "sofya" }, { text: "firecrawl" }, { text: "2 more" }] },
+    ]] };
+    expect(entries[0].summary(ctx)).toEqual(configured);
+
+    // A configuration the next refresh rejects is the state, with the reason; the repaired one replaces it.
+    writeFileSync(join(cwd, ".pi/search.json"), JSON.stringify({ combineMode: "fixture-private-value", backends: { a: { enabled: true } } }));
+    refreshConfig(cwd, true);
+    await expect(handlers.get("before_agent_start")!({}, ctx)).rejects.toThrow("Invalid combineMode");
+    expect(entries[0].summary(ctx)).toEqual({ state: { text: "configuration rejected", state: "attention" },
+      facts: [[{ label: "Error", value: [{ text: "Invalid combineMode", state: "error" }] }]] });
+    configure({});
+    await handlers.get("before_agent_start")!({}, ctx);
+    expect(entries[0].summary(ctx)).toEqual(configured);
+    expect(state.calls).toEqual([]);
     await handlers.get("session_shutdown")!({}, ctx);
   });
   it("rejects malformed boundary inputs before starting providers", async () => {

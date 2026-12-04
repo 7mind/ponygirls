@@ -42,9 +42,9 @@
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CustomViewToggle } from "@ponygirls/pi-ui";
+import { CustomViewToggle, PONY_ENTER, PONY_ORDER, providePonyEntry } from "@ponygirls/pi-ui";
 import { SearchService } from "./search-service.js";
-import { WebSearchView } from "./websearch-view.js";
+import { WebSearchView, searchOverview } from "./websearch-view.js";
 import { Type, type TUnsafe } from "typebox";
 
 import type { BackendConfig, SearchConfig } from "./types.js";
@@ -62,6 +62,8 @@ import { SharedRuntime, boundedOperation } from "./engine/runtime.js";
 import { DEFAULT_CONCURRENCY, resolveConcurrency, resolveTimeouts } from "./engine/policy.js";
 
 
+/** Identity glyph in the /pony overview; the extension has no border badge. */
+const OVERVIEW_GLYPH = "🔎";
 
 // Keep enum schemas in TypeBox's type system while preserving flat JSON Schema enums.
 function StringEnum<T extends readonly string[]>(values: T, options: { description: string }): TUnsafe<T[number]> {
@@ -760,5 +762,12 @@ export default function (pi: ExtensionAPI) {
 				profiles, theme, keys, rows: () => tui.terminal.rows, requestRender: () => tui.requestRender(), close: done,
 			}));
 		},
+	});
+
+	// The /pony overview, when it is loaded, lists this entry; the command is the one registered above.
+	providePonyEntry<ExtensionContext>(pi.events, {
+		id: "search", title: "Web search", glyph: OVERVIEW_GLYPH, order: PONY_ORDER.search,
+		actions: [{ key: PONY_ENTER, label: "websearch", command: "websearch" }],
+		summary: () => searchOverview(service.resolution()),
 	});
 }
