@@ -250,7 +250,8 @@ private[clickhouse] trait StorageUnits {
   * ([[ClaimPorts]], [[ClaimOperations]], [[FailureRecords]], [[CheckpointPorts]]), publications
   * ([[PublicationPorts]]: `publishProblems`, `publicationParent`, `retire`), of [[SessionReads]] the description of a
   * session, its messages, its chunks, its passages and their spans, where a message stands, Find within a session,
-  * the context of a message and the status page, and the upkeep of what publications leave ([[maintenance]]). Of
+  * the context of a message and the status page, the upkeep of what publications leave ([[maintenance]]), and the
+  * search index over what is published ([[SearchPorts]], slice A4b-1; the archive index is A4b-2's). Of
   * those two ports no member is left that raises [[NotBuilt]] ([[UnbuiltPorts]]); the two counts of imperative
   * accounts of [[ArchiveLifecycle]] do, until slice A5. No configuration selects it.
   *
@@ -294,7 +295,7 @@ private[clickhouse] trait StorageUnits {
   *               storage keep rows that its engine cannot read ([[StorageLimits]]) */
 final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog: IndexProfileCatalog, runtime: IORuntime, private[clickhouse] val limits: StorageLimits,
   seam: UnitSeam = UnitSeam.none) extends ArchiveLifecycle with AccessEpochs with UnbuiltPorts with ClaimPorts with ClaimOperations with FailureRecords with CheckpointPorts
-  with PublicationPorts {
+  with PublicationPorts with SearchPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(work))
@@ -361,6 +362,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     if (indexed) Check(reading(view => if (view.head == head) epoch else Epochs.indexing(view)) == epoch, "unavailable", "indexing policy changed during read; retry the request")
     answer
   }
+  private[clickhouse] def indexed[A](work: ReadView => (A, Long)): A = answered(indexed = true)(work)
   private def count(name: String, value: Int): Long = JsonUtf8Size(Json.obj(name -> Json.fromInt(value)))
   /** The time bound of a statement of the storage's own in a read under `budget`: an admitted read's statement is
     * ended after [[StorageLimits.admittedStatement]]; an unrestricted read's runs under the engine's bound. */
