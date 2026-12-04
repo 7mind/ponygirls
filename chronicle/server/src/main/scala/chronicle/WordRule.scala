@@ -20,6 +20,9 @@ object WordRule {
   private val dash='-'
   private val operatorOr="or"
   private val spellingsOfOr=Set("or","Or","oR","OR")
+  /** The characters at which PostgreSQL's `websearch_to_tsquery` separates the items of a query: U+0009 to U+000D and
+    * U+0020, and no other (a no-break space, a line separator and the controls from U+001C to U+001F do not). */
+  private val itemSeparators=Set[Int](0x0009,0x000a,0x000b,0x000c,0x000d,0x0020)
   private val capitalIWithDotAbove=0x0130
   private val foldOfCapitalIWithDotAbove=2
 
@@ -64,20 +67,24 @@ object WordRule {
 
   /** An MCP query text rewritten for `websearch_to_tsquery`, so that each term is cut as stored text is. The text is
     * read left to right as items: a quoted phrase (from a `"` to the next `"` or to the end), or a run of characters
-    * that are neither whitespace nor `"`. A run that is `or` in any ASCII case becomes `or`. Of any other run the
+    * that are neither item separators nor `"`. A run that is `or` in any ASCII case becomes `or`. Of any other run the
     * leading `-` characters stay, and what follows them, when anything does, becomes `"`, its [[words]] joined by single
     * spaces, `"`. A phrase becomes `"`, its words joined by single spaces, `"`. The items are joined by single spaces.
     * So an item without a word becomes `""`, after its dashes when it is a run, and a run of dashes alone stays as it
     * is. No cut at a change of case on this side.
     *
-    * Whitespace is `Character.isWhitespace` or `Character.isSpaceChar`: Unicode's space, line and paragraph separators,
-    * the non-breaking ones too, and the controls U+0009 to U+000D and U+001C to U+001F. */
+    * The item separators are the six characters U+0009 to U+000D and U+0020, because they are the ones that separate
+    * items in PostgreSQL's parser: the rewrite changes how a term is cut and nothing else about the query. Every other
+    * character, a no-break space and any other space that Unicode or Java names too, belongs to its run or to its
+    * phrase and is cut by [[words]]: `-alpha` U+00A0 `beta` is one negated phrase here as it is one negated item there.
+    * The characters `! & | ( ) :` are no syntax on this side: inside a run they separate its words as any other
+    * character that is no word character does (`fn(arg)` becomes `"fn arg"`). */
   def websearch(text: String): String = {
     val items=List.newBuilder[String]
     var index=0
     while(index<text.length) {
       val point=text.codePointAt(index)
-      if(whitespace(point)) index+=Character.charCount(point)
+      if(itemSeparators.contains(point)) index+=Character.charCount(point)
       else if(point==quote) {
         val closing=text.indexOf(quote,index+1)
         val end=if(closing<0) text.length else closing
@@ -85,7 +92,7 @@ object WordRule {
         index=end+1
       } else {
         var end=index
-        while(end<text.length && !whitespace(text.codePointAt(end)) && text.charAt(end)!=quote) end+=Character.charCount(text.codePointAt(end))
+        while(end<text.length && !itemSeparators.contains(text.codePointAt(end)) && text.charAt(end)!=quote) end+=Character.charCount(text.codePointAt(end))
         val run=text.substring(index,end)
         val term=run.dropWhile(_==dash)
         val dashes=run.substring(0,run.length-term.length)
@@ -155,7 +162,6 @@ object WordRule {
     if(at<0) None else Some(TextFold.Occurrence(cut(at).start,cut(at+sought.length-1).end))
   }
   private def phrase(text: String): String = words(text).mkString(quote.toString,space.toString,quote.toString)
-  private def whitespace(point: Int): Boolean = Character.isWhitespace(point) || Character.isSpaceChar(point)
   private def decimalDigit(point: Int): Boolean = Character.getType(point)==Character.DECIMAL_DIGIT_NUMBER
   private def utf8Bytes(point: Int): Int = if(point<=0x7f) 1 else if(point<=0x7ff) 2 else if(point<=0xffff) 3 else 4
 }
