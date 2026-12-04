@@ -853,16 +853,25 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def fail(c: Claim,code: String,stage: IndexingStage): Unit = synchronized(faulted(StoreOperation.Fail)(failed(c,code,Some(stage))))
   private def ownerHeads(owner: String): List[Head] = sources.values.filter(h => h.owner==owner && !removed(h.id)).toList.sortBy(_.id.toString)
   private def ready(h: Head,profile: String): Boolean = published.get(h.id).exists(p => p._1.revision==h.revision && p._3==profile)
+  /** The plan of a rebuild. Its selection is bound to the owner's indexing epoch, as PostgreSQL's is
+    * (ReindexCohort.selection): a plan made before the owner's indexing was turned off or on is no longer the
+    * selection. At epoch 0 the hashed text names no epoch, as PostgreSQL's does not. */
   def preview(owner: String): OwnerReindexPreview = synchronized {
-    Check(enabled(owner),"unauthorized","owner disabled"); Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
+    Check(enabled(owner),"unauthorized","owner disabled")
+    val (allowed,indexingEpoch)=eligibility(owner)
+    Check(allowed,"forbidden","indexing is disabled for this account")
     val current=target(owner); val destination=catalog.preferred
     val heads=ownerHeads(owner)
     val versions=heads.map(h => s"${h.id}:${h.revision}:${published.get(h.id).map(_._1)}")++jobs.values.filter(_.claim.owner==owner).toList.map(j => s"${j.claim}:${j.state}:${j.attempts}:${j.until}:${j.completed}:${j.total}")
-    OwnerReindexPreview(current.profile,destination.profile,Wire.hash(s"$owner:$current:${destination.profile}:"+versions.mkString("|")),heads.size.toLong,0L,heads.size.toLong)
+    val bound=if(indexingEpoch==0) "" else s"indexing-epoch:$indexingEpoch:"
+    OwnerReindexPreview(current.profile,destination.profile,Wire.hash(s"$owner:$current:${destination.profile}:$bound"+versions.mkString("|")),heads.size.toLong,0L,heads.size.toLong)
   }
+  /** The apply of a rebuild, judged in PostgreSQL's order and refused with its texts (ReindexCohort.apply): the
+    * request's validity; the owner enabled; the request id's earlier rebuild, which is answered again whatever the
+    * owner's indexing is by then; and only for a request id that began none the owner's indexing, with the plan. */
   def apply(owner: String,requestId: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = synchronized {
-    Check(confirm && requestId!=null && selectionHash!=null && selectionHash.matches("[0-9a-f]{64}"),"invalid","valid selection and explicit confirmation required")
-    Check(enabled(owner),"unauthorized","owner disabled"); Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
+    Check(confirm && requestId!=null && selectionHash!=null && selectionHash.matches("[0-9a-f]{64}"),"invalid","valid rebuild selection and explicit confirmation required")
+    Check(enabled(owner),"unauthorized","owner disabled")
     rebuilds.get((owner,requestId)) match {
       case Some(replay) =>
         Check(replay.hash==selectionHash && replay.result.targetProfile==targetProfile,"conflict","rebuild request ID bound to another selection")
