@@ -123,7 +123,8 @@ buildNpmPackage (finalAttrs: {
     # docs/drafts/20261204-1830-pi-upstream-session-cost.md. A third change, a
     # cheaper copy of the `context` event, is not applied: the draft says why,
     # and keeps it beside it under not-applied/. Each of the two can be dropped
-    # on its own when a released pi version has its equivalent:
+    # on its own when a released pi version has its equivalent (both are
+    # offered upstream as https://github.com/earendil-works/pi/pull/12837):
     # - boundary-preview-without-drafts: `turn_end` and `agent_before_settle`
     #   built a second SessionManager from the whole branch for every handler,
     #   also when no entry was proposed. Without proposed entries, and with a

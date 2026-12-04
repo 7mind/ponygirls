@@ -2,10 +2,10 @@
 
 Status: 2026-12-04, final after two review rounds. Two local patches of `nix/pkg/pi-coding-agent`: the boundary
 preview without drafts and the root-to-leaf path. A third change, a cheaper copy of the `context` event, is not
-applied (section 3); its patch is kept beside this file under `not-applied/`. Nothing has been sent upstream: no
-issue, no pull request, no comment. The owner decided (Q411) that one pull request will be opened from an
-account upstream has approved; it offers the two changes of the local patches, with the same changed lines
-(section 6).
+applied (section 3); its patch is kept beside this file under `not-applied/`. The two changes of the local
+patches were offered upstream on 2026-12-04 as https://github.com/earendil-works/pi/pull/12837, with the same
+changed lines, from the account upstream has approved (the owner's decision Q411); nothing else was sent
+upstream: no issue, no comment (section 6).
 
 ## 1. The defect
 
@@ -181,9 +181,18 @@ gate, not planned). Its proposal, to rebuild only when a handler returned other 
 boundary change does, because handlers may edit the entries in place; the change makes the rebuild without
 proposed entries cheaper.
 
-What remains for the person who submits: fetch `main` again and rebase; rerun `npm run check` and `./test.sh`
-on a host where `main` passes; push the branch from the approved account and open the pull request with the
-description, labelled as AI-generated.
+Submitted on 2026-12-04 21:36 UTC: https://github.com/earendil-works/pi/pull/12837, branch
+`fix/boundary-preview-and-leaf-path` of the approved account's fork, head bce15222b on `main` 41ceb4da7 (which
+had not moved), with a description labelled as AI-generated. Before that, upstream's two required commands
+were run in a clean Node 22 container modelled on its CI workflow (Debian 13, `fd` and `ripgrep`, the daemon's
+toolchain; the source sent in as a tar stream): `npm run check` exits 0 on the branch; `./test.sh` gives the same
+result on unmodified `main` and on the branch, every package passing except one case of
+`test/suite/agent-session-mcp.test.ts`, which fails intermittently on `main` too (one of three runs of that
+file alone). The figures of the description were measured again on separate builds of `main` and of the branch:
+one `turn_end` with eight handlers 123 to 140 ms against 44 ms, a projection 6.5 to 7.5 ms against 1.3 to 1.6 ms,
+`getBranch()` 2.0 to 2.2 ms against 0.15 to 0.17 ms. Two minutes after opening, the pull request was open,
+upstream's CI run for it waited for a maintainer's approval, and upstream's gate workflow had failed to start,
+as for every pull request that day. When a released pi contains the changes, the two local patches are dropped.
 
 ## 7. Evidence
 
