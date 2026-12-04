@@ -363,6 +363,12 @@ private[clickhouse] object TableCheck {
     * makes: the same text before the settings, and the same settings with the same values. */
   def same(held: String, made: String): Boolean = parts(held).exists(parts(made).contains)
 
+  /** How many of the engine's two tables the statement's database holds, by their names: one row of one number,
+    * whatever is there ([[ClickHouseEngine.laidOut]]). It reads no table of the engine's. */
+  val present: Statement = Statement(
+    "SELECT count() AS present FROM system.tables WHERE database = currentDatabase() AND name IN ('control', 'incarnation') FORMAT JSONEachRow",
+    Nil, List("max_threads" -> "1"), Payload.Alone)
+
   /** The definitions of the tables of `names` in the statement's database, as the server holds them: one row of two
     * arrays, for the reason of every framed read of the engine. The three settings fix how the server writes a
     * definition, whatever a profile says: every identifier quoted, by backticks, and no UUID of the table in it.
