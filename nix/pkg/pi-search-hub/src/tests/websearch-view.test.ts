@@ -1530,14 +1530,14 @@ describe("searchOverview", () => {
 		]] });
 	});
 
-	it("cuts a name or a reason longer than 80 characters and marks the cut", () => {
-		const cut = `${"x".repeat(80)}…`;
+	it("cuts a name or a reason longer than 80 characters to 80, the mark of the cut included", () => {
+		const cut = `${"x".repeat(79)}…`;
 		expect(searchOverview({ kind: "resolved", engines: [source("x".repeat(81), "main"), reader("x".repeat(200)), reader("x".repeat(80))] }).facts).toEqual([[
 			{ label: "Engines", value: [{ text: cut }] },
 			{ label: "Fetchers", value: [{ text: cut }, { text: "x".repeat(80) }] },
 		]]);
 		expect(searchOverview({ kind: "rejected", reason: `Unknown timeouts key: ${"x".repeat(80)}` }).facts).toEqual([[
-			{ label: "Error", value: [{ text: `Unknown timeouts key: ${"x".repeat(58)}…`, state: "error" }] },
+			{ label: "Error", value: [{ text: `Unknown timeouts key: ${"x".repeat(57)}…`, state: "error" }] },
 		]]);
 	});
 });

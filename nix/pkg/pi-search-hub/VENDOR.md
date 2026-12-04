@@ -353,8 +353,8 @@ Reading them sends no request, discovers nothing and reads no file:
 - rejected (a refresh threw on the configuration, for example on an unknown
   `timeouts` key): `configuration rejected`, asking for attention, with the
   refresh's error as the `Error` fact. A cancelled refresh changes nothing.
-- before the session's first refresh has finished the summary throws, which the
-  overview shows as a failed row.
+- before the session's first refresh has finished: `engines not resolved yet`,
+  a quiet state.
 
 The state is as old as the service's last refresh. One runs at session start,
 before each agent run, within a web search and when `/websearch` opens, and it

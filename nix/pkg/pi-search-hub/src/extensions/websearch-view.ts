@@ -1,6 +1,6 @@
 import { stripVTControlCharacters } from "node:util";
 import { decodeKittyPrintable, Input, Key, matchesKey, ScrollView, visibleWidth, truncateToWidth, wrapTextWithAnsi, type Focusable, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { columnCells, columnHeader, ctrlKey, fitRight, formatCount, frameRule, frameTitle, HINT, hintAt, KEY, keyHints, listRow, MARKER_WIDTH, PanelLayout, stateColor, type Column, type Fact, type FactSegment, type KeyHint, type PanelParts, type PonySummary, type Span, type UiState, type UiTheme } from "@ponygirls/pi-ui";
+import { columnCells, columnHeader, ctrlKey, cutText, fitRight, formatCount, frameRule, frameTitle, HINT, hintAt, KEY, keyHints, listRow, MARKER_WIDTH, PanelLayout, stateColor, type Column, type Fact, type FactSegment, type KeyHint, type PanelParts, type PonySummary, type Span, type UiState, type UiTheme } from "@ponygirls/pi-ui";
 import { type EngineDescriptor, type EngineSnapshot, type SearchOutcomeStatus } from "./search-monitor.js";
 import type { SearchPolicy } from "./search-policy.js";
 import type { SearchDomain, SearchResolution, SearchViewProfile, SearchViewProfiles } from "./search-profile.js";
@@ -628,10 +628,8 @@ export class WebSearchView extends PanelLayout implements Focusable {
 const OVERVIEW_NAMES = 3;
 /** Longest name or reason that the /pony overview shows whole. */
 const OVERVIEW_TEXT_CHARS = 80;
-
-function overviewText(text: string): string {
-	return text.length > OVERVIEW_TEXT_CHARS ? `${text.slice(0, OVERVIEW_TEXT_CHARS)}…` : text;
-}
+/** The /pony overview's state until a refresh has finished in the session. */
+const NOT_RESOLVED = "engines not resolved yet";
 
 function overviewCount(count: number, noun: string): string {
 	return `${formatCount(count)} ${noun}${count === 1 ? "" : "s"}`;
@@ -640,7 +638,7 @@ function overviewCount(count: number, noun: string): string {
 /** The first names, one segment each, then how many more there are. */
 function overviewNames(names: readonly string[]): FactSegment[] {
 	const more = names.length - OVERVIEW_NAMES;
-	return [...names.slice(0, OVERVIEW_NAMES).map((name) => ({ text: overviewText(name) })), ...(more > 0 ? [{ text: `${formatCount(more)} more` }] : [])];
+	return [...names.slice(0, OVERVIEW_NAMES).map((name) => ({ text: cutText(name, OVERVIEW_TEXT_CHARS) })), ...(more > 0 ? [{ text: `${formatCount(more)} more` }] : [])];
 }
 
 /**
@@ -649,8 +647,11 @@ function overviewNames(names: readonly string[]): FactSegment[] {
  * named by its label, because its engine name is that label behind a `reader:` prefix.
  */
 export function searchOverview(resolution: SearchResolution): PonySummary {
+	if (resolution.kind === "pending") {
+		return { state: { text: NOT_RESOLVED, state: "settled" }, facts: [[{ label: "Engines", value: [{ text: NOT_RESOLVED }, { text: "a search or /websearch resolves them" }] }]] };
+	}
 	if (resolution.kind === "rejected") {
-		return { state: { text: "configuration rejected", state: "attention" }, facts: [[{ label: "Error", value: [{ text: overviewText(resolution.reason), state: "error" }] }]] };
+		return { state: { text: "configuration rejected", state: "attention" }, facts: [[{ label: "Error", value: [{ text: cutText(resolution.reason, OVERVIEW_TEXT_CHARS), state: "error" }] }]] };
 	}
 	const engines = STATS_TIERS.flatMap(({ tier }) => resolution.engines.filter((engine) => engine.tier === tier)).map((engine) => engine.name);
 	const fetchers = resolution.engines.filter((engine) => engine.tier === "reader").map((engine) => engine.label);
