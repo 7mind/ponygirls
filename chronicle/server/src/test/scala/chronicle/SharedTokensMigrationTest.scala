@@ -878,11 +878,12 @@ FOR EACH ROW WHEN (
 
   // A table under the name is the state before the move, and the script answers it so wherever it finds it: at its
   // first check, and again once it has its lock. Found only there, the table was put under the name while the script
-  // waited: the view dropped and the earlier release's table made, as a way back that is taken meanwhile does it. The
+  // waited for that lock: here the view is dropped and the earlier release's table made, by one transaction. The
   // lock that the script is given is then on that table, there is no move to take back, and it says `absent` and
   // exits 0 as its first check would have, where it refused before with the text of a view that is not the
-  // migration's. Shown by that replacement behind the lock (the barrier of the cases above).
-  test("down-035 answers a table that it finds under the name once it has its lock as it answers one at its first check: where the view is dropped and the earlier release's table is put under the name while the apply or the dry run waits for its lock, DOWN035.result|absent, exit 0, no other line and no error, and nothing changes") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
+  // migration's. Shown by that replacement behind the lock (the barrier of the cases above). Two runs of the script
+  // do not show it: the second of two runs waits at its first check, and ends there (the case's second part).
+  test("down-035 answers a table that it finds under the name once it has its lock as it answers one at its first check: where the view is dropped and the earlier release's table is put under the name while the apply or the dry run waits for its lock, DOWN035.result|absent, exit 0, no other line and no error, and nothing changes; a run of any mode that is started while an apply holds the name waits at its first check instead and, when that apply has taken the move back, ends with PostgreSQL's own error (XX000), exit 3, the database's line alone, and has changed nothing") { OwnedDatabase.created("shared_tokens") { config => service(config) { db =>
     db.initialize()
     val auth=new Auth(db,config)
     assert(mint(auth,session(auth,"a"),"kept").secret.nonEmpty)
@@ -902,6 +903,34 @@ FOR EACH ROW WHEN (
       assertEquals(((ran.exit,ran.out.linesIterator.toList,states(ran)),state()),((0,List(s"DOWN035.database|$database","DOWN035.result|absent"),Nil),(Some("r"),true,List("kept"))),s"a table under the name behind the lock, dry run $dryRun")
       // The table is empty and the tokens are in the library's table still: the migration's view again.
       db.transaction { c => exec(c,"DROP TABLE ch_tokens"); migrate(c) }
+    }
+    // A run that is started while another run holds the name does not come to its lock. A writer holds ch_users: an
+    // apply takes the name and waits there, inside its transaction that changes. A second run, of each mode, is then
+    // seen waiting for the first: at its first check, whose comparison of the view's definition asks for the view
+    // shared. The writer ends, the first takes the move back, and the view that the second waited for is gone:
+    // PostgreSQL's own error (XX000, could not open relation), exit 3, the database's line alone, and nothing changed
+    // by the second. Barriers only: the second waits, under its lock_timeout, until the first has committed.
+    List("preflight","dry run","apply").foreach { mode =>
+      val plan=preflight()
+      val variables=mode match { case "preflight" => Nil; case "dry run" => List("mode"->"dry-run"); case _ => apply(plan) }
+      val (writer,writerPid)=barrier(config)
+      try {
+        exec(writer,"LOCK TABLE ch_users IN ROW EXCLUSIVE MODE")
+        val first=Future(child(script,config,Map.empty,apply(plan)*))(scala.concurrent.ExecutionContext.global)
+        McpTestFixtures.await(IO.blocking(waitingFor(db,writerPid)))(_>=1).unsafeRunSync()
+        val firstPid=db.transaction(c => Sql.one(c,"SELECT pid FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))",writerPid)(_.getInt(1)).get)
+        val second=Future(child(script,config,Map.empty,(("VERBOSITY"->"sqlstate")::variables)*))(scala.concurrent.ExecutionContext.global)
+        McpTestFixtures.await(IO.blocking(waitingFor(db,firstPid)))(_>=1).unsafeRunSync()
+        // Where the second waits: for the view, shared (its own lock statement would ask for it exclusively).
+        assertEquals(db.transaction(c => Sql.rows(c,"SELECT r.relname::text,l.mode,l.granted FROM pg_locks l JOIN pg_class r ON r.oid=l.relation JOIN pg_stat_activity a ON a.pid=l.pid WHERE ?=ANY(pg_blocking_pids(a.pid)) AND l.locktype='relation' AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND r.relname='ch_tokens'",firstPid)(r =>
+          (r.getString(1),r.getString(2),r.getBoolean(3)))),List(("ch_tokens","AccessShareLock",false)),s"$mode: what the second run waits for")
+        writer.commit()
+        val (one,two)=(Await.result(first,30.seconds),Await.result(second,30.seconds))
+        assertEquals(((one.exit,one.out.linesIterator.toList.last),(two.exit,two.out.linesIterator.toList,states(two))),((0,"DOWN035.result|applied"),(3,List(s"DOWN035.database|$database"),List("XX000"))),mode)
+        assertEquals(db.transaction(c => (kindUnder(c),ledger(c),held(c).map(_.name),Sql.rows(c,"SELECT info->>'name' FROM ch_tokens ORDER BY 1")(_.getString(1)))),(Some("r"),false,Nil,List("kept")),s"$mode: what the first apply left, and nothing else")
+      } finally let(writer)
+      // Moved again for the next mode: migration 035 on the table that the first apply made.
+      db.transaction(migrate)
     }
   }}}
 
