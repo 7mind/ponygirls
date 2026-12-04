@@ -1124,6 +1124,9 @@ test("the tool says what an operator action is and when one is requested", async
   assert.equal(tool.name, "inbox");
   assert.deepEqual(tool.parameters.properties.action.enum, ["ask", "request", "list", "get", "answer", "done", "dismiss"]);
   assert.deepEqual(tool.parameters.properties.status.enum, ["pending", "answered", "done", "dismissed", "all"]);
+  // The sentence as the comparison of scripts/tool-definition-pilot (amendment 13) ran with it: "which items (default
+  // pending)" lost the status of a list of answered questions for one subject in 3 of 12 sessions.
+  assert.equal(tool.parameters.properties.status.description, "list: which items, by state: pending (the default), answered (questions), done (operator actions), dismissed, or all");
   assert.match(tool.description, /ask a question the user has to decide \(ask\), request an action only the user can take \(request\)/);
   assert.match(tool.description, /Q1, Q2, etc\. for questions; OA1, OA2, etc\. for operator actions/);
   assert.match(tool.description, /a dismissed operator action was not performed/);
