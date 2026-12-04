@@ -350,6 +350,15 @@ trait StoreAdapter {
     * for the case, a lease the case gives is not shorter than that bound, so that no lease can end before the case's
     * bound does. */
   def caseLease(own: Int,declared: Option[FiniteDuration]): Int = own
+  /** How long a contract case waits, at most, for what its own run does on this backend (the bound of a wait that only
+    * ends a hung run), given the case's own and the bound that the case's leg declares for the case (None: the leg
+    * declares none). Such a wait is a value of the leg, as the lease of [[caseLease]] is (decided by the integrator
+    * under the owner's decision Q394, for a fixture value of a contract case that is not the case's subject and that
+    * only removes a race with real time): the case's own, unless the backend says otherwise, and the in-memory and
+    * the PostgreSQL backend give it as it is. A backend that says otherwise guarantees this: on a leg that declares
+    * a bound for the case, the wait is not shorter than that bound, so that a run which is only slow is failed by the
+    * case's bound and by no wait inside it. */
+  def caseWait(own: FiniteDuration,declared: Option[FiniteDuration]): FiniteDuration = own
   /** Whether a publication on this backend has a last phase, which makes the staged pieces searchable part by part
     * and whose stopping part a job's resume hint names (SessionArchive, ''Publications''). A store that makes a piece
     * searchable as it stages it has none: the cases of that phase (a fault of StoreOperation.SearchEntries, the

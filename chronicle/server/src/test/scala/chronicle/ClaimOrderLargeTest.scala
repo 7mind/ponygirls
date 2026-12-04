@@ -63,8 +63,10 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
   private val large=LargeJobs.windows+1
   protected def deferrals(log: WorkerLog): List[String] = log.lines.filter(_.startsWith("large job deferred"))
   protected def claimLine(log: WorkerLog,job: UUID): List[String] = log.lines.filter(_.startsWith(s"job claimed jobId=$job"))
-  /** Polls `value` until `done` (state the worker's fibers reach; the bound only ends a hung run). */
-  private def poll[A](value: IO[A])(done: A => Boolean): IO[A] = (IO.sleep(20.millis) *> value).iterateUntil(done).timeout(2.minutes)
+  /** Polls `value` until `done` (state the worker's fibers reach; the bound only ends a hung run). The bound is that of
+    * a wait of "T5 worker run", the one case that polls: two minutes, or what the case's leg gives in their place
+    * (`StoreAdapter.caseWait` with [[workerRunBound]]). A later case that polls gets that case's waits. */
+  private def poll[A](value: IO[A])(done: A => Boolean): IO[A] = (IO.sleep(20.millis) *> value).iterateUntil(done).timeout(adapter.caseWait(2.minutes,workerRunBound))
   protected def admission(c: Config): ModelAdmission = ModelAdmission.make(c.indexing).unsafeRunSync()
 
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("T5 (D-d): lane 0 takes a younger sized job before an older unsized large one (the documented limit); once a class lane has sized the older one, it precedes every younger sized job, its age kept") { store(adapter) { s =>
@@ -155,7 +157,7 @@ abstract class ClaimOrderLargeContract(adapter: StoreAdapter) extends munit.FunS
       val one=run(new ScriptedAnnotator {
         def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
           if(window.sourceJson.noSpaces.contains(s"big message ${50*ProblemPassages.maximumWindowFragments}\"")) blocked.complete(()) *> IO.never else annotator.annotate(owner,window,previous)
-      })(published => blocked.get.timeout(2.minutes) *> poll(published.get)(_==(first::small).toSet).void)
+      })(published => blocked.get.timeout(adapter.caseWait(2.minutes,workerRunBound)) *> poll(published.get)(_==(first::small).toSet).void)
       heldThroughout(one,2)
       val held=s.queueRow(big)
       assertEquals((held.state,held.total),(JobState.Running,Some(large)),"cancelled mid-job, the job keeps its claim and lease")
@@ -287,7 +289,15 @@ final class ClaimOrderLargeClickHouseTest extends ClaimOrderLargeContract(chroni
     * 142 s in eleven runs. All but 3 to 4 s of the case are its two waits for the worker: 56 to 67 s until the first
     * run is in window 50 of the job of 101 windows, and 84 to 108 s until the second run has published the job. The
     * figures are of the engine of this tree (a14946bf4). Nothing of the case's body is changed for the bound; the
-    * in-memory and the PostgreSQL leg keep the suite's bound. */
+    * in-memory and the PostgreSQL leg keep the suite's bound.
+    *
+    * Each of the case's waits for the worker has a bound of its own in the case, two minutes, which only ends a hung
+    * run (`poll`'s comment). On this leg the second took up to 108 s of them in those three runs, and 81 s while no
+    * other group ran; in a serial run of the lane, during a burst of writes to the host's disk, the first outlasted
+    * them and the case failed after 125.7 s (slice H14). So the wait is a value of the leg (decided by the integrator
+    * under the owner's decision Q394; `StoreAdapter.caseWait`): on this leg each wait of the case is this bound, on
+    * the two other legs two minutes as before. A wait begins after the case has begun, so none ends by its time
+    * before the bound has passed: it is the bound that fails a slow run of the case. */
   private val workerRunOnClickHouse: FiniteDuration=10.minutes
   override protected def workerRunBound: Option[FiniteDuration] = Some(workerRunOnClickHouse)
 }
