@@ -36,7 +36,7 @@ class ArchiveApplicationTest extends munit.FunSuite {
       assertEquals(result.total,1L); assertEquals(result.textScope,ArchiveTextScope.ExactLexical)
     }
     assertEquals(embedder.queries,0)
-    val tools=new Mcp(app).tools.asArray.get
+    val tools=new Mcp(app,new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])).tools.asArray.get
     List("get_messages","get_chunks").foreach { name =>
       val tool=tools.find(_.hcursor.get[String]("name").contains(name)).get
       assertEquals(tool.hcursor.downField("inputSchema").downField("properties").downField("offset").get[Int]("maximum"),Right(Int.MaxValue))

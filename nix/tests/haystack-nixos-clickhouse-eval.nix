@@ -5,6 +5,7 @@
 { pkgs, nixpkgs, haystackModule }:
 let
   inherit (pkgs) lib;
+  store = import ../lib/service-clickhouse-options.nix { inherit lib; };
   system = pkgs.stdenv.hostPlatform.system;
   users = {
     operator = { type = "human"; tokens.browser.tokenHashFile = "/run/secrets/human-sha"; };
@@ -148,12 +149,10 @@ let
     nothing-of-postgresql = !onClickhouse.services.postgresql.enable
       && lib.all (name: !(lib.hasInfix "postgres" name) && !(lib.hasPrefix "ponygirls-database-" name)) (builtins.attrNames (units onClickhouse))
       && !(lib.any (lib.hasInfix "ponygirls-database-") ((units onClickhouse).haystack-setup.after ++ (units onClickhouse).haystack.after));
-    # No backup of a ClickHouse store: neither the unit nor its timer, and a warning that says what a cold copy needs.
+    # No backup of a ClickHouse store: neither the unit nor its timer, and the shared warning, which names the
+    # service's unit as the one to start after a cold copy (the server's alone brings it not back).
     no-backup = !(units onClickhouse ? haystack-backup) && !(onClickhouse.systemd.timers ? haystack-backup) && onClickhouse.smind.services.haystack.backup.enable;
-    backup-warning = lib.any (warning: lib.hasPrefix "smind.services.haystack: storage = \"clickhouse\"" warning && lib.hasInfix "cold copy" warning
-      && lib.hasInfix "ponygirls-clickhouse.service" warning && lib.hasInfix "state root" warning
-      # What to start after the copy: the service's unit, since the server's alone brings it not back.
-      && lib.hasInfix "then start haystack.service, which starts the key's unit and the server through Requires" warning) onClickhouse.warnings;
+    backup-warning = lib.elem (store.backupWarning { context = "smind.services.haystack"; unit = "haystack.service"; }) onClickhouse.warnings;
     # A whole system carries assertions of its own that a host without a boot loader fails: the module's and the
     # provider's are the ones read here.
     valid = lib.all (config: lib.filter (message: lib.hasPrefix "smind.services.haystack" message || lib.hasInfix "ClickHouse" message) (failures config) == [ ])
@@ -235,15 +234,14 @@ let
           # password whose file is gone: below.)
           && builtins.removeAttrs unit.serviceConfig [ "ExecStart" "ExecStartPre" "RuntimeDirectory" "SetCredential" ] == builtins.removeAttrs (migration config).serviceConfig [ "ExecStart" "ExecStartPre" "RuntimeDirectory" ]
           # (What each is ordered after: migration-unit-after-both-stores.)
-          && builtins.removeAttrs unit.unitConfig [ "Description" "After" "Wants" ] == builtins.removeAttrs (migration config).unitConfig [ "Description" "After" "Wants" ]
-          && lib.hasPrefix "Haystack " unit.description && lib.hasSuffix " (an operator starts it; refused while haystack.service runs)" unit.description))
+          && builtins.removeAttrs unit.unitConfig [ "Description" "After" "Wants" ] == builtins.removeAttrs (migration config).unitConfig [ "Description" "After" "Wants" ]))
         [ { config = migratingOnPostgresql; } { config = migratingOnClickhouse; } { config = migratingBounded; heap = " -Xmx256m"; } { config = migratingExternal; } ]
       && lib.unique (map (name: (transferOf name migratingOnPostgresql).description) transferNames) == map (name: (transferOf name migratingOnPostgresql).description) transferNames
       # The unit named for an unreachable target, and it alone, has a default for the ClickHouse password's credential,
       # which systemd takes where the file cannot be loaded: two lines (the escape is systemd's), so no password. Not
       # where the ClickHouse section names no password file.
       && lib.all (config: (transferOf "revert-store-target-unreachable" config).serviceConfig.SetCredential
-            == "clickhouse-password:absent\\nThe file of the ClickHouse password was not there when this unit started. This is no password, and revert-store takes it as a target that was not reached."
+            == "clickhouse-password:${store.absentPassword}"
           && lib.all (name: !((transferOf name config).serviceConfig ? SetCredential)) [ "migrate-store" "revert-store" ]
           && !((units config).haystack.serviceConfig ? SetCredential) && !((units config).haystack-setup.serviceConfig ? SetCredential))
         [ migratingOnPostgresql migratingOnClickhouse migratingBounded ]

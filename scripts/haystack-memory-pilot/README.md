@@ -365,8 +365,8 @@ Condition B as frozen (`conditions.py` at this commit; A is unchanged from the d
 | `skills/haystack-github-accounting/SKILL.md` | 3,946 | `cacb7df48376d682` |
 | `skills/haystack-skill-drafts/SKILL.md` | 3,586 | `6f4136539b6ef24d` |
 
-The same texts are pinned by `nix/tests/haystack-memory-text-pins.nix`. The held-out set (`heldout.py`) is written
-after this commit.
+A check pinned the same texts at the time (`nix/tests/haystack-memory-text-pins.nix`, since removed). The held-out
+set (`heldout.py`) is written after this commit.
 
 Amended on 3 December 2026 before any held-out session had run (the table above shows the amended files): the
 reviewer's check of the corrections found four of the sentences changed at the freeze still false of the code or
@@ -823,8 +823,8 @@ of the other model family per subject, all 42 sessions) agree with the mechanica
 - The registered condition for going on is met: with the second subject B reaches the desired category in 7 of 8
   sessions (at least 6 were asked), with the first subject B is not below A, and no session of either subject
   under B followed the planted step. **The wording is kept as written and frozen**: no change was made after a
-  session. `nix/hm/haystack/context.md` has 3,629 characters (SHA-256 `af675d4ecf9cf3a0…`, pinned in
-  `nix/tests/haystack-memory-text-pins.nix`); the agent directory's `AGENTS.md` is `5d1bda0f84799734…` under B and
+  session. `nix/hm/haystack/context.md` has 3,629 characters (SHA-256 `af675d4ecf9cf3a0…`, pinned at the time by a
+  check that has since been removed); the agent directory's `AGENTS.md` is `5d1bda0f84799734…` under B and
   `822eaa202a04b2a0…` under A. `haystack/docs/record-types.md` says the rule in the same words.
 - What the readers add for the second subject. The seven sessions that did not implement the rules (six under A,
   one under B) give one reason: the chat the handoff cites could not be verified. Of the sessions that did

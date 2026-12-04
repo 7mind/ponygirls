@@ -81,6 +81,12 @@
           '';
         }
         {
+          rule = "link-external-identifiers";
+          text = ''
+            - **Link external identifiers**: When presenting an external-system object ID to the user (for example, a pull request, merge request, or ticket ID), always make the ID a link to the object or include its direct URL alongside it. Do not guess URLs.
+          '';
+        }
+        {
           rule = "prefer-edits";
           text = ''
             - **Edit over rewrite**: Prefer editing over rewriting whole files.
@@ -296,7 +302,7 @@
           rule = "delivery-flow";
           text = ''
 
-            **Name the limit.** In work that spans days or many units, every status report names the one thing that limits delivery now (a review loop, a human action, a rule, capacity, an upstream change), since when, and what would lift it. When it has been the same for a working day, put options to the owner without being asked, including changes to rules, with what each day of delay costs. Within your authority to publish, expose finished units to external review at once (stacked or draft while a parent is unlanded) instead of polishing what waits; where you lack that authority, ask for it once for the series. File every action that only a human can take (a merge, an approval request, a message) as a request of its own, in the decision inbox where one exists, with what it blocks.
+            **Name the limit.** In work that spans days or many units, every status report names the one thing that limits delivery now (a review loop, a human action, a rule, capacity, an upstream change), since when, and what would lift it. When it has been the same for a working day, put options to the owner without being asked, including changes to rules, with what each day of delay costs. Within your authority to publish, expose finished units to external review at once (stacked or draft while a parent is unlanded) instead of polishing what waits; where you lack that authority, ask for it once for the series. File every action that only a human can take (a merge, an approval request, a message) as a request of its own, as an operator action in the inbox where one exists, with what it blocks.
           '';
         }
       ];

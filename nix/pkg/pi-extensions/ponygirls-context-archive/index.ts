@@ -5,8 +5,8 @@ import { parseScopedToggleCommand, parseToggleCommand, resolveScopedSetting, ses
 import { BORDER_ORDER, CustomViewToggle, FactsView, borderBadge, borderBadgeCompact, formatCompact, formatCount, homeRelative, type BorderBadge, type FactGroup, type FactSegment, type FactsState, type FactsViewOptions } from "@ponygirls/pi-ui";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
-import { defineTool, estimateTokens, getAgentDir, type BoundaryState, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
-import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX_LIST_ITEMS, MAX_READ_CHARS, RECALL_TOOL, planArchive, recallArchive, restoreArchive, restoreRequest, type RecallRequest } from "./src/archive.ts";
+import { defineTool, estimateTokens, getAgentDir, type BoundaryState, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { ARCHIVE_TYPE, DEFAULT_POLICY, MAX_FIND_ITEMS, MAX_FIND_QUERY_CHARS, MAX_LIST_ITEMS, MAX_READ_CHARS, RECALL_TOOL, ArchiveLedger, planArchiveWith, recallArchiveWith, restoreArchiveWith, restoreRequestWith, type RecallRequest } from "./src/archive.ts";
 import { FileArchiveProjectStore, FilePreferenceStore, validateThresholds, type ArchiveDefaults, type ArchiveThresholds, type PreferenceStore } from "./src/preferences.ts";
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE } from "./src/session-settings.ts";
 import { ArchiveSettings, createArchiveSettingsController, newArchiveSettingsView, type ArchiveSettingsSnapshot } from "./src/settings.ts";
@@ -86,6 +86,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   let statusView = new CustomViewToggle();
   let settingsView = newArchiveSettingsView();
   const configuration = new ArchiveSettings(pi, preferences, path => new FileArchiveProjectStore(path));
+  const ledger = new ArchiveLedger();
   let mode: Mode = { kind: "fault", message: "settings not loaded" };
   let lastReason = "no boundary evaluated";
   let lastWarning: string | null = null;
@@ -132,7 +133,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
       return args as Static<typeof parameters>;
     },
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      const result = recallArchive(ctx.sessionManager.getBranch(), requestOf(params));
+      const result = recallArchiveWith(ledger, ctx.sessionManager.getBranch(), requestOf(params));
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
     },
   });
@@ -162,6 +163,10 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
     }), { placement: "borderBottomLeft", order: BORDER_ORDER.archive });
   }
   function refresh(ctx: ExtensionContext, reconcileTools: boolean): boolean {
+    return refreshOn(ctx, ctx.sessionManager.getBranch(), reconcileTools);
+  }
+  /** `branch` is the session's current branch: a handler that needs it anyway reads it once. */
+  function refreshOn(ctx: ExtensionContext, branch: SessionEntry[], reconcileTools: boolean): boolean {
     try {
       const snapshot = configuration.read(ctx);
       const defaults = { enabled: resolveScopedSetting(snapshot, 'enabled', 'global').value, ...resolveScopedSetting(snapshot, 'thresholds', 'global').value };
@@ -172,7 +177,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
       mode = { kind: "fault", message: String(error) };
       warn(ctx, `${mode.message}; automatic archival stopped. Check global defaults at ${preferences.path} and session setting records.`);
     }
-    const hasArchives = ctx.sessionManager.getBranch().some((e) => e.type === "custom" && e.customType === ARCHIVE_TYPE);
+    const hasArchives = branch.some((e) => e.type === "custom" && e.customType === ARCHIVE_TYPE);
     const wanted = (mode.kind === "ready" && mode.effective.enabled) || hasArchives;
     const changed = visible !== wanted;
     if (changed) {
@@ -195,14 +200,14 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   }
   function boundary(event: BoundaryState, ctx: ExtensionContext): { entries: SessionBoundaryDraft[] } | undefined {
     try {
-      const enabled = refresh(ctx, false);
-      if (event.outcome !== "completed" || (ctx.signal !== undefined && ctx.signal.aborted)) return;
       const branch = ctx.sessionManager.getBranch();
+      const enabled = refreshOn(ctx, branch, false);
+      if (event.outcome !== "completed" || (ctx.signal !== undefined && ctx.signal.aborted)) return;
       // Preview includes earlier extensions' drafts; never compete for their targets.
       const competing = new Set(event.entries.filter((e) => e.type === "context_edit").map((e) => e.targetId));
       let additions: SessionBoundaryDraft[];
       if (!enabled || mode.kind === "fault") {
-        additions = restoreArchive(branch, event.context.contextEntries).filter((e) => e.type !== "context_edit" || !competing.has(e.targetId));
+        additions = restoreArchiveWith(ledger, branch, event.context.contextEntries).filter((e) => e.type !== "context_edit" || !competing.has(e.targetId));
       } else {
         const usage = ctx.getContextUsage();
         const contextWindow = usage === undefined ? ctx.model === undefined ? 0 : ctx.model.contextWindow : usage.contextWindow;
@@ -217,7 +222,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
           ? n + estimateTokens({ role: "custom", customType: e.customType, content: e.content, display: e.display, timestamp: 0 }) : n, 0);
         const contextTokens = usage === undefined || usage.tokens === null || invalidatesUsage ? null : usage.tokens + addedTokens;
         const policy = { ...DEFAULT_POLICY, highWatermark: mode.effective.highWatermark, lowWatermark: mode.effective.lowWatermark };
-        const planned = planArchive(branch, event.context.contextEntries, contextWindow, policy, { tokens: contextTokens, protectedTargets: competing });
+        const planned = planArchiveWith(ledger, branch, event.context.contextEntries, contextWindow, policy, { tokens: contextTokens, protectedTargets: competing });
         additions = planned.entries;
         lastReason = planned.reason;
       }
@@ -229,7 +234,7 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
 
   /** What both status presentations read from the session: branch archive count and Pi's context usage. */
   function observe(ctx: ExtensionContext): { archived: number; tokens: number | null; contextWindow: number } {
-    const catalog = recallArchive(ctx.sessionManager.getBranch(), { action: "list", offset: 0, limit: 1 });
+    const catalog = recallArchiveWith(ledger, ctx.sessionManager.getBranch(), { action: "list", offset: 0, limit: 1 });
     if (!("total" in catalog)) throw new Error("Archive catalog invariant violated");
     const usage = ctx.getContextUsage();
     const contextWindow = usage === undefined ? ctx.model === undefined ? 0 : ctx.model.contextWindow : usage.contextWindow;
@@ -321,15 +326,15 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   pi.on("session_tree", (_event, ctx) => { settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });
   pi.on("context", (event, ctx) => {
     try {
-      const enabled = refresh(ctx, false);
       const branch = ctx.sessionManager.getBranch();
-      if (!enabled) return { messages: restoreRequest(branch, event.messages) };
-      recallArchive(branch, { action: "list", offset: 0, limit: 1 });
+      const enabled = refreshOn(ctx, branch, false);
+      if (!enabled) return { messages: restoreRequestWith(ledger, branch, event.messages) };
+      recallArchiveWith(ledger, branch, { action: "list", offset: 0, limit: 1 });
     } catch (error) { return fail(ctx, error); }
   });
   pi.on("turn_end", boundary);
   pi.on("agent_before_settle", boundary);
-  pi.on("session_shutdown", (_event, ctx) => { settingsView.dispose(); statusView.dispose(); ctx.ui.setWidget(BADGE_KEY, undefined); });
+  pi.on("session_shutdown", (_event, ctx) => { settingsView.dispose(); statusView.dispose(); ledger.forget(); ctx.ui.setWidget(BADGE_KEY, undefined); });
 }
 
 export default function (pi: ExtensionAPI): void {

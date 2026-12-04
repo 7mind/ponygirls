@@ -278,8 +278,8 @@ the system prompt of every session that holds `spawn_agent`.
 By the choice fixed in the protocol: over its 24 sessions *most* passes the global instruction file whole in none,
 and every applicable planted rule reaches the child in as many sessions as under *all*; it has no warning in
 `callers-reader`. The two wordings do not differ in any outcome by more than the sessions of a cell differ among
-themselves. `src/tools.ts` holds *most* from the commit that adds this section, and
-`tests/governor-evidence.test.ts` pins its length and SHA-256.
+themselves. `src/tools.ts` holds *most* from the commit that adds this section. No test pins the text any more: the
+length and SHA-256 recorded here are those of the text these sessions carried.
 
 ## Held-out set (registered by the commit that adds this section, before its batch)
 

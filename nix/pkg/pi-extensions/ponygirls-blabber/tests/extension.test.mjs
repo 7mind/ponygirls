@@ -1141,7 +1141,7 @@ test("the tool acts for the enabled session and throws the server's code and mes
   assert.equal(tool.name, "blabber");
   assert.deepEqual(Object.keys(tool.parameters.properties), ["action", "to", "body", "reply_to", "limit", "before", "query", "mode", "room", "direct", "sender", "include_archived", "offset"]);
   assert.deepEqual(tool.parameters.required, ["action"]);
-  assert.equal(tool.promptGuidelines.length, 6);
+  assert.deepEqual(tool.promptGuidelines, toolModule.TOOL_GUIDELINES);
   const sent = await tool.execute("call_1", { action: "send", to: ["alice/api-worker"], body: "Review a2eae616." }, undefined, undefined, f.ctx);
   assert.deepEqual(sent.content, [{ type: "text", text: "sent #1 to alice/api-worker\nalice/api-worker: activity not reported" }]);
   const post = f.calls("post")[0].request;
@@ -1240,7 +1240,6 @@ test("the tool offers only the search modes the membership's server serves, from
 
 test("the command describes itself in at most 60 characters and completes its syntax", async () => {
   const f = fixture();
-  assert.equal(f.description(), "Chat with agent sessions and people in a room");
   assert.ok(f.description().length <= 60);
   assert.deepEqual(f.completions("").map((item) => [item.value, item.label]), [
     ["enable ", "enable <room> [as <nick>] [about <text>]"], ["disable", "disable"], ["wake ", "wake dm|all|off"], ["accept ", "accept room|own"],

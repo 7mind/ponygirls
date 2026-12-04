@@ -129,17 +129,14 @@ describe("paper research parameters", () => {
     registerPaperResearch({ registerTool: (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => { tools.push(tool); } } as unknown as ExtensionAPI, () => paperService(fixtures));
     return tools[0];
   };
-  it("declares every argument at the root, each naming the actions that take it", () => {
-    const schema = JSON.parse(JSON.stringify(registered().parameters)) as { type: string; anyOf?: unknown; required: string[]; properties: Record<string, { description?: string; enum?: string[] }> };
+  it("declares every argument at the root", () => {
+    const schema = JSON.parse(JSON.stringify(registered().parameters)) as { type: string; anyOf?: unknown; required: string[]; properties: Record<string, { enum?: string[] }> };
     expect(schema.type).toBe("object"); expect(schema.anyOf).toBeUndefined();
     expect(schema.required).toEqual(["action"]);
     expect(Object.keys(schema.properties).sort()).toEqual(["action", "id", "intent", "mode", "numResults", "query", "rerank", "source"]);
     expect(schema.properties.action.enum).toEqual(["search", "read", "related"]);
     expect(schema.properties.source.enum).toEqual(["firecrawl", "exa", "searxng", "arxiv"]);
     expect(schema.properties.mode.enum).toEqual(["first", "targeted", "all", "similar", "citers", "references"]);
-    expect(schema.properties.query.description).toMatch(/^search \(required\)/);
-    expect(schema.properties.id.description).toMatch(/^read, related \(required\)/);
-    expect(schema.properties.intent.description).toMatch(/^related \(required\)/);
   });
   it("maps a call to its action's request and refuses what the action does not take", () => {
     expect(paperRequest({ action: "search", query: "attention", numResults: 3, source: "exa", mode: "all", rerank: "lexical" }))

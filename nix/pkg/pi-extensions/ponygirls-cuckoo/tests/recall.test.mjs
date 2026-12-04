@@ -4,6 +4,7 @@ import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { stream as streamAnthropic } from '@earendil-works/pi-ai/api/anthropic-messages';
 import { registerCuckoo } from '../index.ts';
 import { inertNetworkServices } from './fixtures/task-network.mjs';
+import { MODEL_GUIDANCE, RECALL_NOTICE } from '../src/recall.ts';
 
 const raw = JSON.stringify({ objectives: [{ objective: 'Ship recall', progress: 'Testing', issues: ['Validation'], eta: 'Unknown: tests pending' }], rules: [{ rule: 'Review before merging', source: 'assistant', scope: 'This change' }] });
 function fixture() {
@@ -21,8 +22,7 @@ function fixture() {
     assert.deepEqual(JSON.parse(result.content[0].text), result.details);
     assert.ok(Buffer.byteLength(result.content[0].text) <= 50000, 'bounded model response');
     assert.equal(result.details.sessionId, manager.getSessionId());
-    assert.match(result.details.notice, /historical|self-reports/i);
-    assert.match(result.details.notice, /authorization/i);
+    assert.equal(result.details.notice, RECALL_NOTICE);
     return result.details;
   };
   const save = (requestId, text = raw, error = null, version = 4, extra = {}) => manager.appendCustomEntry('cuckoo.report', { version, requestId, raw: text, error, ...extra });
@@ -185,13 +185,12 @@ test('oversized metadata fails explicitly rather than emitting an unbounded resu
   await assert.rejects(f.call({ action: 'read', entryId }), /metadata.*size limit/i);
 });
 
-test('model guidance declares cadence, current enablement and historical authority boundaries without replacing other sections', () => {
+test('model guidance declares cadence and current enablement without replacing other sections', () => {
   const f = fixture();
   const event = { messageType: 'custom', systemPromptOptions: { sections: { existing: 'keep me' } } };
   f.handlers.get('before_agent_start')(event, f.ctx);
   const text = event.systemPromptOptions.sections.cuckoo;
-  assert.match(text, /OFF/); assert.match(text, /self-reflection/); assert.match(text, /context.*growth/i); assert.match(text, /not a timer/);
-  assert.match(text, /cuckoo_recall/); assert.match(text, /follow the inquiry's requested format and use no tools/); assert.match(text, /not.*authorization/i);
+  assert.match(text, /OFF/); assert.ok(text.endsWith(MODEL_GUIDANCE));
   assert.equal(event.systemPromptOptions.sections.existing, 'keep me');
   f.preferences.read = () => ({ enabled: true, policy: { kind: 'tokens', value: 12345 } });
   f.handlers.get('before_agent_start')(event, f.ctx); assert.match(event.systemPromptOptions.sections.cuckoo, /ON.*12345/);

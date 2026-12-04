@@ -106,8 +106,8 @@ Rehearse logical migration to a separately named shared cluster; keep old cluste
 untouched/read-only until an explicitly approved rollback boundary. Q10 activation
 is not implied by package/module validation.
 
-Checks: `shared-postgres` (real disposable PG18, strict named inventory and source
-binding), `shared-postgres-modules` (actual HM/NixOS provider adapters), existing
+Checks: `shared-postgres` (real disposable PG18),
+`shared-postgres-modules` (actual HM/NixOS provider adapters), existing
 service/module checks, and native behavioral gates. PostgreSQL rehearsal includes
 negative role/DB/admin access, effective and executed timeouts, privacy, mixed
 workloads, restart/reconnect, individual DB restore, fresh-host global roles plus

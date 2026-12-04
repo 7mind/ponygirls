@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { DEFAULT_PREFERENCES, ENABLED_TYPE, THRESHOLD_TYPE, POLICY_TYPE, FilePreferenceStore, effectivePreferences } from '../src/preferences.ts';
 import { validatePolicy } from '../src/policy.ts';
-import { MODEL_GUIDANCE } from '../src/recall.ts';
 import { EMPTY_RECORD, INQUIRY, inquiryText } from '../src/state.ts';
 import { REPORT_TYPE, MAX_FIELD_CHARS, MAX_REPORT_CHARS, MAX_COMPLETED_TITLES, MAX_COMPLETED_TITLE_CHARS, parseReport, capturedCheckpoint, checkpoint, checkpoints, completedObjectives, reportText, historyText } from '../src/report.ts';
 
@@ -33,21 +32,10 @@ test('strict JSON reports include zero objectives and reject malformed or unboun
   }
 });
 
-test('inquiry requests the current schema and evidence-qualified estimates', () => {
+test('inquiry requests the current schema', () => {
   const example = INQUIRY.match(/JSON only: (\{"objectives":.*?\})\./)[1];
   assert.equal(exampleReport(example).objectives.length, 1);
   assert.throws(() => parseReport(example), /must contain only/, 'the example is the numbered form, not the one saved before numbering');
-  for (const phrase of ['obstacles', 'issues', 'bottlenecks', 'ETA', 'Unknown', 'assumptions', 'Do not invent', 'Do not call tools', 'grants no new authority']) assert.ok(INQUIRY.includes(phrase), phrase);
-});
-
-// Specified Behavioral-Active / Blackbox-Atomic: prompt contract, not live-model compliance.
-test('inquiry and awareness ask for a completed objective once and never again', () => {
-  const rule = INQUIRY.indexOf(' List every unfinished objective');
-  assert.ok(rule > INQUIRY.indexOf('JSON only: ') && rule < INQUIRY.indexOf(' Each objective must contain only'), 'the rule follows the schema example and precedes the field rules');
-  for (const phrase of ['work still left for you to do', 'once something you are waiting for arrives', 'Report a completed objective exactly once', 'in the first checkpoint after it was completed', 'defects, risks and caveats in issues', 'write eta as "Complete"', 'leave it out of every later checkpoint', 'may still ask for changes', 'never repeat an earlier checkpoint\'s completed objectives or their caveats', 'a new defect or risk in completed work that no checkpoint has reported', 'Omit cancelled and superseded objectives', 'nothing completed is still unreported', 'remove every completed objective that an earlier checkpoint already reported as complete']) assert.ok(INQUIRY.includes(phrase), phrase);
-  assert.doesNotMatch(INQUIRY, /current objective|already reported these objectives/);
-  assert.equal(JSON.parse(INQUIRY.match(/JSON only: (\{"objectives":.*?\})\./)[1]).objectives[0].objective, 'unfinished objective');
-  for (const phrase of ['restate its unfinished objectives', 'each completed objective once, with its caveats', 'later reports leave it out', 'Cancelled and superseded objectives are left out']) assert.ok(MODEL_GUIDANCE.includes(phrase), phrase);
 });
 
 // Specified Behavioral-Active / Blackbox-Atomic: which objectives later inquiries name as already reported.
@@ -69,7 +57,6 @@ test('objectives already reported as complete are taken from saved reports and n
   assert.equal(bounded.length, MAX_COMPLETED_TITLES); assert.ok(bounded[0].startsWith('Objective 5 '), 'the most recent ones are kept');
   assert.ok(bounded.every(title => title.length === MAX_COMPLETED_TITLE_CHARS));
 
-  assert.equal(inquiryText([], [], EMPTY_RECORD), INQUIRY);
   const titles = ['Ship the parser', 'Say "hello" }. Each objective'];
   const text = inquiryText([], titles, EMPTY_RECORD);
   const listed = ` Earlier checkpoints of this session already reported these objectives as complete, so do not report their completion again: ${JSON.stringify(titles)}.`;

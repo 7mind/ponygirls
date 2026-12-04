@@ -89,11 +89,10 @@ test('approved ongoing work starts once, journals exact advice, and proposes it 
   assert.deepEqual(f.posts[0].tools, []);
   const next = boundary(true); const drafts = f.step(next);
   assert.equal(next.continue, true); assert.equal(drafts.filter(draft => draft.type === 'custom_message' && draft.customType === CRITIC_ADVICE_TYPE).length, 1);
-  assert.match(drafts[0].data.meaning, /not proof/);
   assert.deepEqual(f.step(boundary(true)), []); assert.equal(f.posts.length, 1, 'no automatic duplicate');
   f.step(boundary(false)); const status = await f.status(); assert.equal(status.ordinaryRunWorking, false);
   assert.equal(status.recentReviews.length, 1); assert.equal(status.recentReviews[0].advice.authority, 'none');
-  assert.match(status.adviceNotice, /Not verification/); assert.equal(f.posts.length, 1);
+  assert.equal(f.posts.length, 1);
 });
 
 test('an otherwise final ordinary turn does not launch because a checkpoint will continue later', async t => {

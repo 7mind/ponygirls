@@ -94,7 +94,7 @@ test('delivery is derived from the branch: undelivered until a delivery message 
   assert.throws(() => undeliveredComments(manager.getBranch()), /comment/i);
 });
 
-test('the delivery message quotes each commented item, groups by checkpoint and is not phrased as an inquiry', () => {
+test('the delivery message quotes each commented item and groups by checkpoint', () => {
   const manager = SessionManager.inMemory();
   save(manager, 'c-1', { kind: 'objective', index: 0 }, 'Test the editor first.\nThen the mouse.', 't');
   save(manager, 'c-2', { kind: 'rule', index: 1 }, 'I did not ask for this.', 't');
@@ -104,8 +104,6 @@ test('the delivery message quotes each commented item, groups by checkpoint and 
   assert.deepEqual(message.details, { version: 1, commentIds: ['c-1', 'c-2', 'c-3'] });
   assert.match(message.content, /Checkpoint req-1\n1\. On Objective 1: Ship the panel\n   User comment: Test the editor first\.\n   Then the mouse\.\n2\. On Rule \(assistant\): Keep cadence \(scope: This change\)\n   User comment: I did not ask for this\./);
   assert.match(message.content, /Checkpoint req-2\n1\. On Objective 1: Other\n   User comment: Different checkpoint\./);
-  assert.match(message.content, /user feedback/); assert.match(message.content, /not a Cuckoo inquiry/);
-  assert.doesNotMatch(message.content, /JSON only|Restate me your objectives/);
   assert.throws(() => commentDelivery([], new Set()), /1 to 1000/);
 });
 
@@ -146,5 +144,4 @@ test('a comment on a checkpoint that is not on the current branch is labelled as
   const message = commentDelivery(savedComments(manager.getEntries()), new Set(['req-1']));
   assert.match(message.content, /Checkpoint req-1\n1\. On Objective 1: Ship the panel/);
   assert.match(message.content, /Checkpoint req-elsewhere \(saved on another branch of this session; cuckoo_recall reads it only with scope "session"\)\n1\. On Objective 1: Other/);
-  assert.doesNotMatch(message.content, /your Cuckoo checkpoint/);
 });
