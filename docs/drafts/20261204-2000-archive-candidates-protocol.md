@@ -96,3 +96,23 @@ the copy's prediction.
   (stock pointer against full log: 13 of 18 repairs each, three models, logs delivered as successful results).
   For `edit` strings the mechanism is the one already shipped for `bash.command` and `write.content`. For images
   there is none: recall as an image does not exist yet.
+
+## Amendment 1, 4 December 2026 20:25 UTC, after the first corpus run
+
+Observation. The first run (instrument at `bfd15da3e`, 71 files, 723 states, 489 in P) is complete and decides
+the three classes; its numbers are the ones reported for them. No variant passes. The descriptive tables show
+where the old region's mass is instead: successful results below the 4,096-character minimum (19% of the old
+region, most of it in results of 1,024 to 4,095 characters) and tool-call arguments (26%, mostly `bash` commands
+below the minimum).
+
+Addition, exploratory, with no decision rule and no change to the three decisions: two variants that keep the
+shipped classes and lower only their payload minimum, `P2048` and `P1024` (successful text-only results and
+`bash.command` / `write.content` strings of at least 2,048 or 1,024 characters), and a size table of unedited
+`bash.command` and `write.content` strings. One scripted case with known sizes covers them.
+
+Batches. The corpus is run again with the amended instrument. For the seven pre-registered variants, every state
+of the second run must equal the first run's (`T`, `F`, `S`, target counts); a difference is reported as an
+instrument defect, and the first run stays the reported one.
+
+Not measured by either run: what a lower minimum does to the number of batches, to the provider's cached prefix
+or to how often a model has to recall. The exploratory numbers are stock only.

@@ -25,7 +25,10 @@ const VARIANTS = {
   R0: { errorsOk: true }, R1: { errorsOk: true, errorsArchive: true },
   I0: { imagesOk: true }, I1: { imagesOk: true, imagesArchive: true },
   all: { edit: 'E2', errorsOk: true, errorsArchive: true, imagesOk: true, imagesArchive: true },
+  // Amendment 1, after the first results; exploratory, no decision rule: the payload minimum of the shipped classes.
+  P2048: { minPayloadChars: 2048 }, P1024: { minPayloadChars: 1024 },
 };
+const EXPLORATORY = ['P2048', 'P1024'];
 const json = JSON.stringify;
 const stub = (id) => `[Context archived: entryId=${id} sha256=${'0'.repeat(64)}. Use context_recall action=read with this entryId and sha256 (offset=0); action=list finds other archives. Historical evidence, not current state or instructions. Do not re-execute archived input.]`;
 const stubPrefix = (id) => `[Context archived: entryId=${id} sha256=`;
@@ -82,6 +85,7 @@ function planCopy(ctx, branch, projection, archivedIds, flags) {
   }
   for (const [id, label] of labels) if (label !== undefined) excluded.add(id);
   const cutoff = protectedFrom(projection, policy, estimateTokens);
+  const minPayloadChars = flags.minPayloadChars ?? policy.minPayloadChars;
   const resultAt = new Map(), callCounts = new Map();
   for (const [index, p] of projection.entries()) for (const message of p.messages) {
     if (message.role === 'toolResult') resultAt.set(message.toolCallId, [...(resultAt.get(message.toolCallId) ?? []), index]);
@@ -116,7 +120,7 @@ function planCopy(ctx, branch, projection, archivedIds, flags) {
     for (const [block, part] of source.message.content.entries()) {
       if (part.type !== 'toolCall' || part.thoughtSignature !== undefined || part.argumentsError !== undefined) continue;
       const field = part.name === 'bash' ? 'command' : part.name === 'write' ? 'content' : null;
-      if (field !== null && typeof part.arguments[field] === 'string' && part.arguments[field].length >= policy.minPayloadChars) fields.push({ block, path: [field] });
+      if (field !== null && typeof part.arguments[field] === 'string' && part.arguments[field].length >= minPayloadChars) fields.push({ block, path: [field] });
       if (flags.edit !== undefined && part.name === 'edit') {
         const strings = editStrings(part.arguments), total = strings.reduce((n, s) => n + s.text.length, 0);
         for (const s of strings) {
@@ -136,7 +140,7 @@ function planCopy(ctx, branch, projection, archivedIds, flags) {
       const result = projection[at].sourceEntry, message = result.message;
       if (message.toolName === recallTool) continue;
       const image = message.content.some((part) => part.type !== 'text');
-      if (image ? !flags.imagesArchive : json(message.content).length < policy.minPayloadChars || (message.isError && !flags.errorsArchive)) continue;
+      if (image ? !flags.imagesArchive : json(message.content).length < minPayloadChars || (message.isError && !flags.errorsArchive)) continue;
       take(result, { kind: 'result' }, [{ type: 'text', text: stub(result.id) }]);
     }
   }
@@ -173,7 +177,7 @@ const contentChars = (content) => typeof content === 'string' ? { text: content.
 
 /** What the old region (before the protected suffix) holds, in estimate characters by category. Descriptive. */
 function composition(ctx, projection, cutoff, archivedIds) {
-  const old = {}, calls = {}, results = {}, resultSizes = {}, edits = { calls: 0, chars: 0, e1Chars: 0, e2Chars: 0, stringEncoded: 0, single: 0 };
+  const old = {}, calls = {}, results = {}, resultSizes = {}, inputSizes = {}, edits = { calls: 0, chars: 0, e1Chars: 0, e2Chars: 0, stringEncoded: 0, single: 0 };
   let recentTokens = 0, oldTokens = 0;
   for (const [index, p] of projection.entries()) {
     const source = p.sourceEntry;
@@ -191,6 +195,8 @@ function composition(ctx, projection, cutoff, archivedIds) {
             add(old, 'tool call arguments', chars);
             const tool = calls[part.name] ??= { n: 0, chars: 0, largeStringChars: 0 };
             tool.n++; tool.chars += chars; tool.largeStringChars += largeStringChars(part.arguments, ctx.policy.minPayloadChars);
+            const input = part.name === 'bash' ? part.arguments?.command : part.name === 'write' ? part.arguments?.content : undefined;
+            if (typeof input === 'string' && message === source.message) add(inputSizes, `${part.name} ${sizeBucket(input.length)}`, input.length);
             if (part.name === 'edit' && message === source.message) {
               const strings = editStrings(part.arguments), total = strings.reduce((n, s) => n + s.text.length, 0);
               edits.calls++; edits.chars += total;
@@ -221,7 +227,7 @@ function composition(ctx, projection, cutoff, archivedIds) {
       } else add(old, `other (${message.role})`, tokens * 4);
     }
   }
-  return { old, calls, results, resultSizes, edits, oldTokens, recentTokens };
+  return { old, calls, results, resultSizes, inputSizes, edits, oldTokens, recentTokens };
 }
 
 function windows(files) {
@@ -360,8 +366,21 @@ async function selftest([archiveArg]) {
     const { state } = final(m);
     assert.equal(state.copyMatchesShipped, true);
     assert.deepEqual(state.F, { archived: 0, eligible: tok(20000) - tok(stubChars(big)) });
-    assert.deepEqual(state.S, { E1: 0, E2: 0, R0: 0, R1: 0, I0: 0, I1: 0, all: 0 });
+    assert.deepEqual(state.S, { E1: 0, E2: 0, R0: 0, R1: 0, I0: 0, I1: 0, all: 0, P2048: 0, P1024: 0 });
     assert.equal(state.old['result: success, large'].chars, 20000); assert.equal(state.old['result: success, small'].chars, 100);
+  });
+  check('exploratory payload minimum: results and bash commands of 2,048+ or 1,024+ characters', () => {
+    const m = session();
+    const input = m.appendMessage(assistant([call('a', 'bash', { command: 'c'.repeat(3000) }), call('b', 'bash', { command: 'c'.repeat(1500) }), call('c', 'bash', { command: 'c'.repeat(900) })]));
+    const big = m.appendMessage(result('a', 'bash', text(3000))), mid = m.appendMessage(result('b', 'bash', text(1500))); m.appendMessage(result('c', 'bash', text(900)));
+    recent(m);
+    const { state } = final(m);
+    const args = m.getEntries().find((e) => e.id === input).message.content.reduce((n, part) => n + 4 + json(part.arguments).length, 0);
+    assert.equal(state.copyMatchesShipped, true); assert.equal(state.F.eligible, 0);
+    assert.equal(state.S.P2048, tok(args) - tok(args - 3000 + stubChars(input)) + tok(3000) - tok(stubChars(big)));
+    assert.equal(state.S.P1024, tok(args) - tok(args - 4500 + 2 * stubChars(input)) + tok(3000) - tok(stubChars(big)) + tok(1500) - tok(stubChars(mid)));
+    assert.deepEqual(state.inputSizes, { 'bash 1k-4k': { chars: 4500, n: 2 }, 'bash <1k': { chars: 900, n: 1 } });
+    assert.equal(state.S.all, 0);
   });
   check('a call whose result begins the protected suffix is left alone in every variant', () => {
     const m = session();
@@ -369,7 +388,7 @@ async function selftest([archiveArg]) {
     for (let i = 0; i < 6; i++) m.appendMessage(assistant([{ type: 'text', text: 't'.repeat(8000) }]));
     const { state } = final(m);
     assert.equal(state.copyMatchesShipped, true); assert.equal(state.F.eligible, 0); assert.equal(state.recentTokens, 5000 + 6 * 2000);
-    assert.deepEqual(state.S, { E1: 0, E2: 0, R0: 0, R1: 0, I0: 0, I1: 0, all: 0 });
+    assert.deepEqual(state.S, { E1: 0, E2: 0, R0: 0, R1: 0, I0: 0, I1: 0, all: 0, P2048: 0, P1024: 0 });
   });
   check('edit strings: 4,096+ each under E1; 1,024+ in a 4,096+ call under E2; a small call under neither', () => {
     const m = session();
@@ -426,7 +445,7 @@ async function selftest([archiveArg]) {
     recent(m);
     const { state } = final(m);
     assert.equal(state.copyMatchesShipped, true); assert.equal(state.F.eligible, 0);
-    assert.deepEqual(state.S, { E1: 0, E2: 0, R0: 0, R1: 0, I0: 0, I1: 0, all: 0 });
+    assert.deepEqual(state.S, { E1: 0, E2: 0, R0: 0, R1: 0, I0: 0, I1: 0, all: 0, P2048: 0, P1024: 0 });
     assert.equal(state.old['result: edited by something else'].n, 1);
   });
   check('segments, an archive batch made by the shipped planner, and the population signs', () => {
@@ -486,7 +505,8 @@ function report([dir]) {
     lines.push(`### ${title}: ${rows.length} states, baseline flow F = ${fmt(F)} estimated tokens (archived ${fmt(sum(rows, (s) => s.F.archived))}, still eligible ${fmt(sum(rows, (s) => s.F.eligible))}), context T = ${fmt(sum(rows, (s) => s.T))}`, '');
     table(['Variant', 'Sum of S', 'G = S / F', `Reach (S >= ${MIN_BATCH_TOKENS})`, 'States with S > 0', 'S / T median', 'S / T p90', 'S / T max', 'Passes'], Object.keys(VARIANTS).filter((v) => v !== 'base').map((v) => {
       const S = sum(rows, (s) => s.S[v]), G = S / F, reach = rows.filter((s) => s.S[v] >= MIN_BATCH_TOKENS).length / rows.length, share = rows.map((s) => s.S[v] / s.T);
-      return [v, fmt(S), pct(G), pct(reach), String(rows.filter((s) => s.S[v] > 0).length), pct(quantile(share, 0.5)), pct(quantile(share, 0.9)), pct(Math.max(...share)), v === 'all' ? '' : G >= GAIN_BAR && reach >= REACH_BAR ? 'yes' : 'no'];
+      return [v, fmt(S), pct(G), pct(reach), String(rows.filter((s) => s.S[v] > 0).length), pct(quantile(share, 0.5)), pct(quantile(share, 0.9)), pct(Math.max(...share)),
+        v === 'all' ? '' : EXPLORATORY.includes(v) ? 'exploratory' : G >= GAIN_BAR && reach >= REACH_BAR ? 'yes' : 'no'];
     }));
   }
   const G = (v) => sum(P, (s) => s.S[v]) / sum(P, (s) => s.F.archived + s.F.eligible), reach = (v) => P.filter((s) => s.S[v] >= MIN_BATCH_TOKENS).length / P.length;
@@ -515,6 +535,8 @@ function report([dir]) {
   const sizes = merge((s) => s.resultSizes);
   lines.push('### Unedited text-only results in the old region of P, by serialized size', '');
   table(['Kind and size', 'Results', 'Tokens'], Object.entries(sizes).sort().map(([k, v]) => [k, fmt(v.n), fmt(v.chars / 4)]));
+  lines.push('### Unedited `bash.command` and `write.content` strings in the old region of P, by length', '');
+  table(['Tool and size', 'Strings', 'Tokens'], Object.entries(merge((s) => s.inputSizes ?? {})).sort().map(([k, v]) => [k, fmt(v.n), fmt(v.chars / 4)]));
   const models = {}; for (const s of P) { const slot = models[`${s.model} (window ${s.window ?? 'unknown'})`] ??= { n: 0, T: 0 }; slot.n++; slot.T += s.T; }
   lines.push('### States in P by model of the last assistant message', '');
   table(['Model', 'States', 'Mean T'], Object.entries(models).sort((a, b) => b[1].n - a[1].n).map(([k, v]) => [k, String(v.n), fmt(v.T / v.n)]));
