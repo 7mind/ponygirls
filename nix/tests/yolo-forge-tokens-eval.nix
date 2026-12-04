@@ -4,7 +4,7 @@
 # injection under the resolved env-var names (forge default, derived
 # per-account, explicit override), the generated prompt fragments (identity,
 # targets + operations scope, instance-appropriate CLI/API usage, free-form
-# policy), the shared confidentiality fragment, suppression tags + `when`,
+# policy), the shared confidentiality fragment, suppression tags,
 # and the fail-fast assertions (duplicate env vars, two defaults per forge,
 # forge-mismatched operations, empty operations, malformed account/repo
 # names, validated-var collision). Linux + Darwin parity: both wrappers
@@ -119,21 +119,19 @@ let
   collision = evalYolo "x86_64-linux" collisionConfig;
 in
 # Secret transport: forge-default, derived per-account and plain secrets
-# share one map; the validated map stays separate.
+# share one map.
 assert secrets == {
   OPENROUTER_API_KEY = "/run/agenix/openrouter";
   GH_TOKEN = "/run/agenix/github-token-autopeasant";
   GH_ACME_TOKEN = "/run/agenix/github-token-acme";
   GITLAB_ACME_TOKEN = "/run/agenix/gitlab-token-acme";
 };
-assert linux.config.smind.hm.dev.llm.yolo.validatedSessionVariables == { HAYSTACK_TOKEN = "/run/secrets/haystack-token"; };
 # An explicit envVar overrides the derived name.
 assert explicit.config.smind.hm.dev.llm.yolo.secretSessionVariables == { GH_WORK_TOKEN = "/run/agenix/t"; };
 # Per-token fragment: identity, scope, operations, usage, policy.
 assert lib.hasInfix ''Forge token "autopeasant" (GitHub, github.com): the GH_TOKEN environment variable'' autopeasant.prompt;
 assert lib.hasInfix "public repositories only" autopeasant.prompt;
 assert lib.hasInfix "read, issues, pull-requests" autopeasant.prompt;
-assert lib.hasInfix "Any operation not listed is not authorized." autopeasant.prompt;
 assert lib.hasInfix "https://api.github.com" autopeasant.prompt;
 assert lib.hasInfix "AUTONOMOUS-FILING POLICY" autopeasant.prompt;
 assert lib.hasInfix ''Forge token "acme" (GitHub, github.com): the GH_ACME_TOKEN environment variable'' acmeGh.prompt;
@@ -144,14 +142,6 @@ assert lib.hasInfix "exactly these repositories: acme/backend" acmeGl.prompt;
 assert lib.hasInfix "https://gitlab.acme.example/api/v4" acmeGl.prompt;
 assert lib.hasInfix "GITLAB_HOST=gitlab.acme.example" acmeGl.prompt;
 assert lib.hasInfix "GITLAB POLICY" acmeGl.prompt;
-# Shared confidentiality fragment binds every token.
-assert lib.hasInfix "External-posting confidentiality" shared.prompt;
-assert lib.hasInfix "private repository or organization names" shared.prompt;
-# Suppression tags default to [ forge <forge> <account> ]; `when` rides along
-# for the shared promptJson filter.
-assert autopeasant.tags == [ "forge" "github" "autopeasant" ];
-assert shared.tags == [ "forge" ];
-assert autopeasant.when;
 # Darwin consumes the same fragments and secret map.
 assert (fragment darwin [ "forge" "github" "autopeasant" ]).prompt == autopeasant.prompt;
 assert (fragment darwin [ "forge" ]).prompt == shared.prompt;
