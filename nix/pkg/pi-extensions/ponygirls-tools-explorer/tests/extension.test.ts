@@ -1,10 +1,13 @@
 /** The /tools command in a real pi session: its text answers, the pane it opens, and the packaged extension file. */
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
 import test, { type TestContext } from "node:test";
-import { initTheme, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { initTheme, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
-import { PLAIN_THEME } from "@ponygirls/pi-ui";
+import { PLAIN_THEME, PONY_ENTER, PONY_ORDER, collectPonyEntries, type PonyAction, type PonySummary } from "@ponygirls/pi-ui";
 import { toolsExplorer } from "../index.ts";
+import { buildCatalog, type ToolState } from "../src/catalog.ts";
+import { PiToolRegistry } from "../src/pi-registry.ts";
 import { assertInert, plain } from "./fixtures.ts";
 import { requestedTools, startPiSession, type NotifyLevel, type PiSession, type SessionUi } from "./pi-session.ts";
 import { registerProbes } from "./probes.ts";
@@ -12,6 +15,7 @@ import { registerProbes } from "./probes.ts";
 const WIDTH = 120;
 const ESC = "\x1b";
 const ENTER = "\r";
+const EXTENSION_FILE = resolve(import.meta.dirname, "../index.ts");
 
 interface Pane {
   render(width: number): string[];
@@ -244,6 +248,52 @@ test("a pane left open is closed when the session reloads, and the command works
   assert.match(plain(second.render(WIDTH))[0]!, /^── Tools /);
   second.handleInput(ESC);
   await again;
+});
+
+test("the /pony overview is offered one entry: the session's tools by state, and the pane by this extension's command", async (t) => {
+  const { pi, ctx } = await start(t, "rpc");
+  const entries = collectPonyEntries<ExtensionContext>(pi.events);
+  assert.deepEqual(entries.map(({ id, title, glyph, order, actions }) => ({ id, title, glyph, order, actions })), [{
+    id: "tools", title: "Tools", glyph: "🧰", order: PONY_ORDER.tools, actions: [{ key: PONY_ENTER, label: "tools", command: "tools" }],
+  }]);
+  const commands = new Set(pi.getCommands().filter((command) => command.source === "extension").map((command) => command.name));
+  for (const action of entries[0]!.actions) assert.ok(commands.has(action.command.split(" ")[0]!), `${action.command} is a registered command`);
+
+  // What the pane's catalog says of each tool is what the overview counts; the probes put a tool into every state.
+  const count = (state: ToolState): number => buildCatalog(new PiToolRegistry(pi, ctx).snapshot()).entries.filter((entry) => entry.state === state).length;
+  const registered = pi.getAllTools().length;
+  const declared = count("active");
+  assert.deepEqual(entries[0]!.summary(ctx), {
+    state: { text: `${declared} declared · ${count("deferred")} deferred · ${count("codemode")} codemode · ${count("off")} off · ${count("hidden")} hidden`, state: "settled" },
+    facts: [[{ label: "Registered", value: [{ text: `${registered} tools` }, { text: `${declared} declared to the model` }, { text: `${registered - declared} not declared` }] }]],
+  });
+  // The entry keeps nothing: the session's one deferred tool, loaded since, is counted as declared.
+  pi.setActiveTools([...pi.getActiveTools(), "probe_deferred"]);
+  assert.equal(entries[0]!.summary(ctx).state.text, `${declared + 1} declared · ${count("codemode")} codemode · ${count("off")} off · ${count("hidden")} hidden`);
+});
+
+test("an overview extension loaded beside it collects the entry; its action is a command of the session", { timeout: 15_000 }, async (t) => {
+  const seen: { id: string; unregistered: PonyAction[]; summary: PonySummary }[] = [];
+  const overview = (pi: ExtensionAPI): void => {
+    pi.registerCommand("overview", { description: "Collect the entries", handler: async (_args, ctx) => {
+      const commands = new Set(pi.getCommands().filter((command) => command.source === "extension").map((command) => command.name));
+      for (const entry of collectPonyEntries<ExtensionContext>(pi.events)) {
+        seen.push({ id: entry.id, unregistered: entry.actions.filter((action) => !commands.has(action.command.split(" ")[0]!)), summary: entry.summary(ctx) });
+      }
+    } });
+  };
+  const { session, errors } = await startPiSession(t, {
+    extension: overview, extensionPaths: [EXTENSION_FILE], systemPrompt: null, toolAllowlist: null, ui: { mode: "rpc", notify: () => {} },
+  });
+  await session.prompt("/overview");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(seen.map(({ id, unregistered }) => ({ id, unregistered })), [{ id: "tools", unregistered: [] }]);
+  const registered = session.getAllTools().length;
+  const declared = session.getActiveToolNames().length;
+  assert.equal(seen[0]!.summary.state.state, "settled");
+  assert.equal(seen[0]!.summary.state.text.split(" · ")[0], `${declared} declared`);
+  assert.deepEqual(seen[0]!.summary.facts.map((group) => group.map((fact) => [fact.label, ...fact.value.slice(0, 2).map((segment) => segment.text)])),
+    [[["Registered", `${registered} tools`, `${declared} declared to the model`]]]);
 });
 
 test("the packaged extension file loads in pi and answers /tools", { timeout: 15_000 }, async (t) => {
