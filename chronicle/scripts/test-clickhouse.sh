@@ -92,7 +92,7 @@ else
   groups=$(( cores < max_groups ? cores : max_groups ))
 fi
 # Judged as text, before any arithmetic on it: at most two digits, so nothing can wrap round.
-if [[ ! $groups =~ ^[1-9][0-9]?$ ]] || (( groups > 64 )); then
+if [[ ! $groups =~ ^[123456789][0123456789]?$ ]] || (( groups > 64 )); then
   echo "test-clickhouse.sh: refused: CHRONICLE_CLICKHOUSE_TEST_GROUPS must be a number from 1 to 64 in decimal digits, not '$groups'" >&2
   exit 2
 fi
