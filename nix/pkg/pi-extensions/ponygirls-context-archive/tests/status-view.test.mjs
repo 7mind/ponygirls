@@ -164,8 +164,8 @@ test("bare /context-archive and /context-archive status open the facts pane in t
     const pane = f.views.at(-1).component;
     for (const width of WIDTHS) assert.ok(pane.render(width).every((line) => visibleWidth(line) <= width), `width ${width}`);
     assert.deepEqual(pane.render(100), [
-      `── Context archive ${"─".repeat(57)} off · global default ──`,
-      "  State       off (global default) · nothing archived on this branch",
+      `── Context archive ${"─".repeat(58)} on · global default ──`,
+      "  State       on (global default) · nothing archived on this branch yet",
       "  Context     unknown / 80k tokens",
       "  Thresholds  archive at 70% (56k) → release to 50% (40k) · defaults",
       `  Settings    ${homeRelative("memory:context-archive", homedir())} · project .pi/context-archive.json (ignored: untrusted)`,
@@ -177,7 +177,7 @@ test("bare /context-archive and /context-archive status open the facts pane in t
     // The same builder feeds print/RPC mode, so nothing shown before this pane existed is lost.
     await f.command(args, { ...f.ctx, mode: "rpc" });
     assert.deepEqual(details, f.notifications.pop().message.split("\n"));
-    assert.equal(details[0], "Context archive: OFF (inherited global default)");
+    assert.equal(details[0], "Context archive: ON (inherited global default)");
     assert.equal(details[1], "0 archived entries on this branch. Last boundary: no boundary evaluated.");
     assert.ok(details.includes("Effective sources: enabled=default; thresholds=default."));
     pane.handleInput("\u001b");
@@ -192,7 +192,7 @@ test("outside the TUI the status stays a notification with the complete text", a
     await f.command(args, context);
     const notice = f.notifications.pop();
     assert.equal(notice.level, "info");
-    assert.match(notice.message, /^Context archive: OFF \(inherited global default\)\n0 archived entries on this branch\. Last boundary: no boundary evaluated\.\n/);
+    assert.match(notice.message, /^Context archive: ON \(inherited global default\)\n0 archived entries on this branch\. Last boundary: no boundary evaluated\.\n/);
     assert.match(notice.message, /\nPi context usage: unknown \/ 80000 tokens; archive trigger 56000 \(70%\), release toward 40000 \(50%\)\.\n/);
   }
   assert.equal(f.views.length, 0);

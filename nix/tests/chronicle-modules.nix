@@ -31,6 +31,18 @@ let
     programs.mcp.servers.keep-me.command = "/bin/false";
   };
   linux = hm "x86_64-linux" configured;
+  # The module contributes to two options of the harness that `hm` does not declare (Pi's overrides: pi.nix; the
+  # asset bundles: tools.nix). The compositions below declare one of them, or both.
+  declarePiOverrides = { lib, ... }: {
+    options.smind.hm.dev.llm.pi.mcpServerOverrides = lib.mkOption { type = lib.types.attrsOf lib.types.attrs; default = { }; };
+  };
+  declareAssetBundles = { lib, ... }: {
+    options.smind.hm.dev.llm.assetBundles = lib.mkOption { type = lib.types.listOf lib.types.anything; default = [ ]; };
+  };
+  withoutTools = hm "x86_64-linux" (configured // { imports = [ declarePiOverrides ]; });
+  withoutPi = hm "x86_64-linux" (configured // { imports = [ declareAssetBundles ]; });
+  disabledWithBoth = hm "x86_64-linux" { imports = [ declarePiOverrides declareAssetBundles ]; };
+  registryEntry = { url = "https://chronicle.example.net/mcp"; headers.Authorization = "Bearer \${CHRONICLE_TOKEN}"; };
   darwin = hm "aarch64-darwin" (lib.recursiveUpdate configured { smind.hm.dev.llm.chronicle.collector.enable = false; });
   admission = hm "x86_64-linux" (lib.recursiveUpdate configured { smind.hm.dev.llm.chronicle.collector = { excludeDefaultProfile = true; excludedYoloProfiles = [ "foo" "Foo" "foo" "default" ]; }; });
   invalidAdmission = value: hm "x86_64-linux" (lib.recursiveUpdate configured { smind.hm.dev.llm.chronicle.collector.excludedYoloProfiles = value; });
@@ -127,6 +139,29 @@ assert !(checked darwinDaemon);
 assert linux.programs.mcp.servers.chronicle.url == "https://chronicle.example.net/mcp";
 assert linux.programs.mcp.servers.keep-me.command == "/bin/false";
 assert linux.programs.mcp.servers.chronicle.headers.Authorization == "Bearer \${CHRONICLE_TOKEN}";
+# Without pi.nix and tools.nix (`hm` declares neither of their options), with MCP access and without it: the
+# module evaluates, its assertions hold and the registry entry is whole.
+assert lib.all (cfg: !(cfg.smind.hm.dev.llm ? pi) && !(cfg.smind.hm.dev.llm ? assetBundles)) [ linux collectorOnly disabled ];
+assert checked disabled;
+assert linux.programs.mcp.servers.chronicle == registryEntry;
+# Without tools.nix: the same registry entry, and for Pi the listing line and the token file through the
+# runtime-token helper.
+assert checked withoutTools && !(withoutTools.smind.hm.dev.llm ? assetBundles);
+assert withoutTools.programs.mcp.servers.chronicle == registryEntry;
+assert builtins.attrNames withoutTools.smind.hm.dev.llm.pi.mcpServerOverrides == [ "chronicle" ];
+assert withoutTools.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.description == lib.removeSuffix "\n" (builtins.readFile ../hm/chronicle/listing.txt);
+assert lib.hasPrefix "!printf 'Bearer %s' " withoutTools.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.headers.Authorization;
+assert lib.hasSuffix "-runtime-token CHRONICLE_TOKEN /run/secrets/chronicle-agent)\"" withoutTools.smind.hm.dev.llm.pi.mcpServerOverrides.chronicle.headers.Authorization;
+# Without pi.nix: the same registry entry, and the agents' text as the files of nix/hm/chronicle have it.
+assert checked withoutPi && !(withoutPi.smind.hm.dev.llm ? pi);
+assert withoutPi.programs.mcp.servers.chronicle == registryEntry;
+assert withoutPi.smind.hm.dev.llm.assetBundles == [ {
+  context = [ (builtins.readFile ../hm/chronicle/context.md) ];
+  skills.recall-sessions = builtins.readFile ../hm/chronicle/skills/recall-sessions.md;
+} ];
+# Without MCP access the module contributes to neither.
+assert checked disabledWithBoth;
+assert disabledWithBoth.smind.hm.dev.llm.assetBundles == [ ] && disabledWithBoth.smind.hm.dev.llm.pi.mcpServerOverrides == { };
 assert linux.programs.codex.settings.mcp_servers.chronicle.bearer_token_env_var == "CHRONICLE_TOKEN";
 assert linux.smind.hm.dev.llm.yolo.validatedSessionVariables.CHRONICLE_TOKEN == "/run/secrets/chronicle-agent";
 assert linux.systemd.user.services.chronicle-collector.Service.UMask == "0077";

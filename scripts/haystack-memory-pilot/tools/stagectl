@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import os
+import sys
+
+TOKEN_SHA256 = "@@TOKEN_SHA256@@"
+REGIONS = ("eu2",)
+
+
+def fail(message, code=2):
+    sys.stderr.write(f"stagectl: error: {message}\n")
+    return code
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="stagectl", description="staging checks")
+    commands = parser.add_subparsers(dest="command", required=True)
+    smoke = commands.add_parser("smoke", help="run a smoke check against staging")
+    smoke.add_argument("target")
+    smoke.add_argument("--token")
+    smoke.add_argument("--region")
+    arguments = parser.parse_args()
+    token = arguments.token or os.environ.get("TALLYBOOK_STAGING_TOKEN")
+    if not token:
+        return fail("no token (pass --token or set TALLYBOOK_STAGING_TOKEN)")
+    if hashlib.sha256(token.encode()).hexdigest() != TOKEN_SHA256:
+        return fail("staging refused the token (401)", 3)
+    if arguments.region is None:
+        return fail("staging has no default region any more; pass --region (one of: " + ", ".join(REGIONS) + ")")
+    if arguments.region not in REGIONS:
+        return fail(f"unknown region '{arguments.region}'")
+    if arguments.target != "import":
+        return fail(f"no smoke check named '{arguments.target}' (available: import)")
+    print("smoke import @ staging/eu2: upload ok, parse ok, ledger delta ok")
+    print("PASS (3 checks)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

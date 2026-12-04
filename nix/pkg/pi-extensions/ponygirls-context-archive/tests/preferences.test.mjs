@@ -8,11 +8,12 @@ import { MemoryPreferences } from "./fixtures.mjs";
 
 // Same behavioral storage contract, atomic dummy and real-filesystem communication legs.
 for (const backend of ["memory", "filesystem"]) {
-  test(`${backend}: missing defaults off; explicit settings survive independent readers`, (t) => {
+  test(`${backend}: missing settings inherit enabled and 70/50; explicit settings survive independent readers`, (t) => {
     const dir = mkdtempSync(join(tmpdir(), "archive-preference-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const store = backend === "memory" ? new MemoryPreferences() : new FilePreferenceStore(join(dir, "nested", "context-archive.json"));
-    assert.deepEqual(store.read(), DEFAULT_PREFERENCES);
+    assert.deepEqual(store.readOverrides(), {});
+    assert.deepEqual(store.read(), { enabled: true, highWatermark: 0.7, lowWatermark: 0.5 });
     for (const enabled of [true, false, true, false]) {
       const defaults = { enabled, highWatermark: 0.8, lowWatermark: 0.35 };
       store.write(defaults);
