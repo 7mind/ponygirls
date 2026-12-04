@@ -48,6 +48,130 @@ final case class ExternalTable(name: String, structure: String, lines: Array[Byt
   * ends in `FORMAT JSONEachRow`. */
 final case class Statement(text: String, parameters: List[(String, Parameter)], settings: List[(String, String)], payload: Payload)
 
+/** Whether a statement's text takes a parameter by a substitution, `{name:Type}`: what a parameter is in a
+  * statement. The name by itself is none: in a literal, as an alias, in a comment it is a text of the statement's
+  * own, and so is the whole spelling of a substitution there.
+  *
+  * The text is read as the server's lexer was observed to read it (26.10.4.207; probes `p03` and `p04` of X9-2's
+  * repair round, a statement for each rule). A substitution is an opening brace, the name and a colon, with
+  * whitespace and comments between them, which the server takes there: line ends, a no-break space, a zero-width
+  * space, a byte order mark, comments of every kind. It is none inside what holds a text of the statement's own:
+  *  - a string literal `'…'` and a quoted identifier `"…"` or `` `…` ``, in each of which a backslash keeps the next
+  *    character and a doubled quote goes on; the same between Unicode quotes, `‘…’` and `“…”`, which have no such
+  *    escapes;
+  *  - a comment: `--`, `//`, `# ` and `#!` to the end of the line (a line feed; a carriage return ends none), and
+  *    `/* … */`, which nests;
+  *  - a heredoc, `$tag$ … $tag$` with a tag of word characters or none, where a token begins with the dollar sign
+  *    and the same tag follows later; a dollar sign inside a word begins none.
+  *
+  * Where the reading here could differ from the server's, it errs to "takes": a character that is not ASCII counts
+  * as whitespace between the brace, the name and the colon, and a text that spells the substitution and has a
+  * literal, a quoted identifier or a comment without an end (which the server refuses as a statement) takes it. */
+private[clickhouse] object Substitutions {
+  private def word(char: Char): Boolean = (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9') || char == '_'
+  /** After the quoted text that begins at `from` with `quote`; -1 where it does not end. */
+  private def quoted(text: String, from: Int, quote: Char): Int = {
+    var at = from + 1
+    while (at < text.length) {
+      val char = text.charAt(at)
+      if (char == '\\') at += 2
+      else if (char != quote) at += 1
+      else if (at + 1 < text.length && text.charAt(at + 1) == quote) at += 2
+      else return at + 1
+    }
+    -1
+  }
+  /** After the comment that begins at `from`; `from` where none begins there; -1 where one begins and does not end. */
+  private def comment(text: String, from: Int): Int = {
+    def line: Int = { val end = text.indexOf('\n', from); if (end < 0) text.length else end + 1 }
+    if (text.startsWith("--", from) || text.startsWith("//", from) || text.startsWith("# ", from) || text.startsWith("#!", from)) line
+    else if (text.startsWith("/*", from)) {
+      var (at, depth) = (from + 2, 1)
+      while (depth > 0) {
+        if (at + 1 >= text.length) return -1
+        if (text.startsWith("*/", at)) { depth -= 1; at += 2 }
+        else if (text.startsWith("/*", at)) { depth += 1; at += 2 }
+        else at += 1
+      }
+      at
+    }
+    else from
+  }
+  /** After the whitespace and the comments from `from` on; -1 where a comment does not end. */
+  private def gap(text: String, from: Int): Int = {
+    var at = from
+    while (at < text.length) {
+      val char = text.charAt(at)
+      if (char.isWhitespace || char > 127) at += 1
+      else {
+        val after = comment(text, at)
+        if (after < 0) return -1
+        if (after == at) return at
+        at = after
+      }
+    }
+    at
+  }
+  /** Whether a substitution of one of `names` is spelled from the brace at `at` on: the brace, the name, a colon,
+    * with whitespace and comments between them. A comment without an end there counts as spelled. */
+  private def spelled(text: String, at: Int, names: Set[String]): Boolean = {
+    val name = gap(text, at + 1)
+    name < 0 || {
+      var end = name
+      while (end < text.length && (word(text.charAt(end)) || text.charAt(end) == '$')) end += 1
+      names(text.substring(name, end)) && {
+        val colon = gap(text, end)
+        colon < 0 || (colon < text.length && text.charAt(colon) == ':')
+      }
+    }
+  }
+  /** Whether `text` takes one of `names` by a substitution. Three questions, each asked only of a text that the one
+    * before did not clear: whether a name stands in the text at all; whether a substitution of one is spelled
+    * anywhere in it, also inside a literal or a comment; and whether such a spelling stands outside everything
+    * that holds a text of the statement's own. So a text that only holds a name, as a literal or an alias does, is
+    * never read for its literals and comments, and takes nothing whatever else it holds. */
+  def takes(text: String, names: Set[String]): Boolean =
+    names.exists(text.contains) && text.indices.exists(at => text.charAt(at) == '{' && spelled(text, at, names)) && outside(text, names)
+  /** Whether a substitution of one of `names` is spelled outside every literal, quoted identifier, comment and
+    * heredoc of `text`; true as well where one of those does not end, and the text cannot be read to its end. */
+  private def outside(text: String, names: Set[String]): Boolean = {
+    var at = 0
+    while (at < text.length) {
+      val char = text.charAt(at)
+      if (char == '\'' || char == '"' || char == '`') {
+        at = quoted(text, at, char)
+        if (at < 0) return true
+      }
+      else if (char == '\u2018' || char == '\u201c') {
+        val end = text.indexOf(if (char == '\u2018') '\u2019' else '\u201d', at + 1)
+        if (end < 0) return true
+        at = end + 1
+      }
+      else if (char == '{') {
+        if (spelled(text, at, names)) return true
+        at += 1
+      }
+      else if (char == '$') {
+        // A token that begins with a dollar sign: a heredoc where a tag of word characters ends in a second one
+        // and the same tag follows; else a word.
+        var tag = at + 1
+        while (tag < text.length && word(text.charAt(tag))) tag += 1
+        val opening = if (tag < text.length && text.charAt(tag) == '$') text.substring(at, tag + 1) else ""
+        val closing = if (opening.isEmpty) -1 else text.indexOf(opening, tag + 1)
+        if (closing >= 0) at = closing + opening.length
+        else { at += 1; while (at < text.length && (word(text.charAt(at)) || text.charAt(at) == '$')) at += 1 }
+      }
+      else if (word(char)) { at += 1; while (at < text.length && (word(text.charAt(at)) || text.charAt(at) == '$')) at += 1 }
+      else {
+        val after = comment(text, at)
+        if (after < 0) return true
+        at = if (after == at) at + 1 else after
+      }
+    }
+    false
+  }
+}
+
 /** Every statement's bounds: `serverSeconds` is its `max_execution_time` on the server, `deadline` how long the client
   * waits for the whole answer. A statement the client gave up is not stopped by that (design 2.8); the server's bound
   * ends it. */
@@ -159,7 +283,8 @@ object RequestLimits {
   * ([[Done]], [[Refused]]): ClickHouse names it in `X-ClickHouse-Query-Id` on every such answer (observed on
   * 26.10.4.207 for every statement of the engine, the design's experiment 20), and an intermediary that answers by
   * itself, or with the answer to another statement, does not. One that copies the id into an answer of its own is
-  * believed. */
+  * believed. The same holds for the two exception codes by which a read's unit ends ([[Answer.Verdicts]]): a
+  * [[Failed]] carries one of them only for an answer that names the statement's query id. */
 enum Answer[+A] {
   /** HTTP 200 that names the statement's query id, with a body that could be read: the statement ran to its end; the
     * rows of a `SELECT`. For an `INSERT` under a deduplication token it does not say whether the block was written or
@@ -168,36 +293,104 @@ enum Answer[+A] {
   /** A `CHECK` constraint refused the block (exception code 469), in an answer that names the statement's query id:
     * nothing of this statement was written. */
   case Refused(constraint: String) extends Answer[Nothing]
-  /** The server answered another error. Whether the statement had an effect is not known from the answer. */
+  /** The server answered another error. Whether the statement had an effect is not known from the answer.
+    * `exception`: the server's exception code, for whoever reads the failure; one of [[Answer.Verdicts]] only in an
+    * answer that names the statement's query id. */
   case Failed(status: Int, exception: Option[Int]) extends Answer[Nothing]
   /** No complete answer: not sent, timed out, or the connection broke. Whether the statement ran is not known. */
   case Lost(reason: WireLost.Reason) extends Answer[Nothing]
+  /** The server refused the statement by one of the engine's own two checks of its snapshot: the snapshot's deadline
+    * has passed, or a collection pass has recorded a floor above the snapshot's head. Nothing of the statement was
+    * answered, and its unit is too old to go on.
+    *
+    * It is told of one answer only: the one that names the statement's query id, carries the exception code of
+    * `throwIf`, and whose text begins with the message of a check that this statement carries, as the client made
+    * that message for this sending ([[Statements.refusals]]: the check's word and a mark that the client draws for
+    * the sending). The message is matched whole, where the server writes the message of a `throwIf`, at the head
+    * of the error's text, up to the server's own frame after it ([[Answer.begins]], with the two continuations
+    * that no head of a text tells from it). Every other error under that code is a `throwIf` of the statement's
+    * own, an adapter's, and is [[Failed]]: an error of that statement on a snapshot that nothing need be wrong
+    * with, whatever its message says.
+    *
+    * The mark is kept from a statement of an adapter's by its being a parameter that the adapter's text cannot
+    * take ([[SnapshotQuery]], [[Substitutions]]), and by nothing else. It is not kept from a statement that is
+    * written to fetch it: the server's list of running statements shows a statement's text with the values of its
+    * parameters put in, and a statement that reads its own text there (`system.processes`), sent by a user that
+    * may read that table, throws the engine's message as its own and is told the snapshot's refusal (observed,
+    * probe `p03`). A grant closes that, not the engine: the managed provider's key users are refused the table.
+    * (The code alone was taken for the refusal, and
+    * then the words of the engine's checks wherever the text held them: `SELECT throwIf(count() = 0, 'missing
+    * document') …` at a live head ended its unit `unit-too-long`, and after that
+    * `throwIf(count() = 0, 'snapshot-collected: missing document')` still did, with the floor not asked. The
+    * reviews of the combined tree.) */
+  case Expired extends Answer[Nothing]
   /** HTTP 200 that is not the server's answer to this statement (it does not name the statement's query id: an
     * intermediary's page, an empty 200 of a proxy, the answer to another statement), or whose body is not what the
     * statement returns: cut short, without a column the statement selects, with a value of another type, with rows
     * where none belong. Whether the statement ran is not known from it. */
   case Unreadable extends Answer[Nothing]
+  /** HTTP 200 that names the statement's query id, with a body longer than the bound the statement was sent with for
+    * its answer ([[ClickHouseClient.bounded]]): the statement ran to its end, and what it returns is more than its
+    * reader allows it. The body was not read. Only a statement with a bound of its own is answered so; what it
+    * means is its reader's to say (a table that is not the engine's, [[TableCheck]]; a floor row of another layout,
+    * [[Floor]]). */
+  case Beyond extends Answer[Nothing]
 }
 object Answer {
   private[clickhouse] val ViolatedConstraint = "469"
   private val Constraint = "Constraint `([^`]+)` for table".r.unanchored
+  /** How the server begins the text of an error of `throwIf`: the code, then the function's message (26.10.4.207:
+    * `Code: 395. DB::Exception: <message>: while executing 'FUNCTION throwIf(…)'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)`;
+    * the message is the constant the statement gave, byte for byte). */
+  private val Thrown = s"Code: ${Statements.Expired}. DB::Exception: "
+  /** How the server goes on after the message of a `throwIf`: with the place where it was thrown (26.10.4.207,
+    * probe `p03` of X9-2's repair round). The end of the message as the server frames it. */
+  private val Framed = ": while executing 'FUNCTION throwIf("
+  /** Whether the server's text of an error begins with `message` as the message of a `throwIf`: at the head of the
+    * text, then `message` whole, then the server's own frame ([[Framed]]). A text that holds the message elsewhere
+    * is another's, and so is a longer message that begins with it and goes on with a space, a colon or any other
+    * text: the frame does not follow the message there.
+    *
+    * What this cannot tell, exactly, and takes for `message`: a message that is `message` and a full stop, since
+    * the server removes a message's last full stop before its frame (`M.` reads `M: while executing …`); and a
+    * message that is `message` and then the words of the frame itself. No reading of the head of a text tells
+    * these, and the rest of the server's text is the server's abbreviation of the statement, which cannot be held
+    * to the message either (it cuts a long constant short with `...`). Each of them needs the message, mark and
+    * all, before the statement is sent. */
+  private def begins(text: String, message: String): Boolean = text.startsWith(Thrown + message + Framed)
+  /** The exception codes that can be the server's verdict on a read's unit: the code of the engine's refusal of a
+    * snapshot ([[Statements.Expired]]; the refusal itself is [[Expired]], told by its text as well), and a
+    * statement's end at its time bound ([[Statements.TimedOut]]), which a read with a bound of its own is told as
+    * its unit's end. Each can end a unit `unit-too-long`, so each is told only by the server's answer to the
+    * statement: an answer under another
+    * statement's query id, or under none, is a failure without a code, whatever code it carries. (The code was
+    * told of any answer: the answer of an expired read that an intermediary returned to a read of a key, a page of
+    * the chain or the floor's statement at a live head ended that unit as too old. The second review of slice X8,
+    * its third round.) Any other code is told as the answer carries it: it classifies nothing, and says to whoever
+    * reads the failure what the server, or something before it, answered. */
+  private[clickhouse] val Verdicts: Set[Int] = Set(Statements.Expired, Statements.TimedOut)
 
   /** Reads a wire answer to the statement sent under the query id `asked`; `rows` reads the body of a 200. A refusal is
     * told by the exception code and the constraint's name in the text; a 200 that carries an exception code is a
     * failure (the server reports an error after its headers that way); a 200 whose body `rows` cannot read is
     * [[Unreadable]]. An answer that does not name `asked` is not the server's answer to this statement: a 200 so is
-    * [[Unreadable]], a refusal so a failure. Total: it throws nothing of its own. */
-  private[clickhouse] def of[A](answer: WireAnswer, asked: String)(rows: String => Vector[A]): Answer[A] = {
+    * [[Unreadable]], a refusal so a failure, and a code that would end a unit ([[Verdicts]]) is not told of it.
+    * `refusals`: the messages of the engine's checks as this sending of the statement carried them; none for a
+    * statement that carries no check, of which [[Expired]] is then never told.
+    * Total: it throws nothing of its own. */
+  private[clickhouse] def of[A](answer: WireAnswer, asked: String, refusals: List[String] = Nil)(rows: String => Vector[A]): Answer[A] = {
     def text: String = new String(answer.body, StandardCharsets.UTF_8)
     val own = answer.queryId.contains(asked)
     (answer.status, answer.exceptionCode) match {
       case (200, None) if !own => Unreadable
+      case (200, None) if answer.beyond => Beyond
       case (200, None) => try Done(rows(text)) catch { case _: UnreadableAnswer => Unreadable }
       case (_, Some(ViolatedConstraint)) => text match {
         case Constraint(name) if own => Refused(name)
         case _ => Failed(answer.status, Some(ViolatedConstraint.toInt))
       }
-      case (status, code) => Failed(status, code.flatMap(_.toIntOption))
+      case (_, Some(code)) if own && code == Statements.Expired.toString && refusals.exists(begins(text, _)) => Expired
+      case (status, code) => Failed(status, code.flatMap(_.toIntOption).filter(code => own || !Verdicts(code)))
     }
   }
 }
@@ -272,6 +465,15 @@ object Record {
   * Every statement travels under a query id of its own (`ids`: a fresh one at each call, never one of a statement that
   * may still run), and only an answer that names it counts as the server's answer to the statement ([[Answer]]).
   *
+  * A statement that carries a check of the engine's own of its snapshot ([[Statements.Refusals]]) is given the
+  * message of that check at each sending: the check's word and a mark drawn for the sending (`marks`: one that
+  * nothing can know before it is drawn; 122 random bits unless a suite gives its own). The message travels as a
+  * parameter of the request and is in no text that anyone wrote, and only an error that begins with it is the
+  * engine's refusal ([[Answer.Expired]], which says what that match is and is not). The mark is not the query id:
+  * a statement can ask the server for that (`currentQueryID()` is a constant to `throwIf`; observed, probe `p02`
+  * of X9-2). Whether a statement carries a check is read from its text as the server reads it: by a
+  * substitution of the check's parameter ([[Substitutions]]), not by the name standing somewhere in it.
+  *
   * A statement whose request the server would not take (`requests`: [[RequestLimits]], the server's own unless a suite
   * gives others) is not sent: [[command]] and [[rows]] throw an `IllegalArgumentException` that names the limit, as
   * they do for a statement that is malformed. Every statement passes this one place, the engine's own and an
@@ -279,7 +481,8 @@ object Record {
   * of a commit, of a staged `INSERT` and of a registration has a line that no caller changes, and its rows are the
   * body, which none of these limits is on.
   */
-final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits, ids: () => String, private[clickhouse] val requests: RequestLimits = RequestLimits.server) {
+final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits, ids: () => String, private[clickhouse] val requests: RequestLimits = RequestLimits.server,
+  private[clickhouse] val answers: Long = EngineConfig.ProductionAnswerBytes, marks: () => String = ClickHouseClient.Marks) {
   require(database.matches(Endpoint.Identifier), "invalid database name")
   limits.validate()
   private val common = ClickHouseClient.every(database, limits)
@@ -301,22 +504,45 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
   /** `within` replaces the client's deadline for this statement. */
   def rows[A](statement: Statement, within: FiniteDuration)(decode: Record => A): Answer[A] = send(statement, within)(Record.lines(_).map(decode))
 
+  /** A read of the engine's own of which the engine knows how long the answer can be: the definitions of its tables,
+    * the recorded floor. `most` bytes of the answer's body are read for it, whatever the wire's bound for an answer
+    * is: that bound is for rows of data ([[EngineConfig.maxAnswerBytes]]), and a store whose data is read in small
+    * answers is still one whose tables the engine has to read. A longer body is not read, and a 200 with one that
+    * names the statement's query id is [[Answer.Beyond]]: the statement's answer, which is not what the engine
+    * expects of the store, and no failure of the server or of the way to it. */
+  /** The same helper serves the reads of the protocol itself, whose answers the engine bounds by their form
+    * ([[Statements.OneRowAnswer]], [[Statements.SlotAnswer]], [[Statements.pageAnswer]]), and the first statement of
+    * a read that the floor's statement follows, which is held to `answers`, the engine's bound for an answer's rows
+    * ([[EngineConfig.maxAnswerBytes]]), so that a longer one is told as [[Answer.Beyond]] and not as a lost answer
+    * ([[Reads]]). */
+  def bounded[A](statement: Statement, most: Long, within: FiniteDuration = limits.deadline)(decode: Record => A): Answer[A] = {
+    require(most > 0, "invalid answer bound")
+    send(statement, within, Some(most))(Record.lines(_).map(decode))
+  }
+
   /** @throws IllegalArgumentException when the server would refuse the statement's request ([[RequestLimits]]): it is
     *   not sent */
-  private def send[A](statement: Statement, within: FiniteDuration)(read: String => Vector[A]): Answer[A] = {
+  private def send[A](statement: Statement, within: FiniteDuration, most: Option[Long] = None)(read: String => Vector[A]): Answer[A] = {
     val id = ids()
+    // The engine's checks that the statement carries, each with its message for this sending: a parameter of the
+    // request, and what alone the answer may be refused by.
+    val refusals = Statements.refusals(statement, marks)
+    val sent = ClickHouseClient.marked(statement, refusals)
     // What the server would refuse is not sent: the caller asked too much, and is told so by the limit's name.
-    requests.admit(statement)
-    val request = ClickHouseClient.request(common, statement, id, within)
-    requests.admit(request, statement.payload match {
+    requests.admit(sent)
+    val request = ClickHouseClient.request(common, sent, id, within).copy(most = most)
+    requests.admit(request, sent.payload match {
       case Payload.Alone => request.body.length
-      case _ => statement.text.getBytes(StandardCharsets.UTF_8).length
+      case _ => sent.text.getBytes(StandardCharsets.UTF_8).length
     })
     val answer = try wire.send(request) catch { case lost: WireLost => return Answer.Lost(lost.reason) }
-    Answer.of(answer, id)(read)
+    Answer.of(answer, id, refusals.map(_._2))(read)
   }
 }
 object ClickHouseClient {
+  /** The marks of a client's sendings ([[Answer.Expired]]): each drawn at random, so that no text written before
+    * the sending holds it. */
+  private[clickhouse] val Marks: () => String = () => java.util.UUID.randomUUID().toString
   /** What travels with every statement of a client: its database, its bounds, and the settings that no profile of the
     * server may decide. */
   private def every(database: String, limits: StatementLimits): List[(String, String)] =
@@ -343,9 +569,16 @@ object ClickHouseClient {
     }
   }
 
+  /** The statement as one sending carries it: the message of each check of the engine's own that it names
+    * (`refusals`, [[Statements.refusals]]) is one parameter more, after its own. */
+  private def marked(statement: Statement, refusals: List[(String, String)]): Statement =
+    if (refusals.isEmpty) statement else statement.copy(parameters = statement.parameters ++ refusals.map((name, message) => name -> Parameter.Text(message)))
+
   /** The fields of the line of a statement's request, whichever client sends it: the number the server's limit is on
-    * ([[RequestLimits.fields]]), counted on the request itself. */
-  private[clickhouse] def fields(statement: Statement): Int = request(every("database", StatementLimits(1, 1.second)), statement, "", 1.second).query.size
+    * ([[RequestLimits.fields]]), counted on the request itself as a sending carries it, the messages of the engine's
+    * checks among its parameters. */
+  private[clickhouse] def fields(statement: Statement): Int =
+    request(every("database", StatementLimits(1, 1.second)), marked(statement, Statements.refusals(statement, () => "")), "", 1.second).query.size
 
   /** The settings that say what happens at a limit. With `break` (or `any`) the server stops there and answers 200 with
     * what it has: a result cut short or empty, which would read as a smaller state. Sent as `throw` with every statement. */

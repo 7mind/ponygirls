@@ -2,10 +2,12 @@ package ponygirls.runtime
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
+import java.sql.{Connection, SQLException}
 import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 import munit.FunSuite
 import scala.concurrent.duration.*
-import scala.util.Using
+import scala.util.{Try, Using}
 
 // Behavioral/Active/Good-Communication. Same physical engine, no effects bridge.
 final class BlockingPostgresSuite extends FunSuite {
@@ -68,4 +70,62 @@ final class BlockingPostgresSuite extends FunSuite {
       assertEquals(intercept[RuntimeFailure](db.transaction(_ => ())).code,"runtime-closed")
     } finally { finish.countDown(); db.close(); executor.shutdownNow(); executor.awaitTermination(3,TimeUnit.SECONDS) }
   } }
+
+  // A unit of work that PostgreSQL has marked failed (owner decision Q397): a statement of it failed, and nothing set it
+  // back to a savepoint. Through each of the three entries, on a runtime of one connection, so that the next unit gets
+  // the connection the one before used. No wait is a subject here: the bounds are those of PoolSuite's M1 cases (an
+  // acquisition budget of 8 s; statement, lock, idle-in-transaction and socket waits, and each entry's own time, 30 s).
+  private final case class Entry(name: String, unit: (BlockingJdbcTransactions, Connection => Int) => Int)
+  private val entries = List(
+    Entry("transaction", (db, work) => db.transaction(work)),
+    Entry("extendedTransaction", (db, work) => db.extendedTransaction(30.seconds)(work)),
+    Entry("transactionWithin", (db, work) => db.transactionWithin(Deadline.now + 30.seconds)(work)))
+  private val duplicateKey = "23505"
+  private def pid(c: Connection): Int = integer(c, "SELECT pg_backend_pid()")
+  /** `runtime_unit` holding row 1 (inserting 1 again is the statement that fails), a session outside every pool that sees
+    * what was committed, and the runtime of one connection. */
+  private def units(body: (Connection, BlockingJdbcDatabase) => Unit): Unit = configured { config =>
+    val limits = config.limits.copy(maxConnections = 1, connectTimeout = 8.seconds, statementTimeout = 30.seconds, lockTimeout = 30.seconds,
+      idleTransactionTimeout = 30.seconds, socketTimeout = 30.seconds)
+    Using.resources(plain(config), new BlockingJdbcDatabase(config.copy(limits = limits))) { (witness, db) =>
+      execute(witness, "DROP TABLE IF EXISTS runtime_unit; CREATE TABLE runtime_unit(id int PRIMARY KEY); INSERT INTO runtime_unit VALUES (1)")
+      body(witness, db)
+    }
+  }
+  private def rows(witness: Connection, ids: String): Int = integer(witness, s"SELECT count(*)::int FROM runtime_unit WHERE id IN ($ids)")
+  entries.foreach { entry =>
+    test(s"a unit whose statement failed raises 25P02 although its work caught the error and returned a value: its write is not kept, and the next unit runs and commits on its connection [${entry.name}]") { units { (witness, db) =>
+      val backend = new AtomicInteger
+      val outcome = Try(entry.unit(db, { c =>
+        backend.set(pid(c))
+        execute(c, "INSERT INTO runtime_unit VALUES (2)")
+        try { execute(c, "INSERT INTO runtime_unit VALUES (1)"); 0 } catch { case e: SQLException if e.getSQLState == duplicateKey => 7 }
+      }))
+      val written = rows(witness, "2")
+      val next = entry.unit(db, c => { execute(c, "INSERT INTO runtime_unit VALUES (3)"); pid(c) })
+      assertEquals((outcome.toEither, written, next == backend.get, rows(witness, "3")), (Left(JdbcFailure("database-unavailable", Some("25P02"))), 0, true, 1))
+      assertEquals(outcome.failed.get.getSuppressed.toList, Nil)
+    } }
+    test(s"a unit that went back to its savepoint after a failed statement commits: its writes before the savepoint and after the rollback are kept [${entry.name}]") { units { (witness, db) =>
+      val refused = new AtomicInteger
+      val seen = entry.unit(db, { c =>
+        execute(c, "INSERT INTO runtime_unit VALUES (2)")
+        val savepoint = c.setSavepoint()
+        try execute(c, "INSERT INTO runtime_unit VALUES (1)") catch { case e: SQLException if e.getSQLState == duplicateKey => refused.incrementAndGet(); c.rollback(savepoint) }
+        execute(c, "INSERT INTO runtime_unit VALUES (3)")
+        integer(c, "SELECT count(*)::int FROM runtime_unit")
+      })
+      assertEquals((refused.get, seen, rows(witness, "2, 3")), (1, 3, 2))
+    } }
+    test(s"a unit whose work throws ends as before: with the work's own exception, or with the failed statement's SQLSTATE; its writes are not kept [${entry.name}]") { units { (witness, db) =>
+      val rejected = new IllegalStateException("rejected")
+      val own = Try(entry.unit(db, { c =>
+        execute(c, "INSERT INTO runtime_unit VALUES (2)")
+        try { execute(c, "INSERT INTO runtime_unit VALUES (1)"); 0 } catch { case e: SQLException if e.getSQLState == duplicateKey => throw rejected }
+      }))
+      val statement = Try(entry.unit(db, c => { execute(c, "INSERT INTO runtime_unit VALUES (3)"); execute(c, "INSERT INTO runtime_unit VALUES (1)"); 0 }))
+      assertEquals((own.toEither, statement.toEither, rows(witness, "2, 3")), (Left(rejected), Left(JdbcFailure("database-unavailable", Some(duplicateKey))), 0))
+      assertEquals(rejected.getSuppressed.toList, Nil)
+    } }
+  }
 }

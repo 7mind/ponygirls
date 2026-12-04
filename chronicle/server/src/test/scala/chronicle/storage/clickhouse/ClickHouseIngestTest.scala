@@ -446,8 +446,11 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     val of = identity()
     val first = revision(of, 0, List("u1" -> "first question"))
     val large = { val base = revision(identity(), 0, (0 until 10000).map(index => s"m$index" -> (s"message $index " + "lorem ipsum " * 27)).toList); base }
-    val unit = List("opening read", "several reads", "block", "read-back")
-    val content = List("staged ch_messages", "staged ch_raw", "staged ch_records", "staged ch_fragments")
+    // The unit that writes records the revision's stages: the first time it does, it reads the stage floor of its head,
+    // the engine's own row. And the stages are opened outside a unit, in one staging call: the engine reads the
+    // server's clock once, for the ids of all of them, where the call opens its first.
+    val unit = List("opening read", "several reads", "key of engine.floor", "block", "read-back")
+    val content = List(ClickHouseFixture.Clock, "staged ch_messages", "staged ch_raw", "staged ch_records", "staged ch_fragments")
     val costs = List(
       "ingest, a source's first revision" -> (() => { storage.ingest("a", first); () }, List("opening read", "several reads") ++ content ++ List("staged ch_fragments") ++ unit),
       "ingest, a revision that extends its head" -> (() => { storage.ingest("a", revision(of, 1, List("u1" -> "first question", "a1" -> "an answer"))); () }, List("opening read", "several reads", "several reads") ++ content ++ unit),
@@ -455,7 +458,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
         List("opening read", "several reads", "several reads") ++ content ++ List("staged ch_fragments") ++ unit),
       "ingest, a repeat" -> (() => { storage.ingest("a", first); () }, List("opening read", "several reads", "several reads")),
       "ingest, 10,000 messages and 4 MiB of raw in a request of 8 MiB" -> (() => { storage.ingest("b", large); () },
-        List("opening read", "several reads", "staged ch_messages", "staged ch_messages", "staged ch_raw", "staged ch_records", "staged ch_fragments", "staged ch_fragments") ++ unit))
+        List("opening read", "several reads", ClickHouseFixture.Clock, "staged ch_messages", "staged ch_messages", "staged ch_raw", "staged ch_records", "staged ch_fragments", "staged ch_fragments") ++ unit))
     costs.foreach { case (what, (work, expected)) =>
       val at = load
       val (statements, milliseconds) = timed(sent(wire)(work()))
@@ -636,7 +639,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     var second = Option.empty[IngestReceipt]
     // The same content as the next revision stages nothing: the statements are the two units'.
     assertEquals(sent(wire) { second = Some(storage.ingest("a", again(request, 1))) },
-      List("opening read", "several reads", "several reads", "opening read", "several reads", "statement: unfinished jobs", "block", "read-back"))
+      List("opening read", "several reads", "several reads", "opening read", "several reads", "statement: unfinished jobs", ClickHouseFixture.Floor, "block", "read-back"))
     assertEquals((jobOf(storage, first.jobId).state, jobOf(storage, first.jobId).error, jobOf(storage, leased.id), jobOf(storage, second.get.jobId).state),
       (JobState.Failed, Some(Jobs.supersededRevision), leased, JobState.Queued))
     assertEquals(block(fixture, before + 1).view.mapValues(_.size).toMap, Map("ch.rev" -> 1, "ch.src" -> 1, "ch.srcby" -> 1, "ch.receipt" -> 1, "ch.job" -> 2, "ch.jobby" -> 2, "ch.jobsrc" -> 2,

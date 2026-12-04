@@ -228,6 +228,24 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
       }
     }.unsafeRunSync()
   }
+  test("a start of the service ends its answers before it releases the root: a file's answer that was made and never read holds its file until then and no longer, so the root closes and can be claimed again at once") {
+    BackendFixture.configuration.use { (config,token,_) =>
+      val identity = new Auth(config.users).authenticate(token).get
+      val content = Exact.utf8("held by an answer")
+      Main.resources(config).use { services => for
+        a <- services.artifacts.init(identity,InitUpload("held",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry("a.txt",false,content.length,SecretCodec.sha256(content))),None,Vector.empty,None,None))
+        _ <- services.artifacts.putChunk(identity,a.artifact.id,"a.txt",0,content,SecretCodec.sha256(content))
+        _ <- services.artifacts.finish(identity,a.artifact.id)
+        // The answer of a file route, taken and dropped: its body is never read. The request's time is 30 s.
+        dropped <- services.http.app.run(org.http4s.Request[IO](org.http4s.Method.GET,org.http4s.Uri.unsafeFromString(s"/api/current/artifacts/${a.artifact.id}/files/a.txt/content"))
+          .putHeaders(org.http4s.Header.Raw(org.typelevel.ci.CIString("Host"),"127.0.0.1")))
+        _ <- IO(assertEquals((dropped.status.code,config.requestTimeout.toSeconds),(200,30L)))
+      yield () } *> IO.blocking {
+        val root = ConfinedDirectory.open(config.dataDir,PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY")))
+        root.close()
+      }
+    }.unsafeRunSync()
+  }
   test("cold migration5 preserves frozen ledger/old metadata and upgrades old pinned search snapshots") {
     BackendFixture.configuration.use { (config,token,_) =>
       val identity = new Auth(config.users).authenticate(token).get

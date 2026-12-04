@@ -1,6 +1,7 @@
 package blabber.application
 
 import blabber.domain.*
+import blabber.support.StoreUse
 import blabber.support.Fixtures.*
 import cats.effect.IO
 import cats.syntax.all.*
@@ -27,8 +28,10 @@ trait OutlookContract { self: ContractBase =>
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.attach(Bob, "pi:b1", "worker")
     _ <- world.join(BobPerson)
+    before <- world.store.used
     older <- world.pull(Bob, "pi:b1", after = 0, waitMs = 10000, activity = Activity.IdleBudgetSpent).start
-    _ <- eventually("the older pull waits")((world.signals.subscribers(MainRoom), world.time.sleepers).mapN((subscribers, timers) => subscribers == 1 && timers.size == 1))
+    _ <- eventually("the older pull waits")((world.store.used, world.signals.subscribers(MainRoom), world.time.sleepers).mapN((used, subscribers, timers) =>
+      used == StoreUse(0, before.ended + 1) && subscribers == 1 && timers.size == 1))
     _ <- world.time.advance(1.second)
     _ <- world.pull(Bob, "pi:b1", after = 0, activity = Activity.IdleHeld)
     _ <- world.time.advance(9.seconds)

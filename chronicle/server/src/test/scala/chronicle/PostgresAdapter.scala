@@ -49,12 +49,47 @@ object PostgresAdapter extends StoreAdapter {
     try {
       db.initialize(); empty(db,config)
       val store=new PostgresStore(config,catalog,db)
-      try run(store) finally { store.close(); forget(db,config,store.declaredBeyond); db.transaction(unchosen) }
+      // A case of the accounts is taken back to what the database held before it ([[restore]]): not by [[forget]],
+      // which deletes a user the case declared whether or not the database had it before. Every other case as before.
+      try run(store) finally { store.close(); store.accountsHeld.fold(forget(db,config,store.declaredBeyond))(held => restore(db,config,held)); db.transaction(unchosen) }
     } finally db.close()
+  }
+  /** The tables in which a unit of the account units writes a row that [[empty]] leaves, each with the key of its
+    * rows: the projection of the directory with the owners' targets (before the users they refer to), and the shared
+    * account library's fingerprints, imperative accounts, invitations and indexing preferences. The library's
+    * sessions and tokens are emptied; the security epoch only grows. */
+  private val accountTables=List("ch_owner_targets" -> "owner","ch_users" -> "id","ponygirls_account_users" -> "id","ponygirls_imperative_enrollments" -> "id",
+    "ponygirls_imperative_users" -> "id","ponygirls_indexing_preferences" -> "service||' '||owner_key")
+  /** The rows the database held in [[accountTables]] at one moment, by their keys: a JSON array for each table. */
+  final class AccountsHeld private[PostgresAdapter] (private[PostgresAdapter] val keys: List[String])
+  /** What the database holds in [[accountTables]] now: read once for a case, before it does anything to the
+    * accounts (PostgresStore: at its first declaration to start, or its first use of the account units or of an
+    * `Auth`). */
+  private[chronicle] def accountsHeld(db: Database): AccountsHeld =
+    new AccountsHeld(db.transaction(c => accountTables.map((table,key) => Sql.one(c,s"SELECT coalesce(jsonb_agg($key),'[]'::jsonb)::text FROM $table")(_.getString(1)).get)))
+  /** Takes back what a case that asked for the account units or for an `Auth` (ContractStore.accounts, auth) may have
+    * left, so that the next case and the next suite in the database, whatever its fixture, find what a case without
+    * accounts leaves. Everything the case made through the account units is deleted, whichever `Auth` it made it
+    * through (the store's own, or one the case built over the units) and also what it made by the units' own
+    * members, and what its own starts made before it asked: every row of [[accountTables]] that was not there
+    * before the case did anything to the accounts (`held`), so an imperative account with its projection row and its
+    * target, an invitation, a projection row a unit activated, a fingerprint (of a user the case declared, too: a
+    * retained name), an indexing preference. A row that was there stays, also the row, the target and the
+    * fingerprint of a user that the case declared again: an earlier fixture's own, which [[forget]] would delete (it
+    * is not run for such a case). The store is emptied first (the sessions, the tokens and the receipts the
+    * case made, and every row that refers to a user), and its own declaration is started again afterwards (its users
+    * as its configuration has them, whatever the case wrote of them or a start of it declared), when no row of the
+    * case is left to collide with it; then emptied again, so that no configured token is left either. A case that
+    * asked for neither is sent none of these statements. */
+  private def restore(db: Database,config: Config,held: AccountsHeld): Unit = {
+    empty(db,config)
+    db.transaction(c => accountTables.zip(held.keys).foreach { case ((table,key),keys) => Sql.exec(c,s"DELETE FROM $table WHERE $key NOT IN(SELECT jsonb_array_elements_text(?::jsonb))",keys) })
+    db.initialize(); empty(db,config)
   }
   /** Takes back the users a case's starts declared beyond `config` (ContractStore.declaration): the store emptied again,
     * then each such user deleted with its target, so that the next case and the next suite find the users of their own
-    * configuration alone. */
+    * configuration alone. For a case that asked for neither the account units nor an `Auth`; one that did is taken
+    * back by [[restore]]. */
   private def forget(db: Database,config: Config,users: Set[String]): Unit = if(users.nonEmpty) {
     empty(db,config)
     db.transaction(c => users.foreach { user => Sql.exec(c,"DELETE FROM ch_owner_targets WHERE owner=?",user); Sql.exec(c,"DELETE FROM ch_users WHERE id=?",user) })
@@ -131,6 +166,8 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   private val beyond=scala.collection.mutable.Set.empty[String]
   def declaredBeyond: Set[String] = synchronized(beyond.toSet)
   def declaration(declared: Config): ArchiveDeclaration = synchronized {
+    // Before the case's first start of a declaration of its own: what the accounts' tables hold now is not the case's.
+    baseline()
     beyond++=declared.users.map(_.id).filterNot(config.users.map(_.id).toSet)
     ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   }
@@ -148,6 +185,29 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   def revokeSharing(owner: String,reader: String): Unit = db.transaction { c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group(owner,reader),reader); () }
   def disable(user: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",user); () }
+  /** What the database held of the accounts before the case did anything to them (PostgresAdapter.accountsHeld):
+    * read once, when the case first asks for a declaration to start ([[declaration]]), for the account units or for
+    * an `Auth`, whichever comes first. So a row that the case's own starts made before it asked for the accounts (a
+    * fingerprint of a user it declared and then no longer declared, which is a retained name) is the case's and not
+    * the database's. A case that asks for none of the three is sent nothing. */
+  private var held=Option.empty[PostgresAdapter.AccountsHeld]
+  private def baseline(): Unit = synchronized { if(held.isEmpty) held=Some(PostgresAdapter.accountsHeld(db)) }
+  /** Whether the case asked for the account units or for an `Auth`. Such a case leaves sessions and tokens and
+    * users' rows as it wrote them, may have started other declarations and may have made accounts, invitations and
+    * projection rows, through the store's `Auth`, through one it built over the units or through a unit itself: all
+    * of which the fixture then takes back (PostgresAdapter.restore), to what the database held before the case. A
+    * case that only started declarations is not taken back so: it is as it was before the accounts had a port. */
+  private var asked=false
+  def accountsHeld: Option[PostgresAdapter.AccountsHeld] = synchronized(held.filter(_ => asked))
+  private val units=new PostgresAccountUnits(db)
+  def accounts: AccountUnits = { synchronized { baseline(); asked=true }; units }
+  def auth(declared: Config): Auth = { synchronized { baseline(); asked=true }; new Auth(db,declared) }
+  def mint(auth: Auth,session: Identity,name: String,scopes: List[Scope]): TokenResult =
+    auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(name,scopes))) match {
+      case Result.Token(minted) => minted
+      case other => throw DomainError("test",s"a mint was to answer its token: ${other.getClass.getSimpleName}")
+    }
+  def revoke(auth: Auth,session: Identity,token: UUID): Unit = { auth.mutate(session,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(token))); () }
   def now: Instant = db.transaction(c => Sql.one(c,"SELECT clock_timestamp()")(_.getTimestamp(1).toInstant).get)
   /** The database's clock runs on by itself: every stored end of a lease or a hold moves back instead, and with them
     * the lease ends of the Open upload attempts and the times at which the ended ones ended. */

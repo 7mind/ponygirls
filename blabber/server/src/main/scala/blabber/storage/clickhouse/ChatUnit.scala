@@ -62,6 +62,21 @@ private[clickhouse] final class ChatUnit(val view: ReadView, writer: Option[Writ
   private def writing: WriteView = writer.getOrElse(invariant("a write in a unit of work that only reads"))
   def put(row: Row): Unit = { writing.put(row); known((row.kind, row.key)) = Some(row) }
   def delete(kind: String, key: String): Unit = { writing.delete(kind, key); known((kind, key)) = None }
+  /** A scope of the unit (`WriteView.attempt`): `work` runs once, here and now. What it wrote is the unit's when it
+    * returns; when it throws, the engine drops what it wrote and this unit forgets what it learned inside it, the
+    * writes with it, so that what the unit answers afterwards is what it would have answered without the scope.
+    * What `work` threw is passed on. A read that failed inside the scope has ended the unit, kept or dropped. */
+  def attempt[A](work: => A): A = {
+    val (rows, rooms, ids) = (known.clone(), entered.map((room, found) => room -> found.clone()), keys.clone())
+    try writing.attempt(work)
+    catch {
+      case error: Throwable =>
+        known.clear(); known ++= rows
+        entered.clear(); entered ++= rooms
+        keys.clear(); keys ++= ids
+        throw error
+    }
+  }
 
   /** The room with its head, when the unit knows both rows or reads them now. */
   def room(id: String): Option[Room] = if (!Keys.part(id)) None else {
@@ -116,6 +131,13 @@ private[clickhouse] final class ChatUnit(val view: ReadView, writer: Option[Writ
   def description(participant: Participant): Row =
     known.get((BlabberKinds.Participant, Keys.participant(participant.room, participant.owner, participant.sessionKey))).flatten
       .getOrElse(invariant("a participant the unit has not read"))
+  /** The store's own mark of a participant the unit has read (the design's 2.6 (a)): its id, and the count of the
+    * writes of its description, which every write of the participant that is no acknowledgement raises
+    * ([[describe]]) and no acknowledgement touches. Two states of the store in which the participant of a session has
+    * the same mark have between them no unit that wrote it otherwise than by an acknowledgement: an attach of the
+    * session raises the count also where it changes no value, a detach, an archive and the absence sweep raise it,
+    * and a participant that retention deleted is gone, or another one under the same key, with another id. */
+  def mark(participant: Participant): ChatUnit.Mark = ChatUnit.Mark(participant.id, BlabberRows.writes(description(participant)))
 
   /** Writes the description of a participant (a write that is no acknowledgement: its count is raised) and, with
     * `acknowledged`, what acknowledgements write of it. */
@@ -139,4 +161,8 @@ private[clickhouse] final class ChatUnit(val view: ReadView, writer: Option[Writ
     keys.remove(participant.id)
     ()
   }
+}
+private[clickhouse] object ChatUnit {
+  /** A participant's id with the count of the writes of its description ([[ChatUnit.mark]]). */
+  final case class Mark(id: Long, writes: Long)
 }
