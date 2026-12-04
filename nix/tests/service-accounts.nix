@@ -351,9 +351,8 @@ pkgs.runCommandLocal "service-accounts-declarations" {
   chronicleSetup = chronicleHmSetup chronicleHmOn;
   linkCommand = "${pkgs.coreutils}/bin/ln -T";
   manureLauncher = m.systemd.services.manure.serviceConfig.ExecStart;
-  receipt = builtins.toJSON { checks = checked; cases = builtins.length checked + 1; failures = 0; errors = 0; skips = 0; };
 } ''
-  mkdir -p "$out" "$TMPDIR/credentials" "$TMPDIR/runtime"
+  mkdir -p "$TMPDIR/credentials" "$TMPDIR/runtime"
   export CREDENTIALS_DIRECTORY="$TMPDIR/credentials" RUNTIME_DIRECTORY="$TMPDIR/runtime" CAPTURE_CONFIG="$TMPDIR/captured.json"
   python3 - "$haystackConfig" <<'PY'
   import json, os, pathlib
@@ -439,5 +438,5 @@ pkgs.runCommandLocal "service-accounts-declarations" {
   WINNER="$(printf 'w%.0s' {1..42})A" bash racing-setup
   test "$(cat "$TMPDIR/race/chronicle/credentials/accounts.key")" = "$(printf 'w%.0s' {1..42})A"
   test "$(ls -A "$TMPDIR/race/chronicle/credentials")" = accounts.key
-  printf '%s\n' "$receipt" > "$out/receipt.json"
+  touch "$out"
 ''

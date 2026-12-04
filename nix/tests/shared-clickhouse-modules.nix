@@ -194,6 +194,5 @@ assert changedUnits == [ "dbus-broker.service" "systemd-tmpfiles-resetup.service
 assert lib.all (name: composedProvider.systemd.units ? "${name}.service") ownUnits;
 assert composedProvider.services.postgresql.enable && !composedProvider.services.clickhouse.enable;
 pkgs.runCommand "shared-clickhouse-module-adapters" { } ''
-  mkdir "$out"
-  printf '%s\n' 'HM: one server unit and one unit per key, each independent of the other keys and of application packages. NixOS: the provider'"'"'s own unit and user, beside the stock PostgreSQL adapter. Imported and not enabled, both render what was rendered without them. No activation/runtime-systemd claim.' > "$out/scope"
+  touch "$out"
 ''
