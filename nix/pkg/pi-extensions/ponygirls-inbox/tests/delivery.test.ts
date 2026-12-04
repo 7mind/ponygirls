@@ -136,7 +136,8 @@ test("own answer notices and tool receipts are distinct from discovery and survi
 test("the ledger reads the journal once, then only what was appended, and agrees with a scan of the whole journal", () => {
   const entries: JournalEntry[] = [];
   let copies = 0;
-  const journal = { getSessionId: () => "s", getLeafId: () => (entries.length === 0 ? null : `entry-${entries.length}`),
+  const header = {};
+  const journal = { getSessionId: () => "s", getHeader: () => header, getEntryCount: () => entries.length,
     getEntries: () => { copies++; return entries; } } as unknown as JournalSource;
   const ledger = new DeliveryLedger("p", "s");
   const plain = (history: DeliveryHistory) => ({ initialized: history.initialized, versions: [...history.versions], full: [...history.full].sort() });

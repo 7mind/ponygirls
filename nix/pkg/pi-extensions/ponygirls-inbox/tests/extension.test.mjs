@@ -29,6 +29,7 @@ function fixture(t) {
   let unavailable = false;
   let projectFailure = false;
   const reads = { list: 0, journal: 0 };
+  const header = {};
   const pi = {
     on: (name, fn) => handlers.set(name, fn),
     registerTool: (value) => { tool = value; if (value.exposure === undefined || value.exposure === "direct") active = [...new Set([...active, value.name])]; },
@@ -42,8 +43,8 @@ function fixture(t) {
   };
   const ctx = {
     cwd: dir, isProjectTrusted: () => false, mode: "rpc", hasUI: true, isIdle: () => true,
-    // As in pi, every appended entry moves the leaf and getEntries() hands out the whole journal.
-    sessionManager: { getSessionId: () => "origin", getBranch: () => entries, getLeafId: () => (entries.length === 0 ? null : `entry-${entries.length}`),
+    // As in pi: one header object per journal, a count that grows with every entry, and getEntries() for the whole journal.
+    sessionManager: { getSessionId: () => "origin", getBranch: () => entries, getHeader: () => header, getEntryCount: () => entries.length,
       getEntries: () => { reads.journal++; return entries; } },
     ui: {
       notify: (message, level) => notifications.push({ message, level }),
