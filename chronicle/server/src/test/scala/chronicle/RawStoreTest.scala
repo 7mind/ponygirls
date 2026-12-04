@@ -190,6 +190,37 @@ abstract class RawStoreContract(adapter: StoreAdapter) extends munit.FunSuite {
     intercept[Judged](raws.window("a",refusing,pin,0,window)); intercept[Judged](raws.manifest("c",refusing,nothing,None))
   }}
 
+  on(StorePart.Accounts,StorePart.Raw)("the judgement runs inside the read's own unit and the read answers from one state: a unit of the accounts that the judgement itself begins once it has accepted the session, and that would refuse the read (it disables the source's owner), either takes effect beside the read, which still answers what its state held while the next read is refused, or is refused as a unit inside the read's unit; at a manifest, a pin and a window") { store { s =>
+    val raws=s.raws(window); val auth=s.auth(s.config)
+    val id=lines(s); val bytes=utf8(third.raw).toList
+    s.share("a","b")
+    val sharing=new Reader(raws,auth,"b")
+    val pin=sharing.pin(id,3,0); val manifest=sharing.manifest(id,None)
+    /** The session's re-check on the read's view, and then, still inside the judgement, a unit that disables the owner. */
+    def interfering(outcome: String => Unit): AccountReading => Unit = view => {
+      auth.currentBrowser(view,sharing.identity)
+      outcome(try { s.accounts.write(unit => assert(unit.updated("a",unit.taken("a").get,false),"the unit disables the owner's row")); "took effect" }
+        catch { case _: IllegalStateException => "refused as a unit inside a unit" })
+    }
+    List[(String,(AccountReading => Unit) => Any,Any)](
+      ("a manifest",judged => raws.manifest("b",judged,id,None),manifest),
+      ("a pin",judged => raws.pin("b",judged,id,3,0).file,pin.file),
+      ("a window",judged => raws.window("b",judged,pin,0,window).toList,bytes.take(window))
+    ).foreach { (call,read,expected) =>
+      var outcome="not begun"
+      assertEquals(read(interfering(outcome=_)),expected,s"$call answers from the state that its judgement read")
+      outcome match {
+        case "took effect" =>
+          // It was committed beside the read, and it is a change that refuses a read: the next ones are refused.
+          assertEquals(sharing.refusals(pin),refused(sessionNotFound),s"the reads after the change that the judgement of $call committed")
+          s.enable("a")
+        case "refused as a unit inside a unit" => ()
+        case other => fail(s"the unit that the judgement of $call began: $other")
+      }
+      assertEquals(sharing.refusals(pin),accepted,s"the reads after $call")
+    }
+  }}
+
   on(StorePart.Accounts,StorePart.Raw)("the judgement of a manifest, a pin and a window is given a view that cannot write: the view is no unit that may write and its reads of the library are no store, whatever the judgement tests them for, and the session's re-check accepts on it") { store { s =>
     val raws=s.raws(window); val auth=s.auth(s.config)
     val id=lines(s); val (_,identity)=session(auth,"a")
