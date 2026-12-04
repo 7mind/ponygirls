@@ -343,6 +343,55 @@ await check("caret-aware completion supports keyboard, pointer, dismissal and IM
   assert.equal(await page.evaluate(()=>window.__ux.readCommands.length),before,'invalid URL never falls back to catalogue');
 });
 
+await check("a suggestion is preselected only when it completes the typed term: Enter applies plain text and an empty term", async (page) => {
+  const query=page.locator('#filter-text'), popup=page.locator('#query-suggestions'), options=popup.locator('[role=option]');
+  const selected=()=>popup.locator('[role=option][aria-selected=true] span').allTextContents();
+  const applied=(text)=>page.waitForFunction((q)=>new URLSearchParams(location.hash.split('?')[1]).get('query')===q &&
+    document.querySelector('#catalogue-table').getAttribute('aria-busy')==='false' && / loaded|No matches/.test(document.querySelector('#list-status').textContent),text);
+  // After a space nothing of the next term is typed: the fields are offered, none is preselected, Enter applies the query.
+  await query.fill('mode:catalogue ux-record- ');
+  await options.first().waitFor();
+  assert.deepEqual(await selected(),[],'an empty term preselects nothing');
+  assert.equal(await query.getAttribute('aria-activedescendant'),null);
+  await query.press('Enter');
+  await applied('mode:catalogue ux-record-');
+  assert.equal(await query.inputValue(),'mode:catalogue ux-record-');
+  assert.equal(await popup.isVisible(),false,'applying the query closes the suggestions');
+  // The arrows choose among suggestions that are not preselected: up from the bottom, down from the top.
+  await query.fill('mode:catalogue ux-record- ');
+  await options.first().waitFor();
+  await query.press('ArrowUp');
+  assert.equal(await query.getAttribute('aria-activedescendant'),await options.last().getAttribute('id'));
+  assert.deepEqual(await selected(),['text:']);
+  await query.press('ArrowDown');
+  assert.equal(await query.getAttribute('aria-activedescendant'),await options.first().getAttribute('id'));
+  assert.deepEqual(await selected(),['access:']);
+  await query.press('Enter');
+  assert.equal(await query.inputValue(),'mode:catalogue ux-record- access:','Enter inserts the suggestion the reader chose');
+  // A field's colon preselects the first of its values; the beginning of a field name preselects that field.
+  assert.deepEqual(await selected(),['internal']);
+  await query.fill('ac');
+  assert.deepEqual(await selected(),['access:']);
+  assert.equal(await query.getAttribute('aria-activedescendant'),await options.first().getAttribute('id'));
+  // The caret inside a term: a suggestion would replace the value after it. None is preselected, Enter applies the term.
+  await query.fill('access:public');
+  await query.evaluate(node=>{node.setSelectionRange(7,7);node.dispatchEvent(new Event('select'));});
+  await options.first().waitFor();
+  assert.deepEqual(await options.locator('span').allTextContents(),['internal','external']);
+  assert.deepEqual(await selected(),[]);
+  await query.press('Enter');
+  await applied('access:public');
+  assert.equal(await query.inputValue(),'access:public');
+  // Enter on an invalid draft reaches the form as well: the draft keeps its text, its error is selected, the suggestions close.
+  await query.fill('unknown:x ');
+  await options.first().waitFor();
+  assert.deepEqual(await selected(),[]);
+  await query.press('Enter');
+  assert.deepEqual(await query.evaluate(node=>[node.value,node.selectionStart,node.selectionEnd]),['unknown:x ',0,7]);
+  assert.equal(await page.locator('#query-diagnostic').textContent(),'Unknown field; use a supported query field.');
+  assert.equal(await popup.isVisible(),false);
+});
+
 await check("latest unsent catalogue expression replaces queued reads", async (page) => {
   await recordSearch(page);
   await page.evaluate(()=>{window.__ux.holdList=true;});
