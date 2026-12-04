@@ -355,7 +355,7 @@ test("the /pony overview is offered one entry: the tasks the badge counts, an ou
   // The successor records the task it finds unsupervised as dead: finished, and not a failure.
   chmodSync(sidecar, 0o700);
   const recovered = await summaryWhen((summary) => summary.state.state === "settled", "the recovery");
-  assert.deepEqual(recovered, { state: { text: "1 finished", state: "settled" }, facts: [[{ label: "Finished", value: [{ text: "1 finished" }] }]] });
+  assert.deepEqual(recovered, { state: { text: "1 finished", state: "settled" }, facts: [[{ label: "Finished", value: [{ text: "1 this session" }] }]] });
 
   await session.fire("session_shutdown", { reason: "quit" });
   assert.throws(() => entry.summary(undefined), /^BgTaskError: ACTIVATION_DISPOSED: no active session owns background tasks$/);
