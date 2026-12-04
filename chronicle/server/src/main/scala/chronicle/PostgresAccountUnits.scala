@@ -1,13 +1,19 @@
 package chronicle
 
 import java.sql.{Connection,SQLException}
-import ponygirls.auth.{AccountEffects,AccountFailure,AccountStore,SharedAccountStorage}
+import cats.effect.IO
+import ponygirls.auth.{AccountEffects,AccountFailure,AccountReads,AccountStore,ConnectionTransactions,SharedAccountStorage}
 
 /** [[AccountUnits]] on PostgreSQL: a unit is one transaction of `db`, a unit that only reads among them (under read
   * committed each of its statements reads the state at its own start). The library's store of a unit is the shared
   * account library's over the unit's connection (`SharedAccountStorage.store`, on `ponygirls_account_sessions`,
   * `ponygirls_account_tokens`, `ponygirls_account_users` and the imperative accounts' tables), under Chronicle's
   * rules; the projection is `ch_users`, with `ch_owner_targets` for a new account's target.
+  *
+  * The view of a unit that only reads is an object of its own, not the unit of a transaction under a narrower type:
+  * the projection row's three reads and the library's reads on the unit's connection (`SharedAccountStorage.reads`,
+  * which are no store). Nothing its work is given has a call that writes or excludes, whatever the work tests it
+  * for. Its statements are those of the same reads in a unit that may write.
   *
   * How the port's guarantees are kept here. A transaction commits or leaves nothing. The security epoch is advanced
   * by triggers in the transaction of the change: of migration 034 on `ponygirls_account_sessions` for every removal
@@ -22,7 +28,7 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountStore,SharedAccountS
   * was. */
 final class PostgresAccountUnits(private[chronicle] val db: Database) extends AccountUnits {
   def write[A](work: AccountUnit => A): A = db.transaction(c => work(joined(c)))
-  def read[A](work: AccountReading => A): A = db.transaction(c => work(joined(c)))
+  def read[A](work: AccountReading => A): A = db.transaction(c => work(new PostgresAccountUnits.Reading(c)))
   /** The unit of the transaction its caller runs on `c`: for the PostgreSQL code that judges a credential inside a
     * transaction of its own (a raw window, the run authority, an owner's mutation until those have their port). No
     * member of the port. Nothing is committed, rolled back or closed here. */
@@ -31,12 +37,31 @@ final class PostgresAccountUnits(private[chronicle] val db: Database) extends Ac
 private object PostgresAccountUnits {
   // ASCII folding independent of the database locale, as `ImperativePolicy.fold` compares names.
   private def asciiLower(column: String): String = s"translate($column,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')"
-  /** `profile`: the target of a new account's owner. */
-  private final class Joined(c: Connection,profile: => String) extends AccountUnit {
-    val accounts: AccountStore = SharedAccountStorage.store(c,identity,ChronicleAccounts.rules,AccountEffects.none)
+  /** The shared account library's storage of its tables under Chronicle's rules, here for one thing: its reads on the
+    * connection of a unit that only reads (`reads`: the statements of the library's store for the same calls, and no
+    * call that writes). It runs no unit: the units are this adapter's, on `Database.transaction`, and a unit asked of
+    * it is a fault of the wiring. */
+  private val library: SharedAccountStorage = {
+    def runsNone: Nothing = throw new UnsupportedOperationException("Chronicle's account units run on Database.transaction: the shared account storage runs no unit here")
+    new SharedAccountStorage(new ConnectionTransactions {
+      def transaction[A](work: Connection => A): IO[A] = runsNone
+      def afterCommit(failure: Throwable): Boolean = runsNone
+    },(_,fingerprints) => fingerprints,ChronicleAccounts.rules)
+  }
+  /** The projection row's plain reads on the connection of a unit: the same three statements for both views. */
+  private sealed abstract class Projection(c: Connection) extends AccountReading {
     def enabled(user: String): Boolean = Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? AND enabled",user)(_ => true).nonEmpty
     def login(user: String): Option[String] = Sql.one(c,"SELECT login FROM ch_users WHERE id=? AND enabled",user)(_.getString(1))
     def credential(user: String): Option[String] = Sql.one(c,"SELECT credential FROM ch_users WHERE id=? AND enabled",user)(_.getString(1))
+  }
+  /** The view of a unit that only reads: it is no [[AccountUnit]], and its `accounts` are the library's reads and no
+    * store. */
+  private final class Reading(c: Connection) extends Projection(c) {
+    val accounts: AccountReads = library.reads(c)
+  }
+  /** The unit of a transaction that may write. `profile`: the target of a new account's owner. */
+  private final class Joined(c: Connection,profile: => String) extends Projection(c) with AccountUnit {
+    val accounts: AccountStore = SharedAccountStorage.store(c,identity,ChronicleAccounts.rules,AccountEffects.none)
     def shared(user: String): Boolean = Sql.one(c,"SELECT id FROM ch_users WHERE id=? AND enabled FOR SHARE",user)(_.getString(1)).nonEmpty
     def mutex(owner: String): Unit = Sql.lock(c,s"mutation:$owner")
     def sharedActor(user: String): Boolean = Sql.one(c,"SELECT 1 FROM ch_users WHERE id=? AND enabled FOR SHARE",user)(_ => true).nonEmpty
