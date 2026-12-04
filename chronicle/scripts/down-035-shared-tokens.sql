@@ -58,7 +58,11 @@
 -- where no other row has that id; its created_at to a time within those years; its name to one that is not empty; its
 -- scopes to 1 to 16 different texts that are not empty and hold no control character, 15 beside the right), or remove
 -- the token, which then no longer works; then run the script again.
--- It addresses every object in the schema public, as the other down scripts do.
+-- It addresses every object in the schema public, as the other down scripts do. A dry run and an apply read the tokens
+-- from the table that their lock holds under the library's name, ponygirls_account_tokens: were that table renamed
+-- and another put under its name while the script waited for its locks, the script would judge, copy and empty the
+-- table under the name, and an apply whose plan was made of other tokens than that table holds would be refused
+-- (`refused-unconfirmed`).
 --   psql -X -q -v ON_ERROR_STOP=1 [-v mode=preflight] -f chronicle/scripts/down-035-shared-tokens.sql    (changes nothing; prints the plan)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=dry-run -f …    (every change, then ROLLBACK)
 --   psql -X -q -v ON_ERROR_STOP=1 -v mode=apply -v apply_irreversible=yes -v confirm_database=<name> -v expect_plan=<token> -f …
@@ -160,28 +164,7 @@ SELECT coalesce((SELECT c.relkind = 'v' FROM pg_class c WHERE c.oid = to_regclas
 \echo DOWN035.result|refused-another-view
 DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: the view under the name ch_tokens is not the one that migration 035 leaves'; END $$;
 \endif
--- The rows as this script writes them, in one place: the judgement below reads them and the copy writes them, so that
--- what is judged is what is copied. A temporary view of this session, as the one above; nothing reads it before the
--- transaction below holds the tables. `info` as the server writes it (TokenInfo: id, name, scopes, createdAt, revoked;
--- its `revoked` is false in every row, the column holds the fact). The job-operation right is taken out of the scopes,
--- every occurrence of its text, and kept in its column; out of a list of one dimension only, since PostgreSQL removes
--- from no other (such a list is written as it is, and refused below). The time of creation is printed as the server
--- prints an instant: in UTC, the seconds always, and of the fraction no digit, three or six, as the stored
--- microseconds need; its year has four digits for every time that is not refused below.
-CREATE OR REPLACE TEMPORARY VIEW down035_rows AS
-SELECT t.id, t.owner, t.digest AS hash,
-  jsonb_build_object('id', t.id, 'name', t.name,
-    'scopes', to_jsonb(CASE WHEN array_ndims(t.scopes) = 1 THEN array_remove(t.scopes, 'OperateJobs') ELSE t.scopes END),
-    'createdAt', to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS')
-      || CASE WHEN extract(microseconds FROM t.created_at)::bigint % 1000000 = 0 THEN ''
-              WHEN extract(microseconds FROM t.created_at)::bigint % 1000 = 0 THEN to_char(t.created_at AT TIME ZONE 'UTC', '.MS')
-              ELSE to_char(t.created_at AT TIME ZONE 'UTC', '.US') END
-      || 'Z',
-    'revoked', false) AS info,
-  t.revoked, t.managed AS static_config, coalesce('OperateJobs' = ANY (t.scopes), false) AS operate_jobs, t.created_at
-FROM public.ponygirls_account_tokens t;
 \if :d_preflight
-BEGIN TRANSACTION READ ONLY ISOLATION LEVEL REPEATABLE READ;
 \else
 -- The transaction that changes, of a dry run and of an apply. It states its level, READ COMMITTED, so that the default
 -- of the caller's session (default_transaction_isolation) does not matter. Its first lock stands in a block, and a DO
@@ -245,6 +228,35 @@ DO $$ BEGIN RAISE EXCEPTION 'down-035 refused before any change: what is under t
 \endif
 LOCK TABLE public.ch_users IN SHARE MODE;
 LOCK TABLE public.ponygirls_account_tokens IN ACCESS EXCLUSIVE MODE;
+\endif
+-- The rows as this script writes them, in one place: the judgement below reads them and the copy writes them, so that
+-- what is judged is what is copied. A temporary view of this session, as the one above. It is made where its table
+-- is held: in a dry run and an apply inside the transaction that changes, after the three locks, so that it reads
+-- the table that the third lock holds and that the DELETE below empties. A view keeps the table it was made on,
+-- whatever name that table has later: made before the locks, it would go on reading a table that another
+-- transaction renamed while this script waited, and the rows of the table put under the name in its place would be
+-- deleted without having been copied. In a preflight it is made before the read-only transaction, in which no view
+-- can be made: a preflight changes nothing, and the apply that is given its plan judges the rows again.
+-- `info` as the server writes it (TokenInfo: id, name, scopes, createdAt, revoked;
+-- its `revoked` is false in every row, the column holds the fact). The job-operation right is taken out of the scopes,
+-- every occurrence of its text, and kept in its column; out of a list of one dimension only, since PostgreSQL removes
+-- from no other (such a list is written as it is, and refused below). The time of creation is printed as the server
+-- prints an instant: in UTC, the seconds always, and of the fraction no digit, three or six, as the stored
+-- microseconds need; its year has four digits for every time that is not refused below.
+CREATE OR REPLACE TEMPORARY VIEW down035_rows AS
+SELECT t.id, t.owner, t.digest AS hash,
+  jsonb_build_object('id', t.id, 'name', t.name,
+    'scopes', to_jsonb(CASE WHEN array_ndims(t.scopes) = 1 THEN array_remove(t.scopes, 'OperateJobs') ELSE t.scopes END),
+    'createdAt', to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS')
+      || CASE WHEN extract(microseconds FROM t.created_at)::bigint % 1000000 = 0 THEN ''
+              WHEN extract(microseconds FROM t.created_at)::bigint % 1000 = 0 THEN to_char(t.created_at AT TIME ZONE 'UTC', '.MS')
+              ELSE to_char(t.created_at AT TIME ZONE 'UTC', '.US') END
+      || 'Z',
+    'revoked', false) AS info,
+  t.revoked, t.managed AS static_config, coalesce('OperateJobs' = ANY (t.scopes), false) AS operate_jobs, t.created_at
+FROM public.ponygirls_account_tokens t;
+\if :d_preflight
+BEGIN TRANSACTION READ ONLY ISOLATION LEVEL REPEATABLE READ;
 \endif
 -- The same checks again, in the transaction that changes: what is under the name now, which nothing replaces while this
 -- transaction holds it. (In the preflight: at its snapshot.)
