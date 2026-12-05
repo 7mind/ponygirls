@@ -49,6 +49,13 @@ server with a loopback embedding stub (deterministic word-hash vectors): a query
 an internal artifact named `unindexed capacity notes.md` is seeded whose document is never embedded, so it stays
 pending. The lexical-only states rewrite the GetCapabilities answer to `Lexical` at the network layer.
 
+`--scenes su --embedding-stub` captures the Search view and the List | Cards switch (search unification, unit M1)
+under the names of the mockup shots they are compared with, at 1440 and 390 px: `manure-artifacts-text-<width>.png`
+(ranked rows, the switch on List), `manure-search-results-<width>.png` (the same expression as cards, run by the
+switch), `manure-search-catalogue-<width>.png` (an expression without search text as cards) and
+`manure-search-idle-<width>.png`. With this scene `capture.py` also seeds the mockups' report artifacts (`seed.py`
+`REPORTS`, all tagged `report`).
+
 The default run is `auth`, `m1`, `m3`, `unlock`, `viewer`. The scenes `login`, `catalogue`, `upload`, `detail`,
 `account`, `keyboard` and `dark` drive the pre-redesign dashboard (its ids, the account dialog and native
 confirms) and only record how the "before" captures were made; they no longer run against this dashboard.
@@ -59,7 +66,8 @@ confirms) and only record how the "before" captures were made; they no longer ru
 * `manure/scripts/acceptance-tools-x86_64-linux.json` (default) or `MANURE_ACCEPTANCE_TOOLS_JSON`:
   pinned `playwright-core`, Chromium, fontconfig (only DejaVu fonts → screenshots do not use Inter);
 * `manure/backend/target/manure-server.jar`: built on first use by `scripts/backend-sbt.sh manureServer/assembly`
-  (or set `MANURE_UI_CAPTURE_SERVER_JAR`);
+  (or set `MANURE_UI_CAPTURE_SERVER_JAR`); `MANURE_UI_CAPTURE_SERVER_ELF=/abs/manure-server` runs a native executable
+  instead (for example `$(nix build --no-link --print-out-paths .#manure.nativeArtifact)/libexec/manure-server`);
 * viewer assets: built through `nix/pkg/manure/viewer.nix` on first use (or set `MANURE_TEST_VIEWER_DIR`).
 
 No live service, credential file or `~/.local/state` path is touched; all credentials are generated per run

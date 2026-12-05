@@ -332,8 +332,9 @@ export function createDetail(ctx, catalogue) {
     var hash = routeHash(currentDetailId);
     return path === "" ? hash : hash + (hash.indexOf("?") === -1 ? "?" : "&") + "path=" + encodeURIComponent(path);
   }
-  // The open folder is part of the address but replaces the entry, so Back still leaves the artifact in one step.
-  function replaceFolderRoute() { window.history.replaceState(null, "", folderHash(folder)); }
+  // The open folder is part of the address but replaces the entry, so Back still leaves the artifact in one step. The
+  // entry keeps its state: the list view the page was opened from.
+  function replaceFolderRoute() { window.history.replaceState(window.history.state, "", folderHash(folder)); }
   function folderLink(text, path) {
     var link = element("a", text, null);
     link.href = folderHash(path); link.dataset.folder = path;

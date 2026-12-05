@@ -138,7 +138,9 @@ class IndexedSearchTest extends munit.FunSuite {
       val genericGin=genericExplain(c,lexicalPage)
       println("PRODUCTION GENERIC GIN\n"+genericGin); assert(genericGin.contains("ch_search_fts"),genericGin)
       Sql.exec(c,"SET LOCAL enable_indexscan = off"); Sql.exec(c,"SET LOCAL enable_bitmapscan = off")
-      val disabled=explain(c,page); println("PRODUCTION INDEX-DISABLED CONTROL\n"+disabled)
+      // Planned, not executed: the control asserts the shape of the plan, and without its indexes the statement runs
+      // for 19 to 24 s under the 30 s statement deadline.
+      val disabled=Sql.rows(c,"EXPLAIN "+page.sql,page.args*)(_.getString(1)).mkString("\n"); println("PRODUCTION INDEX-DISABLED CONTROL\n"+disabled)
       assert(!disabled.contains("ch_search_hnsw_d32"),disabled)
       assert(disabled.contains("Seq Scan on ch_search_chunks"),disabled)
     }

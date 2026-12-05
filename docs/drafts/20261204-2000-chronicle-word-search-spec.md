@@ -529,16 +529,25 @@ order:
    `Database.startupWordHeads` = 50,000 (each counted with `LIMIT` bound + 1): the migration file, then R28.
 3. Otherwise `migration-required`: "ch_search_chunks has more than 10000 rows and the word lists of this release are
    not built; before starting this release run chronicle/scripts/build-036-search-words.sql (docs/operations.md,
-   "Word lists")".
+   "Word lists")". When it is the heads that exceed their bound, the same sentence names `ch_sources` and that
+   bound.
+
+An invalid index `ch_search_words_fts` refuses the start in every case, also without row 36: R28's `CREATE INDEX IF
+NOT EXISTS` would pass over it and then write the ledger row, against R26. With row 36 present and the index missing
+the start refuses and names the script.
 
 **R28. A small start fills by itself,** in the start's transaction: the lists of the search rows that have none
 (`INSERT … SELECT … WHERE NOT EXISTS`, the expression of R20), the metadata lists of the heads that have none (R54),
 `CREATE INDEX IF NOT EXISTS ch_search_words_fts`, the ledger row. 10,000 lists are about 9 to 12 s at the measured 0.9
 to 1.2 ms a passage **[O `E/10b-trigger.txt`, `E/06-rate.txt`]**, 50,000 heads about 7 s at 0.14 ms **[O
 `E/09-metadata.txt`]**, each one statement under the service's 30 s. A new database and every test database take this
-branch with nothing to fill. Beside a serving process the fill can fail as a batch of the script can (R34: a selected
-search row retired meanwhile, `foreign_key_violation`; a chunk outside the domain, R68). The start then fails as it
-fails on any statement, leaves nothing, and is started again; nothing is repeated inside a start.
+branch with nothing to fill. The fill is one statement and takes no row locks as the script's batches do (R34). It
+needs none: every start applies `028_generation_lineage.sql` earlier in the same transaction
+(`PostgresLifecycle.scala:134`), and that file's `ALTER TABLE ch_search_chunks ADD COLUMN IF NOT EXISTS` (`:63`)
+holds the table exclusively until the start commits, so no deletion of search rows is in flight at the fill **[C;
+the lock's behaviour I, not run: reader A of U2's check]**. The fill can fail on a chunk outside the domain (R68).
+The start then fails as it fails on any statement, leaves nothing, and is started again; nothing is repeated inside
+a start.
 
 **R29. No catch-up.** From the moment the migration file has run (by the script or by a start) every new search row and
 every new head has its lists by trigger, whichever release writes it. So nothing is "published in between": the start
@@ -553,8 +562,9 @@ with `statement_timeout=0`; pure SQL and PL/pgSQL):
 
 **R31.** It can run beside the serving release and be interrupted and run again at any point. It only inserts into
 `ch_search_words`, updates the `words` of head rows of `ch_revision_info` that have none, and creates objects. What
-the serving release does meanwhile stops it in no case but the ones it names: a retirement is met by R34's
-repetition, a lock by R72, a chunk outside the domain by R34's report.
+the serving release does meanwhile stops it in no case but the ones it names: a deletion of search rows is met by
+R34's row locks, which never wait; a lock by R72; a chunk outside the domain by R34's report. A search row that was
+passed over and then not deleted is left for the next run (R34, R35).
 
 **R32. Steps.** (1) Preflight, read-only, before any object: the role (R71), server version 18, `unicode_version()`
 16.0, counts of search rows, lists and heads, the probe. (2) `\ir ../migrations/036_search_words.sql` under
@@ -566,22 +576,35 @@ runs, so there is one definition of every object. (3) The lists, in batches. (4)
 gives another one, printing both: the database's parser or tables differ from the tested ones, and the lists would
 not be what the tests hold. What then: section 13.
 
-**R34. Batches.** A `DO` block that commits after each batch: the next 2,000 search rows by `id` after the last one
-(`WHERE s.id > last AND s.id < until AND NOT EXISTS(list) ORDER BY s.id LIMIT 2000`), inserted with the expression of
-R20 and `ON CONFLICT DO NOTHING`. `-v from=… -v until=…` confine a run to a range of ids, so that several sessions
-can share the work; without them it is all ids. A run that starts again skips what exists.
+**R34. Batches.** A `DO` block that commits after each batch: the next 200 search rows by `id` after the last one
+that have no list and that no other transaction holds locked (`WHERE s.id > last AND s.id < until AND NOT EXISTS(list)
+ORDER BY s.id LIMIT 200 FOR KEY SHARE OF s SKIP LOCKED`), inserted with the expression of R20 and `ON CONFLICT DO
+NOTHING`. The number of rows (`batch_rows`) is a named value of the script. `-v from=… -v until=…` confine a run to a
+range of ids, both bounds exclusive, so that several sessions can share the work; without them it is all ids. A
+confined run ends after its batches with `BUILD036.result|range-complete` and prints how many search rows of its range
+have no list (`BUILD036.range.search_rows_without_list`); a bound that is no id is refused in the preflight
+(`refused-invalid-range`). A run that starts again skips what exists.
 
-*A batch beside a retirement.* The batch chooses search row X by its snapshot; the serving release deletes X
-(`PassageStorage.scala:368`, `:388`) and commits before the batch's statement ends; the foreign key's check then finds
-no X and fails the statement **[O `E/15-race.txt`, first part]**. A batch that fails `foreign_key_violation` is run
-again, at most 5 times in a row (a named constant of the script); its next snapshot no longer holds X **[O the same
-file, second part: one repetition, 299 search rows, 299 lists]**. After the fifth failure the script stops with the
-error. The batch takes no row lock of its own: the foreign key's check locks each search row it found until the batch
-commits, so a retirement that comes after the check waits for that commit and then removes the row and its list **[O
-third part]**. *Rejected:* `FOR KEY SHARE OF s` in the batch's select; it makes the service's retirement wait for the
-whole batch and can deadlock with a retirement statement that has deleted some rows of the batch and waits for others.
+*A batch beside a deletion of search rows.* The serving release deletes search rows in statements of many rows: a
+retirement (`PassageStorage.scala:368`, `:388`) and a purge (`Auth.scala:526`, by cascade from `ch_chunks`) were
+traced; the rule below does not depend on which statement deletes. A batch that locked its rows only at its
+foreign key's check could deadlock with such a statement: the statement has deleted row B and waits for row A, which
+the check has locked, while the check of B waits for the statement; PostgreSQL then ends one of the two, possibly
+the service's **[I: traced by both readers of U2's first review; not run]**. So the batch takes its locks first and
+waits for none: `FOR KEY SHARE … SKIP LOCKED` locks each row as it is listed and passes over a row that another
+transaction holds locked. The foreign key's check at the statement's end then finds every row locked by its own
+transaction and never waits; `ch_search_words` has this one foreign key. A deletion that comes later waits for the
+commit of each running batch it meets, at 200 rows about a second each, and then removes the row and its list by
+cascade. A row that was passed over because its deletion was in flight has no list if that deletion is rolled back:
+the final check (R35) finds it, the script ends without ledger row 36, and the next run lists it. Nothing is repeated
+inside a run **[O U2's cases "a deletion in flight neither makes the script wait nor stops its batches" and "a search
+row whose deletion was rolled back is listed by the next run"]**. (The first version of this requirement repeated a
+batch on `foreign_key_violation`. It rejected a row lock in the select for two reasons: a retirement would wait for a
+whole batch of 2,000 rows, and a select that waits for a row can itself deadlock with a retirement. The repetition
+did not cover the deadlock at the foreign key's check. `SKIP LOCKED` waits for no row, and a batch of 200 rows makes
+the retirement's wait about a second.)
 
-*A batch with a chunk outside the domain (R68).* When a batch fails for any other reason, the script prints the ids,
+*A batch with a chunk outside the domain (R68).* When a batch fails, the script prints the ids,
 and only the ids, of the search rows of that batch whose chunk is outside the domain (`text` or `summary` is missing or no
 string, or `tags` is present and no array: outside R68's domain; a chunk without `tags` is inside it), then the error, and stops. Every earlier batch is committed; no
 ledger row is written **[O `E/16-domain.txt`, last part: 20 lists committed, the one id named, no ledger row]**. What
@@ -589,7 +612,8 @@ is done with such rows is the owner's decision (section 13).
 
 **R35. The end.** `CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_search_words_fts …`; then the check: no search row
 without a list, no head without metadata lists, the index valid. Only then `INSERT INTO ch_schema_migrations
-VALUES(36) ON CONFLICT DO NOTHING`. A failed check prints the three counts and writes nothing.
+VALUES(36) ON CONFLICT DO NOTHING`. A failed check prints the three counts, writes nothing and ends the script with
+`BUILD036.result|check-failed` and exit status 3.
 
 **R36. An interrupted index build** leaves an invalid index: `DROP INDEX CONCURRENTLY ch_search_words_fts;` and the
 script again. The start names these commands (R27).
@@ -605,11 +629,20 @@ down-scripts) removes the objects when they are no longer wanted: the two trigge
 functions, ledger row 36. `down-036` prints `DOWN036.plan` and `DOWN036.result|…` and takes the variables of the other
 down-scripts. After U5 see R24.
 
-**R39. Estimate for production [I from P and O].** Lists: 5.8 million passages at 0.9 to 1.2 ms each is 1.4 to 1.9
-hours of one session's CPU on this (loaded) host; several sessions over ranges of ids divide it while cores are free.
-Reading 5.8 million chunk values out of the 128 GB `ch_chunks` in id order is random reading; its time on production
-was not measured. Index: 33 to 41 µs a row here, so 3 to 4 minutes serial. Disk: about 18 GB (R19), and write-ahead
-log of the same order while it runs. Metadata lists: 12,094 heads, about 2 s, 9 MB.
+**R39. What the rebuild costs on production.** A batch's reading and cutting were measured there on 2026-12-05 as
+read-only statements with the functions' bodies written out; the insert of the lists is not in these times **[O
+`…/out/83-*.txt`, `…/out/84-id-order.txt`: production's server]**. The ids are version-3 UUIDs: id order is no
+physical order (correlation 0.005), and a passage costs 1.75 to 1.9 uncached block reads of `ch_chunks` and its
+out-of-line JSON (128 GB, not in the warm-up) at about 2.6 ms each. 2,000 passages took 10.3 to 11.3 s in one session,
+8.8 to 9.6 s of it reading, and 7.3 to 8.0 s in each of six sessions side by side. For 5.9 million passages that is
+about 9 hours in one session and about 1.1 hours with six sessions over disjoint ranges of ids **[I from O]**; more
+sessions were not measured. (The first version of this requirement estimated 1.4 to 1.9 hours from the cut alone, 0.9
+to 1.2 ms a passage on the test host, and named the reading as not measured.) A batch's row locks write the page of
+each listed search row once more: besides the lists' own write-ahead log, up to the search table's heap again
+(3.9 GB) in page images per checkpoint interval **[I, not measured]**. Index: 33 to 41 µs a row on the test host, so 3
+to 4 minutes serial **[I from O]**; its concurrent build waits for every open transaction that holds a lock on
+`ch_search_words`, a deletion of search rows in flight included **[O U2's rollback case]**. Disk: about 18 GB (R19),
+and write-ahead log of the same order while it runs. Metadata lists: 12,094 heads, about 2 s, 9 MB.
 
 **R71. The script runs as the tables' owner, and checks it.** Before any object the preflight compares `current_user`
 with the owner of `ch_search_chunks` and of `ch_revision_info` (`pg_class.relowner`). When it is another role the
@@ -658,10 +691,14 @@ no lock.
 - "specified: the script can be interrupted and run again, and beside inserts": a run confined to half the ids, search
   rows published in between, the script again; every search row has its list; row 36 only after the last run (R29,
   R31, R34, R35).
-- "specified: a retirement while a batch runs does not stop the script": a second connection deletes a search row
-  that the running batch has selected and commits before the batch's statement ends (the case holds the batch open
-  as `E/15-race.sh` does, or by a lock it releases); the script ends with every search row listed, no list without
-  its search row, and row 36 (R31, R34).
+- "specified: a deletion in flight neither makes the script wait nor stops its batches": a transaction of the case
+  has deleted search rows and stays open; the script, confined to the range of all ids, lists every other row, and at
+  no poll of `pg_locks` does a statement of its session wait for a lock; after the commit no list is without its
+  search row (R31, R34).
+- "specified: a search row whose deletion was rolled back is listed by the next run": the same with the whole script
+  and a rollback; the only statement that waits is the index build; the run ends `check-failed` without row 36, and
+  the next run lists the row and writes row 36 (R34, R35).
+- "specified: a range that is no id is refused before any object": R34.
 - "specified: a chunk outside the domain stops the script with its id": one search row whose chunk value is `{}`
   (planted with the trigger disabled); the script exits with an error, its output names that id and no other, the
   batches before it are committed, row 36 is absent (R34, R68).
@@ -1214,8 +1251,9 @@ The trigger design keeps this campaign out of `PassageStorage.scala` and `Archiv
   a migrated Chronicle database); the JSON member names in `ch_metadata_words` (R15); the generated codecs behind R68
   (the model and F3, F4 were read, not the codecs); that the suite's cluster accepts a database of locale `C.UTF-8`
   inside the Nix sandbox (it does on this host outside it); times on production's disks; the plan of R42 at 5.8
-  million rows; the script itself (its batch loop, its repetition and its report were run as prototypes on tables of
-  the same shape: `E/15-race-retry.sql`, `E/16-domain.sql`).
+  million rows; the script itself (when this specification was written, its batch loop and its report had been run
+  as prototypes on tables of the same shape: `E/15-race-retry.sql`, `E/16-domain.sql`; U2 has built it since and
+  tests it, with row locks in place of the prototype's repetition, R34).
 
 ## 14. Changes after the first review
 
@@ -1298,3 +1336,23 @@ sentence of R65: the measurement cited for the rewrite of `->` had bound `-`, an
 measured since (`…/out/82-rewritten-arrow.txt`) and the sentence corrected. Its notes were applied: the lines cited in
 R48, R69's heading, two sentences that still said the owner may strike a choice, a pointer at item 3 of section 10,
 and the wording of R65's inference. These corrections were not reviewed again.
+
+**While U2 was built and reviewed (2026-12-05).** U2's author listed ten places where sections 5 and 6 left behaviour
+open. Two independent readers reviewed the unit (`…/campaign/review-u2/`): the migration, the triggers, the start and
+both down-scripts hold; both blocked the script's batch loop (B1 below). The unit's tests killed all 14 mutations of a
+list fixed before its code existed. After the author's correction both readers passed it, and the tests killed all 6
+mutations of a second list, fixed before the corrected code existed (`…/campaign/review-u2/mutation-mapping.md`). The
+texts below are the coordinator's and were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U2-A | A batch locks its rows first and waits for none (`FOR KEY SHARE … SKIP LOCKED`); 200 rows a batch; the repetition on `foreign_key_violation` (B4 of the first review) is gone; a passed-over row is left to the final check and the next run | R28, R31, R34, tests of section 6, section 13 | both readers' finding B1 (a deadlock with a deletion of two rows of a batch); the coordinator's ruling |
+| U2-B | The rebuild's duration is estimated from batches measured on production (read-only): about 9 hours in one session, about 1.1 hours with six, where the first version said 1.4 to 1.9 hours; the row locks' write-ahead log is estimated, not measured | R39 | the coordinator's measurement, 2026-12-05 |
+| U2-C | A confined run ends `range-complete` with the count of rows without a list; a bound that is no id is refused in the preflight | R34 | the author's open point 3 and reader B's note; accepted |
+| U2-D | An invalid index refuses the start also without row 36; row 36 without the index refuses; the heads' bound has its own sentence | R27 | the author's open points 1 and 2; accepted (R26 needs the first) |
+| U2-E | A failed final check ends `check-failed` with exit status 3 | R35 | the author's open point 9; accepted |
+| U2-F | Accepted as built, no requirement text changed: `lock_timeout` is 5 s for the migration file and 0 afterwards; the script works in `current_schema()`, `down-036` in `public`; the preflight's probe is R14's statement with the functions' bodies written out (no function exists yet); `down-028` refuses in every mode, before its `absent` exit; `down-036` says in its header that the server is stopped, and its plan token binds the counts of lists | R32, R33, R38, R72 | the author's open points 4 to 7 and 10 |
+| U2-G | `IndexedSearchTest`'s index-disabled control plans its statement without executing it: its subject is the planner's choice, and the executed sequential scan took 19 to 24 s under the 30 s statement bound | no requirement; `IndexedSearchTest.scala:141-143` | the author's request after one failure under load; the coordinator's ruling. Both assertions stand |
+| U2-H | `ann-budget.py:136` no longer overrides `annotation.requestPolicy` with a string. With the override the harness stops at its first server start (seen on U2's branch; the line is `main`'s since `2a964acc7`). Without it U2 ran `test-ann-budget.sh` once: 15 checks, none failed | no requirement; section 12's table of fixtures names the harness | found by U2's on-demand run |
+| U2-I | Noted, not changed: a start that finds revisions without an epoch whose archive projection is missing or of another lexical version rewrites the info rows of several sessions in one transaction (`ArchiveProjection.scala:132-156`). Beside the script's step 4 (one `UPDATE` of the heads' info rows, about 2 s) the two could deadlock; PostgreSQL would end one of them, and either is run again. No test covers it | R54 | reader B's check of the corrections (read, not run), not blocking |
+| U2-J | The operations text: a deletion can meet several running batches one after another, about a second each; 5.9 million search rows in both places | `chronicle/docs/operations.md`, "Word lists" | reader B's notes 1 and 3 |

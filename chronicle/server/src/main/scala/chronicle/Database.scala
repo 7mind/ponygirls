@@ -65,6 +65,16 @@ object Database {
     * statement (30 s) and socket (35 s) timeouts. The build reads the whole heap: the clone's 11.8 GB took 1.8 s with two
     * workers and 4.8 s serially from the page cache; 1 GiB from a disk at 100 MB/s takes about 11 s. */
   val startupCandidateIndexBytes: Long = 1024L*1024*1024
+  /** The GIN index over the word lists of the search rows (migration 036), built by the operator's script or by a start
+    * on a small archive. */
+  val wordIndex = "ch_search_words_fts"
+  /** The operator's script that builds the word lists and [[wordIndex]] beside a serving release. */
+  val wordListsScript = "chronicle/scripts/build-036-search-words.sql"
+  /** The most rows of ch_search_chunks and of ch_sources for which a start builds the word lists itself, inside its
+    * transaction under the service's statement timeout (30 s): 10,000 lists are 9 to 12 s at the measured 0.9 to 1.2 ms
+    * a passage, the metadata lists of 50,000 heads about 7 s at 0.14 ms. */
+  val startupWordRows: Int = 10000
+  val startupWordHeads: Int = 50000
   /** Startup diagnostics of imperative accounts: the active ones, which are suspended while the master switch
     * is off, and the rows whose TOTP secret was sealed with a key other than `keyId`. */
   def activeImperativeAccounts(c: Connection): Int = Sql.one(c,"SELECT count(*) FROM ponygirls_imperative_users WHERE status='active'")(_.getInt(1)).getOrElse(0)
