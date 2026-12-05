@@ -6,17 +6,20 @@ import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.CandidatePolicy
 import scala.concurrent.duration.*
 
-/** Semantic legs whose scan budget is spent on index entries the reader may not see (spec D22). The fixture puts 400
-  * chunks of another owner nearest the query; a first pass injected to stop after the index's first `ef_search`
-  * candidates (`firstScanTuples` 1) meets only those, as production's 200,000-tuple / 16 MiB pass meets ≥ 200,000
-  * staged, in-flight or unvacuumed rows, or the rows a narrow filter rejects. Reader `a` sees 13 sessions (230 chunks):
-  * ten of project `main` near the query and three of project `rare` far from it. */
+/** Semantic legs whose scan budget is spent on index entries the reader may not see (spec D22). The fixture puts twice
+  * `ef_search` chunks of another owner (2,000 at production's 1,000) nearest the query; a first pass injected to stop
+  * after the index's first batch of `ef_search` candidates (`firstScanTuples` 1) meets only those, as production's
+  * 200,000-tuple / 16 MiB pass meets ≥ 200,000 staged, in-flight or unvacuumed rows, or the rows a narrow filter
+  * rejects. Fewer hidden chunks than a batch holds would not do: the first batch would reach past them. Reader `a` sees
+  * 13 sessions (230 chunks): ten of project `main` near the query and three of project `rare` far from it. */
 class SemanticLegBudgetTest extends munit.FunSuite {
   override val munitTimeout=2.minutes
   private val query=List(1.0,0.0,0.0)
   private val exactLimit=50
   private val budget=SemanticLegBudget(1,exactLimit,10000,64,5000)
-  private final case class Shared(config: Config,db: Database,archive: PostgresArchive,main: List[UUID],rare: List[UUID]) {
+  /** The chunks of each of the two hidden sessions: one batch of the index scan, so that the two hold twice a batch. */
+  private val hiddenChunks=CandidatePolicy.efSearch
+  private final case class Shared(config: Config,db: Database,archive: PostgresArchive,hidden: List[UUID],main: List[UUID],rare: List[UUID]) {
     def search(budget: SemanticLegBudget) = new PostgresSearch(db,archive,config,budget)
     def archiveIndex(budget: SemanticLegBudget) = new PostgresArchiveIndex(db,archive,config,budget)
   }
@@ -44,11 +47,12 @@ class SemanticLegBudgetTest extends munit.FunSuite {
       assert(archive.publish(claim,chunks))
       receipt.sessionId
     }
-    (0 until 2).foreach(s => publish("c","hidden",(0 until 200).toList.map(i => vector(0.002+0.0002*(s*200+i),i*2.399))))
+    // The hidden chunks lie between 0.002 and 0.252 from the query, nearer than every chunk of reader `a`.
+    val hidden=(0 until 2).toList.map(s => publish("c","hidden",(0 until hiddenChunks).toList.map(i => vector(0.002+0.25*(s*hiddenChunks+i)/(2*hiddenChunks),i*2.399))))
     val main=(0 until 10).toList.map(s => publish("a","main",(0 until 20).toList.map(i => vector(0.3+0.001*(s*20+i),i*2.399))))
     val rare=(0 until 3).toList.map(s => publish("a","rare",(0 until 10).toList.map(i => vector(1.0+0.01*(s*10+i),i*2.399))))
     db.transaction(c => Sql.exec(c,"ANALYZE"))
-    Shared(config,db,archive,main,rare)
+    Shared(config,db,archive,hidden,main,rare)
   }
   private def semantic(mode: SearchMode,project: Option[String]) = SearchQuery("needle",mode,SearchFilter(project,None,None,None,Nil),20,0)
   private def archiveQuery(expression: String,limit: Int) = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true)
@@ -123,7 +127,9 @@ class SemanticLegBudgetTest extends munit.FunSuite {
       Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'c')",group,group)
     }
     try {
-      assertEquals(s.search(SemanticLegBudget.production).search("a",semantic(SearchMode.Semantic,None),Some(query)).total,15)
+      // Through the group reader `a` sees the hidden sessions, nearest of all. The window's total is not asserted: it
+      // is those two sessions alone when their chunks fill the window, as they do at production's values.
+      assertEquals(s.search(SemanticLegBudget.production).search("a",semantic(SearchMode.Semantic,None),Some(query)).hits.take(s.hidden.size).map(_.session.id).toSet,s.hidden.toSet)
       preference(IndexingChoice.Disable)
       val result=s.search(exhausted).search("a",semantic(SearchMode.Semantic,None),Some(query))
       assertEquals((result.total,result.hits.map(_.session.id).toSet),(13,expected))

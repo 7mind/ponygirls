@@ -87,7 +87,10 @@ object CandidatePolicy {
   /** Above `exactScanChunks` the HNSW scan reads this many chunks per window slot before keeping each source's best. */
   val annChunksPerCandidate = 4
   val reciprocalRankConstant = 60
-  val efSearch = 200
+  /** `hnsw.ef_search`, at pgvector's largest value: the HNSW scan returns its rows in batches of this many candidates,
+    * each batch in order of distance, and drops a row of a later batch that is nearer than the last row it returned.
+    * A window of `candidatesPerLeg` rows that all pass the statement's predicate is the first batch. */
+  val efSearch = 1000
   val maxScanTuples = 200000
   val scanMemoryMultiplier = 4
   def rankingLimit(mode: RetrievalMode): Int = if(mode==RetrievalMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg

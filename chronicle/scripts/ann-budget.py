@@ -15,7 +15,7 @@ BACKGROUND = 3000            # cloned sessions of 100 chunks
 TOPIC_SESSIONS = 50          # of them on the query's topic
 TOPICS = 400
 LEG = 1000                   # SearchPolicy.candidatesPerLeg
-PRODUCTION_FIRST_PASS = "SET LOCAL hnsw.iterative_scan=strict_order; SET LOCAL hnsw.ef_search=200; SET LOCAL hnsw.max_scan_tuples=200000; SET LOCAL hnsw.scan_mem_multiplier=4;"
+PRODUCTION_FIRST_PASS = "SET LOCAL hnsw.iterative_scan=strict_order; SET LOCAL hnsw.ef_search=1000; SET LOCAL hnsw.max_scan_tuples=200000; SET LOCAL hnsw.scan_mem_multiplier=4;"
 QUERY = 'topicalpha'
 checks, summary = [], {'invisibleRows': INVISIBLE, 'phases': {}}
 
