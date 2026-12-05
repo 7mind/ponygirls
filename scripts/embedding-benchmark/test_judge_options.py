@@ -32,12 +32,13 @@ class ViewOptions(unittest.TestCase):
                 handle.write(file_name)
         self.exports = {"chronicle": "c", "haystack": "h"}
         run = os.path.join(self.student, "runs", "tuning")
-        os.makedirs(os.path.join(run, "pool"))
+        for name in ("chronicle", "haystack", "queries", "vectors", "rankings", "pool"):
+            os.makedirs(os.path.join(run, name))
         store.write_json(os.path.join(run, "prepare.json"), {"exports": self.exports})
         self.pairs = [{"query_id": "q", "query": "a query", "piece": 0, "piece_id": "x", "passage": "a passage", "summary": None}]
         store.write_lines(os.path.join(run, "pool", "T.jsonl"), self.pairs)
         with contextlib.redirect_stdout(io.StringIO()):
-            student_judge.view(argparse.Namespace(data_dir=self.data, student_dir=self.student, run="tuning", model_dir=self.model))
+            student_judge.view(argparse.Namespace(data_dir=self.data, student_dir=self.student, run="tuning", base=run, model_dir=self.model))
         self.view = student_judge.checked_view(self.student, self.model)
         self.files = {}
         for name, options in (("second", SECOND), ("third", THIRD)):
@@ -80,6 +81,18 @@ class ViewOptions(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.give("second")
         self.assertFalse(os.path.exists(student_judge.options_path(self.view)))
+
+    def test_a_frozen_run_whose_files_changed_is_not_graded(self):
+        self.give("second")
+        with contextlib.redirect_stdout(io.StringIO()):
+            student_judge.freeze(argparse.Namespace(student_dir=self.student, base=os.path.join(self.student, "runs", "tuning"), to="kept"))
+            frozen = os.path.join(self.student, "judges", student_judge.FROZEN_RUNS, "kept")
+            student_judge.view(argparse.Namespace(data_dir=self.data, student_dir=self.student, run="kept", base=frozen, model_dir=self.model))
+        store.write_lines(os.path.join(frozen, "pool", "T.jsonl"), self.pairs + self.pairs)
+        with self.assertRaises(SystemExit) as refused:
+            with contextlib.redirect_stdout(io.StringIO()):
+                student_judge.grade(argparse.Namespace(student_dir=self.student, model_dir=self.model, run="kept", slices="T"))
+        self.assertIn("frozen run", str(refused.exception))
 
     def test_the_record_of_a_judge_s_run_holds_the_view_s_options(self):
         self.give("second")
