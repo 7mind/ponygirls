@@ -44,12 +44,14 @@ private[storage] object PostgresFind {
   private val SnapshotLevels = Set(Connection.TRANSACTION_REPEATABLE_READ, Connection.TRANSACTION_SERIALIZABLE)
   val NoSnapshotText = "find requires a repeatable-read transaction"
 
-  /** What the store says of the records of one page of hits of `text`, one row for each in their order: whether it
-    * holds a current item of the key, and whether that item passes the text's context. */
-  private def verdicts(text: SearchText, keys: Vector[ItemKey], policy: Option[IndexingPolicy]): Part = {
+  /** What the store says of the published revisions of one page of hits of `text`, one row for each in their order:
+    * whether it holds the revision (a current item of the key whose revision is not below it: revisions have no gap),
+    * and whether that item passes the text's context. */
+  private def verdicts(text: SearchText, published: Vector[PublishedRevision], policy: Option[IndexingPolicy]): Part = {
     val context = if (text.context.isEmpty) Part.text("TRUE") else browse(policy, AstNode.And(text.context))
-    sql"""SELECT i.project_id IS NOT NULL AS present,$context AS passes
-      FROM unnest(${strings(keys.map(_.project))}::text[],${strings(keys.map(_.item))}::text[]) WITH ORDINALITY AS h(project_id,item_id,ord)
+    val revisions = strings(published.map(_.revision.toString))
+    sql"""SELECT (i.project_id IS NOT NULL AND i.revision>=h.revision) AS present,$context AS passes
+      FROM unnest(${strings(published.map(_.key.project))}::text[],${strings(published.map(_.key.item))}::text[],$revisions::bigint[]) WITH ORDINALITY AS h(project_id,item_id,revision,ord)
       LEFT JOIN items i ON i.project_id=h.project_id AND i.item_id=h.item_id
       LEFT JOIN item_search s ON s.project_id=i.project_id AND s.item_id=i.item_id ORDER BY h.ord"""
   }
@@ -58,9 +60,9 @@ private[storage] object PostgresFind {
     if (!input.nearest) Vector.empty else {
       val view = index.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
       input.plan.texts.map { text =>
-        Nearest.read(view, text, input.vectors(text.number), input.plan.includeArchived, input.now, input.bounds, keys =>
-          if (keys.isEmpty) Vector.empty else {
-            val statement = verdicts(text, keys, policy)
+        Nearest.read(view, text, input.vectors(text.number), input.plan.includeArchived, input.now, input.bounds, published =>
+          if (published.isEmpty) Vector.empty else {
+            val statement = verdicts(text, published, policy)
             Sql.rows(c, statement.sql, statement.values) { r =>
               if (!r.getBoolean("present")) ContextVerdict.Absent else if (r.getBoolean("passes")) ContextVerdict.Passes else ContextVerdict.Fails
             }
