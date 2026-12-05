@@ -197,7 +197,7 @@ export class ProjectSettings {
     );
   }
 
-  /** Runs under the locks of `withSnapshot`, over the configuration read there. */
+  /** Runs under the global lock and the lock of the project target, over the configuration read there. */
   private writeProject(
     ctx: ConfigurationContext,
     before: ScopedConfiguration,
