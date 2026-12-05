@@ -36,7 +36,7 @@ Evidence: `/home/pavel/work/flakes/debug/20261204-161500-chronicle-search-timeou
 
 After the first review (2026-12-04): O1 is decided by the owner (decision Q73 of the project's inbox). O2 (a), O3 (a),
 O4 (a) and O5 (a) are decided by the coordinator as recommended; each can be changed later without a rebuild, and the
-owner may strike them. O6 is a gate, not a question.
+owner keeps them (decision Q75). O6 is a gate, not a question.
 
 **O1. Stop words (decided by the owner: (a)).** PostgreSQL's `english` configuration drops about 130 common words
 (`to`, `for`, `each`, `is`, `not`, `the`) from the lists and from what is typed. The owner, decision Q73, 2026-12-04:
@@ -56,6 +56,12 @@ word are matched loosely, and names made only of common words are found by meani
   19 % larger, and a phrase of words that most passages hold can run into the `deadline`: `E/06-rate.txt`,
   `E/08-plan.txt`).
 - Rejected by the owner: (c) store every word and ask as `english` (the matching of (a) with the list size of (b)).
+
+O2 to O5 were decided by the campaign's coordinator, as was R64's rule that words joined in one MCP term by an operator
+character or a colon are a phrase. The owner keeps all five (decision Q75, 2026-12-04): "Keep all five. Further detail
+choices of this kind are the assistant's: it records each in the specification's change list and files in the inbox
+only what is costly to reverse (anything built into stored data, the API model, or another campaign's contract)." The
+change list is section 14.
 
 **O2. How a word match is shown as evidence (decided: (a)).** The API model has two kinds of evidence, `Literal` and
 `Semantic`.
@@ -737,7 +743,9 @@ timestamp, then id.
 
 **R48. The ranking gets a name.** `PostgresArchiveIndex.ranking = ArchiveRanking.named("postgres-words-1", <the
 present score form>)`. A score now says something else than under the release before, so its relevance cursors
-(version 3, no name) are refused `invalid` once after the upgrade, in every mode; column-ordered cursors are not
+(version 3, no name) are refused `invalid` once after the upgrade, in every mode, `mode:lexical` included: the check
+stands on the order of the page, not on its mode **[C `ArchiveIndex.scala:163-165`]**, and R40's "unchanged" speaks of a
+request's statement and result, not of a cursor that the release before issued. Column-ordered cursors are not
 affected. `ArchiveRanking.unnamed` stays: `ArchiveIndexContract` forges a foreign cursor with it **[C
 `ArchiveIndexContract.scala:547`]**.
 
@@ -765,12 +773,13 @@ change of membership **[P: of 150 sampled lost conversations a word, 0 to 24 hav
 keeps
 the bitmap of a frequent word exact.
 
-**R69. Statements without a hybrid word operand keep their text.** The corpus is one text for every statement today
+**R69. Statements without a hybrid text operand keep their text.** The corpus is one text for every statement today
 **[C `ArchiveIndex.scala:292`]**. It carries `i.words AS metadata_words` only when the statement has a text operand in
 hybrid mode that has a word. Every other statement reads neither the metadata lists nor `ch_search_words` and has the
 text it has without this campaign: the list page of the Archive view (no text operand; every open tab polls it), a
-statement of fields only, `mode:lexical`, `mode:semantic`, a hybrid statement whose operands have no word, and the
-count of the visible pieces (`visibleCount`).
+statement of fields only, `mode:lexical`, `mode:semantic`, and the count of the visible pieces (`visibleCount`). A
+hybrid statement whose text operands have no word reads neither list as well, but its text changes: such an operand
+has no lexical part at all (R9, R41, O5 (a)), so the statement names no fragment table either (R40).
 
 *Tests.*
 - `ArchiveWordSearchTest` (PostgreSQL): R7's table and R8's examples through `browse` in hybrid mode with a vector that
@@ -858,7 +867,8 @@ first word to the last byte of the code point whose fold holds the last characte
 `words(operand)` stand nowhere, the place of `parts(operand)` chosen the same way. So for typed `toString`, whose
 parts R8 does not ask, a `toString` in the text is marked and an earlier `to string` is not. (Left: a piece that
 matched by stem or in its summary, and whose text holds `to string` and no `toString`, gets that place; the pure
-function does not know the store's stop words.) The evidence is
+function does not know the store's stop words.) An operand without a word has no place (R9); an unpaired surrogate,
+which no store holds, counts three bytes, as in `TextFold.occurrence`. The evidence is
 `ArchiveSourceMatch(published view, span, Literal, operand, None)` with
 - the place in the piece's text, moved by the piece's span start (a piece's text is the bytes of its span **[C
   `ProblemPassages.scala:63`]**; a text whose byte length is not the span's fails the read `projection`), or
@@ -903,6 +913,7 @@ Paragraphs are named by their first words: other branches edit the same files an
    membership is unbounded over published pieces and HEAD metadata."
 3. "Literal evidence is binary …": the last sentence becomes "Dashboard Lexical substring retrieval remains distinct
    from MCP's published-passage websearch/RRF algorithm; Dashboard Hybrid and MCP read the same word lists."
+   The clause after the semicolon holds only when U4 is on `main` too: U3 writes the sentence without it (section 12).
 4. "Each `ArchiveSourceMatch{view,span,kind,operand,summary}` …": "Literal evidence selects actual HEAD messages using
    PostgreSQL whole-field `lower`/`strpos`, never metadata fragments or a fabricated first chunk." becomes "In
    Lexical, literal evidence selects actual HEAD messages using PostgreSQL whole-field `lower`/`strpos`, never metadata
@@ -984,7 +995,7 @@ metadata values by the same rule (their words computed in the adapter or stored)
 literal rule. So its question Q-C8 (the literal scan at an archive's size) no longer concerns the default mode, only
 `mode:lexical` and Find. Whether Q254 covers this is O3: as worded it does ("ranking and the lexical query language
 are backend-defined"), but it was decided for `SearchIndex` while the archive's operands were port-fixed; the
-coordinator decided O3 (a), and the owner may strike it. Two differences of the stores to tell that campaign:
+coordinator decided O3 (a), and the owner keeps it (Q75). Two differences of the stores to tell that campaign:
 PostgreSQL stems and cuts at case, `words-v1` does
 neither; `WordRule`'s word class differs from `words-v1`'s in 2,410 scalar values (section 2). No contradiction with
 that campaign's decisions was found.
@@ -1007,10 +1018,16 @@ quoted phrase (from a `"` to the next `"` or the end), or a run of characters th
   `words` of the rest joined by single spaces, `"`.
 - A phrase is emitted as `"`, its `words` joined by single spaces, `"`.
 - The items are joined by single spaces.
+- *Whitespace* in this requirement is exactly six characters, U+0009 to U+000D and U+0020: the ones that separate
+  items in PostgreSQL's parser. Every other character, a no-break or an ideographic space included, belongs to its run
+  or its phrase and is cut by `words`, as PostgreSQL reads such a run as one item today **[O
+  `…/out/76-websearch-spaces.txt`, `77-websearch-ascii-spaces.txt`, `79-websearch-more.txt`: the six and 23 other space
+  and control characters, on production's server, own strings; that no further character separates is inferred, I]**.
 
 So `gateway_deploy.py` becomes `"gateway deploy py"`, `-flake.lock terraform` becomes `-"flake lock" "terraform"`,
 `statement_timeout OR lock_timeout` becomes `"statement timeout" or "lock timeout"`, and an item without a word
-becomes `""`, which PostgreSQL drops as it drops a stop word. No case cut on this side (O4).
+becomes `""`, which PostgreSQL drops as it drops a stop word; a run of dashes alone has nothing after its dashes and
+stays as it is (`-`, `--`). No case cut on this side (O4).
 
 **R63. The syntax survives where there is nothing to cut.** For a text made of words of small ASCII letters and
 digits, `or`, dashes, quotes and spaces in any arrangement *in which no dash stands directly after a letter or a
@@ -1028,8 +1045,18 @@ grouping; `or` inside quotes is a stop word of the phrase.
 search finds the word in paths, file names, dotted names and URLs, where today it returns 4 of the 746 conversations
 that the whole-word rule lost for `terraform` and 3 of 1,051 for `gateway` **[F7, `…/out/72-mcp-lexical-totals.txt`]**.
 The parts of a camel-case name in a passage are found when typed as words. Scores change (a list holds each word
-twice); scores are the store's (Q254). Spellings of `or` other than the word between spaces (`or.`) are operands, not
-operators.
+twice); scores are the store's (Q254). A run that is exactly `or`, between whitespace or quotes and in any
+ASCII case, is the operator, as today (`"a"or"b"`); `or.`, which PostgreSQL reads as the operator today when a term
+follows, is an operand, and its word a stop word **[O `…/out/79-websearch-more.txt`]**.
+
+Words joined inside one run by `!`, `&`, `|`, `(`, `)` or `:` are a phrase. PostgreSQL's parser ends an item at each
+of these characters, so today `fn(arg)`, `alpha|beta` and `key:value` are two terms joined by AND; rewritten they are
+`"fn arg"`, `"alpha beta"` and `"key value"`, and a leading dash negates the whole run (`-fn(arg) xray`: today
+`!fn & arg & xray`, rewritten `!(fn <-> arg) & xray`) **[O `…/out/78-websearch-operator-characters.txt`,
+`80-websearch-closing-parenthesis.txt`: each of the six between two words that are no stop words]**. It is the
+hyphen's case again (R63): the run is cut as stored text is. The generator of R63 has none of these characters. A
+passage that holds the two words apart is found today and not afterwards. (Ruling of the campaign's coordinator,
+2026-12-04, kept by the owner (decision Q75); the alternative was to end a run at these characters as PostgreSQL does.)
 
 *What is lost against today.* A hyphenated or dotted term whose words are all stop words: stored `use for-each here`
 holds today the lexeme `for-each`, which typed `for-each` matches; the rewrite gives `"for each"`, an empty query, no
@@ -1040,7 +1067,14 @@ A term with one word that is no stop word still matches (`read-only` is asked as
 need). Hybrid: the nearest pieces as today, joined to their lists by id; the lexical leg takes its best
 `candidatesPerLeg` pieces from `ch_search_words` (profile compatible, list matches, authorized, scope) and joins
 `ch_search_chunks` for the vectors of those. The empty query lists the sessions with a piece, as today (every search
-row has a list, R20). The scope's predicate stands on the list row's `session_id`.
+row has a list, R20). It is the typed text being empty, tested where today's code tests it **[C `Search.scala:322`]**;
+every other typed text is bound rewritten. A text without a lexeme (`->`, `!=`, blanks only) is no empty query: it
+matches nothing in lexical mode, today and rewritten alike; the rewrites are `-""`, `""` and the empty text **[O
+`…/out/81-empty-tsquery.txt`, `82-rewritten-arrow.txt`: production's server, own strings]**. The scope's predicate
+stands on the list row's `session_id`. Today's lexical leg tests the vector's dimension before its limit **[C
+`Search.scala:339`]**; the list row has no vector, so the leg selects without that test and keeps it where it joins
+`ch_search_chunks`. This move changes the candidates only where a piece of a compatible profile holds a vector of
+another dimension **[I]**.
 
 **R66.** `PostgresSearch.searchLegacy` (the suites' oracle) computes `ch_passage_words(ch.value)` in its statement and
 takes the same rewritten text, so that it stays the oracle of the same rule.
@@ -1057,7 +1091,10 @@ is no stop word still matches" (plain words, phrases, OR, minus, hyphenated and 
 `flake.lock`, on the same published corpus through `search` before and after the rewrite; the before side is today's
 statement kept in the test) and "specified: a hyphenated or dotted term made only of stop words matched before and
 matches nothing now" (`for-each`, `it.each`: the before side finds the session, the after side has no hit; O1) (R64,
-R65). The property case of R63 generates its texts without a dash directly after a letter or digit and asserts, as a
+R65); and "specified: words joined by an operator character or a colon in one run were joined by AND and are a
+phrase now" (`fn(arg)`, `key:value`: a session that holds the two words apart is found before and not after, one that
+holds them adjacent both times; R64).
+The property case of R63 generates its texts without a dash directly after a letter or digit and asserts, as a
 fixed value, that `a-x1` is rewritten to `"a x1"`. `SearchIndexContract`: unchanged
 assertions must pass (they assert nothing a store defines). `McpSearchGuidanceTest`: R67.
 
@@ -1115,6 +1152,14 @@ the searches); U3 only runs it. U3 and U4 can run at the same time, and the seco
 strings and the
 browser test can be a second agent's work on the same branch; they land with the server change, never before it.
 U1 is small enough to precede everything in one short session; U2 is the largest (three suites and two scripts).
+
+**Rulings for U3 and U4** (2026-12-04, before either was built; section 14). The clause "; Dashboard Hybrid and MCP
+read the same word lists" of `CONTRACT.md`'s item 3 holds only when both units are on `main`: neither writes it, the
+coordinator adds it then. "`SearchIndexTest` (PostgreSQL cases)" in U4's row means what the PostgreSQL leg of
+`SearchIndexContract` needs to store its corpus (a searched word stands in the chunk JSON's `text`); the contract's
+assertions are not edited. Test fixtures that both units need are extended beside what is there; the second unit to
+land rebases. `ArchiveIndexContract` and the port's wording change only as sections 7 and 10 state: what would bind
+another store beyond that goes to the owner first (Q75).
 
 **Files of the plan that other branches changed in the last two days** (`git log --all --since="2 days ago"`, commits
 not on `main` at the base; read 2026-12-04 20:25 UTC):
@@ -1216,3 +1261,40 @@ by text. The coordinator applied the texts below; they were not reviewed again.
 | C2-E | The report predicate of a failed batch agrees with R68 (a chunk without `tags` is inside the domain) | R34 | reader B, not blocking; the coordinator's wording |
 | C2-F | `FROMJSON` is inferred, not in the cited table; the error text for a `tags` that is an object | O1, R68 | reader B, not blocking; the coordinator's wording |
 
+**While U1 was built and reviewed (2026-12-04).** U1's author listed the behaviour that R59 and R62 left open. An
+independent reader traced the code against R1 to R5, R9, R59 and R62 and found nothing that blocks; the unit's tests
+killed all 24 mutations of a list that was fixed before the code existed (`…/campaign/review-u1/`). The texts below are
+the coordinator's.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U1-A | The six characters that separate items | R62 | the author's open choice (Java's whitespace and space characters), ruled otherwise on measurements of PostgreSQL's parser |
+| U1-B | A run of dashes alone stays as it is | R62 | the author's choice, as the prototype; accepted |
+| U1-C | An operand without a word has no place; an unpaired surrogate counts three bytes | R59 | the author's choices, as `TextFold.occurrence`; accepted |
+| U1-D | Words joined in one run by an operator character of a tsquery or by a colon were joined by AND and are a phrase; U4's case for it | R64, tests of section 11 | found by the coordinator while checking U1-A; measured; R62 itself is unchanged |
+| U1-E | Which `or` is the operator | R64 | U1's reader, not blocking; measured |
+
+U1's reader checked the author's correction and these texts (`…/campaign/review-u1/REVIEW-2.md`). The correction passed.
+Of the texts one sentence of R64 blocked: its example `a|b` holds a stop word, and the closing parenthesis had been
+measured only at the end of a run. Both are corrected here, the second by a further measurement
+(`…/out/80-websearch-closing-parenthesis.txt`); the sentence on `or.` and the word "whitespace" in R62 were made
+exact as the reader noted. These last corrections were not reviewed again.
+
+**Before U3 and U4 were built (2026-12-04).** A drafting agent wrote their briefs and review material from this document
+and reported where it leaves behaviour open or disagrees with itself. The rulings below are the coordinator's (decision
+Q75).
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| Q75 | The owner keeps O2 to O5 and R64's phrase rule, and says who decides further detail choices | section 1, R64 | decision Q75 |
+| P-A | A hybrid statement whose text operands have no word names no fragment table and reads no list: its text changes | R69 | R69's list against R9, R40, R41 and O5 (a); the drafting agent's report |
+| P-B | An unnamed relevance cursor is refused once in `mode:lexical` too | R48 | R40 against R48; read in the code |
+| P-C | "The empty query" is the typed text; a text without a lexeme matches nothing, today and rewritten | R65 | the drafting agent's report; measured |
+| P-D | The dimension test of the lexical leg stays at its join | R65 | the drafting agent's report; the coordinator's ruling |
+| P-E | Who writes item 3's clause on MCP; what U4's row means by `SearchIndexTest`; shared fixtures; the port's wording | section 12 | the drafting agent's report; the coordinator's rulings |
+
+An independent reader checked these texts before they landed (`…/campaign/review-spec/CHECK-3.md`). It blocked one
+sentence of R65: the measurement cited for the rewrite of `->` had bound `-`, and the rewrite is `-""`. That was
+measured since (`…/out/82-rewritten-arrow.txt`) and the sentence corrected. Its notes were applied: the lines cited in
+R48, R69's heading, two sentences that still said the owner may strike a choice, a pointer at item 3 of section 10,
+and the wording of R65's inference. These corrections were not reviewed again.

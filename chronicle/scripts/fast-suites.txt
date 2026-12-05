@@ -79,3 +79,4 @@ chronicle.TransientRecordDummyTest
 chronicle.UploadRulesTest
 chronicle.UploadStoreDummyTest
 chronicle.WindowReuseDummyTest
+chronicle.WordRuleTest

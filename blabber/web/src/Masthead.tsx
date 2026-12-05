@@ -134,8 +134,8 @@ function ConnectionIndicator({ view, now }: { view: ConnectionView; now: () => n
   </div>;
 }
 
-/** The masthead's search field (9.8, choice 10): Enter searches every room of which the account is a member; never while
- * typing. Offline (9m) and once the page's version is no longer served (N14) it searches nothing. Narrow, an icon opens the
+/** The masthead's search field (9.8, choice 10): Enter searches its query string as typed (`query.ts`; without a
+ * `room:` term every room of which the account is a member); never while typing. Offline (9m) and once the page's version is no longer served (N14) it searches nothing. Narrow, an icon opens the
  * search page instead (N13). */
 function MastSearch({ offline, updateRequired, search }: { offline: boolean; updateRequired: boolean; search(query: string): void }) {
   const [query, setQuery] = useState("");
