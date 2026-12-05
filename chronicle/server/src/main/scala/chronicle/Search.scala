@@ -312,35 +312,51 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchStatement = statement(reader,q,vector,LegPass.Index)
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass): SearchStatement = statement(reader,q,vector,pass,None)
   /** `scope`: the sessions the read is confined to ([[scoped]]). The predicate stands on the piece's own `session_id`,
-    * beside the authorization of the piece's session, so that a plan reaches a scope's pieces through their index. */
+    * beside the authorization of the piece's session, so that a plan reaches a scope's pieces through their index.
+    *
+    * The text is matched against the pieces' word lists (`ch_search_words`: one row a search row, with the search
+    * row's generation, session, revision and profile and the chunk's ordinal beside the list), rewritten term by term
+    * as the lists are cut ([[WordRule.websearch]]). Lexical mode reads the lists alone. In hybrid a candidate's
+    * `document` is its list: the nearest pieces are joined to theirs, and the lexical leg takes its best pieces from
+    * the lists and joins the search rows for their vectors. Semantic mode reads no list. `ch` is the row a leg selects
+    * by: a search row in a semantic leg, a list row where the text selects. */
   private def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String]): SearchStatement = {
     val (fs,fp)=filter(q.filter,None); val (in,ids)=within("ch.session_id",scope)
     // OFFSET 0 keeps the live authorization check inside the ordered index scan, before its limit: the row is a piece of
     // the published generation, whose revision's metadata the filters read.
     val authorized=s"(SELECT true FROM ch_sources s CROSS JOIN LATERAL(${GenerationRows.publishedInfo("s.id","s.published","ch")}) r WHERE s.id=ch.session_id AND ${archive.indexVisible}$fs OFFSET 0)"
     val acl: List[Sql.Param]=List(reader,reader,reader)++fp
-    val lexicalPredicate=if(q.query.nonEmpty) "ch.document @@ websearch_to_tsquery('english',?) AND " else ""
-    val lexicalArgs: List[Sql.Param]=(if(q.query.nonEmpty) List(q.query) else Nil)++acl
-    val fields="ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,ch.document,ch.embedding"
+    // The empty query is the typed text being empty; every other typed text is bound rewritten.
+    val text=WordRule.websearch(q.query)
+    val lexicalPredicate=if(q.query.nonEmpty) "ch.words @@ websearch_to_tsquery('english',?) AND " else ""
+    val lexicalArgs: List[Sql.Param]=(if(q.query.nonEmpty) List(text) else Nil)++acl
+    val listed="ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal"
     if(q.mode==SearchMode.Lexical) {
-      SearchStatement(s"WITH candidates AS(SELECT $fields,ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) AS lex FROM ch_search_chunks ch WHERE $lexicalPredicate$authorized$in),scored AS(SELECT *,lex AS score FROM candidates),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,${SearchPolicy.tieBreakSql("")})",List(q.query)++lexicalArgs++ids)
+      SearchStatement(s"WITH candidates AS(SELECT $listed,ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) AS lex FROM ch_search_words ch WHERE $lexicalPredicate$authorized$in),scored AS(SELECT *,lex AS score FROM candidates),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,${SearchPolicy.tieBreakSql("")})",List(text)++lexicalArgs++ids)
     } else {
       val dimensions=SearchPolicy.dimensions(config)
       val queryVector=SearchPolicy.vector(vector.getOrElse(throw DomainError("unavailable","query embedding unavailable")),config)
-      val (ann,annArgs)=pass match {
+      val hybrid=q.mode==SearchMode.Hybrid
+      val fields=if(hybrid) "ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding" else "ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,ch.document,ch.embedding"
+      val (nearest,annArgs)=pass match {
         case LegPass.Index =>
-          (s"ann AS MATERIALIZED(SELECT $fields FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg})",
+          (s"SELECT $fields FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}",
             List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++acl++ids++List(queryVector))
         case LegPass.Exact =>
-          (s"ann AS MATERIALIZED(SELECT $fields FROM ${visibleChunks(fs)} AND vector_dims(ch.embedding)=$dimensions$in ORDER BY ch.embedding <=> ?::vector,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})",
+          (s"SELECT $fields FROM ${visibleChunks(fs)} AND vector_dims(ch.embedding)=$dimensions$in ORDER BY ch.embedding <=> ?::vector,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}",
             acl++List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++ids++List(queryVector))
       }
-      val (legs,legArgs)=if(q.mode==SearchMode.Hybrid && q.query.nonEmpty) {
-        (s",lexical AS MATERIALIZED(SELECT $fields FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $lexicalPredicate$authorized$in ORDER BY ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++lexicalArgs++ids++List(q.query))
+      // In hybrid both legs give a piece the same row, so that their union holds it once: the list row's ordinal (the
+      // chunk's own; a search row of a release before migration 028 has none) and the list as `document`.
+      val ann=if(hybrid) s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearest) near JOIN ch_search_words list ON list.id=near.id)" else s"ann AS MATERIALIZED($nearest)"
+      val (legs,legArgs)=if(hybrid && q.query.nonEmpty) {
+        // A list row has no vector: the leg takes its best pieces without the test of the vector's dimension, which
+        // stands where the search rows are joined, so that no vector of another dimension reaches a distance.
+        (s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND $lexicalPredicate$authorized$in ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++lexicalArgs++ids++List(text))
       } else (",candidates AS(SELECT * FROM ann)",Nil)
       // Shared executable reranking retains the exact original-vector/RRF/entity algorithm.
       val mode=if(q.mode==SearchMode.Semantic) RetrievalMode.Semantic else RetrievalMode.Hybrid
-      SearchStatement(s"WITH $ann$legs,"+CandidateSql.rerankCtes(mode,"session_id",SearchPolicy.tieBreak),annArgs++legArgs++List(q.query,q.query,queryVector),ann=true)
+      SearchStatement(s"WITH $ann$legs,"+CandidateSql.rerankCtes(mode,"session_id",SearchPolicy.tieBreak),annArgs++legArgs++List(text,text,queryVector),ann=true)
     }
   }
   /** The leg's visible set from the source side (the session index, not the vector index): pieces of the published

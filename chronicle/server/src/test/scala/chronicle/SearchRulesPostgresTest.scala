@@ -721,6 +721,127 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     assert(unplaced.size==40 && sessions.size==124 && reads>800 && some>200,measured)
   }}
 
+  /** A published session of owner `a` (a source of its own, `namespace`) whose one piece is `chunk`'s text, summary
+    * and tags. The fixture stores the piece's `document` as the product does, from the same three fields. */
+  private def piece(store: PostgresStore,namespace: String,text: String,summary: String,tags: List[String]): UUID = {
+    val session=store.archive.ingest("a",snapshot(namespace,plain,List("synthetic"))).sessionId
+    val claim=store.archive.claim(Set(store.config.profile),ClaimScope.Owner("a"),300).get
+    assertEquals(claim.sessionId,session)
+    store.storePublication(claim,List(IndexedChunk(Chunk(UUID.randomUUID(),session,text,summary,tags,Nil,0.0),ProblemPublicationFixtures.vector)))
+    session
+  }
+  private val lexicalPage=100
+  private def lexicalQuery(text: String): SearchQuery = SearchQuery(text,SearchMode.Lexical,unfiltered,lexicalPage,0)
+  /** The sessions reader `a` finds for a typed text in lexical mode, through [[PostgresSearch.search]]. */
+  private def found(store: PostgresStore,text: String): Set[UUID] = {
+    val result=store.search.search("a",lexicalQuery(text),None)
+    val sessions=result.hits.map(_.session.id).toSet
+    assertEquals(result.total,sessions.size,text); assertEquals(result.countScope,SearchCountScope.ExactMatches,text)
+    sessions
+  }
+  /** The sessions the lexical statement of [[PostgresSearch]] found before the word lists (the word-search
+    * specification, section 11: "the before side is today's statement kept in the test"): the typed text as it is
+    * typed against the pieces' `document`, under the same authorization, paged by the production page statement. */
+  private def foundBefore(store: PostgresStore,text: String): Set[UUID] = {
+    val authorized=s"(SELECT true FROM ch_sources s CROSS JOIN LATERAL(${GenerationRows.publishedInfo("s.id","s.published","ch")}) r WHERE s.id=ch.session_id AND ${store.postgres.indexVisible} OFFSET 0)"
+    val fields="ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,ch.document,ch.embedding"
+    val before=SearchStatement(s"WITH candidates AS(SELECT $fields,ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) AS lex FROM ch_search_chunks ch WHERE ch.document @@ websearch_to_tsquery('english',?) AND $authorized),scored AS(SELECT *,lex AS score FROM candidates),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,${SearchPolicy.tieBreakSql("")})",
+      List(text,text,"a","a","a"))
+    val page=store.search.pageStatement(before,lexicalQuery(text))
+    store.db.transaction(c => Sql.rows(c,page.sql,page.args*)(r => Option(r.getObject("session_id",classOf[UUID]))).flatten.toSet)
+  }
+
+  test("specified: a lexical search finds a word inside a path, a file name and a camel-case name") { database { store =>
+    val path=piece(store,"words-path","the unit is deploy/team-services/gateway_deploy.py as written","synthetic",Nil)
+    val file=piece(store,"words-file","edit ArchiveIndex.scala next","synthetic",Nil)
+    val camel=piece(store,"words-camel","class PostgresArchiveIndex goes first","synthetic",Nil)
+    val summarized=piece(store,"words-summary","nothing of that kind","kept in SummaryIndex.scala",List("synthetic","tag.gateway"))
+    val expected=List[(String,Set[UUID])](
+      // A word inside a path and a file name; the term with punctuation is the phrase of its words (R64).
+      "gateway" -> Set(path,summarized),"services" -> Set(path),"gateway_deploy.py" -> Set(path),"deploy.gateway" -> Set.empty,"team-services/gateway" -> Set(path),
+      // A typed term is not cut at a change of case (O4): the compound, in any case; the parts are found when typed as words.
+      "ArchiveIndex" -> Set(file),"archiveindex" -> Set(file),"ARCHIVEINDEX.SCALA" -> Set(file),"postgresarchiveindex" -> Set(camel),
+      "archive index" -> Set(file,camel),"\"archive index\"" -> Set(file,camel),"\"index archive\"" -> Set.empty,"postgres" -> Set(camel),"scala" -> Set(file,summarized),
+      // The summary and the tags are in the list as the text is (R16), each a run of its own (R17).
+      "summary index" -> Set(summarized),"\"index scala\"" -> Set(file,summarized),"tag" -> Set(summarized),"\"kind kept\"" -> Set.empty,"\"scala synthetic\"" -> Set.empty,
+      "chive" -> Set.empty)
+    assertEquals(expected.map((text,_) => text -> found(store,text)),expected)
+    // What the word lists add: the statement before them finds the word in none of these places.
+    assertEquals(foundBefore(store,"gateway"),Set.empty[UUID]); assertEquals(foundBefore(store,"archive index"),Set.empty[UUID])
+  }}
+
+  test("regression: a term with a word that is no stop word still matches") { database { store =>
+    val phrase=piece(store,"kept-phrase","copper bridge over the river","synthetic",Nil)
+    val separated=piece(store,"kept-separated","copper narrow bridge","synthetic",Nil)
+    val tunnel=piece(store,"kept-tunnel","copper tunnel","synthetic",Nil)
+    val bridge=piece(store,"kept-bridge","plain bridge","synthetic",Nil)
+    val hyphenated=piece(store,"kept-hyphenated","the mount is read-only today","synthetic",Nil)
+    val dotted=piece(store,"kept-dotted","update flake.lock and commit","synthetic",Nil)
+    val expected=List[(String,Set[UUID])](
+      "copper" -> Set(phrase,separated,tunnel),"bridges" -> Set(phrase,separated,bridge),"copper bridge" -> Set(phrase,separated),"\"copper bridge\"" -> Set(phrase),
+      "copper OR plain" -> Set(phrase,separated,tunnel,bridge),"copper or plain" -> Set(phrase,separated,tunnel,bridge),"copper tunnel OR plain bridge" -> Set(tunnel,bridge),
+      "copper -bridge" -> Set(tunnel),"bridge -\"copper bridge\"" -> Set(separated,bridge),"-copper bridge" -> Set(bridge),"\"the river\"" -> Set(phrase),
+      "read-only" -> Set(hyphenated),"flake.lock" -> Set(dotted),"-read-only mount" -> Set.empty,"commit -flake.lock" -> Set.empty,"flake.lock OR read-only" -> Set(hyphenated,dotted),
+      // A text without a lexeme is no empty query: it matches nothing, before and now (R65).
+      "->" -> Set.empty,"!=" -> Set.empty,"   " -> Set.empty,"the" -> Set.empty)
+    assertEquals(expected.map((text,_) => text -> foundBefore(store,text)),expected)
+    assertEquals(expected.map((text,_) => text -> found(store,text)),expected)
+    // The empty query lists the sessions with a piece.
+    assertEquals(found(store,""),Set(phrase,separated,tunnel,bridge,hyphenated,dotted))
+  }}
+
+  test("specified: a hyphenated or dotted term made only of stop words matched before and matches nothing now") { database { store =>
+    val hyphenated=piece(store,"stop-hyphenated","use for-each here","synthetic",Nil)
+    val dotted=piece(store,"stop-dotted","call it.each in the test","synthetic",Nil)
+    val before=List[(String,Set[UUID])]("for-each" -> Set(hyphenated),"it.each" -> Set(dotted))
+    assertEquals(before.map((text,_) => text -> foundBefore(store,text)),before)
+    assertEquals(before.map((text,_) => text -> found(store,text)),before.map((text,_) => text -> Set.empty[UUID]))
+    // The other words of the same pieces are found as before.
+    assertEquals(found(store,"use"),Set(hyphenated)); assertEquals(found(store,"test"),Set(dotted))
+  }}
+
+  test("specified: words joined by an operator character or a colon in one run were joined by AND and are a phrase now") { database { store =>
+    val calledAdjacent=piece(store,"joined-call","call fn(arg) first","synthetic",Nil)
+    val calledApart=piece(store,"apart-call","fn takes one arg","synthetic",Nil)
+    val keyedAdjacent=piece(store,"joined-key","set key:value there","synthetic",Nil)
+    val keyedApart=piece(store,"apart-key","the key has no value","synthetic",Nil)
+    val before=List[(String,Set[UUID])]("fn(arg)" -> Set(calledAdjacent,calledApart),"key:value" -> Set(keyedAdjacent,keyedApart),"fn|arg" -> Set(calledAdjacent,calledApart),"key&value" -> Set(keyedAdjacent,keyedApart))
+    val now=List[(String,Set[UUID])]("fn(arg)" -> Set(calledAdjacent),"key:value" -> Set(keyedAdjacent),"fn|arg" -> Set(calledAdjacent),"key&value" -> Set(keyedAdjacent))
+    assertEquals(before.map((text,_) => text -> foundBefore(store,text)),before)
+    assertEquals(now.map((text,_) => text -> found(store,text)),now)
+    // The two words as two terms are joined by AND, as before.
+    assertEquals(found(store,"fn arg"),Set(calledAdjacent,calledApart)); assertEquals(foundBefore(store,"fn arg"),Set(calledAdjacent,calledApart))
+  }}
+
+  /** Two published sessions of one piece each, of equal vectors. The first one's chunk, and so its list, holds
+    * `listedword`; its old `document` columns are set to hold `documentword`, which its chunk does not. */
+  private def listedAndDocument(store: PostgresStore): (UUID,UUID) = {
+    val listed=piece(store,"lists-listed","listedword in the chunk","synthetic",Nil)
+    val other=piece(store,"lists-other","another chunk","synthetic",Nil)
+    store.db.transaction { c =>
+      assertEquals(Sql.exec(c,"UPDATE ch_chunks ch SET document=to_tsvector('english','documentword') FROM ch_generations g WHERE g.id=ch.generation AND g.session_id=?",listed),1)
+      assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET document=to_tsvector('english','documentword') WHERE session_id=?",listed),1)
+    }
+    (listed,other)
+  }
+  private val scoreTolerance=1e-12
+  /** Hybrid: both sessions are in the window by their vectors; the lexical credit, the reciprocal of the first lexical
+    * rank, goes to the piece whose list holds the text, and a text that only the old column holds earns none. */
+  private def creditsTheList(listed: UUID,other: UUID,read: SearchQuery => SearchResult): Unit = {
+    def scores(text: String): Map[UUID,Double] = read(SearchQuery(text,SearchMode.Hybrid,unfiltered,lexicalPage,0)).hits.map(hit => hit.session.id -> hit.score).toMap
+    val (withList,withDocument,withNeither)=(scores("listedword"),scores("documentword"),scores("neitherword"))
+    assertEquals(withNeither.keySet,Set(listed,other))
+    assertEqualsDouble(withList(listed)-withNeither(listed),1.0/(SearchPolicy.reciprocalRankConstant+1),scoreTolerance); assertEqualsDouble(withList(other),withNeither(other),scoreTolerance)
+    assertEquals(withDocument,withNeither)
+  }
+
+  test("specified: lexical and hybrid search read the pieces' word lists, and the old document column not at all") { database { store =>
+    val (listed,other)=listedAndDocument(store)
+    assertEquals(foundBefore(store,"documentword"),Set(listed)); assertEquals(foundBefore(store,"listedword"),Set.empty[UUID])
+    assertEquals(found(store,"listedword"),Set(listed)); assertEquals(found(store,"documentword"),Set.empty[UUID])
+    creditsTheList(listed,other,store.search.search("a",_,Some(ProblemPublicationFixtures.vector)))
+  }}
+
   /** A session of the archive as a case ingests it: by the layout before epochs or by epochs, and its revisions in
     * their order, the last of which is its head. */
   private final case class Planned(label: String,legacy: Boolean,revisions: List[IngestRequest]) {
