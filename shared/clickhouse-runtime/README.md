@@ -242,13 +242,14 @@ its user holds what its deletes need ("Who can run a pass"): a user that does no
    an instant in milliseconds), each the greater of the recorded one and its own, and the longer of the recorded
    horizons and its own. The row is the unit's only write: a pass that moves no floor and collects no staged table
    takes no slot, and the unit of a pass over staged tables takes one where it commits. When another writer's
-   commit takes its slot the unit is made again, 8 times in all at the most; only then does the pass go on without a unit of its own, at the floor
+   commit takes its slot the unit is made again, `CollectionLimits.floorAttempts` times in all at the most; only
+   then does the pass go on without a unit of its own, at the floor
    and the stage floor that are recorded.
 2. At the floor the pass goes by, where that is above 0 and above the floor at which this engine has seen every
    delete of `control` remove what it named, and where the wait before the table's first delete answers `Yes`
-   (`Collector.quiet`): for the keys in buckets (a bucket is a hash of kind and key; "Cost" has how many there
+   (`Collector.quiet`): for each bucket of the keys (a bucket is a hash of kind and key; "Cost" has how many there
    are, and that nothing bounds one), the
-   superseded versions; then, when that delete has ended, the deletes left alone. Last the headers below the floor.
+   superseded versions and then the deletes left alone. Last the headers below the floor.
 3. For each staged table that declares what names its stages: the rows of its unnamed stages that were opened before
    the recorded stage floor. **No stage is removed by a pass before a unit has committed that records a stage floor
    above that stage's clock**: the pass's own unit of step 1, which it commits first also where the slot floor does
@@ -271,10 +272,9 @@ remove what it named at a floor does not look there again while the floor stays.
 
 **What units are promised beside a pass and after it.**
 
-- Every unit whose head is not below a floor reads its one state, whole: no read returns a row that a unit
-  deleted, none lacks a row its snapshot holds, whichever parts a delete has rewritten when the read runs. A unit
-  whose head a floor has passed is not answered from what the pass left: every read that the store answers checks
-  the recorded floor and fails `unit-too-long` below it ("Every read checks the floor"). What a unit at or above
+- A unit whose head a floor has passed is not answered from what the pass left: a read gives a unit rows of the
+  store only where a check of the recorded floor found no floor above the unit's head, and a read that this check
+  refuses fails `unit-too-long` ("Every read checks the floor"). What a unit at or above
   the floor reads is the state at its head provided no block is published after the server has forgotten the
   token of the slot it was sent for ("What remains believed"). This is why the deletes are two and in this
   order. A statement removes part after part; with the rule as one statement ("everything at or below the floor but
@@ -293,7 +293,7 @@ remove what it named at a floor does not look there again while the floor stays.
   class of a constraint's refusal where the server refused the block; `outcome-unknown`, as where its deadline
   passed before the unit was resolved: "What it guarantees", "Isolated"). In one process the
   floor's unit waits its turn in the writers' queue. A unit's head is below a floor only where time did not keep
-  it from one, and such a unit is refused at its next read that the store answers, `unit-too-long`
+  it from one, and a read that a check of the recorded floor refuses fails `unit-too-long`
   ("Every read checks the floor" below). No unit is admitted a read later than the engine's unit duration after
   its opening read, and no commit begins later, as before collection: such a read fails `unit-too-long`, and so
   does such a commit, before its block is sent. How long the unit's `work` runs is not bounded by that.
@@ -447,10 +447,8 @@ block: that is the proviso, and it stays open until a pass waits for the commits
 - *The token leaves the window*, once the window has taken 100 000 later entries: the blocks that landed after it
   and the tokens that were used up without a block, which take places in the window as blocks do ("The relation").
   This needs no collected slot and waits for no horizon of a collector. The server holds a naming block from its
-  constraints on; its slot is taken
-  meanwhile, by the unit of the pass itself (a pass over staged tables alone takes slot `C` and moves no slot
-  floor) or by any other unit; a pass finds the stage unnamed and below its stage floor and removes its rows; and
-  once the window has passed the token the block is published beside the header that holds its slot. No part was
+  constraints on; a pass finds the stage unnamed and below its stage floor and removes its rows; and
+  once the window has passed the token the block is published in its slot. No part was
   emptied. How old the stage must be for a pass to take it is that pass's rule and no wait of the block's: a
   collector whose staging horizon is shorter than the writer's can take a stage that the writer has just recorded.
 - *The slot's part is deleted.* A pass whose floor is above the slot removes its header and its rows; the server
@@ -482,7 +480,7 @@ twice that horizon wherever it is at least the bound. What the pass records is t
 recorded before and its candidate (`Collector.move`): a longer staging horizon gives a pass, and every later one
 once it is recorded, an earlier candidate, and lowers no stage floor that is recorded. Chosen too early for a writer
 whose staging horizon is longer than the pass's, that writer is
-refused, where it records, a stage it would have recorded, and stages its rows again. A writer that had recorded
+refused, where it records, a stage it would have recorded. A writer that had recorded
 the stage at a head below `C`, and whose block the server publishes late, is refused nothing where it records:
 its block finds its slot taken, by the pass's unit or by another, and is dropped while that slot's token is
 retained; what its caller is told depends on what resolved the call (`conflict-with-writer`, the class of a constraint's
@@ -527,9 +525,7 @@ its stamp was read:
   its opening read for the stages it opens: a stage that it opens inside it, also after the correction,
   carries that stamp, on whichever side of `T` that lies. It is not below `T` where the unit's opening read
   followed the pass's and the clock did not go back between the two. Where it did, the unit's stamp can be
-  below `T`: a clock that is set right in two steps reads less than `T` after the first, an engine opened anew
-  then, which has no earlier reading to hold this one against, opens a unit at head `C` or later, and the stage
-  that this unit opens inside it, whose age is nothing, is refused by `T`. A stage of a staging call that had
+  below `T`. A stage of a staging call that had
   read the clock before the correction carries that reading, on whichever side of `T` it lies. The
   engine's fault does not reach these: it is raised by a reading that shows the clock gone back, and neither
   opening a stage so nor recording one makes a reading (a unit that the same engine opens after the correction
@@ -551,7 +547,8 @@ is below `C`, is not published once the staged delete was evaluated). That holds
 the proviso above and no further: a block that the server had judged when the clock stepped, and publishes after the token
 of its slot was forgotten, names what such a pass removed, and under a stepped clock a pass can take a stage of any age,
 so that the block need not have been held for as long as a stage takes to grow old ("What it rests on"; "What remains
-believed"). What is lost by the step itself is every write that records a stage whose stamp is below `T`, as every
+believed"). What the step itself costs is every stage whose stamp is below `T`, which `record` refuses in a unit
+whose head has `T`, as every
 stamp is that is read from the clock while it is behind `T`: a stamp read once the clock has reached `T` is not
 below it.
 **An operator has no remedy today**: the row only rises, and no command lowers it. The command, which lowers the stage
@@ -635,8 +632,8 @@ before the head moved and publishes only after the token of its slot was forgott
 the first entry).
 
 *A reading unit* is the other thing a floor should not overtake. The horizon is no fence against that, and it
-is not what keeps such a reader from a wrong answer. Every read that the store answers checks the recorded
-floor, and a reader below it is refused ("Every read checks the floor").
+is not what keeps such a reader from a wrong answer. A read gives a unit rows of the store only where a check of
+the recorded floor found no floor above the unit's head ("Every read checks the floor").
 
 **The rule, and its grounds: a pass collects only with a horizon of at least twice the stale bound of the table the
 engine verified where it started**, and is refused `store-layout` otherwise, before it records a floor
