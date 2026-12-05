@@ -110,6 +110,14 @@ class McpSearchGuidanceTest extends munit.FunSuite {
     List("read_message_context","related_sessions","ingest_status","whoami").foreach(name => assert(!properties(name).contains("sessionIds") && !properties(name).contains("producerSessionId"),name))
   }}
 
+  // Specified (owner decision Q83): a caller learns from the tool list by which passages a session is ranked when a
+  // query matches very many, and what to do about it.
+  test("Blackbox-GoodCommunication: MCP discovery tells by which passages a session is ranked when a query matches more passages than a search ranks") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
+    val listed=rpc(f,"tools/list",Json.obj()).hcursor.get[List[Json]]("tools").toOption.get
+    val description=listed.find(_.hcursor.get[String]("name").contains("search_sessions")).get.hcursor.get[String]("description").toOption.get
+    includes(description,"A lexical query, and hybrid's lexical leg, that matches more than 200000 passages still finds and counts every matching session but ranks each session by its first 8 matching passages: add a word to rank by all.")
+  }}
+
   // Specified (CH-M1): the scope and the producer's id through the tools; the port's rules are SearchIndexContract's.
   test("Blackbox-GoodCommunication: search_sessions, list_facets and search_tags are scoped by sessionIds and producerSessionIds; get_session, get_chunks and get_messages read the session a producer's id names") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
     def source(producer: String,subagent: Option[String],tag: String): IngestRequest = { val base=Fixtures.snapshot(); base.copy(source=base.source.copy(producerSessionId=producer,subagentId=subagent),metadata=base.metadata.copy(tags=List(tag))) }
