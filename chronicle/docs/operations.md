@@ -608,9 +608,10 @@ below).
   creates objects. From step 2 on the triggers list everything the serving release writes. A batch locks the search
   rows it lists until it commits and never waits for a row: a search row that the serving release is deleting at that
   moment is passed over. So the script cannot deadlock with a statement of the serving release; a delete of the
-  serving release (a retirement, a purge) that meets a row of the running batch waits for that one batch, about a
-  second. A row that was passed over is gone when its deletion commits; if the deletion is rolled back the row has no
-  list, and the next run lists it. The script can be interrupted at any point and run again; what exists is passed
+  serving release (a retirement, a purge) that meets a row of a running batch waits for that batch, about a
+  second, and can meet several batches one after another. A row that was passed over is gone when its deletion
+  commits; if the deletion is rolled back the row has no list, and the next run lists it. The script can be
+  interrupted at any point and run again; what exists is passed
   over. Several sessions can share step 3: `-v from=<uuid> -v until=<uuid>` confines a run to the search rows with
   `from < id < until`, and such a run ends after step 3 (`range-complete`, with
   `BUILD036.range.search_rows_without_list`: how many search rows of its range have no list); a last run without them
@@ -646,7 +647,7 @@ below).
   previous release must not serve beside it.
 - **Cost.** From step 2 on, the release that serves pays for the list of every search row it inserts: about 0.8 to
   0.95 ms a row on the test host, so about 0.4 to 0.6 s for a statement of 500 search rows. Estimates for an archive
-  of 5.8 million search rows, from measurements on a loaded test host and not on production: 3 to 4 minutes for the
+  of 5.9 million search rows, from measurements on a loaded test host and not on production: 3 to 4 minutes for the
   index, about 18 GB of disk and write-ahead log of the same order while it runs (step 3's duration: "How long"
   above). A batch's row locks write each listed search row's page once more: besides the lists' own write-ahead log
   expect up to the search table's heap again (3.9 GB) in page images per checkpoint interval; an estimate, not
