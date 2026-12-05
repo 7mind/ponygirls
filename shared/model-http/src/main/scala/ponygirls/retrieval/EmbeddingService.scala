@@ -2,12 +2,19 @@ package ponygirls.retrieval
 
 import cats.effect.{IO,Resource}
 import java.time.Instant
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 
 /** How an embedding operation is reached, without the identity of what it serves: the full operation URL, the explicit
   * credential reference and the bounds of one call, as [[EmbeddingEndpoint]] has them. With a space it is an endpoint. */
 final case class EmbeddingTransport(operationUrl: String,credentialFile: String,deadline: FiniteDuration,maxResponseBytes: Int,maxBatch: Int,maxInputBytes: Int,maxRequestBytes: Int) {
   override def toString: String = "EmbeddingTransport(<redacted>)"
+  /** The transport's own bounds, those [[EmbeddingEndpoint.validate]] sets for the same members: a full HTTP operation
+    * URL, a credential reference, a deadline of at most a day, positive byte bounds and a batch of 1 to 1024. Else
+    * `config`. A service checks them where it reads its configuration, before anything is bound. */
+  def validate(): Unit = {
+    JsonHttp.operationUri(operationUrl)
+    RetrievalChecks(credentialFile.nonEmpty && deadline>Duration.Zero && deadline<=1.day && maxResponseBytes>0 && maxRequestBytes>0 && maxInputBytes>0 && maxBatch>=1 && maxBatch<=1024,"config","invalid embedding bounds")
+  }
   def endpoint(space: EmbeddingSpace): EmbeddingEndpoint =
     EmbeddingEndpoint(operationUrl,space.model,space.revision,space.dimensions,space.sendDimensions,space.documentPrefix,space.queryPrefix,space.normalization,credentialFile,deadline,maxResponseBytes,maxBatch,maxInputBytes,maxRequestBytes)
 }
@@ -68,12 +75,20 @@ trait BoundEmbedding {
     * dimensions.
     *
     * '''What keeps vectors of another model out''' (reported identities). A call fails `model-identity`, and gives no
-    * vector, unless its answer carries the bound manifest's id in [[EmbeddingService.SpaceHeader]]: an answer without
-    * the stamp or with another one is not accepted, whatever it holds. While the state is `Changed`, a call fails
-    * `model-identity` without reaching the service. So a caller that binds its index's profile to the manifest never
-    * stores, and never ranks by, a vector made under another one; a query whose embedding fails so is `unavailable`
-    * as any failed query embedding is ([[QueryVector]]), and an indexing attempt that fails so is returned with its
-    * back-off as any failed attempt is ([[IndexingWorker]]). */
+    * vector, unless its answer carries exactly one header [[EmbeddingService.SpaceHeader]] whose value is the bound
+    * manifest's id (a header's value as HTTP defines it: the whitespace around it on the wire is no part of it). An
+    * answer without the stamp, with another one or with two is not accepted, whatever it holds: its body is not read.
+    * This check alone is what keeps another model's vectors out, and it holds for every call.
+    *
+    * '''The hold''' spares the service calls that could only be refused: a call that begins while the state is
+    * `Changed`, and a call that comes to its turn (its running slot, immediately before the caller's `admit`) while
+    * it is, fails `model-identity` without reaching the service and without running `admit`. A call that was admitted
+    * before the state changed may still reach the service; its answer is refused by its stamp.
+    *
+    * So a caller that binds its index's profile to the manifest never stores, and never ranks by, a vector made
+    * under another one; a query whose embedding fails so is `unavailable` as any failed query embedding is
+    * ([[QueryVector]]), and an indexing attempt that fails so is returned with its back-off as any failed attempt is
+    * ([[IndexingWorker]]). */
   def client(maxConcurrent: Int,maxQueued: Int,telemetry: EmbeddingTelemetry): IO[EmbeddingClient]
 }
 
@@ -91,8 +106,10 @@ object ManifestLedgerStore {
   }
 }
 
-/** What a service's log is told of its embedding identity: ids and fixed codes, the model's name, revision and
-  * dimensions; never an address, a credential or a text of an answer. */
+/** What a service's log is told of its embedding identity: ids, fixed codes and dimensions, and a manifest's model
+  * and revision. Those two are texts their publisher chose: a line gives each as a JSON string, so that no control
+  * character and no line end of them reaches a log as such. A line never holds the address or the credential of the
+  * service, a prefix, or a text of any other answer. */
 enum ManifestEvent {
   /** At start: the service reports the manifest adopted last. */
   case Kept(id: String)
@@ -109,11 +126,16 @@ enum ManifestEvent {
   case Restored(id: String)
   def line: String = this match {
     case Kept(id) => s"embedding manifest kept id=$id"
-    case Adopted(replaced,manifest) => s"embedding manifest adopted id=${manifest.id} model=${manifest.space.model} revision=${manifest.space.revision} dimensions=${manifest.space.dimensions} replaced=${replaced.getOrElse("none")}: what the index holds under another embedding space is embedded again"
+    case Adopted(replaced,manifest) => s"embedding manifest adopted id=${manifest.id} ${ManifestEvent.named(manifest)} replaced=${replaced.getOrElse("none")}: what the index holds under another embedding space is embedded again"
     case Unverified(id,code) => s"embedding manifest unverified id=$id code=$code: the saved manifest stays bound"
-    case Changed(bound,reported) => s"embedding service reports another manifest bound=$bound reported=${reported.id} model=${reported.space.model} revision=${reported.space.revision} dimensions=${reported.space.dimensions}: embedding is held; restart to adopt"
+    case Changed(bound,reported) => s"embedding service reports another manifest bound=$bound reported=${reported.id} ${ManifestEvent.named(reported)}: embedding is held; restart to adopt"
     case Restored(id) => s"embedding manifest verified again id=$id"
   }
+}
+object ManifestEvent {
+  /** A manifest's model and revision as JSON strings, and its dimensions. */
+  private def named(manifest: EmbeddingManifest): String =
+    s"model=${io.circe.Json.fromString(manifest.space.model).noSpaces} revision=${io.circe.Json.fromString(manifest.space.revision).noSpaces} dimensions=${manifest.space.dimensions}"
 }
 
 /** What a service's start makes of the manifest saved last and of what its embedding service reports. */
