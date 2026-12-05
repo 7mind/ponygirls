@@ -17,7 +17,10 @@ export type ControlsAnswer = { readonly kind: "controls"; readonly controls: Col
 export type TextAnswer = { readonly kind: "text"; readonly text: string } | Unanswered;
 
 export interface Collector {
-  /** The collector's state and how it treats the directory `path` (absolute). Changes nothing. */
+  /**
+   * The collector's state and how it treats the directory `path` (absolute), or that there is no collector to
+   * speak of: none configured, a disabled one, one without visible state. Changes nothing.
+   */
   summary(path: string): Promise<SummaryAnswer>;
   /** Hold collection and uploads back; queued uploads are kept. */
   pause(): Promise<ControlsAnswer>;

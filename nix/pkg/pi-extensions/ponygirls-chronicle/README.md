@@ -28,7 +28,8 @@ The state is the worst that applies:
 | `failing · 3 uploads stopped`, `· 2 conflicts`, `· reports not accepted`, `· 2 uploads failed`, `· server not reached` | The first that applies, in this order. |
 | `not running · last scan 3h 5m ago` | No process holds the collector's daemon lock: nothing is collected. |
 | `status unreadable` | The collector did not answer as expected. The `Error` fact holds its failure code or the reason (a timeout, an answer that does not fit). |
-| `not installed`, `disabled`, `no collector state here` | The collector's command is not in this session's environment; the collector is disabled in its configuration; no collector state is visible (it never ran, or a sandbox hides it). |
+| `not installed` | The collector's command, or its configuration, is not in this session's environment: a host without the collector, or a sandbox. The fact says which. |
+| `disabled`, `no collector state here` | The collector is disabled in its configuration; no collector state is visible (it never ran, or a sandbox hides it). |
 | `reading the collector's status` | The session started and the first answer has not arrived. |
 
 Quarantined files are shown in the facts and do not change the state.
@@ -138,7 +139,7 @@ nothing asks the collector.
   every session of the host and outlive the Pi session that set them.
 - Resuming does not start a daemon that is not running, and does not retry
   stopped or conflicting uploads.
-- Without the collector's program, with a disabled collector or without
-  visible collector state the extension shows its quiet row, notifies nothing
-  and keeps asking once a minute: the program may appear.
+- Without the collector's program or configuration, with a disabled collector
+  or without visible collector state the extension shows its quiet row,
+  notifies nothing and keeps asking once a minute: the collector may appear.
 - The extension registers no tool and adds nothing to the model's context.

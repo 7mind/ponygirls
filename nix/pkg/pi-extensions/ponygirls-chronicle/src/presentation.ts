@@ -104,7 +104,8 @@ function summaryState(summary: CollectorSummary, now: number): FactsState {
 export function chronicleState(reading: Reading, now: number): FactsState {
   switch (reading.kind) {
     case "none": return { text: "reading the collector's status", state: "settled" };
-    case "absent": return { text: "not installed", state: "settled" };
+    case "absent":
+    case "unconfigured": return { text: "not installed", state: "settled" };
     case "disabled": return { text: "disabled", state: "settled" };
     case "uninitialized": return { text: "no collector state here", state: "settled" };
     case "failed": return { text: "status unreadable", state: "error" };
@@ -219,6 +220,7 @@ function withoutSummary(reading: Exclude<Reading, { kind: "summary" }>): Fact[] 
   switch (reading.kind) {
     case "none": return [];
     case "absent": return [{ label: "Collector", value: [{ text: "its command was not found in this session's environment" }] }];
+    case "unconfigured": return [{ label: "Collector", value: [{ text: "no collector configuration in this session's environment" }] }];
     case "disabled": return [{ label: "Collector", value: [{ text: "disabled in its configuration" }] }];
     case "uninitialized": return [{ label: "Collector", value: [{ text: "no state is visible here: it has not run yet, or a sandbox hides its state" }] }];
     case "failed": return [{ label: "Error", value: [{ text: printed(reading.reason), state: "error" }] }];

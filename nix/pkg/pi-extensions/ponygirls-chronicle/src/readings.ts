@@ -15,6 +15,7 @@ export const PANE_INTERVAL_MS = 5_000;
 export type Reading =
   | { readonly kind: "none" }
   | { readonly kind: "absent"; readonly at: number }
+  | { readonly kind: "unconfigured"; readonly at: number }
   | { readonly kind: "disabled"; readonly at: number }
   | { readonly kind: "uninitialized"; readonly at: number }
   | { readonly kind: "failed"; readonly reason: string; readonly at: number }
@@ -166,6 +167,7 @@ export class Readings {
       case "summary": return { kind: "summary", summary: answer.summary, project: project.path, at };
       case "failed": return { kind: "failed", reason: answer.reason, at };
       case "absent":
+      case "unconfigured":
       case "disabled":
       case "uninitialized": return { kind: answer.kind, at };
     }

@@ -127,7 +127,8 @@ test("a reading that fails keeps nothing of the one before it, and the next one 
   await settled();
   assert.equal(s.readings.last.kind, "summary");
   const cases: readonly [MemoryCollector["mode"], object][] = [
-    ["failed", { kind: "failed", reason: "spool-busy" }], ["absent", { kind: "absent" }], ["disabled", { kind: "disabled" }], ["uninitialized", { kind: "uninitialized" }],
+    ["failed", { kind: "failed", reason: "spool-busy" }], ["absent", { kind: "absent" }], ["unconfigured", { kind: "unconfigured" }],
+    ["disabled", { kind: "disabled" }], ["uninitialized", { kind: "uninitialized" }],
   ];
   for (const [mode, expected] of cases) {
     s.collector.mode = mode;

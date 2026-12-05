@@ -6,10 +6,12 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test, { after } from "node:test";
+import { chronicleOverview } from "../src/presentation.ts";
 import { ANSWER_LIMIT_BYTES, ANSWER_TIMEOUT_MS, PROGRAM_ON_PATH, PROGRAM_VARIABLE, ProgramCollector, collectorProgram } from "../src/program.ts";
 import { collectorSuite, programSuite } from "./collector-suite.ts";
 import { fakeProgram, type FakeProgram, type FakeWorld } from "./fake-program.ts";
-import { COUNTERS, HEALTHY, MemoryCollector, PROJECT, summaryFor } from "./fixtures.ts";
+import { Readings } from "../src/readings.ts";
+import { COUNTERS, HEALTHY, HOME, MemoryCollector, NOW, PROJECT, summaryFor } from "./fixtures.ts";
 
 const DEADLINE_MS = 5000;
 const shared = fakeProgram("exec");
@@ -213,4 +215,16 @@ test("readings run one process at a time, in the order they were asked for", asy
   const answers = await Promise.all([collector.summary(fake.directory), collector.statusText(), collector.summary(fake.directory)]);
   assert.deepEqual(answers.map((answer) => answer.kind), ["summary", "text", "summary"]);
   assert.deepEqual(fake.log(), ["start --summary", "end --summary", "start --status", "end --status", "start --summary", "end --summary"]);
+});
+
+// The normal state of a sandboxed session and of a host without the collector's Home Manager module.
+test("a collector without its configuration file says so: the row is the settled `not installed`, not a failure", async (t) => {
+  const { fake, collector } = world(t, { mode: "unconfigured" });
+  const readings = new Readings({ collector, project: { kind: "resolved", path: fake.directory }, clock: () => NOW });
+  const overview = chronicleOverview(await readings.refresh(), { now: NOW, home: HOME });
+  assert.deepEqual(overview.state, { text: "not installed", state: "settled" });
+  assert.deepEqual(overview.facts, [[{ label: "Collector", value: [{ text: "no collector configuration in this session's environment" }] }]]);
+  assert.deepEqual(overview.actions, [{ key: "enter", label: "status", command: "chronicle" }]);
+  assert.deepEqual(await collector.summary(fake.directory), { kind: "unconfigured" });
+  assert.deepEqual(await collector.pause(), { kind: "failed", reason: "config-read-failed" });
 });

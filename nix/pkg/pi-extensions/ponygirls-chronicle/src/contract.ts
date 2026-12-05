@@ -85,6 +85,8 @@ export interface CollectorSummary {
 
 /** What `--summary PATH --json` prints with exit status 0. */
 export type SummaryReply =
+  /** The collector's configuration file does not exist: a host or a sandbox without the collector. */
+  | { readonly kind: "unconfigured" }
   | { readonly kind: "disabled" }
   | { readonly kind: "uninitialized" }
   | { readonly kind: "summary"; readonly summary: CollectorSummary };
@@ -205,6 +207,7 @@ function json(output: string): unknown {
 /** The answer to `--summary PATH --json`, or an Error that names what does not fit. */
 export function decodeSummaryReply(output: string): SummaryReply {
   const offered = fields(json(output), "the answer");
+  if (offered.configured === false) return { kind: "unconfigured" };
   if (offered.enabled === false) return { kind: "disabled" };
   if (offered.initialized === false) return { kind: "uninitialized" };
   return { kind: "summary", summary: summary(offered) };
