@@ -21,6 +21,12 @@ let
     inherit (endpoint) endpoint model revision timeoutSeconds maxResponseBytes;
     credentialFile = "${credentialDir}/${name}-key";
   };
+  # The embedding block states its identity in one of two ways, as the server reads it (chronicle.EmbeddingBlock):
+  # declared, by all of these options (sendDimensions with them, false unless set), or reported, by manifestUrl alone.
+  # The server takes a key with the value null for a stated key: a block is rendered with the keys of its kind only.
+  embeddingDeclared = [ "model" "revision" "dimensions" "queryPrefix" "documentPrefix" ];
+  embeddingStates = key: cfg.embedding.${key} != null;
+  embeddingReported = embeddingStates "manifestUrl";
   serverSettings = {
     listenHost = cfg.listenAddress;
     listenPort = cfg.port;
@@ -49,9 +55,11 @@ let
       // indexingPolicy.renderFlags cfg.indexing;
     inherit (cfg.limits) maxBodyBytes maxFiles maxFileBytes maxMessages sessionTtlSeconds;
     annotation = endpointJson "annotation" cfg.annotation // { inherit (cfg.annotation) requestPolicy; };
-    embedding = endpointJson "embedding" cfg.embedding // {
-      inherit (cfg.embedding) dimensions sendDimensions queryPrefix documentPrefix;
-    };
+    embedding = if embeddingReported
+      then builtins.removeAttrs (endpointJson "embedding" cfg.embedding) [ "model" "revision" ] // { inherit (cfg.embedding) manifestUrl; }
+      else endpointJson "embedding" cfg.embedding // {
+        inherit (cfg.embedding) dimensions sendDimensions queryPrefix documentPrefix;
+      };
   } // accounts.renderAccounts accounts.accountsJsonKeys.camel cfg.accounts "${credentialDir}/${accountsKeyName}";
   serverConfig = pkgs.writeText "chronicle-server.json" (builtins.toJSON serverSettings);
   migrationConfig = pkgs.writeText "chronicle-migrate.json" (builtins.replaceStrings [ credentialDir ] [ "/run/credentials/chronicle-migrate.service" ] (builtins.toJSON serverSettings));
@@ -117,10 +125,13 @@ in
     embedding = lib.mkOption {
       type = lib.types.submodule {
         options = endpointOptions // {
-          dimensions = lib.mkOption { type = lib.types.ints.positive; description = "Exact model output dimensions, validated at startup and indexing."; };
-          sendDimensions = lib.mkOption { type = lib.types.bool; default = false; description = "Send the optional OpenAI dimensions request parameter only for models supporting output truncation. dimensions always validates the actual/stored vector length, even when this flag is false."; };
-          queryPrefix = lib.mkOption { type = lib.types.str; description = "Model-specific query instruction prefix (explicitly empty if none)."; };
-          documentPrefix = lib.mkOption { type = lib.types.str; description = "Model-specific document prefix, distinct from query prefix when required."; };
+          manifestUrl = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Address of the embedding server's manifest (embedding-manifest-v1), for an identity the embedding server reports: set it alone, with model, revision, dimensions, queryPrefix and documentPrefix left null and sendDimensions left false. It has the scheme, host and port of endpoint (the endpoint's credential is sent to it); the server refuses another origin. Chronicle asks it at every start and while it runs, and holds embedding while the embedding server reports another identity. After a start that adopted another identity the affected owners keep their earlier profile until they rebuild their archive index. Not beside the managed embedding role of this host (models.embedding, nix/nixos/chronicle-models.nix): the role derives the manifest it serves from this block's dimensions, sendDimensions, queryPrefix and documentPrefix and gives the block its model and revision, so the block stays declared, and other services name the role's manifest, <endpoint>/manifest, as theirs. Null: the identity is declared by those options."; };
+          model = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Served model name, of a declared identity."; };
+          revision = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Operator-pinned deployment/model revision of a declared identity. After a start with another identity the affected owners keep their earlier profile until they rebuild their archive index."; };
+          dimensions = lib.mkOption { type = lib.types.nullOr lib.types.ints.positive; default = null; description = "Exact model output dimensions of a declared identity, validated at startup and indexing."; };
+          sendDimensions = lib.mkOption { type = lib.types.bool; default = false; description = "Send the optional OpenAI dimensions request parameter only for models supporting output truncation. dimensions always validates the actual/stored vector length, even when this flag is false. Part of a declared identity: beside manifestUrl it stays false and is not rendered, and true is refused."; };
+          queryPrefix = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Model-specific query instruction prefix of a declared identity (explicitly empty if none)."; };
+          documentPrefix = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Model-specific document prefix of a declared identity, distinct from query prefix when required."; };
         };
       };
     };
@@ -163,6 +174,8 @@ in
         { assertion = !cfg.database.ssdTuning; message = "Chronicle: database.ssdTuning has been retired; configure measured ponygirls.servicePostgres.randomPageCost, effectiveIoConcurrency and maintenanceIoConcurrency explicitly. Chronicle no longer owns cluster tuning."; }
         { assertion = !cfg.database.manageLocal; message = "Chronicle: implicit manageLocal has been retired. Migrate logically into the explicit shared servicePostgres provider and supply its connection fields/readinessUnit."; }
         { assertion = cfg.database.manageLocal || cfg.database.jdbcUrl != ""; message = "Chronicle: external database requires jdbcUrl and a preinstalled vector extension."; }
+        { assertion = if embeddingReported then !(lib.any embeddingStates embeddingDeclared) && !cfg.embedding.sendDimensions else lib.all embeddingStates embeddingDeclared; message = "Chronicle: embedding states either manifestUrl (the embedding server reports its identity; sendDimensions stays false) or all of model, revision, dimensions, queryPrefix and documentPrefix (the configuration declares it), never both and never neither."; }
+        { assertion = !(embeddingReported && cfg.models.embedding.enable); message = "Chronicle: embedding.manifestUrl is not set beside the managed embedding role (models.embedding.enable): the role derives the manifest it serves from this block's dimensions, sendDimensions, queryPrefix and documentPrefix and gives the block its model and revision, so the block stays declared."; }
       ] ++ accounts.accountsAssertions {
         context = "Chronicle";
         settings = cfg.accounts;

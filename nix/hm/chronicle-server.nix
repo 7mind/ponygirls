@@ -122,7 +122,7 @@ in {
     setupDependencies = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; description = "External units that provision runtime credentials; wanted, not required."; };
     serverDependencies = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; description = "Additional managed user units, for example an independently configured embedding server."; };
     restartTriggers = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; description = "Nonsecret revision files whose changes require a server restart."; };
-    settings = lib.mkOption { type = lib.types.attrsOf json.type; description = "Chronicle server settings, excluding the database connection supplied below. All credentials must be runtime file references."; };
+    settings = lib.mkOption { type = lib.types.attrsOf json.type; description = "Chronicle server settings, excluding the database connection supplied below. All credentials must be runtime file references. They are written to the server's file as given: embedding is the server's own block, which states its identity either by model, revision, dimensions, sendDimensions, queryPrefix and documentPrefix (declared) or by manifestUrl alone, where the embedding server publishes its manifest (reported); the server refuses a block of both kinds or of neither at its start."; };
     passwords = lib.mkOption {
       default = { };
       type = lib.types.attrsOf (lib.types.submodule {

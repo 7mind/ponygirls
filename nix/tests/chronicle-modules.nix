@@ -97,6 +97,26 @@ let
   rejectedCapacity = field: value: !(builtins.tryEval (builtins.getAttr field (invalidCapacity field value).smind.services.chronicle.indexing)).success;
   disabledServer = server { };
   sendDimensions = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.embedding.sendDimensions = true; });
+  # The embedding block by who states the identity of what the endpoint serves: the configuration (declared: model,
+  # revision, dimensions, queryPrefix and documentPrefix, sendDimensions with them) or the embedding server
+  # (reported: manifestUrl in their place).
+  embeddingAccess = { endpoint = "http://127.0.0.1:8001/v1/embeddings"; credentialFile = "/run/secrets/embedding-key"; };
+  embeddingIdentity = { model = "embedding-model"; revision = "test-v1"; dimensions = 768; queryPrefix = "query: "; documentPrefix = "document: "; };
+  embeddingManifest = { manifestUrl = "http://127.0.0.1:8001/v1/embeddings/manifest"; };
+  withEmbedding = embedding: server { smind.services.chronicle = serverConfig.smind.services.chronicle // { inherit embedding; }; };
+  reportedServer = withEmbedding (embeddingAccess // embeddingManifest);
+  embeddingRule = "Chronicle: embedding states either manifestUrl (the embedding server reports its identity; sendDimensions stays false) or all of model, revision, dimensions, queryPrefix and documentPrefix (the configuration declares it), never both and never neither.";
+  managedRoleRule = "Chronicle: embedding.manifestUrl is not set beside the managed embedding role (models.embedding.enable): the role derives the manifest it serves from this block's dimensions, sendDimensions, queryPrefix and documentPrefix and gives the block its model and revision, so the block stays declared.";
+  embeddingFailures = embedding: map (a: a.message) (ownAssertions (withEmbedding embedding));
+  # What the files hold, key for key: the declared block as it was rendered before a reported one existed.
+  renderedAccess = { endpoint = "http://127.0.0.1:8001/v1/embeddings"; credentialFile = "/run/credentials/chronicle.service/embedding-key"; timeoutSeconds = 60; maxResponseBytes = 4194304; };
+  # The managed embedding role beside a block that names a manifest.
+  managedRole = {
+    enable = true; repository = "example/embedding"; revision = "0123456789abcdef0123456789abcdef01234567"; apiKeyFile = "/run/secrets/embedding-key"; maxModelLength = 8192;
+    files = { "config.json" = lib.fixedWidthString 64 "0" ""; "tokenizer_config.json" = lib.fixedWidthString 64 "0" ""; "tokenizer.json" = lib.fixedWidthString 64 "0" ""; "model.safetensors" = lib.fixedWidthString 64 "0" ""; };
+    manifest = { name = "Fixture embedding"; nativeDimensions = 768; matryoshka = [ ]; pooling = "mean"; };
+  };
+  reportedBesideManagedRole = server { smind.services.chronicle = serverConfig.smind.services.chronicle // { embedding = embeddingAccess // embeddingManifest; models.embedding = managedRole; }; };
   retiredSsd = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.database.ssdTuning = true; });
   insecureServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle.publicUrl = "http://example.net"; });
   privateHttpServer = server (lib.recursiveUpdate serverConfig { smind.services.chronicle = { publicUrl = "http://192.168.50.10:47330"; allowInsecureHttp = true; }; });
@@ -211,11 +231,32 @@ assert enabledServer.systemd.services.chronicle.requires == [ "chronicle-migrate
 assert enabledServer.systemd.services.chronicle-migrate.requires == [ "ponygirls-database-chronicle.service" ];
 assert !enabledServer.smind.services.chronicle.embedding.sendDimensions;
 assert sendDimensions.smind.services.chronicle.embedding.sendDimensions;
+# The embedding block states its identity in exactly one way. A reported block leaves sendDimensions at its default,
+# false, which states nothing; true beside manifestUrl is refused, as every other identity option is. Both kinds at
+# once, neither, and a declared block with an option missing are refused with the rule, which names the options.
+assert embeddingFailures (embeddingAccess // embeddingIdentity) == [ ] && embeddingFailures (embeddingAccess // embeddingIdentity // { sendDimensions = true; }) == [ ];
+assert ownAssertions reportedServer == [ ] && !reportedServer.smind.services.chronicle.embedding.sendDimensions;
+assert embeddingFailures (embeddingAccess // embeddingManifest // { sendDimensions = true; }) == [ embeddingRule ];
+assert embeddingFailures (embeddingAccess // embeddingIdentity // embeddingManifest) == [ embeddingRule ] && embeddingFailures embeddingAccess == [ embeddingRule ];
+assert lib.all (option: embeddingFailures (embeddingAccess // embeddingManifest // { ${option} = embeddingIdentity.${option}; }) == [ embeddingRule ]
+  && embeddingFailures (embeddingAccess // builtins.removeAttrs embeddingIdentity [ option ]) == [ embeddingRule ]) (builtins.attrNames embeddingIdentity);
+assert builtins.elem "embedding-key:/run/secrets/embedding-key" reportedServer.systemd.services.chronicle.serviceConfig.LoadCredential;
+# Beside the managed embedding role, which derives its manifest from the block's declared options, manifestUrl is refused.
+assert builtins.elem managedRoleRule (map (a: a.message) (ownAssertions reportedBesideManagedRole));
 assert lib.any (a: !a.assertion && lib.hasPrefix "Chronicle: database.ssdTuning" a.message) retiredSsd.assertions;
 assert !enabledServer.services.postgresql.enable;
 assert !(builtins.elem 47330 enabledServer.networking.firewall.allowedTCPPorts);
 assert enabledServer.services.nginx.virtualHosts."chronicle.example.net".locations."/".proxyWebsockets;
-pkgs.runCommandLocal "chronicle-modules-test" { nativeBuildInputs = [ pkgs.jq ]; } ''
+pkgs.runCommandLocal "chronicle-modules-test" {
+  nativeBuildInputs = [ pkgs.jq ];
+  declaredEmbedding = builtins.toJSON (renderedAccess // embeddingIdentity // { sendDimensions = false; });
+  reportedEmbedding = builtins.toJSON (renderedAccess // embeddingManifest);
+} ''
+  # The embedding block of each kind, key for key, in the server's file and in the migration's: a declared one has no
+  # manifestUrl, a reported one none of the six identity keys (sendDimensions among them).
+  jq -e --argjson block "$declaredEmbedding" '.embedding == $block' ${configFile enabledServer}
+  jq -e --argjson block "$reportedEmbedding" '.embedding == $block' ${configFile reportedServer}
+  jq -e --argjson block "$reportedEmbedding" '.embedding | del(.credentialFile) == ($block | del(.credentialFile))' ${lib.last (lib.splitString " " reportedServer.systemd.services.chronicle-migrate.serviceConfig.ExecStart)}
   jq -e '.annotation.requestPolicy.identity == "strict-json-schema:responseTokens2048" and (.embedding | has("requestPolicy") | not)' ${lib.last (lib.splitString " " enabledServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.annotation.requestPolicy.identity == "glm-max-reasoning:responseTokens65536"' ${lib.last (lib.splitString " " glmServer.systemd.services.chronicle.serviceConfig.ExecStart)}
   jq -e '.annotation.requestPolicy.identity == "strict-json-schema:responseTokens32768"' ${lib.last (lib.splitString " " strict32kServer.systemd.services.chronicle.serviceConfig.ExecStart)}

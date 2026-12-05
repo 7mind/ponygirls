@@ -40,6 +40,14 @@ let
   storeRoot = evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.stateDirectory = "/nix/store"; });
   invalidSettings = evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.settings.jdbcUrl = "ignored"; });
   badListener = evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.settings.listenHost = "0.0.0.0"; });
+  # `settings.embedding` is the server's own block, of either kind (declared: the identity's keys; reported:
+  # manifestUrl in their place). The module has no option of it: it writes the block as given, and the server reads it.
+  embeddingAccess = { endpoint = "http://127.0.0.1:8001/v1/embeddings"; credentialFile = "/fixture/embedding-key"; timeoutSeconds = 60; maxResponseBytes = 4194304; };
+  embeddingBlocks = {
+    declared = embeddingAccess // { model = "embedding-model"; revision = "test-v1"; dimensions = 768; sendDimensions = false; queryPrefix = "query: "; documentPrefix = "document: "; };
+    reported = embeddingAccess // { manifestUrl = "http://127.0.0.1:8001/v1/embeddings/manifest"; };
+  };
+  withEmbedding = embedding: evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.settings = { inherit embedding; }; });
   badName = evaluate (lib.recursiveUpdate fixture { smind.hm.services.chronicle.passwords."../escape" = { passwordFile = "/fixture/password"; revisionFile = "/fixture/revision"; }; });
   scripts = {
     setup = services.custom-archive-setup.Service.ExecStart;
@@ -59,6 +67,9 @@ assert rendered.value.jdbcUrl == "jdbc:postgresql://127.0.0.1:25433/chronicle";
 assert rendered.value.databaseUser == "chronicle";
 assert rendered.value.databasePasswordFile == "/fixture/database-password";
 assert rendered.value.users == fixture.smind.hm.services.chronicle.settings.users;
+assert !(rendered.value ? embedding);
+assert lib.all (block: let config = withEmbedding block; in lib.all (a: a.assertion) config.assertions
+  && config.lib.ponygirls.chronicleServer.serverConfig.value == rendered.value // { embedding = block; }) (builtins.attrValues embeddingBlocks);
 assert services.custom-archive-setup.Unit.Wants == [ "external-secrets.service" ];
 assert !(services.custom-archive-setup.Unit ? Requires);
 assert services.custom-archive.Unit.Requires == [ "custom-archive-migrate.service" "embedding.service" ];
