@@ -797,6 +797,34 @@ try {
     }
   });
 
+  await check("an empty result offers Include archived exactly when the server's default for archived records applies to the applied query: the text archived: in a string or in another term's value does not hide it; an archived: predicate or status:archived, at any depth, does", async () => {
+    const { page, requests, done } = await open(listHash({ q: "harbour" }), { find: () => ({ ...NO_TEXT, cursor: undefined, records: [] }) });
+    const state = shown(page).locator('[data-empty="no-matches"]');
+    /** The buttons of the empty result of `query`, applied through the field. */
+    const offered = async (query) => {
+      await input(page).fill(query);
+      await input(page).press("Enter");
+      await asked(requests, first(query));
+      await showing(page, query);
+      await state.waitFor();
+      return state.getByRole("button").allInnerTexts();
+    };
+    await showing(page, "harbour");
+    assert.deepEqual(await state.getByRole("button").allInnerTexts(), ["Clear query", "Include archived", "Query syntax"]);
+    for (const query of ['"archived: yes"', "tag:x\u00a0archived:true", "tag: archived:true", 'tag:"status:archived"', "status:Archived"])
+      assert.deepEqual(await offered(query), ["Clear query", "Include archived", "Query syntax"], `the default applies to ${JSON.stringify(query)}`);
+    for (const query of ["status:archived", "type:fact archived:false", "(type:fact OR -archived:true)", '"x"archived:true', 'NOT status:"archived"'])
+      assert.deepEqual(await offered(query), ["Clear query", "Query syntax"], `${JSON.stringify(query)} selects by archive state`);
+    // The offer conjoins the selector with the whole applied query and applies it.
+    assert.deepEqual(await offered('"archived: yes"'), ["Clear query", "Include archived", "Query syntax"]);
+    await state.getByRole("button", { name: "Include archived", exact: true }).click();
+    const included = '("archived: yes") archived:"all"';
+    await asked(requests, first(included));
+    await showing(page, included);
+    assert.deepEqual(await state.getByRole("button").allInnerTexts(), ["Clear query", "Query syntax"]);
+    await done();
+  });
+
   await check("an old Search link becomes one visible query, once: the old text in parentheses, project, archived and the mode as terms; one that cannot be composed runs nothing and says so", async () => {
     const migrated = "(harbour notes) project:ops archived:all mode:semantic";
     {

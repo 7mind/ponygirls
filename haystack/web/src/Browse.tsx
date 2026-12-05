@@ -12,7 +12,7 @@ import { useConnection, useLiveUpdates } from "./Live";
 import { connectionLabel } from "./connection";
 import { UiIcon } from "./Masthead";
 import { QueryInput } from "./QueryInput";
-import { appendField, appendFilter, DIRECTIVE_FIELD, directiveOf, directiveValueRange, filterTerm, hasConjunct, replaceDirective, toggleConjunct, type DirectiveMode } from "./query-edit";
+import { appendField, appendFilter, DIRECTIVE_FIELD, directiveOf, directiveValueRange, filterTerm, hasArchiveSelector, hasConjunct, replaceDirective, toggleConjunct, type DirectiveMode } from "./query-edit";
 
 // One query in two presentations (`POST /api/v1/find`): the list of a preset and the cards of Search. Both have the
 // same query editor; the search mode is a term of the query (`mode:lexical`, `mode:semantic`, `mode:hybrid`).
@@ -591,7 +591,7 @@ export function Browse({ initial, view, earlierSearchText, active, userId, activ
     <p>{appliedQuery.trim() === "" ? "There are no records yet." : <>Nothing matches <code>{appliedQuery}</code>.</>} Archived records are not searched unless the query says <code>archived:all</code>.</p>
     <div className="row">
       {appliedQuery !== "" && <button type="button" className="btn" onClick={() => { changeDraft(""); apply({ ...applied.current, query: "" }); }}>Clear query</button>}
-      {includeArchived !== null && !/\barchived:/i.test(appliedQuery) && <button type="button" className="btn" onClick={() => { changeDraft(includeArchived); apply({ ...applied.current, query: includeArchived }); }}>Include archived</button>}
+      {includeArchived !== null && !hasArchiveSelector(appliedQuery) && <button type="button" className="btn" onClick={() => { changeDraft(includeArchived); apply({ ...applied.current, query: includeArchived }); }}>Include archived</button>}
       <button type="button" className="btn btn-ghost" onClick={() => setSyntaxOpen(true)}>Query syntax</button>
     </div>
   </div>;

@@ -132,6 +132,15 @@ function tokensOf(query: string): Token[] {
 const OPERATOR = /^(?:AND|OR|NOT)$/i;
 /** A word token `mode:…`, whatever its value (the parser's `modeToken`, line 122). */
 const MODE_TOKEN = /^mode:/i;
+/**
+ * Whether `next` is the value of `name`: the parser gives a name without a value (a word token whose first colon is its
+ * last character) the word or string after it, whatever white space lies between (`value`, lines 192 to 198), and in the
+ * language of `find` never a `mode:` token (line 196).
+ */
+function takesValue(query: string, name: Token, next: Token): boolean {
+  return name.kind === "word" && query.slice(name.start, name.end).indexOf(":") === name.end - name.start - 1 &&
+    (next.kind === "quoted" || (next.kind === "word" && !MODE_TOKEN.test(query.slice(next.start, next.end))));
+}
 
 /**
  * Top-level terms of an expression, from its tokens. Tokens with none of the lexer's white space between them are one
@@ -141,8 +150,8 @@ const MODE_TOKEN = /^mode:/i;
  *   neighbours (`a OR(b)`, `"a"OR b`; lines 140 to 141, 164 to 165, 173 to 178);
  * - a minus begins a term, since it negates what follows it (`"a"- b`; line 173), unless it follows a comparison, where
  *   it is the sign of a number (line 221);
- * - a name without a value takes the word or string after it as its value, whatever white space lies between, and that
- *   value takes none itself (`tag: OR`; `value`, lines 192 to 198). A `mode:` token is never a value (line 196).
+ * - a name without a value takes the word or string after it as its value, and that value takes none itself
+ *   (`tag: OR`; `takesValue`).
  */
 function termsOf(query: string): Term[] {
   const terms: Term[] = [];
@@ -150,8 +159,6 @@ function termsOf(query: string): Term[] {
   const tokens = tokensOf(query);
   const text = (token: Token) => query.slice(token.start, token.end);
   const operator = (token: Token) => token.kind === "word" && OPERATOR.test(text(token));
-  const takesValue = (name: Token, next: Token) => name.kind === "word" && text(name).indexOf(":") === name.end - name.start - 1 &&
-    (next.kind === "quoted" || (next.kind === "word" && !MODE_TOKEN.test(text(next))));
   /** The token that closes what the token at `open` opens; the last token when none does. */
   const closing = (open: number, opens: TokenKind, closes: TokenKind) => {
     let depth = 0;
@@ -171,7 +178,7 @@ function termsOf(query: string): Term[] {
         if (tokens[last]!.kind === "lbracket") last = closing(last, "lbracket", "rbracket");
         const next = tokens[last + 1];
         if (next === undefined) break;
-        const value: boolean = !isValue && takesValue(tokens[last]!, next);
+        const value: boolean = !isValue && takesValue(query, tokens[last]!, next);
         if (!value && (next.start !== tokens[last]!.end || next.kind === "lparen" || operator(next) || (next.kind === "minus" && tokens[last]!.kind !== "op"))) break;
         last++;
         isValue = value;
@@ -226,6 +233,44 @@ export function directiveOf(query: string): Directive | null {
     if (mode !== null && separated(term)) return { mode, start: term.start, end: term.end };
   }
   return null;
+}
+
+const ARCHIVED_FIELD = "archived";
+const STATUS_FIELD = "status";
+const ARCHIVED_STATUS = "archived";
+
+/**
+ * Whether the server reads an archive selector in `query`, an expression it accepted: then its default, which leaves
+ * archived records out, does not apply (`Query.hasArchiveSelector`,
+ * haystack/server/src/main/scala/haystack/query/Model.scala, lines 44 to 51 at cff132175). A selector is an `archived:`
+ * predicate or `status:archived`, at any depth and under any operator. As the parser reads them (Parser.scala): the name
+ * without case (line 235), the status exactly (line 272), the value after the name's colon or, for a name without one,
+ * the word or string after it (`takesValue`), which is then no term of its own.
+ */
+export function hasArchiveSelector(query: string): boolean {
+  const tokens = tokensOf(query);
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (token.kind !== "word") continue;
+    const text = query.slice(token.start, token.end), colon = text.indexOf(":");
+    if (colon === -1) continue;
+    const name = text.slice(0, colon).toLowerCase();
+    const next = tokens[index + 1];
+    const apart = next !== undefined && takesValue(query, token, next) ? next : null;
+    if (apart !== null) index++;
+    if (name === ARCHIVED_FIELD) return true;
+    if (name === STATUS_FIELD && (apart === null ? text.slice(colon + 1) : valueOf(query, apart)) === ARCHIVED_STATUS) return true;
+  }
+  return false;
+}
+
+/** The value a word or string token stands for; null for a string that is no JSON string, which the server refuses. */
+function valueOf(query: string, token: Token): string | null {
+  const text = query.slice(token.start, token.end);
+  if (token.kind !== "quoted") return text;
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return null; }
+  return typeof value === "string" ? value : null;
 }
 
 /** `query` with the value of its `directive` replaced by `mode`; null past the query limit. */

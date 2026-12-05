@@ -169,8 +169,10 @@ server code has no fault-injection hooks.
 controlled answers of the unified search (the React UI in Chromium; `find`,
 `find-analyze`, completion and the live socket answered by the script): the
 requests of every interaction, the order controls, the List and Cards switch,
-the mode line and notices, a refused mode and a refused later batch, what a
-live change does, and an old Search link. It needs no server.
+the mode line and notices, a refused mode, a refused later batch and a refused
+cursor, the counter at the end of a list, the offer to include archived records
+on an empty result, what a live change does, and an old Search link. It needs
+no server.
 
 `web/tests-browser/find.mjs` checks the unified search against two real
 servers: one configured with a loopback stub embedding endpoint started by the
