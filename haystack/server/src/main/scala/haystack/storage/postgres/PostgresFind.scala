@@ -82,6 +82,8 @@ private[storage] object PostgresFind {
       val contributions = strings(set.members.map(member => Score.text(Score.contribution(member.rank))))
       sql" LEFT JOIN unnest(${strings(set.members.map(_.key.project))}::text[],${strings(set.members.map(_.key.item))}::text[],$contributions::numeric[]) AS $n(project_id,item_id,contribution) ON $n.project_id=i.project_id AND $n.item_id=i.item_id"
     }, "")
+    // The lateral names each search text's lexical condition: it stands once in the statement's text, so its
+    // placeholders are bound once. PostgreSQL still expands it wherever the name is used.
     val words = if (!input.lexical) Part.text("") else {
       val columns = plan.texts.map(text => sql"${browse(policy, AstNode.And(text.atoms))} AS ${Part.text(wordsColumn(text.number))}")
       sql" CROSS JOIN LATERAL(SELECT ${Part.join(columns, ",")}) m"
