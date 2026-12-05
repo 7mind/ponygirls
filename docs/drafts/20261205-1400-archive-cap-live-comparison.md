@@ -157,8 +157,8 @@ effect".
    applied, and the condition that is not met is named. The instant stays 2026-12-05T13:40:56Z at every
    reading.
 2. **The check holds.** In the table by session, a session without a batch that only 64 explains has the four
-   figures of its replay (batches, re-read after batches, compactions, requests above 95% of the window), and
-   no batch is explained by neither bound. Session 2026-11-10T18-19-34 fails whenever it has a row: its replay
+   figures of its replay (batches, re-read after batches, compactions, and requests above 95% of the window
+   where Pi was not holding compaction back), and no batch is explained by neither bound. Session 2026-11-10T18-19-34 fails whenever it has a row: its replay
    left it before the instant. A session that fails is named with its figures, and rules 3 to 5 are given
    twice: with it, and with its row taken out of both columns (the re-read of a column is its figure per 1,000
    requests times its requests).
@@ -207,9 +207,8 @@ effect".
   A batch below the trigger of every window known for its stretch stops the run with the session named; the
   model with most requests between two compactions decides which windows are tried, so a stretch in which the
   model changes can be stopped this way. A session with another window or another trigger whose batches fit one
-  of these is misread. None of the 75 sessions sets thresholds
-  of its own and the global settings file sets none; the one model that is neither Claude's nor OpenAI's has 2
-  requests and no batch.
+  of these is misread. None of the 75 sessions sets thresholds of its own and the global settings file sets
+  none; the one model that is neither Claude's nor OpenAI's has 2 requests and no batch.
 - **Old processes.** A session begun under 16 and restarted under 64 holds both kinds of batches; its first
   batches under 64 can be large, because they take the entries that batches of 16 left waiting.
 - **Few sessions carry most batches.** One long session can decide a total; the table by session shows which.
@@ -248,6 +247,8 @@ effect".
   64 within 0.1% of the window at the typical request.
 
 ## Readings
+
+Each reading is added here with the time of its sessions and what the rules give.
 
 **1. Sessions as they were at 15:07 UTC on 5 December 2026, 86 minutes after the instant. Preliminary by rule
 1**: 27 batches where 500 are asked for, and no session that shows the new bound where 3 are asked for. No
