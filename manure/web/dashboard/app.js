@@ -114,8 +114,9 @@ function expressionInput(input, list, change, compositionChange) {
   var capabilityGeneration = 0;
   var searchPage = null;
   var submittedKey = null;
-  // The submission whose request was sent and whose answer was refused for the route (pumpRead): leaving its list keeps
-  // that submission, so that the request is made again when the list is shown. A request for it clears the mark.
+  // The list whose ranked request was sent for the reader and whose answer was refused for the route (pumpRead): the
+  // reader's submission stands when that list is shown again (handleRoute), wherever the address has been since, and
+  // so its request is made again. Sending that request clears the mark.
   var refusedKey = null;
   var composing = false;
   var pointerCompositionBlocked = false;
@@ -446,7 +447,7 @@ function expressionInput(input, list, change, compositionChange) {
     listGeneration++; pendingPage = null; queuedRead = null;
     if (observer !== null) { observer.disconnect(); }
     if (pendingReset) { loadedKey = ""; pendingReset = false; }
-    if (state.mode !== "catalogue" && searchPage === null && refusedKey !== appliedKey()) { submittedKey = null; }
+    if (state.mode !== "catalogue" && searchPage === null) { submittedKey = null; }
   }
   function suspendForDetail() { leaveCatalogue(); }
   // Keeps the applied query's loaded rows, scroll position, focused row and unsent draft (spec §5 rule 2).
@@ -518,6 +519,7 @@ function expressionInput(input, list, change, compositionChange) {
     detail.leave(); detailFromList = false;
     var returning = view !== listView;
     showView(listView);
+    if (refusedKey === appliedKey()) { submittedKey = refusedKey; }
     if (loadedKey !== appliedKey()) {
       listPlace = null;
       summaries = []; searchPage = null; nextCursor = null; renderList();
@@ -987,7 +989,6 @@ function expressionInput(input, list, change, compositionChange) {
       summaries = []; searchPage = null; nextCursor = null;
       loadedKey = listKey(intent.view, intent.value);
       listCache.delete(loadedKey);
-      if (refusedKey === loadedKey) { refusedKey = null; }
       window.scrollTo(0, 0);
       setCounter(state.mode === "catalogue" ? "Loading artifacts…" : "Searching metadata and manifest paths…");
     }
@@ -1000,6 +1001,7 @@ function expressionInput(input, list, change, compositionChange) {
     var intent = queuedRead;
     queuedRead = null; readBusy = true;
     var generation = intent.generation, epoch = intent.epoch, value = intent.value, cursor = intent.cursor;
+    if (refusedKey === listKey(intent.view, value)) { refusedKey = null; }
     // The mode sent and the reason it replaces the default hybrid (null: no substitution).
     var sent = value.mode === "catalogue" ? null : intent.retrieval.mode, reason = value.mode === "catalogue" ? null : intent.retrieval.reason;
     // Of another session or generation, or of a list the workspace has left (routeIs): another view, or another
