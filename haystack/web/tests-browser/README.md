@@ -232,7 +232,9 @@ is styled inline. The last scenario is the only place where the server's own loo
 the card of the stub's model, the index line with every record of the leg embedded, and a recorded point of the
 hour in the Latency chart and its data. A server has no clock to move, so that scenario waits in real time for
 one minute boundary of the server, reopening the view as a reader would. Its bound is 90 s, one deadline from the
-first reading of the page to the reading that shows the point: each wait in between is given what is left, and a
-point shown after it fails the scenario as one never shown does. It is last so that the boundary mostly passes
-while the leg's other checks run. The whole run's bound is the script's (660 s), which this scenario does not
-change.
+first reading of the page to the reading that shows the point. It bounds the waits for the page, each of which is
+given what is left of it, and a point that shows late, which fails the scenario as one never shown does. It does
+not bound a read of the page that takes no timeout (a count, the texts the failure's own message quotes): a page
+that stops answering there is ended by the whole run's bound, as a failure of the run and not in the scenario's
+words. It is last so that the boundary mostly passes while the leg's other checks run. The whole run's bound is
+the script's (660 s), which this scenario does not change.

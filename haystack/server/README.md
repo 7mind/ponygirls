@@ -301,8 +301,10 @@ contract. Haystack gives the plane its own admission, its own refusals and what 
   `MaxBacklogMinutes` (10) of them, and is written in the passes that follow; one beyond that is dropped, counted
   and told. A server that is told to stop finishes the unit of work in hand, then attempts to write what waits and
   the minute in progress and waits `StopDeadline` (5 s) for it: that is the wait for the last write, not a bound of
-  the stop, and what is not written by then is lost, as is everything a killed server held in memory. A restart is
-  another writer. `rebuilding` is never said: what is embedded again
+  the stop. A write that has entered its transaction when the wait ends is not waited for by the loop (its
+  cancellation is asked for, not awaited) and can still commit: a JDBC transaction that has begun runs to its end,
+  and the pool drains its units before it closes. What has not begun by then is lost, as is everything a killed
+  server held in memory. A restart is another writer. `rebuilding` is never said: what is embedded again
   after a change of manifest is seen in the index's counts. Haystack calls no annotation model.
 - **What "of N records" counts.** The records the index is to hold: every record whose creator and whose last
   author both allow indexing ("Retrieval policy"), archived ones too, whatever model it was last prepared for
