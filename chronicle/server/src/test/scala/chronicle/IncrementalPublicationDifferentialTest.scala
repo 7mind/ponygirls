@@ -36,8 +36,14 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
     }
     val incremental=new PostgresArchive(db,config)
-    try run(Fixture(config,full,db,incremental,new PostgresArchive(db,full),new PostgresSearch(db,incremental,config),new PostgresArchiveIndex(db,incremental,config))) finally db.close()
+    running=Some(db)
+    try run(Fixture(config,full,db,incremental,new PostgresArchive(db,full),new PostgresSearch(db,incremental,config),new PostgresArchiveIndex(db,incremental,config))) finally { running=None; db.close() }
   }
+  /** The database of the running case, for `whole`. */
+  private var running=Option.empty[Database]
+  /** Invariant I1 (vector-retention spec E2.R3) after a publication: no chunk without a vector has a search row, is
+    * staged, or is a piece of a published generation. */
+  private def whole(): Unit = assertEquals(running.getOrElse(fail("no case is running")).transaction(VectorRetentionFixtures.broken),Nil)
   private def message(id: String,position: Int,text: String): Message = Message(id,None,"user",text,None,position)
   private def request(values: List[Message],source: Option[SourceIdentity],revision: Int): IngestRequest = {
     val raw=values.map(m => Json.obj("id"->Json.fromString(m.id),"text"->Json.fromString(m.text)).noSpaces+"\n").mkString
@@ -93,7 +99,7 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO(text.map(embedding))
     def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker queried embedding"))
   }
-  private def drain(worker: Worker): Unit = while(worker.once.unsafeRunSync()) {}
+  private def drain(worker: Worker): Unit = while(worker.once.unsafeRunSync()) whole()
   private def uuid(r: java.sql.ResultSet,column: Int): UUID = r.getObject(column,classOf[UUID])
   private def published(f: Fixture,owner: String,session: UUID): UUID = f.incremental.session(owner,session).view.generationId.getOrElse(fail("not published"))
   private final case class Lineage(lineage: UUID,version: Option[Int],format: String,parent: Option[UUID],pieces: Long)
@@ -326,6 +332,7 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
       f.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_lease() CASCADE"))
       assert(incremental.once.unsafeRunSync())
       assertEquals(published(f,"a",session),generation)
+      whole()
       assertEquals(lineage(f,generation),Lineage(root,Some(1),GenerationRows.lineageFormat,Some(root),58))
       // Windows 1, 3 and 4 (pieces 8-15, 24-39) are written again under the new metadata, window 2 (16-23) keeps the
       // root's rows; window 5 on is the generation's own.

@@ -242,16 +242,18 @@ final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
     assertEquals(references(db,appended._1,appended._2).collect { case ((stage,window,part),(source,_,sourceWindow,sourcePart)) if source==firstJob._1 => (stage,window,part,sourceWindow,sourcePart) }.toList.sorted,
       ((0 until 3).map(w => ("Annotation",w,0,w,0))++(0 until 3).flatMap(w => (0 until 4).map(p => ("Embedding",w,p,w,p)))).toList.sorted)
     val reused=published(archive,first.sessionId)
+    // Read while search serves it: once the retry's generation replaces it, its retirement takes its chunks' vectors.
+    val reusedContent=content(db,reused)
     val fresh=archive.ingest("a",request(messages(0,272)))
     assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(5,17))
-    assertEquals(content(db,reused),content(db,published(archive,fresh.sessionId)))
+    assertEquals(reusedContent,content(db,published(archive,fresh.sessionId)))
     // A new run of the same revision: every decision and part by reference to the previous run, a new generation.
     archive.retry("a",appended._1)
     assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(0,0))
     val retried=job(db,first.sessionId,2)
     assertEquals((retried._3,references(db,retried._1,retried._2).size),("Complete",5+17))
     assert(published(archive,first.sessionId)!=reused)
-    assertEquals(content(db,published(archive,first.sessionId)),content(db,reused))
+    assertEquals(content(db,published(archive,first.sessionId)),reusedContent)
     val jobs=List(firstJob._1,appended._1)
     def remaining: List[Int] = db.transaction(c => List("ch_jobs WHERE id","ch_index_checkpoints WHERE job_id","ch_index_checkpoint_refs WHERE job_id","ch_index_checkpoint_refs WHERE source_job").map(where =>
       Sql.one(c,s"SELECT count(*) FROM $where IN(?,?)",jobs.head,jobs(1))(_.getInt(1)).get))

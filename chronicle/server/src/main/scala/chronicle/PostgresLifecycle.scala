@@ -138,6 +138,7 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     IndexingPreferenceSql.initialize(c)
     migrate(c,"032_indexing_eligibility.sql")
     migrate(c,"033_claim_order.sql")
+    migrate(c,"039_chunk_vector_nullable.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).

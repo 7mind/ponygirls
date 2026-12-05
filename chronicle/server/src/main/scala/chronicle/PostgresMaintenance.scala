@@ -9,17 +9,23 @@ import java.util.UUID
   * then marks them pruned; deletes the epochs of purged sources; sweeps part uploads (expires passed leases, deletes the
   * staging of attempts that ended, deletes old terminal attempts); merges the fragment trigram index's pending list;
   * deletes the staged generations no run will continue; completes the retirement of replaced lineages, replaced
-  * generations' search rows, explicitly retired generations' derived rows and superseded ranges of search rows. Reads
+  * generations' search rows, explicitly retired generations' derived rows and superseded ranges of search rows. A
+  * retirement of search rows takes the vectors of their chunks with them (`ch_chunks.embedding` becomes NULL; migration
+  * 039): the chunk's text stays, and every view that read it reads it as before. Reads
   * of a session and of raw files never depend on it, and no hit of a search does (they join on the head's epoch and
   * count, and on the published generation); whether a semantic search is answered at all can, while the entries a
   * pass has not yet removed fill its scan's budget ([[StorageMaintenance]], ''Search''). Each
-  * statement touches at most `rowsPerStatement` rows, the merge the pending list, in a transaction of its own on `db`
+  * statement touches at most `rowsPerStatement` rows (a unit of a retirement of search rows at most
+  * `PassageStorage.vectorRowsPerStatement` chunks), the merge the pending list, in a transaction of its own on `db`
   * (the server's: `Database.maintenance`, every transaction behind the publication gate).
   *
   * How the port's guarantees are kept here: a writer's rows are passed by (`FOR UPDATE SKIP LOCKED`) or its source is
   * left for a later pass (the try of the source's ingest lock, `pg_try_advisory_xact_lock`); a retry and the sweep of a
   * staged generation meet on the job's row (`FOR SHARE OF j`); two retirements of one generation, lineage or range meet
-  * on its retirement row (`FOR UPDATE`); the delete guard of migration 024 refuses the deletion of a row below a count
+  * on its retirement row (`FOR UPDATE`); a unit of a retirement of search rows passes by the chunks and the search rows
+  * that another transaction holds (`SKIP LOCKED`: a purge, the operator's script that clears unserved vectors, a unit
+  * of another retirement) and leaves its retirement queued for a later pass, so it waits for no row lock while it holds
+  * one; the delete guard of migration 024 refuses the deletion of a row below a count
   * of a revision of its epoch, behind the floors the sweeps compute; a merge that the statement timeout cuts off fails
   * the pass. The last statement of an abandoned staged generation's removal deletes its row of `ch_generations`, and
   * migration 009's trigger on that table advances the security epoch in that transaction: what the port says the
@@ -59,7 +65,9 @@ final class PostgresMaintenance(db: Database) extends StorageMaintenance {
     transaction(PassageStorage.stale).flatMap(_.traverse_(generation => transaction(PassageStorage.abandonIfStale(_,generation)))) *>
       transaction(PassageStorage.abandoned).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.deleteAbandoned(db,generation))))
   /** What a crash left of a switch's retirement (the worker retires right after its switch): replaced lineages (their
-    * generations queued, their tag rows), replaced and rebuilt generations, superseded ranges of search rows. */
+    * generations queued, their tag rows), replaced and rebuilt generations, superseded ranges of search rows; each
+    * search row goes with its chunk's vector. A retirement of search rows whose unit passed a chunk over (a row that
+    * another transaction held) stays queued, and the next pass takes it up from its row. */
   def retire: IO[Unit] =
     transaction(PassageStorage.retiringLineages(_,None)).flatMap(_.traverse_(lineage => IO.blocking(PassageStorage.retireLineage(db,lineage)))) *>
       transaction(PassageStorage.retiring(_,None)).flatMap(_.traverse_(generation => IO.blocking(PassageStorage.retire(db,generation)))) *>
