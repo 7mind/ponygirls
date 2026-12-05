@@ -151,7 +151,8 @@ The delivery pump runs only while Pi is active, without model inference.
 The sessions of a project share one journal and one upload queue, and one of them delivers at a time: a session that
 finds another one delivering sends nothing in that pass and reports nothing. A session's own upload error describes
 its last pass: it ends when upload is OFF, when nothing is left to deliver for the configured binding or when unreadable
-upload settings can be read again, while a queued summary keeps the error of its last delivery. Unreadable upload
+upload settings can be read again, while a queued summary keeps the error of its last delivery. A delivery that
+the session aborted (OFF, a changed destination) leaves it neither an error nor a wait when it settles. Unreadable upload
 settings are `upload-settings-unavailable`, a failing journal store is `upload-storage-unavailable`, and an uploader
 lock that cannot be taken for another reason than its holder is `uploader-lock-unavailable`.
 `/historian off` stops new local capture/publication as before, but already-authorized queued
