@@ -78,8 +78,9 @@ object EmbeddingLedger {
     * the decision was made on, `resolution.saved`: when another process's start adopted since this process read the
     * ledger, the start fails, `conflict`, and nothing of it exists; the start made again reads the ledger anew and
     * decides on what it finds. Every writer of the ledger is a start and holds the start lock, so the comparison is
-    * exact, in a transaction that reads the ledger as it is once the lock was given: READ COMMITTED, the level of a
-    * start's transaction. A connection of another level is refused before anything is read, `internal`
+    * exact, in a transaction that reads the ledger as it is once the lock was given: READ COMMITTED, the level a
+    * start sets its first transaction to (PostgresLifecycle.start). A connection of another level, which a caller
+    * that does not go through the start could bring, is refused before anything is read, `internal`
     * ([[readCommitted]]): its snapshot could be older than its lock. Then an adoption is written, at the database's
     * clock; a kept and an unverified manifest write nothing. */
   def record(c: Connection,resolution: EmbeddingResolution): Unit = {

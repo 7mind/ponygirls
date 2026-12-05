@@ -94,8 +94,11 @@ part A's "every start calls `adopt`"):
 - then an `Adopted` decision is written, at the database's clock; a kept and an unverified one write nothing.
 
 Every writer of the ledger is a start and holds the start lock, so the comparison is exact in a transaction that
-reads the ledger as it is once the lock was given: READ COMMITTED. `EmbeddingLedger.record` refuses a connection of
-another isolation level before it reads (`internal`), as `ReindexCohort` and `RetryFailedJobs` state theirs.
+reads the ledger as it is once the lock was given: READ COMMITTED. The start sets its first transaction to that
+level before its first statement, the start lock (`c.setTransactionIsolation`, as `Auth`, `ReadSources` and
+`OwnerReindex` set theirs), whatever the default of the database or the role is; the runtime's reset at each borrow
+(`DISCARD ALL`; `PoolSuite` D1 holds it) gives the connection its default back. `EmbeddingLedger.record` still
+refuses a connection of another level before it reads (`internal`): what a caller outside the start would meet.
 
 After an adoption the start counts the owners whose target is a profile of another embedding space and says so in a
 second line (ruling 7.7). The lines go to `told`, not to the port's `report`, whose contract (one line) and suites
@@ -132,7 +135,8 @@ its ledger, by the same cast in migrations 034 and 036, which are not this unit'
   (`conflict`, through `migrate` and for every kind of decision), and the start made again; an archive in a schema
   of its own before another archive's on the search path; the ledger in a schema whose name needs quoting; a
   published archive of the release before the ledger, started directly with each kind of block (the rows compared);
-  a reported manifest without a document prefix; a connection of another isolation level.
+  a reported manifest without a document prefix; a connection of another isolation level; a start on connections
+  whose default level is REPEATABLE READ or `read uncommitted`.
 - `EmbeddingHoldTest` (PostgreSQL, one lane; claims, embedding requests and the lane's held answers counted): the
   hold and its end; answers without the stamp; a service that cannot be asked; the hold of a process without
   workers, beside which another process's start adopts.

@@ -449,4 +449,26 @@ final class EmbeddingIdentityStartTest extends munit.FunSuite {
       assertEquals(ledger(store.db).map(_._1),before.map(_._1):+b.id)
     }
   }
+  test("a start runs at READ COMMITTED whatever the default level of its connections is: with a default of repeatable read, and of read uncommitted, it starts and records its adoption, and the pool's next borrower has the default again") {
+    scenario(identity) { (config,store,stub) =>
+      val own=EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding),None)
+      List("repeatable read","read uncommitted").foreach { level =>
+        withoutLedger(store.db)
+        // The default of a session, as a role's or a database's setting gives it: a start-up option of the connection.
+        val scoped=config.copy(jdbcUrl=config.jdbcUrl+(if(config.jdbcUrl.contains("?")) "&" else "?")+"options=-c%20default_transaction_isolation="+level.replace(" ","%5C%20"))
+        Using.resource(Fixtures.database(scoped,catalog(config))) { db =>
+          def borrowed(): Option[String] = db.transaction(c => Sql.one(c,"SHOW transaction_isolation")(_.getString(1)))
+          assertEquals(borrowed(),Some(level),"the default level of this pool's connections")
+          val told=ListBuffer.empty[String]
+          new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),line => { told+=line; () }).start(ArchiveDeclaration.of(config,catalog(config)),_ => ())
+          assertEquals(told.toList,List(ManifestEvent.Adopted(None,own).line),level)
+          assertEquals(ledger(db),List((own.id,"declared",false)),level)
+          assertEquals(borrowed(),Some(level),"the level the start set does not reach the pool's next borrower")
+          // A fixture's start is the same start, and keeps.
+          db.initialize()
+          assertEquals(ledger(db),List((own.id,"declared",false)),level)
+        }
+      }
+    }
+  }
 }

@@ -33,6 +33,9 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * `startupWordHeads`, the lists and their index; a larger archive whose lists are not built refuses the start with the
   * operator's script (`wordLists`). An earlier release serves unchanged on a database that has them.
   *
+  * The first phase runs at READ COMMITTED, which it sets itself before it takes the start lock: what it reads after the
+  * lock is what the starts before it committed, under any default level of the database or the role.
+  *
   * The first phase also keeps the ledger of adopted manifests (migration 037, [[EmbeddingLedger]]): before the
   * declaration's profiles are registered it records the decision `identity` carries ([[EmbeddingLedger.record]]): an
   * adoption is written, a kept and an unverified manifest write nothing. The ledger must still hold the adoption the
@@ -132,6 +135,10 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     // The index of the dimensions, the profiles and the ledger are of one identity: the one the process was resolved to.
     Check(identity.manifest.id==EmbeddingSpaceDescriptor.from(config.embedding).id,"internal","the start's embedding identity is not the embedding space of its configuration")
     db.transaction { c =>
+    // The first phase reads what earlier starts committed once it has the start lock (the ledger of adopted manifests:
+    // EmbeddingLedger.record). It states the level it needs before its first statement, whatever the default of the
+    // database or the role is; the runtime's reset at the next borrow gives the connection its default back.
+    c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
     Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
     requireCandidateIndex(c,startupCandidateIndexBytes)
     List("001.sql","002.sql","003_index_progress.sql","004_collector_progress.sql","005_static_tokens.sql","006_archive_projection.sql","007_owner_profiles.sql","008_problem_passages.sql","009_transient_security_epoch.sql","010_index_checkpoints.sql","011_context_coverage.sql","012_reindex_cohorts.sql","013_revision_bindings.sql","014_renewable_sessions.sql","015_annotation_attempts.sql","020_persistent_sessions.sql").foreach(migrate(c,_))
