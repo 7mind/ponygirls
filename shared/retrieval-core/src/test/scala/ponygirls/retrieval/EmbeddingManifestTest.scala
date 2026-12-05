@@ -60,4 +60,9 @@ class EmbeddingManifestTest extends munit.FunSuite {
     refused(manifest.copy(details=manifest.details.map(_.copy(matryoshka=(1 to EmbeddingManifest.MaxWidths+1).toList))))
     manifest.validate()
   }
+  test("EM: the text an id is the hash of has only the escapes JSON requires, so that any JSON writer reproduces it") {
+    val space=EmbeddingSpace("m\u00e4","r",8,true,"q\t\"\\\n\u0001\u2028","d\u6587","cosine")
+    assertEquals(space.json.noSpaces,"[\"embedding-space-v2\",\"m\u00e4\",\"r\",8,true,\"q\\t\\\"\\\\\\n\\u0001\u2028\",\"d\u6587\",\"cosine\"]")
+    assertEquals(space.id,RetrievalChecks.hash(space.json.noSpaces))
+  }
 }

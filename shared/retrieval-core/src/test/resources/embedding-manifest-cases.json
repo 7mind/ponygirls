@@ -101,6 +101,20 @@
     "normalization": "cosine"
    },
    "id": "de0c98965041c5bec8fec1decaa318468357d74bfab6ae1db5f342270a233c98"
+  },
+  {
+   "name": "texts beyond ASCII, a quotation mark, a backslash, a tab and a line separator: the id is over the compact JSON with only the mandatory escapes",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/модель",
+    "revision": "révision \"2\"",
+    "dimensions": 8,
+    "sendDimensions": true,
+    "queryPrefix": "Abfrage:\tä \\ ",
+    "documentPrefix": "文書:  ",
+    "normalization": "cosine"
+   },
+   "id": "3d6cec48fadbdf57d9b93685ac5572a56f23e0defcb03a3378e883962f85a19d"
   }
  ],
  "refused": [
@@ -468,6 +482,32 @@
    "document": [
     "embedding-manifest-v1"
    ]
+  },
+  {
+   "name": "a text with a control character of U+007F to U+009F, which JSON writers escape differently",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "synthetic/model",
+    "revision": "r1",
+    "dimensions": 4,
+    "sendDimensions": false,
+    "queryPrefix": "query:",
+    "documentPrefix": "",
+    "normalization": "cosine"
+   }
+  },
+  {
+   "name": "a model name with U+007F",
+   "document": {
+    "format": "embedding-manifest-v1",
+    "model": "model",
+    "revision": "r1",
+    "dimensions": 4,
+    "sendDimensions": false,
+    "queryPrefix": "",
+    "documentPrefix": "",
+    "normalization": "cosine"
+   }
   }
  ]
 }
