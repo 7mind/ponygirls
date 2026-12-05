@@ -102,6 +102,8 @@ async function bodyWithin(body: AsyncIterable<Uint8Array> | null, maxBytes: numb
  *  an answer is touched before the checks before it have passed. */
 async function answered(dependencies: EmbeddingDependencies, exchange: Exchange, signal: AbortSignal): Promise<Uint8Array> {
   const credential = await readCredential(dependencies, exchange.credentialFile);
+  // The exchange may have ended while the credential was read (its deadline, or its caller): nothing is sent then.
+  if (signal.aborted) throw new EmbeddingError({ kind: 'cancelled' });
   const headers: (readonly [string, string])[] = [];
   if (exchange.payload !== null) headers.push(['Content-Type', 'application/json']);
   if (credential.length > 0) headers.push(['Authorization', `Bearer ${credential}`]);
