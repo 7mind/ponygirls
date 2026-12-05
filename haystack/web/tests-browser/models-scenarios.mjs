@@ -15,11 +15,16 @@ const SHORT = { width: 1440, height: 500 };
 const MODELS_API = "/api/models/v1";
 const OUTLET = "[data-models-outlet]";
 const POLL_MS = 2000;
+/** A fragment of the Models view that also reads as a Browse link with a legacy URL filter, and what the workspace rewrites such a link to. */
+const LEGACY_LOOKING = "#models?project=notes";
+const MIGRATED = "#/browse?q=project%3A%22notes%22";
 /**
  * The longest the last scenario waits for what the server's loop writes: one minute boundary of the server's clock
  * (the loop writes there the minute that ended and the index as it is then, and the leg's last records were embedded
  * a moment ago), the loop's write, and a read by the page. It is a bound of this wait alone: no product deadline, and
- * nothing else in the leg waits for it.
+ * nothing else in the leg waits for it. It is one deadline, from the first reading of the page to the reading that
+ * shows the point: every wait in between is given what is left of it, and a reading that shows the point after it
+ * is a failure as one that never shows it is.
  */
 const RECORDED_POINT_MS = 90000;
 
@@ -36,17 +41,26 @@ const RECORDED_POINT_MS = 90000;
 export async function modelsScenarios({ check, browser, password, configured, lexicalOnly, model, records }) {
   /**
    * A signed-in page on `base` at `route`. `clock`: the page's clock is installed before the dashboard loads (the
-   * shared scenario moves it). `noView`: the server is answered for as one that has no Models view. `asked` lists the
-   * resources of the view's API the page asked, in order; `done` asserts that nothing broke the page or its content
-   * security policy.
+   * shared scenario moves it). `view`: who answers a request for the view's summary, the first of which is the
+   * dashboard's one question whether the server has the view: `server`, the server itself; `none`, 404, as a server
+   * without the view; `refused`, 503; `unreachable`, no answer at all; `held`, the server, once `release` was called.
+   * `answered` is that first request's end, which the page has seen when this returns unless the answer is held.
+   * `asked` lists the resources of the view's API the page asked, in order; `done` asserts that nothing broke the
+   * page or its content security policy.
    */
-  async function open(base, route, { viewport, clock, noView }) {
+  async function open(base, route, { viewport, clock, view }) {
     const context = await browser.newContext({ viewport });
     await context.addInitScript(() => {
       window.modelsViolations = [];
       document.addEventListener("securitypolicyviolation", (event) => window.modelsViolations.push(`${event.violatedDirective}: ${event.blockedURI}`));
     });
-    if (noView) await context.route(`**${MODELS_API}`, (route) => route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ code: "not-found", message: "not found", spans: [], currentRevision: null }) }));
+    const refusal = (status, code) => (route) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ code, message: code, spans: [], currentRevision: null }) });
+    const gate = Promise.withResolvers();
+    if (view === "none") await context.route(`**${MODELS_API}`, refusal(404, "not-found"));
+    else if (view === "refused") await context.route(`**${MODELS_API}`, refusal(503, "unavailable"));
+    else if (view === "unreachable") await context.route(`**${MODELS_API}`, (route) => route.abort("failed"));
+    else if (view === "held") await context.route(`**${MODELS_API}`, async (route) => { await gate.promise; await route.continue(); });
+    else assert.equal(view, "server");
     const page = await context.newPage();
     const errors = [];
     const asked = [];
@@ -58,19 +72,20 @@ export async function modelsScenarios({ check, browser, password, configured, le
     });
     if (clock) await page.clock.install();
     // The dashboard asks once, when it knows who is signed in, whether the server has the view.
-    const probed = page.waitForResponse((response) => new URL(response.url()).pathname === MODELS_API);
+    const question = (request) => new URL(request.url()).pathname === MODELS_API;
+    const answered = view === "unreachable" ? page.waitForEvent("requestfailed", question) : page.waitForResponse((response) => question(response.request()));
     await page.goto(`${base}/${route}`);
     await page.getByLabel("Username", { exact: true }).fill("op");
     await page.getByLabel("Password", { exact: true }).fill(password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await page.getByRole("button", { name: "Connection: Live", exact: true }).waitFor();
-    await probed;
+    if (view !== "held") await answered;
     const done = async () => {
       assert.deepEqual(errors, [], "no page errors");
       assert.deepEqual(await page.evaluate(() => window.modelsViolations), [], "nothing of the page was refused by its content security policy");
       await context.close();
     };
-    return { page, asked, done };
+    return { page, asked, answered, release: gate.resolve, done };
   }
   const outlet = (page) => page.locator(OUTLET);
   const userMenu = async (page) => {
@@ -89,13 +104,17 @@ export async function modelsScenarios({ check, browser, password, configured, le
     await heading(page).waitFor();
     assert.equal(await shownList(page).count(), 0, "the workspace is covered while the view is open");
   };
-  /** The view is closed: the outlet is hidden and holds nothing. */
-  const closed = (page) => page.waitForFunction((selector) => { const found = document.querySelector(selector); return found !== null && found.hidden && found.childElementCount === 0; }, OUTLET);
+  /** In the page: whether the view is closed, which is the outlet hidden and holding nothing. */
+  const isClosed = (selector) => { const found = document.querySelector(selector); return found !== null && found.hidden && found.childElementCount === 0; };
+  const closed = (page) => page.waitForFunction(isClosed, OUTLET);
+  const address = (page) => page.evaluate(() => window.location.hash);
+  /** Two frames of the page: what it does at once with a change is done. */
+  const settled = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   /** Nothing in the view is styled inline: the view draws under `style-src 'self'`. */
   const unstyled = async (page) => assert.deepEqual(await page.evaluate((selector) => [document.querySelectorAll(`${selector} [style]`).length, document.querySelectorAll(`${selector} style`).length], OUTLET), [0, 0]);
 
-  await check("Models, a server without the view: when /api/models/v1 is no operation of the server the user menu offers no Models entry, no outlet is rendered, the question is asked once, and #models is read as any unknown fragment, the Browse list", async () => {
-    const { page, asked, done } = await open(configured, "#/browse", { viewport: DESKTOP, clock: false, noView: true });
+  await check("Models, a server without the view: when /api/models/v1 is no operation of the server the user menu offers no Models entry, no outlet is rendered, the question is asked once, and #models is read as any unknown fragment, the Browse list; #models?project=notes is then the old Browse link of that filter, set later or loaded first", async () => {
+    const { page, asked, done } = await open(configured, "#/browse", { viewport: DESKTOP, clock: false, view: "none" });
     const menu = await userMenu(page);
     assert.deepEqual(await menu.getByRole("menuitem").allInnerTexts(), ["Account settings", "Access tokens", "Sign out"]);
     await page.keyboard.press("Escape");
@@ -104,12 +123,35 @@ export async function modelsScenarios({ check, browser, password, configured, le
     await page.waitForFunction(() => document.querySelector('main[data-view="list"] [data-list="browse"]:not([hidden]) section.browse') !== null && window.location.hash === "#models");
     assert.deepEqual(await current(page), ["Browse"]);
     assert.equal(await outlet(page).count(), 0);
+    // Any unknown fragment with a legacy filter is a Browse link of that filter: so is one that begins #models, here.
+    await page.evaluate((hash) => { window.location.hash = hash; }, LEGACY_LOOKING);
+    await page.waitForFunction((hash) => window.location.hash === hash, MIGRATED);
+    assert.deepEqual(await current(page), ["Browse"]);
     assert.deepEqual(asked, ["summary"], "the server was asked once, and the view asked nothing");
     await done();
+    // The same at a first load: the fragment is left alone until the server has answered, and read then.
+    const loaded = await open(configured, LEGACY_LOOKING, { viewport: DESKTOP, clock: false, view: "none" });
+    await loaded.page.waitForFunction((hash) => window.location.hash === hash, MIGRATED);
+    assert.equal(await outlet(loaded.page).count(), 0);
+    assert.deepEqual([await current(loaded.page), loaded.asked], [["Browse"], ["summary"]]);
+    await loaded.done();
+  });
+
+  await check("Models, a server that does not say whether it has the view: answered 503, and not answered at all, the user menu offers the entry all the same (only \"no such operation\" means no view), and the view opened says in its own words what it could not read", async () => {
+    for (const [view, notice] of [["refused", "summary-unavailable"], ["unreachable", "summary-failed"]]) {
+      const { page, done } = await open(configured, "#/browse", { viewport: DESKTOP, clock: false, view });
+      assert.deepEqual(await (await userMenu(page)).getByRole("menuitem").allInnerTexts(), ["Account settings", "Access tokens", "Models", "Sign out"], view);
+      await page.keyboard.press("Escape");
+      await menuItem(page, "Models");
+      await opened(page);
+      await outlet(page).locator(`[data-notice="${notice}"]`).waitFor();
+      assert.equal(await outlet(page).locator('[data-role="embedding"], [data-chart], .models-tiles').count(), 0, `${view}: nothing is shown that was not read`);
+      await done();
+    }
   });
 
   await check("Models, a lexical-only server: the entry is offered and the view says that no embedding is configured, without an index, a performance part or a request for a history", async () => {
-    const { page, asked, done } = await open(lexicalOnly, "#/browse", { viewport: DESKTOP, clock: false, noView: false });
+    const { page, asked, done } = await open(lexicalOnly, "#/browse", { viewport: DESKTOP, clock: false, view: "server" });
     await menuItem(page, "Models");
     await opened(page);
     const card = outlet(page).locator('[data-role="embedding"]');
@@ -122,7 +164,7 @@ export async function modelsScenarios({ check, browser, password, configured, le
   });
 
   await check("Models, navigation: a first load at #models opens the view over the default list with no entry of the navigation current; a list reached from it is current again; from a scrolled list, and from a scrolled answer of Search, the view opens at the top and Back returns to the place; signing out on #models leaves no outlet and asks nothing more", async () => {
-    const { page, asked, done } = await open(configured, "#models", { viewport: SHORT, clock: false, noView: false });
+    const { page, asked, done } = await open(configured, "#models", { viewport: SHORT, clock: false, view: "server" });
     await opened(page);
     assert.equal(await outlet(page).getAttribute("data-models-outlet"), "routed");
     assert.deepEqual(await current(page), []);
@@ -170,8 +212,27 @@ export async function modelsScenarios({ check, browser, password, configured, le
     await done();
   });
 
+  await check("Models, an address that begins #models and reads as an old Browse link: loaded at #models?project=notes the page shows the view and the address stays as it was; set while the server has not yet said whether it has the view, the address stays, the list under it stays, and the view opens when the server has answered", async () => {
+    const loaded = await open(configured, LEGACY_LOOKING, { viewport: DESKTOP, clock: false, view: "server" });
+    await opened(loaded.page);
+    assert.deepEqual([await address(loaded.page), await current(loaded.page)], [LEGACY_LOOKING, []]);
+    await navLink(loaded.page, "Browse").click();
+    await closed(loaded.page);
+    assert.deepEqual([await address(loaded.page), await current(loaded.page)], ["#/browse", ["Browse"]]);
+    await loaded.done();
+    const waiting = await open(configured, "#/inbox", { viewport: DESKTOP, clock: false, view: "held" });
+    await waiting.page.evaluate((hash) => { window.location.hash = hash; }, LEGACY_LOOKING);
+    await settled(waiting.page);
+    assert.deepEqual([await address(waiting.page), await current(waiting.page), await outlet(waiting.page).count()], [LEGACY_LOOKING, ["Inbox"], 0], "nothing of the fragment was read while the server had not answered");
+    waiting.release();
+    await waiting.answered;
+    await opened(waiting.page);
+    assert.deepEqual([await address(waiting.page), await current(waiting.page)], [LEGACY_LOOKING, []]);
+    await waiting.done();
+  });
+
   await check("Models, the scenario of the shared module on the real server: opened from the user menu, the configured model, a range, an account page and back, left, and nothing asked after it was left", async () => {
-    const { page, asked, done } = await open(configured, "#/browse", { viewport: DESKTOP, clock: true, noView: false });
+    const { page, asked, done } = await open(configured, "#/browse", { viewport: DESKTOP, clock: true, view: "server" });
     await modelsViewFlow({ page, mode: "routed", model, requests: () => asked,
       open: () => menuItem(page, "Models"), account: () => menuItem(page, "Account settings"), leave: () => navLink(page, "Browse").click() });
     await done();
@@ -179,7 +240,7 @@ export async function modelsScenarios({ check, browser, password, configured, le
 
   // Last: it may wait for a minute boundary of the real clock.
   await check("Models, what the server recorded: the card of the declared model; the index line, every record of the leg embedded with this model, of that many records; and in the hour's history a recorded point with calls, drawn in the Latency chart and listed in its data", async () => {
-    const { page, done } = await open(configured, "#/browse", { viewport: DESKTOP, clock: false, noView: false });
+    const { page, done } = await open(configured, "#/browse", { viewport: DESKTOP, clock: false, view: "server" });
     await menuItem(page, "Models");
     await opened(page);
     const card = outlet(page).locator('[data-role="embedding"]');
@@ -190,27 +251,40 @@ export async function modelsScenarios({ check, browser, password, configured, le
     const latency = outlet(page).locator('[data-chart="latency"]');
     const figures = () => outlet(page).locator(".models-index .index-figures > span").allInnerTexts();
     const all = [`${records} records embedded with this model`, "0 waiting", "0 failed", `of ${records} records`];
+    const deadline = Date.now() + RECORDED_POINT_MS;
+    /** The failure of this wait, in its own words, with what the page reads now. */
+    const late = async () => assert.fail(`within ${RECORDED_POINT_MS / 1000} s (one minute boundary, the loop's write and a read) the index line reads ${JSON.stringify(all)} and the hour has a recorded point with a call; after ${Math.round((Date.now() - deadline + RECORDED_POINT_MS) / 1000)} s the line reads ${JSON.stringify(await figures())}, the tiles ${JSON.stringify(await outlet(page).locator(".models-tiles > .tile").allInnerTexts())}`);
+    /** One wait of the page, given what is left of the bound: that it ran out is this wait's failure, said as such. */
+    const within = async (wait) => {
+      const left = deadline - Date.now();
+      if (left <= 0) await late();
+      try { await wait(left); } catch (error) {
+        if (error instanceof Error && error.name === "TimeoutError") await late();
+        throw error;
+      }
+    };
     /** Whether the page, as it was just read, shows the index with every record embedded and an hour with a completed call. */
     const recorded = async () => {
-      await range.getByRole("button", { name: "1 h", exact: true }).click();
-      await range.locator('button[aria-pressed="true"]').getByText("1 h", { exact: true }).waitFor();
-      await outlet(page).locator(".models-tiles > .tile").first().waitFor();
+      await within((timeout) => range.getByRole("button", { name: "1 h", exact: true }).click({ timeout }));
+      await within((timeout) => range.locator('button[aria-pressed="true"]').getByText("1 h", { exact: true }).waitFor({ timeout }));
+      await within((timeout) => outlet(page).locator(".models-tiles > .tile").first().waitFor({ timeout }));
       // A view just opened draws its plots a frame after its tiles (it measures each chart's width first). Drawn, the
       // plot holds the line of an empty hour or a series: a point alone is a marker, which has no box to be seen by.
-      await latency.locator('svg.chart .chart-empty, svg.chart [class^="marker-"], svg.chart path.series-line').first().waitFor({ state: "attached" });
+      await within((timeout) => latency.locator('svg.chart .chart-empty, svg.chart [class^="marker-"], svg.chart path.series-line').first().waitFor({ state: "attached", timeout }));
       const drawn = await latency.locator('svg.chart [class^="marker-"], svg.chart path.series-line').count() > 0;
       return drawn && JSON.stringify(await figures()) === JSON.stringify(all);
     };
     // The reader reads again by leaving the view and opening it: both resources are asked at an opening.
-    const deadline = Date.now() + RECORDED_POINT_MS;
     while (!(await recorded())) {
-      assert.ok(Date.now() < deadline, `within ${RECORDED_POINT_MS / 1000} s (one minute boundary, the loop's write and a read) the index line reads ${JSON.stringify(all)} and the hour has a recorded point with a call; the line reads ${JSON.stringify(await figures())}, the tiles ${JSON.stringify(await outlet(page).locator(".models-tiles > .tile").allInnerTexts())}`);
-      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-      await navLink(page, "Browse").click();
-      await closed(page);
-      await menuItem(page, "Models");
-      await opened(page);
+      await within((timeout) => new Promise((resolve) => setTimeout(resolve, Math.min(POLL_MS, timeout))));
+      await within((timeout) => navLink(page, "Browse").click({ timeout }));
+      await within((timeout) => page.waitForFunction(isClosed, OUTLET, { timeout }));
+      await within((timeout) => page.locator(".user-button").click({ timeout }));
+      await within((timeout) => page.getByRole("menu", { name: "Account", exact: true }).getByRole("menuitem", { name: "Models", exact: true }).click({ timeout }));
+      await within((timeout) => heading(page).waitFor({ timeout }));
     }
+    // The point is shown: in time, or this wait has failed like one that never showed it.
+    if (Date.now() > deadline) await late();
     assert.equal(await latency.locator("svg.chart .chart-empty").count(), 0);
     const calls = outlet(page).locator(".models-tiles > .tile").filter({ has: page.locator(".tile-label", { hasText: /^Calls$/ }) }).locator(".tile-value");
     assert.match(await calls.innerText(), /^[1-9][0-9,]*$/, "the tile of the calls counts what the leg's records and queries were embedded with");
