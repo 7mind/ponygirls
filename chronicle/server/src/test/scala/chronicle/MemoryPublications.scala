@@ -82,6 +82,11 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     if(stage==IndexingStage.Embedding) staged(claim.jobId,claim.runId).filter(_.point.phase==StagedPhase.Pieces).foreach(staging => staging.point=staging.point.copy(step=0,invalid=true))
     removed.size
   }
+  /** The own checkpoints that the references of the runs `by` selects name: what such a run reads by reference. */
+  def named(by: Slot => Boolean): Set[Slot] = references.iterator.collect { case (referrer,reference) if by(referrer) => reference.source }.toSet
+  /** The archive removed the own checkpoints `removed` (embedding parts of ended runs): the references that name them
+    * go with them, as in the one statement of IndexCheckpoints.removeEnded, and their content hashes. */
+  def unnamed(removed: Set[Slot]): Unit = { references.filterInPlace((_,reference) => !removed(reference.source)); contents--=removed }
   /** The accepted work of other runs that the job's current run took by reference: its coordinates (stage, window, part)
     * and the job, window and part of the checkpoint each names (ContractStore.references). */
   def referencesOf(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = archive.job(job).fold(Map.empty) { current =>

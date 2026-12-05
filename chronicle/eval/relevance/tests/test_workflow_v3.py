@@ -221,14 +221,22 @@ class TrustedWorkflowContract(unittest.TestCase):
         self.assertTrue((output/'setup-failure.json').exists())
         self.assertTrue((output/'attempt.json').exists())
 
-    def test_missing_accepted_embedding_work_cannot_claim_genuine_publication(self):
+    def test_missing_accepted_annotation_work_cannot_claim_genuine_publication_and_embedding_work_is_not_asked_for(self):
         store=MemoryPublication(self.case)
-        def annotation_only(statement):
-            raw=store(statement)
-            if 'workflow-v3:checkpoints:' in statement:
-                return json.dumps([row for row in json.loads(raw) if row['stage']=='Annotation'])
-            return raw
-        with self.assertRaises(SetupFailure): self.verify(annotation_only,MemoryReadBridge(self.case,store),self.case.output('no-embedding'))
+        def checkpoints(rows):
+            def answered(statement):
+                raw=store(statement)
+                return json.dumps(rows(json.loads(raw))) if 'workflow-v3:checkpoints:' in statement else raw
+            return answered
+        with self.assertRaises(SetupFailure): self.verify(checkpoints(lambda rows:[]),MemoryReadBridge(self.case,store),self.case.output('no-annotation'))
+        # A row of another stage is not what the statement asks for.
+        embedding={'stage':'Embedding','parts':1,'windows':1,'first':0,'last':0}
+        with self.assertRaises(SetupFailure): self.verify(checkpoints(lambda rows:rows+[embedding]),MemoryReadBridge(self.case,store),self.case.output('another-stage'))
+        # The decisions alone: the server removes a run's embedding parts once it has ended, so none is required.
+        _,proof=self.verify(store,MemoryReadBridge(self.case,store),self.case.output('annotation-only'))
+        self.assertTrue(all([row['stage'] for row in document['acceptedCheckpoints']]==['Annotation'] for document in proof['documents'].values()))
+        asked=[q for q in store.queries if 'workflow-v3:checkpoints:' in q]
+        self.assertTrue(asked and all("stage='Annotation'" in q and 'Embedding' not in q and 'value' not in q for q in asked))
 
     def test_rubric_cannot_silently_drop_unknown_required_document(self):
         store=MemoryPublication(self.case); rubric=copy.deepcopy(self.case.rubric)

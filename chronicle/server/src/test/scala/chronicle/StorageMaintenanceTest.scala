@@ -59,7 +59,8 @@ object ArchiveStateFixtures {
   * its steps. A pass changes no answer of a read of content, and the security epoch alone tells of it, by the staged
   * generations it removed (AccessEpochs); a second pass changes nothing at all; what a purge left is removed and the
   * source stays purged; a staged generation without a run goes and one with a run stays; a retirement that nothing
-  * ran is completed. In memory two steps find nothing to do (no literal-search aids, nothing to tune): there the cases
+  * ran is completed, and the embedding parts of ended runs go with it while their decisions stay (the situations of a
+  * job and its run are EmbeddingPartRetirementContract's). In memory two steps find nothing to do (no literal-search aids, nothing to tune): there the cases
   * hold that they change nothing. Part uploads (UploadStore; slice F6): once `sweepUploads` has run nothing is left
   * of what an ended attempt received, while the attempt's state answers as before, its head reads as before and
   * takes its next append, also when another attempt took the place after the head, and no other step changes any of
@@ -230,21 +231,58 @@ abstract class StorageMaintenanceContract(adapter: StoreAdapter) extends munit.F
     assertEquals((s.epochs.security(),s.epochs.indexing()),epochs,"a retirement deletes no generation and advances no epoch")
     assert(archive.pageChunks("a",receipt.sessionId,0,100,Some(first)).total>0,"the replaced generation is still a view")
   }}
-  test("the worker's retirement completes its own source's alone; the maintenance's the others'") { store { s =>
+  test("the embedding parts of a published run that nothing removed after the switch are removed by retire; the decisions stay; a second pass changes nothing") { store { s =>
     val archive=s.archive
-    def replaced(owner: String): Claim = {
-      val identity=source(); archive.ingest(owner,revision(identity,0,question))
-      published(s,claim(s,owner))
-      archive.ingest(owner,revision(identity,1,rewritten))
-      val replacing=claim(s,owner); assert(switched(s,replacing)); replacing
+    val receipt=archive.ingest("a",revision(source(),0,question))
+    // A worker that stops after its switch: its run's one decision and one embedding part stay.
+    val stopping=ModelFixtures.worker(new EmbeddingPartFixtures.Unretired(archive),new WindowReuseFixtures.Annotator("goal"),new WindowReuseFixtures.Vectors,s.config,new WorkerLog().logger)
+    assert(stopping.once.unsafeRunSync())
+    def accepted: (Int,Int) = (s.acceptedParts(receipt.jobId,IndexingStage.Annotation),s.acceptedParts(receipt.jobId,IndexingStage.Embedding))
+    assertEquals((s.job(receipt.jobId).state,accepted),(JobState.Complete,(1,1)))
+    val view=archive.session("a",receipt.sessionId).view
+    def told()=(reads(s,"a",receipt.sessionId,List(view)),s.epochs.security(),s.epochs.indexing())
+    val before=told()
+    val steps=s.maintenance
+    List(steps.pruneCandidates,steps.deletePurged,steps.sweepUploads,steps.tune,steps.sweepStaged).foreach(_.unsafeRunSync())
+    assertEquals(accepted,(1,1),"no other step removes them")
+    steps.retire.unsafeRunSync()
+    assertEquals(accepted,(1,0))
+    assertEquals(told(),before,"the removal changes no answer of a read and advances no epoch")
+    val after=(accepted,s.written(receipt.jobId),told())
+    pass(s)
+    assertEquals((accepted,s.written(receipt.jobId),told()),after)
+  }}
+  test("the worker's retirement completes its own source's alone and removes its own run's embedding parts alone; the maintenance's the others'") { store { s =>
+    val archive=s.archive
+    val (annotator,vectors)=(new WindowReuseFixtures.Annotator("goal"),new WindowReuseFixtures.Vectors)
+    def lane(of: SessionArchive): Worker = ModelFixtures.worker(of,annotator,vectors,s.config,new WorkerLog().logger)
+    def accepted(job: UUID): (Int,Int) = (s.acceptedParts(job,IndexingStage.Annotation),s.acceptedParts(job,IndexingStage.Embedding))
+    // A worker that stops after its switch, and one whose retirement is observed where it begins.
+    val stopping=lane(new EmbeddingPartFixtures.Unretired(archive))
+    var pending=Option.empty[Int]
+    val worker=lane(new ForwardingArchive(archive) { override def retire(c: Claim): Unit = { pending=Some(s.retirements); super.retire(c) } })
+    /** A source of `owner` with two revisions, each published, the second by `last`: it replaces the first's
+      * generation. Each run accepted one decision and one embedding part. Returns the two jobs. */
+    def replaced(owner: String,last: Worker): (UUID,UUID) = {
+      val identity=source(); val first=archive.ingest(owner,revision(identity,0,question)).jobId
+      assert(stopping.once.unsafeRunSync())
+      val second=archive.ingest(owner,revision(identity,1,rewritten)).jobId
+      assert(last.once.unsafeRunSync())
+      (first,second)
     }
-    val own=replaced("a"); replaced("b")
-    val both=s.retirements
-    archive.retire(own)
+    // Another owner's source, whose two runs have ended without a retirement; then the worker's own.
+    val (otherFirst,otherSecond)=replaced("b",stopping)
+    val (first,own)=replaced("a",worker)
+    val both=pending.getOrElse(fail("the worker did not retire after its switch"))
     val left=s.retirements
     assert(left>0 && left<both,s"one source's retirement is left: $both, then $left")
+    // Of the embedding parts the worker removed its own run's: its decision stays, and so do the parts of the ended
+    // runs of its source's earlier job and of the other source's jobs.
+    val jobs=List(own,first,otherFirst,otherSecond)
+    assertEquals(jobs.map(accepted),List((1,0),(1,1),(1,1),(1,1)))
     s.maintenance.retire.unsafeRunSync()
     assertEquals(s.retirements,0)
+    assertEquals(jobs.map(accepted),List.fill(4)((1,0)))
   }}
 
   // Part uploads (UploadStore). What an attempt received and no revision holds is read through the store's hooks

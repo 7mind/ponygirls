@@ -125,7 +125,7 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   val epochs: AccessEpochs = new PostgresEpochs(db)
   /** As the server wires it: on the view of long background work. */
-  val maintenance: StorageMaintenance = new PostgresMaintenance(db.maintenance)
+  val maintenance: StorageMaintenance = new PostgresMaintenance(db.maintenance,logstage.IzLogger())
   val lifecycle: ArchiveLifecycle = new PostgresLifecycle(db,config)
   /** The users that declarations of this case named and the store's own configuration does not. */
   private val beyond=scala.collection.mutable.Set.empty[String]

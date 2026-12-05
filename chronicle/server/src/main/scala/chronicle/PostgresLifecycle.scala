@@ -8,7 +8,8 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * the diagnostics. `config` is the deployment's, for what the declaration does not carry and only this backend builds
   * (the vector index of the configured dimensions); `startupCandidateIndexBytes` is the largest heap a start builds the
   * candidate index on; `startupWordRows` and `startupWordHeads` are the most search rows and sources of an archive whose
-  * word lists a start builds itself.
+  * word lists a start builds itself; `startupEmbeddingPartIndexBytes` is the largest heap of accepted work a start
+  * builds the index of the embedding parts on.
   *
   * How the port's guarantees are kept here. The first phase and the last are one transaction each; the middle one, the
   * backfill, is a transaction that checks and can refuse the start, then one committed transaction for each batch of
@@ -31,7 +32,9 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * docs/drafts/20261204-2000-chronicle-word-search-spec.md, R25 to R29) and, on an archive within `startupWordRows` and
   * `startupWordHeads`, the lists and their index; a larger archive whose lists are not built refuses the start with the
   * operator's script (`wordLists`). An earlier release serves unchanged on a database that has them. */
-final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int) extends ArchiveLifecycle {
+final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long) extends ArchiveLifecycle {
+  def this(db: Database,config: Config,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int) =
+    this(db,config,startupCandidateIndexBytes,startupWordRows,startupWordHeads,Database.startupEmbeddingPartIndexBytes)
   def this(db: Database,config: Config,startupCandidateIndexBytes: Long) = this(db,config,startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads)
   def this(db: Database,config: Config) = this(db,config,Database.startupCandidateIndexBytes)
   private def migrate(c: Connection,name: String): Unit = {
@@ -65,6 +68,16 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
     Check(index!="invalid","migration-required",s"index ${Database.candidateIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.candidateIndex}; ${Database.candidateIndexBuild};")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_archive_fragments has $bytes bytes, more than the $inlineBytes a start builds index ${Database.candidateIndex} on; before starting this release, $psql ${Database.candidateIndexBuild};")
+  }
+  /** Migration 038 builds [[Database.embeddingPartIndex]] inside the start's transaction only on a heap of at most
+    * `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing index, and an invalid one (an
+    * interrupted concurrent build) at any size, refuse the start with the operator's psql commands. Asked before the
+    * start's first migration, so a refused start has taken no table. */
+  private def requireEmbeddingPartIndex(c: Connection,inlineBytes: Long): Unit = {
+    val (index,bytes)=Sql.one(c,"SELECT coalesce((SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index WHERE indexrelid=to_regclass(?)),'missing'),coalesce(pg_relation_size(to_regclass('ch_index_checkpoints')),0)",Database.embeddingPartIndex)(r => (r.getString(1),r.getLong(2))).get
+    val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
+    Check(index!="invalid","migration-required",s"index ${Database.embeddingPartIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.embeddingPartIndex}; ${Database.embeddingPartIndexBuild};")
+    Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_index_checkpoints has $bytes bytes, more than the $inlineBytes a start builds index ${Database.embeddingPartIndex} on; before starting this release, $psql ${Database.embeddingPartIndexBuild};")
   }
   /** The word lists (migration 036). Ledger row 36 says that every search row has its list, every head its metadata
     * lists and that [[Database.wordIndex]] is valid. With the row, the index must be there and valid; the migration file
@@ -122,6 +135,7 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     db.transaction { c =>
     Sql.exec(c,"SELECT pg_advisory_xact_lock(71393721)")
     requireCandidateIndex(c,startupCandidateIndexBytes)
+    requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
     List("001.sql","002.sql","003_index_progress.sql","004_collector_progress.sql","005_static_tokens.sql","006_archive_projection.sql","007_owner_profiles.sql","008_problem_passages.sql","009_transient_security_epoch.sql","010_index_checkpoints.sql","011_context_coverage.sql","012_reindex_cohorts.sql","013_revision_bindings.sql","014_renewable_sessions.sql","015_annotation_attempts.sql","020_persistent_sessions.sql").foreach(migrate(c,_))
     requireRetiredModelIdentityMigrated(c)
     migrate(c,"021_model_identity_retired.sql")
@@ -138,6 +152,7 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     IndexingPreferenceSql.initialize(c)
     migrate(c,"032_indexing_eligibility.sql")
     migrate(c,"033_claim_order.sql")
+    migrate(c,"038_embedding_part_index.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
