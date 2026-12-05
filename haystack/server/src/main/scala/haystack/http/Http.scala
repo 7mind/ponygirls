@@ -144,12 +144,12 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     delivered=(response,a)=>response.withAttribute(authenticatedPrincipal,AccountService.principal(a.authority)),bodyTimeout=Http.BodyTimeout,
     retryAfterOn503=true))
   /** The answer to a refusal of the models' plane, in Haystack's own codes: a path or a method the plane does not
-    * have is no operation of this server; a query string is what every route refuses (`version` refuses it first, at
-    * the admission); a store that failed and an answer that failed otherwise are both `unavailable`, as every failure
-    * that is no refusal is answered here (`failure`). The plane has told the log of the second. */
+    * have is no operation of this server; a store that failed and an answer that failed otherwise are both
+    * `unavailable`, as every failure that is no refusal is answered here (`failure`). The plane has told the log of
+    * the second. The plane's fourth code, `invalid`, is of a query string alone, and no request with one reaches the
+    * plane: the admission refuses it first (`version`: `bad-envelope`). */
   private def modelsRefused(code:String):Response[IO]=failure(code match {
     case "not-found"=>Fault("not-found","unknown API operation")
-    case "invalid"=>Fault("bad-envelope","query parameters are not supported")
     case "unavailable"|"internal"=>Fault("unavailable","models unavailable")
   })
   /** The shared plane of the dashboard's Models view (`/api/models/`), on a store that keeps the models' readings;
