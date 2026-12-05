@@ -4548,7 +4548,9 @@ that an earlier process of the deployment had left on its way cannot land any mo
 first, between the unit's opening read and its commit, the unit fails `conflict-with-writer`, the start ends, and
 the next start reads what landed. Two cases hold it with the engine's fault proxy: an earlier engine's block is taken
 by the server without its last bytes and its repeat waits in the proxy; a start's unit on the stored binding, which
-adopts nothing, commits; the block is completed and answered `200`, and is not in the store; and, in the other case,
+adopts nothing, commits; the block is completed, the server refuses it by its check of the head (`follows_head`,
+since the engine's slice X7; before it the block was answered `200` and dropped under its slot's token), and it is
+not in the store; and, in the other case,
 the block is completed while the start's unit is inside `work`, and that unit fails.
 
 ### 17.3 The store's own failures (the integrator's ruling 4)
