@@ -100,7 +100,7 @@ final class PoolWiringSuite extends FunSuite:
           make[ConfinedDirectory].fromValue(f.root)
           make[RootLease].fromValue(f.lease)
           make[JdbcDatabase].fromValue(pool)
-          make[Option[EmbeddingClient]].fromValue(None)
+          make[Option[EmbeddingService]].fromValue(None)
           make[Semaphore[IO]].fromValue(gate)
           make[CredentialGate].fromValue(credentials)
         }).use { services =>
