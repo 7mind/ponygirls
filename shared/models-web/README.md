@@ -1,0 +1,229 @@
+# Shared Models view
+
+The "Models" view of the four dashboards (Chronicle, Haystack, Manure, Blabber): which embedding model the service
+uses, what its index holds of that model, the models before it, and how the calls went. It shows what
+`GET /api/models/v1` and `GET /api/models/v1/history/<range>` answer (`shared/model-http/README.md`, "The answer").
+Plain JavaScript modules and SVG: no framework, no charting library, no build step, no dependency.
+
+| File | What it is |
+|---|---|
+| `models.js` | The view: `installModelsUI({document, window, fetch})` returns `{dispose()}`; the file's last line installs it for the page |
+| `models-client.js` | The DOM-free part, also run under Node: reading and refusing answers, the states as descriptions, scales, labels, a chart's geometry, formats, the refresh |
+| `models.css` | The view's rules, tokens only (`shared/ui-web`); loaded after `components.css` and `account.css` |
+| `dev/` | The harness: a static server with Manure's dashboard policy, a fake of the plane, scenarios, captures, the mockups' data |
+| `tests/` | `models-client.test.mjs`, `census.test.mjs` (node:test), `browser.mjs` (pinned Chromium), `e2e/view.mjs` (one scenario for a real dashboard) |
+
+The design, with the reasons and the readings it rests on, is
+`docs/drafts/20261205-0030-embedding-models/v2-models-web-design.md`.
+
+## Host contract
+
+- **Files.** A host serves `models.js`, `models-client.js` and `models.css` beside each other at its origin's root,
+  links `models.css` after `account.css` and loads `<script type="module" src="/models.js">` **after**
+  `/account.js`. The module needs `tokens.css`, `components.css` and `<html data-app>` (`chronicle`, `haystack`,
+  `manure` or `blabber`; another value is refused).
+- **Routed outlet** (Haystack, Manure, Blabber). While signed in the host renders
+  `<div data-models-outlet="routed" hidden></div>` as a sibling of its `<main>`. On a fragment that starts with
+  `#models` the module sets `data-models-open` on the outlet's parent (`models.css` then hides the sibling `main`
+  elements, which stay mounted), shows the outlet, renders `div.page.page-narrow` with the page head and the view,
+  and dispatches `models:route` on `document` with `detail.open: true`. On any other fragment it undoes all of it and
+  dispatches `detail.open: false`. **A host's router must ignore fragments that start with `#models`**, as it ignores
+  `#account`. The selected range is not in the address.
+- **Embedded outlet** (Chronicle). The host renders `<div data-models-outlet="embedded"></div>` inside a page of its
+  own, where and while it shows that page. The module renders the page head and the view into it and works while the
+  outlet is in the document and has a box. It owns no fragment, hides nothing and dispatches no event. It replaces the
+  outlet's children and never its attributes, so the host may lay the outlet out (`class="stack-lg"`).
+- One outlet a document. Two, or another value of the attribute, throw.
+- **The entry** is the host's: a plain link `<a class="menu-item" role="menuitem" href="#models">` with the icon
+  `activity` and the text "Models", in a group of its own between the account entries and "Sign out".
+- **What the module takes from the host** is the outlet, `data-app` and `window.fetch` (taken when the module is
+  evaluated, so a host that observes its fetch counts these requests). It asks `/api/models/v1` at the origin's root,
+  with the session's cookie and `Accept: application/json`, and sends nothing else. The index's unit word and the
+  sentences that differ by service come from `APP_TEXT` in `models-client.js`, by `data-app`.
+- **Signed out** there is no outlet: nothing is rendered or asked; the view opens when the outlet appears. On 401 or
+  403 the view shows "Your session is no longer authorized. Sign in again.", does not ask that resource again and
+  dispatches `account:invalidate` on `document`.
+- **Leaving** (another fragment; an embedded outlet removed): the requests in flight are aborted, the timers
+  cleared, the observers disconnected, the outlet's children removed. **Pausing** (the page is hidden; an embedded
+  outlet has no box because the host hid an ancestor): the same with nothing removed; on return a resource older
+  than its interval is asked at once.
+
+### The two modules on one page
+
+`account.js` records the sibling mains that were not `hidden` when it opens and un-hides exactly those when it
+closes. So this module never writes `main.hidden`: it hides by its own attribute and rule
+(`[data-models-open] > main { display: none }`), and the right page shows in either order of the two. It saves
+`scrollY` when it opens, scrolls to the top, and restores the position at the first fragment that is neither its own
+nor an account page's. A chain through an account page, and a navigation that the account module refuses and puts
+back, come out right only when `account.js`'s `hashchange` listener runs first: hence the order of the two scripts. A
+link to `#models` is held by the account module while one of its requests runs, as every in-page link is.
+
+### What a host must do
+
+This unit changes no dashboard and no server. Common to the four: serve the three files as fixed-name entry points;
+mount the plane with the service's own authorization, for **every signed-in user**; run `tests/e2e/view.mjs` in the
+browser suite; confirm for the service the sentences of the hold and of a model change (below).
+
+- **Chronicle.** Script and style sheet in `chronicle/web/index.html`; the three files in the shared assets of the
+  Vite configuration, of `nix/pkg/chronicle/web.nix` and of `nix/tests/chronicle-browser.nix`; the server's
+  entry-point set. The Activity section "Model usage" becomes "Models": a `section.page.page-narrow` with the embedded
+  outlet and, after it, today's live table under the heading "Right now". Chronicle's unit word here is "passages"
+  until that unit says what its probe counts; the sentence "The figures cover the whole service, not only your
+  conversations." is Chronicle's alone.
+- **Haystack.** `index.html`, the Vite configuration, `nix/pkg/haystack/web.nix` and the browser tests' source; the
+  server's fixed entries. The router reads `#models` as the Browse list today: it must let the prefix through as it
+  lets `#account`. The outlet beside the account outlet; `models:route` handled as `account:route`; the menu entry.
+- **Manure.** Three symbolic links in `manure/web/dashboard/` beside the account's; link and script in `index.html`,
+  the script after `account.js`; the menu entry; the names in both of the server's sets and in
+  `nix/pkg/manure/package.nix`. `handleRoute` must return for `#models…` as for `#account`. The outlet is made and
+  removed with the account's; `models:route` clears the navigation mark.
+- **Blabber.** `index.html`, the Vite configuration, `nix/pkg/blabber/web.nix` and `nix/pkg/blabber/source.nix`. The
+  router replaces an unknown fragment with `#/rooms`: `#models…` must be let through as `#account` is. The outlet
+  beside the account's; the menu entry. On a room page the body does not scroll: the unit gives the models outlet
+  what the account page has there.
+
+## States
+
+"Summary" is `GET /api/models/v1`, "history" `GET /api/models/v1/history/<range>`. A scenario of the harness renders
+each row (`dev/scenarios.js`); the six pages of the confirmed mockups are scenarios under the pages' names.
+
+| State of the answer | The view shows |
+|---|---|
+| `embedding: null` | "In use" with one card: "Not configured", "Not configured: word search only" and its paragraph. No "Index", no "Performance"; the history is not asked |
+| `source: declared` | "In use". The title is the last part of the model's id. Vector without "of N". Runtime "Not stated: a declared identity has no runtime details". Identity: the outline chip "Declared in configuration" |
+| `identity.state: verified` | "In use". The title is the service's name of the model. Identity: "Reported by the service", "checked <age> ago" |
+| `identity.state: unverified` | The warning chip "Not reachable". Identity: "no answer since <time> (<age>)". No notice: the model stays in use |
+| `identity.state: changed` (the hold) | Above the parts an alert with both manifests and the two paragraphs. The card keeps the model the index was built with, under "Service reports another model"; its Identity row reads "another model since <time>". The index line reads "embedded with the model the index was built with" |
+| `embedding.rebuilding` | In "Index" the notice "The embedding model changed: every <unit> is being embedded again" with what changed, the count, the share and the one bar. A rate and a time left come from the 1-hour history (asked beside the selected range when that is another): the growth of what is embedded between its first and last reading. Fewer than two readings, or no growth: the counts alone |
+| `adopted` of another id | A neutral notice "Another process of this service took another model into use". No "In use since" (also with `adopted: null`) |
+| `index: null` | "The index has not been read yet.", no counts, no bar |
+| `earlier` | The table; "No earlier model: …" when empty; "–" titled "not recorded" for an entry without a count; "The 20 most recent are shown; the index has had more." with `earlierTruncated` |
+| `annotation` present | A second card. With it the control "Model" is shown (see below) |
+| History not answered yet | The controls, and "Reading the history…" in place of tiles and charts |
+| A range without calls | Tiles "0", "0 nothing was sent" and four "– no calls". Three charts keep grid and labels and read "No calls in this range."; what waits is drawn |
+| Calls, none completed | Latency and Throughput read "No completed calls in this range." |
+| Calls, no failure | Failures reads "No failures in this range."; its legend stays |
+| A gap (`covered` 0 before the last recorded point) | Lines and areas break; a band over the gap's points in all four charts, the legend's note "not recorded", and the rows of "Data" read "not recorded". Points after the last recorded one read "not yet recorded" and have no band |
+| Nothing recorded in the range | Tiles "–"; all four charts read "Nothing was recorded in this range." |
+| A model change inside the range (`marks`) | A dashed line through every chart, named "model changed" |
+| 503, or a read that fails (no answer in 15 s, another status, no JSON, another shape) | An alert with "Retry" where the resource is shown: "The history is unavailable right now." / "The history could not be read." in "Performance"; for the summary above the parts, which stay with "What is shown was read at <time>." or are absent when there was no answer yet. The resource is asked again at its interval |
+| An answer of another `version` | "This page does not know version N of the server's answer. Reload the page." with "Reload" in place of that resource's parts; it is not asked again |
+| 401, 403 | The notice of "Signed out" above; not asked again until "Retry" |
+
+**The control "Model".** It is shown when the summary has an annotation model. Its choice "Annotation" is in the
+control and disabled, titled "Not available yet": what it shows waits for the owner's confirmation of the page that
+draws it (the mockups' page 7). No scenario renders it. "Calls" narrows by purpose inside the answer the view has
+(All, Documents, Queries); it asks nothing.
+
+**The tile "Busiest minute".** `range.busiest.calls` is the calls of one minute. For 1 h and 24 h the note is that
+minute; for 7 d and 30 d the answer knows the hour that held it: "in the hour from <time> UTC". "· at most N in
+flight" follows only where the entry has `inFlightMax` (one purpose); with "All" the note is the time alone. A busiest
+minute of no call (`calls: 0`), or none for a range that has calls, is shown as "–", "not known".
+
+### Not drawn in the mockups
+
+No page of the confirmed mockups draws these; they are this unit's proposals for states the answer can have.
+
+- "Not reachable" and its Identity row (`unverified`).
+- The notice of an adoption by another process; the absent "In use since".
+- "The index has not been read yet."; "–" for an earlier model without a count; the line under 20 earlier models.
+- "Reading the models…" and "Reading the history…".
+- A gap's band, its legend note and its rows; "not yet recorded"; "Nothing was recorded in this range."; "The index
+  was not read in this range."; "No completed calls in this range."
+- The sixth failure kind "Other" (grey, last in the stack), where a name outside the five kinds occurs.
+- A model change without a rate; a rate "over the last N minutes" where the hour has readings of fewer.
+- The four notices of a failed read, of another version and of a session that is no longer authorized.
+- The disabled choice "Annotation".
+- An annotation model beside "Not configured" (no embedding service): its card, and no "Performance".
+- The 30-day range (labels at every fifth day); a busiest minute known by its hour; "not known".
+- The toasts of "Copy": "Copied the <what>." and "The <what> could not be copied: the clipboard is not available."
+- Every width but 1440 px and the dark theme: charts in one column and tiles three a row from 1100 px down, two a row
+  from 720 px; below 720 px the tables stack each row under captions; "Earlier models" lets a name, an id and a
+  checkpoint wrap instead of cutting them. A value label wider than the margin of a chart runs into the card's
+  padding.
+- Where a mark's name stands: right of its line, left of it in the last quarter, and not at all over another's.
+
+## Charts
+
+One unit of a chart is one pixel: the view measures each chart's body and draws for that width; nothing is scaled.
+Geometry is SVG attributes; colours, strokes and dashes are classes of `models.css`. No inline style is written, so
+the view works under `style-src 'self'`.
+
+- **Latency**: median, 95th and 99th percentile of `total` in milliseconds; three lines that differ in colour, dash
+  pattern and, where a point is at least 8 px wide, marker.
+- **Throughput**: texts sent, divided by the seconds recorded in the point (`covered`).
+- **Failures**: failed calls a point, stacked by kind in the legend's order: Timeout (`model-timeout`), Transport
+  (`model-transport`), HTTP error (`model-http`), Invalid output (`model-json`, `model-response-bound`,
+  `model-output`), Busy (`model-busy`), and Other (`model-identity`, `invalid`, `config`, `other`) where it occurs.
+- **Waiting to be embedded**: the greatest number waiting in the point (`index.pendingMax`); not narrowed by "Calls".
+- **The value scale** has three intervals; its step is the smallest of 1, 1.2, 1.5, 2, 3, 4, 5, 7 times a power of ten
+  that reaches the largest value, whole for counts. **Time labels** stand at round times of the UTC clock and are
+  thinned where they would be closer than 64 px.
+- **"Data"** under each chart is its numbers as a table, newest first, built while it is open.
+
+## Refresh and cost
+
+The summary is read on opening and 30 s after each answer or failure. The history is read on opening and at a range
+switch (which aborts the request of the range left), then after 1 minute (1 h), 5 minutes (24 h) or an hour (7 d,
+30 d). One request a resource is in flight; the next is timed from the settling of the last, so a failing or slow
+server is asked at most once an interval. An age ("checked 12 s ago") is counted against the answer's `at` and
+changes when an answer arrives; an answer that only aged changes those texts and nothing else, so focus and an open
+"Data" survive it.
+
+## Development harness
+
+```sh
+node shared/models-web/dev/serve.mjs 8124
+# open http://127.0.0.1:8124/?scenario=chronicle-models-change&theme=dark
+```
+
+`/?scenario=<name>&theme=light|dark&steps=0`: a scenario names the dashboard, what each resource answers and how
+the view is driven into its state (`dev/scenarios.js`); `steps=0` leaves the view as it opens. The page is a
+stand-in host with the account module beside the view; `window.fetch` is the fake of `dev/fake-server.js`. Answers
+are the mockups' data (`dev/mock/<page>.json`) or named example answers of the plane.
+
+**The example answers** are the plane's own file, proved by its suite byte for byte:
+`shared/model-http/src/test/resources/models-answer-examples.json`. Until that file is on this branch's line the
+harness serves a copy, `dev/fixtures/models-answer-examples.json` (commit `fdd56b75f` of the branch `agent/em-v1`);
+`dev/serve.mjs` names the file in one place.
+
+`dev/capture.mjs <outDir>` renders the six pages of the mockups at 1440 px under the mockups' shot names, and three
+of them at 390 px and in the dark theme, for a person to look at.
+
+### The comparison with the mockups
+
+The mockups are not kept in the repository. `dev/mock/export.mjs`, run once with the path of their generator, wrote
+`dev/mock/<page>.json` (each page's data as the two answers) and `dev/mock/<page>.expected.json` (what the page
+shows: its texts with their kinds in document order, and of every chart its text alternative, grid, labels, marks and
+shapes). `tests/browser.mjs` renders each page from the first and compares with the second (`dev/mock/compare.mjs`).
+
+- **Must be equal**: every item of the six lists, 671 in all, in order; of the 16 drawn charts every x and every bar's
+  width to one decimal, and the y of the 11 whose value scale is the mockups'. Of the layout: the cards' widths (1152,
+  or 568 and 568), the chart cards (568 × 331), one line of legend, the rows of facts, the controls' heights.
+- **Different on purpose**, named in `export.mjs` with the items each changes (21 in all):
+  - "HTTP error" for the mockups' "HTTP 5xx" (5 pages);
+  - the disabled choice "Annotation" (2);
+  - the hold's Identity row, "another model since <time>" for "matched until … · checked … ago" (1), which makes that
+    row two lines;
+  - no "In use since" on the Annotation card (2 pages);
+  - no number in flight with Calls "All" (2 pages), which makes those tiles a line lower (101 px for 118);
+  - "in the hour from Dec 2 10:00 UTC" for a minute of a 7-day range (1);
+  - five of the sixteen value scales, whose tops follow the rule and are lower than the mockups' written ones;
+  - the open "Data" has all 168 rows where the mockups draw 8 (the first 8 are compared).
+
+## Verification
+
+```sh
+node --test shared/models-web/tests/models-client.test.mjs shared/models-web/tests/census.test.mjs
+nix develop .#chronicle --command node shared/models-web/tests/browser.mjs
+nix build .#checks.x86_64-linux.models-web-browser
+```
+
+The check `models-web-browser` runs the three and is a member of the verification targets of all four services.
+`tests/browser.mjs` holds and moves the page's clock; no case waits for an interval. It prints, and does not assert,
+the time the largest example answer takes to draw.
+
+`tests/e2e/view.mjs` exports `modelsViewFlow`: open the view as the dashboard opens it, see the configured model,
+switch the range, pass through an account page and back (routed), leave, and see no further request. Each dashboard's
+browser suite runs it against its real server, with the page's clock installed before the dashboard loads;
+`browser.mjs` runs it against the harness in both modes.

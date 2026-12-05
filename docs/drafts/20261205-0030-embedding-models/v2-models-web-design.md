@@ -1,6 +1,8 @@
-# Unit V2: the shared web module of the "Models" view (`shared/models-web`): design (part A)
+# Unit V2: the shared web module of the "Models" view (`shared/models-web`): design
 
-Design note of 2026-12-05. **Nothing is built.** Written from the worktree at `ec328fbf3`; the mockups in
+Design note of 2026-12-05 (part A), **corrected the same day by the build (part B)**: the module, its harness, its
+tests and the check `models-web-browser` exist and follow this note with the coordinator's rulings, which the last
+section lists; a sentence that the build changed says "built:". Part A was written from the worktree at `ec328fbf3`; the mockups in
 `.local/embedding-models-20261205/mockups/` of the main checkout (the generator `build.py` read in full, with the six
 pages' annotation panels, which it holds; `mock.css`; the head of `checks/audit.txt`); and the answer as unit V1's
 note describes it (sections 1, 5, 11; working tree of `wt-ponygirls-em-v1`) with the rulings of `unit-V1-partB.md`.
@@ -8,10 +10,12 @@ note describes it (sections 1, 5, 11; working tree of `wt-ponygirls-em-v1`) with
 Marks: **[C]** read in this worktree's code, with file and line; **[K]** read in the mockups (`build.py` or
 `mock.css`, with the line); **[V1]** V1's note; **[R]** run for this note: `build.py`'s five series functions in a
 scratch copy, for each chart's largest value (4.3), and one Node script that builds the largest history answer by V1's
-bounds and times its parsing and shaping (5). No browser, no build, no test. A choice of this note reads "(mine;
-alternative: …)"; everything else is a proposal. Section 10 lists what was not established; above all: **the
-screenshots in `shots/` were not looked at** (the file tool returned their bytes, not a picture), so "as shown" is
-read from the pages' markup, their style sheet and the generator.
+bounds and times its parsing and shaping (5). Part A ran no browser, no build and no test; part B ran the suites of
+section 7 and read V1's answer from its README and its file of example answers at commit `fdd56b75f` of
+`agent/em-v1`. A choice of this note reads "(mine; alternative: …)". Section 10 lists what was not established; above
+all: **no picture was looked at by the author** (the file tool returns a picture's bytes), neither the mockups'
+`shots/` nor the build's captures, so "as shown" is read from the pages' markup, their style sheet and the generator,
+and compared by the lists of 7.3.
 
 ## 1. The module
 
@@ -20,12 +24,12 @@ part that imports it as `./models-client.js`, one style sheet; no framework, no 
 
 | File | Role | Exports |
 |---|---|---|
-| `models-client.js` | No DOM, no storage, no clock or timer but the injected ones, no network but the injected `fetch` (as `account-client.js:1-2`). Reads and validates the two answers; shapes them into plain descriptions; computes every chart's geometry; formats numbers and times; schedules the refresh | constants `MODELS_API_PATH` (`/api/models/v1`), `MODELS_VERSION`, `MODELS_REQUEST_TIMEOUT_MS`, `RANGES`, `SUMMARY_REFRESH_MS`, `HISTORY_REFRESH_CAP_MS`, `FAILURE_KINDS`, `APP_TEXT`; errors `ModelsApiError(status)`, `ModelsResponseError`, `ModelsVersionError(version)`; `createModelsClient({fetch, requestTimeoutMs, signal})` giving `summary()` and `history(range)`; `describeSummary(summary, app)`; `describeHistory(history, selection, app)`; `layoutChart(chart, width)`; `niceScale(max, whole)`; `timeLabels(from, until, range)`; `formatCount`, `formatMillis`, `formatUtc`, `formatAge`; `createRefresher({read, intervalMs, now, setTimeout, clearTimeout})` |
+| `models-client.js` | No DOM, no storage, no clock or timer but the injected ones, no network but the injected `fetch` (as `account-client.js:1-2`). Reads and validates the two answers; shapes them into plain descriptions; computes every chart's geometry; formats numbers and times; schedules the refresh | built: constants `MODELS_API_PATH` (`/api/models/v1`), `MODELS_VERSION`, `MODELS_REQUEST_TIMEOUT_MS`, `RANGES`, `RANGE_LABELS`, `DEFAULT_RANGE`, `RATE_RANGE`, `SUMMARY_REFRESH_MS`, `HISTORY_REFRESH_MS` (an interval a range), `ROLES`, `PURPOSES`, `FAILURE_KINDS`, `APP_TEXT`, `TEXT`, `CHART_HEIGHT`, `CHART_MIN_WIDTH`, `BAR_UNITS`; errors `ModelsApiError(status)`, `ModelsResponseError(reason)`, `ModelsVersionError(version)`, with `classifyFailure(cause)` and `isAbort(cause, signal)`; `createModelsClient({fetch, requestTimeoutMs})` giving `summary(signal)` and `history(range, signal)`; `appText(app)`; `describeSummary(summary, rateHistory, app)`; `entryOf(history, role, purpose)`; `describeHistory(history, selection, app)`; `layoutChart(chart, width)`; `niceScale(max, whole)`; `timeLabels(from, until, range)`; `barWidth(share)`; `formatCount`, `formatMillis`, `formatRate`, `formatShare`, `formatUtc`, `formatDay`, `formatAge`, `formatSpan`; `createRefresher({read, intervalMs, now, setTimeout, clearTimeout, fault})` giving `start()`, `pause()`, `restart()` |
 | `models.js` | The view: mounts into the outlet, owns the fragment `#models`, renders the three parts from the descriptions, draws SVG from `layoutChart`, holds the controls' state | `installModelsUI({document, window, fetch})` returning `{dispose()}`; its last line installs it with the page's `document`, `window` and `window.fetch`, as `account.js:2131` |
 | `models.css` | The rules of part 2 of `mock.css` (`:39-170` **[K]**), unlayered as `account.css`; tokens and shared components only | – |
 | `README.md` | Host contract, states, verification, as `shared/account-web/README.md` | – |
-| `dev/` | `index.html`, `harness.js`, `serve.mjs`, `fake-server.js`, `scenarios.js`, `capture.mjs`; `mock/`: the mockups' data as answers, and what the six pages show (7.3) | – |
-| `tests/` | `models-client.test.mjs`, `census.test.mjs`, `browser.mjs`, `e2e/view.mjs` | – |
+| `dev/` | `index.html`, `harness.js`, `harness.css`, `serve.mjs`, `fake-server.js`, `scenarios.js`, `capture.mjs`; `mock/`: the mockups' data as answers, what the six pages show, and the scripts that wrote and compare them (7.3); `fixtures/`: the plane's example answers (A7) | – |
+| `tests/` | `models-client.test.mjs`, `census.test.mjs`, `browser.mjs` with `audit.js`, `e2e/view.mjs` | – |
 
 Deliberately not shared with `account-web`, and nothing of it edited:
 
@@ -72,7 +76,7 @@ Deliberately not shared with `account-web`, and nothing of it edited:
   as `account-client.js:10`. No name: the texts say "this service". The accent is `data-app`'s
   (`shared/ui-web/README.md:22`). The unit word of the index (passages, records, artifacts, messages) and the
   sentences that differ by service come from a table `APP_TEXT` keyed by `data-app`, as `account.js:42,54` keys its
-  names and its indexing text (mine; alternative in O6). `window.fetch` is taken when the module is evaluated, so
+  names and its indexing text (ruled: O6 (a)). `window.fetch` is taken when the module is evaluated, so
   Manure's observed fetch counts its requests (`manure/web/dashboard/app.js:144-146` **[C]**).
 - **Signed out.** No outlet is in the document: nothing is rendered or asked; the fragment stays, and the view opens
   when the outlet appears (a `MutationObserver`, as `account.js:2114-2115`). An answer 401 or 403: a notice "Your
@@ -94,7 +98,7 @@ page is shown in either order. Scroll: it saves `scrollY` when it opens and none
 restores and forgets the position at the first fragment that is neither its own nor `#account…` (host → Models → host
 returns to the place, as `account.js:2000-2003,2011`). A chain through an account page, and a navigation the account
 module refuses and puts back (`:2029`), are right only when `account.js`'s `hashchange` listener runs first: hence the
-script order. (Mine; alternative in O1.)
+script order. (Ruled: O1 (a).)
 
 ## 3. States
 
@@ -103,13 +107,13 @@ mockups'; "proposed" marks what no page draws.
 
 | State of the answer | The view shows | Mockup |
 |---|---|---|
-| `embedding: null` | "In use" with one card: chip "Not configured", title "Not configured: word search only" and its paragraph; no "Index", no "Performance" (with `annotation` present, proposed: its card beside it, and "Performance" for that role alone) | 6 |
+| `embedding: null` | "In use" with one card: chip "Not configured", title "Not configured: word search only" and its paragraph; no "Index", no "Performance" (with `annotation` present, proposed: its card beside it; built: no "Performance" for that role while its choice is not available, O2) | 6 |
 | `source: declared` (`details: null`) | Chip "In use". Title: the last part of `model`. Vector without "of N". Runtime: "Not stated: a declared identity has no runtime details". Identity: outline chip "Declared in configuration" | 5 |
 | `identity.state: verified` | Chip "In use". Title `details.name`. Identity: info chip "Reported by the service", "checked <age> ago" (`identity.at` against the answer's `at`) | 1, 3 |
 | `identity.state: unverified` | Warning chip "Not reachable" (named in page 1's panel, `build.py:807` **[K]**). Identity: "Reported by the service", "no answer since <time> (<age>)". No notice: the bound manifest stays in use | proposed |
 | `identity.state: changed` (the hold) | Above the three parts a warning notice (`role="alert"`): title, the list "Reported now" / "Index built with" from `identity.reported`, `identity.since`, `manifest`, `adopted.at`, and the two paragraphs, the second with `index.sources`. The card keeps the bound manifest, with the warning chip "Service reports another model". The index line reads "embedded with the model the index was built with" (`build.py:881-894`) | 4 |
-| A model change being worked off | See the table below. With today's answer: no notice; the new "In use since", the counts with a large "waiting", the replaced model as first row of "Earlier models", the mark in every chart | 2 |
-| `adopted` of another id than `manifest` (another process adopted, **[V1 §5]**), or `adopted: null` | A neutral notice: "Another process of this service took manifest <id> into use at <time>; this process serves <id> until it is restarted." "In use since" is shown only from an adoption of the bound id (else the row is absent) | proposed |
+| A model change being worked off (`embedding.rebuilding`, A3) | See the table below: the notice in "Index", with the new "In use since", the replaced model as first row of "Earlier models" and the mark in every chart. Without the member: no notice, whatever the counts are | 2 |
+| `adopted` of another id than `manifest` (another process adopted, **[V1 §5]**) | Built: a neutral notice titled "Another process of this service took another model into use": "Manifest <id> is in use since <time>; this process serves <id> until it is restarted." "In use since" is shown only from an adoption of the bound id (else, and with `adopted: null`, the row is absent) | proposed |
 | `index: null` with an embedding | The "Index" card reads "The index has not been read yet." and has no bar; "Earlier models" as usual | proposed |
 | `earlier: []` / an entry without `embedded` | "No earlier model: …" (`build.py:430`) / the cell "–" with the title "not recorded" | 3 / proposed |
 | History not yet answered (opening; a range switch) | The toolbar with the new range pressed; under it `role="status"` "Reading the history…" in place of tiles and charts | proposed |
@@ -117,20 +121,20 @@ mockups'; "proposed" marks what no page draws.
 | Calls but no failure | Failures reads "No failures in this range." over its grid; its legend stays | 3 |
 | A gap (`covered[i]` is 0; the index arrays `null`) | Lines and areas break, no bar; a sunken band over the gap's points in all four charts and a legend note "not recorded"; the row of "Data" reads "not recorded" | proposed |
 | Nothing recorded in the whole range | Tiles "–"; all four charts keep grid and labels and read "Nothing was recorded in this range." | proposed |
-| The store unavailable (503), or a request that fails (no answer in `MODELS_REQUEST_TIMEOUT_MS`, another status, no JSON, another shape) | An inline danger notice (`role="alert"`) with "Retry", where the resource is shown: for the history in "Performance" under the toolbar, in place of tiles and charts ("The history is unavailable right now." / "The history could not be read."), the two parts above untouched; for the summary above the parts, which keep the last answer with "not refreshed since <time>", or are absent when there was none. The body of a refusal is each service's own form (`refused`, **[V1 §5]**): the view reads the status only | proposed |
+| The store unavailable (503), or a request that fails (no answer in `MODELS_REQUEST_TIMEOUT_MS`, another status, no JSON, another shape) | An inline danger notice (`role="alert"`) with "Retry", where the resource is shown: for the history in "Performance" under the toolbar, in place of tiles and charts ("The history is unavailable right now." / "The history could not be read."), the two parts above untouched; for the summary above the parts, which keep the last answer (built: the notice adds "What is shown was read at <time>."), or are absent when there was none. The body of a refusal is each service's own form (`refused`, **[V1 §5]**): the view reads the status only | proposed |
 | An answer of another `version` | A warning notice in place of that resource's parts: "This page does not know version N of the server's answer. Reload the page." with "Reload"; nothing of the answer is rendered and that resource is not asked again | proposed |
 
 The progress of a model change (page 2, `build.py:757-768` **[K]**): what each element needs.
 
 | Element | Members | In the answer today |
 |---|---|---|
-| That the notice is shown at all | A statement that sources are still to be embedded again after an adoption | **no** (A3) |
+| That the notice is shown at all | `embedding.rebuilding` (A3): present and `true` while the service says its sources are being embedded again | yes |
 | "Since <time> (16 h ago)" | `embedding.adopted.at`, `at` | yes |
 | "built with <name> at 256 of 768 dimensions on <runtime>" | `manifest.dimensions`, `details.name`, `.nativeDimensions`, `.runtime` | yes |
 | "Before, it was …; the weights are the same (…)" | `earlier[0].manifest` against `manifest`: `dimensions`, `details.runtime`, `details.weights` | yes; with a declared identity only model, revision and dimensions |
 | "1,801,857 of 5,812,443 passages embedded again · 31 %", the bar | `index.embedded`, `index.sources` | yes; what a source is, is the service's probe **[V1 §1.4]** |
-| "1,880 passages per minute over the last hour" | The growth of `index.embedded` between the first and the last recorded point of `history/1h` | yes, for one more request while another range is selected |
-| "about 36 h left at this rate" | The two above | derived |
+| "1,880 passages per minute over the last hour" | The growth of `index.embedded` between the first and the last reading of `history/1h` ("over the last N minutes" where the readings span fewer) | yes, for one more request while another range is selected |
+| "about 36 h left at this rate" | The two above | derived. With fewer than two readings, or no growth: the counts without a rate and without a time left (O3) |
 | "Semantic and hybrid search return when everything you can see is embedded again. Word search is not affected." | Chronicle's rule (Q421); what the other three do meanwhile was not read (10) | a text of `APP_TEXT`; page 2 draws Chronicle's only |
 | The counts without a bar, the first earlier row, the mark, the falling backlog | `index`, `earlier`, `marks`, `index.pendingMax` | yes |
 
@@ -150,8 +154,8 @@ The task's list also names one of calls: no page has it; calls are a tile and a 
   at 0, ⅓, ⅔ and the top of the scale, each at a rounded `y` plus 0.5, the line of 0 in the stronger class, a value
   label right-aligned at `left − 6`. Time: a tick of 4 below the base line and a label at `base + 17`, left-aligned at
   the plot's start, right-aligned at its end, else centred (`build.py:57-69`).
-- The width comes from one `ResizeObserver` on the view's root; a change redraws the four charts once in the next
-  animation frame. A chart's height does not depend on its width, so an appearing scrollbar cannot start a loop (7.2).
+- Built: the widths come from one `ResizeObserver`, on each chart's body (and on the view's root, for whether the
+  view has a box); a change redraws the four charts once in the next animation frame. A chart's height does not depend on its width, so an appearing scrollbar cannot start a loop (7.2).
 - **No inline style, no `style` element** (`shared/ui-web/README.md:21` **[C]**; the page policies of Manure, Blabber
   and Haystack are `style-src 'self'`: `manure/backend/…/Http.scala:448`, `blabber/server/…/WebRoot.scala:53-54`,
   `haystack/web/index.html:8`). Geometry is SVG attributes set with `setAttribute` on nodes made with
@@ -170,7 +174,8 @@ The task's list also names one of calls: no page has it; calls are a tile and a 
 The controls "Calls" (All, Documents, Queries) and, where the summary has `annotation`, "Model" (Embedding,
 Annotation) choose the entry of `calls` by role and purpose; "All" is the entry `all`, or the role's only entry where
 the answer has no `all` (one "for each role with two" **[V1 §5]**). A choice asks nothing of the server. What "Model:
-Annotation" shows is drawn nowhere (`build.py:812`): O2.
+Annotation" shows was drawn nowhere (`build.py:812`). Ruled (O2): the choice is in the control, disabled and titled
+"Not available yet", until the owner confirms the page that draws it (the mockups' page 7, written in part B).
 
 ### 4.3 Scales, ticks and labels
 
@@ -191,7 +196,8 @@ Annotation" shows is drawn nowhere (`build.py:812`): O2.
   | 7 d | 168 of 1 hour | every UTC midnight in the range, "Nov 29" (7; `:933-935`) | "Hour from" (`:945`) |
   | 30 d | 180 of 4 hours | every fifth UTC midnight back from the last, "Nov 10" (6): not drawn, mine | "4 hours from" |
 
-- Where the plot gives a label less than 64 px, every second one is left out, the ends kept (mine; no page is narrow).
+- Where the plot gives a label less than 64 px, labels are left out evenly, counted from the newest, which stays
+  (built; mine; no page is narrow).
 - **"model changed".** For each of `marks`: a dashed vertical line from `y` 3 to the base line at the mark's place in
   the range, and the words at `y` 13, to its right, or to its left when it stands in the last quarter
   (`build.py:71-80`). Drawn in every chart that draws data, not in one that reads "No calls…" (`:149-152,164-169`). A
@@ -228,7 +234,7 @@ five, always, in the mockups' order, and the names map so:
 | Busy (`--neutral-fg`) | `model-busy` |
 | Other (`--border-strong`), on top; in legend and table only when it occurs in the range | `model-identity`, `invalid`, `config`, `other` |
 
-(Mine; O4 has the alternatives.) The map is `FAILURE_KINDS`; a name it does not hold fails the answer's shape check.
+(Ruled: O4 (a), and the word "HTTP error".) The map is `FAILURE_KINDS`; a name it does not hold fails the answer's shape check.
 During a hold the worker's calls are refused as `model-identity` **[V1 O7]**: real data then shows "Other" where page
 4 draws no call.
 
@@ -244,7 +250,10 @@ During a hold the worker's calls are refused as `model-identity` **[V1 O7]**: re
 - A manifest id as its first 8 and last 4 characters; a revision that begins with 40 hexadecimal digits as the first
   8, "…" and the rest; each with a "Copy" button that copies the whole text and answers with a toast.
 - Tiles, from the entry's `range` **[V1 §5]**: Calls; Texts with "<x> per call on average" (texts ÷ completed); Median
-  and 95th percentile (`total.p50`, `.p95`); Failed (share, "N of M calls"); "Busiest minute" (A2).
+  and 95th percentile (`total.p50`, `.p95`); Failed (share, "N of M calls"); "Busiest minute" (A2): `busiest.calls`
+  is the calls of one minute, and the note is that minute's time (`seconds` 60) or "in the hour from <time> UTC"
+  (3600: the long ranges know the hour that held it); "· at most N in flight" only where the entry has `inFlightMax`,
+  which version 1 gives a purpose and not "All". A busiest minute of no call is none.
 
 ## 5. Refresh and cost
 
@@ -252,7 +261,8 @@ During a hold the worker's calls are refused as `model-identity` **[V1 O7]**: re
   every 30 s (`shared/model-http/…/HttpEmbeddingService.scala:17` **[C]**), the index read every minute, and V1
   answers from memory and two small reads **[V1 §1.4, §5]**.
 - **History**: on opening and at a range switch (which aborts the request of the range left), then
-  `min(stepSeconds, HISTORY_REFRESH_CAP_MS / 1000)` after each answer: 60 s, 5 minutes, an hour, an hour. Answers are
+  `HISTORY_REFRESH_MS[range]` after each answer or failure: 60 s, 5 minutes, an hour, an hour (built as a table of
+  the four; the values are those of `min(stepSeconds, an hour)`). Answers are
   not kept across switches (mine; alternative: keep each range's answer until its time). While a change notice is
   shown and another range than 1 h is selected, the 1-hour history is asked too, at its own interval (section 3).
 - One request a resource in flight; the next is timed from the settling of the last, so a slow answer is never
@@ -262,9 +272,12 @@ During a hold the worker's calls are refused as `model-identity` **[V1 O7]**: re
 - **The largest answer.** V1 bounds it at 2 MiB and 50,000 numbers. **[R]** A history of 288 points, 6 entries and 32
   arrays an entry with large numbers: 430,515 bytes, 55,365 numbers; `JSON.parse` 1.5 ms median (5.8 ms worst of 20);
   shaping one entry into the four charts' paths and 3,168 bar rectangles 4.3 ms median (9.8 ms worst); Node 24 on this
-  loaded host. The drawing was not measured. It is bounded by construction: 3 paths and at most 180 markers; 2 paths;
-  at most 6 rectangles a point (1,728); 2 paths; about 30 nodes of frame a chart; a "Data" table only while open (at
-  most 288 rows). Part B reports the measured draw time and asserts the node counts, not a time.
+  loaded host. The drawing is bounded by construction: 3 paths and at most three markers a point (at 288 points only
+  a point without a neighbour has one); 2 paths; at most 6 rectangles a point (1,728); 2 paths; 22 nodes of frame a
+  chart and two a mark; a "Data" table only while open (at most 288 rows). Part B asserts these counts on V1's largest
+  example (192,245 bytes, 288 points, 6 entries) and prints the time of one draw of the whole part with layout and an
+  open table of 288 rows, measured in the page: 47 to 85 ms median over six runs of nine draws on this loaded host
+  (62 to 108 ms worst). No assertion is made on a time.
 - A summary answer replaces a part's nodes only when the part's description differs; ages are text nodes of their own.
   So a reader's focus on a "Copy" button and an open "Data" survive a refresh.
 
@@ -300,9 +313,9 @@ During a hold the worker's calls are refused as `model-identity` **[V1 O7]**: re
 | Calls and Model | `all` present; one pair only; the pair chosen absent (an empty range, not an error) |
 | Scales | The sixteen largest values of the mockups' data with the tops of 4.3; 0; a value on a top; whole steps for counts |
 | Time labels | The mockups' three ranges give the mockups' labels; a 30-day range; a `from` that is no round time |
-| Geometry | `layoutChart` at width 534 for the mockups' series: the paths, markers, bars and marks of `build.py`, to one decimal; a break at `null`; a lone point; a mark in the last quarter; a gap's band |
+| Geometry | `layoutChart` at width 534 for the mockups' series: the paths, markers, bars and marks of `build.py`, to one decimal; a break at `null`; a lone point; a mark in the last quarter; a gap's band. Built: the unit cases lay out small charts whose numbers are written out; the mockups' own series are compared in the browser (7.3) |
 | Formats | Counts, shares, milliseconds below and above 10, "2 M"; UTC for an instant near midnight with the process's zone set east and west of UTC; ages across each unit |
-| The refresher | With a controlled clock and timers: nothing before the interval, one read at it; a read in flight is not overlapped; a failure schedules at the same interval; paused, nothing; resumed after longer than the interval, at once. One case asserts the production values (30 s; the cap of an hour) |
+| The refresher | With a controlled clock and timers: nothing before the interval, one read at it; a read in flight is not overlapped; a failure schedules at the same interval; paused, nothing; resumed after longer than the interval, at once. One case asserts the production values (30 s; the four ranges' intervals). Built: that the view's own reads go on at the same interval after a failure is a browser case (7.2), where the view's code runs |
 | The style sheet (`tests/census.test.mjs`) | `shared/ui-web/tests/census.mjs` over `models.css` reports no violation, as `blabber/web/tests/census.test.ts:7-10` **[C]** runs it for Blabber's sheet (no check found runs it over `account.css`) |
 
 ### 7.2 Browser tests (`tests/browser.mjs`: the harness in the pinned Chromium, as `account-web/tests/browser.mjs`)
@@ -316,7 +329,7 @@ During a hold the worker's calls are refused as `model-identity` **[V1 O7]**: re
 |---|---|
 | Every scenario renders its row | The row's texts and roles (by role and name, then `data-*` hooks: spec §7.4) |
 | No inline style | In every scenario: no `[style]`, no `style` element, and no `securitypolicyviolation` event under the policy |
-| Nothing below 12 px, nothing cut or overlapping | The mockups' own audit (`audit.mjs` **[K]**) over each scenario at 1440, 1024 and 390 px, light and dark; no sideways scrolling |
+| Nothing below 12 px, nothing cut or overlapping | The checks of the mockups' audit (`audit.mjs` **[K]**), kept as `tests/audit.js`, over each scenario at 1440, 1024 and 390 px, light and dark; no sideways scrolling. Built: it found, and the style sheet now prevents, a model's name cut in "Earlier models" at 1024 px and a count's sentence wider than the card at 390 px |
 | Leaving ends everything | Routed: after another fragment, and embedded: after the outlet is removed, the page clock is advanced past the longest interval: no request; a request held by the fake at that moment was aborted |
 | Hidden asks nothing | The tab hidden, and an embedded outlet under a `hidden` ancestor: no request while so; one at once on return when due |
 | A range switch | One history request for the new range; the former aborted; the pressed state; the line announced |
@@ -336,8 +349,8 @@ page. `browser.mjs` runs it against the harness, the four mounting units against
 
 The mockups are not in the repository, and the generator's series come from Python's seeded generator, which a port
 would have to reproduce bit for bit. So Part B exports once, with a script kept beside its output and given the path
-of `build.py`: (a) `dev/mock/<page>.json`, each page's series and facts as the two answers in V1's shape, about 100 kB
-together; (b) `dev/mock/<page>.expected.json`, what the page shows, read from its markup: the view's visible texts in
+of `build.py`: (a) `dev/mock/<page>.json`, each page's series and facts as the two answers in V1's shape, 254 kB
+together; (b) `dev/mock/<page>.expected.json` (128 kB), what the page shows, read from its markup: the view's visible texts in
 document order with each one's kind (heading, chip and variant, tile part, table cell, legend entry, notice and role,
 pressed state), every chart's `aria-label`, grid values, time labels with their `x`, the number of points, markers and
 bars, each mark's `x` and side. (Mine; alternative: commit the six pages, 200 kB of markup; the earlier reference
@@ -345,13 +358,16 @@ mockups were kept out, `shared/ui-web/README.md:31-32`.)
 
 - **Must be equal**, for each of the six pages rendered from (a) in its dashboard's mode at 1440 px: the texts and
   kinds of (b) in order; every `x` of the geometry and every bar's width, to one decimal; the `y` geometry of the
-  eleven charts whose scale is the generator's. **Of the layout**, the facts of the mockups' audit (`checks/audit.txt`
-  **[K]**): card widths 1152, or 568 and 568; chart cards 568 × 331; tiles 118 high (101 where they are empty);
-  legends 20; a fact row 28; the charts' scale 1.000.
-- **Different on purpose**, each named in the script and not compared: the five scale tops of 4.3; "HTTP error";
-  "Busiest minute", the annotation's "In use since" and "matched until … · checked … ago" until the answer has them
-  (A2, A4, A1); the view's own ids. The three rulings change no text of a page: latency is `total` (the foot line says
-  so already), the prefixes are shown as drawn, and (a) gives every earlier model its `embedded`.
+  eleven charts whose scale is the generator's. Built: 671 items over the six pages. **Of the layout**, the facts of
+  the mockups' audit (`checks/audit.txt` **[K]**): card widths 1152, or 568 and 568; chart cards 568 × 331; tiles 118
+  high where the last note has two lines and 101 where it has one; legends 20; a fact row 28; the charts' scale 1.000.
+- **Different on purpose**, each named in the script with the items it changes (built: eight entries, 21 items): the
+  five scale tops of 4.3; "HTTP error" (O4); the disabled choice "Annotation" (O2); the hold's Identity row, "another
+  model since <time>" (A1), which is two lines there; no "In use since" on the Annotation card (A4); no number in
+  flight with Calls "All", which makes Chronicle's tiles a line lower; "in the hour from <time> UTC" on the 7-day page
+  (A2); all 168 rows of the open "Data", of which the mockups draw 8. The three rulings change no text of a page:
+  latency is `total` (the foot line says so already), the prefixes are shown as drawn, and (a) gives every earlier
+  model its `embedded`.
 - **A screenshot comparison** (`dev/capture.mjs` writes `<app>-models-<state>-1440.png`, the mockups' shot names, for
   a person or the `look` tool, spec §8 item 10) would show what the lists cannot: distances, colours, line patterns, a
   clipped or overlapping text where the audit does not probe. It would not show names and roles, that a figure comes
@@ -405,6 +421,8 @@ browser suite; confirm for the service the sentences of the hold and of a change
   how the account page scrolls there and gives the models outlet the same. Nothing enters the frozen wire contract.
 
 ## 9. Asked of V1, and open for the coordinator
+
+Kept as written in part A. All of it was ruled on 2026-12-05: the last section has each ruling in a line.
 
 ### Asked of V1
 
@@ -464,11 +482,50 @@ its place.
 
 ## 10. Not established
 
-- The screenshots were not seen and no browser was run: layout statements rest on `mock.css`, the markup and the head
-  of the mockups' own audit. Not measured: the time to draw the largest answer. Drawn nowhere: 1024 and 390 px, dark.
-- The answer's final shape: V1's step B2 is not built, and its section 5 predates the rulings (prefixes as texts,
-  `total`, `earlier[].embedded`). Member names here are V1's note's.
+- No picture was seen by the author, neither the mockups' shots nor the twelve captures of the build
+  (`dev/capture.mjs`): what the suite measures is texts, kinds, geometry and boxes; distances between parts, colours
+  and line patterns are for a person to look at. Drawn in no mockup: 1024 and 390 px, dark (README, "Not drawn in the
+  mockups").
+- The answer's final shape: read from V1's README and example answers at commit `fdd56b75f` of `agent/em-v1`, which
+  was under review and not on the campaign's line when this was written. The harness serves a copy of that file until
+  the line has it. Two states have no example and so no browser scenario: an annotation model without an embedding
+  service, and `adopted: null`.
+- "Model: Annotation" (O2): the page that draws it is written (the mockups' `chronicle-models-annotation.html`); the
+  owner's confirmation had not come.
 - What Haystack, Manure and Blabber answer to a semantic search while a change is worked off, and whether the hold's
   "Word search continues" holds for each. How Blabber's account page scrolls over a room page. Whether a host
   re-renders the parent of the routed outlet in a way that drops `data-models-open` (not tried).
 - The servers' routes and authorization for the plane beyond the static file sets; V1's section 6 names the places.
+
+## 11. Rulings
+
+The coordinator's, of 2026-12-05 (`unit-V2-partB.md` of the campaign, and its messages of the same day).
+
+- **A1** Not in version 1: the hold's Identity row reads "another model since <since>".
+- **A2** `range.busiest` is `null` or `{calls, from, seconds}`, also for `all`; `calls` is always one minute's, and
+  with `seconds` 3600 only the hour that held it is known. The tile stays "Busiest minute"; its note is the minute's
+  time or "in the hour from <time> UTC". The coordinator's first wording, "Busiest hour", is withdrawn: it would have
+  been read as the calls of an hour.
+- **A2, in flight** "At most N in flight" only where the entry has `inFlightMax` (one purpose); with "All" the note is
+  the time alone.
+- **A2, no call** `busiest` with `calls: 0` (which the plane stops answering) is read as no busiest minute.
+- **A3** `embedding.rebuilding`: present and `true` while the service says its sources are being embedded again.
+- **A4** Not in version 1: the Annotation card has no "In use since".
+- **A5** `marks` holds only adoptions that replaced another.
+- **A6** `from` and `until` are whole multiples of `stepSeconds`, `until` excluded; the last point may be partly
+  recorded; `earlierTruncated: true` where more than the 20 shown exist.
+- **A7** The plane's file of example answers is what the fake serves and the check's source includes; a case the
+  scenarios need and the file lacks is asked for, not invented.
+- **O1** (a): the module routes the view in Haystack, Manure and Blabber; the embedded outlet is Chronicle's.
+- **O2** The control "Model" is built; "Annotation" is in it, disabled and titled "Not available yet", until the owner
+  confirms the page that draws it. No scenario renders it.
+- **O3** (a): the notice of a model change is built now, on `embedding.rebuilding`; without two readings or without
+  growth it gives the counts and neither a rate nor a time left.
+- **O4** (a): five kinds and "Other" when it occurs; the word is "HTTP error".
+- **O5** Settled by A2.
+- **O6** (a): `APP_TEXT` in the module, by `data-app`. "passages" for Chronicle until its mounting unit says what its
+  probe counts. The sentence on the whole service stands on Chronicle's pages and nowhere else.
+- **O7** Four charts; none of calls.
+- **O8** Not this unit's: the module shows what it is given.
+- **The author's own choices** marked "(mine; …)" stand, with two notes: an age is counted against the answer's `at`
+  and changes when an answer arrives; the selected range is not in the address.
