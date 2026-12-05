@@ -209,9 +209,10 @@ symbol) keeps its blocks: a copy might not hold all of it.
   stands before it back until the next answer it sends. The API goes on
   reporting the blocks of such an answer, and by the third clause every
   earlier block then counts as stale.
-- Only what Pi sends as a thinking block is left out: a redacted item, or one
-  with a signature. An unsigned thinking item is not touched: Pi sends one
-  with text as visible text, and leaves a blank one out itself.
+- Only a redacted thinking item, or one with a signature, is left out. An
+  unsigned thinking item is left alone whatever Pi does with it: Pi sends it
+  as visible text, or for a model that accepts an empty signature as a
+  thinking block with an empty signature, or not at all when it is blank.
 - For any other cause (a changed system message, for one) it acts one request
   late: after the API's first report.
 - Only answers of the `anthropic-messages` API are concerned.
