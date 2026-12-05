@@ -17,7 +17,7 @@ class NulIngestionTest extends munit.FunSuite {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val c=Fixtures.config()
     EmberClientBuilder.default[IO].build.use { client =>
-      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(c); make[org.http4s.client.Client[IO]].fromValue(client) }
+      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(c); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(c)); make[org.http4s.client.Client[IO]].fromValue(client) }
       ChronicleInjector().produceGet[RuntimeServices](module).use { s =>
         IO.blocking {
           s.database.initialize()
