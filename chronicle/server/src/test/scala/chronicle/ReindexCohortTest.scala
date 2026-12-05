@@ -198,4 +198,21 @@ class ReindexCohortTest extends munit.FunSuite {
     assert(archive.pageChunks("a",unreached,0,100,Some(earlier(unreached))).chunks.nonEmpty,"the earlier generation's payload is read by its pin")
     assertEquals(status(db,id),ReindexStatusResult(id,config.profile,2,1,1,0,0))
   }}
+
+  test("N11: after a change of the embedding space a run of a rebuild's cohort takes nothing of the earlier publication: the annotation model decides every window of a session whose published decisions the job would have taken") { PostgresAdapter.database(Fixtures.config()) { store =>
+    import EmbeddingSpaceJobCases.{Lane,summaries}
+    import WindowReuseFixtures.{messages,request}
+    val receipt=store.archive.ingest("a",request(messages(0,128)))
+    assertEquals(new Lane(store,"goal").once(),(List("s0","s64"),8))
+    val changed=store.under(EmbeddingSpaceCases.space(store.config,"space-2"))
+    val embedding=EmbeddingSpaceJobCases.job(changed,receipt.sessionId)
+    // The owner's rebuild, confirmed before the job ran: the job has another run, a member of the cohort.
+    val queued=changed.run(embedding)
+    assertEquals(changed.rebuild("a").queued,1L)
+    assert(changed.run(embedding)!=queued)
+    val lane=new Lane(changed,"asked")
+    assertEquals(lane.once(),(List("s0","s64"),8))
+    assertEquals((changed.job(embedding).state,changed.references(embedding),lane.published(embedding)),(JobState.Complete,Map.empty[(IndexingStage,Int,Int),(UUID,Int,Int)],List(0->false,1->false)))
+    assertEquals(summaries(changed,"a",receipt.sessionId),List("asked s0","asked s64"))
+  }}
 }

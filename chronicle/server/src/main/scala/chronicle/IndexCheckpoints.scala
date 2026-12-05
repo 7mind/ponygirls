@@ -54,19 +54,36 @@ enum WindowDecision {
   * content hash. */
 final case class UnmatchedDecision(generation: UUID,governingVersion: Option[Int],stored: UnmatchedDecision.Held,verified: UnmatchedDecision.Matched,contentKey: Boolean)
 object UnmatchedDecision {
-  /** What a run holds at a window's coordinates: a decision of its own, a reference, or nothing. */
-  enum Held { case Own,Reference,Nothing }
+  /** The code with which a job fails at an expected window that has no decision (the same specification, U7.R13).
+    * The failure is of the window and not of the attempt: every attempt reads the same stored rows and fails at the
+    * same window, so the code is terminal ([[FailureRecord.terminal]]). */
+  val code="annotation-decision-unmatched"
+  /** What a run holds at a window's coordinates: a decision of its own, a reference, or nothing. `word` names it in
+    * the worker's line of an unmatched window. */
+  enum Held(val word: String) {
+    case Own extends Held("own")
+    case Reference extends Held("reference")
+    case Nothing extends Held("none")
+  }
   /** How far what a run holds was verified for the input. `Nothing`: the stored input hash, of the run's own decision
     * or of its reference, is not the one computed for that run and the input. `Input`, of a reference: its own input
     * hash is that one, and what it names is no decision verified for the input. `Named`, of a reference: the decision
-    * that it names is verified for the input as well, and does not hold the output that the reference recorded. */
-  enum Matched { case Input,Named,Nothing }
+    * that it names is verified for the input as well, and does not hold the output that the reference recorded.
+    * `word` names it in the worker's line of an unmatched window. */
+  enum Matched(val word: String) {
+    case Input extends Matched("input")
+    case Named extends Matched("named")
+    case Nothing extends Matched("none")
+  }
 }
 /** What a job reads of its source's publication at the beginning of phase W ([[IndexCheckpoints.publishedContent]]):
   * the published generation, its revision, and the number of that revision's messages. A window of the claim's
   * revision is ''of published content'' when every fragment of it is of one of those messages (a message's position
   * is below `messages`). */
-final case class PublishedContent(generation: UUID,revision: Int,messages: Int)
+final case class PublishedContent(generation: UUID,revision: Int,messages: Int) {
+  /** Whether `window`, a window of the claim's revision, is of published content. */
+  def covers(window: ProblemPassages.Window): Boolean = window.fragments.forall(_.messagePosition<messages)
+}
 /** The slot of a key holds accepted work for another input, e.g. an embedding part grouped under another batch size. */
 final class CheckpointInputMismatch extends DomainError("internal","checkpoint identity mismatch")
 /** The accepted work of a claimed job's run and the ledger of its annotation calls. Each operation that writes is
