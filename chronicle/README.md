@@ -675,9 +675,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 index; a unit
 that only reads is its opening read and its reads, a unit that writes adds
 its block and the block's read-back when it put a row). Three statements are the engine's own beside the
-storage's: `clock`, its one read of the server's clock for the stages of a staging call outside a unit; the read of
-the engine's row by a unit that records a stage (the stage floor of its head); and `floor`, its statement after
-each statement of the storage's own and each staged read, which holds the recorded floor of collection against
+storage's: `clock`, its read of the server's clock for the stages of a staging call outside a unit; the read of
+the engine's row by a unit that records a stage whose age passes (the stage floor of its head); and `floor`, its
+statement after a statement of the storage's own and after a staged read, which holds the recorded floor of collection
+against
 the unit's head (the engine's README, "Collection"). The times are of one run each on the suites' owned server, on
 a shared host whose 1-minute load was 75 for the ingests, 44 for the reads and 56 for the claims and the operations
 of a claimed job: they show the order and no more. The reads of the search index have a table of their own under

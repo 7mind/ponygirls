@@ -169,8 +169,9 @@ object SnapshotQuery {
   * and key the version with the greatest slot not above the head, unless it is deleted).
   *
   * Guarantees. Every read of the unit that is answered sees that state, whatever commits meanwhile, in this
-  * process or another, and sees no part of any other unit. Reads are exact. Time is no fence for it: a read of the
-  * store's history is refused once a collection pass has recorded a floor above the unit's head (below), and what
+  * process or another, and sees no part of any other unit. Reads are exact. Time is no fence for it: a read gives
+  * a unit rows of the store only where a check of the recorded floor found no floor above the unit's head (below),
+  * and what
   * a unit at or above the floor is answered is that state provided no block is published after the server has
   * forgotten the token of the slot it was sent for (the README's "What remains believed": no fence is built for
   * it in this engine).
@@ -233,8 +234,7 @@ trait ReadView {
     * holds and a caller cannot know it beforehand: an adapter matches that type and reads the same keys and ranges by
     * [[get]] and [[range]]. Neither refusal is a failed read: the unit goes on.
     *
-    * Failures. Those of [[get]] and [[range]]: `unit-too-long` after the snapshot's deadline and below a recorded
-    * floor of collection, `store-unavailable` otherwise; each ends the unit. */
+    * Failures. Those of [[get]] and [[range]], as [[ReadView]] says; each ends the unit. */
   def getAll(keys: Seq[(String, String)], ranges: Seq[KeyRange]): Found
   /** The rows of one stage of a staged table from ordinal `from` on, in ordinal order, at most `limit`. A staged row is
     * part of the unit's state only through a row of that state that names its stage (invariant I5): the caller passes
@@ -272,8 +272,9 @@ trait ReadView {
     * limit is refused here with an `IllegalArgumentException` that names the limit, before anything is sent, and the
     * unit goes on: the caller asked too much.
     *
-    * Failures. `unit-too-long` after the snapshot's deadline, below a recorded floor of collection (told by the
-    * engine's statement that follows this one: `decode` is given no row then), and when the statement ran for the bound it was given
+    * Failures. `unit-too-long` where the check of the snapshot's deadline or of the recorded floor refuses the read
+    * (the floor's is the engine's statement that follows this one: `decode` is given no row then), and where the
+    * server ends the statement at the bound it was given
     * ([[SnapshotQuery.within]]; a bound above the engine's bound for every statement, or less than a second below
     * the client's wait, is refused here with an `IllegalArgumentException`, before anything is sent).
     * `store-unavailable` when the server or the network
@@ -890,8 +891,8 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     * It is not held against the recorded floor ([[Statements.Kept]]), and is given no statement for it (the
     * governor's ruling on the second review of slice X8). The check is one more piece of a statement that reads
     * the store; this read has none. What it answers is the unit's own write, which no floor makes wrong: a floor
-    * removes versions of the store's history, and none of those is told here. And the unit that asked commits
-    * nothing: a floor above its head is a header above its head, and a block sent for the slot after its head is
+    * removes versions of the store's history, and none of those is told here. A floor above the unit's head is a
+    * header above its head, and a block sent for the slot after its head is
     * refused by the server's check of the head (`CollectionSuite`); what its caller is told depends on what
     * resolved the call (the README's
     * "What it guarantees"). A
@@ -1011,7 +1012,8 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     catch { case _: UnreadableAnswer => failed(Answer.Unreadable) }
   }
   /** After a read of rows that are not `control`'s alone (a staged read, an adapter's statement): the recorded floor
-    * is read again, and a snapshot below it is refused ([[Statements.stillKept]]: `unit-too-long`, which ends the
+    * is read again, and where the floor's statement refuses the snapshot the read fails ([[Statements.stillKept]]:
+    * `unit-too-long`, which ends the
     * unit as a read after the deadline does). One row says that the snapshot is whole; anything else is no answer. */
   private def stillKept(): Unit = one(Statements.stillKept(at))(_.whole("kept")) match {
     case Vector(1L) => ()

@@ -193,7 +193,7 @@ ClickHouse ones below are these over their own rows, so that the module's logic 
 
 ClickHouse implementations, module `shared/service-auth-clickhouse`, package `ponygirls.auth.clickhouse` (its README
 states how each guarantee holds on the engine of `shared/clickhouse-runtime`, the kinds it owns and where it differs
-from PostgreSQL). No service is wired to it yet.
+from PostgreSQL).
 
 | Type | Implements | What it is |
 |---|---|---|
