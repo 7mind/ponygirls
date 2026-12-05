@@ -283,12 +283,29 @@ object PassageStorage {
   object Retirement { val start: Retirement = Retirement(new UUID(0L,0L),false) }
   /** What a unit of a retirement of search rows kept (vector-retention spec E2.R18): `chunks` of the unit are of a staged
     * generation or held by a source's published generation (`unserve`), at most `vectorRowsPerStatement`. The unit
-    * changed nothing of them, their retirement stays queued, and no later call gets past them: `retirement` is its key
-    * as it stays (the generation; the origin and the range of pieces). No writer of the server queues such a
-    * retirement, so each one is a fault of whatever queued it, which the pass that ran the unit makes visible. */
-  final case class Kept(retirement: String,chunks: Long) {
-    /** The one line with which the pass that ran the unit says so: ids and counts only. */
-    def warning: String = s"search row retirement left queued: it names chunks that a staged or a published generation holds $retirement chunks=$chunks"
+    * changed nothing of them, their retirement stays queued, and no later call gets past them. `origin` and `pieces`
+    * are the retirement's key as it stays: a generation's (no `pieces`), or the range [lo, hi) of an origin's pieces.
+    * No writer of the server queues such a retirement, so each one is a fault of whatever queued it, which the pass
+    * that ran the unit makes visible (`warn`). */
+  final case class Kept(origin: UUID,pieces: Option[(Int,Int)],chunks: Long)
+  /** The one line with which the pass that ran a unit says, for the retirement, that it is left queued: its key and
+    * the number of the chunks kept, ids and counts only; `job` is the claim's job, of the worker's retirement. */
+  def warn(logger: logstage.IzLogger,kept: Kept,job: Option[UUID]): Unit = {
+    val chunks=kept.chunks
+    (kept.pieces,job) match {
+      case (None,None) =>
+        val generation=kept.origin
+        logger.warn(s"search row retirement left queued: it names chunks that a staged or a published generation holds generation=$generation chunks=$chunks")
+      case (None,Some(jobId)) =>
+        val generation=kept.origin
+        logger.warn(s"search row retirement left queued: it names chunks that a staged or a published generation holds generation=$generation chunks=$chunks jobId=$jobId")
+      case (Some((pieceLo,pieceHi)),None) =>
+        val origin=kept.origin
+        logger.warn(s"search row retirement left queued: it names chunks that a staged or a published generation holds origin=$origin pieceLo=$pieceLo pieceHi=$pieceHi chunks=$chunks")
+      case (Some((pieceLo,pieceHi)),Some(jobId)) =>
+        val origin=kept.origin
+        logger.warn(s"search row retirement left queued: it names chunks that a staged or a published generation holds origin=$origin pieceLo=$pieceLo pieceHi=$pieceHi chunks=$chunks jobId=$jobId")
+    }
   }
   /** What a unit of a retirement returns: `next`, where the call continues (None: the call ends, because the retirement
     * is done or the unit passed a chunk over); `kept`, set when chunks that the unit passed over are kept. */
@@ -456,7 +473,7 @@ object PassageStorage {
       val (passedOver,kept)=Sql.one(c,s"""WITH todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch WHERE ch.generation=? AND ch.ordinal>=? AND ch.ordinal<?
           AND (ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id))),
         $unserve SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",origin,lo,until,origin,origin,origin)(r => (r.getLong(1),r.getLong(2))).get
-      if(passedOver>0) Step(None,Option.when(kept>0)(Kept(s"origin=$origin pieceLo=$lo pieceHi=$hi",kept)))
+      if(passedOver>0) Step(None,Option.when(kept>0)(Kept(origin,Some((lo,hi)),kept)))
       else if(until<hi) { Sql.exec(c,"UPDATE ch_search_retirements SET piece_lo=? WHERE origin=? AND piece_lo=?",until,origin,lo); Step(Some(until),None) }
       else { Sql.exec(c,"DELETE FROM ch_search_retirements WHERE origin=? AND piece_lo=?",origin,lo); Step(None,None) }
     }
@@ -495,7 +512,7 @@ object PassageStorage {
             (Option(r.getObject(1,classOf[UUID])),r.getLong(2),r.getLong(3))).get
         def rest: Boolean = retired && payload && List("ch_problem_spans","ch_problem_passages","ch_context_spans","ch_generation_tags").exists(table =>
           Sql.exec(c,s"DELETE FROM $table WHERE ctid=ANY(ARRAY(SELECT ctid FROM $table WHERE generation=? LIMIT $rowsPerStatement))",generation)>0)
-        if(passedOver>0) Step(None,Option.when(kept>0)(Kept(s"generation=$generation",kept)))
+        if(passedOver>0) Step(None,Option.when(kept>0)(Kept(generation,None,kept)))
         else Step(last.orElse(Option.when(rest)(after)).map(Retirement(_,payload)).orElse { Sql.exec(c,"DELETE FROM ch_generation_retirements WHERE generation=?",generation); None },None)
     }
 
