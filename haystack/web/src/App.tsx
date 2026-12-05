@@ -50,9 +50,9 @@ function currentRoute(): Route {
 
 const FIRST_LIST_ID = 0;
 function initialView(): View {
-  // A first load on an account fragment shows the account page above the default list; so does one on a models
-  // fragment, which is read as a route only once the server is known to have no Models view (Workspace).
-  const route = isAccountHash(location.hash) || isModelsHash(location.hash) ? parseRoute("", null) : currentRoute();
+  // A first load on an account fragment shows the account page above the default list. So does one on a models
+  // fragment, without a word here: the router reads it as any unknown fragment, which is the default list.
+  const route = isAccountHash(location.hash) ? parseRoute("", null) : currentRoute();
   if (route.name === "list") return { route, lists: [{ id: FIRST_LIST_ID, route, position: null }], shown: FIRST_LIST_ID, search: null };
   return { route, lists: [], shown: null, search: route.name === "search" ? { route, position: null } : null };
 }
