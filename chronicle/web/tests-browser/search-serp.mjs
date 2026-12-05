@@ -71,6 +71,11 @@ function withSpan(result, span) {
 function mixedPins(result) {
   return result.with({ evidence: result.evidence.map((evidence, index) => evidence.with({ matches: [evidence.matches[0], evidence.matches[1].with({ view: result.page.rows[index].head.view, kind: api.ArchiveMatchKind.Literal, operand: 'Separate', summary: undefined })] })) });
 }
+// A page as the server builds it for a hybrid word match (word-search specification R45, R59, R60): the row is matched
+// in its published view, and the word's place comes first, of kind Literal and pinned to that view, before a semantic piece.
+function wordPlace(result) {
+  return result.with({ evidence: result.evidence.map((evidence, index) => evidence.with({ matches: [evidence.matches[1].with({ view: result.page.rows[index].publishedView, kind: api.ArchiveMatchKind.Literal, operand: 'Separate', summary: undefined }), evidence.matches[0]] })) });
+}
 const denials = page => page.evaluate(() => window.__denials);
 const watchDenials = page => page.evaluate(() => { window.__denials = []; document.addEventListener('chronicle:source-unavailable', event => window.__denials.push(event.detail)); });
 const reportDenial = (page, detail) => page.evaluate(value => document.dispatchEvent(new CustomEvent('chronicle:source-unavailable', { detail: value })), detail);
@@ -196,7 +201,7 @@ try {
       await input(page).fill(`mode:${mode} source`); await submit(page); await ready(page);
       await barText(page, `${fixture.archiveSearchCount} conversations · ${FIRST_BATCH} loaded`);
       await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
-      await page.getByText('Up to 1000 published chunks per text operand, not a row cap. Hybrid also includes exact lexical HEAD matches.').waitFor();
+      await page.getByText('Up to 1000 published chunks per text operand, not a row cap. Hybrid also includes whole-word matches in published passages and metadata.').waitFor();
       await page.keyboard.press('Escape');
       if (mode === 'semantic') { await loadAll(page); assert.equal(await rows(page).count(), 12); assert.equal(await page.locator('[data-list-foot="end"]').textContent(), 'End of results · 12 conversations'); }
       else assert.equal(await page.locator('[data-list-foot="end"]').count(), 0, 'a long list is not at its end');
@@ -262,6 +267,21 @@ try {
     assert.ok(reads.some(read => read.view.revision === fixture.view.revision && read.view.generationId === fixture.view.generationId), 'the semantic witness is read at its published pin');
     assert.match(await hits(literal).getAttribute('href'), new RegExp(`\\?at=m66&find=Separate&rev=${fixture.session.revision}&span=0-9$`));
     assert.match(await hits(published).getAttribute('href'), new RegExp(`\\?at=m65&find=source&gen=${fixture.view.generationId}&rev=${fixture.view.revision}&span=0-21$`));
+    assert.notEqual(fixture.session.revision, fixture.view.revision); await context.close();
+  });
+  await group('the place of a word in a published piece is a text match: its hint names it, its context is read at the published pin and its link lands on the span in the published view', async () => {
+    const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = wordPlace; });
+    await submit(page); await ready(page);
+    const first = rows(page).first(), word = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Literal}"]`), piece = first.locator(`[data-match-kind="${api.ArchiveMatchKind.Semantic}"]`);
+    await word.locator('mark').first().waitFor(); assert.equal(await word.locator('mark').first().textContent(), 'Separate ');
+    assert.equal(await hits(word).getAttribute('title'), 'Text match for Separate'); assert.equal(await hits(piece).first().getAttribute('title'), 'Semantic match for source');
+    const reads = calls(fixture, api.Operation_ReadMessageContext).filter(read => read.sessionId === fixture.session.id);
+    assert.deepEqual(reads.map(read => [read.anchor.messageId, read.view.revision, read.view.generationId]).sort(), [['m65', fixture.view.revision, fixture.view.generationId], ['m66', fixture.view.revision, fixture.view.generationId]], 'both witnesses are read at the published pin, none at the HEAD');
+    const landing = new RegExp(`\\?at=m66&find=Separate&gen=${fixture.view.generationId}&rev=${fixture.view.revision}&span=0-9$`);
+    assert.match(await hits(word).getAttribute('href'), landing);
+    assert.match(await link(first, TITLE(1)).getAttribute('href'), landing, 'the title lands on the first match of the matched view: the word');
+    assert.match(await first.getByRole('link', { name: 'Open at first match' }).getAttribute('href'), landing);
+    assert.deepEqual(await sessionPinOf(page, await hits(word).getAttribute('href')), pinOf(fixture.view));
     assert.notEqual(fixture.session.revision, fixture.view.revision); await context.close();
   });
   await group('session links keep the complete pin: published and archive-only views of one revision stay distinct and decode back', async () => {

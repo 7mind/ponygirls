@@ -2,6 +2,7 @@ package chronicle
 
 import chronicle.api.*
 import io.circe.Json
+import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.Connection
 import java.util.UUID
 
@@ -37,10 +38,22 @@ object ArchiveSearchPolicy {
   }
 }
 private[chronicle] final case class ArchiveSemanticWitness(operand: Int,id: UUID,view: ContentView)
+/** The piece of the lowest ordinal of a page row's published generation whose word list matches the text operand of
+  * index `operand`. */
+private[chronicle] final case class ArchiveWordWitness(operand: Int,ordinal: Int)
 private[chronicle] object ArchiveSearchWitnesses {
   def decode(json: Json): List[ArchiveSemanticWitness] = json.asArray.getOrElse(throw DomainError("projection","invalid archive witnesses")).toList.map { value =>
     val c=value.hcursor
     ArchiveSemanticWitness(c.get[Int]("operand").toTry.get,UUID.fromString(c.get[String]("id").toTry.get),ContentView(c.get[Int]("revision").toTry.get,Some(UUID.fromString(c.get[String]("generation").toTry.get))))
+  }
+  /** A page row's word witnesses, in the order of their operands. */
+  def words(json: Json): List[ArchiveWordWitness] = {
+    val values=json.asArray.getOrElse(throw DomainError("projection","invalid archive word witnesses")).toList.map { value =>
+      val c=value.hcursor
+      ArchiveWordWitness(c.get[Int]("operand").toTry.get,c.get[Int]("ordinal").toTry.get)
+    }
+    Check(values.size<=ArchiveSearchPolicy.maximumMatches && values.forall(_.ordinal>=0) && values.map(_.operand).distinct==values.map(_.operand),"projection","invalid archive word witnesses")
+    values
   }
   /** A page row's first matching message positions of one literal, ascending. */
   def positions(json: Json): List[Int] = {
@@ -48,12 +61,32 @@ private[chronicle] object ArchiveSearchWitnesses {
     Check(values.size<=ArchiveSearchPolicy.maximumMatches && values.forall(_>=0) && values==values.distinct.sorted,"projection","invalid archive literal positions")
     values
   }
-  /** `literal`: by text operand index, the first matching message positions of the head's epoch (PageRow). */
-  def read(c: Connection,archive: PostgresArchive,reader: String,row: ArchiveRow,parsed: ParsedArchiveExpression,semantic: List[ArchiveSemanticWitness],literal: Map[Int,List[Int]],indexingAllowed: Boolean,materialization: ReadMaterialization): List[ArchiveSourceMatch] = {
+  /** `literal`: by text operand index, the first matching message positions of the head's epoch (PageRow). `words`: the
+    * row's word witnesses (PageRow). The places of the operands come first, literal in `Lexical` mode and of words in
+    * `Hybrid`, then the semantic pieces that are not shown as a word's place already. */
+  def read(c: Connection,archive: PostgresArchive,reader: String,row: ArchiveRow,parsed: ParsedArchiveExpression,semantic: List[ArchiveSemanticWitness],literal: Map[Int,List[Int]],words: List[ArchiveWordWitness],indexingAllowed: Boolean,materialization: ReadMaterialization): List[ArchiveSourceMatch] = {
     // A disabled source can still appear via a metadata branch. Do not scan its raw revision for evidence.
     if(!indexingAllowed) return Nil
     val positives=ArchiveExpression.positiveTextOperands(parsed)
-    val lexical=if(parsed.mode==SearchMode.Semantic || positives.isEmpty) Nil else {
+    val shown=Set.newBuilder[UUID]
+    // A word's place: its piece is read through the row's published view and validated as a semantic witness is. A
+    // piece's text is the bytes of its one span; the place of the operand in it is moved by the span's start, and a
+    // piece that matched by a stem, or in its summary or tags, is shown whole.
+    val worded=words.map { witness =>
+      Check(witness.operand>=0 && witness.operand<parsed.textOperands.size && positives.contains(parsed.textOperands(witness.operand)),"projection","invalid archive word operand")
+      val operand=parsed.textOperands(witness.operand)
+      val published=row.publishedView.getOrElse(throw DomainError("projection","archive word witness without a published view"))
+      val view=archive.selectView(c,reader,row.head.id,Some(published),materialization)
+      val selection=ReadSources.Selection(GenerationRows.chunks(view.generationId.get,witness.ordinal,1),"value->>'id'",1)
+      val chunk=materialization.selected(c,selection)(json => Wire.decode(Chunk.codecJson,json.hcursor.downField("value").focus.get)).headOption.getOrElse(throw DomainError("projection","archive word witness missing"))
+      Check(chunk.sessionId==row.head.id && chunk.spans.size==1,"projection","invalid archive word witness")
+      val span=chunk.spans.head
+      Check(span.start>=0 && span.end>span.start && chunk.text.getBytes(UTF_8).length==span.end-span.start,"projection","invalid archive word span")
+      shown+=chunk.id
+      val place=WordRule.place(chunk.text,operand).fold(span)(found => Span(span.messageId,span.start+found.start,span.start+found.end))
+      ArchiveSourceMatch(view,place,ArchiveMatchKind.Literal,operand,None)
+    }
+    val lexical=if(parsed.mode!=SearchMode.Lexical || positives.isEmpty) worded else {
       val (view,content)=archive.selectContent(c,reader,row.head.id,Some(row.head.view),materialization)
       val maximum=if(semantic.nonEmpty) 1 else ArchiveSearchPolicy.maximumMatches
       val candidates=positives.zipWithIndex.flatMap((operand,index) => literal.get(parsed.textOperands.indexOf(operand)).map(index -> _)).toMap
@@ -70,8 +103,9 @@ private[chronicle] object ArchiveSearchWitnesses {
     }
     var remaining=ArchiveSearchPolicy.maximumMatches-lexical.size
     val annotated=List.newBuilder[ArchiveSourceMatch]
+    val wordPieces=shown.result()
     semantic.foreach { witness =>
-      if(remaining>0) {
+      if(remaining>0 && !wordPieces(witness.id)) {
         Check(witness.operand>=0 && witness.operand<parsed.textOperands.size && positives.contains(parsed.textOperands(witness.operand)),"projection","invalid archive semantic operand")
         val view=archive.selectView(c,reader,row.head.id,Some(witness.view),materialization)
         val selection=ReadSources.Selection(GenerationRows.chunk(view.generationId.get,witness.id),"value->>'id'",1)

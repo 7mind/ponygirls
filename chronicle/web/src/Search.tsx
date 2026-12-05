@@ -42,7 +42,7 @@ function matchLink(sessionId: string, match: ArchiveSourceMatch): string { retur
 function titleLink(sessionId: string, view: ContentView, landing: ArchiveSourceMatch | undefined): string {
   return landing === undefined ? sessionLink(sessionId, view, { at: null, find: null, span: null }) : matchLink(sessionId, landing);
 }
-function matchTitle(match: ArchiveSourceMatch): string { return `${match.kind === ArchiveMatchKind.Literal ? 'Literal' : 'Semantic'} match for ${match.operand}`; }
+function matchTitle(match: ArchiveSourceMatch): string { return `${match.kind === ArchiveMatchKind.Literal ? 'Text' : 'Semantic'} match for ${match.operand}`; }
 function Highlighted({ parts }: { parts: readonly TextPart[] }) {
   return <>{parts.map((part, index) => part.highlighted ? <mark key={index}>{part.text}</mark> : <span key={index}>{part.text}</span>)}</>;
 }
@@ -89,7 +89,7 @@ function SearchHit({ connection, stats, user, sessionId, match, ordinal, expande
 function Crumb({ row }: { row: ArchiveRow }) {
   const metadata = row.head.metadata, tags = row.tags.slice(0, VISIBLE_TAGS), more = row.tags.length - tags.length;
   return <div className="result-crumb"><span>{metadata.producer}</span><span className="sep">{metadata.project ?? 'No project'}</span>{metadata.gitBranch !== undefined && <span className="sep branch">{metadata.gitBranch}</span>}<span className="sep">{row.messageCount.toLocaleString()} messages</span>
-    {row.publishedView === undefined && <span className="chip" title="Not indexed yet: matched by exact text only">exact text only · not indexed</span>}
+    {row.publishedView === undefined && <span className="chip" title="Not indexed yet: found by its metadata, or by exact text with mode:lexical">not indexed</span>}
     {tags.map(tag => <span className="chip chip-outline" key={tag}>{tag}</span>)}{more > 0 && <span className="chip chip-outline">+{more}</span>}</div>;
 }
 function SearchResult({ item: { row, matches }, ...scope }: SearchScope & { item: SearchResultRow }) {
@@ -122,7 +122,7 @@ function ResultsInfo({ meta }: { meta: ArchiveResult }) {
     <div className="stack-sm"><strong>How these results were found</strong>
       <dl className="dl xs"><dt>Order</dt><dd>{meta.relevanceOrdered ? 'relevance' : 'last activity'}</dd><dt>Retrieval</dt><dd>{bounded ? 'semantic candidates' : 'exact lexical and metadata'}</dd>
         {bounded && <><dt>Candidates</dt><dd>bounded, {meta.annChunkLimitPerOperand} published chunks per text operand</dd></>}<dt>Evidence</dt><dd>up to two representative source spans per conversation</dd></dl>
-      <p className="xs muted">{bounded ? `Up to ${meta.annChunkLimitPerOperand} published chunks per text operand, not a row cap. Hybrid also includes exact lexical HEAD matches. ` : ''}Counts are exact for the retrieved candidates. Highlights mark matched bytes; the spans are not proof of every Boolean operand.</p></div>
+      <p className="xs muted">{bounded ? `Up to ${meta.annChunkLimitPerOperand} published chunks per text operand, not a row cap. Hybrid also includes whole-word matches in published passages and metadata. ` : ''}Counts are exact for the retrieved candidates. Highlights mark matched bytes; the spans are not proof of every Boolean operand.</p></div>
   </Anchored>;
 }
 function ResultsFoot({ enabled, settled, end, loading, load, children }: { enabled: boolean; settled: number; end: boolean; loading: boolean; load: () => void; children: ReactNode }) {
@@ -180,7 +180,7 @@ export function Search({ connection, stats, user, query, presentation }: SearchS
     <div className="search-editor"><ExpressionEditor submission="explicit" completion={{ connection, stats, owner: user.id, target: new ExpressionHintTarget_Archive() }} value={draft} applied={submitted ?? ''} change={setDraft} submit={submit} compositionChange={setComposing} composing={composing} disabled={stats.activeId === null} fields={archiveFields} help={null}/></div>
     <div className="search-bar" data-view-bar>{submitted !== null && <div className="viewbar-meta" role="status" aria-live="polite">{counter}</div>}<PresentationSwitch current="cards" links={presentation}/>{submitted !== null && meta !== null && <ResultsInfo meta={meta}/>}</div>
     {cleared !== null && submitted === null && <div className="search-notice"><Notice title="Search results cleared" actions={null}>{cleared}</Notice></div>}
-    {submitted === null ? <section className="empty" data-state="intro"><Icon name="search" small={false}/><h2>Search every conversation you can read</h2><p>Plain words find passages by meaning and by exact text. Fields narrow the set. Results load as you scroll — no pages.</p>
+    {submitted === null ? <section className="empty" data-state="intro"><Icon name="search" small={false}/><h2>Search every conversation you can read</h2><p>Plain words find passages by meaning and by whole words. Fields narrow the set. Results load as you scroll — no pages.</p>
       <div className="row row-wrap search-examples">{EXAMPLE_QUERIES.map(example => <button type="button" className="filter filter-field" key={example} onClick={() => { setDraft(example); submit(example); }}>{example}</button>)}</div></section>
       : chain.error !== null ? <div className="search-notice"><Notice title="Search failed" actions={<button type="button" className="btn btn-sm" onClick={() => submit(submitted)}>Retry</button>}>{sentence(chain.error)} Search results cleared; your query is kept. No fallback search was used.</Notice></div>
       : chain.loading ? <div className="results" data-state="loading" aria-busy="true">{Array.from({ length: SKELETON_RESULTS }, (_, index) => <div className="result" key={index}><span className="skeleton sk-30"/><span className="skeleton sk-60"/><span className="skeleton"/><span className="skeleton sk-60"/></div>)}</div>

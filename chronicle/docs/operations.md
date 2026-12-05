@@ -582,6 +582,12 @@ below).
   psql -X -q -v ON_ERROR_STOP=1 -c 'SET ROLE <owner>' -f chronicle/scripts/build-036-search-words.sql    # an admin session
   ```
 
+  Run it only so, with `-f` in a session of its own: a failure then ends the session and with it the start lock that
+  step 2 holds ("Locks of step 2" below). Run from an open interactive session (`\i`), a failure in step 2 returns to
+  the prompt with the lock still held, and a second run in that session takes it a second time and gives it back
+  once: it stays held through the batches and until that session ends, and every start of a release fails at its
+  lock timeout meanwhile.
+
   It prints `BUILD036.<key>|<value>` lines (names, counts and ids, never stored text) and ends with
   `BUILD036.result|built` once the ledger row is written.
 - **How long.** Measured on production on 2026-12-05 (read-only, the functions' bodies written out): the work of
@@ -590,9 +596,9 @@ below).
   search rows, and six sessions over disjoint ranges about 1.1 hours each; more sessions were not measured. The ids are version-3 UUIDs, so ranges by
   the first hexadecimal digit are equal shares: `-v from=00000000-0000-0000-0000-000000000000 -v
   until=30000000-0000-0000-0000-000000000000` is three sixteenths. `from` and `until` are both exclusive: a search row
-  whose id is a bound itself is left to the last run. Sessions over ranges: start one, wait until it has printed
-  `BUILD036.objects|present`, then start the others (started together they would race in step 2); when all have ended
-  `range-complete`, run the script once without a range for steps 4 to 6.
+  whose id is a bound itself is left to the last run. Sessions over ranges may be started together: step 2 of each
+  waits for the start lock and then finds what exists; when all have ended `range-complete`, run the script once
+  without a range for steps 4 to 6.
 - **As the owner of the service's tables.** The script compares its role with the owner of `ch_search_chunks` and
   `ch_revision_info` before it makes anything, and stops (`refused-another-role`, with the `SET ROLE` command) when they
   differ. Objects made by another role, a superuser included, would belong to that role: the trigger then runs the
@@ -646,6 +652,16 @@ below).
   change of the catalog and gives its lock back at once. A statement that does not get its lock in time fails
   (`canceling statement due to lock timeout`) and has changed nothing: run the script again, its guards pass over what
   exists. On a database on which the script has run, a start finds every object and takes no lock for them.
+  While it runs the migration file the script holds the start lock (the advisory lock 71393721, under which a start
+  applies the migration files): a release that starts at that moment waits for it, and the script waits for a
+  start's first phase and for another session of the script in its step 2. It asks for the lock before the 5 s
+  apply, so that wait has no bound, prints `BUILD036.start_lock|held` once it has it, and gives it back after the
+  file; a session that ends inside step 2 gives it back by ending.
+  A start waits for the lock at most its own lock timeout (`lockTimeoutMs`, 35 s as deployed), then fails and is
+  started again. Sessions queued for step 2 can outlast that while the objects are not all made: each can wait up to
+  5 s for a table lock at each of the file's four statements that take one; so can one session given a large
+  `-v lock_timeout`. So start no release while sessions of the script are in step 2: a session has left it once it
+  has printed `BUILD036.objects|present`, or has ended.
 - **A start that makes the objects itself** (a small archive on which the script has not run) holds the same locks
   until its first transaction commits. As for migrations 033 and 034, that first application is an offline step: the
   previous release must not serve beside it.
