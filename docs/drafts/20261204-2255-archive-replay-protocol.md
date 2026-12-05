@@ -174,3 +174,48 @@ An observation on the rule itself, from grid 1: criterion 4 compares a cell's ov
 shipped cell's, and the shipped cell has none by construction, because an overflow recovery of the session is
 a compaction given to every cell. The criterion stays as registered; the results give its counts and where
 they fall.
+
+## Amendment 2, 5 December 2026 00:15 UTC, after the second grid run
+
+Observations.
+
+1. Grid 2 (instrument `82fdb5c3d`, 852 runs, none failed) equals grid 1 in every figure of the decision. The
+   diagnosis of amendment 1 was wrong: the floor was not why the shipped cell differs from the sessions. The
+   shipped cell equals the sessions in 70 of 71. In the remaining one the planner plans a batch of two entries
+   at a turn where the session made none (a request that failed follows); from there that branch compacts 1
+   to 26 requests earlier than the session at 16 compactions and is in step again from the 17th. The floor fix
+   stays: it is right, and it lowered the requests it touches in the shipped cell from 320 to 91.
+2. A defect of the method, point 4. The count of a request was derived, at every request, from the session's
+   real figure for that request plus the difference between the two contexts times a density. That is exact
+   while both hold nearly the same. When the session has just compacted and the branch has not, the difference
+   is the whole context, and a density that is 10 to 15% off the context's real ratio moves the count by a
+   tenth of the window between two requests. All 14 compactions by overflow that were examined (cells 4,096 /
+   256, 2,048 / 256 and 1,024 / 256 in 12 sessions) are this: Pi's estimate, from the previous count, 0.2 to 12%
+   below the level; the session's figure 76,000 to 218,000 because it had compacted one request earlier; the
+   new count 101 to 124% of the window. The direction differs by model, so the compaction counts of grids 1
+   and 2 are not to be used either.
+3. "Requests a deferred compaction waited" is no measure of deferral: it also counts the wait of a branch that
+   compacted a few requests before the session.
+
+Fix to the method. The count is carried forward from the branch's own previous request: by the change the
+session's real figure shows between the same two requests, with what the session's batch took out of it put
+back and what the branch's batch takes out removed. Where the session compacted between the two requests and
+the branch did not, the change is what arrived in that one interval, by its density. After a compaction of the
+branch the count starts from a real figure of the session for a context just compacted: the session's own
+request where both compacted at the same point, else the session's first request after the compaction whose
+summary the branch borrowed. The density now only bridges one interval or the difference between two contexts
+just compacted. While a branch and the session have the same compactions the old and the new method give the
+same number.
+
+Checks added. The scripted provider counts a request's own response, as real providers do, and the replay still
+equals the emulation at every request (22 policy runs). With the density a quarter off, the replay's counts must
+stay near the emulation's: median within 0.5% of the window, fewer than a quarter of the requests more than 5%
+apart, compactions within one (9 runs). The old method fails that (median up to 7.3% apart, 1 compaction
+against 4). 56 defects planted in the replay: 55 fail a case; the one that does not is the unknown usage right
+after a compaction, as before.
+
+Reported instead of the wait: requests per compaction, by window.
+
+Batches. Grids 1 and 2 are kept and labelled as hit by defect 2; their batch counts under the shipped cap and
+their verdicts are reported beside the third's. Grid 3 is the amended instrument on the same corpus and the
+same twelve cells, with the same sensitivity settings on the same four cells; the rule is applied to grid 3.
