@@ -3,6 +3,7 @@ export const MAX_BATCH_CHARS = 96000;
 export const MAX_BATCH_EVENTS = 48;
 export const MAX_PROPOSALS = 12;
 export const MAX_OUTPUT_CHARS = 48000;
+export const MAX_THINKING_CHARS = 96000;
 export const MAX_PENDING_EVENTS = 10000;
 
 export interface Evidence {
