@@ -57,7 +57,14 @@ paths or credentials. Query spans are half-open UTF16 offsets. `too-large` (413)
 a request beyond a size bound of the service: its body, or the unit of work the
 store would have to make for it, where the store bounds one (on ClickHouse one
 block, which no request reaches). It is final: the same request sent again is as
-large. `unavailable` (503) may succeed later and is to be sent again, a write under
+large. A body of these routes or of `/mcp` beyond their bound of 3 MiB is read to
+its end and dropped before the answer, so that a client still sending it reads the
+answer and is not reset; the server reads at most four times the bound of it, for
+at most 30 seconds. A request that declares a longer body, or that declares a body
+beyond the bound and expects `100 Continue` (which the server never sends), is
+answered at once with its body unread; its connection then ends, with a reset for
+a sender in mid-body.
+`unavailable` (503) may succeed later and is to be sent again, a write under
 its request id: the store was away, or did not finish in time (PostgreSQL's
 statement and queue timeouts; on ClickHouse a unit of work of 60 seconds). A read
 that is too slow for the store's time bound by what it reads (a `search`,
