@@ -16,6 +16,7 @@ import { text } from './model.ts';
 import {
   projectOverrides,
   validateProjectChanges,
+  type CaptureChange,
   type ConfigurationContext,
   type ProjectChange,
   type ScopedConfiguration,
@@ -27,11 +28,17 @@ export interface HistorianValues {
   enabled: boolean;
   model: WorkerModel | null;
   focus: string;
+  upload: boolean;
 }
 
 export const HISTORIAN_SETTINGS_ORDER:
-  readonly ['enabled', 'model', 'focus'] =
-  ['enabled', 'model', 'focus'];
+  readonly ['enabled', 'model', 'focus', 'upload'] =
+  ['enabled', 'model', 'focus', 'upload'];
+
+/** The global upload settings as the dialog needs them: their file, the switch of the global scope and the state of the destination. */
+export type UploadSettingsReading =
+  | { path: string; readable: true; enabled: boolean | null; host: string | null }
+  | { path: string; readable: false; reason: string };
 
 export interface HistorianSettingsSnapshot
   extends ScopedSettingsSnapshot<HistorianValues> {
@@ -40,6 +47,8 @@ export interface HistorianSettingsSnapshot
   readonly managedJournalRoot: string | null;
   readonly configuredJournalRoot: string;
   readonly boundaryKey: string;
+  /** `host` is null while the destination is incomplete. Unreadable upload settings switch nothing on. */
+  readonly uploadSettings: UploadSettingsReading;
 }
 
 export function checkedHistorianChanges(
@@ -94,7 +103,7 @@ export function copyHistorianOverrides(
 
 export function changedHistorianOverrides(
   original: Readonly<PreferenceOverrides>,
-  changes: readonly ProjectChange[],
+  changes: readonly CaptureChange[],
 ): PreferenceOverrides {
   const next = copyHistorianOverrides(original);
   for (const change of changes) {
@@ -112,10 +121,10 @@ export function changedHistorianOverrides(
 }
 
 /** The changes that alter what a scope itself holds: without a set of the value it holds and an inherit where it holds none. */
-export function alteringHistorianChanges(
+export function alteringHistorianChanges<C extends ProjectChange>(
   own: Readonly<Partial<HistorianValues>>,
-  changes: readonly ProjectChange[],
-): readonly ProjectChange[] {
+  changes: readonly C[],
+): readonly C[] {
   return changes.filter(change => {
     if (change.op === 'inherit') return own[change.key] !== undefined;
     if (change.key !== 'model') return own[change.key] !== change.value;
@@ -124,7 +133,7 @@ export function alteringHistorianChanges(
 }
 
 export function historianSparseMutation(
-  changes: readonly ProjectChange[],
+  changes: readonly CaptureChange[],
 ): {
   set?: PreferenceOverrides;
   unset?: readonly PreferenceField[];
@@ -158,6 +167,7 @@ export function historianSettingsSnapshot(
   globalTarget: string,
   configuredJournalRoot: string,
   session: SessionSettings,
+  uploadSettings: UploadSettingsReading,
 ): HistorianSettingsSnapshot {
   const managed: PreferenceOverrides = {};
   if (files.managed?.model != null) {
@@ -169,13 +179,20 @@ export function historianSettingsSnapshot(
       enabled: false,
       model: null,
       focus: DEFAULT_FOCUS,
+      upload: false,
     },
     managed,
-    global: copyHistorianOverrides(global),
+    global: {
+      ...copyHistorianOverrides(global),
+      ...(uploadSettings.readable && uploadSettings.enabled !== null ? { upload: uploadSettings.enabled } : {}),
+    },
     project: configuration.projectSnapshot.trusted
       ? projectOverrides(configuration.projectSnapshot.document)
       : {},
-    session: sessionHistorianOverrides(session),
+    session: {
+      ...sessionHistorianOverrides(session),
+      ...(session.upload === null ? {} : { upload: session.upload }),
+    },
     projectTrusted: configuration.projectSnapshot.trusted,
     targets: {
       global: globalTarget,
@@ -190,13 +207,14 @@ export function historianSettingsSnapshot(
     managedJournalRoot: files.managed?.journalRoot ?? null,
     configuredJournalRoot,
     boundaryKey: configuration.boundaryKey,
+    uploadSettings,
   };
 }
 
 export function previewHistorianSettings(
   snapshot: HistorianSettingsSnapshot,
   scope: ScopedSettingsScope,
-  changes: readonly ProjectChange[],
+  changes: readonly CaptureChange[],
 ): HistorianSettingsSnapshot {
   const next = changedHistorianOverrides(
     snapshot[scope] as Readonly<PreferenceOverrides>,

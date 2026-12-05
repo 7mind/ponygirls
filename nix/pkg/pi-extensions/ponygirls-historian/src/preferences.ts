@@ -9,6 +9,8 @@ import { acquireSettingsLock } from './store.ts';
 export const ENABLED_TYPE = 'historian.enabled';
 export const MODEL_TYPE = 'historian.model';
 export const FOCUS_TYPE = 'historian.focus';
+/** The session record of the switch for Chronicle summary uploads; its data has the shape of the capture switch's record. */
+export const UPLOAD_TYPE = 'historian.upload';
 export const DEFAULT_FOCUS = 'Significant research, experiments, external-system interactions, blockers and reusable discoveries.';
 export interface ManagedPreferences { journalRoot: string | null; model: WorkerModel | null }
 export interface Preferences { enabled: boolean; model: WorkerModel | null; focus: string }

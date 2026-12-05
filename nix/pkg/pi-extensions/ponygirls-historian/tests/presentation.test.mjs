@@ -40,7 +40,7 @@ Focus source: default
 Model: openai-codex/gpt-6.1-sol (medium) (global)
 Activity: idle; pending events: 0
 Last commit this runtime: none; failed attempts in a row: 0
-Chronicle upload: ON (private global settings; new commits only)
+Chronicle upload: ON (global setting; new commits only)
 Chronicle destination: https://chronicle.example/api/ingest
 Chronicle delivery: idle; pending: 0; stopped: 0; acknowledged: 0; paused/other destinations: 0
 Chronicle error: none
@@ -56,7 +56,7 @@ const quiet = Object.freeze({
   model: { provider: 'openai-codex', id: 'gpt-6.1-sol', thinking: 'medium' },
   project: '/home/u/work/flakes/ponygirls/.git', journal: `/home/u/.pi/agent/historian/projects/${HASH}/journal.md`, projectDigest: HASH,
   capturing: false, coverageNotices: 0, activity: 'idle', pendingEvents: 0, lastCommit: null, failures: 0, nextAttemptInMs: null,
-  chronicle: { kind: 'ready', enabled: true, endpoint: 'https://chronicle.example/api/ingest', uploading: false,
+  chronicle: { kind: 'ready', enabled: true, source: 'global', endpoint: 'https://chronicle.example/api/ingest', uploading: false,
     queue: { pending: 0, stopped: 0, acknowledged: 0, otherDestinations: 0 }, error: null },
   attempts: { total: 0, running: 0, validated: 0, failed: 0, cancelled: 0, interrupted: 0, recovered: 0 },
   error: null, projectionError: null,
@@ -182,6 +182,14 @@ test('paths are home-relative, the project hash is shortened and the destination
   const destination = endpoint => fact({ ...quiet, chronicle: { ...quiet.chronicle, enabled: false, endpoint } }, 'Chronicle');
   assert.equal(destination('http://127.0.0.1:8787/api/ingest'), 'upload off → 127.0.0.1:8787 · idle · nothing pending');
   assert.equal(destination(''), 'upload off · no destination · idle · nothing pending');
+});
+
+test('the Chronicle fact names the scope that decides the upload switch when it is not the global one', () => {
+  const decidedBy = (source, patch) => fact({ ...quiet, chronicle: { ...quiet.chronicle, source, ...patch } }, 'Chronicle');
+  assert.equal(decidedBy('global', {}), 'upload on → chronicle.example · idle · nothing pending');
+  assert.equal(decidedBy('project', {}), 'upload on → chronicle.example · project setting · idle · nothing pending');
+  assert.equal(decidedBy('session', { enabled: false, uploading: true }), 'upload off → chronicle.example · session setting · uploading · nothing pending');
+  assert.equal(decidedBy('session', { endpoint: '' }), 'upload on · no destination · session setting · idle · nothing pending');
 });
 
 test('unknown journal state and unusable upload settings are said, never shown as zero', () => {

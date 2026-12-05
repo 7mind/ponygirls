@@ -95,7 +95,7 @@ export default function (pi: ExtensionAPI): void {
           if (!current() || JSON.stringify(selected.chronicleConfiguration()) !== before) throw new Error('Chronicle settings changed; reopen the dialog');
         };
         const configuration = selected.chronicleConfiguration();
-        const action = await ctx.ui.select('Chronicle upload — private global settings', ['Cancel', 'Configure destination (saves OFF)', configuration.enabled ? 'Disable uploads' : 'Enable uploads', 'Retry stopped uploads'], { signal });
+        const action = await ctx.ui.select('Chronicle upload — private global settings', ['Cancel', 'Configure destination (saves OFF)', configuration.enabled === true ? 'Disable uploads' : 'Enable uploads', 'Retry stopped uploads'], { signal });
         fresh();
         if (action === undefined || action === 'Cancel') return;
         if (action === 'Configure destination (saves OFF)') {

@@ -57,6 +57,10 @@ function requireCurrent(
 }
 
 const CAPTURE_DESCRIPTION = 'Journals this session family: while on, the provider of the worker model receives its eligible evidence.';
+const UPLOAD_LABEL = 'Chronicle upload';
+const UPLOAD_COVERAGE = 'Only summaries committed while it is on are uploaded.';
+const NEEDS_DESTINATION = 'needs a destination';
+const UPLOAD_SETTINGS_UNREADABLE = 'upload settings unreadable';
 
 export function createHistorianSettingsController(
   callbacks: HistorianSettingsCallbacks,
@@ -189,15 +193,37 @@ export function createHistorianSettingsController(
         };
       },
     },
+
+    upload: {
+      ...scopedBooleanField(UPLOAD_LABEL, UPLOAD_COVERAGE),
+      get description(): string {
+        const settings = latest.uploadSettings;
+        if (!settings.readable) {
+          return `Nothing is uploaded while the upload settings cannot be read: ${settings.reason}`;
+        }
+        const binding = `Switching it on in any scope also stores the fingerprint of the token in ${settings.path}.`;
+        return settings.host === null
+          ? `No destination is configured: /historian chronicle configure URL TOKEN_FILE sets one. ${UPLOAD_COVERAGE}`
+          : `Uploads the summaries that this session commits to ${settings.host}. ${UPLOAD_COVERAGE} ${binding}`;
+      },
+      // The global switch is stored with the destination, not in the file of the capture settings.
+      get targets(): { global: string } {
+        return { global: latest.uploadSettings.path };
+      },
+    },
   };
 
   return new ScopedSettingsController<HistorianValues>({
     fields,
     order: HISTORIAN_SETTINGS_ORDER,
 
-    // What the switch still needs before capture runs; empty when it is off
-    // or already running.
+    // What a switch still needs before capture runs or summaries are
+    // uploaded; empty when it is off or already at work.
     inactive(key, effective): string {
+      if (key === 'upload' && effective.upload) {
+        if (!latest.uploadSettings.readable) return UPLOAD_SETTINGS_UNREADABLE;
+        return latest.uploadSettings.host === null ? NEEDS_DESTINATION : '';
+      }
       if (key !== 'enabled' || !effective.enabled) return '';
       if (effective.model === null) return 'needs a model';
       if (!latest.runtimeRequested) {
