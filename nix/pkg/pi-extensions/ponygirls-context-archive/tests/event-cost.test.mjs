@@ -107,7 +107,7 @@ test("what an extension instance verified is released when its session shuts dow
   assert.equal(hashesIn(extension.context).hashes, archived, "nothing is held any more, so everything would be verified again");
 });
 
-test("leaving stale thinking blocks out of a request adds no hash, serialisation or copy, and one reading of the branch while ON", async () => {
+test("leaving stale thinking blocks out of a request adds no hash, serialisation or copy, and no second reading of the branch", async () => {
   const manager = SessionManager.inMemory();
   manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
   for (let i = 0; i < 4; i++) toolGroup(manager, `call-${i}`, 0);
@@ -128,7 +128,7 @@ test("leaving stale thinking blocks out of a request adds no hash, serialisation
   apply(manager, extension.turnEnd().entries);
   work(); // The new archives are verified here.
   assert.deepEqual(work(), { ...idle, thoughts: 0 }, "the pass made the blocks stale: they are gone, for the same counted work");
-  assert.deepEqual([extension.context, extension.request].map(extension.branchReadsIn), [1, 2], "one by each handler of the request");
+  assert.equal(extension.branchReadsIn(extension.request), 1, "ON: the second handler is handed the branch the first one read");
   await extension.command("off");
-  assert.equal(extension.branchReadsIn(extension.request), 1, "OFF: the second handler asks for nothing");
+  assert.equal(extension.branchReadsIn(extension.request), 1, "OFF");
 });

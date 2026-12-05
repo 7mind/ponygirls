@@ -101,6 +101,8 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   let lastReason = "no boundary evaluated";
   let lastWarning: string | null = null;
   let visible = false;
+  /** The branch a `context` handler read, when the request ended ON there: for the `context_with_system` handler of the same request, which empties it. */
+  let handedOver: SessionEntry[] | null = null;
 
   // What a find call is checked against before the host coerces its arguments: the literal and the cursor are
   // searched as given, never as a converted value. Fields of the other actions are not its concern.
@@ -348,23 +350,28 @@ export function registerContextArchive(pi: ExtensionAPI, preferences: Preference
   pi.on("session_start", (_event, ctx) => { statusView.dispose(); statusView = new CustomViewToggle(); settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });
   pi.on("session_tree", (_event, ctx) => { settingsView.dispose(); settingsView = newArchiveSettingsView(); lastReason = "no boundary evaluated"; refresh(ctx, true); });
   pi.on("context", (event, ctx) => {
+    handedOver = null;
     try {
       const branch = ctx.sessionManager.getBranch();
       const enabled = refreshOn(ctx, branch, false);
       if (!enabled) return { messages: restoreRequestWith(ledger, branch, event.messages) };
       recallArchiveWith(ledger, branch, { action: "list", offset: 0, limit: 1 });
+      handedOver = branch;
     } catch (error) { return fail(ctx, error); }
   });
-  // The mode is what the `context` handler has just established: pi runs every `context` handler of a request before
-  // this one. An economy, with no abort of its own: pi reports what it throws and sends the request as it was.
-  pi.on("context_with_system", (event, ctx) => {
-    if (mode.kind !== "ready" || !mode.effective.enabled) return;
-    const messages = stripStaleThinking(ctx.sessionManager.getBranch(), event.messages);
+  // Acts only on what the `context` handler of the same request handed over: with nothing there, pi skipped that
+  // handler or the request did not end ON in it. An economy, with no abort of its own: pi reports what it throws and
+  // sends the request as it was.
+  pi.on("context_with_system", (event) => {
+    const branch = handedOver;
+    handedOver = null;
+    if (branch === null) return;
+    const messages = stripStaleThinking(branch, event.messages);
     if (messages !== event.messages) return { messages };
   });
   pi.on("turn_end", boundary);
   pi.on("agent_before_settle", boundary);
-  pi.on("session_shutdown", (_event, ctx) => { settingsView.dispose(); statusView.dispose(); ledger.forget(); ctx.ui.setWidget(BADGE_KEY, undefined); });
+  pi.on("session_shutdown", (_event, ctx) => { settingsView.dispose(); statusView.dispose(); ledger.forget(); handedOver = null; ctx.ui.setWidget(BADGE_KEY, undefined); });
 }
 
 export default function (pi: ExtensionAPI): void {
