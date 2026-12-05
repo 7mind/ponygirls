@@ -37,7 +37,8 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   *    outcome, which is less than the engine knows and safe.
   *
   * '''A pull is no unit of work''' but an operation in two parts ([[PullSteps]]): its answer is read in a unit
-  * that only reads, at a snapshot, beside the units that write; what it decided waits; and a step, one unit that may
+  * that only reads, at a snapshot, beside the units that write; what it decided waits, behind what the earlier
+  * pulls of its participant decided, in the order in which they reached the storage; and a step, one unit that may
   * write, records the pulls that wait together. So a pull that waits costs the queue of units that write no unit
   * of its own, and a pull that answers empty, or whose judgement throws, costs it nothing at all. What is observable
   * of it on this store and not where a pull is one unit of work that excludes by a lock, all within what the port
@@ -63,8 +64,11 @@ private[clickhouse] final class ClickHouseChatStore(engine: ClickHouseEngine, sh
     * units ([[StepHook.unit]]) and needs of it what no port gives, the rows it read and a scope of it. */
   @volatile private var writing = Option.empty[ChatUnit]
   private[clickhouse] def running: ChatUnit = writing.getOrElse(throw new IllegalStateException("store invariant: a step outside a unit of work of its storage"))
-  /** How many pulls have read their answer and wait for a step. */
+  /** How many pulls have joined the queue and wait for a step. */
   def waiting: IO[Int] = steps.waiting
+  /** How many pulls stand in the line of their participant, outside the queue: those whose answer is not read yet,
+    * and those that have read it and wait for an earlier pull of their participant ([[PullSteps.lined]]). */
+  def lined: IO[(Int, Int)] = steps.lined
   def transaction[A](work: ChatTransaction => A): IO[A] = IO.defer {
     // The unit's primitives, for what the storage takes from them once the unit has ended, well or not.
     val begun = new java.util.concurrent.atomic.AtomicReference(Option.empty[ClickHouseChatWrites])
