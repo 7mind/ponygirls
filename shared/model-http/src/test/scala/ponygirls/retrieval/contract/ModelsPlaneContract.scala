@@ -234,6 +234,18 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     assertEquals(elements(member(f.ok(f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None),Summary),"embedding","earlier")).map(e => e.hcursor.downField("embedded").focus),
       List(Some(number(6)),None,Some(number(6))))
   }
+  test("MP: two adoptions of one manifest recorded at the same microsecond are one key, for the index as for the earlier ones: the process bound under the later of the two answers, before a write of its own, the reading that was written under the first") {
+    val f=fixture(); val same=at("2026-12-05T13:30:00Z"); val whole=IndexState(421,421,0,0)
+    val first=f.adopt(wide32,Reported,same)
+    f.process(otherWriter).minuteUnder(AdoptionKey.of(first),minute-20,whole)
+    f.adopt(wide33,Reported,at("2026-12-05T13:45:00Z"))
+    // A later start adopts the first manifest anew, and its clock gives the time of the first adoption again.
+    val again=f.adopt(wide32,Reported,same)
+    assertEquals((f.adoptions.get.size,AdoptionKey.of(again)),(3,AdoptionKey.of(first)))
+    val answer=f.ok(f.plane(f.bound(wide32,Reported,AdoptionKey.of(again),verified),None),Summary)
+    assertEquals(member(answer,"index"),Json.obj("minute" -> Json.fromString("2026-12-05T13:42:00Z"),"sources" -> number(421),"embedded" -> number(421),"pending" -> number(0),"failed" -> number(0)))
+    assertEquals(elements(member(answer,"embedding","earlier")).map(e => (text(member(e,"manifest","id")),e.hcursor.downField("embedded").focus)),List((wide33.id,None),(wide32.id,Some(number(421)))))
+  }
   test("MP: rebuilding is present and true while the service says so and absent otherwise; the plane derives nothing for it") {
     val f=fixture()
     f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z")); f.process(writer).minute(minute-1,Some(IndexState(5812443,1801857,4010583,3)))
@@ -265,7 +277,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     f.now.set(at("2026-12-05T13:58:59Z"))
     assertEquals(member(f.ok(plane,Summary),"index"),Json.Null)
   }
-  test("MP: the index is the reading under the adoption the answering process is bound under: right after a start that adopted another manifest it is none, whatever the earlier process read under the earlier one, then this process's own; a process still bound under the earlier adoption answers that adoption's") {
+  test("MP: the index is the reading under the key of the adoption the answering process is bound under: right after a start that adopted it is none, whatever the earlier process read under the earlier adoption's key, another one, then this process's own; a process still bound under the earlier adoption answers that adoption's") {
     val f=fixture()
     val earlier=f.adopt(wide33,Reported,at("2026-11-26T10:05:00Z")); val later=f.adopt(narrow33,Reported,at("2026-12-05T14:01:10Z"))
     def read(index: IndexState,at: String): Json = Json.obj("minute" -> Json.fromString(at),"sources" -> number(index.sources),"embedded" -> number(index.embedded),"pending" -> number(index.pending),"failed" -> number(index.failed))

@@ -69,19 +69,22 @@ enum HistoryRange(val code: String,val stepSeconds: Int,val points: Int,val hour
   * adoptions before that one, the newest first, at most [[ModelsPlane.MaxEarlier]]: `manifest`, `source`, `from`,
   * `until`, the time of the adoption that replaced it; `earlierTruncated`, true, is present where the ledger holds
   * more). An earlier adoption has `embedded` and `at` where the readings hold a reading of the index under it
-  * ([[ModelReadings.recordIndex]]): what the index held under that model when the service last read it before the
-  * model was replaced, and the minute of that reading; both are absent for an adoption nothing was written under
-  * (one made before this was recorded). `annotation` (`model`, `revision`, `policy`) is present for a service that
+  * ([[ModelReadings.recordIndex]]): the last reading written under that adoption, and its minute. A process that
+  * still runs under an adoption after the ledger replaced it goes on writing them, so `at` can be later than
+  * `until`. Both are absent for an adoption nothing was written under (one made before this was recorded).
+  * `annotation` (`model`, `revision`, `policy`) is present for a service that
   * has such a model. `index`: the last reading of the index under the adoption this process is bound under
   * (`binding.adoption`; [[ModelReadings.recordIndex]]) where its minute is among the last
   * [[ModelsPlane.IndexWindowMinutes]] minutes of the answer's time (`minute`, `sources`, `embedded`, `pending`,
-  * `failed`), or null: without an embedding block, where nothing was written under that adoption yet (after a
-  * start that adopted, until the process has written its first minute: what an earlier process read under an
-  * earlier adoption is that adoption's, never this member), and where the last such reading is older, or of a
-  * later minute than the answer's. A process bound under an adoption that the ledger has since replaced (`adopted`
-  * is another's) answers the reading under its own, the one that adoption has among `earlier`. The numbers are
-  * whole sources as the service's probe counts them; for the services of the shared index `failed` is the sources
-  * returned by a failed attempt and waiting for their retry.
+  * `failed`), or null: without an embedding block, where nothing was written under that adoption's key yet (after
+  * a start that adopted, until the process has written its first minute: what an earlier process read under an
+  * adoption of another key is not this member, which is the last reading under the bound adoption's key,
+  * [[AdoptionKey]]), and where the last such reading is older, or of a later minute than the answer's. A process
+  * bound under an adoption that the ledger has since replaced (`adopted` is another's) answers the reading under
+  * its own: the one that adoption has among `earlier` where that list reaches it (at most
+  * [[ModelsPlane.MaxEarlier]] adoptions), and the member does not depend on the list. The numbers are whole sources
+  * as the service's probe counts them; for the services of the shared index `failed` is the sources returned by a
+  * failed attempt and waiting for their retry.
   *
   * '''`/api/models/v1/history/<range>`''', `<range>` one of `1h`, `24h`, `7d`, `30d` ([[HistoryRange]]): `version`,
   * `range`, `from`, `until`, `stepSeconds`. `from` and `until` are whole multiples of `stepSeconds` since the epoch,
