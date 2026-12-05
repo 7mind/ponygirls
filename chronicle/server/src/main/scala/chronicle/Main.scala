@@ -96,8 +96,8 @@ object Main extends IOApp {
   /** The stages between the configuration's read and what is built from it, for every command that builds the archive.
     * A declared block: the wait for the database, and in the stage `identity` the configuration the block states;
     * nothing is asked. A reported block: its embedding service, acquired in the stage `config` for the life of the
-    * resource (the acquisition refuses a transport outside its bounds and a manifest URL of another origin); the wait
-    * for the database; and the stage `identity`, which reads the adoption saved last, asks the service with no
+    * resource (what the acquisition refuses of the block, [[ConfigFile.parse]] refused where the file was read); the
+    * wait for the database; and the stage `identity`, which reads the adoption saved last, asks the service with no
     * transaction open, decides and gives the configuration under the decided manifest ([[EmbeddingIdentity.resolve]]).
     * With nothing saved and no answer it fails, `model-identity-unknown`, before anything is built or written.
     * `events` is told the transitions of a binding. */

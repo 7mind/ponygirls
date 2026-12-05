@@ -7,7 +7,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import ponygirls.auth.{IndexingPolicy, Secrets}
-import ponygirls.retrieval.{EmbeddingManifest, RetrievalError}
+import ponygirls.retrieval.{EmbeddingManifest, HttpEmbeddingService, RetrievalError}
 import ponygirls.runtime.{BoundedSecretFile, DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
@@ -123,7 +123,9 @@ object EmbeddingBlock {
   *
   * Where it is read ([[ConfigFile.parse]]) a file with a declared block is validated whole, as [[Config.validate]]
   * does; a file with a reported block has everything validated but the identity ([[Config.validateSettings]]), which
-  * does not exist yet. */
+  * does not exist yet, and then what the embedding service would refuse of the block when it is acquired
+  * (`HttpEmbeddingService.check`: a transport outside its bounds, a manifest URL that is no full HTTP URL or is not
+  * of the embedding operation's origin), `config`, so that such a block is refused in the stage that reads the file. */
 final class ConfigFile private (val embedding: EmbeddingBlock,settings: EmbeddingConfig => Config,val listenHost: String,val listenPort: Int,val jdbcConfig: JdbcConfig,val databaseLimits: JdbcLimits,val databaseStartWait: FiniteDuration) {
   /** The configuration under `manifest`: this file's settings, and an `embedding` whose identity members are those of
     * the manifest's space. It is validated whole ([[Config.validate]]): every check that is made of a declared
@@ -147,7 +149,10 @@ object ConfigFile {
     val stated=json.as(using Config.stated).fold(failure => throw Config.unreadable(failure),identity)
     val checked=stated.block match {
       case EmbeddingBlock.Declared(embedding) => val config=stated.settings(embedding); config.validate(); config
-      case EmbeddingBlock.Reported(reached,_) => val config=stated.settings(reached.identified(unidentified)); config.validateSettings(); config
+      case EmbeddingBlock.Reported(reached,manifestUrl) =>
+        val config=stated.settings(reached.identified(unidentified)); config.validateSettings()
+        try HttpEmbeddingService.check(EmbeddingIdentity.transport(reached),manifestUrl) catch { case error: RetrievalError => throw DomainError(error.code,error.detail) }
+        config
     }
     new ConfigFile(stated.block,stated.settings,checked.listenHost,checked.listenPort,checked.jdbcConfig,checked.databaseLimits,checked.databaseStartWait)
   }

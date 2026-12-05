@@ -142,6 +142,22 @@ final class EmbeddingBlockTest extends munit.FunSuite {
     assert(bytes<=OpenAIEmbedder.maxRequestBytes,s"$bytes bytes of the largest request, bound ${OpenAIEmbedder.maxRequestBytes}")
     assert(bytes>OpenAIEmbedder.maxBatch*OpenAIEmbedder.maxInputBytes*5,"the case's request is near the bound it is held to")
   }
+  test("a reported block that its embedding service would refuse is refused where the file is read: a manifest URL that is no full HTTP URL or of another origin than the endpoint's, a transport outside its bounds") {
+    def reporting(change: Json => Json): Json = json(config,change(reported(config,manifestUrl)))
+    def url(value: String): Json => Json = _.mapObject(_.add("manifestUrl",Json.fromString(value)))
+    assertEquals(config.embedding.endpoint,"http://127.0.0.1:1/embedding")
+    List("http://127.0.0.1:2/manifest","https://127.0.0.1:1/manifest","http://localhost:1/manifest","http://127.0.0.1/manifest").foreach { other =>
+      assertEquals(refusal(reporting(url(other))),("config","the manifest URL is not of the embedding operation's origin"),other)
+    }
+    List("manifest","/v1/embeddings/manifest","ftp://127.0.0.1:1/manifest","http://user@127.0.0.1:1/manifest").foreach(none => assertEquals(refusal(reporting(url(none)))._1,"config",none))
+    // The transport's own bounds: a credential reference, a deadline of at most a day, a full HTTP operation URL.
+    assertEquals(refusal(reporting(_.mapObject(_.add("credentialFile",Json.fromString(""))))),("config","invalid embedding bounds"))
+    assertEquals(refusal(reporting(_.mapObject(_.add("timeoutSeconds",Json.fromInt(86401))))),("config","invalid embedding bounds"))
+    assertEquals(refusal(reporting(block => url("127.0.0.1:1/manifest")(block.mapObject(_.add("endpoint",Json.fromString("127.0.0.1:1/embedding"))))))._1,"config")
+    // Any path of the endpoint's origin is a manifest URL, whatever its port's spelling; a declared block is as before.
+    List("http://127.0.0.1:1/v1/embeddings/manifest","http://127.0.0.1:1/").foreach(same => assert(ConfigFile.parse(reporting(url(same))).embedding.isInstanceOf[EmbeddingBlock.Reported],same))
+    assert(ConfigFile.parse(json(config,declared(config.copy(embedding=config.embedding.copy(timeoutSeconds=86401))))).embedding.isInstanceOf[EmbeddingBlock.Declared])
+  }
   test("the service of a reported block refuses, as a configuration failure, a manifest URL of another origin and a transport outside its bounds") {
     def acquired(block: EmbeddingBlock.Reported): Either[Throwable,EmbeddingService] = EmbeddingIdentity.service(block,EmbeddingIdentity.Watch.production,_ => IO.unit).use(IO.pure).attempt.unsafeRunSync()
     val access=EmbeddingAccess("http://127.0.0.1:1/v1/embeddings","/synthetic/credential",1,4096)
