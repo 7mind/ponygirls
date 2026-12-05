@@ -327,6 +327,34 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       }}
     }
   }
+
+  // A refusal that the request's head alone decides is no wait and has no check after it: the account store failing
+  // after the admission does not change the answer. The limit of a body and the most that is read of a refused one
+  // are stated as the contract has them.
+  private val BodyLimit=3*1024*1024
+  private val RefusedBodyBound=4L*BodyLimit
+  // (the declaration, the headers that make it)
+  private val RefusedOnTheHead=Vector(
+    "a length beyond what is read of a refused body"->Vector("Content-Length"->(RefusedBodyBound+1).toString),
+    "a length beyond the limit by a sender that expects 100 Continue"->Vector("Content-Length"->(BodyLimit+1L).toString,"Expect"->"100-continue"))
+  Vector("get"->"/api/v1/get","analyze"->"/api/v1/query/analyze","mcp"->"/mcp").foreach { (route,path)=>
+    RefusedOnTheHead.foreach { (declaration,declared)=>
+      check(s"a body refused on the request's head is too-large also when the account store fails after the admission: $route, $declaration") { directory { dir=>
+        val auth=Auth.load(passwordConfig(dir))
+        run(adapter.store.use { store=>for{
+          (server,failures)<-failingServer(store,auth)
+          (bearer,_)<-issuedBearer(server)
+          ws<-WebSocketBuilder2[IO]
+          headers=Vector("Host"->"ts.test:8445","Authorization"->("Bearer "+bearer),"Content-Type"->"application/json","Accept"->"application/json, text/event-stream")++declared
+          request=headers.foldLeft(Request[IO](Method.POST,Uri.unsafeFromString(path)))((request,header)=>request.putHeaders(Header.Raw(CIString(header._1),header._2)))
+          // The admission reads the account store once; its next read fails.
+          _<-failures.failAfter(StorageOperation.AccountRead,1,LostConnection,FailurePoint.Refused)
+          response<-server.http.routes(ws).orNotFound(request).timeout(5.seconds)
+          answer<-refusal(response)
+        }yield assertEquals(answer,Status.PayloadTooLarge->"too-large")})
+      }}
+    }
+  }
 }
 class MemoryHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(MemoryStorageAdapter)
 class PostgresHttpAuthorityLifetimeTest extends HttpAuthorityLifetimeContract(PostgresStorageAdapter)
