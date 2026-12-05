@@ -7,7 +7,7 @@ import fs2.{Chunk,Stream}
 import haystack.api
 import haystack.auth.{Auth,AuthFixtures}
 import haystack.storage.{ContractSuite,MemoryStorageAdapter,TestSupport}
-import java.util.concurrent.{ConcurrentLinkedQueue,CountDownLatch,Executors,TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue,CountDownLatch,Executors,Semaphore,TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong}
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
@@ -125,9 +125,12 @@ class RefusedBodyHttpTest extends ContractSuite {
     * which does not keep the delays.) */
   private final class HeldTimers extends Scheduler {
     private val pending=new ConcurrentLinkedQueue[(FiniteDuration,Runnable)]
+    /** A permit for each timer that was set: a case waits for one. */
+    val set=new Semaphore(0)
     def sleep(delay:FiniteDuration,task:Runnable):Runnable={
       val timer=delay->task
       pending.add(timer)
+      set.release()
       ()=>{ pending.remove(timer);() }
     }
     def nowMillis():Long=0L
@@ -160,6 +163,8 @@ class RefusedBodyHttpTest extends ContractSuite {
         answer<-IO(server.http.routes(ws).orNotFound(request).flatMap(response=>response.as[String].map(text=>
           response.status->Wire.decode(api.Failure.codecJson,Wire.parse(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))).code)).unsafeToFuture()(using timers.runtime))
         _<-IO.blocking(assert(stalled.await(5,TimeUnit.SECONDS),"the body did not come to its stall"))
+        // The body's time runs beside its reading: its timer may be set after the body has come to its stall.
+        _<-IO.blocking(assert(timers.set.tryAcquire(5,TimeUnit.SECONDS),"no timer was set"))
         _=assertEquals(timers.delays,Vector(BodyTime),"the one timer of the request is the body's")
         early<-IO.blocking(Try(Await.ready(answer,NoAnswerYet)))
         _=assert(early.isFailure,"answered before the body's time was over")
