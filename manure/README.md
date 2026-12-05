@@ -507,7 +507,9 @@ supplied hostname and project path; a ranked hit adds its score and one line per
 field (`Matched` · `Manifest path: …`; a name match is the line `Name`, because the card's
 title is that name), then **Open** and **Copy link** as in the list. With nothing applied the
 view requests nothing. An expression without search text lists the catalogue as cards in
-the order it asks for, in batches of 25 with the list's end marker. A ranked expression
+the order it asks for, in batches of up to 25 (fewer where the server's advertised max list
+limit is smaller) with the list's end marker; one that is not empty but only repeats the
+defaults (`sort:created_at`) is the whole catalogue and is held there as `mode:catalogue`. A ranked expression
 asks for one page of the advertised max list limit, because retrieval has no further pages;
 the line above the cards names the mode, whether the expression chose it, and what the count
 is (`Mode hybrid (default) · 37 artifacts in the candidate window of 2000`, `Mode lexical
@@ -517,7 +519,10 @@ retrieval at once when the view it leaves has run it (Search or Refresh was pres
 there); otherwise, and when the switch's link is opened as an address, it waits for Search.
 Each of the Artifacts and Search navigation entries returns to the expression last applied
 in its own view. An artifact page opened from a card belongs to Search: its back control
-returns to the cards with their results, scroll position and focus.
+returns to the cards with their results, scroll position and focus. That origin stays with
+the page's history entry through Back, Forward and a reload, and the expression in the
+artifact's address never changes what the other view remembers; an artifact address opened
+afresh belongs to Artifacts.
 
 Metadata filters are conjunctive, not Boolean expressions; retrieval text keeps
 its existing search-engine semantics. Use `text:"..."` for literal colons or
