@@ -15,8 +15,6 @@ Run from the repository root inside the pinned shell (provision the locked npm
 cache first if needed; the runner's `npm ci --offline` never changes the lock):
 
 ```sh
-HAYSTACK_ARTIFACT_KIND=jvm \
-HAYSTACK_SERVER_ARTIFACT_FILE=/absolute/haystack-server.jar \
 HAYSTACK_SERVER_COMMAND='java -jar /absolute/haystack-server.jar' \
 HAYSTACK_CHROMIUM=/absolute/pinned/chromium \
 HAYSTACK_NGINX=/absolute/pinned/nginx \
@@ -24,19 +22,26 @@ HAYSTACK_REPORT_DIR=/absolute/fresh-report \
 nix develop .#chronicle --command bash haystack/scripts/test-browser.sh
 ```
 
-For native acceptance set `HAYSTACK_ARTIFACT_KIND=native`, provide the exact ELF
-in `HAYSTACK_SERVER_ARTIFACT_FILE`, and select that executable with
-`HAYSTACK_SERVER_COMMAND`. JVM results are not native behavioral acceptance.
+The server under test is the one `HAYSTACK_SERVER_COMMAND` starts: for native
+acceptance, the native executable. JVM results are not native behavioral
+acceptance. `haystack/scripts/test.sh browser` runs this script with the native
+executable built from the tree and the pinned Chromium and nginx.
 
 The runner needs pinned Node/npm, PostgreSQL (including pgvector), Python 3,
-Bash, timeout, curl, Nix, OpenSSL, Chromium and nginx. It bounds the **whole** job
-to 575 seconds plus a ten-second termination grace; individual assertion,
-heartbeat, concurrency and restart deadlines are unchanged. Use the parent's
-background execution lane rather than extending foreground tool timeouts.
+Bash, timeout, curl, OpenSSL, Chromium and nginx, and Nix unless
+`HAYSTACK_PROXY_CONFIG_FILE` is set. It bounds the **whole** job to 660 seconds
+plus a ten-second termination grace; the legs keep their own assertion,
+heartbeat, concurrency and restart deadlines. Use the parent's background
+execution lane rather than extending foreground tool timeouts.
 
-A fresh report records source hashes, dependency identities,
-JAR/ELF SHA256 before and after, complete logs, XML, and a zero-skip receipt.
-Existing reports are never reused or overwritten.
+The report directory (`HAYSTACK_REPORT_DIR`, an absolute path; without it a new
+directory under `haystack/web/target/`) receives the logs of the run: those of
+the owned PostgreSQL (`initdb.log`, `pg-start.log`, `postgres.log`,
+`admin-init.log`, `cleanup.log`), `npm-ci.log`, `build.log`, and `browser.log`
+with the output of every leg, which is also printed; the restart leg works in
+`artifacts/` and removes its files when it ends. A directory that exists and
+is not empty is refused. The run fails when a leg fails, when a check was
+skipped (`# SKIP` in `browser.log`) and when no check passed.
 
 ## Optional paired provisioning helper
 
