@@ -7,7 +7,7 @@ import distage.*
 import izumi.distage.plugins.PluginDef
 import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcFailure,JdbcPoolSizing,StartFailure}
 import ponygirls.retrieval.EmbeddingClient
-import ponygirls.retrieval.postgres.PostgresRetrieval
+import ponygirls.retrieval.postgres.PostgresManifestLedger
 import manure.storage.{ConfinedDirectory,RootLease,RootLeaseKind}
 import ponygirls.auth.PasswordHasher
 
@@ -17,11 +17,13 @@ final class RuntimeTransactions(database: JdbcDatabase,root: RootLease) extends 
 
 /** The production graph's services. `metadata`, `searchStore` and `binding` are the storage ports the services and
   * start-up use; `database` and `postgres` are their PostgreSQL side, which the suites about PostgreSQL itself reach
-  * through the started graph.
+  * through the started graph. `embedding` is the embedding service of the server and, from the end of its start on,
+  * the binding of it: where a status view reads the manifest in use, its source and its state.
   */
 final class RuntimeServices(val artifacts: Artifacts,val http: Http,val search: Search,
   val projection: SearchProjection,val worker: SearchWorker,val database: JdbcTransactions,val accounts: Accounts,
-  val metadata: Metadata,val searchStore: SearchStore,val postgres: PostgresSearch,val binding: RootBindingStore)
+  val metadata: Metadata,val searchStore: SearchStore,val postgres: PostgresSearch,val binding: RootBindingStore,
+  val embedding: SearchEmbedding)
 
 /** Wiring picks the storage adapter (storage ports plan, R6), and PostgreSQL is the only one: what a start acquires
   * of the store before the graph, the graph's binding of it, the store of the root-identity commands and which
@@ -69,9 +71,14 @@ object ManurePlugin extends PluginDef:
   make[Option[AccountsConfig]].from((config: Config) => config.accounts)
   make[PasswordHasher].fromValue(PasswordHasher.Pbkdf2)
   make[JdbcTransactions].from[RuntimeTransactions]
-  make[PostgresRetrieval].from(PostgresSearch.retrieval)
+  // The embedding service is acquired by Main for the life of the server (`serve` only) and bound here to the manifest
+  // a start decides on; the one client of queries and of the worker is the binding's. The ledger of the manifests is
+  // the index's own, in the same database and transactions.
+  make[SearchEmbedding]
+  make[Option[EmbeddingClient]].from((embedding: SearchEmbedding) => embedding.client)
+  make[PostgresManifestLedger].from(() => PostgresSearch.ledger)
   make[SearchProjection]
-  make[PostgresSearch]
+  make[PostgresSearch].from((ledger: PostgresManifestLedger,config: Config,projection: SearchProjection) => new PostgresSearch(ledger,config.indexingPolicy,projection))
   make[Metadata].from[PostgresMetadata]
   make[SearchStore].from[PostgresSearchStore]
   make[RootBindingStore].from[PostgresRootBinding]
