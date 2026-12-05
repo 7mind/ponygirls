@@ -189,10 +189,12 @@ compaction keeps first),
   the answer (an edit of the answer's own entry does not count), or
 - a compaction came after the answer.
 
-The rule takes only blocks that the API would drop anyway: leaving such a
-block out costs nothing in the provider's prompt cache, whereas leaving out a
-block that the API still accepts makes the provider rewrite its cache from
-that block on (live test of 5 December 2026). The API's reports
+The rule is meant to take only blocks that the API would drop anyway (on a
+recorded session of 7,050 requests it named one block more than the API at
+24 of them): leaving such a block out costs nothing in the provider's prompt
+cache, whereas leaving out a block that the API still accepts makes the
+provider rewrite its cache from that block on (live test of 5 December
+2026). The API's reports
 (`anthropic_input_transformations`) are not read. A block that is stale for
 another cause (a changed system message, another extension that rewrites an
 earlier message) is therefore left in the request, and the API goes on

@@ -90,6 +90,18 @@ test("an edit of a message before an answer of a finished turn takes the answer'
   assert.deepEqual(result[3], { ...s.manager.getEntry(stale).message, content: [text("prose"), call("two")] }, "the other blocks in their order, every other property as it was");
 });
 
+test("an edit that replaces a message's content by a string, or leaves the message out, counts like any other", () => {
+  // The answer's position in the request: after the edited message, or first when that message is left out.
+  for (const [replacement, position] of [[{ content: "replaced" }, 1], [null, 0]]) {
+    const s = session();
+    const target = s.user("first"); s.answer(thinking("after the edited message"), text("done"));
+    s.user("second"); s.answer(text("done"));
+    assert.deepEqual(strippedIn(s.manager), { thoughts: ["after the edited message"], copies: [] }, "the control: nothing is stale yet");
+    s.manager.appendContextEdit(target, replacement);
+    assert.deepEqual(strippedIn(s.manager), { thoughts: [], copies: [position] }, JSON.stringify(replacement));
+  }
+});
+
 test("the turn in progress and the last answer keep their thinking blocks, stale or not", () => {
   const s = session();
   s.user("first"); s.answer(call("one")); const target = s.result("one");
