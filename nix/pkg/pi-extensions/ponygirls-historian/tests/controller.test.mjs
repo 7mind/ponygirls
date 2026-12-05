@@ -567,8 +567,8 @@ for (const code of ['output-truncated', 'output-limit', 'context-capacity']) tes
   });
   await pass(0);
   for (let n = 0; n < 10; n++) entries.push(userEntry(`event-${n}`));
-  // On the unchanged base a retry waits 10 and 20 seconds; half a minute a pass rules the wait out as the cause.
-  for (let n = 0; n < 8; n++) await pass(30000);
+  // No more time passes than the 100 ms after which a settled attempt schedules the next pass: nothing waits after a halving.
+  for (let n = 0; n < 8; n++) await pass(100);
   const status = controller.statusSnapshot();
   assert.deepEqual({ sizes, pending: status.pendingEvents, failures: status.failures, error: status.error, notices },
     { sizes: [10, 5, 2, 4, 4], pending: 0, failures: 0, error: null, notices: [] });
