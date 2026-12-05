@@ -31,6 +31,9 @@ const results = [];
 const check = async (name, run) => {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   try {
+    // Content is on other origins. A case that finds the tab sent there must still be able to say so: the request is
+    // aborted, which leaves the tab on the dashboard.
+    await context.route((url) => url.hostname.endsWith("." + input.suffix), (route) => route.abort("aborted"));
     const page = await context.newPage();
     const problems = [];
     page.on("pageerror", (error) => problems.push("pageerror: " + error.message));
@@ -47,8 +50,8 @@ const check = async (name, run) => {
       // answers it and it is not sent; "lose": it is sent and its answer is lost.
       // sent: the requests sent; records: what the workspace showed after each change, with the address at that moment,
       // and each `hashchange` with what it showed then, before the dashboard handles it (this listener is added before
-      // the dashboard's).
-      const state = window.__answers = { hold: null, failing: false, release: null, fault: null, sent: [], records: [] };
+      // the dashboard's). toasts: the toasts shown; departures: the navigations of the tab to another origin.
+      const state = window.__answers = { hold: null, failing: false, release: null, fault: null, sent: [], records: [], toasts: [], departures: [] };
       const artifactPage = () => document.querySelector('[data-view="artifact"]');
       const shown = () => ({
         address: location.hash,
@@ -64,9 +67,18 @@ const check = async (name, run) => {
         progress: document.querySelector("#upload-received").textContent,
       });
       state.shown = shown;
-      state.watch = () => new MutationObserver(() => state.records.push(shown()))
-        .observe(document.querySelector("#main"), { subtree: true, childList: true, characterData: true, attributes: true });
+      state.watch = () => {
+        new MutationObserver(() => state.records.push(shown()))
+          .observe(document.querySelector("#main"), { subtree: true, childList: true, characterData: true, attributes: true });
+        new MutationObserver((changes) => changes.forEach((change) => change.addedNodes.forEach((node) => {
+          if (node.nodeType === Node.ELEMENT_NODE && node.classList.contains("toast")) state.toasts.push(node.textContent);
+        }))).observe(document.body, { subtree: true, childList: true });
+      };
       window.addEventListener("hashchange", () => state.records.push({ hashchange: location.hash, shown: shown() }));
+      window.navigation.addEventListener("navigate", (event) => {
+        const destination = new URL(event.destination.url);
+        if (destination.origin !== location.origin) state.departures.push(destination.pathname);
+      });
       const original = window.fetch.bind(window);
       window.fetch = (url, options) => {
         let envelope = null;
@@ -138,7 +150,8 @@ const apply = async (page, expression) => {
 // The next answer of a request is held (holdFailure: a controlled failure in its place); what the workspace showed
 // before is of no interest to the case.
 const holdAnswer = (page, request, failing) => page.evaluate(([wanted, failure]) => {
-  window.__answers.hold = wanted; window.__answers.failing = failure; window.__answers.release = null; window.__answers.records.length = 0;
+  window.__answers.hold = wanted; window.__answers.failing = failure; window.__answers.release = null;
+  window.__answers.records.length = 0; window.__answers.departures.length = 0;
 }, [request, failing]);
 const hold = (page, request) => holdAnswer(page, request, false);
 const holdFailure = (page, request) => holdAnswer(page, request, true);
@@ -172,6 +185,13 @@ const confirmDelete = async (page) => {
   await page.getByRole("button", { name: "Delete artifact…", exact: true }).click();
   await page.getByRole("dialog", { name: "Delete artifact?" }).getByRole("button", { name: "Delete artifact", exact: true }).click();
 };
+// The toasts with this text that were shown, and the wait for one more of them.
+const toasts = (page, text) => page.evaluate((wanted) => window.__answers.toasts.filter((shown) => shown === wanted).length, text);
+const toasted = (page, text, before) => settled(page, `the toast ${JSON.stringify(text)}`, page.waitForFunction(([wanted, count]) =>
+  window.__answers.toasts.filter((shown) => shown === wanted).length === count + 1, [text, before]));
+// The tasks that the last step queued in the page have run.
+const turnOver = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+const departures = (page) => page.evaluate(() => window.__answers.departures);
 const openAccountPage = async (page) => {
   await page.getByRole("button", { name: input.userId }).click();
   await page.getByRole("menuitem", { name: "Access tokens" }).click();
@@ -414,6 +434,74 @@ await check("the re-read after a delete that could not be confirmed writes nothi
   outcomes.push("beneath the account page: " + await page.locator("#detail-missing-text").textContent());
   assert.deepEqual(outcomes, ["the list's notice: Delete could not be confirmed (unavailable). The artifact still exists.",
     `beneath the account page: No artifact has the ID ${input.fading}. It may have been deleted, or the link is incomplete.`]);
+});
+
+await check("a confirmed delete takes the reader to the list only from the artifact's own address: another address and an account page stay", async (page) => {
+  const [first, second] = Object.entries(input.removed);
+  const other = artifactAddress(BETA_ID);
+  const outcomes = [];
+  let deleted = await toasts(page, "Artifact deleted");
+  await open(page, first[1], first[0]);
+  await hold(page, "DeleteArtifact");
+  await confirmDelete(page);
+  await held(page);
+  await releaseAt(page, other);
+  await toasted(page, "Artifact deleted", deleted);
+  await settled(page, "hashchange", page.waitForFunction(() => window.__answers.records.some((record) => record.hashchange !== undefined)));
+  outcomes.push("after the address went to another artifact: " + await page.evaluate(() => location.hash));
+  deleted = await toasts(page, "Artifact deleted");
+  await open(page, second[1], second[0]);
+  await hold(page, "DeleteArtifact");
+  await confirmDelete(page);
+  await held(page);
+  await openAccountPage(page);
+  await page.evaluate(() => window.__answers.release());
+  await toasted(page, "Artifact deleted", deleted);
+  await turnOver(page);
+  outcomes.push("under an account page: " + await page.evaluate(() => location.hash));
+  assert.deepEqual(outcomes, ["after the address went to another artifact: " + other, "under an account page: #account/tokens"]);
+  // The account page is still shown, and on return the artifact's page says that it is gone.
+  await page.getByRole("heading", { name: "Access tokens", exact: true }).waitFor();
+  await page.goBack();
+  await settled(page, "the missing page", page.waitForFunction(() => document.querySelector('[data-view="artifact"]').dataset.state === "not-found"));
+});
+
+await check("an artifact's content is opened only from the artifact's own address: a grant answered under another address or an account page is not posted, and its failure not reported there", async (page) => {
+  const other = artifactAddress(BETA_ID);
+  const opening = (id) => page.evaluate((hash) => { location.hash = hash; }, artifactAddress(id) + "?open");
+  const outcomes = [];
+  // The grant of an internal artifact, answered in the task that names another artifact.
+  await hold(page, "CreateGrant");
+  await opening(ALPHA_ID);
+  await held(page);
+  await releaseAt(page, other);
+  await artifactShown(page, BETA_NAME);
+  outcomes.push("grant answered under another artifact's address: " + JSON.stringify(await departures(page)));
+  // Its failure.
+  await holdFailure(page, "CreateGrant");
+  await opening(ALPHA_ID);
+  await held(page);
+  await releaseAt(page, other);
+  await artifactShown(page, BETA_NAME);
+  outcomes.push(...await renderedUnder(page, other, (record) => record.pageNotice !== null && record.pageNotice.startsWith("Open failed"), `the failed opening of ${ALPHA_NAME}`));
+  // The grant answered under an account page.
+  await hold(page, "CreateGrant");
+  await opening(ALPHA_ID);
+  await held(page);
+  await openAccountPage(page);
+  await page.evaluate(() => window.__answers.release());
+  await turnOver(page);
+  outcomes.push("grant answered under an account page: " + JSON.stringify(await departures(page)) + " at " + await page.evaluate(() => location.hash));
+  // A public artifact needs no grant: its page's answer would take the tab to the content.
+  await hold(page, "GetArtifact");
+  await opening(input.public);
+  await held(page);
+  await openAccountPage(page);
+  await page.evaluate(() => window.__answers.release());
+  await turnOver(page);
+  outcomes.push("public artifact answered under an account page: " + JSON.stringify(await departures(page)) + " at " + await page.evaluate(() => location.hash));
+  assert.deepEqual(outcomes, ["grant answered under another artifact's address: []", "grant answered under an account page: [] at #account/tokens",
+    "public artifact answered under an account page: [] at #account/tokens"]);
 });
 
 await check("an answer released in the task that respells the address of its own route is rendered at once, and the list is not requested again", async (page) => {
