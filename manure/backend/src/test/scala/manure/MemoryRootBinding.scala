@@ -19,22 +19,26 @@ private[manure] final class MemoryRootUnit(initial: MemoryRootState,emptyArtifac
 
 /** [[RootBindingStore]] over one [[MemoryStore]], for tests only. It is strict where PostgreSQL refuses: the store
   * holds one binding, which `adopt` writes only into a store that has none; `initialize` is refused before `migrate`
-  * brought the schema up; a unit of work that throws leaves nothing.
+  * brought the schema up; a unit of work that throws leaves nothing. As on PostgreSQL, the unit of `initialize` is
+  * also the one in which `search`, the search side of the same start, records the start's decision about its
+  * embedding manifest and opens its index, after `work`: the binding, the record and the opening are kept together or
+  * not at all.
   *
   * Where it cannot equal PostgreSQL:
   *  - One unit of work runs at a time, of any port, so `observe` returns one state and two adoptions never meet.
   *  - The schema is one flag: there are no versions, no recorded history that could mismatch, and nothing of the
-  *    search index or of the accounts to prepare.
+  *    accounts to prepare; of the search index there is the record and the opening, and no table.
   *  - The store cannot be in PostgreSQL's half-states: the state of an offline import without its destination record,
   *    two bindings, a receipt that is not the plan it names or whose guard is gone.
   *  - A refusal that is PostgreSQL's own (an SQLSTATE) is a [[MemoryStoreFailure]].
   */
-final class MemoryRootBinding(store: MemoryStore,root: RootLease) extends RootBindingStore:
+final class MemoryRootBinding(store: MemoryStore,root: RootLease,search: MemoryMetadata) extends RootBindingStore:
   def observe(): IO[RootOwnershipState] = IO.blocking(store.rootUnit(Some(root))(_.observation))
   def migrate(): IO[Unit] = IO.blocking(store.rootUnit(None)(unit => unit.state = unit.state.copy(schema=true)))
   def initialize(work: RootBindingUnit => Unit): IO[Unit] = IO.blocking(store.rootUnit(Some(root)) { unit =>
     if !unit.state.schema then throw new MemoryStoreFailure("the store has no schema")
-    work(unit)
+    // One unit with the ledger of manifests: when `work` or the record throws, neither the binding nor an adoption is kept.
+    store.manifests { ledger => work(unit); search.initialize(ledger) }
   })
 
 /** [[RootMigrationStore]] over one [[MemoryStore]], for tests only, as the client `self` of it and for the address and

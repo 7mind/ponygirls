@@ -1,13 +1,16 @@
 package blabber.retrieval
 
-import cats.effect.{IO, Resource}
+import cats.effect.IO
 import cats.syntax.all.*
 import java.time.Instant
-import ponygirls.retrieval.{EmbeddingClient, EmbeddingEndpoint, EmbeddingTelemetry, IndexingEvent, IndexingWorker, RetrievalStore}
+import ponygirls.retrieval.{BoundEmbedding, EmbeddingClient, EmbeddingTelemetry, IndexingEvent, IndexingWorker, RetrievalStore}
 import scala.concurrent.duration.FiniteDuration
 
 /** The clients of the embedding endpoint, one per kind of work, each with its own admission (`maxConcurrent` running,
-  * `maxQueued` waiting) and its own connections: document work cannot fill the queue that queries wait in. */
+  * `maxQueued` waiting): document work cannot fill the queue that queries wait in. Both are clients of the server's
+  * one binding of its embedding service (`ponygirls.retrieval.BoundEmbedding`): they apply the bound manifest's
+  * prefixes and dimensions, give no vector made under another manifest, and send through the service's one HTTP
+  * transport. */
 final case class EmbeddingClients(queries: EmbeddingClient, documents: EmbeddingClient)
 
 /** The shared retrieval library in Blabber: one index of room and direct messages (owner decision Q207) in the namespace
@@ -25,8 +28,7 @@ object SearchIndex {
     clock: IO[Instant], events: IndexingEvent => IO[Unit]): IndexingWorker =
     new IndexingWorker(index, documents, batchSize, leaseSeconds, pollInterval, clock, events)
 
-  /** The configured endpoint's two clients. */
-  def clients(endpoint: EmbeddingEndpoint, maxConcurrent: Int, maxQueued: Int): Resource[IO, EmbeddingClients] =
-    (EmbeddingClient.resource(endpoint, maxConcurrent, maxQueued, EmbeddingTelemetry.noop),
-      EmbeddingClient.resource(endpoint, maxConcurrent, maxQueued, EmbeddingTelemetry.noop)).mapN(EmbeddingClients.apply)
+  /** The binding's two clients. */
+  def clients(binding: BoundEmbedding, maxConcurrent: Int, maxQueued: Int): IO[EmbeddingClients] =
+    (binding.client(maxConcurrent, maxQueued, EmbeddingTelemetry.noop), binding.client(maxConcurrent, maxQueued, EmbeddingTelemetry.noop)).mapN(EmbeddingClients.apply)
 }

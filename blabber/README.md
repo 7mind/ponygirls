@@ -188,7 +188,11 @@ nix develop .#backend --command blabber/scripts/pilot-server.sh run ~/blabber-pi
   JSON edits of `config.json` are done by its python3. Nothing from a personal profile is needed.
 
 The server itself: `blabber-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json`. A failed start
-prints one line, `blabber failure stage=… code=… error=… message="…"`, and exits 1.
+prints one line, `blabber failure stage=… code=… error=… message="…"`, and exits 1. `migrate` lays the store out
+and `check-config` reads the configuration: neither asks the embedding endpoint anything. `serve` lays the store out
+(stage `migrate`), learns the identity of what its embedding endpoint serves (stage `manifest`, only with an endpoint),
+lays out the storage with that identity's index profile (stage `migrate` again) and goes on ("Search", "The identity
+of the embedding service").
 
 ## Configuration
 
@@ -252,15 +256,28 @@ are named by absolute paths. A refusal names the member, never its value.
 - `retrieval`: the search index. `maxChunkBytes` (4 to 262144; 8192, the body limit, makes every message one chunk; a
   change projects every message again), refused when a body of `limits.bodyBytes` could be cut into more chunks than
   the library accepts in one source (100000; at most `2 * (bodyBytes / (maxChunkBytes + 1)) + 1`), so that a post never
-  fails for indexing; `embedding`: `null` (lexical search only, nothing leaves the machine) or the shared endpoint
-  description of Haystack's configuration (`operationUrl`, `model`, `revision`, `dimensions`, `sendDimensions`,
-  `documentPrefix`, `queryPrefix`, `normalization` `cosine`, `credentialFile` an absolute path, `deadlineMs`,
-  `maxResponseBytes`, `maxBatch`, `maxInputBytes`, `maxRequestBytes`), refused when a chunk with the document prefix
-  exceeds `maxInputBytes`, `batchSize` exceeds `maxBatch`, or the largest document request (`batchSize` chunks of
+  fails for indexing; `embedding`: `null` (lexical search only, nothing leaves the machine) or an embedding endpoint
+  of one of two kinds, by who states the identity of what the endpoint serves ("Search", "The identity of the embedding
+  service"). Both kinds have the members that say how the operation is reached and bounded: `operationUrl`,
+  `credentialFile` an absolute path, `deadlineMs`, `maxResponseBytes`, `maxBatch`, `maxInputBytes`, `maxRequestBytes`.
+  A *declared* identity, the shared endpoint description of Haystack's configuration, has beside them the seven
+  members of the embedding space, `model`, `revision`, `dimensions`, `sendDimensions`, `documentPrefix`, `queryPrefix`,
+  `normalization` `cosine`, within the bounds of a manifest (model and revision of at most 512 characters, the
+  prefixes of at most 1 024, no character of U+007F to U+009F). A *reported* identity has beside them `manifestUrl`
+  alone, where the service publishes its manifest, of the scheme, host and port of `operationUrl` (the credential of
+  the operation is sent to it), and none of the seven. A block with `manifestUrl` and any of the seven, and a block
+  with neither, is refused with `invalid configuration: retrieval.embedding: either manifestUrl (the service reports
+  its identity) or model, revision, dimensions, sendDimensions, documentPrefix, queryPrefix, normalization (the
+  configuration declares it)`: one kind never stands in for the other. An endpoint is refused when `batchSize` exceeds
+  `maxBatch`, and, by the prefixes and the dimensions of its identity, when a chunk with the document prefix
+  exceeds `maxInputBytes`, or the largest document request (`batchSize` chunks of
   `maxChunkBytes` control characters, each escaped as six bytes, as the shared client serialises them) exceeds
   `maxRequestBytes`, the largest query (2048 UTF-16 units of three bytes after the query prefix) exceeds `maxInputBytes`,
   its request (every unit escaped) exceeds `maxRequestBytes`, or `maxResponseBytes` is below the smallest answer the
-  shared client decodes for a full batch (F8); every size is counted with bounded integer arithmetic, never built (F9);
+  shared client decodes for a full batch (F8); every size is counted with bounded integer arithmetic, never built (F9).
+  A declared identity is held against these where the configuration is read (`check-config` refuses it); a reported
+  one at start, against the manifest the server goes on with, by the same rule and with the same failure
+  (`blabber failure stage=manifest code=config … message="invalid configuration: retrieval.embedding.maxResponseBytes"`);
   `maxConcurrent` and `maxQueued`: the admission of each of the endpoint's two clients (queries,
   documents); `batchSize`, `leaseSeconds` (3 to 86400) and `pollIntervalMs`: the embedding worker's
   chunks per request, claim lease, and wait when idle or after a failure.
@@ -470,8 +487,9 @@ the Home Manager deployment the listener passes these answers from the backend u
 ## Search
 
 One index of room and direct messages (owner decision Q207) in the shared retrieval library (`shared/retrieval-core`,
-`shared/retrieval-postgres`), namespace `blabber`, searched by words always and by meaning with a configured embedding
-endpoint (design section 8; rulings R37 to R48 in the model's comments; `application.SearchService`, `retrieval/`).
+`shared/retrieval-postgres`, `shared/retrieval-clickhouse`), namespace `blabber`, searched by words always and by
+meaning with a configured embedding endpoint (design section 8; rulings R37 to R48 in the model's comments;
+`application.SearchService`, `retrieval/`, and for the start `IndexStart`).
 
 - **What is indexed.** Each Chat message is one source (`storage.SearchSource`: the room and the sequence in fixed-width
   digits whose base64url form the library compares, so that sources of equal score are ordered by room and numeric
@@ -530,9 +548,74 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   or 2000, `pending` the sources in scope not embedded yet). `chunkStart` and `chunkEnd` are the UTF-16 offsets of the
   hit's best chunk. `capabilities`: `modes` Lexical, with an endpoint also Semantic and Hybrid; `directModes` the same
   list (direct messages are in the same index).
+- **The identity of the embedding service.** What the endpoint serves is named by a manifest (`embedding-manifest-v1`,
+  `shared/retrieval-core`): the embedding space (model, revision, dimensions, whether they are sent, both prefixes,
+  the normalization), whose id is the manifest's, and for people the model's details. The index's profile is that
+  space and the projection's policy, so vectors of two manifests are never ranked together. The configuration says
+  who states the manifest. *Declared*: the configuration's seven members are the manifest, nothing is asked of the
+  endpoint and no answer is checked. *Reported*: the model server publishes the manifest at `manifestUrl` and stamps
+  every embedding answer with its id (the header `X-Embedding-Space`); the server asks for it at start and every 30 s
+  while it runs (10 s for one request), and an answer without the stamp of the manifest the index is built with gives
+  no vector (`shared/model-http/README.md`, "Embedding service").
+  - *The record.* The store keeps the manifests its index was built with, in the order of their adoption, each with
+    whether it was reported or declared and the time of the service's clock: the library's table
+    `pony_retrieval_manifests` on PostgreSQL, rows of the kind `retrieval.manifest` on ClickHouse. It is never pruned,
+    and retention and a purge of sources leave it.
+  - *At start* (`serve`, stage `manifest`, between the first `migrate` and the storage's own; `IndexStart`): the
+    adoption made last is read; the service is asked what it serves, with no unit of work of the store open (a
+    declared identity answers without a call); then one of three, said in one line of the log once the storage
+    with the manifest's profile is laid out.
+    `blabber: embedding manifest kept id=…`: the service reports the saved manifest, and nothing is written.
+    `blabber: embedding manifest adopted id=… model="…" revision="…" dimensions=… replaced=<id or none>`: the service
+    reports another manifest than the saved one, or none was saved; a declared identity is adopted the same way.
+    `blabber: embedding manifest unverified id=… code=…: the saved manifest stays bound`: the service could not be
+    asked (the code of the failure, an answer that is no valid manifest included) and a manifest is saved: the start
+    goes on with it, nothing is written, and no job is superseded. With nothing saved and no answer the server does
+    not come up, and it does not come up without semantic search instead: `blabber failure stage=manifest
+    code=model-identity-unknown error=RetrievalError message="the embedding service did not report its manifest
+    (<code>) and none is saved"`, exit 1. A configuration of the endpoint that cannot be used fails the start
+    whatever is saved (`code=config … message="retrieval.embedding: model credential file unavailable"`). The
+    service is bound to the manifest, and the binding's watch runs, before the projection at start, so that a line
+    of the watch can precede `blabber: ready`.
+  - *An adoption is written in the unit of work that initialises the index under the manifest's profile*
+    (`Adoption.record` of the shared layer): on PostgreSQL the transaction that registers the profile's row and
+    makes the vector index of its dimension, after it has taken the library's lock; on ClickHouse the unit that
+    settles the layouts of the storage with the profile (its staged table of vectors is made before that unit, by
+    statements no unit holds). A start that is refused or fails there leaves the record as it was, and its log names
+    no decision. Where the record no longer holds the adoption the start read before it asked the service (another
+    start adopted meanwhile), the start writes nothing and fails `blabber failure stage=manifest code=conflict
+    error=RetrievalError message="the manifest ledger changed while the embedding service was asked"`; started
+    again, it decides on what it finds.
+  - *A changed manifest needs no step of an operator.* The storage is built with the adopted manifest's
+    profile and laid out (the profile's row and what the store keeps for its dimension), and the projection at start
+    ("At start", below) queues every retained message, because each was projected for another profile; nothing else
+    queues that work. After an adoption that replaced another manifest the log has one more line once the projection
+    is through: `blabber: embedding manifest replaced: what the index holds under the earlier embedding space is
+    embedded again sources=<the retained Chat messages>`. Until a message is embedded again, Semantic and Hybrid
+    count it in `pending`, and no vector of the earlier manifest is ranked; Lexical is unaffected. A first adoption
+    of the space the index was built under already (a deployment that declared it before this record existed, or
+    that switches from a declared to a reported identity with the same seven values) embeds nothing again. What the
+    store holds under an earlier manifest is not served, and the change removes none of it. What goes at all is
+    the shared index's own: on PostgreSQL a message's published vectors when it is published again, on ClickHouse
+    nothing (`shared/retrieval-clickhouse/README.md`, "Nothing is collected"), and on both what retention purges.
+  - *While the server runs*, the binding of the service to that manifest lasts as long as the process. When the
+    service starts to report another manifest (a rollout of the model server), the server holds: `blabber: embedding
+    service reports another manifest bound=… reported=… model="…" revision="…" dimensions=…: embedding is held;
+    restart to adopt`. An indexing attempt then fails with the code `model-identity` and is returned with its
+    back-off; Semantic and Hybrid answer `unavailable` ("query embedding failed"), and the dashboard retries a
+    search in its automatic mode as Lexical, which answers; nothing that was published is touched. An answer of
+    the other manifest is refused by its stamp, and once the binding has learned of the change (at the first such
+    answer, or at its next question) no request for a vector is sent. When the service reports the bound manifest
+    again (`blabber: embedding manifest verified again id=…`), indexing and search go on without a restart. A
+    restart adopts the manifest the service then reports. A service that cannot be asked while the server runs
+    (`blabber: embedding manifest unverified id=… code=…: the saved manifest stays bound`) changes nothing: requests
+    are sent as before and each answer is held to its stamp.
+  - *`migrate` and `check-config`* ask no embedding service and adopt nothing: `migrate` lays the store out without
+    an index profile, and the profile of an identity is registered by the `serve` that adopts it.
 - **The endpoint's two admissions** (U13-02). Queries and documents have a client each (`retrieval.EmbeddingClients`),
-  each with `maxConcurrent` running and `maxQueued` waiting requests and connections of its own: the worker cannot fill
-  the queue a query waits in. The endpoint therefore sees up to twice `maxConcurrent` requests at once.
+  each with `maxConcurrent` running and `maxQueued` waiting requests: the worker cannot fill
+  the queue a query waits in. Both are clients of the server's one binding of its embedding service and send through
+  that service's one HTTP transport. The endpoint therefore sees up to twice `maxConcurrent` requests at once.
 - **The worker.** With an endpoint, the library's `IndexingWorker` runs on the background admission beside retention, as
   Haystack starts it, through the documents' client: it claims a job, sends the chunks in batches of `batchSize` and
   publishes the vectors; a failed attempt is requeued with the library's back-off (2 s doubling to 5 min, on the
@@ -553,7 +636,8 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   `retrieval.batchSize` changed while a job is paused makes its resume send a partly accepted batch again whole (the
   worker reuses accepted vectors only for a batch range accepted entirely).
 - **At start**, after the migrations, every retained Chat message is projected again under the current policy, profile
-  and answers, room by room under the room's lock: a changed `maxChunkBytes` or embedding profile rebuilds the index (the
+  and answers, room by room under the room's lock: a changed `maxChunkBytes` or embedding profile (the profile of the
+  manifest the start goes on with, "The identity of the embedding service") rebuilds the index (the
   worker embeds again); the preferences need nothing (they are read at query time). A room is projected in units of
   work of at most 256 messages, and a unit gives the store the projections of its messages in one call, in their
   order (`ChatTransaction.indexSources`): what the index holds afterwards is what a call for each message would
@@ -574,7 +658,8 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   `bodyBytes` and `maxChunkBytes`) refuses the start (F10): `blabber failure stage=projection code=config ...
   message="retrieval.maxChunkBytes: a retained message needs N chunks, at most 100000"`, without text or ids.
 - **The schema.** The library's tables are created by its own checksummed ledger (`pony_retrieval_migrations`) in the
-  `migrate` step, after Blabber's, as Haystack and Manure carry them. Its first statement is
+  `migrate` step, after Blabber's, as Haystack and Manure carry them; the row of an index profile and the vector
+  index of its dimension are made by the `serve` that goes on with that profile, in its second `migrate` stage. Its first statement is
   `CREATE EXTENSION IF NOT EXISTS vector`, which needs no right when the extension exists: the database's provisioning
   creates `vector` (and `pg_trgm`) as the cluster's administrator (`nix/postgres/provider.py`, also for the owned test
   fixture); the service's role stays without superuser rights. The cluster of `pilot-server.sh` is initialised with the
@@ -831,6 +916,7 @@ are this store's. `Main`'s `StartFailure.Known` takes the engine's names from `C
 | `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `blabber database-wait code=<code>` once and `blabber database-wait ready seconds=<n>` after a wait | at the bound `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure message="database-wait-timeout"` (the code is what the last attempt met). At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-194` a password the server refuses, `clickhouse-81` no such database (both held by `ClickHouseMainSuite`), `clickhouse-516` a user the server does not know (the engine's README). At once too, `code=credential-file error=RuntimeFailure`: the password file cannot be read |
 | `database` | the process's one engine is made (`ClickHouseEngine.resource` of `EngineConfig.production(endpoint)` with the storage's admissions, `StoreAdmissions.production(maxConnections)`); it sends nothing before its first statement | |
 | `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout of the chat kinds (its number, the size of a bucket, 1 024, and the store's record of the largest `limits.bodyBytes`, raised where this configuration's is larger), the layout of the account kinds, the index's. A second `migrate` writes nothing | `blabber failure stage=migrate code=config error=ConfigFault message="unknown database migration"` for chat rows of another layout, `… message="the account rows are of another layout"` and `… message="the index is of another layout"` for those two (all three held by `ClickHouseMainSuite`); `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
+| `manifest` (only with an embedding endpoint) | the adoption made last is read from the rows `retrieval.manifest` in a unit that only reads; the embedding service is asked with no unit open. Then `migrate` once more, for the storage with the manifest's profile: the staged table of the vectors of its dimension, and a unit that finds the store laid out and writes the adoption as its one row, or nothing where the manifest is kept or unverified | `blabber failure stage=manifest code=model-identity-unknown error=RetrievalError message="the embedding service did not report its manifest (<code>) and none is saved"` (held through `Main` by `PostgresMainSuite` and `ClickHouseMainSuite`), `code=conflict` where the record changed while the service was asked, and `code=config`, as on PostgreSQL; the engine's codes; in the second `migrate`, `conflict-with-writer` where another process committed first (start again) |
 | `accounts` | the installation of the declared directory with the record of declared ids, one unit | the engine's codes; a refused declaration as on PostgreSQL |
 | `projection` | `reproject`: every retained message through the index, before the server binds (the cost is below) | the engine's codes |
 | `wiring`, `bind` | as for PostgreSQL | |
@@ -965,7 +1051,9 @@ load is given with each figure; each start once or twice, the stages timed insid
 ### What the storage is
 
 **One engine, three adapters.** The chat rows (kinds `blabber.*`), the shared account adapter (`account.*`) and the
-shared retrieval adapter (`retrieval.*`, with its staged tables) share one database's `control` table. A unit of work
+shared retrieval adapter (`retrieval.*`, with its staged tables; among them `retrieval.manifest`, the record of the
+embedding manifests the index was built with, which is none of the index's own kinds and which a start reads and
+writes in units of its own, "Search") share one database's `control` table. A unit of work
 of the chat store is a unit of the engine: what it writes is one block of the log or nothing, and every read of a
 unit is of one state. A chat unit judges its caller from the account rows through its own view and puts its
 message's source through the index in the same unit; an account unit reads the identities chat data has named
@@ -1774,6 +1862,38 @@ What those two suites hold of PostgreSQL's own (the schema's role, the plan of a
 change) has no counterpart on this store. On this leg from them: the visibility table in both modes, the worker's
 units, a preference that parks and frees a job, a message that expires while its job is queued, and a start over
 what the index holds otherwise.
+
+**The start of the index with an embedding endpoint** ("Search", "The identity of the embedding service") is one
+contract, `IndexStartContract`, with a class for each durable store: `PostgresIndexStartSuite` (the PostgreSQL lane)
+and `ClickHouseIndexStartSuite` (the ClickHouse lane). Its cases run the code `Main` starts with (`IndexStart`: the
+store's record of manifests, the shared embedding service over HTTP, the storage it builds, the worker and the query
+client it makes) against a controlled embedding service on a loopback port (`support.ManifestServer`), which reports
+the manifest a case gives it, embeds in that manifest's dimensions and stamps its answers; a case is a store and one
+process after another on it. They hold: a first start with a reported identity adopts, embeds everything the store
+holds and finds it by meaning, and a second start keeps the manifest, queues no job and asks for no vector; a start
+after the manifest changed, in its revision and in its dimensions, adopts, embeds every source again, counts what is
+not embedded again as pending and ranks no vector of the earlier manifest, and the record holds every adoption; the
+switch from a declared identity to a reported one with the same seven values embeds nothing and supersedes no job (a
+job that a failed attempt had returned is the same row after the start, by its id, profile, state and count of
+attempts, and then completes), also while the service cannot be asked (the saved manifest stays bound unverified, no
+job is superseded, and the binding is verified once the service answers); with nothing saved and no answer the start fails `model-identity-unknown`, and the layout
+alone asks nothing; a reported identity is held against the settings at start with the configuration's failure, and
+a credential that cannot be read fails the start whatever is saved; while a server runs and its service reports
+another manifest, indexing attempts fail with their back-off, Semantic and Hybrid are unavailable, Lexical answers,
+no request for a vector reaches the service and what was published stays, until the service reports the bound
+manifest again or a restart adopts; the order of a start (a layout that fails ends it before the service is asked;
+the service is asked while no unit of work of the store is open; the adoption is written in the unit that
+initialises the index under the manifest's profile, so a start that fails in that unit after the record, and one
+that the store refuses in it, leave no adoption); a start whose saved adoption another start replaced while the
+service was asked fails `conflict`, and the next one decides on what it finds; and a store that a release before
+the record indexed under a declared space adopts that manifest first and embeds nothing again. The watch of a binding has an interval of 50 ms in these cases, given
+through the start's timing; `ConfigSuite` holds production's (30 s, and 10 s for a request for the manifest) and the
+two kinds of `retrieval.embedding` with their refusals. `PostgresMainSuite` and `ClickHouseMainSuite` hold that
+`Main` starts by that code: `migrate` and `check-config` with an endpoint that nothing serves, the failure line of a
+`serve` without a saved manifest, a message embedded and found by meaning through HTTP under a reported identity,
+with the lines of an adoption and of a kept manifest, and the hold on the wire: once the service reports another
+manifest, a semantic and a hybrid search are answered 503 with the code `unavailable` and the message "query
+embedding failed", written out in the cases, and a lexical search as before.
 
 The dashboard's own cases (`web/README.md`, "Tests"): its Node cases run in the build of its package
 (`nix/pkg/blabber/web.nix`), its Chromium cases in the check `blabber-browser` (`nix/tests/blabber-browser.nix`), both

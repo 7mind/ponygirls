@@ -135,7 +135,7 @@ messages (the closed reason set; never provider or exception text):
 | Reason | `message` |
 |---|---|
 | not configured on this server (lexical-only capability) | `semantic retrieval is not configured; lexical-only capability` |
-| the query embedding failed (provider error, timeout, invalid output) | `query embedding failed` |
+| the query embedding failed (provider error, timeout, invalid output, or an embedding service that serves another model than the one the index is built with) | `query embedding failed` |
 
 ```json
 {"code":"unavailable","message":"query embedding failed","spans":[],"currentRevision":null}
