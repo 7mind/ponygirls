@@ -55,10 +55,11 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     if(!r.contentType.exists(_.mediaType==MediaType.application.json)) throw Fault("bad-envelope","application/json required")
     val bound=Http.refusedBodyBound(maxBytes)
     if(r.contentLength.exists(declared=>declared>bound || declared>maxBytes && expectsContinue(r))) throw Fault("too-large","body too large")
-    // The body so far; none once it is refused. One pass: the server's body cannot be read a second time for the rest.
+    // The body so far, never more than `maxBytes` of it: a piece is joined only if it fits. None once the body is
+    // refused. One pass: the server's body cannot be read a second time for the rest.
     IO.ref(Option.unless(r.contentLength.exists(_>maxBytes))(Chunk.empty[Byte])).flatMap { kept=>
       // One byte beyond the bound says that the body goes on.
-      r.body.take(bound+1).chunks.foreach(chunk=>kept.update(_.map(_++chunk).filter(_.size<=maxBytes))).compile.drain.timeout(Http.BodyTimeout)
+      r.body.take(bound+1).chunks.foreach(chunk=>kept.update(_.filter(_.size+chunk.size<=maxBytes).map(_++chunk))).compile.drain.timeout(Http.BodyTimeout)
         .handleErrorWith(error=>kept.get.flatMap(unrefused=>IO.raiseWhen(unrefused.nonEmpty)(error))) *> kept.get.map {
           case None=>throw Fault("too-large","body too large")
           case Some(bytes)=>parse(bytes.toArray)
@@ -415,7 +416,12 @@ object Http {
   private val BodyTimeout=30.seconds
   /** How much of a body that is refused as too large is read at the most before the refusal is answered, as a
     * multiple of the limit the body was read with. The factor is a judgement, not a measurement: a sender somewhat
-    * beyond the limit reads its answer, and a refused request costs the server a bounded read. */
+    * beyond the limit reads its answer, and a refused request costs the server a bounded read.
+    *
+    * The bound is on what the handler takes from the body's stream: the bound and one byte more, the byte that says
+    * that the body goes on, so that a body that ends exactly at the bound is read to its end and its connection is
+    * kept. What the HTTP server has already read into its buffer when the handler stops, at most one piece of its
+    * reading, is not counted: it is not the handler's to control. */
   private val RefusedBodyFactor=4
   private def refusedBodyBound(maxBytes:Int):Long=maxBytes.toLong*RefusedBodyFactor
   /** The expectation of an `Expect` header that asks for `100 Continue`; it is compared without regard to case. */

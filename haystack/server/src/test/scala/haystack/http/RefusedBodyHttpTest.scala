@@ -78,7 +78,9 @@ class RefusedBodyHttpTest extends ContractSuite {
       assertEquals(answered(spaces(length),NoLength),(TooLarge,(length,true)))
     }
   }
-  test("of a body without a declared length that goes on beyond the bound the server reads what the bound allows, and refuses it") {
+  // The handler takes the bound and one byte of the body. That byte comes in a piece which the stream below the
+  // handler had already read: the stream's read-ahead, which the bound does not count. No piece after it is read.
+  test("of a body without a declared length that goes on beyond the bound the handler takes the bound and one byte, in the one piece that the stream had read ahead, and refuses it") {
     val (answer,(read,toItsEnd))=answered(Stream.chunk(Piece).repeat,NoLength)
     assertEquals((answer,toItsEnd),(TooLarge,false))
     assert(read>Bound && read<=Bound+PieceBytes,s"$read bytes were read")
