@@ -8,6 +8,14 @@ export const MODELS_VERSION = 1;
 export const MODELS_REQUEST_TIMEOUT_MS = 15_000;
 export const RANGES = Object.freeze(['1h', '24h', '7d', '30d']);
 export const RANGE_LABELS = Object.freeze({ '1h': '1 h', '24h': '24 h', '7d': '7 d', '30d': '30 d' });
+/**
+ * What a history of each range is (shared/model-http/README.md, "The answer"): its step, its number of points, and the
+ * unit in which its busiest minute is placed (the two long ranges are read from hours and know the hour that held it).
+ */
+export const RANGE_SHAPES = Object.freeze({
+  '1h': Object.freeze({ stepSeconds: 60, points: 60, busiestSeconds: 60 }), '24h': Object.freeze({ stepSeconds: 300, points: 288, busiestSeconds: 60 }),
+  '7d': Object.freeze({ stepSeconds: 3600, points: 168, busiestSeconds: 3600 }), '30d': Object.freeze({ stepSeconds: 14400, points: 180, busiestSeconds: 3600 })
+});
 export const DEFAULT_RANGE = '24h';
 /** The range the rate of a model change is read from. */
 export const RATE_RANGE = '1h';
@@ -110,8 +118,6 @@ const isCountOrNull = value => value === null || isCount(value);
 const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 const isInstant = value => typeof value === 'string' && INSTANT.test(value) && !Number.isNaN(Date.parse(value));
 const HISTOGRAMS = ['wait', 'request', 'total'], PERCENTILES = ['p50', 'p95', 'p99'];
-const MAX_POINTS = 288;
-
 function fail(reason) { throw new ModelsResponseError(reason); }
 function need(condition, reason) { if (!condition) fail(reason); }
 function checkManifest(manifest, where) {
@@ -169,7 +175,7 @@ function checkSummary(value) {
   need(index === null || (isObject(index) && isInstant(index.minute) && ['sources', 'embedded', 'pending', 'failed'].every(member => isCount(index[member]))), 'index');
   return value;
 }
-function checkEntry(entry, where, points) {
+function checkEntry(entry, where, { points, busiestSeconds }) {
   const series = (value, name) => need(Array.isArray(value) && value.length === points && value.every(isCountOrNull), `${where}.${name}`);
   need(isObject(entry) && ROLES.includes(entry.role), `${where}.role`);
   need(PURPOSES[entry.role].some(choice => choice.purpose === entry.purpose), `${where}.purpose`);
@@ -187,19 +193,21 @@ function checkEntry(entry, where, points) {
     series(entry[histogram].count, `${histogram}.count`); need(isCount(range[histogram].count), `${where}.range.${histogram}.count`);
     for (const percentile of PERCENTILES) { series(entry[histogram][percentile], `${histogram}.${percentile}`); need(isCountOrNull(range[histogram][percentile]), `${where}.range.${histogram}.${percentile}`); }
   }
+  // Null where no call ended in the range; else the calls of one minute, at least one, placed in the range's unit.
   const busiest = range.busiest;
-  need(busiest === null || (isObject(busiest) && isCount(busiest.calls) && isInstant(busiest.from) && isCount(busiest.seconds) && busiest.seconds > 0), `${where}.range.busiest`);
+  need(busiest === null || (isObject(busiest) && isCount(busiest.calls) && busiest.calls > 0 && isInstant(busiest.from) && busiest.seconds === busiestSeconds), `${where}.range.busiest`);
 }
+// A history is of its range exactly: the range's step, its number of points, and the span the two make. What is shaped
+// and drawn afterwards (the words of a step, the labels counted back from `until`) relies on it.
 function checkHistory(value, asked) {
   checkVersion(value);
   need(value.range === asked, 'range');
-  need(isInstant(value.from) && isInstant(value.until) && Date.parse(value.from) < Date.parse(value.until), 'from, until');
-  need(isCount(value.stepSeconds) && value.stepSeconds > 0, 'stepSeconds');
-  need(Array.isArray(value.covered) && value.covered.length > 0 && value.covered.length <= MAX_POINTS && value.covered.every(isCount), 'covered');
-  const points = value.covered.length;
-  need(Date.parse(value.until) - Date.parse(value.from) === points * value.stepSeconds * MS_PER_SECOND, 'from, until, stepSeconds, covered');
+  const shape = RANGE_SHAPES[asked], { stepSeconds, points } = shape;
+  need(value.stepSeconds === stepSeconds, 'stepSeconds');
+  need(Array.isArray(value.covered) && value.covered.length === points && value.covered.every(isCount), 'covered');
+  need(isInstant(value.from) && isInstant(value.until) && Date.parse(value.until) - Date.parse(value.from) === points * stepSeconds * MS_PER_SECOND, 'from, until');
   need(Array.isArray(value.calls), 'calls');
-  value.calls.forEach((entry, index) => checkEntry(entry, `calls[${index}]`, points));
+  value.calls.forEach((entry, index) => checkEntry(entry, `calls[${index}]`, shape));
   need(isObject(value.index), 'index');
   for (const member of ['sources', 'embedded', 'pending', 'pendingMax', 'failed']) need(Array.isArray(value.index[member]) && value.index[member].length === points && value.index[member].every(isCountOrNull), `index.${member}`);
   need(Array.isArray(value.marks) && value.marks.every(mark => isObject(mark) && isInstant(mark.at) && isNonEmptyText(mark.id)), 'marks');
@@ -438,7 +446,8 @@ function elsewhereNotice(embedding) {
 }
 
 // The rate of a model change: the growth of `index.embedded` between the first and the last recorded point of the
-// one-hour history. Null where fewer than two points have a reading or the count did not grow.
+// one-hour history. Null where fewer than two points have a reading or the count did not grow. A growth so small
+// that its rate reads "0" is shown as none either (changeNotice): beside it a time left would be of centuries.
 const FULL_HOUR_FROM_MINUTES = 58;
 function changeRate(history) {
   const values = history.index.embedded;
@@ -468,11 +477,12 @@ function changeNotice(embedding, index, rateHistory, words, ages, at) {
   if (index !== null && index.sources > 0) {
     const share = Math.min(1, index.embedded / index.sources), percent = Math.round(share * 100);
     const rate = rateHistory === null ? null : changeRate(rateHistory);
+    const shown = rate === null ? '0' : formatCount(rate.perMinute);
     let pace = null;
-    if (rate !== null) {
+    if (shown !== '0') {
       const over = rate.minutes >= FULL_HOUR_FROM_MINUTES ? 'over the last hour' : `over the last ${Math.round(rate.minutes)} minutes`;
       const left = index.sources > index.embedded ? ` · ${formatRemaining((index.sources - index.embedded) / rate.perMinute * MS_PER_MINUTE)} left at this rate` : '';
-      pace = `${formatCount(rate.perMinute)} ${words.unit} per minute ${over}${left}`;
+      pace = `${shown} ${shown === '1' ? words.one : words.unit} per minute ${over}${left}`;
     }
     progress = {
       line: [strong(formatCount(index.embedded)), ' of ', strong(formatCount(index.sources)), ` ${words.unit} embedded again · ${percent} %`], pace,
@@ -569,8 +579,7 @@ function tilesOf(entry, role, purpose, history) {
   }
   const range = entry.range, failed = rangeFailed(range), size = role === 'embedding' ? range.texts : range.inputTokens + range.outputTokens;
   const percentile = micros => (micros === null ? tile('', DASH, null, 'no completed calls') : tile('', formatMillis(micros), 'ms', 'per call, over the range'));
-  // A busiest minute of no call is none (an answer may name one with `calls: 0` where a stored row says so).
-  const busiest = range.busiest !== null && range.busiest.calls > 0 ? range.busiest : null;
+  const busiest = range.busiest;
   return [
     tile('Calls', formatCount(calls), null, choice.note),
     tile(sizeLabel, formatCount(size), null, range.completed === 0 ? 'nothing was sent' : `${(size / range.completed).toFixed(1)} per call on average`),
@@ -724,13 +733,15 @@ export function layoutChart(chart, width) {
     }
   } else if (chart.kind === 'area') {
     for (const series of chart.series) {
-      const fill = [], line = [];
+      const fill = [], line = [], shapes = [];
       for (const run of runs(series.values)) {
         const dots = []; for (let index = run.start; index < run.end; index++) dots.push(pointAt(series.values[index], index));
         fill.push(`M${coord(dots[0][0])} ${PLOT_BASE}${dots.map(([x, y]) => `L${coord(x)} ${coord(y)}`).join('')}L${coord(dots.at(-1)[0])} ${PLOT_BASE}Z`);
         line.push(dots.map(([x, y], index) => `${index === 0 ? 'M' : 'L'}${coord(x)} ${coord(y)}`).join(''));
+        // One point between two gaps has no width to fill and no neighbour to be joined with: it is drawn as a marker.
+        if (dots.length === 1) shapes.push({ key: series.key, shape: 'circle', cx: coord(dots[0][0]), cy: coord(dots[0][1]), r: String(MARKER_RADIUS) });
       }
-      areas.push({ key: series.key, area: fill.join(''), line: line.join('') });
+      areas.push({ key: series.key, area: fill.join(''), line: line.join(''), markers: shapes });
     }
   } else if (chart.kind === 'bars') {
     const step = span / points, spaced = step >= BAR_GAP_FROM_PX, barWidth = spaced ? step - BAR_GAP : step;
@@ -765,15 +776,21 @@ export const barWidth = share => coord(Math.round(BAR_UNITS * share * 10) / 10);
  * settled, whatever it ended with. `read(signal)` resolves to true to go on and to false to end the refresh until
  * `restart()` (a session that is no longer authorized; an answer of another version); it must not reject: a
  * rejection is given to `fault` and ends the refresh too. `now()` is a clock in milliseconds that never runs back.
+ * `ready()` says whether a read may be made now (the reader is on a visible page and has a box): it is asked each time
+ * one is about to be made, and a read that may not is not made but looked at again an interval later.
  *
  *   start()    runs: reads at once when nothing was read yet or the last read is older than the interval, else when it is
  *   pause()    stops without forgetting when it last read; a read in flight is aborted and counts as not made
- *   restart()  reads at once, whatever ran before (a retry; another range)
+ *   restart()  reads at once, whatever ran before (a retry; another range): the refresh of a resource that ended
+ *              after a refusal is the reader's to start again, and ends again when the read meets the same refusal
  */
-export function createRefresher({ read, intervalMs, now, setTimeout, clearTimeout, fault }) {
+export function createRefresher({ read, ready, intervalMs, now, setTimeout, clearTimeout, fault }) {
   let running = false, ended = false, settledAt = null, timer = null, flight = null;
   function arm(delay) { timer = setTimeout(() => { timer = null; go(); }, delay); }
   function go() {
+    // Asked whenever a read is about to be made, whatever brought it: what would have paused the refresh may not have
+    // run yet. A reader that is not ready is looked at again an interval later; the read stays as old as it was.
+    if (!ready()) { arm(intervalMs()); return; }
     const controller = new AbortController(), mine = { controller };
     flight = mine;
     read(controller.signal).then(more => {

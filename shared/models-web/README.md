@@ -28,7 +28,9 @@ The design, with the reasons and the readings it rests on, is
   elements, which stay mounted), shows the outlet, renders `div.page.page-narrow` with the page head and the view,
   and dispatches `models:route` on `document` with `detail.open: true`. On any other fragment it undoes all of it and
   dispatches `detail.open: false`. **A host's router must ignore fragments that start with `#models`**, as it ignores
-  `#account`. The selected range is not in the address.
+  `#account`. The selected range is not in the address. **The routed outlet stays a child of the same parent while
+  the view is open**: the mark that hides the host's mains is on that parent, and it is taken off when the view
+  closes.
 - **Embedded outlet** (Chronicle). The host renders `<div data-models-outlet="embedded"></div>` inside a page of its
   own, where and while it shows that page. The module renders the page head and the view into it and works while the
   outlet is in the document and has a box. It owns no fragment, hides nothing and dispatches no event. It replaces the
@@ -41,12 +43,13 @@ The design, with the reasons and the readings it rests on, is
   with the session's cookie and `Accept: application/json`, and sends nothing else. The index's unit word and the
   sentences that differ by service come from `APP_TEXT` in `models-client.js`, by `data-app`.
 - **Signed out** there is no outlet: nothing is rendered or asked; the view opens when the outlet appears. On 401 or
-  403 the view shows "Your session is no longer authorized. Sign in again.", does not ask that resource again and
-  dispatches `account:invalidate` on `document`.
+  403 the view shows "Your session is no longer authorized. Sign in again.", ends the automatic refresh of that
+  resource and dispatches `account:invalidate` on `document`.
 - **Leaving** (another fragment; an embedded outlet removed): the requests in flight are aborted, the timers
   cleared, the observers disconnected, the outlet's children removed. **Pausing** (the page is hidden; an embedded
   outlet has no box because the host hid an ancestor): the same with nothing removed; on return a resource older
-  than its interval is asked at once.
+  than its interval is asked at once. Whether the page is visible and the view has a box is also looked at each time
+  a request is about to be made: a host that hides the view just before a read is due gets no request.
 
 ### The two modules on one page
 
@@ -57,6 +60,18 @@ closes. So this module never writes `main.hidden`: it hides by its own attribute
 nor an account page's. A chain through an account page, and a navigation that the account module refuses and puts
 back, come out right only when `account.js`'s `hashchange` listener runs first: hence the order of the two scripts. A
 link to `#models` is held by the account module while one of its requests runs, as every in-page link is.
+
+**The view does not open while the account module shows its outlet.** That module shows its outlet for its own
+fragments and also, whatever the fragment, for an enrollment link opened while signed in (its landing stays until
+the link is redeemed or the page is left). So the routed view opens only when the fragment is its own **and** the
+host's `[data-account-outlet]` element is absent or `hidden`, and closes when that element is shown. What this
+module relies on of the account module is that module's host contract and nothing else
+(`shared/account-web/README.md`, "Host contract": "Signed in" and "Events"): the element `[data-account-outlet]`,
+which the host renders and the account module shows and hides; its `hidden` attribute, the one thing read of it;
+and the event `account:route`. It looks again at a change of the fragment, at `account:route`, when an element comes
+or goes, and when a `hidden` attribute changes anywhere in the document; where nothing of these changed for the
+view, nothing is asked and nothing is rendered. `account:route` is not dispatched when the enrollment landing is
+shown, which is why the attribute is read.
 
 ### What a host must do
 
@@ -89,7 +104,7 @@ each row (`dev/scenarios.js`); the six pages of the confirmed mockups are scenar
 
 | State of the answer | The view shows |
 |---|---|
-| `embedding: null` | "In use" with one card: "Not configured", "Not configured: word search only" and its paragraph. No "Index", no "Performance"; the history is not asked |
+| `embedding: null` | "In use" with one card: "Not configured", "Not configured: word search only" and its paragraph. No "Index", no "Performance"; the history is not asked. With an annotation model: its card beside that one, and still no "Performance" and no control |
 | `source: declared` | "In use". The title is the last part of the model's id. Vector without "of N". Runtime "Not stated: a declared identity has no runtime details". Identity: the outline chip "Declared in configuration" |
 | `identity.state: verified` | "In use". The title is the service's name of the model. Identity: "Reported by the service", "checked <age> ago" |
 | `identity.state: unverified` | The warning chip "Not reachable". Identity: "no answer since <time> (<age>)". No notice: the model stays in use |
@@ -106,9 +121,9 @@ each row (`dev/scenarios.js`); the six pages of the confirmed mockups are scenar
 | A gap (`covered` 0 before the last recorded point) | Lines and areas break; a band over the gap's points in all four charts, the legend's note "not recorded", and the rows of "Data" read "not recorded". Points after the last recorded one read "not yet recorded" and have no band |
 | Nothing recorded in the range | Tiles "–"; all four charts read "Nothing was recorded in this range." |
 | A model change inside the range (`marks`) | A dashed line through every chart, named "model changed" |
-| 503, or a read that fails (no answer in 15 s, another status, no JSON, another shape) | An alert with "Retry" where the resource is shown: "The history is unavailable right now." / "The history could not be read." in "Performance"; for the summary above the parts, which stay with "What is shown was read at <time>." or are absent when there was no answer yet. The resource is asked again at its interval |
-| An answer of another `version` | "This page does not know version N of the server's answer. Reload the page." with "Reload" in place of that resource's parts; it is not asked again |
-| 401, 403 | The notice of "Signed out" above; not asked again until "Retry" |
+| 503, or a read that fails (no answer in 15 s, another status, no JSON, another shape: a member missing, a failure name outside the eleven, a history that is not of its range's step and number of points, a busiest minute of no call or of another unit than its range's) | An alert with "Retry" where the resource is shown: "The history is unavailable right now." / "The history could not be read." in "Performance"; for the summary above the parts, which stay with "What is shown was read at <time>." or are absent when there was no answer yet. The resource is asked again at its interval |
+| An answer of another `version` | "This page does not know version N of the server's answer. Reload the page." with "Reload" in place of that resource's parts; its automatic refresh ends |
+| 401, 403 | The notice of "Signed out" above, with "Retry"; the automatic refresh of that resource ends |
 
 **The control "Model".** It is shown when the summary has an annotation model. Its choice "Annotation" is in the
 control and disabled, titled "Not available yet": what it shows waits for the owner's confirmation of the page that
@@ -117,8 +132,9 @@ draws it (the mockups' page 7). No scenario renders it. "Calls" narrows by purpo
 
 **The tile "Busiest minute".** `range.busiest.calls` is the calls of one minute. For 1 h and 24 h the note is that
 minute; for 7 d and 30 d the answer knows the hour that held it: "in the hour from <time> UTC". "· at most N in
-flight" follows only where the entry has `inFlightMax` (one purpose); with "All" the note is the time alone. A busiest
-minute of no call (`calls: 0`), or none for a range that has calls, is shown as "–", "not known".
+flight" follows only where the entry has `inFlightMax` (one purpose); with "All" the note is the time alone. None
+for a range that has calls is shown as "–", "not known"; a busiest minute of no call (`calls: 0`) is no answer of
+version 1 and is refused as another shape.
 
 ### Not drawn in the mockups
 
@@ -131,7 +147,9 @@ No page of the confirmed mockups draws these; they are this unit's proposals for
 - A gap's band, its legend note and its rows; "not yet recorded"; "Nothing was recorded in this range."; "The index
   was not read in this range."; "No completed calls in this range."
 - The sixth failure kind "Other" (grey, last in the stack), where a name outside the five kinds occurs.
-- A model change without a rate; a rate "over the last N minutes" where the hour has readings of fewer.
+- A model change without a rate (fewer than two readings, no growth, or a growth whose rate would read 0); a rate
+  "over the last N minutes" where the hour has readings of fewer.
+- One recorded point between two gaps: a marker in every chart (a line or an area has nothing to join it with).
 - The four notices of a failed read, of another version and of a session that is no longer authorized.
 - The disabled choice "Annotation".
 - An annotation model beside "Not configured" (no embedding service): its card, and no "Performance".
@@ -166,7 +184,9 @@ the view works under `style-src 'self'`.
 The summary is read on opening and 30 s after each answer or failure. The history is read on opening and at a range
 switch (which aborts the request of the range left), then after 1 minute (1 h), 5 minutes (24 h) or an hour (7 d,
 30 d). One request a resource is in flight; the next is timed from the settling of the last, so a failing or slow
-server is asked at most once an interval. An age ("checked 12 s ago") is counted against the answer's `at` and
+server is asked at most once an interval. After 401, 403 or an answer of another version the automatic refresh of
+that resource ends; a reader's own act (Retry, another range, opening the view again) asks once more, and ends the
+same way if it meets the same refusal. An age ("checked 12 s ago") is counted against the answer's `at` and
 changes when an answer arrives; an answer that only aged changes those texts and nothing else, so focus and an open
 "Data" survive it.
 
@@ -184,8 +204,9 @@ are the mockups' data (`dev/mock/<page>.json`) or named example answers of the p
 
 **The example answers** are the plane's own file, proved by its suite byte for byte:
 `shared/model-http/src/test/resources/models-answer-examples.json`. Until that file is on this branch's line the
-harness serves a copy, `dev/fixtures/models-answer-examples.json` (commit `fdd56b75f` of the branch `agent/em-v1`);
-`dev/serve.mjs` names the file in one place.
+harness serves a copy, `dev/fixtures/models-answer-examples.json` (commit `ea8f78e41` of the branch `agent/em-v1`,
+sha256 `fd0619d1f6eb0dd37dfb12b1404762fbecf74258f46be0b51a00d0990b025845`, 21 cases); `dev/serve.mjs` names the file
+in one place.
 
 `dev/capture.mjs <outDir>` renders the six pages of the mockups at 1440 px under the mockups' shot names, and three
 of them at 390 px and in the dark theme, for a person to look at.

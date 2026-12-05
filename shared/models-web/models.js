@@ -13,6 +13,11 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const ROUTE_PREFIX = '#models';
 // Fragments of the shared account module (shared/account-web/README.md, "Host contract"): its pages cover the host too.
 const ACCOUNT_PREFIX = '#account';
+// What this module reads of the account module, all of it from that module's host contract: the host's element
+// [data-account-outlet], which the account module shows and hides (its `hidden`), and the event account:route, which
+// says that an account page opened or closed. Nothing inside that element is read.
+const ACCOUNT_OUTLET = '[data-account-outlet]';
+const ACCOUNT_ROUTE_EVENT = 'account:route';
 const OUTLET = 'data-models-outlet';
 const MODES = ['routed', 'embedded'];
 const OPEN_MARK = 'data-models-open';
@@ -302,7 +307,10 @@ export function installModelsUI(environment) {
           ...layout.ticks.flatMap(tick => [s('path', { class: 'chart-base', d: tick.d }), s('text', { class: anchors[tick.anchor], x: tick.x, y: tick.y }, tick.text)])
         ];
         if (layout.empty !== null) nodes.push(s('text', { class: 'chart-empty', x: layout.empty.x, y: layout.empty.y }, layout.empty.text));
-        for (const area of layout.areas) nodes.push(s('path', { class: 'series-area', d: area.area }), s('path', { class: `series-line series-${area.key}`, d: area.line }));
+        for (const area of layout.areas) {
+          nodes.push(s('path', { class: 'series-area', d: area.area }), s('path', { class: `series-line series-${area.key}`, d: area.line }));
+          for (const marker of area.markers) nodes.push(s('circle', { class: `marker-${marker.key}`, cx: marker.cx, cy: marker.cy, r: marker.r }));
+        }
         for (const rect of layout.bars) nodes.push(s('rect', { class: `fail-${rect.key}`, x: rect.x, y: rect.y, width: rect.width, height: rect.height }));
         for (const mark of layout.marks) nodes.push(s('path', { class: 'chart-mark', d: mark.d }), mark.label === null ? null : s('text', { class: mark.label.end ? 'chart-mark-label chart-mark-label-end' : 'chart-mark-label', x: mark.label.x, y: mark.label.y }, mark.label.text));
         for (const line of layout.lines) nodes.push(s('path', { class: `series-line series-${line.key}`, d: line.d }));
@@ -361,6 +369,10 @@ export function installModelsUI(environment) {
       if (range === selection.range) return;
       selection.range = range; state.history = null; state.historyFailure = null; state.rateHistory = null;
       performancePart.render();
+      // One request a resource: the hour's history that is asked beside another range (for a model change's rate) is
+      // ended before the hour is asked as the range. The other way round, `restart` ends the hour's request before
+      // `activity` below asks it for the rate.
+      if (range === RATE_RANGE) rateRefresher.pause();
       historyRefresher.restart();
       if (state.summary !== null) describe();
       activity();
@@ -417,9 +429,12 @@ export function installModelsUI(environment) {
       return true;
     }
     const fault = cause => { window.reportError(cause); };
-    const summaryRefresher = createRefresher({ read: readSummary, intervalMs: () => SUMMARY_REFRESH_MS, fault, ...timers });
-    const historyRefresher = createRefresher({ read: readHistory, intervalMs: () => HISTORY_REFRESH_MS[selection.range], fault, ...timers });
-    const rateRefresher = createRefresher({ read: readRate, intervalMs: () => HISTORY_REFRESH_MS[RATE_RANGE], fault, ...timers });
+    // Whether a request may be made at this moment: the page is visible and the view has a box now. The observer that
+    // reports a hidden ancestor runs with the next rendering, which may be after a timer is due.
+    const ready = () => document.visibilityState === 'visible' && view.getClientRects().length > 0;
+    const summaryRefresher = createRefresher({ read: readSummary, ready, intervalMs: () => SUMMARY_REFRESH_MS, fault, ...timers });
+    const historyRefresher = createRefresher({ read: readHistory, ready, intervalMs: () => HISTORY_REFRESH_MS[selection.range], fault, ...timers });
+    const rateRefresher = createRefresher({ read: readRate, ready, intervalMs: () => HISTORY_REFRESH_MS[RATE_RANGE], fault, ...timers });
     // Reads run while the view is on a visible page and has a box; which of the histories are wanted follows the summary.
     function activity() {
       const active = !state.disposed && state.visible && state.rendered;
@@ -478,30 +493,41 @@ export function installModelsUI(environment) {
     outlet.hidden = true;
     document.dispatchEvent(new window.CustomEvent(ROUTE_EVENT, { detail: { open: false } }));
   }
-  // Every change the view depends on comes here: the fragment, the outlet's coming and going, the page's visibility.
+  // The account module shows its outlet for its own fragments and also, whatever the fragment, for an enrollment link
+  // opened while signed in: while that outlet is shown the page is the account module's.
+  function accountShown() {
+    const found = document.querySelector(ACCOUNT_OUTLET);
+    return found !== null && !found.hidden;
+  }
+  // Every change the view depends on comes here: the fragment, the outlet's coming and going, the account module's
+  // outlet shown or hidden, the page's visibility. It changes nothing where nothing of these changed.
   function sync() {
     const outlet = findOutlet();
     if (current !== null && current.outlet !== outlet) close();
-    const hash = window.location.hash, routed = hash.startsWith(ROUTE_PREFIX);
+    const hash = window.location.hash, own = hash.startsWith(ROUTE_PREFIX);
     if (outlet !== null) {
-      const mode = outlet.getAttribute(OUTLET);
-      if (current === null && (mode === 'embedded' || routed)) open(outlet, mode);
-      else if (current !== null && mode === 'routed' && !routed) close();
+      const mode = outlet.getAttribute(OUTLET), shown = mode === 'embedded' || (own && !accountShown());
+      if (current === null && shown) open(outlet, mode);
+      else if (current !== null && !shown) close();
     }
     // The host's place returns at the first fragment that is neither this view's nor an account page's.
-    if (savedScroll !== null && !routed && !hash.startsWith(ACCOUNT_PREFIX)) { const top = savedScroll; savedScroll = null; window.scrollTo(0, top); }
+    if (savedScroll !== null && !own && !hash.startsWith(ACCOUNT_PREFIX)) { const top = savedScroll; savedScroll = null; window.scrollTo(0, top); }
     if (current !== null) current.view.setVisible(document.visibilityState === 'visible');
   }
+  // An outlet comes or goes (the child lists), or one is shown or hidden (`hidden`, of any element: which one is the
+  // account module's is looked up when it matters).
   const observer = new window.MutationObserver(sync);
-  observer.observe(document, { subtree: true, childList: true });
+  observer.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['hidden'] });
   window.addEventListener('hashchange', sync);
   document.addEventListener('visibilitychange', sync);
+  document.addEventListener(ACCOUNT_ROUTE_EVENT, sync);
   sync();
   return {
     dispose() {
       observer.disconnect();
       window.removeEventListener('hashchange', sync);
       document.removeEventListener('visibilitychange', sync);
+      document.removeEventListener(ACCOUNT_ROUTE_EVENT, sync);
       if (current !== null) close();
     }
   };
