@@ -810,14 +810,17 @@ try {
     /** Resolves when the empty result of `query` is drawn: it names the applied query, so it is not the one of the query before, also when `query` was applied earlier. */
     const emptyOf = (query) => page.waitForFunction((text) => [...document.querySelectorAll('[data-empty="no-matches"]')].some((empty) =>
       empty.getClientRects().length > 0 && empty.querySelector("code").textContent === text), query);
-    /** The buttons of the empty result of `query`, applied through the field. */
+    /** The buttons of the empty result of `query`, applied through the field; applying it asks for its first page, once. */
     const offered = async (query) => {
+      const before = requests.length;
       await input(page).fill(query);
       await input(page).press("Enter");
       await emptyOf(query);
+      assert.deepEqual(requests.slice(before), [first(query)], `what applying ${JSON.stringify(query)} asks for`);
       return state.getByRole("button").allInnerTexts();
     };
     await emptyOf("harbour");
+    assert.deepEqual(requests, [first("harbour")]);
     assert.deepEqual(await state.getByRole("button").allInnerTexts(), ["Clear query", "Include archived", "Query syntax"]);
     for (const query of ['"archived: yes"', "tag:x\u00a0archived:true", "tag: archived:true", 'tag:"status:archived"', "status:Archived"])
       assert.deepEqual(await offered(query), ["Clear query", "Include archived", "Query syntax"], `the default applies to ${JSON.stringify(query)}`);
@@ -825,10 +828,11 @@ try {
       assert.deepEqual(await offered(query), ["Clear query", "Query syntax"], `${JSON.stringify(query)} selects by archive state`);
     // The offer conjoins the selector with the whole applied query and applies it.
     assert.deepEqual(await offered('"archived: yes"'), ["Clear query", "Include archived", "Query syntax"]);
+    const before = requests.length;
     await state.getByRole("button", { name: "Include archived", exact: true }).click();
     const included = '("archived: yes") archived:"all"';
-    await asked(requests, first(included));
     await emptyOf(included);
+    assert.deepEqual(requests.slice(before), [first(included)], "the offer asks for the first page of the conjoined query, once");
     assert.deepEqual(await state.getByRole("button").allInnerTexts(), ["Clear query", "Query syntax"]);
     await done();
   });
