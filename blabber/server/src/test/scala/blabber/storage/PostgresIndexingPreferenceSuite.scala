@@ -59,10 +59,11 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
     }
   private def check(name: String)(body: Embedded => IO[Unit]): Unit = test(name)(run(embedded(None)(body)))
 
-  /** Rows of the namespace in every table of the library that has a namespace column, but its registered profiles. */
+  /** Rows of the namespace in every table of the library that has a namespace column, but its registered profiles and
+    * its record of adopted manifests: a profile's row and an adoption's stay when every source is purged. */
   private def held(database: JdbcDatabase): IO[Map[String, Long]] = database.transaction { c =>
     val tables = rows(c, """SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relkind='r'
-      AND c.relname LIKE 'pony\_retrieval\_%' AND c.relname<>'pony_retrieval_profiles' AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attname='namespace' AND NOT a.attisdropped)""")(_.getString(1))
+      AND c.relname LIKE 'pony\_retrieval\_%' AND c.relname NOT IN ('pony_retrieval_profiles', 'pony_retrieval_manifests') AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attname='namespace' AND NOT a.attisdropped)""")(_.getString(1))
     val namespace = Base64.getUrlEncoder.withoutPadding.encodeToString(SearchIndex.Namespace.getBytes(StandardCharsets.UTF_8))
     tables.map(table => table -> rows(c, s"SELECT count(*) FROM $table WHERE namespace=?", namespace)(_.getLong(1)).head).toMap
   }
