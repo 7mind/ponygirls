@@ -12,6 +12,10 @@ Later, 4 Dec 2026: v0.6 was installed as
 in the meantime. The last entry of section 15 has the details; the paragraph
 above is the state of 27 Nov.
 
+Later, 5 Dec 2026: v0.6 was run once in full on a third repository (947
+records, 40 spikes), and v0.7 was written from that run's notes and installed
+in the same place. Section 11 has what changed and why, section 15 the state.
+
 Outcome of the review itself: there is little to remove. Confirmed changes
 were 0.2% to 1.2% of the production lines read in each run, about 1,000
 production tokens in all for about 267 USD as the harness reports cost. Of
@@ -813,6 +817,109 @@ five-record minimum; a thin record that was not spiked had two statuses; the
 positive control did not say that plants are reported apart from the working
 set. Nobody has read the repairs, and v0.6 has not been run.
 
+### v0.7, 5 Dec 2026: from the full run on a third repository; not run
+
+v0.6 was followed once in full on the baboon repository on 4 and 5 Dec 2026:
+22 partitions, 947 records, 257 of them read by refuters, 40 spikes, about
+16 hours and about 1,200 USD for subagents. Its supervisor wrote thirteen
+items against the text (`skill-feedback.md`) and then an amended text, which
+one agent on `gpt-6.2-sol` reviewed in three passes; four points that still
+blocked after the last pass were taken out and not reviewed again. That text
+is commit `87ac812c` here, byte for byte, and Haystack
+`corporate-activity:skill-draft-code-quality-review-amendment-20261205-baboon-run`.
+A later session checked the thirteen items against the run's own records
+(`scope.md`, `kill-decisions.tsv`, `hypotheses.jsonl`, the spike
+directories), changed the text where the check or two further reviews called
+for it, and installed the result as commit `b044045d`.
+
+The check. All thirteen observations hold. Three numbers do not:
+
+- Rewording: 106 of the 257 records that had a first reading were reworded,
+  four in ten. The item says 29%, which is 106 of 363, and the 363 contain
+  the 106 corrected records themselves. Ten of those 106 were corrected a
+  second time.
+- Of the nine kills sent to a second refuter, five rested on "variants with
+  separate histories", not four.
+- The item on cost gives 0.92 USD "per record read by a refuter". That is
+  per reading (335 USD for 363 readings); per record sent to reading it is
+  1.31 USD, mostly because a reworded record is read twice.
+
+What the check added to the items: spikers reported `confirmed` in six of
+forty spikes whose result was `confirmed-unguarded` (four) or `failed` (two);
+one generation of the output with its comparison took a median of 3.3
+minutes in the supervisor's sixteen verifications that made one (2.7 to 11)
+against a median of 47 minutes per spike; the supervisor's 39 rejections of
+reported falsifiers fall into the three cases the amendment names (12 on the
+public surface, about 11 corrections of a site list or a count, about 6 uses
+inside the deleted code) and nine others, all of which the amendment's other
+rules now send elsewhere.
+
+| Area | Changed in the skill | Item |
+|---|---|---|
+| Rewording | A `reword` makes a new record `<id>~r`, read once more on another model; the original is `alternative` for good and is left out of clustering; a second correction goes forward unread, with a caveat; a correction gives path, lines and a verbatim line for every site | 2 |
+| Kills | One decision per reported falsifier: accept, behaviour, not a kill by rule (three named cases), doubt; the report lists what was set aside by rule | 2 |
+| Public surface, speed | `scope.md` and the plan state the public surface and the speed-sensitive paths with a factor; a slowdown beyond it is among what no proposal may be bought with | 3, 9 |
+| Tests removed | The refuter names, per removed case or assertion, the one that implies it; a test, check or script that nothing invokes is a by-product, not dead weight; the spiker plants a fault in each part of retained code that a removed case exercised | 4 |
+| Patch review | The supervisor builds every surviving patch on a clean copy and runs the guarding tests; a doubted violation goes to a second reviewer, and their disagreement is `deferred`; a failure confined to some sites makes a narrowed record `<id>~n`, spiked once outside the cap; the spiker's session is kept until the review is in | 5 |
+| Generated output | Generated twice at the baseline; if the two are identical, every spike compares against them; if not, there is no such gate and the report says so | 6 |
+| Negative control | One fault per rewritten function, branch or table row; the faulty code must itself build; `unguarded` names the paths | 7 |
+| Working set | Applied together to one tree, measured and run once; the sum of the entries is not the total | 8 |
+| Data files | Literals merged into a data file the script does not measure: `deferred` | 10 |
+| Planning | Tokens per byte from the first pass; reads in batches; the funnel with unit costs before the caps are final; what is outside the caps, inside the budget | 11 |
+| Limits | A lock around builds, tests and generation; five agents whose answers are judged; clerks counted apart | 12 |
+| Smaller | Step 0 by lookup in the baseline results; two card falsifiers reworded; rivals defined by direction; defects seen by spikers; guards given by a partial path; a list of the scripts a run needs | 13, 1 |
+
+Against the stored draft, the installed text differs in the corrected
+rewording rate; in the four points that had been taken out (the generated
+output is still compared at every spike and unstable output still gives no
+gate, now with the report saying so; a status that a spike has set is not
+taken back when a reworded record is clustered again; a narrowed record gets
+its one spike); and in what the two reviews below found.
+
+Two readers on other models read the result on 5 Dec, with a bar and an exit
+fixed beforehand (a finding blocks only with a quoted passage and a scenario;
+one check of the corrections; what still blocks is taken out).
+`gpt-6.2-sol` read the differences from the draft: ten findings, seven
+blocking. `moonshotai/Kimi-K3.1-Pro`, which had not seen the text, read the
+whole change since v0.6: three findings, two blocking. All thirteen were
+taken as valid and corrected; the gravest were that the original of a
+reworded record could win the twin rule over its own correction or come back
+when the correction failed, that a planted fault which does not compile
+counted as noticed, and that the supervisor's own run of a patch could be
+skipped altogether. In the check Kimi closed its three. `gpt-6.2-sol` closed
+nine, kept one and named four new ones in the corrections; those five
+passages were taken out or cut down, not corrected again, and it confirmed
+that each quoted passage was gone. The two reviews cost 1.15 USD.
+
+Left open, each named by a reviewer and not cured:
+
+1. An accepted hard falsifier refutes, and a `reword` makes the original
+   `alternative`. The text does not say which holds when the correction
+   removes a falsifier that is neither a missing site nor a wrong count (a
+   test case to keep, a site to leave out). Meant: the `reword`.
+2. A `supported` record that a first correction puts behind itself is not
+   said to come back when a second correction drops the shared site.
+3. A narrowed record is not clustered again, so it can be spiked beside a
+   promoted alternative on the same sites. The stored draft's wording was
+   worse: there the failed parent wins the twin rule over its narrowed child.
+4. Section 0 lets a hypothesis be "about exactly" a slowdown; section 1.7
+   and the library-underuse card fail any slowdown beyond the factor.
+
+Not done. Item 1 asked for tested scripts shipped with the skill: admission,
+clustering, the refutation ledger and queue, the spike queue with
+verification, the report. The run wrote 47 of them (3,919 lines). A skill
+here is one file, and the text already exceeds one read call; the installed
+text lists what a run needs and says to test it on the first partition. A
+tested tool beside the skill is separate work, better judged after v0.7 has
+been run once.
+
+Size. 63.2 kB against 50.5 kB for v0.6, so one read call of this harness
+(51,200 bytes) no longer returns it whole: the cut falls inside the
+dead-weight card. A note at the top of the text says to read on to the
+paragraph that begins with "Status:". The lens questions and the measurement
+script are unchanged; the script is still the file beside this note, byte
+for byte.
+
 ### Candidates as listed after the first wave
 
 Sources: the supervisor's 34 notes (F01 to F34 in its `friction.md`) and the
@@ -1195,3 +1302,13 @@ scripts, and chronicle outside the five families.
   beside this note stays as it is: it is the file whose SHA-256 the Haystack
   record names. The first entry of this section describes the state before
   the promotion.
+- **v0.7 on 5 Dec 2026,** at the owner's request to check the findings of
+  the full run and to improve the skill accordingly. Commit `87ac812c` puts
+  the amendment draft into `nix/pkg/llm-skills/skills/code-quality-review/`
+  as it is stored in Haystack (SHA-256 of the assembled SKILL.md `f43c6ce4`),
+  commit `b044045d` the differences (section 11, v0.7). `meta.yaml` is
+  unchanged. Records of that run: Manure
+  `a8e164787af1041948b55331a44913cb`; the amendment with its three reviews:
+  Manure `2fc11a8a6843863f1382dfac5b153755`. The draft beside this note is
+  still v0.6. The installed copy of a host changes only when its Home
+  Manager configuration is built from a revision that has these commits.
