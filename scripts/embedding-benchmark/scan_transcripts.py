@@ -8,7 +8,10 @@ links are not followed.
 
 Resumable: transcripts/files.jsonl holds one line per file read, keyed by path, size and modification time; a run
 reads only files that are new or changed and then writes sessions.jsonl, calls.jsonl and record.json from all lines.
-A file that no longer exists drops out of the outputs.
+A file that no longer exists drops out of the outputs. The files the outputs were made from (those found by this
+run, each as it was last read) are an output too, transcripts/scanned-files.jsonl: what is derived later from "the
+scan" (a family of sessions, for one) is derived from that list and not from the files that exist then. The record
+names when the run began: every file was found, and its size and time compared, after that instant.
 
 Bounds: --max-files (more files found: refused before reading), --max-line-bytes (a longer line is counted and
 skipped), --deadline-seconds (no file is started after it; the run then ends 3 and a later run continues).
@@ -111,6 +114,12 @@ def read_transcript(job):
     return line
 
 
+def scanned_files(lines):
+    """The lines of scanned-files.jsonl: one per file the outputs were made from, as it was read, without its
+    calls (those are in calls.jsonl)."""
+    return [{name: value for name, value in line.items() if name != "calls"} for line in lines]
+
+
 def family_of(line):
     """The family of a file's session, from its path: a subagent's file belongs to the root whose directory holds it;
     a main session is the root of its own family, named by its session id (the harness names a root's subagent
@@ -168,6 +177,7 @@ def main():
     parser.add_argument("--deadline-seconds", required=True, type=int)
     arguments = parser.parse_args()
     started = time.monotonic()
+    began_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     until_ms = benchmark_data.instant_ms(arguments.until)
     directory = os.path.join(store.require_data_dir(arguments.data_dir), "transcripts")
     os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -216,7 +226,7 @@ def main():
     main_ids = {line["session_id"] for line in lines if line["kind"] == MAIN and line["session_id"] is not None}
     subagent_roots = {line["family_directory"] for line in lines if line["kind"] == SUBAGENT}
     record = {
-        "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "until": arguments.until,
+        "began_at": began_at, "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "until": arguments.until,
         "complete": not_started == 0, "files_found": len(files), "files_read_this_run": read_now,
         "files_not_started_before_the_deadline": not_started, "files_in_outputs": len(lines),
         "files_by_kind": {kind: sum(1 for line in lines if line["kind"] == kind) for kind in (MAIN, SUBAGENT)},
@@ -237,6 +247,7 @@ def main():
         "calls": len(calls), "calls_left_out": left_out, "queries": len(queries),
         "max_line_bytes": arguments.max_line_bytes, "seconds": round(time.monotonic() - started, 1),
     }
+    store.write_lines(os.path.join(directory, "scanned-files.jsonl"), scanned_files(lines))
     store.write_lines(os.path.join(directory, "sessions.jsonl"), sessions)
     store.write_lines(os.path.join(directory, "calls.jsonl"), calls)
     store.write_lines(os.path.join(directory, "queries.jsonl"), queries)
