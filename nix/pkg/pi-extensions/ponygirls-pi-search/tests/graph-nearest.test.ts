@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  ADVANCE_PAGE_VECTORS, MAX_NEAREST, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE, VectorRefusal, openVectorGraph, openVectors,
+  ADVANCE_PAGE_VECTORS, MAX_NEAREST, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE, VectorRefusal, nodeGraphFiles, openVectorGraph, openVectors,
   type Scope, type SearchIndex, type VectorGraph, type Vectors,
 } from '../src/index.ts';
 import { EVERYWHERE, Random, places, withIndex } from './support.ts';
@@ -98,7 +98,7 @@ for (const place of places()) {
     const given = clusteredVectors(random, count, DIMENSIONS, CLUSTERS);
     putCorpus(index, vectors, 0, given);
     // The clock is read once when advance begins and once before each insertion, and tells 10 more each time.
-    const graph = openVectorGraph(index, vectors, { clock: new SteppingClock(10) });
+    const graph = openVectorGraph(index, vectors, { clock: new SteppingClock(10), files: nodeGraphFiles });
     assert.equal(graph.advance({ vectors: 7, milliseconds: 1_000_000 }), count - 7, 'the number of vectors ends the budget');
     assert.equal(graph.advance({ vectors: 1_000, milliseconds: 45 }), count - 7 - 4, 'the time ends the budget: readings at 10, 20, 30 and 40 are within 45 of the first');
     assert.equal(graph.advance({ vectors: ADVANCE_PAGE_VECTORS + 3, milliseconds: 1_000_000 }), count - 7 - 4 - ADVANCE_PAGE_VECTORS - 3, 'a budget of more than one reading');
@@ -251,6 +251,24 @@ for (const place of places()) {
     for (const call of [() => graph.nearest(query, K, EVERYWHERE), () => graph.advance(TO_THE_END), () => graph.save(true), () => graph.agreement([query], K)]) {
       assert.deepEqual(graphRefusal(call), { kind: 'closed' });
     }
+  }));
+  test(`${place.name}: a space held with other dimensions than the graph's is refused, as the vectors refuse it`, () => withIndex(place, (index) => {
+    index.put({ key: 'k', digest: 'd', text: 'a text' });
+    const flat = openVectors(index, { id: 'space', dimensions: 2 });
+    const graph = openGraph(index, flat);
+    assert.deepEqual(graph.nearest(Float32Array.of(1, 0), 1, EVERYWHERE), { hits: [], lacking: 0, method: 'graph' });
+    // Another handle holds the space first, with three dimensions: its vector is none of the graph's space.
+    openVectors(index, { id: 'space', dimensions: 3 }).put([{ chunk: { key: 'k', digest: 'd', start: 0, length: 6 }, vector: Float32Array.of(1, 2, 3) }]);
+    const refused = { kind: 'space-of-other-dimensions', id: 'space', dimensions: 2, held: 3 };
+    const reasonOf = (call: () => unknown): unknown => {
+      try { call(); } catch (error) { assert.ok(error instanceof VectorRefusal, String(error)); return error.reason; }
+      return assert.fail('answered, not refused');
+    };
+    assert.deepEqual(reasonOf(() => flat.counts(EVERYWHERE)), refused);
+    for (const scope of [EVERYWHERE, keysOf([0])]) assert.deepEqual(reasonOf(() => graph.nearest(Float32Array.of(1, 0), 1, scope)), refused);
+    assert.deepEqual(reasonOf(() => graph.advance(TO_THE_END)), refused);
+    assert.deepEqual(reasonOf(() => openGraph(index, flat)), refused);
+    graph.close();
   }));
 }
 

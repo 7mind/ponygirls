@@ -5,13 +5,13 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
-  MAX_NEAREST, SAVE_MIN_VECTORS, SAVE_SHARE, SMALL_SCOPE_VECTORS, dropVectorSpace, openSearchIndex, openVectors,
-  type Nearest, type Scope, type SearchIndex, type VectorGraph, type Vectors,
+  MAX_NEAREST, SAVE_MIN_VECTORS, SAVE_SHARE, SMALL_SCOPE_VECTORS, STALE_KEYS_SHARE, dropVectorSpace, nodeGraphFiles, openSearchIndex, openVectorGraph, openVectors,
+  type GraphFiles, type Nearest, type Scope, type SearchIndex, type VectorGraph, type Vectors,
 } from '../src/index.ts';
 import { graphFileName, temporaryFileName } from '../src/graph/record.ts';
 import { DATABASE_FILE_NAME, INDEX_VERSIONS, openSearchIndexOfVersions } from '../src/search-index.ts';
 import { EVERYWHERE, Random } from './support.ts';
-import { TO_THE_END, clusteredVectors, keyOf, openGraph, putCorpus, putDocument, using, vectorsOnly, withDirectory } from './graph-support.ts';
+import { STOPPED_CLOCK, TO_THE_END, chunkOf, clusteredVectors, keyOf, openGraph, putCorpus, putDocument, using, vectorsOnly, withDirectory } from './graph-support.ts';
 
 const DIMENSIONS = 24;
 const SPACE = { id: 'space', dimensions: DIMENSIONS };
@@ -64,6 +64,19 @@ function sql(directory: string, statement: string): void {
   try { database.exec(statement); } finally { database.close(); }
 }
 
+/** What the store records of the graph files, by the number of the space. */
+function records(directory: string): unknown[] {
+  const database = new DatabaseSync(join(directory, DATABASE_FILE_NAME));
+  try { return database.prepare('SELECT space, generation, last_id, keys FROM vector_graph ORDER BY space').all().map((row) => ({ ...row })); } finally { database.close(); }
+}
+
+/** An index of `count` documents and their vectors, without a graph. */
+function corpus(directory: string, seed: number, count: number): Float32Array[] {
+  const given = clusteredVectors(new Random(seed), count, DIMENSIONS, CLUSTERS);
+  using(openSearchIndex({ directory }), (index) => { putCorpus(index, openVectors(index, SPACE), 0, given); });
+  return given;
+}
+
 test('a saved graph is the graph of the next start: the same answers, and nothing for advance to add', () => withDirectory((directory) => {
   const { queries, answers } = saved(directory, 21);
   assert.deepEqual(graphFiles(directory), [graphFileName(FIRST_SPACE, 1)]);
@@ -99,13 +112,24 @@ test('vectors put and documents removed after the save: the graph of the file la
   assert.deepEqual(graphFiles(directory), [graphFileName(FIRST_SPACE, 2)], 'the file of the generation before is removed');
 }));
 
-test('a missing file, a file of another size, a file that does not load, and a record that the file does not fit: each starts empty and builds', () => {
+test('a missing file, a file of other bytes than were recorded, and a record that the file does not fit: each starts empty and builds', () => {
   const unusable: [string, (directory: string, file: string) => void][] = [
     ['a missing file', (_directory, file) => rmSync(file)],
     ['a file cut short', (_directory, file) => truncateSync(file, Math.floor(statSync(file).size / 2))],
     ['a file that is no graph', (_directory, file) => writeFileSync(file, 'not a graph')],
     ['an empty file', (_directory, file) => truncateSync(file, 0)],
     ['a file of the recorded size that is no graph', (_directory, file) => writeFileSync(file, new Uint8Array(statSync(file).size))],
+    // The graph of another index of as many vectors of the same dimensions: the same size, keys, settings and ids.
+    ['a file of the same size from another index', (_directory, file) => withDirectory((other) => {
+      opening(other, ({ index, vectors, graph }) => {
+        putCorpus(index, vectors, 0, clusteredVectors(new Random(240), COUNT, DIMENSIONS, CLUSTERS));
+        graph.advance(TO_THE_END);
+        assert.deepEqual(graph.save(true), { kind: 'saved', generation: 1, keys: COUNT });
+      });
+      const foreign = join(other, graphFileName(FIRST_SPACE, 1));
+      assert.equal(statSync(foreign).size, statSync(file).size);
+      copyFileSync(foreign, file);
+    })],
     ['a file of a graph of fewer keys', (_directory, file) => withDirectory((other) => {
       opening(other, ({ index, vectors, graph }) => {
         putCorpus(index, vectors, 0, clusteredVectors(new Random(24), COUNT - 1, DIMENSIONS, CLUSTERS));
@@ -116,7 +140,7 @@ test('a missing file, a file of another size, a file that does not load, and a r
     })],
     ['a record of other settings', (directory) => sql(directory, "UPDATE vector_graph SET built = replace(built, '\"connectivity\":32', '\"connectivity\":16')")],
     ['a record of another number of keys', (directory) => sql(directory, 'UPDATE vector_graph SET keys = keys + 1')],
-    ['a record of another size', (directory) => sql(directory, 'UPDATE vector_graph SET bytes = bytes + 1')],
+    ['a record of other bytes', (directory) => sql(directory, "UPDATE vector_graph SET digest = 'other bytes'")],
   ];
   for (const [name, spoil] of unusable) {
     withDirectory((directory) => {
@@ -293,8 +317,10 @@ test('vectors whose documents are put again after the text half was emptied are 
     assert.equal(graph.advance(TO_THE_END), 0);
     assert.deepEqual(graph.save(true), { kind: 'saved', generation: 1, keys: count });
   });
-  const everything: Scope = { kind: 'keys', keys: new Set(given.map((_, document) => keyOf(document))) };
-  const lackingOf = (graph: VectorGraph): number[] => [graph.nearest(given[0] as Float32Array, K, EVERYWHERE).lacking, graph.nearest(given[0] as Float32Array, K, everything).lacking];
+  // A scope of more live vectors than a small scope has, which leaves some of the documents out.
+  const inScope = SMALL_SCOPE_VECTORS + 150;
+  const most: Scope = { kind: 'keys', keys: new Set(given.slice(0, inScope).map((_, document) => keyOf(document))) };
+  const lackingOf = (graph: VectorGraph): number[] => [graph.nearest(given[0] as Float32Array, K, EVERYWHERE).lacking, graph.nearest(given[0] as Float32Array, K, most).lacking];
   const putAgain = (index: SearchIndex, documents: readonly number[]): void => index.transaction(() => { for (const document of documents) putDocument(index, document, 0); });
   const odd = given.map((_, document) => document).filter((document) => document % 2 === 1);
   const even = given.map((_, document) => document).filter((document) => document % 2 === 0);
@@ -308,7 +334,7 @@ test('vectors whose documents are put again after the text half was emptied are 
     assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: 0, withVector: 0 });
     // One graph starts from the file, and holds the keys of vectors that are not live; another starts empty.
     const fromFile = openGraph(index, vectors);
-    sql(directory, 'UPDATE vector_graph SET bytes = bytes + 1');
+    sql(directory, "UPDATE vector_graph SET digest = 'other bytes'");
     const fromNothing = openGraph(index, vectors);
     for (const graph of [fromFile, fromNothing]) {
       assert.deepEqual(graph.nearest(given[0] as Float32Array, K, EVERYWHERE), { hits: [], lacking: 0, method: 'graph' }, 'no vector is live');
@@ -326,7 +352,7 @@ test('vectors whose documents are put again after the text half was emptied are 
     // The second graph has now passed the rows of the even documents, which were not live; they come back.
     putAgain(index, even);
     for (const graph of [fromFile, fromNothing]) {
-      assert.deepEqual(lackingOf(graph), [even.length, even.length], 'those that came back are counted, under a scope too');
+      assert.deepEqual(lackingOf(graph), [even.length, inScope / 2], 'those that came back are counted, and under a scope those in scope');
       assert.equal(graph.advance(vectorsOnly(even.length - 1)), 1);
       assert.equal(graph.advance(TO_THE_END), 0);
       assert.deepEqual(lackingOf(graph), [0, 0]);
@@ -347,4 +373,185 @@ test('an index made before the store recorded graph files gains the record and l
     assert.deepEqual(graph.save(true), { kind: 'saved', generation: 1, keys: 50 });
   });
   opening(directory, ({ graph }) => assert.equal(graph.nearest(given[9] as Float32Array, 1, EVERYWHERE).hits[0]?.chunk.key, keyOf(9)));
+}));
+
+test('a save that ends before its record is committed leaves the recorded generation and its file as they were', () => withDirectory((directory) => {
+  const { given } = saved(directory, 35);
+  const more = clusteredVectors(new Random(36), 20, DIMENSIONS, CLUSTERS);
+  const interrupted = new Error('the saver ends here');
+  const endingAfterRename: GraphFiles = { ...nodeGraphFiles, rename: (from, to) => { nodeGraphFiles.rename(from, to); throw interrupted; } };
+  using(openSearchIndex({ directory }), (index) => {
+    const vectors = openVectors(index, SPACE);
+    putCorpus(index, vectors, COUNT, more);
+    const graph = openVectorGraph(index, vectors, { clock: STOPPED_CLOCK, files: endingAfterRename });
+    assert.equal(graph.advance(TO_THE_END), 0);
+    assert.throws(() => graph.save(true), interrupted);
+    graph.close();
+  });
+  assert.deepEqual(records(directory), [{ space: FIRST_SPACE, generation: 1, last_id: COUNT, keys: COUNT }], 'the record is the one that was committed');
+  assert.deepEqual(graphFiles(directory), [graphFileName(FIRST_SPACE, 1), graphFileName(FIRST_SPACE, 2)], 'its file is still there, beside the file that was not recorded');
+  opening(directory, ({ graph }) => {
+    assert.deepEqual(graphFiles(directory), [graphFileName(FIRST_SPACE, 1)], 'the file without a record is removed');
+    const answer = graph.nearest(given[0] as Float32Array, 1, EVERYWHERE);
+    assert.deepEqual([answer.hits[0]?.chunk.key, answer.lacking], [keyOf(0), more.length], 'the graph starts from the recorded file');
+  });
+}));
+
+test('the file of the generation before is removed only when the next is recorded: a save that ends there leaves a record with its file', () => withDirectory((directory) => {
+  const { given } = saved(directory, 44);
+  const more = clusteredVectors(new Random(45), 20, DIMENSIONS, CLUSTERS);
+  const interrupted = new Error('the saver ends here');
+  const before = join(directory, graphFileName(FIRST_SPACE, 1));
+  const endingAfterRemoval: GraphFiles = { ...nodeGraphFiles, remove: (path) => { nodeGraphFiles.remove(path); if (path === before) throw interrupted; } };
+  using(openSearchIndex({ directory }), (index) => {
+    const vectors = openVectors(index, SPACE);
+    putCorpus(index, vectors, COUNT, more);
+    const graph = openVectorGraph(index, vectors, { clock: STOPPED_CLOCK, files: endingAfterRemoval });
+    assert.equal(graph.advance(TO_THE_END), 0);
+    assert.throws(() => graph.save(true), interrupted);
+    graph.close();
+  });
+  assert.deepEqual(records(directory), [{ space: FIRST_SPACE, generation: 2, last_id: COUNT + more.length, keys: COUNT + more.length }]);
+  assert.deepEqual(graphFiles(directory), [graphFileName(FIRST_SPACE, 2)]);
+  opening(directory, ({ graph }) => {
+    const answer = graph.nearest(given[0] as Float32Array, 1, EVERYWHERE);
+    assert.deepEqual([answer.hits[0]?.chunk.key, answer.lacking], [keyOf(0), 0], 'the graph starts from the recorded file');
+  });
+}));
+
+test('a graph opened before its space was held is of the space it was built from: dropped and held again, the space gets no file of it', () => withDirectory((directory) => {
+  const random = new Random(37);
+  const given = clusteredVectors(random, 30, DIMENSIONS, CLUSTERS);
+  using(openSearchIndex({ directory }), (index) => {
+    const vectors = openVectors(index, SPACE);
+    const graph = openGraph(index, vectors);
+    putCorpus(index, vectors, 0, given);
+    assert.equal(graph.advance(TO_THE_END), 0);
+    dropVectorSpace(index, SPACE.id);
+    putCorpus(index, vectors, 0, given.toReversed());
+    assert.deepEqual(graph.save(true), { kind: 'not-saved', reason: 'superseded' });
+    assert.deepEqual([records(directory), graphFiles(directory)], [[], []]);
+    // The graph answers from the table as before: its keys are of rows that are gone.
+    assert.deepEqual(graph.nearest(given[0] as Float32Array, 1, EVERYWHERE), { hits: [], lacking: given.length, method: 'graph' });
+    graph.close();
+    // A graph opened before the space was held, and not dropped under it, saves.
+    const second = openVectors(index, OTHER_SPACE);
+    const other = openGraph(index, second);
+    second.put(given.slice(0, 5).map((_, document) => ({ chunk: chunkOf(document, 0), vector: Float32Array.from({ length: OTHER_SPACE.dimensions }, (_unused, at) => Math.sin(document + at)) })));
+    assert.equal(other.advance(TO_THE_END), 0);
+    assert.deepEqual(other.save(true), { kind: 'saved', generation: 1, keys: 5 });
+    other.close();
+  });
+}));
+
+test('a space dropped while its graph is being saved: the save is lost, and nothing of it is left', () => withDirectory((directory) => {
+  const given = corpus(directory, 38, 30);
+  const one = openSearchIndex({ directory });
+  const two = openSearchIndex({ directory });
+  try {
+    const vectors = openVectors(one, SPACE);
+    // The other connection drops the space after the graph was written and before it is recorded.
+    const droppedMeanwhile: GraphFiles = { ...nodeGraphFiles, digest: (path) => { dropVectorSpace(two, SPACE.id); return nodeGraphFiles.digest(path); } };
+    const graph = openVectorGraph(one, vectors, { clock: STOPPED_CLOCK, files: droppedMeanwhile });
+    assert.equal(graph.advance(TO_THE_END), 0);
+    assert.deepEqual(graph.save(true), { kind: 'not-saved', reason: 'superseded' });
+    assert.deepEqual([records(directory), graphFiles(directory)], [[], []]);
+    assert.deepEqual(graph.nearest(given[0] as Float32Array, 1, EVERYWHERE), { hits: [], lacking: 0, method: 'graph' });
+    graph.close();
+  } finally {
+    one.close();
+    two.close();
+  }
+}));
+
+test('keys taken out between advance and save are not saved, and the record names the greatest id the file holds', () => withDirectory((directory) => {
+  const given = corpus(directory, 39, 5);
+  using(openSearchIndex({ directory }), (index) => {
+    const vectors = openVectors(index, SPACE);
+    const ids = vectors.read(0, 5).map((stored) => stored.id);
+    const graph = openGraph(index, vectors);
+    assert.equal(graph.advance(vectorsOnly(1)), 4);
+    assert.deepEqual(graph.save(true), { kind: 'saved', generation: 1, keys: 1 });
+    // The second vector is added, its document removed, and a search meets its key and takes it out.
+    assert.equal(graph.advance(vectorsOnly(1)), 3);
+    index.remove(keyOf(1));
+    assert.deepEqual(graph.nearest(given[1] as Float32Array, 2, EVERYWHERE).hits.map((hit) => hit.chunk.key), [keyOf(0)]);
+    assert.deepEqual(graph.save(true), { kind: 'not-saved', reason: 'nothing-new' }, 'the graph holds what its file holds');
+    assert.deepEqual(records(directory), [{ space: FIRST_SPACE, generation: 1, last_id: ids[0], keys: 1 }]);
+    // The third and the fourth are added and the fourth is taken out: the file holds the first and the third.
+    assert.equal(graph.advance(vectorsOnly(2)), 1);
+    index.remove(keyOf(3));
+    assert.equal(graph.nearest(given[3] as Float32Array, 3, EVERYWHERE).hits.length, 2);
+    assert.deepEqual(graph.save(true), { kind: 'saved', generation: 2, keys: 2 });
+    assert.deepEqual(records(directory), [{ space: FIRST_SPACE, generation: 2, last_id: ids[2], keys: 2 }], 'the greatest id held, not the last one read');
+    graph.close();
+  });
+  opening(directory, ({ graph }) => {
+    const answer = graph.nearest(given[0] as Float32Array, 5, EVERYWHERE);
+    assert.deepEqual([answer.hits.map((hit) => hit.chunk.key).toSorted(), answer.lacking], [[keyOf(0), keyOf(2)], 1], 'the fifth vector is lacking');
+    assert.equal(graph.advance(TO_THE_END), 0);
+    assert.equal(graph.nearest(given[4] as Float32Array, 1, EVERYWHERE).hits[0]?.chunk.key, keyOf(4));
+  });
+}));
+
+test('an unforced save counts the keys the graph holds beyond its file, not the vectors that were ever added', () => withDirectory((directory) => {
+  const count = SAVE_MIN_VECTORS + 40;
+  const given = corpus(directory, 41, count);
+  using(openSearchIndex({ directory }), (index) => {
+    const graph = openGraph(index, openVectors(index, SPACE));
+    assert.equal(graph.advance(TO_THE_END), 0);
+    // Fewer than a quarter of the keys are of vectors that are gone, so the graph is kept; searches take them out.
+    for (let document = 0; document < 41; document++) index.remove(keyOf(document));
+    for (let document = 0; document < 41; document++) graph.nearest(given[document] as Float32Array, 1, EVERYWHERE);
+    assert.deepEqual(graph.save(false), { kind: 'not-saved', reason: 'below-threshold' }, `${count} were added, ${count - 41} are held`);
+    assert.deepEqual(graph.save(true), { kind: 'saved', generation: 1, keys: count - 41 });
+    graph.close();
+  });
+}));
+
+test('a graph from a file of which too many vectors are not live is built again, before any search met them', () => withDirectory((directory) => {
+  const given = corpus(directory, 42, 4);
+  opening(directory, ({ graph }) => {
+    assert.equal(graph.advance(TO_THE_END), 0);
+    assert.deepEqual(graph.save(true), { kind: 'saved', generation: 1, keys: 4 });
+  });
+  // The text half is emptied; two of the four documents are put again, and their vectors are live again.
+  using(openSearchIndexOfVersions(directory, { ...INDEX_VERSIONS, wordRule: INDEX_VERSIONS.wordRule + 1 }), (index) => {
+    const vectors = openVectors(index, SPACE);
+    putDocument(index, 1, 0);
+    putDocument(index, 3, 0);
+    assert.ok(2 > STALE_KEYS_SHARE * 4);
+    const graph = openGraph(index, vectors);
+    assert.equal(graph.advance(vectorsOnly(1)), 1, 'the graph of four keys is discarded, one of the two live vectors is added, one is lacking');
+    assert.deepEqual(graph.nearest(given[3] as Float32Array, 4, EVERYWHERE).hits.map((hit) => hit.chunk.key), [keyOf(1)]);
+    assert.equal(graph.advance(TO_THE_END), 0);
+    // The other two come back: they are counted, and added.
+    putDocument(index, 0, 0);
+    putDocument(index, 2, 0);
+    assert.equal(graph.nearest(given[0] as Float32Array, 4, EVERYWHERE).lacking, 2);
+    assert.equal(graph.advance(TO_THE_END), 0);
+    assert.equal(graph.nearest(given[0] as Float32Array, 4, EVERYWHERE).hits.length, 4);
+    graph.close();
+  });
+}));
+
+test('code that deletes a space without knowing of the graph records still deletes it, and the record goes with it', () => withDirectory((directory) => {
+  corpus(directory, 43, 20);
+  // The index as the store made it before there were graph records, opened by this code and given a graph file.
+  sql(directory, 'DROP TABLE vector_graph');
+  opening(directory, ({ graph }) => {
+    assert.equal(graph.advance(TO_THE_END), 0);
+    assert.deepEqual(graph.save(true), { kind: 'saved', generation: 1, keys: 20 });
+  });
+  assert.equal(records(directory).length, 1);
+  // What dropVectorSpace did before: the vectors of the space, then the space.
+  sql(directory, "DELETE FROM vector WHERE space IN (SELECT id FROM vector_space WHERE name = 'space'); DELETE FROM vector_space WHERE name = 'space';");
+  assert.deepEqual(records(directory), []);
+  using(openSearchIndex({ directory }), (index) => {
+    const vectors = openVectors(index, SPACE);
+    const graph = openGraph(index, vectors);
+    assert.deepEqual(graphFiles(directory), []);
+    assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: 20, withVector: 0 });
+    graph.close();
+  });
 }));

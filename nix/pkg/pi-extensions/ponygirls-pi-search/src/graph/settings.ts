@@ -39,3 +39,6 @@ export const SAVE_MIN_VECTORS = 512;
 /** An unforced save also needs that many vectors as this share of the keys of the file. A save writes the whole
  *  graph, so this bounds what a growing graph writes in all to a few times its last file. */
 export const SAVE_SHARE = 0.25;
+
+/** How many ids are asked of the graph at a time when its greatest key is looked for. */
+export const PROBE_KEYS = 1024;

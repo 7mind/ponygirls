@@ -1,13 +1,14 @@
-// What the store knows of a space for its graph: the vector rows that exist, the live ones the graph lacks, and
-// the record of the file that caches the graph.
-import { readdirSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+// What the store knows of a space for its graph: the vector rows that exist, the live ones, and the record of the
+// file that caches the graph.
 import type { StatementSync } from 'node:sqlite';
 import { integer, text, type Row, type Store } from '../search-index.ts';
+import { VectorRefusal } from '../vectors/errors.ts';
 import { LIVE_CHUNK, VECTOR_GRAPH_TABLE } from '../vectors/schema.ts';
+import type { VectorSpace } from '../vectors/vectors.ts';
 
-/** The record of the file that caches a space's graph. */
-export interface GraphRecord { readonly generation: number; readonly lastId: number; readonly keys: number; readonly bytes: number; readonly built: string }
+/** The record of the file that caches a space's graph: its generation, the greatest id and the number of the keys
+ *  it holds, the SHA-256 of its bytes, and what the graph was built under. */
+export interface GraphRecord { readonly generation: number; readonly lastId: number; readonly keys: number; readonly digest: string; readonly built: string }
 
 /** The generation of a space that has no record. */
 export const NO_GENERATION = 0;
@@ -29,7 +30,8 @@ export function temporaryFileName(space: number, generation: number, unique: str
 
 // A vector row exists from its `put` until its document is replaced or removed or its space dropped; it is live
 // while the index also holds its document and chunk. The unary plus makes SQLite read the rows by id.
-const LIVE_ABOVE = `FROM vector v ${LIVE_CHUNK} WHERE +v.space = ? AND v.id > ?`;
+const LIVE_OF_SPACE = `FROM vector v ${LIVE_CHUNK} WHERE +v.space = ?`;
+const LIVE_OF_IDS = `FROM json_each(?) AS asked CROSS JOIN vector v ON v.id = asked.value ${LIVE_CHUNK} WHERE v.space = ?`;
 const OF_KEYS = 'IN (SELECT value FROM json_each(?))';
 
 function count(row: Row | undefined): number {
@@ -40,11 +42,14 @@ function count(row: Row | undefined): number {
 /** The statements of one space. Every method reads the state its caller's transaction reads. */
 export class GraphStore {
   private readonly store: Store;
-  private readonly spaceId: string;
+  private readonly vectorSpace: VectorSpace;
   private readonly selectSpace: StatementSync;
   private readonly countLiveAbove: StatementSync;
   private readonly countLiveAboveInScope: StatementSync;
+  private readonly countLiveUpTo: StatementSync;
   private readonly countLiveInScope: StatementSync;
+  private readonly countLiveOf: StatementSync;
+  private readonly countLiveOfInScope: StatementSync;
   private readonly countExistingUpTo: StatementSync;
   private readonly selectExistingBetween: StatementSync;
   private readonly selectExistingOf: StatementSync;
@@ -52,27 +57,34 @@ export class GraphStore {
   private readonly selectRecords: StatementSync;
   private readonly upsertRecord: StatementSync;
 
-  constructor(store: Store, spaceId: string) {
+  constructor(store: Store, space: VectorSpace) {
     this.store = store;
-    this.spaceId = spaceId;
+    this.vectorSpace = space;
     const database = store.database;
-    this.selectSpace = database.prepare('SELECT id FROM vector_space WHERE name = ?');
-    this.countLiveAbove = database.prepare(`SELECT count(*) AS n ${LIVE_ABOVE}`);
-    this.countLiveAboveInScope = database.prepare(`SELECT count(*) AS n ${LIVE_ABOVE} AND +v.key ${OF_KEYS}`);
+    this.selectSpace = database.prepare('SELECT id, dimensions FROM vector_space WHERE name = ?');
+    this.countLiveAbove = database.prepare(`SELECT count(*) AS n ${LIVE_OF_SPACE} AND v.id > ?`);
+    this.countLiveAboveInScope = database.prepare(`SELECT count(*) AS n ${LIVE_OF_SPACE} AND v.id > ? AND +v.key ${OF_KEYS}`);
+    this.countLiveUpTo = database.prepare(`SELECT count(*) AS n ${LIVE_OF_SPACE} AND v.id <= ?`);
     this.countLiveInScope = database.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM vector v ${LIVE_CHUNK} WHERE v.space = ? AND v.key ${OF_KEYS} LIMIT ?)`);
+    this.countLiveOf = database.prepare(`SELECT count(*) AS n ${LIVE_OF_IDS}`);
+    this.countLiveOfInScope = database.prepare(`SELECT count(*) AS n ${LIVE_OF_IDS} AND v.key ${OF_KEYS}`);
     this.countExistingUpTo = database.prepare('SELECT count(*) AS n FROM vector WHERE space = ? AND id <= ?');
     this.selectExistingBetween = database.prepare('SELECT id FROM vector WHERE space = ? AND id > ? AND id <= ? ORDER BY id');
     this.selectExistingOf = database.prepare(`SELECT id FROM vector WHERE space = ? AND id ${OF_KEYS}`);
-    this.selectRecord = database.prepare(`SELECT generation, last_id, keys, bytes, built FROM ${VECTOR_GRAPH_TABLE} WHERE space = ?`);
+    this.selectRecord = database.prepare(`SELECT generation, last_id, keys, digest, built FROM ${VECTOR_GRAPH_TABLE} WHERE space = ?`);
     this.selectRecords = database.prepare(`SELECT space, generation FROM ${VECTOR_GRAPH_TABLE}`);
-    this.upsertRecord = database.prepare(`INSERT INTO ${VECTOR_GRAPH_TABLE}(space, generation, last_id, keys, bytes, built) VALUES(?, ?, ?, ?, ?, ?)
-      ON CONFLICT(space) DO UPDATE SET generation = excluded.generation, last_id = excluded.last_id, keys = excluded.keys, bytes = excluded.bytes, built = excluded.built`);
+    this.upsertRecord = database.prepare(`INSERT INTO ${VECTOR_GRAPH_TABLE}(space, generation, last_id, keys, digest, built) VALUES(?, ?, ?, ?, ?, ?)
+      ON CONFLICT(space) DO UPDATE SET generation = excluded.generation, last_id = excluded.last_id, keys = excluded.keys, digest = excluded.digest, built = excluded.built`);
   }
 
-  /** The number of the space in the store, or null while no vector was put in it. */
+  /** The number of the space in the store, or null while no vector was put in it. A space dropped and held again
+   *  has another number. Refuses, as the vectors do, a space that the index holds with other dimensions. */
   space(): number | null {
-    const row = this.selectSpace.get(this.spaceId);
-    return row === undefined ? null : integer(row, 'id');
+    const row = this.selectSpace.get(this.vectorSpace.id);
+    if (row === undefined) return null;
+    const held = integer(row, 'dimensions');
+    if (held !== this.vectorSpace.dimensions) throw new VectorRefusal({ kind: 'space-of-other-dimensions', id: this.vectorSpace.id, dimensions: this.vectorSpace.dimensions, held });
+    return integer(row, 'id');
   }
 
   /** How many live vectors of the space have an id above `id`. */
@@ -85,9 +97,19 @@ export class GraphStore {
     return count(this.countLiveAboveInScope.get(space, id, keys));
   }
 
+  /** How many live vectors of the space have an id up to `id`. */
+  liveUpTo(space: number, id: number): number {
+    return count(this.countLiveUpTo.get(space, id));
+  }
+
   /** How many live vectors of the space are under one of the keys, counted up to `limit`. */
   liveInScope(space: number, keys: string, limit: number): number {
     return count(this.countLiveInScope.get(space, keys, limit));
+  }
+
+  /** How many of `ids` are the id of a live vector of the space; with `keys`, of one under one of the keys. */
+  liveOf(space: number, ids: readonly number[], keys: string | null): number {
+    return count(keys === null ? this.countLiveOf.get(JSON.stringify(ids), space) : this.countLiveOfInScope.get(JSON.stringify(ids), space, keys));
   }
 
   /** How many vector rows of the space have an id up to `id`. */
@@ -107,23 +129,19 @@ export class GraphStore {
 
   record(space: number): GraphRecord | null {
     const row = this.selectRecord.get(space);
-    return row === undefined ? null : { generation: integer(row, 'generation'), lastId: integer(row, 'last_id'), keys: integer(row, 'keys'), bytes: integer(row, 'bytes'), built: text(row, 'built') };
+    if (row === undefined) return null;
+    return { generation: integer(row, 'generation'), lastId: integer(row, 'last_id'), keys: integer(row, 'keys'), digest: text(row, 'digest'), built: text(row, 'built') };
   }
 
   writeRecord(space: number, record: GraphRecord): void {
-    this.upsertRecord.run(space, record.generation, record.lastId, record.keys, record.bytes, record.built);
+    this.upsertRecord.run(space, record.generation, record.lastId, record.keys, record.digest, record.built);
   }
 
-  /** The graph files in `directory` that no record names. A file gets the name of a generation only inside a
-   *  write transaction of the store, so inside one no such file is another process's save under way. */
-  unnamedFiles(directory: string): string[] {
+  /** Of `names`, the graph files that no record names. A file gets the name of a generation only inside a write
+   *  transaction of the store, so inside one, with nothing written in it, no such file is a save under way. */
+  unnamed(names: readonly string[]): string[] {
     const named = new Set(this.selectRecords.all().map((row) => graphFileName(integer(row, 'space'), integer(row, 'generation'))));
-    return readdirSync(directory).filter((name) => GRAPH_FILE.test(name) && !named.has(name));
-  }
-
-  /** Removes the graph files that no record names. Call inside a write transaction of the store. */
-  removeUnnamedFiles(directory: string): void {
-    for (const name of this.unnamedFiles(directory)) unlinkSync(join(directory, name));
+    return names.filter((name) => GRAPH_FILE.test(name) && !named.has(name));
   }
 
   reading<T>(body: () => T): T { return this.store.reading(body); }
