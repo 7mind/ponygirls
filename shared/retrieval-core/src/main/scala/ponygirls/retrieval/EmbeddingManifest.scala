@@ -37,8 +37,8 @@ final case class EmbeddingManifest(space: EmbeddingSpace,details: Option[Manifes
     * for details: texts of 1 to [[EmbeddingManifest.MaxNameLength]] characters, `weights` of 64 lowercase hexadecimal
     * digits, at least one input token, native dimensions of 1 to [[EmbeddingManifest.MaxNativeDimensions]] that are at
     * least the space's, at most [[EmbeddingManifest.MaxWidths]] distinct Matryoshka widths within the native ones, and
-    * the space's dimensions among them unless they are the native ones; no character of U+007F to U+009F in model,
-    * revision or a prefix; every text encodable as UTF-8 (no unpaired surrogate: such a text has no bytes of its own,
+    * the space's dimensions among them unless they are the native ones; no character of U+007F to U+009F in any text
+    * (model, revision, a prefix, a text of the details); every text encodable as UTF-8 (no unpaired surrogate: such a text has no bytes of its own,
     * and its id would be another text's); and a document ([[json]], compact) of at most
     * [[EmbeddingManifest.MaxBytes]] bytes, so that every valid manifest can be written and read back. Else
     * `model-identity`. */
@@ -47,8 +47,8 @@ final case class EmbeddingManifest(space: EmbeddingSpace,details: Option[Manifes
     try space.validate() catch { case _: RetrievalError => refuse("the manifest's embedding space is invalid") }
     check(space.model.length<=MaxNameLength && space.revision.length<=MaxNameLength,"the manifest's model or revision is too long")
     check(space.queryPrefix.length<=MaxPrefixLength && space.documentPrefix.length<=MaxPrefixLength,"a prefix of the manifest is too long")
-    check(List(space.model,space.revision,space.queryPrefix,space.documentPrefix).forall(_.forall(c => c<DeleteControl || c>LastC1Control)),"a text of the manifest holds a control character of U+007F to U+009F")
     val texts=List(space.model,space.revision,space.queryPrefix,space.documentPrefix)++details.toList.flatMap(d => List(d.name,d.weights,d.runtime,d.dtype,d.pooling))
+    check(texts.forall(_.forall(c => c<DeleteControl || c>LastC1Control)),"a text of the manifest holds a control character of U+007F to U+009F")
     check(texts.forall(text => UTF_8.newEncoder().canEncode(text)),"a text of the manifest cannot be encoded as UTF-8")
     details.foreach { d =>
       check(List(d.name,d.runtime,d.dtype,d.pooling).forall(text => text.nonEmpty && text.length<=MaxNameLength),"a text of the manifest's details is empty or too long")
@@ -78,8 +78,8 @@ object EmbeddingManifest {
   val MaxPrefixLength = 1024
   val MaxNativeDimensions = 65536
   val MaxWidths = 32
-  /** U+007F to U+009F: JSON writers differ in whether they escape these, so a text of a manifest's identity never
-    * holds one. Every other character is written the same way by every writer that escapes only what JSON requires
+  /** U+007F to U+009F: JSON writers differ in whether they escape these, so no text of a manifest holds one: an id
+    * and a document's length are then the same whoever writes them. Every other character is written the same way by every writer that escapes only what JSON requires
     * (the quotation mark, the backslash and U+0000 to U+001F, the last as `\b \f \n \r \t` or `\u00xx` in lower case). */
   private val DeleteControl = '\u007f'
   private val LastC1Control = '\u009f'
