@@ -33,8 +33,9 @@ import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestLedger, 
   * of it exists. Made again, it reads what the first left: a manifest of that adoption's id is answered and nothing is
   * written, another one becomes the later adoption. A unit that adopts nothing writes nothing and takes no slot.
   *
-  * '''What the rows hold is checked at every read''', as on PostgreSQL and with the same words. A row is what `adopt`
-  * writes or it is a fault: its body is a valid manifest and, letter for letter, the compact document of that manifest
+  * '''What decides an identity is checked at every read''', as on PostgreSQL and with the same words. A row's body,
+  * id, source and key are what `adopt` writes or the row is a fault; its time is read as stored, because nothing is
+  * decided by it. Its body is a valid manifest and, letter for letter, the compact document of that manifest
   * (a text that a reader of JSON would take for the same manifest is not: a member stated twice, a space, another
   * order or escape); its `s1` is its document's id; its `s2` is a source; its key names a place. The call that reads
   * any other row fails with an `IllegalStateException` ("retrieval invariant"), and the row is neither left out nor

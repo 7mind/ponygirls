@@ -297,7 +297,8 @@ ledger.units(engine): ManifestLedgerStore                     // for code with u
   valid manifest (no JSON, another format, a value outside the manifest's bounds, a text beyond
   `EmbeddingManifest.MaxBytes`), or that is not, letter for letter, the compact document of the manifest it holds (a
   member stated twice, a space, another order or escape: what a reader of JSON takes for the same manifest), an `s1`
-  that is not the document's id, an `s2` that is no source; and here a key under the namespace that names no place. The call that reads the row fails with an `IllegalStateException`
+  that is not the document's id, an `s2` that is no source; and here a key under the namespace that names no place. A
+  row's time is read as stored: nothing is decided by it. The call that reads the row fails with an `IllegalStateException`
   ("retrieval invariant: a row of the manifest ledger ..."), never with a text of the row, and the row is neither
   left out nor rewritten. `current` and `adopt` read the last row, `history` the rows it answers with.
 
