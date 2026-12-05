@@ -668,8 +668,8 @@ function expressionInput(input, list, change, compositionChange) {
     box.hidden = false;
   }
   function clearNotice() { $("list-notice").hidden = true; $("retry-list-button").hidden = true; }
+  // A failure that has no page of its own to show on: it is the list's notice.
   function failVisible(message) {
-    setText("detail-status", message);
     notice("danger", message, $("retry-list-button").hidden === false || listError);
   }
   function relative(time) {
