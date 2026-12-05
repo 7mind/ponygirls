@@ -9,6 +9,9 @@ part); do not push.
 **Amended by the coordinator on 2026-12-05, after two review rounds** (the text below is the contract as amended):
 an index is opened by its directory, and privacy is the directory's; the requirement that no copy of a text can be
 recovered from the index is withdrawn, because no inverted index can meet it; a query and a literal have a bound.
+**And after the final check:** the privacy check is stated as what it is (owner and mode bits; no access-control
+lists); a created directory is set to 0700; a real path that is not valid UTF-8 is refused; versions count from
+landed code.
 
 ## Purpose
 
@@ -118,14 +121,19 @@ that is the text does not find the text.
 **The directory.** An index on disk is a directory that the engine owns: it creates the directory with mode 0700
 if it is absent, takes its real path (`realpath`, so that symbolic links and `..` mean what the operating system
 says), and keeps its database under a name of its own choosing inside. The path that reaches SQLite is therefore
-absolute and never one of SQLite's special names. A directory that is not the user's own, or that its group or
-others can read, write or enter, is refused with a typed error and left unchanged. That one check is the index's
-privacy against other users of the host: the engine checks and changes no mode of a file inside, and it does not
-defend against the user's own processes.
+absolute and never one of SQLite's special names. A directory the engine creates is set to mode 0700 whatever the
+process's umask. A directory that is not the user's own, or whose mode bits let its group or others read, write
+or enter it, is refused with a typed error and left unchanged; so is a directory whose real path is not valid
+UTF-8, since a JavaScript string cannot name it. That check of owner and mode bits is the index's privacy against
+other users of the host, and its whole extent: the engine checks and changes no mode of a file inside; it does not
+examine access-control lists, which only the owner can grant; and it does not defend against the user's own
+processes. The README says so.
 
 Several processes may open one index; every mutating call is one transaction unless it runs inside `transaction`,
 which groups calls into one. The index records the version of its format, of the word rule and of the chunk rule;
 an index of other versions is emptied and starts again (it is derived data: the consumer puts its documents again).
+The versions are those of landed code: a change of what is stored raises one once this unit has landed; the
+candidates of this unit's review rounds were never released and need none.
 Later units add tables for vectors: leave room by versioning, build nothing for them now.
 
 ## What the tests must show
