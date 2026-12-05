@@ -271,6 +271,60 @@ What the order of an item's chunks decides besides: the order in which the worke
 embedding endpoint, and, on ClickHouse only, which of several chunks of one item that match a query equally a hit
 names (the first; PostgreSQL takes the first by chunk id, which no order of the fields changes).
 
+### The Models view
+
+The dashboard's page "Models" (the shared module `shared/models-web`) reads `GET /api/models/v1` and
+`GET /api/models/v1/history/<range>`, which the shared plane answers (`ponygirls.retrieval.ModelsPlane`;
+`shared/model-http/README.md` states the answer member by member). Neither is an operation of the generated
+contract. Haystack gives the plane its own admission, its own refusals and what it measured.
+
+- **Who reads.** Every signed-in user of the dashboard, and nobody else. The route is `authed`, as every handler
+  that waits: the version, the host, no query, one credential and the rate limit first, then the read, then the
+  caller checked again, so one revoked while the readings were read is `unauthorized` whatever was read. Between the
+  two only a browser session passes: a bearer token is refused `unauthorized` (401) before anything of the readings
+  is read, as the live socket serves a session only. Another path or method under `/api/models/` is `not-found`, a
+  query string `bad-envelope`, a store that failed or an answer that failed otherwise `unavailable` (503). The
+  figures are of the whole server: no account, address, credential or text of a request is in a series, a stored
+  value, a line of the loop or of the plane, or an answer. The access log's row of such a request is the row of
+  every request, with its principal.
+- **What is measured.** With the block `retrieval.embedding` a server draws one recorder and one writer id before it
+  binds its embedding service, and the binding's one client, which the worker and every query share, tells the
+  recorder the marks of every call, a call the hold refused among them (`model-identity`). One loop
+  (`ModelReadingsWriter`), beside the reload and the worker, writes each minute what the recorder held and the
+  state of the index, under the adoption the start recorded or kept; it is started when the server is ready and
+  cancelled with the other loops while the store is open, and a server that is told to stop writes what waits and
+  the minute in progress within 5 s. A restart is another writer. `rebuilding` is never said: what is embedded again
+  after a change of manifest is seen in the index's counts. Haystack calls no annotation model.
+- **What "of N records" counts.** The records the index is to hold: every record whose creator and whose last
+  author both allow indexing ("Retrieval policy"), archived ones too, whatever model it was last prepared for
+  (Haystack's records are all eligible and none expires). A record of an account that refuses indexing is in none
+  of the page's four numbers, so N can be below the number of records the server holds. "Embedded" are those of
+  them whose current revision is published under the profile of the bound manifest, as a semantic query's `pending`
+  reads it; "failed" those returned by a failed attempt and waiting for their retry; "waiting" the rest. The loop
+  reads the four numbers each minute by one statement of the shared adapter (`PostgresRetrieval.probe`), on the
+  worker's connections, which PostgreSQL ends after 5 s: a minute in which it failed or was late has no reading of
+  the index, never a zero. After a start under another manifest every such record is waiting, one that the start
+  has not given its new job yet among them, and the page keeps beside the earlier model what the index held under
+  it.
+- **Without the block** a server records nothing and has no loop; the view says that no embedding is configured,
+  and its answer reads nothing. Readings of an earlier time with the block then stay until a server with the block
+  expires them: at most two days of minutes and thirty days of hours of the one namespace.
+- **Where it is kept.** In PostgreSQL, in the shared retrieval adapter's three tables `pony_retrieval_model_*`
+  (its fifth migration, applied where a serving start opens its index), under the namespace `haystack`: minutes for
+  two days, settled hours for thirty, and for each adoption the last reading of the index under it, which is kept.
+  The loop keeps both retentions; nothing is configured. **On ClickHouse a server has no Models view**: the
+  readings' store for that engine is not built, so there is no recorder, no loop and no route (the path is
+  `not-found`, whoever asks), the dashboard offers no entry "Models", and the server says at its start
+  `haystack: models view: not on this store`.
+- **The dashboard** asks `GET /api/models/v1` once for a signed-in identity of the page: only `not-found` means
+  that the server has no view, and then the entry and the outlet are not rendered and a fragment `#models` is read
+  as any unknown one. Any other outcome offers the entry, and the view shows its own state. An open view asks the
+  summary every 30 s and the history every minute (1 h), five minutes (24 h) or hour (7 d, 30 d).
+
+Suites: `PostgresModelsMountTest` (the composition from the client to the answers, under a clock the case moves),
+`EmbeddingMain` (through `Main`: the minute a stopped server leaves on PostgreSQL, no view on ClickHouse), and the
+scenarios at the end of the browser suite's find leg (`web/tests-browser/models-scenarios.mjs`).
+
 ## Storage ports
 
 The application (`haystack.application`), the routes (`haystack.http`), the account service
@@ -293,6 +347,12 @@ give: the embedding manifests the store's index was built with, the shared ledge
 all ("The embedding identity"; `haystack.EmbeddingStart`). Its suites are `EmbeddingStartContract`, the start and the
 server over it against a controlled embedding service on both stores, and `EmbeddingMain`, the same through `Main` in
 a child JVM.
+
+Beside it, for the Models view of a serving process, `haystack.storage.ModelMeasurements`, which the PostgreSQL
+storage gives and the ClickHouse storage does not ("The Models view"): the stored readings of the models for the
+view's answers (`readings`, on the capacity requests share) and for the loop that writes them (`recording`, on the
+worker's), the history of the index's ledger in a unit of work that only reads (`adoptions`), and the state of the
+index (`probe`). `haystack.ServingModels` composes the loop and the plane over it.
 
 Beside it, for a migration, two ports that a storage gives where it can (`haystack.storage.StoreTransfer.scala`):
 
@@ -715,6 +775,9 @@ the contract cases run on such stores, and an import refuses one as a store that
 
 ### Where it differs from PostgreSQL
 
+- **No Models view.** The store for the models' readings is not built on this engine: a server here records
+  nothing of its model calls, the dashboard offers no entry "Models", `/api/models/v1` is `not-found`, and the server
+  says so at its start ("The Models view").
 - **Nothing waits between processes.** A second server process on the database, or `migrate` beside `serve`, is
   safe: where PostgreSQL makes a commit wait for a lock, the commit that comes second fails `conflict-with-writer`
   here, also when the two named different items, and its request is answered `503 unavailable`; sent again it is
