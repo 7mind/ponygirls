@@ -8,6 +8,7 @@ method.
 """
 
 import hashlib
+import json
 import math
 import random
 import re
@@ -164,6 +165,30 @@ RELEVANT_GRADE = 2
 MAX_UNGRADED_SHARE = 0.005
 
 
+def pair_counts(slots):
+    """(pairs, ungraded pairs) of the places of all top lists: `slots` yields (pair, grade) once for each place a
+    pair holds in a ranking; a pair is counted once however many rankings hold it. grade None: ungraded."""
+    grades = {}
+    for pair, grade in slots:
+        grades[pair] = grade
+    return len(grades), sum(1 for grade in grades.values() if grade is None)
+
+
+def too_many_ungraded(pairs, ungraded):
+    """The gate of the method: more than MAX_UNGRADED_SHARE of the pairs (not of the places they hold) have no
+    grade, and nothing is reported."""
+    return ungraded > MAX_UNGRADED_SHARE * pairs
+
+
+def exports_identity(chronicle_sessions, haystack_records):
+    """The identity of the exports a store of grades was made on. A grade is found again by the key of its piece,
+    and a Haystack chunk's key holds nothing of its content, so grades are valid for one export only.
+    `chronicle_sessions`: [session id, revision and generation of the published view, number of pieces] of every
+    sampled session, in the sample's order; `haystack_records`: [key, revision] of every listed record, by key."""
+    return {"chronicle": hashlib.sha256(json.dumps(chronicle_sessions).encode("ascii")).hexdigest(),
+            "haystack": hashlib.sha256(json.dumps(haystack_records).encode("ascii")).hexdigest()}
+
+
 def prompt_id(prompt):
     """The identity of a prompt in the records of grades and written queries."""
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
@@ -182,14 +207,26 @@ def parse_grade(answer):
 
 # --- measures ---------------------------------------------------------------------------------------------------
 
+def pool_grades(graded):
+    """The grades of a query's pool, one per unit: the highest grade any of the unit's graded pieces got, whichever
+    ranking retrieved it, the control's included. `graded`: {ranking: [(unit, grade), ...]} over every ranking whose
+    top list is in the pool. One ideal ranking for every arm: no arm can then score above 1, and a unit that only
+    the control found counts in the ideal as it counts in the control's score."""
+    best = {}
+    for units in graded.values():
+        for unit, grade in units:
+            best[unit] = max(best.get(unit, 0), grade)
+    return list(best.values())
+
+
 def dcg(grades):
     return sum(GAINS[grade] / math.log2(rank + 2) for rank, grade in enumerate(grades[:TOP]))
 
 
 def ndcg(arm_grades, pool_grades):
     """nDCG@10 of one query under one arm. `arm_grades`: the grades of the arm's top sessions in rank order (a
-    session's grade under an arm is the grade of the arm's best piece of it). `pool_grades`: one grade per session
-    of the query's pool, the highest any of its graded pieces got; the ideal ranking is the pool sorted by it.
+    session's grade under an arm is the grade of the arm's best piece of it). `pool_grades`: the result of
+    pool_grades() for the query; the ideal ranking is the pool sorted by it.
     None when nothing in the pool has a grade above 0 (the measure is then undefined for the query)."""
     ideal = dcg(sorted(pool_grades, reverse=True))
     if ideal == 0:
@@ -229,10 +266,14 @@ def _squeezed(text):
     return " ".join(text.casefold().split())
 
 
-def holds_literally(passage, query):
-    """Whether the passage holds the query's text literally, without regard to case and to the amount of white
-    space."""
+def holds_folded(passage, query):
+    """Whether the passage holds the query's text once case is folded and every run of white space is one space."""
     return _squeezed(query) in _squeezed(passage)
+
+
+def holds_exactly(passage, query):
+    """Whether the passage holds the query's text character for character."""
+    return query in passage
 
 
 BOOTSTRAP_RESAMPLES = 10000
