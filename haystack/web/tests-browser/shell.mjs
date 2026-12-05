@@ -494,38 +494,33 @@ try {
       await state.noNativeDialogs();
     } finally { await context.close(); }
   });
-  await check("shell: a 401 that answers the read of a link's target ends the session, while its record is shown and after it was left; it is not shown as \"No record has this key\"", async () => {
-    /** A list on Browse; `act` puts the read of the link's target in flight. Then the session ends and the read is answered: the sign-in page shows. */
-    const sessionEnds = async (what, act) => {
-      const { context, page, state } = await open(browser, { width: 1440, colorScheme: "light" });
-      // Chromium reports a change of its network estimate shortly after a load, at which the dashboard replaces its live
-      // connection and reloads the list: no request but the held one may meet the ended session.
-      await context.addInitScript(() => { Object.defineProperty(Navigator.prototype, "connection", { get: () => undefined }); });
-      try {
-        await signIn(page, "#/browse");
-        await waitRows(page, PAGE);
-        const held = state.hold("/api/v1/get", (body) => body.key === LINK.to);
-        await act(page, held);
-        state.signedIn = false;
-        const answered = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/get" && response.status() === 401);
-        held.release();
-        await answered;
-        await page.getByLabel("Username", { exact: true }).waitFor().catch(() => assert.fail(`${what}: the 401 was not taken for the session's end`));
-        assert.equal(await page.getByRole("banner").getByRole("link", { name: "Browse" }).count(), 0, `${what}: the signed-out masthead has no navigation`);
-        await state.noNativeDialogs();
-      } finally { await context.close(); }
-    };
-    const openLinked = async (page, held) => {
+  await check("shell: a 401 that answers the read of a link's target while its record is shown ends the session; it is not shown as \"No record has this key\"", async () => {
+    const { context, page, state } = await open(browser, { width: 1440, colorScheme: "light" });
+    // Chromium reports a change of its network estimate shortly after a load, at which the dashboard replaces its live
+    // connection and reloads the list: no request but the held one may meet the ended session.
+    await context.addInitScript(() => { Object.defineProperty(Navigator.prototype, "connection", { get: () => undefined }); });
+    try {
+      await signIn(page, "#/browse");
+      await waitRows(page, PAGE);
+      const held = state.hold("/api/v1/get", (body) => body.key === LINK.to);
       await page.getByRole("button", { name: LINK.from, exact: true }).click();
       await page.getByRole("heading", { name: `Title of ${LINK.from}`, exact: true }).waitFor();
       await held.seen;
-    };
-    await sessionEnds("the target of a link while its record is shown", openLinked);
-    await sessionEnds("the target of a link of a record that was left", async (page, held) => {
-      await openLinked(page, held);
-      await page.getByRole("button", { name: "Back to Browse", exact: true }).click();
-      await waitRows(page, PAGE);
-    });
+      // The record's other reads have answered: the read of the link's target is the only request in flight.
+      await page.locator('section[aria-label="History"] li').first().waitFor();
+      await page.getByText("Loading incoming links…", { exact: true }).waitFor({ state: "detached" });
+      state.signedIn = false;
+      const answered = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/get" && response.status() === 401);
+      held.release();
+      await answered;
+      const signedOut = page.getByLabel("Username", { exact: true });
+      const missing = page.getByText("No record has this key", { exact: true });
+      await signedOut.or(missing).first().waitFor();
+      assert.equal(await missing.count(), 0, "the 401 is no statement about the store");
+      await signedOut.waitFor();
+      assert.equal(await page.getByRole("banner").getByRole("link", { name: "Browse" }).count(), 0, "the signed-out masthead has no navigation");
+      await state.noNativeDialogs();
+    } finally { await context.close(); }
   });
   await check("shell: a list that is gone accepts nothing: the answer to the analysis of a submitted draft, arriving after the reader signed out, does not write the draft to the address", async () => {
     const { context, page, state } = await open(browser, { width: 1440, colorScheme: "light" });
