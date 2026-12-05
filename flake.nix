@@ -89,6 +89,7 @@
           };
           ponygirls-pi-ui = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-ui/package.nix { inherit (self.packages.${system}) pi-coding-agent ponygirls-pi-settings; };
           ponygirls-pi-settings = pkgs.callPackage ./nix/pkg/pi-extensions/ponygirls-pi-settings/package.nix { pi-coding-agent = self.packages.${system}.pi-coding-agent; };
+          usearch-node = pkgs.callPackage ./nix/pkg/usearch-node/package.nix { };
           ponygirls-pi-extensions = pkgs.callPackage ./nix/pkg/pi-extensions/package.nix {
             inherit (self.packages.${system}) ponygirls-pi-ui ponygirls-pi-settings;
           };
