@@ -31,27 +31,28 @@ function withoutOuterSpace(query: string): string {
 
 function completeBody(query: string): boolean {
   let quoted = false, escaped = false, depth = 0, brackets = 0;
+  // The expression outside its strings, each separator as one space: the patterns below know no other white space.
   let structure = "";
   for (const char of query) {
     if (escaped) { escaped = false; structure += "x"; continue; }
     if (quoted && char === "\\") { escaped = true; structure += "x"; continue; }
     if (char === '"') { quoted = !quoted; structure += "x"; continue; }
     if (quoted) { structure += "x"; continue; }
-    structure += char;
+    structure += lexerSpace(char) ? " " : char;
     if (char === "(") depth++;
     if (char === ")" && --depth < 0) return false;
     if (char === "[") brackets++;
     if (char === "]" && --brackets < 0) return false;
   }
-  if (quoted || escaped || depth !== 0 || brackets !== 0 || /\(\s*\)|\[\s*\]|(?:[:<>=!,])\s*\]|(?:[:<>=!,]|\b(?:AND|OR|NOT)|(?:^|[\s(])-)\s*\)|\(\s*(?:AND|OR)\b/i.test(structure)) return false;
-  for (const link of structure.matchAll(/\blink:\s*\[([^\]]*)\]/gi)) {
-    if (!/^\s*[^,\s][^,]*,\s*[^,\s][^,]*$/.test(link[1]!)) return false;
+  if (quoted || escaped || depth !== 0 || brackets !== 0 || /\( *\)|\[ *\]|(?:[:<>=!,]) *\]|(?:[:<>=!,]|\b(?:AND|OR|NOT)|(?:^|[ (])-) *\)|\( *(?:AND|OR)\b/i.test(structure)) return false;
+  for (const link of structure.matchAll(/\blink: *\[([^\]]*)\]/gi)) {
+    if (!/^ *[^, ][^,]*, *[^, ][^,]*$/.test(link[1]!)) return false;
   }
-  for (const field of structure.matchAll(/\bfield\s*\[[^\]]*\]/gi)) {
-    if (!/^\s*(?:!=|<=|>=|=|<|>)/.test(structure.slice(field.index + field[0].length))) return false;
+  for (const field of structure.matchAll(/\bfield *\[[^\]]*\]/gi)) {
+    if (!/^ *(?:!=|<=|>=|=|<|>)/.test(structure.slice(field.index + field[0].length))) return false;
   }
-  const tail = query.trimEnd();
-  return tail === "" || !/(?:\b(?:AND|OR|NOT)\b|[-:(<>=!,])\s*$/i.test(tail);
+  const tail = withoutTrailingSpace(query);
+  return tail === "" || !/(?:\b(?:AND|OR|NOT)\b|[-:(<>=!,])$/i.test(tail);
 }
 
 export function appendFilter(query: string, field: string, value: string): string | null {

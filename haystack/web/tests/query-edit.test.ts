@@ -273,6 +273,33 @@ test("a no-break space stays inside its term through every conjoining edit", () 
   }
 });
 
+test("the structural gate judges white space as the server's lexer does: a no-break space belongs to a term and leaves nothing unfinished", () => {
+  // `tag:` followed by a no-break space is a tag with that value to the server (one word token), not a term without its value.
+  assert.equal(toggleConjunct(`tag:${NBSP}`, "archived:true"), `tag:${NBSP} archived:true`);
+  assert.equal(appendFilter(`tag:${NBSP}`, "project", "p"), `(tag:${NBSP}) project:"p"`);
+  assert.equal(conjoinTerms(`tag:${NBSP}`, ["archived:all"]), `(tag:${NBSP}) archived:all`);
+  assert.equal(hasConjunct(`archived:true tag:${NBSP}`, "archived:true"), true);
+  assert.equal(toggleConjunct(`deploy OR${NBSP}`, "archived:true"), `deploy OR${NBSP} archived:true`, "a word that only begins like an operator");
+  // Inside parentheses and brackets too: what the lexer does not separate at is part of a word.
+  assert.equal(appendFilter(`(a OR${NBSP})`, "project", "p"), `((a OR${NBSP})) project:"p"`);
+  assert.equal(appendFilter(`(${NBSP}AND a)`, "project", "p"), `((${NBSP}AND a)) project:"p"`);
+  assert.equal(appendFilter(`(a${NBSP}-)`, "project", "p"), `((a${NBSP}-)) project:"p"`);
+  assert.equal(appendFilter(`(tag:${NBSP})`, "project", "p"), `((tag:${NBSP})) project:"p"`);
+  // The lexer's four separators leave such a draft unfinished, as before.
+  for (const space of [" ", "\t", "\n", "\r"]) {
+    assert.equal(toggleConjunct(`tag:${space}`, "archived:true"), null, JSON.stringify(space));
+    assert.equal(toggleConjunct(`deploy OR${space}`, "archived:true"), null, JSON.stringify(space));
+    assert.equal(appendFilter(`(a OR${space})`, "project", "p"), null, JSON.stringify(space));
+    assert.equal(appendFilter(`(${space}AND a)`, "project", "p"), null, JSON.stringify(space));
+    assert.equal(appendFilter(`(a${space}-)`, "project", "p"), null, JSON.stringify(space));
+    assert.equal(appendFilter(`(${space})`, "project", "p"), null, JSON.stringify(space));
+    assert.equal(appendFilter(`link:${space}["depends-on",${space}"p:i"]`, "project", "p"), `(link:${space}["depends-on",${space}"p:i"]) project:"p"`, JSON.stringify(space));
+    assert.equal(appendFilter(`link:${space}["depends-on"${space}]`, "project", "p"), null, JSON.stringify(space));
+    assert.equal(appendFilter(`field${space}["/n"]${space}>= 3`, "project", "p"), `(field${space}["/n"]${space}>= 3) project:"p"`, JSON.stringify(space));
+    assert.equal(appendFilter(`field${space}["/n"]${space}3`, "project", "p"), null, JSON.stringify(space));
+  }
+});
+
 test("a query the server reads as blank is no query for the edits: they give what they give for the empty query", () => {
   for (const blank of [NBSP, ` ${NBSP} `, "\ufeff"]) {
     assert.equal(toggleConjunct(blank, "archived:true"), "archived:true");
