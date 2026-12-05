@@ -66,7 +66,9 @@ object ProviderStub {
   }
   def resource: Resource[IO,ProviderStub] = Resource.suspend(IO {
     val holder=new java.util.concurrent.atomic.AtomicReference[ProviderStub]()
-    val app: HttpApp[IO]=cats.data.Kleisli { request => request.as[String].map { body =>
+    // A hook may block (a case holds a call until its server has done something): the handler is blocking work, so
+    // that it holds no thread of the runtime, on which the server under test runs its timers and its sockets.
+    val app: HttpApp[IO]=cats.data.Kleisli { request => request.as[String].flatMap { body => IO.blocking {
       val stub=holder.get
       val path=request.uri.path.renderString
       val (call,status,answer)=path match {
@@ -79,7 +81,7 @@ object ProviderStub {
       val stamped=if(path=="/embedding") stub.stamp else None
       if(path=="/embedding") stub.beforeEmbedding(call)
       (path,call,status,answer,stamped)
-    }.flatMap { (path,call,status,answer,stamped) =>
+    } }.flatMap { (path,call,status,answer,stamped) =>
       val stub=holder.get
       val chunk=fs2.Chunk.array(("{\"choices\":[" + " "*8180).getBytes(java.nio.charset.StandardCharsets.UTF_8).take(8192))
       val response=
