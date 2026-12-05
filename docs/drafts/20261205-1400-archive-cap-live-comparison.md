@@ -1,0 +1,195 @@
+# Context archive: at most 64 targets per batch. What is compared on live sessions, and the figures before
+
+**State on 5 December 2026, 14:00 UTC.** The bound is 64 in `main` (merge `977007474`) and in use on this host
+for every Pi process started since 13:40:56 UTC that day. No session had run under it when the figures below
+were taken. The comparison the owner asked for (Q429: "afterwards compare batches and re-read per batch on live
+sessions with the same tools") needs several days of use; this document fixes beforehand what will be compared,
+how it will be read, and what the sessions looked like before.
+
+- **One command makes the comparison**:
+  `scripts/experiments/archive-candidates/live-comparison.sh WORK_DIR 2026-12-05T13:40:56Z`.
+- **What the replay expects of 64**: 14% fewer batches, 45% less re-read per batch on average, 53% less re-read
+  after batches per request, the same compactions.
+- **When to read it**: with at least 500 batches from that instant on, most of those that tell the two bounds
+  apart made under 64. The last two weeks made about 400 batches a day, but twelve of the thirteen Pi processes
+  now running were started before the change and keep the old bound until they are restarted.
+
+## What changed
+
+`DEFAULT_POLICY.maxTargets` in `nix/pkg/pi-extensions/ponygirls-context-archive/src/archive.ts` is 64 instead
+of 16 (commit `1ab711e8c`). Nothing else of the policy changed: the 70% trigger, the 50% release level, the
+minimum of 4,096 characters per entry and of 4,096 estimated tokens per batch. Two tests hold the value: the
+planner under the default policy takes the 64 oldest of 70 eligible results, and 65 when allowed 65; a real Pi
+session with 160 old results writes one batch of 64 at a turn's end and sends their stubs with the next request.
+Both failed before the change (batches of 16) and fail with 63, 65 and 256. The extension's check
+(`nix build .#checks.x86_64-linux.ponygirls-context-archive`) passes with 152 tests.
+
+Where it runs, as observed on the host (the dates of the home-manager generations and what each links):
+
+| Generation, activated (UTC) | Pi | Stale thinking left out | Bound |
+|---|---|---|---:|
+| 168, 4 December 22:14:24 | 1.7.0 | no | 16 |
+| 169, 5 December 12:20:31 | 1.8.0 | yes | 16 |
+| 170, 5 December 13:40:56 | 1.8.0 | yes | 64 |
+
+A running Pi keeps the extension it loaded. At 14:01 UTC thirteen Pi processes were running: twelve started
+before generation 170, which go on with 16 until they are restarted or reloaded, and one started ten seconds
+after it. A session file does not record which bound its batches were made under.
+
+## What is compared
+
+Over the stretches in which the archive can fire (a context window whose 70% trigger lies below Pi's compaction
+level; with the 272,000 window it never does):
+
+1. **Batches per 1,000 requests.**
+2. **Re-read per batch**, mean and median: the context from the first entry a batch changed to its end, in Pi's
+   estimate (characters / 4). This is what a provider's prefix cache cannot serve after the batch. And the same
+   summed per 1,000 requests.
+3. Beside them: entries per batch; the share of batches with exactly 16, with more than 16 and with exactly 64
+   entries; released per batch; requests per compaction; requests the provider counted above 95% of the window.
+
+Two comparisons, the first of which carries the conclusion:
+
+- **The sessions against their own replay under 16.** For the period from the instant on, the batches the
+  sessions made are set beside what the same turns give when the planner is allowed 16 targets. Requests, content
+  and models are the same on both sides; the bound is what differs. On sessions that ran under 16 this replay is
+  the session: see the control column below.
+- **Before against after.** The period before the instant beside the period from it on. The work, the models
+  and Pi itself differ between the two, so this one is context, not evidence.
+
+A third table says, for every batch, which bound explains it: the planner is run on the session's own state at
+that turn with 16 and with 64 targets. A batch that only 64 explains was made under the new bound; one that only
+16 explains under the old one; most batches are explained by either, because fewer than 16 entries were waiting.
+A session still on the old bound adds equal figures to both sides of the first comparison: it thins the
+difference and cannot produce one.
+
+## The figures before
+
+75 session files that hold an archive manifest, copied on 5 December 2026 at 12:37:55 UTC, an hour before the
+new bound went into use: 7,230,474,769 bytes, responses dated 25 October to 5 December, 9,207 batches on 32
+days. One session holds 35% of the batches and three hold 56%.
+
+| | The sessions | Their replay under 16 | Their replay under 64 |
+|---|---:|---:|---:|
+| Sessions with a batch | 75 | 75 | 75 |
+| Requests with a usage figure | 249,593 | 249,593 | 249,593 |
+| Batches | 9,207 | 9,189 | 7,870 |
+| Batches per 1,000 requests | 36.9 | 36.8 | 31.5 |
+| Entries per batch | 6.8 | 6.8 | 8.1 |
+| Batches of exactly 16 entries | 26.4% | 26.5% | 0.4% |
+| Batches of more than 16 entries | 0.0% | 0.0% | 12.8% |
+| Batches of exactly 64 entries | 0.0% | 0.0% | 1.6% |
+| Largest batch, entries | 16 | 16 | 64 |
+| Released per batch, mean | 15,204 | 15,233 | 18,122 |
+| Released per batch, median | 7,056 | 7,085 | 6,281 |
+| Released in all | 139,984,781 | 139,975,153 | 142,623,913 |
+| Re-read per batch, mean | 71,622 | 71,797 | 39,254 |
+| Re-read per batch, median | 25,719 | 25,708 | 23,585 |
+| Re-read after batches per 1,000 requests | 2,641,997 | 2,643,264 | 1,237,721 |
+| Compactions | 451 | 451 | 448 |
+| Requests per compaction | 553 | 553 | 557 |
+| Requests counted above 95% of the window | 23 | 23 | 35 |
+
+- **The control holds.** The replay under 16 makes 9,189 batches where the sessions made 9,207, and agrees in
+  every other row to within half a percent. In 74 of the 75 sessions it is the session batch for batch: turn,
+  entries, release and re-read. In the one known exception it plans a batch of two entries at a turn where the
+  session made none and goes its own way from there (741 batches where the session has 759).
+- **The forecast for 64** is the last column: 7,870 batches (-14.4% against the replay under 16), 8.1 entries
+  per batch, one batch in eight with more than 16 entries, re-read per batch 39,254 on average (-45%) with the
+  median nearly unchanged (23,585, -8%), re-read after batches per 1,000 requests 1.24 million (-53%), 448
+  compactions against 451. It is the forecast of the earlier replay
+  ([results](20261205-0110-archive-replay-results.md)), made again on today's sessions.
+- **Requests above 95% of the window**: 23 in the sessions, all in one session's stretch in which Pi was not
+  compacting; the replay under 64 has 35 there. Outside that stretch there is none on either side.
+- **Which bound explains the batches**: either 6,810; only 16: 2,397 (26.0% of the batches were held to 16 with
+  more waiting); only 64: 0; neither: 0.
+
+The sessions by model (stretches in which the archive can fire):
+
+| Model | Requests | Batches | per 1,000 requests | Entries per batch | Released per batch | Re-read per batch |
+|---|---:|---:|---:|---:|---:|---:|
+| ai-gateway-anthropic/claude-fable-5-2 | 120,772 | 4,285 | 35.5 | 7.2 | 14,826 | 86,524 |
+| openai-codex/gpt-6.2-sol | 47,852 | 2,907 | 60.7 | 5.2 | 13,190 | 45,466 |
+| openai-codex/gpt-6.1-sol | 45,248 | 1,145 | 25.3 | 8.5 | 20,096 | 75,302 |
+| openai-codex/gpt-6-astra | 22,040 | 647 | 29.4 | 7.8 | 17,688 | 74,665 |
+| anthropic/claude-opus-5-5 | 7,788 | 54 | 6.9 | 7.0 | 15,568 | 101,289 |
+| anthropic/claude-fable-5-2 | 4,201 | 133 | 31.7 | 6.3 | 13,829 | 77,007 |
+| anthropic/claude-fable-5-1 | 1,265 | 25 | 19.8 | 9.2 | 23,130 | 125,557 |
+| openai-codex/gpt-6.2-astra | 425 | 11 | 25.9 | 15.3 | 36,525 | 283,836 |
+
+## How it will be read
+
+The thresholds are the assistant's, set before any session ran under the new bound; the owner can replace them.
+
+1. **Enough to read.** At least 500 batches from the instant on, in at least 8 sessions. With fewer the report
+   is given as preliminary and none of the rules below is applied.
+2. **The new bound is in use.** Of the batches from the instant on that only one bound explains, at least half
+   are explained by 64 alone. If not, most of the period still ran under 16: the report says so and the
+   comparison waits for the old processes to end.
+3. **Batches.** As forecast: the sessions make at least 7% fewer batches than their replay under 16 (half of
+   the forecast). No effect: within 3% of it. In between: reported without a verdict.
+4. **Re-read.** As forecast: at least 25% less re-read after batches per 1,000 requests than the replay under 16.
+5. **Harm.** Either of these is reported to the owner with the sessions it lies in, and the fallback named in
+   the replay results is a bound of 32: more than 10% fewer requests per compaction than the replay under 16;
+   or requests above 95% of the window, outside stretches in which Pi was not compacting, where the replay
+   under 16 has none.
+6. Sizes need no replay and are reported as they are: with 64 in use, batches of more than 16 entries exist
+   (forecast: one in eight), and batches of exactly 16 are no longer a quarter of all (forecast: 0.4%).
+
+## What can mislead
+
+- **A replay is a model on one side.** The planner in it is the extension's own; what the provider would have
+  counted under 16 is carried forward from the session's real figures. For a change of the bound alone the count
+  does not depend on the growth density (scripted check below), but it does depend on the share of reasoning
+  that leaves at a batch: in the earlier sensitivity runs that moved the batches of a cell by up to five points.
+- **Pi 1.8.0 and the handling of stale thinking** came into use 80 minutes before the new bound, with
+  generation 169. Both change what a provider counts and so how often the archive fires. They affect "before
+  against after" and not the first comparison, whose two sides hold the same requests.
+- **Old processes.** A session begun under 16 and restarted under 64 holds both kinds of batches; its first
+  batches under 64 can be large, because they take the entries that batches of 16 left waiting.
+- **Few sessions carry most batches.** One long session can decide a total; the report lists the sessions.
+- The figures are Pi's estimate (characters / 4), not provider tokens. Whether the provider's cache behaved as
+  the re-read figure assumes is not measured.
+
+## Checks on the tools
+
+- **Scripted sessions.** A session emulated under 64, and one whose bound changes from 16 to 64 at a turn, are
+  replayed under 16: usage at every request, every batch and every compaction equal an emulation under 16. For
+  each batch the check names the bound that explains it: under 64 never the old one alone, and in the session
+  that changes never the new one alone before the change or the old one alone after it.
+- **Planted defects.** 40 single defects in the code added for this comparison; each fails a case.
+- **The instrument as it was.** With the calibration of the earlier grid, the instrument of today under Pi
+  1.8.0 gives every figure of that grid (Pi 1.7.0) for 45 of 45 unchanged sessions under both bounds.
+- **The real stream, teacher-forced**, on the 75 sessions: 9,207 of 9,207 batches entry for entry; Pi's estimate
+  and the cut of the compaction at 664 of 664 compactions; one planned batch the session did not make.
+- **The command itself** was run on 20 sessions under the old bound (9,584 requests, 113 batches): its report
+  shows the replay under 16 equal to the sessions in every row. A session file that ends inside a line is cut at
+  its last line feed; a session without an archive is left out.
+- **A defect found on the way.** One session of 4 December could not be read: `node:readline` ends a line at
+  U+2028 and U+2029 as well, which JSON leaves unescaped inside a string. Both tools now split at line feeds
+  only, as Pi does; the 74 other traces are byte for byte what they were.
+- **A limit found on the way**, on a claim of the earlier results: with the growth density a quarter off, the
+  replay's counts stayed within 0.5% of the window of an emulation's in nine runs. On the scripted session whose
+  bound changes, the cell 1,024 / 256 is 2.5% of the window off at the typical request (batches and compactions
+  still equal). The cell this comparison uses, the shipped minimum under 16, is exact there, and the one under
+  64 within 0.1% of the window.
+
+## Make the comparison
+
+```
+cd <main checkout of ponygirls>
+scripts/experiments/archive-candidates/live-comparison.sh /tmp/archive-live 2026-12-05T13:40:56Z
+```
+
+It copies every session file with an archive manifest from `~/.pi/agent/sessions` (about 7 GB today; private
+conversations: delete `/tmp/archive-live/snapshot` afterwards), traces them, runs the teacher-forced check and
+the replay under 16 with the Pi SDK the flake builds, and prints the report (`/tmp/archive-live/report.md`). It
+stops with the sessions named if any step fails for any of them. The longest session takes about 3 GB of
+memory; the whole run about 45 minutes on this host. The outputs hold numbers, entry ids and model names, no
+message text.
+
+The same report without an instant, beside a replay under another cell (how the tables above were made):
+
+```
+node scripts/experiments/archive-candidates/replay.mjs batches TRACE_DIR CALIBRATION.json - SIM_DIR VERIFY_DIR 4096/64
+```
