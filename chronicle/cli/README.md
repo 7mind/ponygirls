@@ -191,9 +191,28 @@ once with `--mode lexical` (a fresh `--timeout-ms` budget), writes one line to
 stderr, `chronicle: hybrid search unavailable (REASON); showing lexical
 results`, in human and `--json` modes (also when the lexical retry itself then
 fails; the notice precedes that error), and prints the lexical result on stdout
-with its exit status. Any other failure is reported unchanged. Human output of a
-search starts with `mode: EFFECTIVE_MODE`; `--json` stdout is exactly the server
-result, with stderr silent unless a fallback happened.
+with its exit status. Any other failure, but for the one of the next paragraph,
+is reported unchanged. Human output of a search starts with `mode:
+EFFECTIVE_MODE`; `--json` stdout is exactly the server result, with stderr
+silent unless a fallback happened.
+
+The same fallback, under the same conditions, follows the error code
+`embedding-held`: the server refuses semantic and hybrid search while its
+embedding service reports another model than the index was built with (a hold,
+which lasts until the server is restarted or the service serves the earlier
+model again). The CLI decides by the code alone and reads nothing out of the
+server's text. `REASON` is then the server's own message and the code,
+`MESSAGE [embedding-held]`: the message as the CLI shows every server text,
+with the request's credential masked, as one terminal-safe line of at most 512
+characters; where the server sent no message the CLI's own words stand in its
+place. A search with `--mode semantic` or `--mode hybrid` is not asked again: it
+ends with status 6 and `chronicle: unavailable: Service temporarily unavailable;
+no automatic mutation retry was attempted. Server embedding-held: MESSAGE`.
+
+A fallback costs two search operations in the place of one, each with what the
+CLI sends before a search (with a bearer token `GET /api/versions`; with a
+session a WebSocket and its `Hello`). During a hold the first is refused before
+the server sends any embedding request. `--mode lexical` is one operation.
 
 ### Raw downloads
 

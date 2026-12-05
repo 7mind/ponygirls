@@ -12,7 +12,7 @@ import { decodeWire, encodeWire, operationPolicy } from '../src/wire.js';
 import { download, RAW_RANGE_ATTEMPTS } from '../src/raw.js';
 import { Deadline, Http, type HttpReply } from '../src/transport.js';
 import { login } from '../src/account.js';
-import { CliError } from '../src/errors.js';
+import { CliError, definiteFailure, SERVER_TEXT_CHARACTERS } from '../src/errors.js';
 import { SessionStore, type Session } from '../src/files.js';
 import { parseJson, isObject } from '../src/json.js';
 const CASE_CONCURRENCY = 16;
@@ -64,11 +64,15 @@ function state(f: Fixture): void {
   const directory = join(f.root, 'state'); mkdirSync(directory, { mode: 0o700 }); const name = createHash('sha256').update(f.origin).digest('hex');
   writeFileSync(join(directory, `${name}.json`), JSON.stringify({ origin: f.origin, cookie: COOKIE, actor: USER.actor, user: USER }), { mode: 0o600 });
 }
-async function cli(args: string[], f: Fixture | null, environment: Record<string, string>, stdin: string | null): Promise<{ code: number; stdout: string; stderr: string }> {
+function cli(args: string[], f: Fixture | null, environment: Record<string, string>, stdin: string | null): Promise<{ code: number; stdout: string; stderr: string }> {
+  return observedCli(args, f, environment, stdin, { stderr: '' });
+}
+/** `cli`, with what the process has written to standard error so far in `progress.stderr` while it runs. */
+async function observedCli(args: string[], f: Fixture | null, environment: Record<string, string>, stdin: string | null, progress: { stderr: string }): Promise<{ code: number; stdout: string; stderr: string }> {
   const env: NodeJS.ProcessEnv = { PATH: process.env['PATH'], HOME: f === null ? '/nonexistent' : f.root, ...(f === null ? {} : { CHRONICLE_STATE_DIR: join(f.root, 'state') }), ...environment };
   const installed = process.env['CHRONICLE_CLI_EXECUTABLE'];
   const child = spawn(installed === undefined ? process.execPath : installed, [...(installed === undefined ? [CLI] : []), ...(f === null ? [] : ['--url', f.origin, '--allow-insecure-http']), ...args], { env, stdio: ['pipe', 'pipe', 'pipe'] });
-  let stdout = ''; let stderr = ''; child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8'); child.stdout.on('data', data => { stdout += String(data); }); child.stderr.on('data', data => { stderr += String(data); }); child.stdin.on('error', () => {}); child.stdin.end(stdin === null ? undefined : stdin);
+  let stdout = ''; let stderr = ''; child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8'); child.stdout.on('data', data => { stdout += String(data); }); child.stderr.on('data', data => { stderr += String(data); progress.stderr = stderr; }); child.stdin.on('error', () => {}); child.stdin.end(stdin === null ? undefined : stdin);
   const timer = setTimeout(() => child.kill('SIGKILL'), 10000);
   try { const code = await new Promise<number>((resolve, reject) => { child.on('error', reject); child.on('close', (code, signal) => signal === null ? resolve(code!) : reject(new Error(`CLI terminated ${signal}`))); }); return { code, stdout, stderr }; } finally { clearTimeout(timer); }
 }
@@ -136,6 +140,103 @@ test('defaulted hybrid search retries lexically with one stderr notice; explicit
     seen.length = 0; hybridFailure = 'unavailable'; const other = await cli(['search', 'x'], f, {}, null);
     assert.equal(other.code, 6); assert.deepEqual(seen, ['Hybrid']); assert.equal(other.stdout, ''); assert.ok(!other.stderr.includes('lexical results'));
   } finally { await f.close(); }
+});
+// Specified (U7b, the hold): the server refuses a semantic or hybrid search with the code `embedding-held` while its embedding service reports another
+// model than the index was built with. A defaulted hybrid search falls back on that code alone and shows the server's own sentence.
+const HELD = 'semantic and hybrid search are held: the embedding service reports another model than the index was built with; word search is not affected';
+const HELD_WORDS = 'the embedding service reports another model than the index was built with';
+const SEARCH_PAGE = { Search: { result: { hits: [], total: 0, countScope: 'ExactMatches', rankingLimit: null } } };
+const TOKEN = 'synthetic-token-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEF';
+const notice = (reason: string): string => `chronicle: hybrid search unavailable (${reason}); showing lexical results\n`;
+/** A server of searches, through the socket with a session or (`bearer`) through the MCP tool with a token. `answer(mode)` is the failure a search of
+  * that mode is answered (null: the empty page), after `delayMs`. `seen`: the modes asked, in lower case; `atLexical`: what the client had written
+  * to standard error when each lexical search arrived. `run` is one client process against it. */
+interface SearchServer { seen: string[]; atLexical: string[]; secret: string; run(args: string[]): Promise<{ code: number; stdout: string; stderr: string }>; close(): Promise<void> }
+async function searchServer(bearer: boolean, answer: (mode: string) => Record<string, unknown> | null, delayMs: number): Promise<SearchServer> {
+  const seen: string[] = []; const atLexical: string[] = []; let progress = { stderr: '' };
+  const asked = (mode: string): Record<string, unknown> | null => { seen.push(mode); if (mode === 'lexical') atLexical.push(progress.stderr); return answer(mode); };
+  const f = await fixture((q, r, body) => {
+    if (q.url === '/api/versions') { reply(r, 200, VERSION, {}); return; }
+    assert.ok(bearer); assert.equal(q.url, '/mcp'); assert.equal(q.headers.authorization, `Bearer ${TOKEN}`);
+    const rpc = JSON.parse(body) as { id: string; params: { name: string; arguments: { mode: string } } }; assert.equal(rpc.params.name, 'search_sessions');
+    const failure = asked(rpc.params.arguments.mode);
+    setTimeout(() => reply(r, 200, { jsonrpc: '2.0', id: rpc.id, result: { isError: failure !== null, content: [{ type: 'text', text: JSON.stringify(failure === null ? SEARCH_PAGE : failure) }] } }, {}), delayMs);
+  }, bearer ? null : ws((socket, id, op) => {
+    const failure = asked((op['Search'] as { query: { mode: string } }).query.mode.toLowerCase());
+    setTimeout(() => send(socket, id, failure === null ? SEARCH_PAGE : { Error: { failure } }), delayMs);
+  }));
+  const environment: Record<string, string> = {};
+  if (bearer) { const file = join(f.root, 'token'); writeFileSync(file, TOKEN + '\n', { mode: 0o600 }); environment['CHRONICLE_TOKEN_FILE'] = file; } else state(f);
+  return { seen, atLexical, secret: bearer ? TOKEN : COOKIE, close: () => f.close(), run: args => { seen.length = 0; atLexical.length = 0; progress = { stderr: '' }; return observedCli(args, f, environment, null, progress); } };
+}
+test('a defaulted hybrid search refused embedding-held falls back to lexical with the server\'s sentence in its notice, through the socket and through the MCP tool', async () => {
+  for (const bearer of [false, true]) {
+    let failure: Record<string, unknown> | null = null; let lexical: Record<string, unknown> | null = null;
+    const server = await searchServer(bearer, mode => mode === 'lexical' ? lexical : failure, 0);
+    try {
+      // The server's message as the client shows every server text: the request's secret masked, one terminal-safe line.
+      failure = { code: 'embedding-held', message: `refused ${server.secret}\u001b\tpart\nnext` };
+      const shown = notice('refused [credential]\\u001b\\u0009part\\u000anext [embedding-held]');
+      for (const json of [false, true]) {
+        const result = await server.run(['search', 'x', ...(json ? ['--json'] : [])]);
+        assert.equal(result.code, 0, result.stderr); assert.deepEqual(server.seen, ['hybrid', 'lexical']);
+        assert.deepEqual(server.atLexical, [shown], 'the notice is written before the lexical search is asked');
+        assert.equal(result.stderr, shown);
+        if (json) assert.deepEqual(JSON.parse(result.stdout), SEARCH_PAGE); else { assert.ok(result.stdout.startsWith('mode: lexical\n')); assert.ok(!result.stdout.includes('embedding-held')); }
+      }
+      // The server's own sentence, and one longer than the client shows of any server text.
+      failure = { code: 'embedding-held', message: HELD };
+      assert.equal((await server.run(['search', 'x'])).stderr, notice(`${HELD} [embedding-held]`));
+      failure = { code: 'embedding-held', message: 'm'.repeat(SERVER_TEXT_CHARACTERS + 100) };
+      assert.equal((await server.run(['search', 'x'])).stderr, notice(`${'m'.repeat(SERVER_TEXT_CHARACTERS)}… [embedding-held]`));
+      // No message to show: the client's own words for the code. A socket's failure has a text, which can be empty; a tool error's is read as sent.
+      for (const empty of bearer ? [{ code: 'embedding-held' }, { code: 'embedding-held', message: '' }, { code: 'embedding-held', message: 7 }] : [{ code: 'embedding-held', message: '' }]) {
+        failure = empty; const result = await server.run(['search', 'x']);
+        assert.equal(result.code, 0, result.stderr); assert.deepEqual(server.seen, ['hybrid', 'lexical']); assert.equal(result.stderr, notice(`${HELD_WORDS} [embedding-held]`));
+      }
+      // The lexical search's own failure follows the notice and decides the status.
+      failure = { code: 'embedding-held', message: HELD }; lexical = { code: 'forbidden', message: 'no' };
+      const both = await server.run(['search', 'x']);
+      assert.equal(both.code, 3); assert.deepEqual(server.seen, ['hybrid', 'lexical']); assert.equal(both.stdout, '');
+      assert.ok(both.stderr.startsWith(notice(`${HELD} [embedding-held]`)) && both.stderr.slice(notice(`${HELD} [embedding-held]`).length).includes('forbidden'), both.stderr);
+    } finally { await server.close(); }
+  }
+});
+// The lexical search has a --timeout-ms budget of its own: two answers that each take more than half of it are both within it.
+test('the lexical search after embedding-held has its own --timeout-ms budget', async () => {
+  const BUDGET_MS = 4000; const ANSWER_MS = 2400;
+  const server = await searchServer(false, mode => mode === 'lexical' ? null : { code: 'embedding-held', message: HELD }, ANSWER_MS);
+  try {
+    const started = Date.now(); const result = await server.run(['search', 'x', '--timeout-ms', String(BUDGET_MS)]);
+    assert.equal(result.code, 0, result.stderr); assert.deepEqual(server.seen, ['hybrid', 'lexical']); assert.ok(result.stdout.startsWith('mode: lexical\n'));
+    assert.ok(Date.now() - started > BUDGET_MS, 'the two searches together took longer than one budget');
+  } finally { await server.close(); }
+});
+test('embedding-held never substitutes a named mode, no text of a failure is a fallback, and a code the client does not know is none', async () => {
+  for (const bearer of [false, true]) {
+    let failure: Record<string, unknown> = { code: 'embedding-held', message: HELD };
+    const server = await searchServer(bearer, () => failure, 0);
+    try {
+      // A named mode: asked once, refused as the server refused it.
+      for (const mode of ['hybrid', 'semantic']) {
+        const result = await server.run(['search', 'x', '--mode', mode]);
+        assert.equal(result.code, 6); assert.deepEqual(server.seen, [mode]); assert.equal(result.stdout, '');
+        assert.equal(result.stderr, `chronicle: unavailable: Service temporarily unavailable; no automatic mutation retry was attempted. Server embedding-held: ${HELD}\n`);
+      }
+      // The hold's sentence under another code is no fallback: the client reads the code alone.
+      failure = { code: 'unavailable', message: HELD };
+      const byText = await server.run(['search', 'x']);
+      assert.equal(byText.code, 6); assert.deepEqual(server.seen, ['hybrid']); assert.equal(byText.stdout, '');
+      assert.equal(byText.stderr, `chronicle: unavailable: Service temporarily unavailable; no automatic mutation retry was attempted. Server unavailable: ${HELD}\n`);
+      // A code the client does not know, also one that begins as its own do.
+      failure = { code: 'embedding-other', message: HELD };
+      const unknown = await server.run(['search', 'x']);
+      assert.equal(unknown.code, 6); assert.deepEqual(server.seen, ['hybrid']); assert.equal(unknown.stdout, '');
+      assert.equal(unknown.stderr, `chronicle: unavailable: The service returned an unrecognized error. Server embedding-other: ${HELD}\n`);
+    } finally { await server.close(); }
+  }
+  // The code is the server's refusal of one search; it settles no mutation's outcome.
+  assert.equal(definiteFailure('embedding-held'), false);
 });
 // Specified: automatic selection uses configured bearer authority only on supported read tools.
 test('configured token file selects bearer for supported commands without a human session or fallback', async () => {
