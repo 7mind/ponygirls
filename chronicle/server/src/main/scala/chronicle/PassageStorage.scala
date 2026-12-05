@@ -27,15 +27,27 @@ object PassageStorage {
   /** Rows a statement deleting a generation's rows touches (rows of an abandoned staged one, the rows of a generation
     * that an explicit rebuild retired, tag rows). */
   val rowsPerStatement = 10000
-  /** Chunks a unit of a retirement of search rows works on (`retireStep` without payload, `retireRangeStep`): each loses
-    * its search row and, in the same statement, its vector (`unserve`). Clearing a vector writes a new version of the
-    * chunk's row and an entry in each of the three indexes of ch_chunks, whose keys are spread over the whole table (a
-    * piece's id is a name-based UUID). A generation's unit takes its chunks in the order of their ids, which is not the
-    * order in which they lie: in a generation much larger than a unit each chunk of the unit is on pages of its own, in
-    * every table the unit changes. Measured on rows of production's average sizes, a unit right after a checkpoint
-    * (vector-retention spec E2.R8, which computed 2,500 chunks for chunks that lie together and lowers the bound where
-    * a unit writes more than 96 MB of WAL): 2,500 chunks of a generation of 50,000 took ≈ 0.45 s and 97 to 106 MB;
-    * 1,250 take ≈ 0.2 s and 55 to 60 MB, and 1,250 chunks that are a whole generation ≈ 0.17 s and 32 MB. */
+  /** The bound of a unit of a retirement of search rows, in which each chunk loses its search row and, in the same
+    * statement, its vector (`unserve`). A generation's unit (`retireStep` without payload) takes at most this many
+    * chunks. A range's unit (`retireRangeStep`) takes at most this many consecutive ordinals of its origin, which is as
+    * many chunks while the origin's ordinals are unique. The writer keeps them so: a piece's ordinal is a counter that
+    * goes up by one a piece, its chunk's id is the name-based UUID of its run and that ordinal (ProblemPassages.applied),
+    * a generation is staged for one run (`stage`, `stageIncremental`), and ch_chunks.id is the primary key. The schema
+    * does not enforce it: ch_chunks (generation, ordinal) is not unique, and migration 001 gives the ordinal 0 to every
+    * chunk of a table that lacked the column (vector-retention spec E2.R8 says what was read of that on the team's
+    * database). Where an origin's ordinals are not unique a range's unit is larger than the units measured: it runs
+    * under the statement timeout of the server's connections, a unit that exceeds it is rolled back and leaves its
+    * range as it was, and the rule of `unserve` decides every chunk of it whatever their number. No guard is added for
+    * that state: `deleteAbandonedStep` bounds itself by ordinals in the same way, as this unit did before 039.
+    *
+    * Clearing a vector writes a new version of the chunk's row and an entry in each of the three indexes of ch_chunks,
+    * whose keys are spread over the whole table (a piece's id is a name-based UUID). A generation's unit takes its
+    * chunks in the order of their ids, which is not the order in which they lie: in a generation much larger than a
+    * unit each chunk of the unit is on pages of its own, in every table the unit changes. Measured on rows of
+    * production's average sizes, a unit right after a checkpoint (vector-retention spec E2.R8, which computed 2,500
+    * chunks for chunks that lie together and lowers the bound where a unit writes more than 96 MB of WAL): 2,500 chunks
+    * of a generation of 50,000 took ≈ 0.45 s and 97 to 106 MB; 1,250 take ≈ 0.2 s and 55 to 60 MB, and 1,250 chunks
+    * that are a whole generation ≈ 0.17 s and 32 MB. */
   val vectorRowsPerStatement = 1250
   /** A unit of a retirement of search rows from its CTE `holding` on (migration 039; vector-retention spec E2.R6, E2.R7,
     * E2.R17, E2.R18). The unit's statement defines `todo` before it: the chunks of the unit, all of one generation, that
@@ -282,7 +294,7 @@ object PassageStorage {
   final case class Retirement(after: UUID,payload: Boolean)
   object Retirement { val start: Retirement = Retirement(new UUID(0L,0L),false) }
   /** What a unit of a retirement of search rows kept (vector-retention spec E2.R18): `chunks` of the unit are of a staged
-    * generation or held by a source's published generation (`unserve`), at most `vectorRowsPerStatement`. The unit
+    * generation or held by a source's published generation (`unserve`); the number is of that one unit. The unit
     * changed nothing of them, their retirement stays queued, and no later call gets past them. `origin` and `pieces`
     * are the retirement's key as it stays: a generation's (no `pieces`), or the range [lo, hi) of an origin's pieces.
     * No writer of the server queues such a retirement, so each one is a fault of whatever queued it, which the pass
@@ -449,7 +461,7 @@ object PassageStorage {
     case Some(id) => Sql.rows(c,"SELECT origin,piece_lo FROM ch_search_retirements WHERE session_id=? ORDER BY origin,piece_lo",id)(r => (r.getObject(1,classOf[UUID]),r.getInt(2)))
     case None => Sql.rows(c,"SELECT origin,piece_lo FROM ch_search_retirements ORDER BY origin,piece_lo")(r => (r.getObject(1,classOf[UUID]),r.getInt(2)))
   }
-  /** A superseded range's search rows deleted with the vectors of their chunks, `vectorRowsPerStatement` pieces per
+  /** A superseded range's search rows deleted with the vectors of their chunks, `vectorRowsPerStatement` ordinals per
     * transaction. The call ends when the range is done, or when a unit passed a chunk over: the range's row then stays as
     * that unit found it, and the next call starts from it again. Returns what the unit that ended the call kept for a
     * staged or a published generation (`Kept`): None unless the range names what it must not, which the caller is to
@@ -461,11 +473,12 @@ object PassageStorage {
   }
   /** One unit of a superseded range's retirement: the origin's pieces [lo, lo+vectorRowsPerStatement) inside the pending
     * range starting at `lo` (found through ch_chunks (generation, ordinal)) lose their search rows and their vectors
-    * (`unserve`); the range shrinks, or goes once empty. Returns where the call continues; None when the range is done
-    * (its row deleted), and when the unit passed a chunk over: the range's row then stays as it was, neither shrunk nor
-    * deleted, for the next call. A range has no guard of its own: what keeps a range that names pieces of a staged
-    * generation, or pieces that a published generation holds, from erasing them is the rule of `unserve`, of whose
-    * chunks the unit changes nothing and returns the number. */
+    * (`unserve`); the range shrinks, or goes once empty. The unit is bounded by that interval of ordinals, not by a
+    * number of rows: `vectorRowsPerStatement` says when the two are the same and what happens when they are not.
+    * Returns where the call continues; None when the range is done (its row deleted), and when the unit passed a chunk
+    * over: the range's row then stays as it was, neither shrunk nor deleted, for the next call. A range has no guard of
+    * its own: what keeps a range that names pieces of a staged generation, or pieces that a published generation holds,
+    * from erasing them is the rule of `unserve`, of whose chunks the unit changes nothing and returns the number. */
   def retireRangeStep(c: Connection,origin: UUID,lo: Int): Step[Int] =
     Sql.one(c,"SELECT piece_hi FROM ch_search_retirements WHERE origin=? AND piece_lo=? FOR UPDATE",origin,lo)(_.getInt(1)).fold(Step(Option.empty[Int],None)) { hi =>
       val until=math.min(hi.toLong,lo.toLong+vectorRowsPerStatement).toInt

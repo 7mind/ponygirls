@@ -955,8 +955,10 @@ run can still present a claim.
   start, 1 ms (on another column of that table). While another session holds the table (a read of another process,
   the script's preflight, a `VACUUM`: both below), a start waits as before, new readers of `ch_chunks` queue behind
   it, and after the statement timeout the start fails and is made again.
-- **A retirement's units.** A unit works on at most 1,250 chunks (a unit of the release before deleted 10,000 search
-  rows): it deletes their search rows and clears their vectors in one statement, in a transaction of its own. Measured
+- **A retirement's units.** A unit of a generation's retirement works on at most 1,250 chunks, and a unit of a range's
+  retirement on at most 1,250 consecutive ordinals of the range's generation, which is as many chunks while that
+  generation's ordinals are unique (the next item; a unit of the release before deleted 10,000 search rows). A unit
+  deletes its chunks' search rows and clears their vectors in one statement, in a transaction of its own. Measured
   on rows of production's average sizes among 17.6 million chunks and 6 million search rows (PostgreSQL 18.7,
   `full_page_writes` and data checksums on, no `wal_compression`, the cache warm; each unit right after a checkpoint,
   when every page it changes is written to the log whole): a unit took 0.13 to 0.3 s and wrote 28 to 60 MB of
@@ -969,6 +971,16 @@ run can still present a claim.
   source, or the next maintenance pass a minute later) starts from the retirement's row again: it reads the chunks
   that are done, locks none of them, and takes the chunk. So a unit waits for no row lock while it holds one, and is
   in no cycle of row locks with a purge, with the script or with another unit.
+- **The bound of a range's unit is of ordinals.** The server gives every chunk of a generation an ordinal of its own,
+  so 1,250 consecutive ordinals are at most 1,250 chunks. The database does not enforce that: the index over a
+  generation's ordinals is not unique, and migration 001 gave the ordinal 0 to every chunk of a table that had no such
+  column (on the team's database on 2026-12-05 no generation had two chunks at ordinal 0; the other ordinals were not
+  read). In a generation with equal ordinals a range's unit is larger than the units measured above. It runs under the
+  statement timeout (30 s). A unit that exceeds it is rolled back and leaves its range queued as it was, and the pass
+  that ran it ends there, logged as failed (`epoch maintenance pass failed, next pass in 60 seconds: …`; from the
+  worker, `retirement left to maintenance jobId=…`): what a pass does after that retirement, the removal of ended
+  runs' embedding parts included, waits until the range is looked at. Such a unit erases nothing that is held: the
+  rule of the next item decides every chunk of a unit, whatever their number.
 - **What a unit never erases, and its warning line.** A unit changes nothing of a chunk whose generation is staged,
   or that a source's published generation holds, on the snapshot of its statement: it does not lock the chunk, and
   the chunk keeps its search row and its vector. The statement reads this as a reader reaches a piece, from the
@@ -987,7 +999,7 @@ run can still present a claim.
   The first is of a row of `ch_generation_retirements` (`generation`), the second of a row of `ch_search_retirements`
   (`origin`, `piece_lo`, `piece_hi`); the worker's retirement after a switch adds ` jobId=<id>`. (The server's log
   prints each value after its field's name, as in its other lines: `generation=generation=<id> chunks=chunks=<n>`.)
-  `<n>` is the number of such chunks in the unit that met them, at most 1,250, not in the whole generation or range:
+  `<n>` is the number of such chunks in the unit that met them, not in the whole generation or range:
   every call ends at that unit, so what lies behind it is not retired while the row is as it is. The maintenance pass
   logs the line again every 60 s for as long as the row is there. The pass does not fail for it: its other retirements
   and its other steps run, and each pass reads the retirement's chunks up to that unit and writes nothing (15 to 50 ms
@@ -1115,8 +1127,12 @@ run can still present a claim.
   `-v from_generation=<the generation of the last UNSERVED.batch line>`; without it the run begins at the first
   generation again, which is as correct and takes longer. On the measurement's rows the longest transaction took
   1.7 s, in a generation of 100,000 chunks, more than any generation of the archive held when it was read on
-  2026-12-05. If a run ends so twice at one generation, do not go on: report that generation and the
-  `UNSERVED.batch` lines to the owner of the archive.
+  2026-12-05. That is a margin and not a guarantee: the times are of the sizes and the statistics measured, PostgreSQL
+  may read and sort all that a generation has left, and what bounds a transaction is this timeout. Its 60 s count from
+  the statement that sets them, right before the transaction's request for `ch_chunks`: the wait for the table is
+  inside them (the lock timeout of 5 s ends that wait earlier), and they end with the transaction's commit, so the
+  waits between statements are not counted. If a run ends so twice at one generation, do not go on: report that
+  generation and the `UNSERVED.batch` lines to the owner of the archive.
 - **Beside the serving release.** A statement locks the chunks it clears and passes over a chunk that another
   transaction holds, so it never waits for a row lock while it holds one and is in no cycle of row locks with a
   statement of the server. A publication's chunks are of a staged generation until its switch, and are published

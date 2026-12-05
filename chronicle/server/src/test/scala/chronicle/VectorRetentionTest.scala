@@ -444,7 +444,7 @@ final class VectorRetentionTest extends munit.FunSuite {
     assertEquals(f.queued,f.nothingQueued)
     assertEquals(f.broken,Nil)
   }}
-  test("E2.R8: a unit that clears vectors works on 1,250 chunks; the other statements of a generation's rows keep their 10,000") {
+  test("E2.R8: the bound of a unit that clears vectors is 1,250, chunks of a generation's unit and ordinals of a range's; the other statements of a generation's rows keep their 10,000") {
     assertEquals((PassageStorage.vectorRowsPerStatement,PassageStorage.rowsPerStatement),(1250,10000))
   }
   test("E2.R6: a retirement interrupted between two units: the chunks of the finished unit have neither search row nor vector, the others have both; continued by a later pass, none has either") { archive { f =>
