@@ -3,6 +3,8 @@ import { parts, runs, words } from './word-rule.ts';
 
 /** The longest word that is indexed or asked, in bytes of UTF-8. */
 export const MAX_WORD_BYTES = 255;
+/** The longest query, in UTF-16 units. FTS5 parses a query in time that grows with the square of its terms. */
+export const MAX_QUERY_UNITS = 1024;
 
 const UTF8 = 'utf8';
 const HEXADECIMAL = 'hex';
@@ -33,31 +35,16 @@ function withinLimit(word: string): boolean {
   return word.length * MAX_BYTES_OF_UNIT <= MAX_WORD_BYTES || Buffer.byteLength(word, UTF8) <= MAX_WORD_BYTES;
 }
 
-/** The body of a chunk's row in the word index: the words of the chunk and the words of its spaced form, each as
- *  often as the list that holds it more often does, without the words above the limit. The tokens are sorted: FTS5
- *  keeps the place of every token of a row, and in the order of the text that would be a copy of the chunk's words. */
+/** The body of a chunk's row in the word index: the words of the chunk, then the words of its spaced form, without
+ *  the words above the limit. */
 export function indexBody(chunk: string): string {
-  const plain = words(chunk).filter(withinLimit).sort();
-  const cut = parts(chunk).filter(withinLimit).sort();
-  const tokens: string[] = [];
-  for (let left = 0, right = 0; left < plain.length || right < cut.length;) {
-    const word = plain[left];
-    const part = cut[right];
-    if (word !== undefined && (part === undefined || word <= part)) {
-      tokens.push(word);
-      left++;
-      if (word === part) right++;
-    } else if (part !== undefined) {
-      tokens.push(part);
-      right++;
-    }
-  }
-  return encoded(tokens);
+  return encoded([...words(chunk), ...parts(chunk)].filter(withinLimit));
 }
 
 /** The FTS5 expression of a query: every run of word characters, as written, is required; a run whose parts differ
  *  from its words is asked as all of its words or all of its parts. */
 export function wordExpression(query: string): string {
+  if (query.length > MAX_QUERY_UNITS) throw new SearchRefusal({ kind: 'query-too-long', units: query.length, limit: MAX_QUERY_UNITS });
   const asked = runs(query).map(formsOf);
   if (asked.length === 0) throw new SearchRefusal({ kind: 'no-word' });
   return asked.map((forms) => forms.parts === null ? allOf(forms.words) : `(${allOf(forms.words)} OR ${allOf(forms.parts)})`).join(' AND ');
