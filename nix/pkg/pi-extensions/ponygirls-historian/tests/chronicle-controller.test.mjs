@@ -19,7 +19,7 @@ async function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'historian-controller-upload-'));
   const preferences = new PreferenceStore(join(directory, 'historian.json'));
   const model = { provider: 'fixture', id: 'scripted', thinking: 'off' };
-  preferences.write({ enabled: true, model, approvedModel: model, focus: DEFAULT_FOCUS });
+  preferences.write({ enabled: true, model, focus: DEFAULT_FOCUS });
   const entries = [], header = {}, received = [], notices = [], statuses = [];
   const ctx = { cwd: directory, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getHeader: () => header, getEntryCount: () => entries.length, getEntries: () => entries }, modelRegistry: {}, ui: { notify(value) { notices.push(value); } } };
   const pi = { events: { emit() {} }, appendEntry() {} };
@@ -84,7 +84,14 @@ test('credential disappearance does not prevent new canonical summaries or lose 
   assert.equal(received.length, 0); assert.match(controller.status(), /Error: none/);
 });
 
-test('stale destination approval cannot enable a replacement configuration', async t => {
+test('a retry while uploads are off is refused as `upload-off` and sends nothing', async t => {
+  const { controller, publish, received } = await fixture(t);
+  await publish('local');
+  await assert.rejects(controller.retryChronicle(null), /^Error: upload-off$/);
+  assert.equal(controller.chronicleConfiguration().enabled, false); assert.equal(received.length, 0);
+});
+
+test('a displayed destination that was replaced meanwhile cannot be enabled', async t => {
   const { controller, token } = await fixture(t);
   const displayed = controller.chronicleConfiguration();
   await controller.configureChronicle('https://replacement.example', token, null);
@@ -127,7 +134,7 @@ test('empty local publication does not report a nonexistent summary when upload 
   assert.doesNotMatch(notices.join('\n'), /summar(?:y|ies) saved locally|revisions? (?:was|were) not queued/);
 });
 
-test('a failed Chronicle settings read retires its dialog operation', async t => {
+test('a failed Chronicle settings read is reported; `project on` is not a command', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'historian-dialog-upload-'));
   const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = directory;
   const handlers = new Map(), header = {}, notices = []; let command;
@@ -139,8 +146,30 @@ test('a failed Chronicle settings read retires its dialog operation', async t =>
   await handlers.get('session_start')({}, ctx);
   writeFileSync(join(directory, 'historian-chronicle.json'), '{');
   await command.handler('chronicle settings', ctx);
+  assert.match(notices.at(-1), /^Historian: Error: Invalid Historian Chronicle preferences/);
   await command.handler('project on', ctx);
-  assert.doesNotMatch(notices.at(-1), /already open/, 'no approval pane exists after the failed settings read');
+  assert.match(notices.at(-1), /^Historian: Error: Usage: \/historian on\|off\|inherit\|/);
+  assert.equal(notices.length, 2);
+});
+
+test('`Enable uploads` in the Chronicle settings dialog switches uploads on and asks nothing more', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'historian-dialog-enable-'));
+  const previous = process.env.PI_CODING_AGENT_DIR; process.env.PI_CODING_AGENT_DIR = directory;
+  const handlers = new Map(), header = {}, notices = [], asked = []; let command;
+  extension({ registerCommand(_name, spec) { command = spec; }, on(name, handler) { handlers.set(name, handler); }, events: { emit() {}, on: () => () => {} }, appendEntry() {} });
+  const unexpected = kind => () => { throw new Error(`Unexpected ${kind}`); };
+  const ctx = { cwd: directory, mode: 'tui', hasUI: true, isProjectTrusted: () => false,
+    sessionManager: { getSessionId: () => 'dialog-root', getHeader: () => header, getEntryCount: () => 0, getEntries: () => [] }, modelRegistry: {},
+    ui: { notify(value) { notices.push(value); }, setWidget() {}, async select(title, options) { asked.push({ title, options }); return 'Enable uploads'; }, custom: unexpected('pane'), input: unexpected('input'), confirm: unexpected('confirmation') } };
+  t.after(async () => { await handlers.get('session_shutdown')(); if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous; rmSync(directory, { recursive: true, force: true }); });
+  const token = join(directory, 'token'); writeFileSync(token, 'synthetic-secret-'.repeat(4), { mode: 0o600 });
+  const preferences = new ChroniclePreferences(join(directory, 'historian-chronicle.json'));
+  preferences.update(() => ({ enabled: false, endpoint: 'https://chronicle.example', tokenFile: token, collectorNamespace: 'fixture', tokenHash: null }));
+  await handlers.get('session_start')({}, ctx);
+  await command.handler('chronicle settings', ctx);
+  assert.deepEqual(asked, [{ title: 'Chronicle upload — private global settings', options: ['Cancel', 'Configure destination (saves OFF)', 'Enable uploads', 'Retry stopped uploads'] }]);
+  assert.deepEqual([preferences.read().enabled, /^[a-f0-9]{64}$/.test(preferences.read().tokenHash)], [true, true]);
+  assert.equal(notices.length, 1); assert.match(notices[0], /^Chronicle upload: ON /);
 });
 
 test('ordinary Historian capture ON does not enable Chronicle upload or read an unconfigured token', async t => {

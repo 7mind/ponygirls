@@ -6,6 +6,7 @@ import type {
 import { resolveScopedSetting } from '@ponygirls/pi-settings';
 import {
   DEFAULT_FOCUS,
+  modelKey,
   parseModel,
   type PreferenceField,
   type PreferenceOverrides,
@@ -35,7 +36,6 @@ export const HISTORIAN_SETTINGS_ORDER:
 export interface HistorianSettingsSnapshot
   extends ScopedSettingsSnapshot<HistorianValues> {
   readonly runtimeRequested: boolean;
-  readonly runtimeApproved: boolean;
   readonly runtimeSource: 'global' | 'project' | 'session';
   readonly managedJournalRoot: string | null;
   readonly configuredJournalRoot: string;
@@ -111,6 +111,18 @@ export function changedHistorianOverrides(
   return next;
 }
 
+/** The changes that alter what a scope itself holds: without a set of the value it holds and an inherit where it holds none. */
+export function alteringHistorianChanges(
+  own: Readonly<Partial<HistorianValues>>,
+  changes: readonly ProjectChange[],
+): readonly ProjectChange[] {
+  return changes.filter(change => {
+    if (change.op === 'inherit') return own[change.key] !== undefined;
+    if (change.key !== 'model') return own[change.key] !== change.value;
+    return own.model === undefined || modelKey(own.model) !== modelKey(change.value);
+  });
+}
+
 export function historianSparseMutation(
   changes: readonly ProjectChange[],
 ): {
@@ -174,7 +186,6 @@ export function historianSettingsSnapshot(
       session: ctx.sessionManager.getSessionId(),
     },
     runtimeRequested: configuration.enabled,
-    runtimeApproved: configuration.disclosureApproved,
     runtimeSource: configuration.enabledSource,
     managedJournalRoot: files.managed?.journalRoot ?? null,
     configuredJournalRoot,

@@ -1,6 +1,6 @@
 # Historian
 
-An opt-in, evidence-linked project lab notebook for pinned Pi 1.5.2 / Node 24+.
+An opt-in, evidence-linked project lab notebook for pinned Pi 1.8.0 / Node 24+.
 A tool-less worker interprets significant research, experiments, deployments,
 blockers and discoveries from the governing session and its descendants.
 Mechanical activity is omitted unless needed for reproduction. These are model
@@ -20,19 +20,22 @@ model below; otherwise select an authenticated model explicitly:
 /historian off
 ```
 
-`on` approves disclosure to that configured provider: eligible sanitized evidence
-from this session family, plus recent shared project-journal interpretations.
-It does not approve forwarding other roots' raw histories. Redaction is best
+Enabling is a setting and the whole decision: capture runs while Historian is
+effectively on (the session setting, then the trusted project's, then the global
+one) and a worker model is configured. Nothing else is asked or stored. While it
+is on, the provider of the configured model receives eligible sanitized evidence
+from this session family, plus recent published episodes of the shared project
+journal. It does not receive other roots' raw histories. Redaction is best
 effort, not universal secret detection. Do not enable for data that may not be
-sent to the selected provider. Changing the model does not approve a different
-model automatically. Thinking is explicit: `off|minimal|low|medium|high|xhigh`.
+sent to the selected provider. A changed model, in any scope or as the managed
+default, is used from the next attempt. Thinking is explicit:
+`off|minimal|low|medium|high|xhigh`.
 
 Controls mirror `/context-archive`:
 
 | Command | Effect |
 | --- | --- |
 | `settings` | Stage session/trusted-project/global configuration in the shared dialog |
-| `project on` | Explicitly request runtime-local approval for effective project ON, including unchanged requested ON |
 | `on`, `off` | Override this root session, across branches/reloads |
 | `inherit` | Remove the local enablement override |
 | `default on`, `default off` | Change global defaults; local overrides still win |
@@ -45,23 +48,28 @@ Controls mirror `/context-archive`:
 Bare `/historian` remains a status view. In `settings`, Tab selects scope, Space
 stages enablement, `e` edits a complete model/focus, `r` stages inheritance, Ctrl-S
 applies that scope, and Esc discards unsaved drafts. Managed model and journal root
-are read-only metadata. A checkbox is intent, not consent: ON Apply uses a separate,
-bounded, Cancel-default disclosure confirmation for the complete staged model.
-Declining does not save the draft. Native session writes can leave a prefix if a
-later append fails; errors do not claim rollback.
+are read-only metadata. Apply writes what is staged for that scope and asks nothing.
+ON is refused while it would have no model (`Configure a Historian model before
+enabling`, for a project `… before requesting project ON`); the draft stays. Beside
+the capture switch the dialog notes what keeps a switched-on capture from running:
+`needs a model`, or `not running yet (runtime off by … setting)` while the applied
+configuration is off. Native session writes can leave a prefix if a later append
+fails; errors do not claim rollback.
 
 Project preferences live at `<cwd>/.pi/historian.json`, independently of the shared
-journal identity. Only trusted project files participate. Project ON requires a
-private live grant for this runtime and exact configuration/model; the file and
-native audit receipts cannot grant or restore approval. Restart, observed OFF,
-trust/source/configuration changes or read faults revoke the grant. Restoration of
-old bytes or a copied receipt requires fresh confirmation. Project ON shadowed by
-a session override does not receive a future grant. New capture begins at a fresh
-boundary after such intervals; already captured pending evidence is retained.
+journal identity, and are set in the `settings` dialog. Only the file of a trusted
+project counts. A project that is ON there is on for every session in it that has
+no session enablement override, also after a restart; a session's own model or
+focus does not switch it off.
 
-Global/session textual ON commands retain their existing explicit approval
-semantics without adding another dialog. Settings remain independent of task goals,
-verification, and other extensions' permissions.
+Capture never reaches back. It starts at a fresh boundary when Historian is switched
+on, after an interval in which it was off, after a configuration that could not be
+read, after a project lost and regained trust, and after every other change of the
+effective configuration. What was said before the boundary is not captured; already
+captured pending evidence is retained.
+
+The textual commands write the same settings as the dialog. Settings remain
+independent of task goals, verification, and other extensions' permissions.
 
 Command arguments autocomplete subcommands, defaults, available providers/models,
 and thinking levels. Focus remains free text (with session `inherit` completion).
@@ -71,7 +79,7 @@ state-first pane:
 ```text
 ── Historian ──────────────────────────────────────────── off · global ──
   State      off (global setting) · not capturing this session
-  Model      openai-codex/gpt-6.1-sol · medium · disclosure approved
+  Model      openai-codex/gpt-6.1-sol · medium
   Project    ~/work/flakes/ponygirls
   Journal    ~/.pi/agent/historian/projects/4be1c0a9…/journal.md
 
@@ -83,8 +91,8 @@ state-first pane:
 ```
 
 The title's right side reads `on`/`off` and the scope that decides it, or
-`attention` when there is an error or an enabled Historian still lacks disclosure
-approval. Zero counters read as words; a non-zero counter carries its number
+`attention` when there is an error; an enabled Historian without a model is one.
+Zero counters read as words; a non-zero counter carries its number
 (`2 pending`, `1 failed in a row`). An error is its own row, first in its
 group, and absent otherwise. Paths are home-relative, the project hash is
 shortened, a repository is named by its directory rather than its `.git`
@@ -98,9 +106,9 @@ Journal headings, evidence metadata and coverage notices are visually distinct
 in the journal pane. Use arrows/Page Up/Page Down/Home/End to scroll and Escape
 or `q` to close. Stored Markdown and non-TUI output remain unstyled.
 
-A global ON requires a configured global model and approves that model. Session
-consent is independent of enablement inheritance. A fork gets a new session
-identity and does not inherit copied session-local approval. OFF is not a
+A global ON requires a global model, managed or writable; a session ON requires an
+effective one. A fork gets a new session identity and does not inherit the session
+settings of its parent. OFF is not a
 project-wide switch: another enabled root can keep publishing to the project.
 Defaults mutations serialize with capture/admission and canonical commits. A
 contending settings operation waits up to five seconds for the current short
@@ -108,8 +116,8 @@ transaction, then rereads/revalidates under the lock. Exhaustion reports the
 settings scope and timeout; it does not claim the setting changed. Actual session
 ownership remains fail-fast and exclusive.
 
-The `📜` badge shows enablement, `📜 writing` active work, `📜 !` a fault or requested ON awaiting approval. Click the badge or
-use `status` to distinguish requested enablement, backlog, provider drain,
+The `📜` badge shows enablement, `📜 writing` active work, `📜 !` a fault. Click the badge or
+use `status` to distinguish backlog, provider drain,
 projection errors and coverage; `d` in that pane lists the coverage notices. A failed attempt is a fault until an
 attempt is validated: the activity reads the failures in a row and when the next attempt is due
 (`3 failed in a row · next attempt in 8m`). A session that waits while another session of the project uploads shows
@@ -117,9 +125,9 @@ no fault. No silent provider fallback occurs.
 
 ## Chronicle summary uploads
 
-Summary upload is a separate, **global-only opt-in, default OFF**. `/historian on`
-approves the capture model, not upload; Chronicle approval does not enable capture
-or approve a model. The existing scoped capture settings dialog is unchanged.
+Summary upload is a separate, **global-only switch, default OFF**. `/historian on`
+does not switch upload on, and switching upload on does not enable capture. The
+scoped capture settings dialog does not show it.
 
 ```text
 /historian chronicle configure URL ABSOLUTE_TOKEN_FILE
@@ -131,16 +139,18 @@ or approve a model. The existing scoped capture settings dialog is unchanged.
 ```
 
 `configure` stores a disabled destination, with an installation namespace generated
-by the command and no credential approval pin. It accepts an HTTPS origin or full
+by the command and no token fingerprint. It accepts an HTTPS origin or full
 `/api/ingest` URL; HTTP is allowed only for loopback. URL credentials, queries and
 fragments are rejected. The bearer must be in a private runtime file at an absolute
 path outside `/nix/store`; never put the bearer in a command, URL or Nix expression.
 `settings` edits only global upload settings, not session/project capture settings.
-`on` explicitly approves the destination, reads the private bearer file and stores
-its SHA-256 `tokenHash` fingerprint. That fingerprint is not the secret bearer;
-the bearer itself is never written to the preferences file.
+`on`, like `Enable uploads` in `settings`, switches upload on and asks nothing: it
+reads the private bearer file and stores its SHA-256 `tokenHash` fingerprint. The
+fingerprint identifies the credential of the destination and binds queued summaries
+to it. It is not the secret bearer; the bearer itself is never written to the
+preferences file.
 
-Approval applies only to **newly committed episode revisions after upload is ON**,
+Upload covers only **episode revisions committed while upload is ON**,
 across active and future project journals. There is no journal scanner, historical
 backfill or upload of revisions committed while upload was OFF or its settings were unavailable. Invalid upload settings are reported visibly; local summaries still publish without enqueueing or spending inference retries. The canonical
 commit and durable enqueue share the short authorization transaction; they use the
@@ -155,23 +165,23 @@ upload settings can be read again, while a queued summary keeps the error of its
 the session aborted (OFF, a changed destination) leaves it neither an error nor a wait when it settles. Unreadable upload
 settings are `upload-settings-unavailable`, a failing journal store is `upload-storage-unavailable`, and an uploader
 lock that cannot be taken for another reason than its holder is `uploader-lock-unavailable`.
-`/historian off` stops new local capture/publication as before, but already-authorized queued
+`/historian off` stops new local capture/publication, but already queued
 summaries can still drain while Chronicle upload is ON. `/historian chronicle off`
 explicitly pauses upload and retains pending items. It cannot retract a request
 already admitted or data already accepted by Chronicle.
 
 Each queued payload has a stable UUID and at most three automatic delivery
 attempts, durably counted across reloads. Pending items remain bound to the endpoint,
-namespace and approved bearer fingerprint. OFF, a destination change or a different
+namespace and bearer fingerprint. OFF, a destination change or a different
 bearer fingerprint pauses incompatible pending work rather than silently rerouting
 it. Each network attempt reopens the current token-file path and checks the pin;
-moving the same credential file does not change its binding. For token rotation,
-explicitly approve again; old pending items are not reassigned to the new credential.
+moving the same credential file does not change its binding. After a token rotation,
+run `chronicle on` again: it stores the new fingerprint; old pending items are not reassigned to the new credential.
 A changed credential/destination starts an isolated wire source namespace, even for
 the same Chronicle owner, because an Ingest-only bearer cannot establish owner
 continuity. Earlier streams remain separate archived sources; there is no automatic
-merge or backfill. `retry` retries the same approved binding and exact payload, not
-permission to send old work somewhere else. Permanent rejections and oversized
+merge or backfill. `retry` retries the same binding and exact payload; it sends no
+old work somewhere else, and while upload is OFF it is refused as `upload-off`. Permanent rejections and oversized
 payloads stop visibly; other episodes continue. Status counts refer to the current
 configured bearer binding, including while OFF; pending other bindings are reported
 separately. Status does not open the credential file.
@@ -180,11 +190,14 @@ Payloads contain summary text, summary/provenance metadata and evidence referenc
 **never raw evidence bodies**. Summary redaction is best effort, not a guarantee
 that summaries contain no secrets. Chronicle's configured providers and ACL/sharing
 rules apply after ingestion. Review the destination and its downstream disclosure
-policy before enabling; capture-provider consent is not Chronicle consent.
+policy before enabling.
 
 Upload settings live only in `<agentDir>/historian-chronicle.json`. Version 1 requires
 all fields, including `enabled`, `endpoint`, `tokenFile`, `collectorNamespace` and
-`tokenHash` (null until approved). Disabled settings may be incomplete; nonempty
+`tokenHash` (null until upload is switched on). Reconfiguring the destination (`configure`,
+or `Configure destination` in `settings`) switches upload off and clears the stored
+fingerprint, also when uploads were on before: upload must be switched on again.
+Disabled settings may be incomplete; nonempty
 values still must be valid. ON requires a complete destination and lowercase
 SHA-256 pin. Namespaces must be nonblank Unicode scalar text of at most 256 UTF-16
 code units. Reading settings never creates files, generates a namespace, opens a
@@ -201,7 +214,7 @@ external file replacement is not made atomically revocable by that lock.
 ## Home Manager defaults
 
 Home Manager defaults to `openai-codex/gpt-6.1-sol` with `medium` effort. It does
-not enable Historian or grant disclosure consent. Explicit configuration or overrides:
+not enable Historian. Explicit configuration or overrides:
 
 ```nix
 programs.pi.historian = {
@@ -221,8 +234,8 @@ fields. Home Manager writes `historian-defaults.json` whenever either effective
 option is non-null, never the mutable `historian.json`. No credentials are
 stored in these options. Model precedence is session override → trusted project
 override → writable global override → managed default → unconfigured. Enablement/focus changes do not pin an
-inherited model. Changing a managed model preserves existing approval, not approval
-for the new model; use an explicit `on` after reviewing the disclosure.
+inherited model. A changed managed model is used by every scope that inherits it,
+from the next attempt and at a fresh capture boundary.
 
 The optional Chronicle destination is independent of the model and journal root:
 
@@ -238,8 +251,8 @@ It defaults to null. When non-null, all three fields are required. Supply a stab
 namespace across rebuilds; Home Manager never generates one. Home Manager writes
 only `{ version = 1; endpoint; tokenFile; collectorNamespace; }` to the separate
 `historian-chronicle-defaults.json`, never mutable `historian-chronicle.json`,
-`enabled`, `tokenHash` or bearer contents. Managed defaults alone always remain OFF
-and unapproved. Runtime global settings fully override them; capture/model changes
+`enabled`, `tokenHash` or bearer contents. Managed defaults alone always remain OFF.
+Runtime global settings fully override them; capture/model changes
 do not alter upload settings. Provision the private bearer file separately and
 make it available at that runtime path inside any sandbox.
 
@@ -267,11 +280,15 @@ Default storage is outside the repository:
 ```
 
 Global v1 files remain readable without a migration write. Global mutations write
-sparse v2: absent enabled/model/focus fields inherit, while generation and approval
-metadata remain domain-owned. Legacy model `null` still means inheritance; the
+sparse v2: absent enabled/model/focus fields inherit, and the store keeps the
+enablement generation. Files of earlier builds carry an `approvedModel` field: its
+value is not read, and every write sets it to null, because those builds refuse a
+file without it. Session journals of earlier builds hold `historian.consent` and
+`historian.project-consent` records: they are no setting, whatever they contain.
+Legacy model `null` still means inheritance; the
 shared dialog uses an explicit inherit operation, not a generic null sentinel.
-Project v1 stores sparse intent plus UUID revision/activation tokens and rejects
-approval fields. Cooperating mutation and capture/commit paths acquire locks in
+Project v1 stores sparse settings plus UUID revision/enablement-generation tokens and
+rejects every other field. Cooperating mutation and capture/commit paths acquire locks in
 fixed global → canonical project-target order, including across agent directories.
 No lock spans a dialog, feed read or provider inference. Arbitrary external file
 replacement is not made atomically revocable by those locks.
@@ -283,10 +300,10 @@ OS processes. Process death releases the lease. Different roots publish under
 transactions and optimistic episode revisions; no publication transaction spans
 inference. Shared journal context contains only the latest 12 episode revisions.
 
-There is **no historical backfill**. Enablement, new attachments and late source
-availability establish discard boundaries. Captured, authorized pending evidence
-survives OFF, cancellation and restart; raw offline/disabled/preactivation history
-does not become newly authorized. OFF fences new canonical revisions, requests
+There is **no historical backfill**. Enablement, a changed or unreadable configuration,
+new attachments and late source availability establish discard boundaries. Captured
+pending evidence survives OFF, cancellation and restart; raw offline/disabled/preactivation history
+is not captured later. OFF fences new canonical revisions, requests
 cancellation and preserves existing journal entries. It cannot retract a provider
 request already admitted. Admission precedes asynchronous SDK/authentication work:
 a request admitted while ON can first reach the provider after global OFF succeeds.
@@ -397,7 +414,7 @@ settings do not resume, and a restart of the session does.
   not proof of causality or current external-system state.
 - Scripted tests establish transport, persistence and authorization contracts,
   **not semantic relevance or faithfulness**. A live, held-out synthetic evaluation
-  still requires an explicitly selected/approved provider. No existing private
+  still requires an explicitly selected provider. No existing private
   history is used by the test suite.
 
 ## Validation

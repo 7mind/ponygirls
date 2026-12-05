@@ -109,7 +109,7 @@ test('real Pi: explicit opt-in, outside-project shared publication, reload and d
   assert.match(markdown, /SHA-256/); assert.deepEqual(f.errors, []);
 });
 
-test('real Pi: managed model/root and default model inherit preserve writable preferences and consent', { timeout: 20000 }, async t => {
+test('real Pi: managed model/root and default model inherit preserve writable preferences', { timeout: 20000 }, async t => {
   const f = await fixture(t);
   const managed = JSON.stringify({ version: 1, journalRoot: join(f.agentDir, 'custom-journals'), model: { provider: 'historian', id: 'scripted', thinking: 'off' } });
   const managedPath = join(f.agentDir, 'historian-defaults.json'); writeFileSync(managedPath, managed);
@@ -147,7 +147,7 @@ test('real Pi: OFF aborts a running worker and prevents its publication; pending
   assert.deepEqual(f.errors, []);
 });
 
-test('real Pi: separate Chronicle command approval uploads only new summaries and survives reload without backfill', { timeout: 20000 }, async t => {
+test('real Pi: Chronicle upload switched on by its own command uploads only new summaries and survives reload without backfill', { timeout: 20000 }, async t => {
   const f = await fixture(t), received = [];
   const server = createServer(async (req, res) => {
     let body = ''; for await (const chunk of req) body += chunk;

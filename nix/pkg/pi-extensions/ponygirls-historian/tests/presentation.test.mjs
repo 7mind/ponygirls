@@ -35,7 +35,6 @@ const WIDTHS = [60, 80, 100, 120, 170];
 const OBSERVED = `Historian OFF (global)
 Project: /home/u/work/flakes/ponygirls/.git
 Journal: /home/u/.pi/agent/historian/projects/${HASH}/journal.md
-Disclosure approval: approved
 Model origin: managed
 Focus source: default
 Model: openai-codex/gpt-6.1-sol (medium) (global)
@@ -53,7 +52,7 @@ Markdown projection error: none
 Coverage: not capturing
 Configured provider receives this session family’s eligible evidence and shared published project episodes. Journals are historical, not current-state verification.`;
 const quiet = Object.freeze({
-  kind: 'ready', enabled: false, enabledSource: 'global', disclosureApproved: true,
+  kind: 'ready', enabled: false, enabledSource: 'global',
   model: { provider: 'openai-codex', id: 'gpt-6.1-sol', thinking: 'medium' },
   project: '/home/u/work/flakes/ponygirls/.git', journal: `/home/u/.pi/agent/historian/projects/${HASH}/journal.md`, projectDigest: HASH,
   capturing: false, coverageNotices: 0, activity: 'idle', pendingEvents: 0, lastCommit: null, failures: 0, nextAttemptInMs: null,
@@ -89,7 +88,7 @@ test('the quiet OFF status reads state first, as the specified 120-column pane',
   assert.deepEqual(plain(quiet, 120), [
     `── Historian ${'─'.repeat(91)} off · global ──`,
     '  State      off (global setting) · not capturing this session',
-    '  Model      openai-codex/gpt-6.1-sol · medium · disclosure approved',
+    '  Model      openai-codex/gpt-6.1-sol · medium',
     '  Project    ~/work/flakes/ponygirls',
     '  Journal    ~/.pi/agent/historian/projects/4be1c0a9…/journal.md',
     '',
@@ -160,15 +159,18 @@ test('an error is its own fact in the error colour, first in its group, and abse
   assert.ok(view(quiet, COLORS).render(400)[0].includes(colored('muted', 'off · global')));
 });
 
-test('missing disclosure approval needs attention only while Historian is on', () => {
-  const requested = view({ ...busy, disclosureApproved: false, capturing: false, coverageNotices: 0 }, COLORS).render(400);
-  assert.ok(requested[0].includes(colored('warning', 'attention')));
-  assert.ok(requested.some(line => line.includes(colored('warning', 'disclosure approval required'))));
-  const unapproved = { ...quiet, disclosureApproved: false, model: null };
-  const off = view(unapproved, COLORS).render(400);
+test('the Model fact is the model and its thinking level, or that none is configured; a missing model while on is the error row', () => {
+  assert.equal(fact(busy, 'Model'), 'openai-codex/gpt-6.1-sol · medium');
+  const unconfigured = { ...quiet, model: null };
+  const off = view(unconfigured, COLORS).render(400);
   assert.ok(off[0].includes(colored('muted', 'off · global')));
-  assert.doesNotMatch(off.join('\n'), /\x1b\[38;5;7m/);
-  assert.equal(fact(unapproved, 'Model'), 'not configured · disclosure approval required');
+  assert.doesNotMatch(off.join('\n'), /\x1b\[38;5;[78]m/);
+  assert.equal(fact(unconfigured, 'Model'), 'not configured');
+  const message = 'Configure /historian model PROVIDER MODEL THINKING before enabling';
+  const requested = view({ ...busy, model: null, capturing: false, coverageNotices: 0, activity: 'idle', error: message }, COLORS).render(400);
+  assert.ok(requested[0].includes(colored('warning', 'attention')));
+  assert.ok(requested[1].includes(colored('error', message)));
+  assert.ok(requested.some(line => /Model/.test(line) && line.includes('not configured') && !/\x1b\[38;5;[78]m/.test(line)));
 });
 
 test('paths are home-relative, the project hash is shortened and the destination is its host', () => {
