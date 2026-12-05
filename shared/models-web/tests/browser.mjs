@@ -867,7 +867,7 @@ try {
     return { hash: window.location.hash, main: getComputedStyle(main).display !== 'none', mainHidden: main.hidden, models: !outlet.hidden && outlet.childElementCount > 0, account: !account.hidden, scrollY: window.scrollY };
   }, OUTLET);
   const menuItem = async (page, name) => { await page.locator('.user-button').click(); await page.getByRole('menuitem', { name, exact: true }).click(); };
-  await run('host → Models → Back: the host\'s main is hidden without its `hidden` being written, and its place returns', async ({ page, open }) => {
+  await run('host → Models → Back: the host\'s main is hidden without its `hidden` being written; its place returns (here also by the browser\'s own restoration of a history entry: the two cases after this one hold the module\'s)', async ({ page, open }) => {
     await open(ROUTED, { steps: false, hash: '#/browse' });
     await page.evaluate(top => window.scrollTo(0, top), HOST_SCROLL);
     assert.deepEqual(await hostState(page), { hash: '#/browse', main: true, mainHidden: false, models: false, account: false, scrollY: HOST_SCROLL });
@@ -879,6 +879,27 @@ try {
     await page.waitForFunction(selector => document.querySelector(selector).hidden, OUTLET);
     assert.deepEqual(await hostState(page), { hash: '#/browse', main: true, mainHidden: false, models: false, account: false, scrollY: HOST_SCROLL });
     assert.deepEqual(await page.evaluate(() => window.__routes), [true, false]);
+  });
+  await run('the host\'s place returns by the module itself: after Back in a host that restores scroll positions itself (history.scrollRestoration manual)', async ({ page, open }) => {
+    await open(ROUTED, { steps: false, hash: '#/browse' });
+    await page.evaluate(top => { window.history.scrollRestoration = 'manual'; window.scrollTo(0, top); }, HOST_SCROLL);
+    assert.equal((await hostState(page)).scrollY, HOST_SCROLL);
+    await menuItem(page, 'Models');
+    await view(page).locator('article.model-card').first().waitFor();
+    assert.equal((await hostState(page)).scrollY, 0);
+    await page.goBack();
+    await page.waitForFunction(selector => document.querySelector(selector).hidden, OUTLET);
+    assert.deepEqual(await hostState(page), { hash: '#/browse', main: true, mainHidden: false, models: false, account: false, scrollY: HOST_SCROLL });
+  });
+  await run('the host\'s place returns by the module itself: after leaving by a link of the host\'s navigation, which no browser restores', async ({ page, open }) => {
+    await open(ROUTED, { steps: false, hash: '#/browse' });
+    await page.evaluate(top => window.scrollTo(0, top), HOST_SCROLL);
+    await menuItem(page, 'Models');
+    await view(page).locator('article.model-card').first().waitFor();
+    assert.equal((await hostState(page)).scrollY, 0);
+    await page.locator('.nav a').nth(1).click();
+    await page.waitForFunction(selector => document.querySelector(selector).hidden, OUTLET);
+    assert.deepEqual(await hostState(page), { hash: '#/search', main: true, mainHidden: false, models: false, account: false, scrollY: HOST_SCROLL });
   });
   await run('Models → an account page → Back → Back: the right page each time, and the host\'s place at the end', async ({ page, open }) => {
     await open(ROUTED, { steps: false, hash: '#/browse' });

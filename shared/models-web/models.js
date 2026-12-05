@@ -486,9 +486,11 @@ export function installModelsUI(environment) {
     appText(app);
     if (mode === 'embedded') { current = { outlet, mode, parent: null, view: createView(outlet, mode, app) }; return; }
     const parent = outlet.parentElement;
+    // The host's place is read before anything of the layout is changed: with the host's main out of the layout the
+    // document is as high as the window, and the offset read then is 0.
+    if (savedScroll === null) savedScroll = window.scrollY;
     parent.setAttribute(OPEN_MARK, '');
     outlet.hidden = false;
-    if (savedScroll === null) savedScroll = window.scrollY;
     window.scrollTo(0, 0);
     current = { outlet, mode, parent, view: createView(outlet, mode, app) };
     document.dispatchEvent(new window.CustomEvent(ROUTE_EVENT, { detail: { open: true } }));

@@ -58,9 +58,11 @@ The design, with the reasons and the readings it rests on, is
 
 `account.js` records the sibling mains that were not `hidden` when it opens and un-hides exactly those when it
 closes. So this module never writes `main.hidden`: it hides by its own attribute and rule
-(`[data-models-open] > main { display: none }`), and the right page shows in either order of the two. It saves
-`scrollY` when it opens, scrolls to the top, and restores the position at the first fragment that is neither its own
-nor an account page's. A chain through an account page, and a navigation that the account module refuses and puts
+(`[data-models-open] > main { display: none }`), and the right page shows in either order of the two. It reads the
+document's scroll offset when it opens, before it changes anything of the layout, scrolls to the top, and restores
+that offset at the first fragment that is neither its own nor an account page's: whichever way the view is left
+(Back, or a link of the host), and whether the browser or the host restores scroll positions
+(`history.scrollRestoration` `auto` or `manual`). A chain through an account page, and a navigation that the account module refuses and puts
 back, come out right only when `account.js`'s `hashchange` listener runs first: hence the order of the two scripts. A
 link to `#models` is held by the account module while one of its requests runs, as every in-page link is.
 
