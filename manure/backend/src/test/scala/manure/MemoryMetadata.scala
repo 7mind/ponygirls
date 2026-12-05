@@ -4,7 +4,7 @@ import cats.effect.{IO,Resource}
 import java.time.Instant
 import manure.storage.RootLease
 import ponygirls.auth.{AccountEffects,AccountRules,IndexingPolicy,IndexingPreference,IndexingService,MemoryAccountRows}
-import ponygirls.retrieval.{CandidatePolicy,IndexingAllowance,MemoryRetrieval,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
+import ponygirls.retrieval.{AdoptedManifest,CandidatePolicy,IndexingAllowance,ManifestLedger,MemoryManifestLedger,MemoryRetrieval,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
 
 /** Manure's own rows. The account rows are not among them: they are the account library's in-memory rows
   * (`MemoryAccountRows`), which the store holds beside these and keeps or undoes with each unit. */
@@ -58,6 +58,8 @@ final class MemoryStore(choices: MemoryChoices):
   /** The account library's rows of this deployment, on the system's clock. */
   private val accounts = new MemoryAccountRows
   private val rows = new MemoryRetrieval.Rows
+  /** The ledger of the manifests the index was built with, in the index's namespace. */
+  private val ledger = new MemoryManifestLedger(MemoryMetadata.Namespace,new MemoryManifestLedger.Rows)
   private var root = MemoryRootState.empty
   private var connected = Set.empty[AnyRef]
   /** The name and the number this store has for itself, drawn at random when it is created. */
@@ -71,7 +73,10 @@ final class MemoryStore(choices: MemoryChoices):
   /** Everything but the accounts and what the store holds about its root, as the units of work left it. */
   private[manure] def data: MemoryData = synchronized(committed)
   /** Whether the store is as it was created. */
-  private[manure] def pristine: Boolean = synchronized(root == MemoryRootState.empty && committed == MemoryStore.noData && accounts.holdsNothing)
+  private[manure] def pristine: Boolean = synchronized(root == MemoryRootState.empty && committed == MemoryStore.noData && accounts.holdsNothing && ledger.unit(_.current).isEmpty)
+  /** Runs `work` as one unit of work of the ledger of the index's manifests: alone, on the adoptions as the units
+    * before it left them. */
+  private[manure] def manifests[A](work: ManifestLedger => A): A = synchronized(ledger.unit(work))
   /** Runs `work` as one unit of work on what the store holds about its payload root: alone (no unit of work of any
     * port runs beside it), under `lease` where one is given, on the state as the units before it left it. Its
     * changes are kept when `work` returns and none of them when it throws. */
@@ -112,7 +117,9 @@ object MemoryStore:
   * It implements both ports over one [[MemoryStore]]: `transaction` is [[Metadata]], `search` is [[SearchStore]], and
   * an artifact and its projection into [[ponygirls.retrieval.MemoryRetrieval]] change in the same serialized step.
   * The index is account-controlled by the indexing preferences of the in-memory accounts, under `config`'s policy,
-  * and has the embedding profile `config` names; `config` is otherwise used as [[SearchProjection]] uses it.
+  * and has the profile it is opened under, as on PostgreSQL: by the unit of the binding of a start that told it
+  * what to open ([[SearchStore.opening]], [[initialize]]), or at once for a store a start brought up before
+  * ([[open]]); a use of it before is a fault. `config` is otherwise used as [[SearchProjection]] uses it.
   *
   * The accounts are not written by hand: `MetadataTxn.accounts` is [[StoreAuthTxn]], the implementation PostgreSQL
   * has, over the account library's in-memory rows (`ponygirls.auth.MemoryAccountRows`), which refuse what the shared
@@ -135,12 +142,27 @@ object MemoryStore:
   */
 final class MemoryMetadata(store: MemoryStore,root: RootLease,config: Config) extends Metadata:
   private val projection = new SearchProjection(config)
+  private val opened = new java.util.concurrent.atomic.AtomicReference(Option.empty[Option[RetrievalProfile]])
+  /** What a start told this store to open its index under, until the start's unit took it. */
+  private val told = new java.util.concurrent.atomic.AtomicReference(Option.empty[Option[IndexOpening]])
+  /** The index is the one of `profile` from here on: once; again under the same profile it changes nothing. */
+  def open(profile: Option[RetrievalProfile]): Unit =
+    if !opened.compareAndSet(None,Some(profile)) && opened.get.exists(_.map(_.id) != profile.map(_.id)) then
+      throw new IllegalStateException("manure invariant: the search index is opened under a second profile")
+  /** The index's part of the start's unit of the payload root ([[MemoryRootBinding.initialize]]), after that unit's
+    * own work and on its ledger: the record of the decision of an opening a start told, then the index under the
+    * decided profile. Nothing for a store no start told anything. */
+  private[manure] def initialize(ledger: ManifestLedger): Unit = told.getAndSet(None).foreach { opening =>
+    opening.foreach(_.record(ledger))
+    open(opening.map(_.profile))
+  }
   /** The index of one unit of work: account-controlled by the preferences that unit sees. */
   private def index(rows: MemoryRetrieval.Rows,changes: MemoryChanges): MemoryRetrieval =
     val allowance = new IndexingAllowance:
       def allows(owner: String): Boolean = changes.preference(owner,config.indexingPolicy).enabled(config.indexingPolicy)
       def epoch(owner: String): Long = changes.preference(owner,config.indexingPolicy).epoch
-    new MemoryRetrieval(MemoryMetadata.Namespace,SearchProjection.profile(config),CandidatePolicy.candidatesPerLeg,Some(allowance),rows,() => Instant.now())
+    val profile = opened.get.getOrElse(throw new IllegalStateException("manure invariant: the search index is used before a start opened it"))
+    new MemoryRetrieval(MemoryMetadata.Namespace,profile,CandidatePolicy.candidatesPerLeg,Some(allowance),rows,() => Instant.now())
   private def unit[A](work: MemoryTxn => A): A = store.unit(root,index)((changes,retrieval) => work(new MemoryTxn(changes,retrieval,projection)))
   private def reading[A](work: MemoryReads => A): A = store.read(root,index)((changes,retrieval) => work(new MemoryReads(changes,retrieval)))
   def transaction[A](body: MetadataTxn => A): IO[A] = IO.blocking(unit(body))
@@ -155,10 +177,12 @@ final class MemoryMetadata(store: MemoryStore,root: RootLease,config: Config) ex
       def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(MemoryMetadata.this.unit(tx => work(tx.index)))
       def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds,now))
       def failureCode(error: Throwable): Option[String] = None
+    def adopted(): IO[Option[AdoptedManifest]] = IO.blocking(store.manifests(_.current))
+    def opening(opening: Option[IndexOpening]): IO[Unit] = IO(told.set(Some(opening)))
     def reproject(): IO[Unit] = IO.blocking(unit(tx => tx.stored.foreach(projection.backfill(tx,_))))
 object MemoryMetadata:
   /** The index's namespace, as on PostgreSQL. */
-  private val Namespace = "manure"
+  private[manure] val Namespace = "manure"
 
 /** What one unit of work reads of the data, as both ports see it: no call that writes. */
 private[manure] sealed abstract class MemoryView(changes: MemoryChanges) extends MetadataReads,SearchReads:

@@ -63,4 +63,45 @@ class AdoptionTest extends munit.FunSuite {
     }
     assertEquals(io.circe.parser.parse(ManifestEvent.quoted(hostile.space.model)).toOption.flatMap(_.asString),Some(hostile.space.model))
   }
+  test("AD: a reported configuration is checked without anything acquired: the transport's bounds, and a manifest URL of the operation's origin") {
+    import scala.concurrent.duration.*
+    val transport=EmbeddingTransport("http://127.0.0.1:8000/v1/embeddings","/run/credentials/embedding",30.seconds,1048576,16,16384,1048576)
+    HttpEmbeddingService.check(transport,"http://127.0.0.1:8000/v1/embeddings/manifest")
+    List("http://127.0.0.1:8001/v1/embeddings/manifest","https://127.0.0.1:8000/v1/embeddings/manifest","http://localhost:8000/v1/embeddings/manifest","/v1/embeddings/manifest","not a url").foreach { url =>
+      assertEquals(intercept[RetrievalError](HttpEmbeddingService.check(transport,url)).code,"config",url)
+    }
+    assertEquals(intercept[RetrievalError](HttpEmbeddingService.check(transport.copy(maxBatch=0),"http://127.0.0.1:8000/v1/embeddings/manifest")).code,"config")
+  }
+  private val at=Instant.parse("2026-12-05T01:00:00Z")
+  private def ledger(): MemoryManifestLedger = new MemoryManifestLedger("adoption",new MemoryManifestLedger.Rows)
+  test("AD: a decision is recorded on the adoption it was made on: an adopted manifest is written, a kept and an unverified one write nothing") {
+    val rows=ledger()
+    rows.unit(Adoption.record(_,None,Adoption.decide(None,Right(first)),ManifestSource.Reported,at))
+    val one=rows.unit(_.current)
+    assertEquals(one,Some(AdoptedManifest(first,ManifestSource.Reported,at)))
+    rows.unit(Adoption.record(_,one,Adoption.decide(one,Right(first)),ManifestSource.Reported,at.plusSeconds(60)))
+    rows.unit(Adoption.record(_,one,Adoption.decide(one,Left("model-timeout")),ManifestSource.Reported,at.plusSeconds(120)))
+    assertEquals(rows.unit(_.history(10)),one.toList)
+    rows.unit(Adoption.record(_,one,Adoption.decide(one,Right(second)),ManifestSource.Reported,at.plusSeconds(180)))
+    assertEquals(rows.unit(_.history(10)),List(AdoptedManifest(second,ManifestSource.Reported,at.plusSeconds(180)))++one.toList)
+  }
+  test("AD: a decision made on an adoption that is no longer the current one is not recorded: conflict, and nothing is written") {
+    val rows=ledger()
+    val none=rows.unit(_.current)
+    // Another start adopts while this one asks its embedding service.
+    rows.unit(_.adopt(second,ManifestSource.Reported,at))
+    val other=rows.unit(_.history(10))
+    List[Adoption](Adoption.decide(none,Right(first)),Adoption.decide(none,Right(second))).foreach { decision =>
+      assertEquals(intercept[RetrievalError](rows.unit(Adoption.record(_,none,decision,ManifestSource.Reported,at.plusSeconds(60)))).code,"conflict")
+      assertEquals(rows.unit(_.history(10)),other)
+    }
+    // The same for a start that would keep, or go on unverified with, an adoption that another start has replaced.
+    val held=other.headOption
+    rows.unit(_.adopt(first,ManifestSource.Reported,at.plusSeconds(120)))
+    val replaced=rows.unit(_.history(10))
+    List[Adoption](Adoption.decide(held,Right(second)),Adoption.decide(held,Left("model-transport"))).foreach { decision =>
+      assertEquals(intercept[RetrievalError](rows.unit(Adoption.record(_,held,decision,ManifestSource.Reported,at.plusSeconds(180)))).code,"conflict")
+      assertEquals(rows.unit(_.history(10)),replaced)
+    }
+  }
 }
