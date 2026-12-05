@@ -72,6 +72,48 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     * rows as the units before it left them, and it leaves them as they were. Here it waits for the unit that is running
     * and the next one waits for it; inside another unit of the same rows it is refused. */
   def read[A](work: RetrievalReads => A): A = rows.exclusive(namespace) { before => (before,work(new View(before))) }
+  /** The state of the index at `now`, for the models' readings ([[IndexState]]), read as one unit of work that only
+    * reads. It is no call of the port: the index's probe is each store's own, and the three stores have it under
+    * this name.
+    *
+    * `sources`: the sources the index is to hold at `now`, whatever profile they were last projected for: eligible,
+    * not expired at `now` (compared exactly, as a claim compares) and, in an account-controlled index, allowed by
+    * each owner of the head. `sources` less `embedded` is the `pending` that a semantic query at `now` reports to
+    * a reader who may see every source ([[RetrievalReads.search]]). A
+    * source that is not eligible, that has expired or whose owners do not all allow is in none of the four numbers.
+    * `embedded`: those whose head is published under the index's profile, as that query reads a publication: one
+    * of the head's version, under the profile, whose own owners each allow. `failed`: of the rest, those whose job
+    * of the head under the profile was returned by a failed attempt and waits for its retry (queued, with an
+    * attempt made). `pending`: the rest, whatever their job is: queued without an attempt, running, complete
+    * beside a publication that is not served, or none under the profile, as for a source that was projected for
+    * another profile. So `embedded`, `failed` and `pending` add up to
+    * `sources`.
+    *
+    * One pass over the jobs and one over the sources, under the monitor of the rows: units of work wait for it,
+    * and nothing interrupts it. Within the call a set of owners is asked of the preferences once. Two different
+    * sets are asked at two instants, so a preference that changes while the call runs can decide one of them as it
+    * was and the other as it is; PostgreSQL and ClickHouse read the preferences in the statement that answers.
+    *
+    * `config` for an index without a profile: it has nothing to embed with, and no state to tell. */
+  def indexState(now: Instant): IndexState = {
+    val p=profile.getOrElse(throw RetrievalError("config",IndexState.NoProfile))
+    val at=EpochSeconds.fromInstant(now).value
+    rows.exclusive(namespace) { before =>
+      val asked=scala.collection.mutable.Map.empty[Set[String],Boolean]
+      def allows(owners: Set[String]): Boolean = asked.getOrElseUpdate(owners,allowed(owners))
+      // The jobs under the profile that a failed attempt returned, by their source and its epoch.
+      val returned=before.jobs.valuesIterator.collect { case job if job.profile==p.id && job.state==JobState.Queued && job.attempts>0 => (job.source,job.epoch) }.toSet
+      var (sources,embedded,failed)=(0L,0L,0L)
+      before.sources.foreach { (id,source) =>
+        if(source.eligible && source.expiresAt.forall(_.value>at) && allows(source.owners)) {
+          sources+=1
+          if(source.published.flatMap(before.generations.get).exists(generation => generation.profile==p.id && generation.version==source.version && allows(generation.owners))) embedded+=1
+          else if(returned((id,source.epoch))) failed+=1
+        }
+      }
+      (before,IndexState(sources,embedded,sources-embedded-failed,failed))
+    }
+  }
 
   private def rankingLimit(mode: RetrievalMode): Int = if(mode==RetrievalMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg
   private def allowed(owners: Set[String]): Boolean = indexing.forall(policy => owners.nonEmpty && owners.forall(policy.allows))
@@ -348,6 +390,9 @@ object MemoryRetrieval {
   final class Rows {
     private var namespaces=Map.empty[String,Namespace]
     private var open=false
+    /** The rows of `namespace` as one value, for a suite that holds that a call wrote nothing: two answers are equal
+      * exactly while no unit of work changed a row of the namespace between them. */
+    private[retrieval] def held(namespace: String): AnyRef = synchronized(namespaces.get(namespace))
     private[MemoryRetrieval] def exclusive[A](namespace: String)(work: Namespace => (Namespace,A)): A = synchronized {
       if(open) throw new IllegalStateException("memory retrieval invariant: a unit of work inside another")
       open=true

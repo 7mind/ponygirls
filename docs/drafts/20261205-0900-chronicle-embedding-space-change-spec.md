@@ -653,8 +653,11 @@ is done by code that exists:
   rebuild that a change interrupts is asked for again; what its unfinished members had decided is not taken for
   published content (4.6, O10).
 - *A pending "Switch without backfill" or rebuild preview.* Its selection hash names the earlier target and epoch;
-  applied after the start it is refused `conflict` (`OwnerProfileSwitch.scala:43-45`, `:56-57`;
-  `ReindexCohort.scala:27`, `:61`).
+  applied after the start it is refused, and nothing of it is applied. A rebuild's preview is refused `conflict`
+  (`ReindexCohort.scala:27`, `:61`). A switch's selection is refused `unavailable`, "incompatible embedding space
+  for profile switch", while the owner's target is of another space than the selection's, because the space is
+  checked before the selection is compared (`OwnerProfileSwitch.scala:40-42`); it is refused `conflict` where the
+  spaces agree again, after a return, by the epoch (`:43-45`, `:56-57`) (section 14, B3).
 - *The claim order.* The start fill writes only jobs whose `waiting_since` or `bulk` is NULL
   (`ClaimOrderSeed.scala:17-18`); U7.R5 sets both.
 
@@ -1018,7 +1021,8 @@ decision answers:
    (`IndexCheckpoints.scala:141-150`), over the jobs of the claim's session under every registered profile of the
    claim's policy and descriptor. A candidate is a decision `k` of such a job `j`, other than the run's own, with
    `k.content_hash = hash(["window-reuse-v1", j.profile, x])`: the content key of the input under the candidate's
-   own profile. The candidates are taken in today's order (one that the published lineage accepted first, then the
+   own profile. The lookup is asked only for a key that carries a content hash, as today: a key without one, which
+   only a test builds, is never reused (section 14, B6). The candidates are taken in today's order (one that the published lineage accepted first, then the
    newest revision's). A candidate of the claim's own profile is taken as today. A candidate of another profile is
    taken only when it is verified for `x` (U7.R10), and passed over for the next one otherwise.
 5. Nothing: the caller decides (U7.R13).
@@ -1183,8 +1187,11 @@ without such a `G` and a member of a cohort have no expected window and go on wi
   line says which row of the published chain was compared and why it did not serve:
   `window decision unmatched jobId=… fence=… windowOrdinal=… totalWindows=… publishedGeneration=…
   governingVersion=… stored=own|reference|none verified=input|named|none contentKey=true|false`.
-  (`verified`: what the recomputation matched: the row's or the reference's own input hash, the named decision's
-  as well, or nothing.)
+  (`verified`: `input` when the row's or the reference's own input hash is the recomputed one; `named` when, for
+  a reference, the decision it names is also verified for the input by the three conditions of U7.R10, so that
+  only the recorded output differs; `none` otherwise. Where the published chain is not whole (U7.R9) no version
+  governs the window and nothing was compared: the line reads `governingVersion=none stored=none verified=none`.
+  Section 14, B4 and B5.)
 - The code is terminal: `FailureRecord.terminal` holds for it (`FailureRecord.scala:16-18`), so the job is `Failed`
   at once, whatever its attempts (`Database.scala:904-912`). It is not one of the codes that end the worker
   (`Models.scala:902`), no storage failure and no provider failure (`ProviderBackoff.scala:45-52`).
@@ -2853,6 +2860,17 @@ found sixteen differences; two change a sentence here, and no requirement:
 |---|---|---|
 | B1 | The plan's D10: cases of three contracts (their ClickHouse legs too) and 18 test doubles call `windowWork` with a decision's key and expect today's reuse, and `WindowReuseContract` is to hold unchanged (10.2) | U7.R11's sentence on `windowWork`: it is not changed for any key; the decision's read is a member beside it |
 | B2 | The plan's D14: a failed job's lane waits the failure back-off | 8.2 lists it |
+
+**During the build** (2026-12-05; slices S3, the start that retargets, and S4, the read of a window's decision).
+Sentences that said of the existing code what it does not do, or left a reading open; cases of the slices observed
+them, and no requirement changes:
+
+| | What it is | What changed |
+|---|---|---|
+| B3 | 3.4 said that a pending "Switch without backfill" applied after the start is refused `conflict`. A case in `OwnerProfileSwitchHttpTest` observed `unavailable` after one retargeting start, and `conflict` only after a return: `plan` checks the space before it compares the selection | 3.4's sentence gives both codes and when each is answered; the rebuild's preview is `conflict` as written (a case in `ReindexCohortTest`). Either way the selection is not applied, which is what U7.R6 holds |
+| B4 | U7.R13's line: the parenthesis on `verified` could be read as "the named decision's input hash matched", whatever job the decision is of. Slice S4 built `named` as "the named decision is verified for the input" (U7.R10's three conditions): a reference to a decision of another session or annotation identity whose hash matches, a state that only a fixture writes, reads `input` | The parenthesis says what each value means, as built. The other reading would cost two more joins in the read of a reference for a state no writer makes |
+| B5 | U7.R13's line did not say what it prints where the published chain is not whole | `governingVersion=none stored=none verified=none`: no version governs, nothing was compared |
+| B6 | U7.R11, step 4, gave the candidate's content key as a hash of the input for every key. Slice S4 asks the lookup only for a key that carries a content hash, as `windowWork` does; the two agree for every key the worker builds | Step 4 says so |
 
 The other differences are rulings on the build and on the test fixtures and change no sentence of this document:
 the citations are read by their text (the lines moved); the fixtures of the PostgreSQL suites kept the profile

@@ -32,10 +32,11 @@ let
     readinessTimeoutSeconds = lib.mkOption { type = lib.types.ints.positive; default = 600; description = "How long the unit's readiness check waits for the server's health and served name. The requests it makes after them of a server that reports a manifest (the manifest, a probe embedding, the probe's text without dimensions where they are sent, and for another width) are outside this value: each blocking socket operation of such a request waits at most 60 seconds, a request as a whole has no bound of its own, and what bounds the start is the unit's start timeout, this value and 30 seconds."; };
   } // lib.optionalAttrs (role == "embedding") {
     manifest = {
-      name = lib.mkOption { type = lib.types.str; description = "The model's name for people, in the manifest the server reports. Everything else of the manifest is derived: the space from the Chronicle embedding profile and the generated revision, the details from the weights, the runtime, dtype and maxModelLength."; };
+      name = lib.mkOption { type = lib.types.str; description = "The model's name for people, in the manifest the server reports. Everything of the manifest but this block's options is derived: the space from the Chronicle embedding profile and the generated revision, the details from the weights, dtype and maxModelLength."; };
       nativeDimensions = lib.mkOption { type = lib.types.ints.positive; description = "The width the model computes. Fewer embedding dimensions than these make the server cut every vector to them and normalise it."; };
       matryoshka = lib.mkOption { type = lib.types.listOf lib.types.ints.positive; description = "The widths the model was trained to be cut to, each by keeping the leading components and normalising; empty for a model trained for none. Embedding dimensions other than the native ones must be one of them. The server is told the embedding dimensions as its one width, whatever this list holds; the unit's readiness check asks the started server for the first of these widths that is not the embedding dimensions (without one, for half the embedding dimensions and at least 1, so that a model of one dimension is asked for its own width), and once without dimensions where they are sent with a request. A vector of another width than the embedding dimensions in an answer, no answer and a redirect fail the start; a refusal, a vector of the embedding dimensions and an answer without a vector pass. This is a check by sample: what makes the server refuse other widths is that it is told its one width."; };
       pooling = lib.mkOption { type = lib.types.str; description = "The pooling of the model's vectors as the manifest states it, for example mean. It describes the model; it configures nothing."; };
+      runtime = lib.mkOption { type = lib.types.str; description = "The runtime as the manifest states it for people, for example vLLM 0.34.0. It describes the server; it configures nothing."; };
     };
   };
   definitions = role:
@@ -44,17 +45,23 @@ let
       unit = "chronicle-model-${role}";
       root = "/var/lib/${unit}";
       weights = { inherit (model) repository revision files; };
+      # What the generated revision is a hash of, under a label that names its content. The annotation role's holds
+      # its runtime: the image's reference, or the native package's store path. The embedding role's holds none and
+      # has a label of its own: its revision names an embedding space, by the weights and what changes the vectors
+      # by design, and a changed image or package of the embedding runtime leaves that name as it is. The unchanged
+      # name does not show that the changed runtime's vectors fit an index the earlier one built: the comparison of
+      # the two runtimes (chronicle/scripts/compare-embedding-runtimes.py) is run for that.
+      profileLabel = if role == "embedding" then "chronicle-embedding-profile-v2" else "chronicle-vllm-profile-v1";
       profileIdentity = {
-        version = "chronicle-vllm-profile-v1";
+        version = profileLabel;
         inherit weights;
-        runtime = if model.backend == "container" then model.image else toString model.package;
         inherit (model) dtype enforceEager maxModelLength trustRemoteCode tensorParallelSize;
         runner = if role == "annotation" then "generate" else "pooling";
         defaultChatTemplateKwargs = lib.optionalAttrs (role == "annotation") { enable_thinking = false; };
         embeddingProfile = if role == "embedding" then { inherit (cfg.embedding) dimensions sendDimensions queryPrefix documentPrefix; } else null;
-      };
+      } // lib.optionalAttrs (role == "annotation") { runtime = if model.backend == "container" then model.image else toString model.package; };
       managedEndpoint = "http://127.0.0.1:${toString model.port}/v1/${if role == "annotation" then "chat/completions" else "embeddings"}";
-      managedRevision = "${model.revision}:chronicle-vllm-profile-v1:${builtins.hashString "sha256" (builtins.toJSON profileIdentity)}";
+      managedRevision = "${model.revision}:${profileLabel}:${builtins.hashString "sha256" (builtins.toJSON profileIdentity)}";
       # embedding-manifest-v1, what the server reports of itself. `weights` is the launcher's identity of the list.
       manifestDocument = pkgs.writeText "${unit}-manifest.json" (builtins.toJSON {
         format = "embedding-manifest-v1";
@@ -63,9 +70,8 @@ let
         inherit (cfg.embedding) dimensions sendDimensions queryPrefix documentPrefix;
         normalization = "cosine";
         details = {
-          inherit (model.manifest) name pooling nativeDimensions matryoshka;
+          inherit (model.manifest) name pooling runtime nativeDimensions matryoshka;
           weights = builtins.hashString "sha256" (builtins.toJSON weights);
-          inherit (profileIdentity) runtime;
           inherit (model) dtype;
           maxInputTokens = model.maxModelLength;
         };

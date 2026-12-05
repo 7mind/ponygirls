@@ -73,6 +73,7 @@ object HttpEmbeddingService {
     * a manifest of another id than the bound one, and again when it goes on to report one of a third id, `Restored`
     * when it reports the bound manifest after either. It is told nothing of the state a binding starts in, and nothing
     * while a question confirms the state. A sink that fails loses that event: the state is kept, and the watch goes on.
+    * The state changes before its event is told, and a binding released in between has told nothing of that transition.
     *
     * `config` when `transport` is outside its own bounds ([[EmbeddingTransport.validate]]), the manifest URL is no
     * full HTTP URL or differs from the operation's in origin, or the interval or the deadline is not positive: a
