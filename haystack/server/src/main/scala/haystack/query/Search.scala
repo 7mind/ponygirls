@@ -61,13 +61,13 @@ object Search {
       Integer.signum(key) * (if (sort.field == "key") direction else 1)
     }
   }
-  private def summary(s: StoredItem): SearchSummary = {
+  private[query] def summary(s: StoredItem): SearchSummary = {
     val d = s.document
     SearchSummary(s.key.project, s.key.item, s.revision, d.title, d.docType, d.status, d.importance,
       d.humanAttention, d.tags, s.metadata.modifiedAt, s.metadata.modifiedBy)
   }
   /** A lossless JSON array is also an unambiguous length-delimited fingerprint input. */
-  private def quote(s: String): String = {
+  private[query] def quote(s: String): String = {
     val out = new java.lang.StringBuilder("\"")
     s.foreach {
       case '"' => out.append("\\\"")
@@ -100,22 +100,30 @@ object Search {
       }
       if (values(0) != CursorVersion || values(1) != fp) bad()
       val p = SearchPosition(values(2), values(3), values(4))
-      QualifiedId.encodeComponent(p.project); QualifiedId.encodeComponent(p.item)
-      sort.field match {
-        case "key" | "project" => if (p.value != p.project) bad()
-        case "revision" => if (!p.value.matches("[1-9][0-9]*") || p.value.toLongOption.isEmpty) bad()
-        case "modified-at" =>
-          // Metadata is an Instant and can carry all nine fractional digits.
-          // Query literals remain the documented RFC3339 microsecond subset.
-          if (!p.value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z") ||
-              p.value.startsWith("0000-") || Instant.parse(p.value).toString != p.value) bad()
-        case "human-attention" => if (!Set("required", "cleared").contains(p.value)) bad()
-        case _ =>
-          val max = if (sort.field == "title") 512 else 128
-          if (p.value.isEmpty || p.value.length > max) bad()
-      }
+      checkPosition(p, sort)
       p
     } catch { case _: InvalidCursor => bad(); case NonFatal(_) => bad() }
+  }
+  /** Whether the text is an instant as a cursor carries one: `Instant.toString` of a time from year 1 on. */
+  private[query] def cursorInstant(value: String): Boolean =
+    // Metadata is an Instant and can carry all nine fractional digits.
+    // Query literals remain the documented RFC3339 microsecond subset.
+    value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z") &&
+      !value.startsWith("0000-") && Instant.parse(value).toString == value
+  /** The checks of a cursor's position under `sort`: its key components and its saved primary value. It throws for a
+    * position no summary has. */
+  private[query] def checkPosition(p: SearchPosition, sort: SearchSort): Unit = {
+    def bad(): Nothing = throw new InvalidCursor()
+    QualifiedId.encodeComponent(p.project); QualifiedId.encodeComponent(p.item)
+    sort.field match {
+      case "key" | "project" => if (p.value != p.project) bad()
+      case "revision" => if (!p.value.matches("[1-9][0-9]*") || p.value.toLongOption.isEmpty) bad()
+      case "modified-at" => if (!cursorInstant(p.value)) bad()
+      case "human-attention" => if (!Set("required", "cleared").contains(p.value)) bad()
+      case _ =>
+        val max = if (sort.field == "title") 512 else 128
+        if (p.value.isEmpty || p.value.length > max) bad()
+    }
   }
   def search(items: Vector[StoredItem], input: SearchInput): SearchResult = search(items, input, _ => true)
   /** `indexable`: whether an item's text may be found by its words now (`Evaluator.evaluate`). */

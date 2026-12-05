@@ -13,7 +13,7 @@
 .query-suggest p { padding: var(--space-2) var(--space-3); font-size: var(--text-xs); color: var(--text-muted); }
 
 /* ── Filter shortcuts ──────────────────────────────────────────────────── */
-.browse .filter:disabled { opacity: 0.5; cursor: not-allowed; }
+:is(.browse, .retrieve) .filter:disabled { opacity: 0.5; cursor: not-allowed; }
 .link-button { min-height: var(--control-h-sm); border: 0; background: none; padding: 0; color: var(--accent); font-size: inherit; cursor: pointer; }
 .link-button:hover { text-decoration: underline; }
 
@@ -58,7 +58,7 @@ th:not([aria-sort]) .th-sort:is(:hover, :focus-visible)::after { content: "↕";
 .th-sort:disabled { cursor: not-allowed; }
 
 /* ── Query syntax dialog ──────────────────────────────────────────────── */
-.syntax-dl code, .browse .dialog-body code { background: var(--bg-sunken); border-radius: var(--radius-sm); padding: 0 var(--space-1); color: var(--text); }
+.syntax-dl code, :is(.browse, .retrieve) .dialog-body code { background: var(--bg-sunken); border-radius: var(--radius-sm); padding: 0 var(--space-1); color: var(--text); }
 
 /* 1024: the table stays a table; Project and Rev hide (components.css .hide-md), tags show one chip. */
 @media (max-width: 1100px) {
@@ -77,4 +77,6 @@ th:not([aria-sort]) .th-sort:is(:hover, :focus-visible)::after { content: "↕";
   .browse .viewbar { gap: var(--space-2); }
   .browse .viewbar-meta { display: none; min-width: 0; }
   .browse .querybar { min-width: 0; }
+  /* The shortcut row holds the List and Cards switch here (Browse.tsx): its end wraps under the shortcuts. */
+  .sortline { flex-wrap: wrap; justify-content: flex-end; }
 }

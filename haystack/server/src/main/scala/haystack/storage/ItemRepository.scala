@@ -53,6 +53,19 @@ trait ItemRepository {
     }
     values.distinct.sortWith(haystack.query.Search.compareSearchText(_,_)<0).take(100)
   }
+  /** One page of the unified search (`docs/drafts/20261204-2350-haystack-find-spec.md`), read in one unit of work that
+    * only reads: the nearest sets of the input's search texts from the index of this store, the selection, the order,
+    * `total`, `pending` and the evidence are all of one state between two commits (the in-memory repository: of one
+    * state of the items and of the index's rows; an account's indexing preference is read at each use, and the
+    * free-text atoms ask each account once a call). `input` is the service's plan of a
+    * valid request; one that breaks its invariants is refused, never answered. A search text matches by its words,
+    * which follow the accounts' indexing preferences as `search`'s free-text atoms do, by membership in its nearest
+    * set, which follows the index's own rule for a publication, or by either, as `input.mode` says; no other
+    * predicate depends on a preference. Rows are in relevance order (score, then newest, then key by UTF-8 bytes) or
+    * in the column order of `search`; `more` says whether rows follow the page at that state. An input with vectors on
+    * a repository that projects into no index, or whose index has no profile, fails
+    * `RetrievalError.unavailable(NotConfigured)`. Every other failure is the store's own, as for `search`. */
+  def find(input: haystack.query.FindInput): IO[haystack.query.FindPage]
   /** Includes terminal validation/CAS outcomes. An IO failure is uncertain,
     * never permission to retry under a new identity. */
   def commit(operation: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess]
@@ -79,7 +92,7 @@ private[storage] object Mutation {
   * `rows`: what the repository stores. Repositories over the same rows see the same items and recorded writes, as two
   * PostgreSQL repositories of one database do. `projection`: the corpus policy and the in-memory index that commits
   * project into; a commit then runs inside one unit of work of that index and keeps nothing when the index refuses the
-  * projection. `indexing`: the accounts' indexing preferences that `search` reads for free-text atoms.
+  * projection. `indexing`: the accounts' indexing preferences that `search` and `find` read for free-text atoms.
   *
   * What it keeps of a revision is what every store keeps, the canonical text, and each read returns the item as that
   * text reads (`DocumentCodec.decodeStored`), never the document of the request that wrote it: the members of a
@@ -105,6 +118,19 @@ final class MemoryItemRepository(rows: MemoryItemRepository.Rows, projection: Op
       val asked = scala.collection.mutable.Map.empty[String, Boolean]
       def allows(owner: String): Boolean = asked.getOrElseUpdate(owner, accounts.allows(owner))
       haystack.query.Search.search(latest(rows.state), input, item => allows(item.metadata.createdBy) && allows(item.metadata.modifiedBy))
+    }
+  }
+  def find(input: haystack.query.FindInput): IO[haystack.query.FindPage] = IO.blocking {
+    // Each account is asked once for a find, as `search` asks.
+    val asked = scala.collection.mutable.Map.empty[String, Boolean]
+    val indexable: StoredItem => Boolean = indexing.fold((_: StoredItem) => true) { accounts =>
+      def allows(owner: String): Boolean = asked.getOrElseUpdate(owner, accounts.allows(owner))
+      item => allows(item.metadata.createdBy) && allows(item.metadata.modifiedBy)
+    }
+    // No commit is in progress while the index is read: commits run inside a unit of work of the same index.
+    projection match {
+      case Some((_, index)) => index.read(view => haystack.query.FindKernel.answer(latest(rows.state), input, Some(view), indexable))
+      case None => haystack.query.FindKernel.answer(latest(rows.state), input, None, indexable)
     }
   }
   /** One unit of work: alone on the rows and, where the repository projects, inside one unit of work of the index. */
