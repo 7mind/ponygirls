@@ -46,7 +46,9 @@ level; with the 272,000 window it never does):
    estimate (characters / 4). This is what a provider's prefix cache cannot serve after the batch. And the same
    summed per 1,000 requests.
 3. Beside them: entries per batch; the share of batches with exactly 16, with more than 16 and with exactly 64
-   entries; released per batch; requests per compaction; requests the provider counted above 95% of the window.
+   entries; released per batch; requests per compaction; requests the provider counted above 95% of the window,
+   and how many of those lie outside stretches in which Pi was holding compaction back (the session ran more
+   than 6,000 tokens above its compaction level there without compacting).
 
 Two comparisons, the first of which carries the conclusion:
 
@@ -89,6 +91,7 @@ days. One session holds 35% of the batches and three hold 56%.
 | Compactions | 451 | 451 | 448 |
 | Requests per compaction | 553 | 553 | 557 |
 | Requests counted above 95% of the window | 23 | 23 | 35 |
+| of them where Pi was not holding compaction back | 0 | 0 | 0 |
 
 - **The control holds.** The replay under 16 makes 9,189 batches where the sessions made 9,207, and agrees in
   every other row to within half a percent. In 74 of the 75 sessions it is the session batch for batch: turn,
@@ -99,8 +102,8 @@ days. One session holds 35% of the batches and three hold 56%.
   median nearly unchanged (23,585, -8%), re-read after batches per 1,000 requests 1.24 million (-53%), 448
   compactions against 451. It is the forecast of the earlier replay
   ([results](20261205-0110-archive-replay-results.md)), made again on today's sessions.
-- **Requests above 95% of the window**: 23 in the sessions, all in one session's stretch in which Pi was not
-  compacting; the replay under 64 has 35 there. Outside that stretch there is none on either side.
+- **Requests above 95% of the window**: 23 in the sessions, all in one session's stretches in which Pi was
+  holding compaction back; the replay under 64 has 35 there. Outside such stretches there is none in any column.
 - **Which bound explains the batches**: either 6,810; only 16: 2,397 (26.0% of the batches were held to 16 with
   more waiting); only 64: 0; neither: 0.
 
@@ -120,19 +123,27 @@ The sessions by model (stretches in which the archive can fire):
 ## How it will be read
 
 The thresholds are the assistant's, set before any session ran under the new bound; the owner can replace them.
+Every rule is applied to the columns "from the instant on", over the stretches in which the archive can fire:
+the sessions against their replay under 16. Sessions still on the old bound are in both columns alike, so the
+rules err towards "no effect". The column for the sessions that show the new bound is given beside them and
+carries no verdict: it leaves out sessions under 64 in which no batch happened to exceed 16 entries.
 
 1. **Enough to read.** At least 500 batches from the instant on, in at least 8 sessions. With fewer the report
    is given as preliminary and none of the rules below is applied.
 2. **The new bound is in use.** Of the batches from the instant on that only one bound explains, at least half
-   are explained by 64 alone. If not, most of the period still ran under 16: the report says so and the
-   comparison waits for the old processes to end.
+   are explained by 64 alone (with the shares of the forecast, that is about two thirds of the batches made
+   under 64). If not, most of the period still ran under 16: the report says so and the comparison waits for the
+   old processes to end.
 3. **Batches.** As forecast: the sessions make at least 7% fewer batches than their replay under 16 (half of
    the forecast). No effect: within 3% of it. In between: reported without a verdict.
-4. **Re-read.** As forecast: at least 25% less re-read after batches per 1,000 requests than the replay under 16.
-5. **Harm.** Either of these is reported to the owner with the sessions it lies in, and the fallback named in
-   the replay results is a bound of 32: more than 10% fewer requests per compaction than the replay under 16;
-   or requests above 95% of the window, outside stretches in which Pi was not compacting, where the replay
-   under 16 has none.
+4. **Re-read.** As forecast: at least 25% less re-read after batches per 1,000 requests than the replay under
+   16 (half of the forecast).
+5. **Harm.** Either of these is reported to the owner with the sessions it lies in; the fallback named in the
+   replay results is a bound of 32.
+   - More than 10% fewer requests per compaction than the replay under 16, where that replay has at least 20
+     compactions in the period; with fewer, the two counts are given without a verdict.
+   - Any request above 95% of the window where Pi was not holding compaction back (the last row of the table),
+     while the replay under 16 has none.
 6. Sizes need no replay and are reported as they are: with 64 in use, batches of more than 16 entries exist
    (forecast: one in eight), and batches of exactly 16 are no longer a quarter of all (forecast: 0.4%).
 
@@ -157,7 +168,7 @@ The thresholds are the assistant's, set before any session ran under the new bou
   replayed under 16: usage at every request, every batch and every compaction equal an emulation under 16. For
   each batch the check names the bound that explains it: under 64 never the old one alone, and in the session
   that changes never the new one alone before the change or the old one alone after it.
-- **Planted defects.** 40 single defects in the code added for this comparison; each fails a case.
+- **Planted defects.** 44 single defects in the code added for this comparison; each fails a case.
 - **The instrument as it was.** With the calibration of the earlier grid, the instrument of today under Pi
   1.8.0 gives every figure of that grid (Pi 1.7.0) for 45 of 45 unchanged sessions under both bounds.
 - **The real stream, teacher-forced**, on the 75 sessions: 9,207 of 9,207 batches entry for entry; Pi's estimate
@@ -166,8 +177,9 @@ The thresholds are the assistant's, set before any session ran under the new bou
   shows the replay under 16 equal to the sessions in every row. A session file that ends inside a line is cut at
   its last line feed; a session without an archive is left out.
 - **A defect found on the way.** One session of 4 December could not be read: `node:readline` ends a line at
-  U+2028 and U+2029 as well, which JSON leaves unescaped inside a string. Both tools now split at line feeds
-  only, as Pi does; the 74 other traces are byte for byte what they were.
+  U+2028 and U+2029 as well, which JSON leaves unescaped inside a string, and that session holds one U+2028 in
+  a tool result (the only one of the 492 session files on this host with such a character). Both tools now
+  split at line feeds only, as Pi does; the 74 other traces are byte for byte what they were.
 - **A limit found on the way**, on a claim of the earlier results: with the growth density a quarter off, the
   replay's counts stayed within 0.5% of the window of an emulation's in nine runs. On the scripted session whose
   bound changes, the cell 1,024 / 256 is 2.5% of the window off at the typical request (batches and compactions

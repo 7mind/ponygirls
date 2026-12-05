@@ -967,18 +967,20 @@ async function selftest([archiveArg]) {
     { file: 'two', models: ['m/first'], compactions: [{ at: 40, ts: late }], assistants: [request(10, 0, early), request(20, 0, late, true, 270000)], turns: [ownTurn(10, 0, early, 0, [0, 0], 0), ownTurn(20, 0, late, 0, [0, 0], 0)] },
     { file: 'three', models: ['m/first'], compactions: [{ at: 50, ts: late }], assistants: [request(10, 0, instant), request(60, 0, late)], turns: [ownTurn(10, 0, instant, 0, [0, 0], 0), ownTurn(60, 0, late, 16, [0, 8000], 6000)] },
   ];
-  const handRegimes = { one: { parts: [{ from: 0, to: 100, window: 872000 }, { from: 101, to: 200, window: 1000000 }] }, two: { parts: [{ from: 0, to: 50, window: 272000 }] },
+  // In the second stretch of session one Pi held compaction back: the session ran 40,000 above its level there.
+  const handRegimes = { one: { parts: [{ from: 0, to: 100, window: 872000, configured: 772000, threshold: 772000 + CHECK_TOLERANCE }, { from: 101, to: 200, window: 1000000, configured: 900000, threshold: 940000 }] }, two: { parts: [{ from: 0, to: 50, window: 272000 }] },
     three: { parts: [{ from: 0, to: 50, window: 272000 }, { from: 51, to: 100, window: 1000000 }] } };
   const handSessions = handTraces.map((each) => sessionOf(each, handRegimes[each.file]));
-  assert.deepEqual(handSessions[2], { file: 'three', requests: [{ ts: instant, model: 'm/first', window: 272000, near: false }, { ts: late, model: 'm/first', window: 1000000, near: false }],
+  assert.deepEqual(handSessions[0].requests.map((each) => each.held), [false, false, true, true, true]);
+  assert.deepEqual(handSessions[2], { file: 'three', requests: [{ ts: instant, model: 'm/first', window: 272000, near: false, held: false }, { ts: late, model: 'm/first', window: 1000000, near: false, held: false }],
     batches: [{ ts: late, model: 'm/first', window: 1000000, targets: 16, release: 8000, reread: 6000 }], compactions: [{ ts: late, window: 272000 }] });
   const byPeriod = batchStats(handSessions, '2026-12-05T12:00:00Z', new Set(['three']));
   const totalsOf = ({ models, ...rest }) => rest;
   assert.deepEqual(Object.keys(byPeriod.periods).sort(), ['after', 'afterShown', 'before']);
-  assert.deepEqual(totalsOf(byPeriod.periods.before.active), { sessions: 1, requests: 2, nearWindow: 0, batches: 1, entries: 16, release: 10000, reread: 50000, atOldBound: 1, aboveOldBound: 0, atNewBound: 0, aboveNewBound: 0, largest: 16, compactions: 1, releaseMedian: 10000, rereadMedian: 50000 });
-  assert.deepEqual(totalsOf(byPeriod.periods.after.active), { sessions: 2, requests: 4, nearWindow: 1, batches: 4, entries: 123, release: 95000, reread: 40000, atOldBound: 1, aboveOldBound: 2, atNewBound: 1, aboveNewBound: 0, largest: 64, compactions: 0, releaseMedian: 30000, rereadMedian: 10000 });
-  assert.deepEqual(totalsOf(byPeriod.periods.afterShown.active), { sessions: 1, requests: 1, nearWindow: 0, batches: 1, entries: 16, release: 8000, reread: 6000, atOldBound: 1, aboveOldBound: 0, atNewBound: 0, aboveNewBound: 0, largest: 16, compactions: 0, releaseMedian: 8000, rereadMedian: 6000 });
-  assert.deepEqual(['before', 'after', 'afterShown'].map((period) => { const all = byPeriod.periods[period].all; return [all.requests, all.compactions, all.batches, all.nearWindow]; }), [[3, 1, 1, 0], [6, 2, 4, 2], [2, 1, 1, 0]]);
+  assert.deepEqual(totalsOf(byPeriod.periods.before.active), { sessions: 1, requests: 2, nearWindow: 0, nearWindowFree: 0, batches: 1, entries: 16, release: 10000, reread: 50000, atOldBound: 1, aboveOldBound: 0, atNewBound: 0, aboveNewBound: 0, largest: 16, compactions: 1, releaseMedian: 10000, rereadMedian: 50000 });
+  assert.deepEqual(totalsOf(byPeriod.periods.after.active), { sessions: 2, requests: 4, nearWindow: 1, nearWindowFree: 0, batches: 4, entries: 123, release: 95000, reread: 40000, atOldBound: 1, aboveOldBound: 2, atNewBound: 1, aboveNewBound: 0, largest: 64, compactions: 0, releaseMedian: 30000, rereadMedian: 10000 });
+  assert.deepEqual(totalsOf(byPeriod.periods.afterShown.active), { sessions: 1, requests: 1, nearWindow: 0, nearWindowFree: 0, batches: 1, entries: 16, release: 8000, reread: 6000, atOldBound: 1, aboveOldBound: 0, atNewBound: 0, aboveNewBound: 0, largest: 16, compactions: 0, releaseMedian: 8000, rereadMedian: 6000 });
+  assert.deepEqual(['before', 'after', 'afterShown'].map((period) => { const all = byPeriod.periods[period].all; return [all.requests, all.compactions, all.batches, all.nearWindow, all.nearWindowFree]; }), [[3, 1, 1, 0, 0], [6, 2, 4, 2, 1], [2, 1, 1, 0, 0]]);
   assert.deepEqual(byPeriod.periods.after.active.models, { 'm/second': { requests: 3, batches: 3, entries: 107, release: 87000, reread: 34000 }, 'm/first': { requests: 1, batches: 1, entries: 16, release: 8000, reread: 6000 } });
   assert.deepEqual(byPeriod.sessions, [{ file: 'one', period: 'before', batches: 1, atOldBound: 1, aboveOldBound: 0, largest: 16 }, { file: 'one', period: 'after', batches: 3, atOldBound: 0, aboveOldBound: 2, largest: 64 },
     { file: 'three', period: 'after', batches: 1, atOldBound: 1, aboveOldBound: 0, largest: 16 }]);
@@ -987,9 +989,9 @@ async function selftest([archiveArg]) {
   // A replay of session one under the old bound: its batches by the turn they follow, a compaction of its own, a request it counts near the window.
   const underOld = replayedSessionOf(handTraces[0], handRegimes.one, { batchLog: [[10, 16, 10000, 50000], [110, 16, 12000, 20000], [120, 16, 11000, 90000], [130, 11, 9000, 70000]], compactionLog: [['2026-12-05T00:00:00.000Z', 872000], [late, 1000000]], nearLog: [130] });
   assert.deepEqual(underOld.batches.map((batch) => [batch.ts, batch.model, batch.window, batch.targets, batch.release, batch.reread]), [[early, 'm/first', 872000, 16, 10000, 50000], [late, 'm/second', 1000000, 16, 12000, 20000], [late, 'm/second', 1000000, 16, 11000, 90000], [late, 'm/second', 1000000, 11, 9000, 70000]]);
-  assert.deepEqual([underOld.requests.length, underOld.requests.map((each) => each.near), underOld.compactions], [5, [false, false, false, false, true], [{ ts: '2026-12-05T00:00:00.000Z', window: 872000 }, { ts: late, window: 1000000 }]]);
+  assert.deepEqual([underOld.requests.length, underOld.requests.map((each) => each.near), underOld.requests.map((each) => each.held), underOld.compactions], [5, [false, false, false, false, true], [false, false, true, true, true], [{ ts: '2026-12-05T00:00:00.000Z', window: 872000 }, { ts: late, window: 1000000 }]]);
   const replayedAfter = batchStats([underOld], '2026-12-05T12:00:00Z').periods.after.active;
-  assert.deepEqual([replayedAfter.requests, replayedAfter.batches, replayedAfter.entries, replayedAfter.reread, replayedAfter.atOldBound, replayedAfter.aboveOldBound, replayedAfter.compactions, replayedAfter.nearWindow, replayedAfter.rereadMedian], [3, 3, 43, 180000, 2, 0, 1, 1, 70000]);
+  assert.deepEqual([replayedAfter.requests, replayedAfter.batches, replayedAfter.entries, replayedAfter.reread, replayedAfter.atOldBound, replayedAfter.aboveOldBound, replayedAfter.compactions, replayedAfter.nearWindow, replayedAfter.nearWindowFree, replayedAfter.rereadMedian], [3, 3, 43, 180000, 2, 0, 1, 1, 0, 70000]);
   // Which bound explains the batches, from what the teacher-forced check logs, by period and by session.
   const which = boundsShown(handTraces, new Map([['one', { batchLog: [[10, 'oldOnly'], [110, 'newOnly'], [120, 'newOnly'], [130, 'either']] }], ['three', { batchLog: [[60, 'oldOnly']] }]]), '2026-12-05T12:00:00Z');
   assert.deepEqual([which.periods, [...which.shown], which.perSession.get('one'), which.perSession.get('two'), which.perSession.get('three')],
@@ -1022,15 +1024,18 @@ async function selftest([archiveArg]) {
 const NEAR_WINDOW = 0.95;
 /** Whether the archive can fire in a context window: its trigger lies below the level at which Pi compacts. */
 const archiveFires = (window) => HIGH * window < window - COMPACTION_SETTINGS.reserveTokens;
+/** Whether the session ran above its compaction level in this stretch without compacting: Pi was holding compaction back there. */
+const heldBack = (part) => part.threshold - part.configured > CHECK_TOLERANCE;
 /**
  * A session as the batches report reads it, from its trace: its requests with a usage figure, its batches and its
  * compactions, each with its date and the context window of its stretch. `near`: the provider counted the request
- * above 95% of the window. A compaction belongs to the stretch it ends.
+ * above 95% of the window; `held`: in a stretch in which Pi was holding compaction back. A compaction belongs to the
+ * stretch it ends.
  */
 export function sessionOf(traceData, regimes) {
   const partAt = partFinder(regimes);
   return { file: traceData.file,
-    requests: traceData.assistants.filter((a) => a.valid).map((a) => { const window = partAt(a.at).window; return { ts: a.ts, model: traceData.models[a.model], window, near: a.usage > NEAR_WINDOW * window }; }),
+    requests: traceData.assistants.filter((a) => a.valid).map((a) => { const part = partAt(a.at); return { ts: a.ts, model: traceData.models[a.model], window: part.window, near: a.usage > NEAR_WINDOW * part.window, held: heldBack(part) }; }),
     batches: traceData.turns.filter((turn) => turn.batch > 0).map((turn) => ({ ts: turn.ts, model: traceData.models[turn.model], window: partAt(turn.a).window, targets: turn.batch, release: turn.saving[0] + turn.saving[1], reread: turn.reread })),
     compactions: traceData.compactions.map((compaction) => ({ ts: compaction.ts, window: partAt(compaction.at - 1).window })) };
 }
@@ -1038,7 +1043,7 @@ export function sessionOf(traceData, regimes) {
 export function replayedSessionOf(traceData, regimes, run) {
   const partAt = partFinder(regimes), turnAt = new Map(traceData.turns.map((turn) => [turn.a, turn])), near = new Set(run.nearLog);
   return { file: traceData.file,
-    requests: traceData.assistants.filter((a) => a.valid).map((a) => ({ ts: a.ts, model: traceData.models[a.model], window: partAt(a.at).window, near: near.has(a.at) })),
+    requests: traceData.assistants.filter((a) => a.valid).map((a) => { const part = partAt(a.at); return { ts: a.ts, model: traceData.models[a.model], window: part.window, near: near.has(a.at), held: heldBack(part) }; }),
     batches: run.batchLog.map(([a, targets, release, reread]) => { const turn = turnAt.get(a); return { ts: turn.ts, model: traceData.models[turn.model], window: partAt(a).window, targets, release, reread }; }),
     compactions: run.compactionLog.map(([ts, window]) => ({ ts, window })) };
 }
@@ -1046,13 +1051,14 @@ export function replayedSessionOf(traceData, regimes, run) {
  * What the archive did in these sessions. Without `since` one period, `all`. With it: `before` the instant, `after`
  * from it on, and `afterShown`, the part of `after` that lies in the sessions named in `shown`. A batch and a request
  * belong to the period of their response's date, a compaction to its own date. Per period, scope `active` counts the
- * stretches whose context window lets the archive fire and `all` every stretch. `sessions` lists, per session and
- * period, its batches by size.
+ * stretches whose context window lets the archive fire and `all` every stretch. `nearWindow`: requests counted above
+ * 95% of the window; `nearWindowFree`: those of them outside stretches in which Pi was holding compaction back.
+ * `sessions` lists, per session and period, its batches by size.
  */
 export function batchStats(sessions, since, shown = new Set()) {
   const cut = since === null ? null : Date.parse(since);
   if (cut !== null && Number.isNaN(cut)) throw Error(`Not an instant: ${since}`);
-  const blank = () => ({ sessions: new Set(), requests: 0, nearWindow: 0, batches: 0, entries: 0, release: 0, reread: 0, releases: [], rereads: [], atOldBound: 0, aboveOldBound: 0, atNewBound: 0, aboveNewBound: 0, largest: 0, compactions: 0, models: {} });
+  const blank = () => ({ sessions: new Set(), requests: 0, nearWindow: 0, nearWindowFree: 0, batches: 0, entries: 0, release: 0, reread: 0, releases: [], rereads: [], atOldBound: 0, aboveOldBound: 0, atNewBound: 0, aboveNewBound: 0, largest: 0, compactions: 0, models: {} });
   const periods = {}, rows = [];
   const slot = (period, scope) => (periods[period] ??= { all: blank(), active: blank() })[scope];
   for (const session of sessions) {
@@ -1060,7 +1066,7 @@ export function batchStats(sessions, since, shown = new Set()) {
     const each = (item, apply) => { for (const period of periodsOf(item.ts)) for (const scope of archiveFires(item.window) ? ['all', 'active'] : ['all']) apply(slot(period, scope)); };
     const modelIn = (into, model) => into.models[model] ??= { requests: 0, batches: 0, entries: 0, release: 0, reread: 0 };
     const mine = {};
-    for (const request of session.requests) each(request, (into) => { into.requests++; modelIn(into, request.model).requests++; if (request.near) into.nearWindow++; });
+    for (const request of session.requests) each(request, (into) => { into.requests++; modelIn(into, request.model).requests++; if (request.near) { into.nearWindow++; if (!request.held) into.nearWindowFree++; } });
     for (const batch of session.batches) {
       each(batch, (into) => {
         const model = modelIn(into, batch.model);
@@ -1142,6 +1148,7 @@ function batches([traceDir, calibrationFile, sinceArg = '-', simDir = null, veri
       row('Compactions', (stats) => String(stats.compactions)),
       row('Requests per compaction', (stats) => per(stats.requests, stats.compactions)),
       row('Requests counted above 95% of the window', (stats) => String(stats.nearWindow)),
+      row('of them where Pi was not holding compaction back', (stats) => String(stats.nearWindowFree)),
     ]);
   }
   lines.push('### By model, stretches in which the archive can fire', '');
