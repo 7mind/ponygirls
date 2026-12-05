@@ -30,7 +30,8 @@
 @media(max-width:720px){
   .archive-viewbar{position:static;height:auto;flex-wrap:wrap;padding-top:var(--space-2);padding-bottom:var(--space-2)}
   .archive-viewbar .querybar{flex-basis:100%}
-  .archive-viewbar .viewbar-meta{flex:1;min-width:0;justify-content:flex-start}
+  .archive-viewbar .viewbar-meta{flex:0 0 100%;min-width:0;justify-content:flex-start}
+  .archive-viewbar .segmented{margin-right:auto}
   .archive-table th{top:var(--masthead-h)}
   .archive-view .update-pill{top:calc(var(--masthead-h) + var(--space-6))}
 }

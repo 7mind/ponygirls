@@ -1035,10 +1035,37 @@ SCENES.mnd = async () => {
   }
 };
 
+// ---------------------------------------------------------------- Search view with cards (search unification, unit M1)
+// Needs capture.py --embedding-stub, which seeds the report artifacts of the mockups for this scene (seed.py REPORTS).
+// The files are named like the mockup shots they are compared with.
+SCENES.su = async () => {
+  const ranked = "tag:report quarterly numbers", listed = "access:public tag:report";
+  // Each file with the text it shows (evidence.json), as shot() records it.
+  const record = async (page, name, what) => { await snap(page, name, what); evidence.push({ file: name + ".png", ...(await pageText(page, STATUS_SELECTORS)) }); };
+  const cardsSettled = (page, status) => page.waitForFunction((source) => document.getElementById("result-cards").getAttribute("aria-busy") === "false" &&
+    new RegExp(source).test(document.getElementById("list-status").textContent), status.source, { timeout: 30000 });
+  for (const vp of [VP.d, VP.m]) {
+    const page = await retrieval(vp, "light");
+    await searchText(page, ranked);
+    await record(page, `manure-artifacts-text-${vp.width}`, "Artifacts: ranked rows, the List | Cards switch on List · " + ranked);
+    await page.getByRole("group", { name: "Presentation" }).getByRole("link", { name: "Cards", exact: true }).click();
+    await cardsSettled(page, /hits ·/);
+    await record(page, `manure-search-results-${vp.width}`, "Search: the same expression as cards, run by the switch · " + ranked);
+    await page.fill("#filter-text", listed); await page.click("#search-submit");
+    await cardsSettled(page, /loaded/);
+    await record(page, `manure-search-catalogue-${vp.width}`, "Search: an expression without search text lists the catalogue as cards · " + listed);
+    await page.fill("#filter-text", ""); await page.click("#search-submit");
+    await page.getByRole("heading", { name: "Search artifacts by words, meaning and attributes", exact: true }).waitFor();
+    await page.locator("#filter-text").blur();
+    await record(page, `manure-search-idle-${vp.width}`, "Search: nothing applied, nothing requested");
+    await page.context().close();
+  }
+};
+
 // ---------------------------------------------------------------- main
 // The scenes after "m3" capture the pre-redesign dashboard (ids and dialogs that UX-M1 replaced); they are
 // kept as the record of the "before" captures and are not run by default.
-const ORDER = ["auth", "m1", "m2", "m3", "mnd", "login", "catalogue", "upload", "detail", "account", "unlock", "viewer", "keyboard", "dark"];
+const ORDER = ["auth", "m1", "m2", "m3", "mnd", "su", "login", "catalogue", "upload", "detail", "account", "unlock", "viewer", "keyboard", "dark"];
 const DEFAULT_SCENES = ["auth", "m1", "m3", "unlock", "viewer"];
 const only = new Set(input.scenes && input.scenes.length ? ["auth", ...input.scenes] : DEFAULT_SCENES);
 for (const name of ORDER) {
