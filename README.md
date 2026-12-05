@@ -66,11 +66,12 @@ implemented by the shared `@ponygirls/pi-ui` kit.
 | `ponygirls-codex-risk-retry` | Automatically requests up to two continuations after Codex’s specific cybersecurity-risk flag, with visible, persisted scope clarification. The budget follows the latest user message on the active branch (or the branch’s entire history when there is no user message), survives reloads and compaction, and respects cancellation. It does not rewrite the task or handle model refusals. |
 | `ponygirls-codex-goals` | Codex-style **session goals** (`/goal`): a persistent objective with a token budget that the model is steered by — and unlike most goal systems, every goal instruction is a visible, persisted message in the session transcript, so nothing is said to the model off the record. |
 | `ponygirls-subagents` | **Supervisor/worker subagents** (`/agents`): durable asynchronous delegation to child agents running in separate processes, with an inspector screen showing the agent tree and live transcripts, attributed messaging, interruption/resumption, optional reviewer validation gates, per-child tool brokering (direct or in a bubblewrap sandbox), and Git worktree workspaces. |
-| [`ponygirls-historian`](nix/pkg/pi-extensions/ponygirls-historian/README.md) | Opt-in, tool-less journal worker for significant research, experiments and discoveries. Shared project journals live outside repositories; explicit provider/model approval, default OFF, evidence-linked revisions and coverage gaps. |
+| [`ponygirls-historian`](nix/pkg/pi-extensions/ponygirls-historian/README.md) | Opt-in, tool-less journal worker for significant research, experiments and discoveries. Shared project journals live outside repositories; default OFF, switched on per session, trusted project or globally with an explicitly selected provider and model; evidence-linked revisions and coverage gaps. |
+| [`ponygirls-chronicle`](nix/pkg/pi-extensions/ponygirls-chronicle/README.md) | The local **Chronicle collector daemon in Pi**: a row in `/pony` and the `/chronicle` pane with its state (collecting, paused, not running, failing), the last scan, the queue and whether the current project is collected; `/chronicle pause`, `resume`, `exclude` and `include` are the collector's own durable controls. It reaches the daemon only by running `chronicle-collector`, and shows a quiet row where no collector is installed or configured. |
 | `ponygirls-bg-tasks` | **Background shell tasks**: a `bg_task` tool for long-running commands, a `/bg` screen to read their terminal output, and completion notices that wake an idle session. |
 | `ponygirls-tokemon` | Provider quota info *inside* Pi: a `tokemon` tool for the model (how many credits are left before it plans a big refactor) and a `/tokemon` pane, plus a small quota widget on the input border (top right). Covers the providers the running Pi is configured for. The tool lists the latest model generations with `include_models: true`; add `include_older_models: true` for the full list. |
 | [`ponygirls-tools-explorer`](nix/pkg/pi-extensions/ponygirls-tools-explorer/README.md) | The `/tools` pane: **every tool the session has registered** (built-in, extension, package and MCP tools, declared to the model or deferred) with its state, its source, an estimate of what its definition costs in context, and its parameter schema. Loads and unloads tools for the session; token ratios are measured per model family and can be re-measured with one script. |
-| [`ponygirls-pony`](nix/pkg/pi-extensions/ponygirls-pony/README.md) | The `/pony` pane (`ctrl+alt+p`): **one overview of the extensions that offer it an entry** (17 today: goal, agents, tasks, inbox, Blabber, Cuckoo, Historian, compaction, context archive, code index, quotas, usage, performance, tools, model, fast mode, web search). One row each with its state, the selected one's essential facts under its row, and keys that open its panes and settings by its own commands. It lists the extensions that are loaded and offer an entry; none of them depends on it, and it does not depend on any of them. |
+| [`ponygirls-pony`](nix/pkg/pi-extensions/ponygirls-pony/README.md) | The `/pony` pane (`ctrl+alt+p`): **one overview of the extensions that offer it an entry** (18 today: goal, agents, tasks, inbox, Blabber, Cuckoo, Historian, the Chronicle collector, compaction, context archive, code index, quotas, usage, performance, tools, model, fast mode, web search). One row each with its state, the selected one's essential facts under its row, and keys that open its panes and settings by its own commands. It lists the extensions that are loaded and offer an entry; none of them depends on it, and it does not depend on any of them. |
 | `ponygirls-quirk-kimi-401-retry` | Works around a Pi defect with Kimi coding OAuth: short-lived access tokens are not refreshed on an API-level 401, so a perfectly valid subscription dies mid-turn. This re-drives the turn after a bounded re-auth once Pi has settled. |
 
 ### Quota dashboards
@@ -849,6 +850,70 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   joins separately managed user units with restart propagation. The generated
   `config.lib.ponygirls.chronicleServer.{proxyHttpConfig,proxyLocations}` fragments
   can be included by an independently configured nginx listener.
+
+- **`homeManagerModules.embeddingServer`** — a user-owned vLLM embedding
+  server on a loopback port, the one `nixosModules.chronicle` manages with
+  `models.embedding`, for a host without root. Configure
+  `smind.hm.services.embeddingServer`: the pinned weights (`repository`,
+  `revision`, `files` with their SHA-256), `servedModelName`, `apiKeyFile`,
+  `cudaVisibleDevices`, `maxModelLength`, the embedding space under
+  `identity` (`dimensions`, `sendDimensions`, `queryPrefix`,
+  `documentPrefix`) and the model's description under `manifest`, whose
+  `runtime` is a text for people. The revision the server reports is
+  generated from the weights and these options and holds nothing of
+  `package`: another package of the runtime leaves the embedding space's
+  name as it is, as for the role the NixOS module manages. The unit
+  `embedding-server-weights.service` downloads the listed files once into
+  `embedding-server` under `xdg.stateHome` and checks them at every start;
+  `embedding-server.service` serves them, with its cache in
+  `embedding-server` under `xdg.cacheHome`, and counts as started only when
+  its readiness check has seen the server answer with the manifest
+  generated from these options (`embedding-manifest-v1`, with the stamp
+  `X-Embedding-Space` on a probe's answer). `package` defaults to
+  this repository's packaged runtime (`nix/pkg/chronicle/embedding-runtime.nix`,
+  unfree, x86_64-linux), which needs `nvidiaDriverLibraryDirectory`; the
+  NVIDIA driver is the host's. `package` differs from its NixOS counterpart
+  on purpose: the NixOS module starts `bin/vllm` of a supplied package, and
+  this module starts the package's main program (`meta.mainProgram`), and
+  `bin/vllm` when the package declares none. The reason is that the
+  repository's own runtime must be started through its wrapper on a host
+  that is not NixOS: the wrapper sets the NVIDIA driver's library path.
+  An empty `apiKeyFile` means no authorisation.
+  The module configures no client. The read-only options under `client`
+  hold what one needs:
+
+  ```nix
+  { config, inputs, ... }: {
+    imports = [ inputs.ponygirls.homeManagerModules.embeddingServer ];
+    smind.hm.services.embeddingServer = {
+      enable = true;
+      nvidiaDriverLibraryDirectory = "/run/opengl-driver/lib";
+      repository = "google/embeddinggemma-2";
+      revision = "914f7f89142e33e77833254d9c9b90c3cef7303b";
+      files = { "config.json" = "<sha256>"; /* every served file */ };
+      servedModelName = "google/embeddinggemma-2";
+      apiKeyFile = "/run/user/1000/secrets/embedding-api-key";
+      cudaVisibleDevices = [ "0" ];
+      maxModelLength = 8192;
+      identity = {
+        dimensions = 768;
+        sendDimensions = false;
+        queryPrefix = "task: search result | query: ";
+        documentPrefix = "title: none | text: ";
+      };
+      manifest = {
+        name = "EmbeddingGemma 2";
+        nativeDimensions = 768;
+        matryoshka = [ 768 512 256 128 ];
+        pooling = "mean";
+        runtime = "vLLM 0.34.0";
+      };
+    };
+    # A client that reads the identity from the server:
+    # inherit (config.smind.hm.services.embeddingServer.client)
+    #   operationUrl manifestUrl credentialFile;
+  }
+  ```
 
 For existing deployments, explicitly retain `stateDirectory`, `unitPrefix`,
 listener ports, static listing/auth names and external dependencies. Changing

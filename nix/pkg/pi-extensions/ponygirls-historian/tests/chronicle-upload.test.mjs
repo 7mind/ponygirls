@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { JournalStore } from '../src/store.ts';
+import { MAX_BATCH_EVENTS } from '../src/model.ts';
 import { evidenceFromEntry } from '../src/evidence.ts';
 import { resolveChronicleBinding, encodeSummary, deliverChronicle as deliverAuthorizedChronicle, HttpChronicleTransport } from '../src/chronicle-upload.ts';
 const deliverChronicle = (store, binding, transport, signal) => deliverAuthorizedChronicle(store, binding, transport, signal, (_binding, admit) => { admit(); return true; });
@@ -19,7 +20,7 @@ function fixture(t) {
   function commit(binding, id) {
     const e = evidenceFromEntry('native', 'root', { type: 'message', id, parentId: null, timestamp: '2026-11-16T12:00:00Z', message: { role: 'user', content: 'PRIVATE_RAW_BODY', timestamp: 1 } });
     store.capture('root', true, [], [e], []);
-    return store.commit(store.batch('root'), [{ episodeId: null, expectedRevision: 0, title: 'Synthetic summary', kind: 'discovery', status: 'inconclusive', claims: [{ section: 'learning', basis: 'hypothesis', text: 'Only a hypothesis 🌸', evidence: [e.ref] }] }], { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v2', usage: null, chronicle: binding });
+    return store.commit(store.batch('root', MAX_BATCH_EVENTS), [{ episodeId: null, expectedRevision: 0, title: 'Synthetic summary', kind: 'discovery', status: 'inconclusive', claims: [{ section: 'learning', basis: 'hypothesis', text: 'Only a hypothesis 🌸', evidence: [e.ref] }] }], { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v2', usage: null, chronicle: binding });
   }
   return { directory, settings, store, commit };
 }
@@ -70,7 +71,7 @@ test('credential rotation starts an isolated wire source stream instead of reset
   const nextBinding = { ...firstBinding, tokenHash: 'b'.repeat(64) };
   const e = evidenceFromEntry('native', 'root', { type: 'message', id: 'updated', parentId: null, timestamp: '2026-11-16T12:01:00Z', message: { role: 'user', content: 'SYNTHETIC_UPDATE', timestamp: 1 } });
   store.capture('root', true, [], [e], []);
-  store.commit(store.batch('root'), [{ episodeId: revision.episodeId, expectedRevision: 1, title: revision.title, kind: revision.kind, status: revision.status,
+  store.commit(store.batch('root', MAX_BATCH_EVENTS), [{ episodeId: revision.episodeId, expectedRevision: 1, title: revision.title, kind: revision.kind, status: revision.status,
     claims: [{ section: 'observation', basis: 'reported', text: 'Updated summary', evidence: [e.ref] }] }], { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v2', usage: null, chronicle: nextBinding });
   const next = store.nextChronicle(nextBinding), wire = JSON.parse(encodeSummary(next));
   assert.equal(next.expectedRevision, 0);
@@ -85,7 +86,7 @@ test('permanent encoding failure stops only its source and does not starve anoth
   store.capture('other', true, [], [], []);
   const e = evidenceFromEntry('other-native', 'root', { type: 'message', id: 'small', parentId: null, timestamp: '2026-11-16T12:00:00Z', message: { role: 'user', content: 'small', timestamp: 1 } });
   store.capture('other', true, [], [e], []);
-  store.commit(store.batch('other'), [{ episodeId: null, expectedRevision: 0, title: 'Small summary', kind: 'discovery', status: 'ongoing', claims: [{ section: 'observation', basis: 'reported', text: 'Small claim', evidence: [e.ref] }] }], { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v2', usage: null, chronicle: binding });
+  store.commit(store.batch('other', MAX_BATCH_EVENTS), [{ episodeId: null, expectedRevision: 0, title: 'Small summary', kind: 'discovery', status: 'ongoing', claims: [{ section: 'observation', basis: 'reported', text: 'Small claim', evidence: [e.ref] }] }], { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v2', usage: null, chronicle: binding });
   let sends = 0; const transport = { async send(_binding, payload) { sends++; return ack(JSON.parse(payload)); } };
   const failed = await deliverChronicle(store, binding, transport, new AbortController().signal);
   assert.equal(failed.error, 'payload-too-large'); assert.equal(store.chronicleStatus(binding).stopped, 1);

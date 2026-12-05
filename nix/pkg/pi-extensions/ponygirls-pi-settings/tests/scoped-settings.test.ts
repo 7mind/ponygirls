@@ -82,3 +82,14 @@ test('an asynchronous editor cannot stage after disposal or target drift', async
   f.controller.dispose(); finish({ kind: 'set', value: 'late' }); await pending;
   assert.equal(f.writes(), 0); assert.equal(f.controller.active, false);
 });
+
+test('a field may name its own storage target per scope: its row carries it in that scope alone, and no other row has one', () => {
+  const f = fixture();
+  const stored: ScopedSettingFields<Values> = { ...f.fields, model: { ...f.fields.model, targets: { global: '/elsewhere/model.json' } } };
+  const c = new ScopedSettingsController<Values>({ fields: stored, order: f.order, inactive: () => '', adapter: { read: f.read, apply() {}, applied() {} } });
+  const targets = (scope: ScopedSettingsScope) => { c.selectScope(scope); return c.state().rows.map(row => [row.id, Object.hasOwn(row, 'target') ? row.target : 'the scope\'s own']); };
+  assert.deepEqual(targets('global'), [['enabled', 'the scope\'s own'], ['model', '/elsewhere/model.json'], ['pair', 'the scope\'s own']]);
+  for (const scope of ['session', 'project'] as const) assert.deepEqual(targets(scope), [['enabled', 'the scope\'s own'], ['model', 'the scope\'s own'], ['pair', 'the scope\'s own']]);
+  assert.equal(c.state().scopes.find(scope => scope.scope === 'global')?.target, '/global', 'the scope\'s target is what it was');
+  for (const scope of ['session', 'project', 'global'] as const) { f.controller.selectScope(scope); for (const row of f.controller.state().rows) assert.equal(Object.hasOwn(row, 'target'), false); }
+});

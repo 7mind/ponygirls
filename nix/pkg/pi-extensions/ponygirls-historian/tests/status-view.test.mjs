@@ -77,11 +77,11 @@ test('bare /historian and /historian status open the facts pane in the TUI; deta
     const facts = pane.render(120);
     assert.match(facts[0], /^── Historian ─+ off · global ──$/);
     assert.equal(facts[1], '  State      off (global setting) · not capturing this session');
-    assert.equal(facts[2], '  Model      not configured · disclosure approval required');
+    assert.equal(facts[2], '  Model      not configured');
     assert.equal(facts[3], `  Project    ${homeRelative(f.cwd, homedir())}`);
     assert.equal(facts[4], `  Journal    ${homeRelative(join(f.agentDir, 'historian', 'projects'), homedir())}/${digest(f.cwd).slice(0, 8)}…/journal.md`);
     assert.equal(facts.at(-1), '↑↓ scroll  d details  esc close');
-    assert.doesNotMatch(facts.join('\n'), /Historian OFF|Disclosure approval:|Coverage:/);
+    assert.doesNotMatch(facts.join('\n'), /Historian OFF|Model origin:|Coverage:/);
     pane.handleInput('d');
     const details = pane.render(400).slice(1, -2).map(line => line.trimEnd()).filter(line => line !== '');
     // The same builder feeds print/RPC mode, so nothing shown before this pane existed is lost.
@@ -103,6 +103,8 @@ test('outside the TUI the status stays the complete text notification', async t 
     assert.equal(notice.level, 'info');
     assert.match(notice.message, /^Historian OFF \(global\)\nProject: /);
     assert.match(notice.message, /\nError: none\nMarkdown projection error: none\nCoverage: not capturing\n/);
+    assert.match(notice.message, /\nJournal: [^\n]+\nModel origin: default\nFocus source: default\nModel: unconfigured \(global\)\n/);
+    assert.doesNotMatch(notice.message, /approv|consent|disclos|grant/i);
   }
   assert.equal(f.commandUI.panels.length, 0);
 });
@@ -120,7 +122,7 @@ test('the badge click toggles the same facts pane', async t => {
   assert.match(facts[0], /^── Historian ─+ on · session ──$/);
   // Two notices: no subagent history feed in this fixture, and the activation boundary.
   assert.equal(facts[1], '  State      on (session setting) · capturing this session · 2 coverage notices');
-  assert.equal(facts[2], '  Model      fixture/scripted · off · disclosure approved');
+  assert.equal(facts[2], '  Model      fixture/scripted · off');
   assert.equal(facts.at(-1), '↑↓ scroll  d details  esc close');
   f.startUI.panels[0].component.handleInput('d');
   assert.match(f.startUI.panels[0].component.render(120).join('\n'), /Historian ON \(session\)/);
@@ -133,7 +135,7 @@ function controllerFixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'historian-status-snapshot-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const preferences = new PreferenceStore(join(dir, 'historian.json'));
-  preferences.write({ enabled: true, model, approvedModel: model, focus: DEFAULT_FOCUS });
+  preferences.write({ enabled: true, model, focus: DEFAULT_FOCUS });
   const entries = [], header = {};
   const ctx = { cwd: dir, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getHeader: () => header, getEntryCount: () => entries.length, getEntries: () => entries },
     modelRegistry: { find: () => undefined }, ui: { notify() {} } };
@@ -150,8 +152,8 @@ test('the structured status agrees with the status text through failure, retry a
   const controller = make(); t.after(() => controller.dispose());
   const before = controller.statusSnapshot();
   assert.equal(before.kind, 'ready');
-  assert.deepEqual({ enabled: before.enabled, source: before.enabledSource, approved: before.disclosureApproved, model: before.model },
-    { enabled: true, source: 'global', approved: true, model });
+  assert.deepEqual({ enabled: before.enabled, source: before.enabledSource, model: before.model },
+    { enabled: true, source: 'global', model });
   assert.equal(before.project, dir);
   assert.equal(before.projectDigest, digest(dir));
   assert.equal(before.journal, join(controller.directory, 'journal.md'));
@@ -163,11 +165,12 @@ test('the structured status agrees with the status text through failure, retry a
   entries.push({ type: 'message', id: 'retry-accounting', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic experiment', timestamp: 1 } });
   await controller.reconcile(); await new Promise(resolve => setImmediate(resolve));
   const failed = controller.statusSnapshot();
-  assert.match(controller.status(), /pending events: 1\n.*failed attempts: 1\/3/);
+  assert.match(controller.status(), /pending events: 1\n.*failed attempts in a row: 1; next attempt in \d+s\n/);
   // Two coverage notices: no subagent history feed in this fixture, and the activation boundary.
   assert.match(controller.status(), /\nCoverage: Subagent history feed unavailable; main-session evidence only; \S+ Activation\/attachment boundary: [^\n]*\n/);
-  assert.deepEqual({ pending: failed.pendingEvents, failures: failed.failures, max: failed.maxFailures, capturing: failed.capturing, notices: failed.coverageNotices },
-    { pending: 1, failures: 1, max: 3, capturing: true, notices: 2 });
+  assert.deepEqual({ pending: failed.pendingEvents, failures: failed.failures, capturing: failed.capturing, notices: failed.coverageNotices },
+    { pending: 1, failures: 1, capturing: true, notices: 2 });
+  assert.ok(failed.nextAttemptInMs > 0 && failed.nextAttemptInMs <= 10000, 'the wait of the first retry');
   assert.ok(controller.status().includes(`\nError: ${failed.error}\n`));
   assert.notEqual(failed.error, null);
   assert.equal(failed.lastCommit, null);
@@ -176,10 +179,10 @@ test('the structured status agrees with the status text through failure, retry a
   const recovered = controller.statusSnapshot();
   assert.match(controller.status(), /Attempt totals: 2; validated: 1; failed: 1; recovered: 1; cancelled: 0; interrupted: 0; running: 0/);
   assert.deepEqual(recovered.attempts, { total: 2, running: 0, validated: 1, failed: 1, cancelled: 0, interrupted: 0, recovered: 1 });
-  assert.deepEqual({ pending: recovered.pendingEvents, failures: recovered.failures, error: recovered.error, projection: recovered.projectionError, activity: recovered.activity },
-    { pending: 0, failures: 0, error: null, projection: null, activity: 'idle' });
+  assert.deepEqual({ pending: recovered.pendingEvents, failures: recovered.failures, wait: recovered.nextAttemptInMs, error: recovered.error, projection: recovered.projectionError, activity: recovered.activity },
+    { pending: 0, failures: 0, wait: null, error: null, projection: null, activity: 'idle' });
   assert.ok(controller.status().includes(`Last commit this runtime: ${recovered.lastCommit};`));
-  assert.deepEqual(recovered.chronicle, { kind: 'ready', enabled: false, endpoint: '', uploading: false,
+  assert.deepEqual(recovered.chronicle, { kind: 'ready', enabled: false, source: 'default', endpoint: '', uploading: false,
     queue: { pending: 0, stopped: 0, acknowledged: 0, otherDestinations: 0 }, error: null });
 });
 
