@@ -80,6 +80,10 @@ let
 
   piSettings = pkgs.callPackage ../pkg/pi-extensions/ponygirls-pi-settings/package.nix { pi-coding-agent = piBase; };
   piUi = pkgs.callPackage ../pkg/pi-extensions/ponygirls-pi-ui/package.nix { pi-coding-agent = piBase; ponygirls-pi-settings = piSettings; };
+  piSearch = pkgs.callPackage ../pkg/pi-extensions/ponygirls-pi-search/package.nix {
+    pi-coding-agent = piBase;
+    usearch-node = pkgs.callPackage ../pkg/usearch-node/package.nix { };
+  };
 
   # Maintained source, not an upstream patchset; see pkg/pi-search-hub/VENDOR.md.
   piSearchHub = pkgs.callPackage ../pkg/pi-search-hub/package.nix {
@@ -91,6 +95,7 @@ let
   piExtensions = pkgs.callPackage ../pkg/pi-extensions/package.nix {
     ponygirls-pi-ui = piUi;
     ponygirls-pi-settings = piSettings;
+    ponygirls-pi-search = piSearch;
   };
 
   # Provider/API-key secrets are no longer injected by the pi wrapper. They are

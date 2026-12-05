@@ -3,9 +3,12 @@
 The local search engine of the Pi extensions (`docs/drafts/20261205-1815-local-search-engine.md`, section 6). Its
 text half is a SQLite index (`node:sqlite`, FTS5) that names the documents that can contain a literal and ranks
 chunks by words. It stores no text, and it is as private as the text it indexes. It also stores the embedding
-vectors of chunks and ranks them exactly (below, Vectors), and it has the client of an embedding service (below,
-the embedding client). It depends on Node's own modules only. The approximate vector index, the search that
-joins words and vectors, and the tools are not here.
+vectors of chunks and ranks them exactly (below, Vectors), answers "the chunks nearest to this vector" from a
+USearch graph that each process builds over them in memory (below, The graph), and has the client of an embedding
+service (below, the embedding client). One object puts these together (below, Semantic and hybrid search): it
+embeds the chunks in the background and answers a query in words by meaning, alone or joined with the word
+ranking. Everything but the graph depends on Node's own modules only; the USearch addon is loaded when a graph is
+opened, or a semantic search with a service. The tools that use the engine are not here.
 
 ```ts
 import { openSearchIndex } from '@ponygirls/pi-search';
@@ -120,8 +123,8 @@ refuses the vector, also where the new text has a chunk at the same start and le
 **When a document goes, its vectors go.** `put` of a document deletes, in its transaction, the vectors stored under
 that key for another digest, in every space; `remove` deletes those of the key. Both do so whether or not the index
 holds the document, because the vectors outlive the text half (above). The same key and digest put again after the
-text half was emptied makes that document's vectors live again: they are not `missing`. Vectors of a key that is
-never put or removed again stay in the database, unserved.
+text half was emptied makes that document's vectors live again, with their values and under new ids (below): they
+are not `missing`. Vectors of a key that is never put or removed again stay in the database, unserved.
 
 **The stored form.** A vector is brought to unit length (the norm is the square root of the sum of the squares,
 added in the order of the components in double precision; each quotient is rounded to a 4-byte float) and each
@@ -131,9 +134,13 @@ floats. A platform that is not little-endian is refused.
 
 **Ids.** Ids ascend over all spaces of an index, and the id of a committed vector is never given to another
 vector, also when the vectors are removed for other versions: the highest id given is carried over. A second vector
-for a chunk deletes the first and gets a new id. What a transaction sees of its own writes, ids included, is undone
-with it when it is taken back, so a caller that keeps an id, such as the builder of an index over the vectors, reads
-it from committed state.
+for a chunk deletes the first and gets a new id. **An id is live once**: a vector that stopped being live never is
+live again under its id. A document replaced or removed deletes its vectors; and where vectors were kept for a text
+that the index did not hold (the text half emptied for other versions), `put` of that document gives them new ids
+in its transaction, above every id given before, in the order they had, their values unchanged. So whoever has
+read the vectors up to an id finds every vector that is live later above it. What a transaction sees of its own
+writes, ids included, is undone with it when it is taken back, so a caller that keeps an id, such as the graph
+over the vectors, reads it from committed state.
 
 **`put(vectors)`** stores one vector for each chunk named, all or none, also inside a transaction of the caller's
 that goes on after a refusal. A `VectorRefusal` with its `reason` is thrown, and nothing stored, for: more than
@@ -152,7 +159,8 @@ scores by key (by code point), then start. `k` is 1 to 100 (`k-out-of-range`). I
 
 **`read(afterId, limit)`** returns up to `limit` (1 to 1,024) live stored vectors of the space with an id above
 `afterId`, ids ascending, each with its chunk. **`live(ids)`** returns those of `ids` that are the id of a live
-vector of the space; anything else in `ids` is left out.
+vector of the space; anything else in `ids` is left out. **`stored(ids)`** returns the live stored vectors whose
+id is among `ids` (at most 1,024 different ones), ids ascending, each with its chunk.
 
 **Spaces.** A space is named by its id (a string under the bounds of a key) and has one number of dimensions. It is
 held from its first `put` until it is dropped. `openVectors` writes nothing; it refuses a space that the index holds
@@ -169,6 +177,99 @@ visits the vectors of every space of the index to find those of one, and those o
 scope. `missing` reads the chunks from the first key on at each call (40 ms for 20,000 chunks that all have
 vectors). No table of a text half of a later format may have a name that begins with `vector`: emptying the text
 half drops every table whose name does not.
+
+## The graph
+
+```ts
+import { openVectorGraph } from '@ponygirls/pi-search';
+
+const graph = openVectorGraph(index, vectors, { clock: performance });
+while (graph.advance({ vectors: 2_000, milliseconds: 500 }) > 0) await nextTurn();   // builds in slices
+graph.nearest(queryVector, 10, { kind: 'all' });                // { hits, lacking, method: 'graph' }
+graph.close();
+```
+
+**What it is.** A USearch graph (HNSW) over the stored vectors of one space. **It lives in memory only and is built
+from the table at each start**: `openVectorGraph` gives an empty graph, `advance` builds it from `Vectors.read`, and
+nothing of it is written to disk, for an index in a directory as for one in memory. Until it is built, `lacking`
+says how much it does not hold yet (below). Its keys are vector ids. `vectors` must be the vectors of `index`.
+`openVectorGraph`, `nearest` and `advance` refuse a space that the index holds with other dimensions, as the
+vectors refuse it (`space-of-other-dimensions`). The settings are those of the measurement in the proposal's
+section 4.3 and are not options: inner product over the stored unit vectors, 2-byte floats, connectivity 32
+(`GRAPH_CONNECTIVITY`), 256 candidates at insertion (`GRAPH_EXPANSION_ADD`), search effort 1,024
+(`GRAPH_EXPANSION_SEARCH`). Insertion and search run on one thread: with more, the addon leaves inserted vectors
+unreachable (`docs/drafts/20261205-1815-local-search-engine/usearch-addon-facts.md`).
+
+**The addon** is the flake package `usearch-node`, linked as `node_modules/usearch` of the built package. It is
+loaded by `openVectorGraph` and by nothing else, so the rest of the package works where it cannot load; there,
+`openVectorGraph` throws `VectorGraphUnavailable` with the loader's error as its cause. Besides the store and the
+addon a graph touches one thing, which is passed to it: a clock (`now()` in milliseconds; only differences are
+used).
+
+**`nearest(query, k, scope)`** gives the `k` chunks in scope nearest to the query. The query is checked and brought
+to unit length, and `k` bounded (1 to 100), as `Vectors.exact` does it, with the same refusals. Every key the graph
+returns is looked up in the table before it is handed out, so a hit is a chunk of the index now, in scope, and its
+score is that of its own stored vector as `exact` computes it; the order is that of `exact`. What the graph itself
+ranked by, distances over 2-byte floats, is not handed out. The answer is approximate in one way only: a chunk that
+belongs among the `k` nearest may be missing from it (`agreement` measures how often).
+
+- **Scope `all`** is always answered by the graph: `method: 'graph'`.
+- **A scope of keys** with at most 1,024 live vectors (`SMALL_SCOPE_VECTORS`) is ranked by `Vectors.exact`:
+  `method: 'exact'`, and nothing is lacking. A larger one is answered by the graph, which cannot filter: it is asked
+  for 1,024 keys, what is outside the scope is dropped, and while fewer than `k` are left and the graph has more, it
+  is asked for four times as many. The last question asks for every key the graph holds.
+- **`lacking`** is the number of live vectors in scope that the graph does not hold: those with an id above the
+  last one it took in, counted in the store at each call without reading a vector. It is how a caller sees a graph
+  that is not built yet: an empty graph answers no hits and counts every vector in scope. `nearest` adds nothing to
+  the graph.
+
+**`advance(budget)`** is the only thing that grows the graph. It adds the stored vectors after the last id the
+graph took in, in the order of their ids, 64 read at a time (`ADVANCE_PAGE_VECTORS`), and stops after
+`budget.vectors` insertions or when `budget.milliseconds` have passed on the clock given to `openVectorGraph`,
+which it reads once when it begins and once before each insertion. It returns how many live vectors of the space
+the graph still lacks. A budget that is not a whole number of vectors from 1 and a time above 0 is refused.
+
+**Why the last id is enough.** An id is live once (Vectors, above): a vector that stopped being live never is live
+again under its id. So every live vector that the graph does not hold has an id above the last one it took in, and
+the graph keeps no list of ids to come back to.
+
+**Keys of vectors that are not live.** A document replaced or removed deletes its vector rows; their keys stay in
+the graph until `nearest` meets them, drops them from the answer and takes them out of the graph. They cost room
+in the graph's answers, not correctness. Each `advance` counts them: the keys the graph holds, less the live vectors
+of the space with an id up to the last one taken in. When that is more than a quarter of the keys
+(`STALE_KEYS_SHARE`), `advance` discards the graph and builds it again from the first id; until it is built,
+`nearest` answers from what is there and `lacking` counts the rest.
+
+**`agreement(queries, k)`** is the share of the `k` nearest by `Vectors.exact`, over all the queries and scope
+`all`, that `nearest` returns; 1 where `exact` returns nothing. It measures the graph as it is, a graph that lacks
+vectors included.
+
+**Several graphs** on one index, in one process or in several, each are built from the same table. A vector put
+through one connection is added by the `advance` of another's graph, and a document removed through one is not
+answered by another's, because every answer is checked against the table. A space dropped, or versions that
+remove the vectors, leave a graph that answers nothing and lacks nothing until vectors are put.
+
+**Transactions.** A graph is not transactional. `openVectorGraph` and `advance` read committed state and are
+refused inside a transaction of the index (`VectorGraphRefusal`, `in-transaction`). `nearest` inside one answers
+from the graph as it is, checked against what the transaction sees: a document it removed is not answered, a vector
+it put is counted in `lacking`; the graph itself is not changed there, since the transaction may be taken back.
+
+**What it costs**, measured for 20,000 vectors of 768 dimensions in clusters, on a busy host, one run each:
+
+- **Building, at each start.** An insertion took 0.6 to 1 ms (2 ms was measured for vectors without clusters):
+  12 s for the 20,000 in slices of 500 ms. By these figures, not measured: one to four minutes of slices for
+  100,000 vectors, the largest session.
+- **Each `advance` counts in the store**, whatever its budget: the live vectors up to the last id taken in, and
+  those after it. That was 40 ms for 20,000 vectors when there was nothing to add, and grows with their number.
+  A budget not much longer than the count spends its time counting: in slices of 50 ms the same graph took 37 s
+  to build.
+- **`nearest`**: 2.3 ms under scope `all`, 18 ms under a scope of 5,000 keys, 41 ms for a small scope ranked
+  exactly. On a graph that is far behind, the count for `lacking` reads every live vector after the last one held:
+  39 ms on an empty graph.
+- A scope is filtered after the graph answered. A scope that holds few of the vectors near the query makes the
+  graph answer with all its keys: time that grows with the graph, not with `k`.
+- `advance` blocks the process while it runs: a slice is as long as its budget, one insertion and the counts.
+- A graph is held whole in memory by every process that opens one, beside the store.
 
 ## Where the fold differs from `TextFold`
 
@@ -217,7 +318,10 @@ The flake check `ponygirls-pi-search` type-checks the sources and the tests and 
 (Node 24.22 or later) under the repository's JUnit gate, which rejects a failure, an error, a skip and a run without
 a test. A bare `node --test` does not reject a skip. The contract cases run against an index in memory and one in a
 directory. The exact ranking is held to a plain loop in the tests over vectors whose stored form the tests work
-out themselves.
+out themselves. The tests of the graph run the real addon, which the check links as `node_modules/usearch`, over
+seeded vectors in clusters; they hold every hit to the scores of `Vectors.exact`, and the graph's agreement with the
+exact ranking to a bound (0.97; observed 0.99867 over 300 queries on 6,000 vectors of 64 dimensions). One test
+runs a copy of the sources from which the addon cannot be resolved.
 
 ## The embedding client
 
@@ -299,7 +403,8 @@ ones before it are dropped. **A text beyond its bound** fails the whole call wit
 the index of the text, before anything is sent: a text that with its prefix has more than `maxInputBytes` bytes of
 UTF-8 (`input-bound`) or an unpaired surrogate (`not-encodable`), and a text whose request would be beyond
 `maxRequestBytes` when it holds that text alone (`request-bound`). Nothing is cut. A call without a text is
-refused too (`no-text`).
+refused too (`no-text`). `documentsInOneRequest` checks the texts in the same way and sends the first of those
+requests only: it gives the vectors of the texts that request holds.
 
 **An answer** is taken in this order, and nothing of it is touched before the checks before it have passed. A
 status that is no answer is `status` (a POST is answered by every status below 400, as in the reference). Under a
@@ -393,3 +498,197 @@ the id computed from the manifest, the vectors' lengths and norms, and whether a
 answers it than to an unrelated one. It prints no credential, and no text that the service chose (a model's name, a
 revision, a prefix, a stamp), because a service can put into those what it was sent. Every line it prints passes
 through one function that puts `<credential>` in the place of the credential's text.
+
+## Semantic and hybrid search
+
+```ts
+import { openSemanticSearch, embeddingService, nodeEmbeddingDependencies } from '@ponygirls/pi-search';
+
+const search = openSemanticSearch({
+  index,
+  service: embeddingService(configuration, nodeEmbeddingDependencies()),   // null: no service is configured
+  texts: { text: (key, digest) => textOfTheDocument(key, digest) },        // the index stores no text
+  dependencies: { clock: Date, graph: { clock: performance } },
+});
+let report = await search.step({ vectors: 2_000, milliseconds: 200 }, signal);   // again, at the consumer's own pace
+const page = await search.hybrid('how the server restarts', { kind: 'all' }, { limit: 10, offset: 0 }, signal);
+page.hits;      // [{ key, start, length, score }, ...]
+page.pending;   // how many chunks in scope could not take part in the vector ranking
+search.close();
+```
+
+`src/semantic/` is one object over an index. It learns which manifest the embedding service serves and binds the
+index to it, embeds the chunks of the index in the background in steps that the consumer asks for, and answers
+`semantic` and `hybrid` searches from the graph over the stored vectors. It makes no request of its own accord:
+`step`, `semantic` and `hybrid` each make at most one.
+
+### Which model an index is bound to
+
+- **Adoption.** The first step learns the service's manifest (`EmbeddingService.current`) and adopts it for the
+  life of the object: the manifest's document and the time by the clock given are recorded in the index (table
+  `vector_adoption`, which lives and goes with the vectors), and everything the object embeds and ranks is in the
+  space of that manifest's id. The space of an index is the one adopted last.
+- **The same manifest as last time** is not adopted again: the adoption keeps its time, the stored vectors are
+  used, and nothing is embedded again.
+- **Another manifest than last time** is adopted. Its space has no vector yet, so the chunks are embedded again
+  by the steps, and a search ranks in the new space only and counts what it lacks. The vectors of every other
+  space are removed when, in one state of the store, every chunk without a vector in the adopted space belongs to
+  an unavailable document (below, Removing the vectors of other spaces); until then they are all there.
+- **Hold.** An object holds for the rest of its life when the service answers a request for documents or a query
+  under another identity than the adopted one, or without a stamp (the client's `stamp` failure; hold
+  `another-identity`), and when it finds that the index has adopted another manifest through another object (hold
+  `superseded`): before a step's request, before a query, and inside the transactions that store vectors and
+  remove spaces. An object that holds sends no text: a request of it that is out is ended, and one that has not
+  left the client never leaves it. It stores no vector (also none of a request that was out when it began to
+  hold), removes nothing, and refuses `semantic` and `hybrid` with its hold. The next object adopts what the service
+  serves then. A failure of the kind of a stamp before a manifest is adopted is a failed request.
+- **No service** (`service: null`): the status says so, a step does nothing, and both searches are refused
+  (`not-configured`). The text half of the index is not touched, and the addon is not loaded.
+- **The manifest cannot be learnt**: the status carries the client's failure, a step asks again after the wait
+  (below), and both searches are refused (`not-adopted`, with that failure).
+
+### `step(budget, signal)`
+
+A step does, in this order: learns and adopts the manifest if that is still to do; else puts together one request
+of chunks without a vector and stores the vectors that come back; lets the graph take in stored vectors
+(`VectorGraph.advance`); removes the vectors of other spaces where the rule above allows.
+
+- **At most one request to the service a step**, whatever the bounds of the client's configuration: the request
+  for the manifest, or one request of at most 16 chunks (`CHUNKS_PER_REQUEST`), made by
+  `BoundEmbedder.documentsInOneRequest`, which sends as many of the chunks as one request holds. Where that is
+  fewer than the step put together, the vectors of those are stored and the next step goes on after the last of
+  them. The step that learns the manifest sends no chunk. A second `step` while one is running is refused
+  (`step-running`).
+- **The chunks** are read in the order of the store (key, then start), from where the step before stopped
+  (`Vectors.missingAfter`), so documents that cannot be embedded do not stand in the way of those after them.
+- **The text of a chunk** is cut from the text that the consumer gives for the chunk's document
+  (`TextSource.text(key, digest)`). The consumer is trusted: the text it gives for a key and a digest is taken to
+  be the text it indexed under them. The package makes and compares no digest of a text; a digest is the
+  consumer's own name for a text, of a form the package does not know. One cheap check guards against a bug of
+  the consumer and is no proof of identity: cut by the chunk rule, the text must give exactly the chunks the index
+  holds for the document. Another text that cuts at the same places passes it. The text asked for last is kept,
+  so a document of many chunks is asked for and cut once.
+- **Unavailable documents.** A document is unavailable when its text is null (`no-text`), does not cut into the
+  index's chunks (`other-chunks`), or holds a chunk that the embedding client refuses before it sends anything
+  (its `input` failure: beyond a bound of the configuration, or not encodable). Its chunks are passed over and
+  counted (`status().unavailable`). It stays unavailable for the life of the object and is not asked for again;
+  put again under another digest it is another document.
+- **Storing.** The vectors of a request are stored a document at a time in one transaction, in which the object
+  first looks whether the index has adopted another manifest meanwhile; it stores nothing then, and holds.
+  `Vectors.put` refuses a chunk whose document was replaced or removed while its text was embedded; those vectors
+  are dropped (`report.superseded`), the other documents of the request keep theirs, and the new text is embedded
+  by a later step.
+- **A failed request** (of the manifest or of chunks) is recorded in the status, and the next one is not made
+  before a time that grows with each failure in a row: 2 s after the first, doubled each time, at most 5 minutes
+  (`BACKOFF_FIRST_MILLISECONDS`, `BACKOFF_MAX_MILLISECONDS`), by the clock given. A success ends it. While it
+  lasts, a step still lets the graph take in vectors. A step throws nothing that the service did; what is no
+  failure of the embedding client (a broken invariant, an error of the store) is thrown.
+- **The budget** is the graph's (`{ vectors, milliseconds }`, checked as there: `budget-out-of-range`). Its time is
+  measured on the graph's clock and counts the work of the step, not its wait for the service. It bounds the work
+  that grows with the corpus: once it is spent, no further page of chunks is read from the store (256 at a time,
+  `MISSING_PAGE_CHUNKS`), no document is asked for and cut, and the proof before a removal (below) is not begun;
+  the next step goes on where this one stopped. The graph gets what is left of the time, and the number of
+  vectors. Two things are outside it (What it costs, below): the graph's count of its live keys, and the proof
+  once it has begun.
+- **Removing the vectors of other spaces.** A step whose pass came to the last chunk without a vector and found
+  none to embed looks whether the index holds another space. Where it holds none, there is nothing to prove, and
+  no later step looks again. Where it holds one, the step proves in one transaction that every chunk without a
+  vector in the adopted space belongs to an unavailable document, and removes the other spaces in that
+  transaction; where the proof fails (a document was put behind the pass, by this process or another), nothing is
+  removed and the next pass begins at the first chunk.
+- **The report** says what its step saw: `embedded` and `superseded` (chunks), `cancelled`, `more`, and
+  `nextAttemptAt` (the time before which no request is made; null where one may be made now). `more: false` means
+  that this step found no chunk to embed and nothing for the graph to take in (or that the object has no service,
+  or holds). It is no promise about a later moment: another process, or a later `put`, adds work at any time, and
+  a pass that went on from an earlier step has not seen what was put behind it. A consumer goes on calling `step`
+  at its own pace for as long as the object is open; a page's `pending` and `status()` are computed when asked.
+- **Cancelled or closed.** Cancellation is the caller's way to stop waiting for the service. A step whose signal
+  is aborted before it begins, or while it waits for the service, reports `cancelled`, and nothing that the
+  service answered after that is kept: no manifest is adopted, no vector stored, no failure or wait recorded, no
+  hold begun. An abort after the last wait for the service may be too late: the step may complete. What a step
+  found out by itself before it was cancelled (that a document is unavailable) stays. A step whose object is
+  closed while its request is out reports `cancelled` too.
+
+### `semantic` and `hybrid`
+
+- **`semantic(query, scope, page, signal)`** embeds the query with the bound client (one request, also while the
+  background waits after a failure), asks the graph for the nearest 100 chunks in scope (`LEG_WINDOW`,
+  `VectorGraph.nearestHeld`) and returns the page of them: best first, each with the score of its stored vector.
+- **`hybrid`** asks the word search for its best 100 for the same query and scope and joins the two answers by
+  reciprocal rank: a chunk's score is the sum, over the legs that returned it, of 1 / (60 + its rank in that leg),
+  ranks from 1 (`RECIPROCAL_RANK_CONSTANT`, the shared retrieval core's); higher first, equal scores by key (by
+  code point), then start. A chunk that one leg alone returned has that leg's term alone. The page is of the best
+  100 of the join. The word leg, both counts and the graph's answer are read in one state of the store.
+- **`pending`** is on every page: the chunks in scope without a vector in the adopted space, plus the vectors in
+  scope that the graph does not hold yet (`Nearest.lacking`). `partial` is `pending > 0`: the answer was made
+  without those chunks. A hybrid page ranks such a chunk by its words where it has them. No vector that the graph
+  does not hold is ranked, under any scope: `nearestHeld` ranks a scope of few keys from the stored vectors only
+  where the graph holds every one of them.
+- **`ranked`** is how many chunks the ranking holds within the window; a page beyond them is refused, so an empty
+  page means that nothing was ranked.
+- **Refusals** (`SemanticRefusal`, with its `reason`), looked for in this order: `closed`; `cancelled` (the signal
+  was aborted, before the call or while the query was out; nothing that the service answered after that is kept);
+  `not-configured`; `held`;
+  `not-adopted`; `query-too-long` (the bound of the word search, `MAX_QUERY_UNITS`); `blank-query` (nothing but
+  white space); `limit-out-of-range` (1 to 100); `offset-out-of-range`; `beyond-window` (the page does not end
+  within the first 100); for `hybrid`, `words-refused` with the word search's own refusal (a query without a word
+  character, a word above its bound), before the query is sent anywhere; `embedding-failed` with the client's
+  failure; `offset-beyond-ranked`. A search is never answered in another mode, and `hybrid` never with one leg
+  because the other was refused or failed.
+
+### Status and close
+
+`status()` makes no request. It tells whether a service is configured; the adopted manifest, its space and the
+time of its adoption (null before a step has learnt it); the chunks of the index, how many have a vector in the
+adopted space, how many of those the graph holds, and how many chunks without a vector belong to unavailable
+documents that the index still holds; the failure of the last request of the background and the time before
+which no other is made; and the hold. `close()` closes the graph, of which nothing is kept; every later call is
+refused (`closed`).
+
+### What this unit added to the other parts
+
+- **`Vectors.missingAfter(after, limit)`**: the chunks without a vector that stand after a given one in the order
+  of `missing` (a later key, or the same key at a later start), for a pass that sees each such chunk once.
+- **`VectorGraph.nearestHeld(query, k, scope)`**: as `nearest`, but no vector that the graph does not hold is
+  ranked. `nearest` ranks a scope of few keys from the stored vectors and reports nothing lacking; `nearestHeld`
+  does so only where the graph holds every vector of the scope, asks the graph otherwise, and `lacking` is then
+  what the answer was made without. `nearest` is as it was.
+- **`BoundEmbedder.documentsInOneRequest(texts, signal)`**: the vectors of the first of the texts, as many as one
+  request holds under the configuration's `maxBatch` and `maxRequestBytes`, by exactly one request. Every text is
+  checked first, as `documents` checks it.
+- **The embedding client sends nothing for an exchange that has ended** (its caller cancelled, or its deadline
+  passed) while the credential file was read.
+
+### What it costs, and its limits
+
+- **The graph is built again by the steps of every start** (The graph, above). Until it holds a vector, the
+  chunk is pending under scope `all`.
+- **What the budget does not bound.** The graph counts its live keys at each `advance`, whatever its budget (40 ms
+  for 20,000 vectors; The graph, above). The proof before a removal, once begun, is one transaction that lists
+  the spaces with their vectors and counts the chunks and the vectors of the adopted space: it reads every chunk
+  and every vector once, and runs only in a step that finds nothing to embed while the index holds another space.
+  The budget is looked at between the pages of a pass, not inside SQLite: `Vectors.missing` reads the chunks from
+  the first key on (40 ms for 20,000 chunks that all have vectors) to fill one page.
+- **A scope of few keys is asked of the graph while the graph is behind in it**, which costs what a large scope
+  costs (The graph, above); when the graph holds the scope it is ranked exactly, as before.
+- **`status()` counts in the store** and asks the graph one question to learn what it lacks; it is as dear as a
+  small search.
+- **A step blocks the process** while it reads texts, stores vectors and lets the graph work; its budget bounds
+  the pages read, the texts asked for and the graph, not the storing of at most 16 vectors, one page, or one text
+  that is being cut.
+- **An unavailable document is not looked at again** by the object that found it so, also where the consumer
+  could give its text later. The next object asks again.
+- **The time of an adoption and of the next attempt** are readings of the clock given; a clock that is set back
+  makes a wait longer.
+- **Two objects of different services on one index** do not share it: the one whose manifest was adopted last
+  works, the other holds.
+
+### Tests
+
+`tests/semantic-search.test.ts`, `tests/semantic-adoption.test.ts` and `tests/semantic-background.test.ts` run the
+object over a real store and a real graph, in memory and in a directory, with a scripted embedding service
+(`tests/semantic-support.ts`): the vector of a text is made of its words, so texts that share words are near; it
+fails in the client's ways, serves another manifest, and waits until a test lets it answer. The clocks move when
+a test moves them, and one of them lets a test act between two pieces of a step's work. `tests/semantic-exchange.test.ts`
+runs the object over the embedding client itself and a scripted transport, and counts what reaches the service
+request by request.

@@ -105,7 +105,8 @@ activation is required to test a source checkout:
 ## Archival and recovery
 
 The **append-only Pi session is the archive**. Original message envelopes stay
-unchanged; no JSONL rewriting or second external artifact store. Immediately
+unchanged; no JSONL rewriting or second external artifact store. (The search
+index described below is derived from the session and holds no evidence.) Immediately
 before each native `context_edit`, a small versioned custom manifest records the
 original entry ID, SHA-256 of UTF-8 `JSON.stringify(message)`, and selection. Native
 batches are not disk transactions; a manifest-only interrupted publication is
@@ -159,7 +160,29 @@ Use `find` when you have a literal identifier or phrase but don't know which arc
 
 `matches` contains bounded excerpts, each with an `entryId`, `sha256`, `readOffset` and `readLimit`. To verify an excerpt, call `read` with that ID/hash and its `readOffset` as `offset` and `readLimit` as `limit`. The returned `payload` is the JSON-escaped string fragment of the excerpt (for example, a newline appears as `\n`). To read more context take a larger original-JSON page around it. Find's **own** `offset` skips match occurrences rather than characters. Its `limit` defaults to 4, at most 8. Continue with the same query and the returned `nextOffset` until it is null. `matches: []` at the initial offset means **no literal match in the archived fields on this branch**, not no such fact in the project.
 
-`find` uses existing hash-checked originals: no secondary index, no new manifest format, no change to older stubs and no inference request. It is available after compaction and while archival is OFF if this branch already has archives.
+`find` hands out hash-checked originals only: every original that contributes an excerpt is serialised and hashed at that moment. No new manifest format, no change to older stubs and no inference request. It is available after compaction and while archival is OFF if this branch already has archives.
+
+### Search by words
+
+When the exact wording is not known, `find` with `mode: "words"` ranks passages instead:
+
+```json
+{"action":"find","mode":"words","query":"server restart","limit":4}
+```
+
+A hit is a chunk of archived text (at most 2,048 bytes of UTF-8) that holds every word of the query, in any case and any order; `HTTPServer` also counts as `http` and `server`. There is no stemming and no search by meaning. The answer has `hits` (best first, each with `entryId`, `sha256`, `score`, a bounded `excerpt` and the `readOffset` and `readLimit` of that excerpt, as for a literal match), `total` (the chunks that match), `unindexed` and `nextOffset`. `offset` skips hits; `limit` and the bound on the query are those of a literal find. The excerpt stands around the first word of the query in the chunk.
+
+`unindexed` is the number of archives of this branch that the word search cannot reach: those the index does not hold yet (see below) and those it cannot hold. While it is above 0 the answer is partial, and only a literal `find` can say that something is absent. A query without a letter or digit, an offset beyond the last hit and the engine's other refusals are errors of the call, with the reason. `mode: "literal"` is the default and what a request without `mode` means.
+
+### The search index
+
+A literal `find` used to serialise, hash and search every archived original of the branch at each call. It now asks a text index (`@ponygirls/pi-search`: SQLite with a trigram table and a word table) which archives can hold the literal, and reads only those, in the same order. Its answers are those of reading every archive: the same matches, excerpts, coordinates and paging, whatever part of the branch the index holds. An archive is left unread only when the index holds every text of it that `find` searches, under the archive's digest, and names none of them for the literal; a literal shorter than three characters, or with an unpaired surrogate, cannot be narrowed and reads every archive as before.
+
+- **The one difference.** A `find` that read every original also refused an original that no longer had its manifest's digest (`Context archive original changed`), whatever was looked for. An original that is not read is not checked. What stays true: whatever hands an original's content out (`read`, a `find` excerpt, a word hit, restoration) hashes it at that moment.
+- **Where.** In the directory `<session file>.search/` beside the session file, which the engine creates with mode 0700 and refuses to use when its group or others can enter it. The index stores no text, but which words and trigrams each archived text has: it is as private as the session file. It is derived data: deleting the directory loses nothing. A session without a file keeps its index in memory. A fork is another session file and starts with no index.
+- **When it is filled.** At the boundary that archives a batch, with that batch, from the serialised form each manifest's digest was taken of. Archives the running extension instance has not put into the index (a session from before the index existed, a fork, a session opened again, a removed directory) are put at later completed boundaries, in the order they were archived; a boundary begins no further one once it has spent 50 ms on the index. Until then `find` reads them as before, and `unindexed` counts them. The instance counts only what it put itself as indexed, so after a session is opened again each original is serialised and hashed once more, in those slices, while what the directory already holds is not written again. The handlers before a model request do nothing for the index.
+- **When it fails.** A failure of the index (no space, no permission, a damaged file, a directory that is not private) never stops archiving, `list`, `read` or a literal `find`, which then reads every archive; `mode: "words"` is refused with the reason, and the last line of the status text (`/context-archive status`, behind `d` in the pane) names it. The first failure removes the directory and starts an empty index, which later boundaries fill; a second failure leaves the session without an index until it is started again. A directory that is not private, and an index that another process of other versions has taken over, are left as they are.
+- An archive whose original cannot be serialised, does not validate, or has an entry id that SQLite cannot store is never indexed and is always read by `find`.
 
 Catalog `active` means the latest edit still matches our stub, not that compaction
 currently includes it. List limit ≤20; read limit ≤12000 UTF-16 code units. Follow `nextOffset` until null;
@@ -257,8 +280,9 @@ archive evidence.
 A running extension instance keeps the digest it takes of a message (when it
 plans the message's archival or meets its manifest) for that message object, and
 does not take it again at every request and boundary. Whatever hands an
-original's content out (`read`, `find`, restoration) hashes it at that moment,
-every time. What an instance keeps is dropped when its session shuts down. A
+original's content out (`read`, `find` for the originals it reads, restoration)
+hashes it at that moment, every time; putting an original into the search
+index hashes it as well. What an instance keeps is dropped when its session shuts down. A
 session read from its file again brings new message objects, whose digests are
 taken anew; another branch, or a fork that does not shut the session down
 (`createBranchedSession`: new entry objects around the same message objects),
@@ -281,6 +305,14 @@ The cost of an event is tested by counting its work (hashes, serialisations,
 copies, entries and branches read), not by timing it, and what an extension
 instance remembers is compared with a scan that remembers nothing, entry by
 entry and over damaged variants of a branch.
+A literal `find` through the index is compared with the scan over generated
+branches and queries (texts with what JSON escapes, code points above U+FFFF,
+unpaired surrogates, duplicates, two branches that archive one entry
+differently), page by page to exhaustion, with the index empty, part filled and
+full; the originals it leaves unread are counted. The filling runs under a
+clock the test moves, and the failures are those of the real engine (a damaged
+file, a directory that is not private) and of a watched one that fails on
+demand.
 Behavioral blackbox tests cover policy, branch/protocol/hash/paging invariants;
 preference/controller tests run against both a manual in-memory port and the real
 filesystem. Real SDK tests exercise the loader, native boundaries/JSONL, provider
