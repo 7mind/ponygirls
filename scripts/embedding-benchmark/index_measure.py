@@ -34,14 +34,20 @@ def compare(per_arm):
             for arm, values in per_arm.items()}
 
 
-def window_answers(directory, window, groups, targets):
-    """The label-free measures of one candidate window."""
-    lines = store.read_lines(os.path.join(directory, "answers-%d.jsonl" % window))
+def window_answers(directory, window, groups, targets, slices, suffix=""):
+    """The label-free measures of one candidate window. `slices`: {qid: slice}. `suffix` names an answers file of
+    the window asked under other settings (the diagnostic)."""
+    lines = store.read_lines(os.path.join(directory, "answers-%d%s.jsonl" % (window, suffix)))
     agreement = {arm: [index_rules.agreement(line["reference"], line[SLOT_A[arm]]["pieces"]) for line in lines] for arm in index_rules.ARMS}
     synthetic = [line for line in lines if line["qid"] in targets]
     found = {arm: [0.0 if benchmark_eval.target_rank([groups[place] for place in line[SLOT_A[arm]]["sessions"]], targets[line["qid"]]) is None else 1.0
                    for line in synthetic] for arm in index_rules.ARMS}
-    out = {"queries": len(lines), "agreement": compare(agreement),
+    by_slice = {}
+    for name in sorted(set(slices.values())):
+        members = [index for index, line in enumerate(lines) if slices[line["qid"]] == name]
+        by_slice[name] = dict({arm: mean([values[index] for index in members]) for arm, values in agreement.items()}, queries=len(members))
+    out = {"queries": len(lines), "agreement": compare(agreement), "agreement_by_slice": by_slice,
+           "queries_without_any_exact_piece": {arm: sum(1 for value in values if value == 0.0) for arm, values in agreement.items()},
            "queries_with_the_exact_top_10": {arm: sum(1 for value in values if value == 1.0) for arm, values in agreement.items()},
            "queries_with_fewer_candidates_than_the_window": {arm: sum(1 for line in lines if line[SLOT_A[arm]]["candidates"] < window) for arm in index_rules.ARMS},
            "baseline_asked_twice_answers_the_same": sum(1 for line in lines if line[SLOT_A[index_rules.BASELINE]] == line[CONTROL]),
@@ -76,9 +82,11 @@ def main():
     data = store.require_data_dir(arguments.data_dir)
     directory = os.path.join(data, "index", arguments.name)
     groups = [session["group"] for session in store.read_lines(os.path.join(data, "runs", arguments.run, "chronicle", "sessions.jsonl"))]
-    targets = {query["qid"]: query["target_group"] for query in store.read_lines(os.path.join(directory, "queries.jsonl")) if query["slice"] == "S"}
+    queries = store.read_lines(os.path.join(directory, "queries.jsonl"))
+    targets = {query["qid"]: query["target_group"] for query in queries if query["slice"] == "S"}
+    slices = {query["qid"]: query["slice"] for query in queries}
     result = {"name": arguments.name, "window": index_rules.WINDOW, "settings": list(index_rules.SETTINGS), "loaded": store.read_json(os.path.join(directory, "loaded.json")),
-              "production": window_answers(directory, index_rules.WINDOW, groups, targets)}
+              "production": window_answers(directory, index_rules.WINDOW, groups, targets, slices)}
     off = os.path.join(directory, "answers-%d-indexes-off.jsonl" % index_rules.WINDOW)
     if os.path.exists(off):
         lines = store.read_lines(off)
@@ -99,8 +107,15 @@ def main():
     result["other_windows"] = {}
     if arguments.other_windows != "none":
         for window in (int(text) for text in arguments.other_windows.split(",")):
-            result["other_windows"][str(window)] = dict(window_answers(directory, window, groups, targets),
+            result["other_windows"][str(window)] = dict(window_answers(directory, window, groups, targets, slices),
                                                         buffers=buffers(store.read_lines(os.path.join(directory, "rounds-window-%d.jsonl" % window))))
+    # Outside the method: the same window asked with other values of hnsw.ef_search, where such answers exist.
+    result["diagnostic_ef_search"] = {}
+    for file_name in sorted(os.listdir(directory)):
+        prefix = "answers-%d-ef-search-" % index_rules.WINDOW
+        if file_name.startswith(prefix):
+            value = file_name[len(prefix):-len(".jsonl")]
+            result["diagnostic_ef_search"][value] = window_answers(directory, index_rules.WINDOW, groups, targets, slices, "-ef-search-" + value)
     if "recall_of_the_target" in result["production"]:
         result["rule"] = index_rules.rule(result["production"]["agreement"], result["production"]["recall_of_the_target"])
     sizes = os.path.join(directory, "sizes.json")

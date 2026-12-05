@@ -11,7 +11,8 @@
                wall time and the size of each
     prewarm    reads every relation of the database into shared buffers
     answers    asks every query through every slot (and the exact reference) with a candidate window; writes
-               answers-<window>.jsonl; --indexes-off asks the baseline's statement with index scans disabled
+               answers-<window>.jsonl; --indexes-off asks the baseline's statement with index scans disabled;
+               --ef-search N asks with another hnsw.ef_search than production's (a diagnostic, its own file)
     rounds     runs rounds of EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) of every query through every slot, the slots'
                order rotated by round, one client; writes rounds-<label>.jsonl with times, buffers and load averages
     sizes      builds the three one-column tables of the stored forms and records their sizes and storage modes
@@ -178,14 +179,16 @@ def marked(output):
     return [(key, "\n".join(lines)) for key, lines in parts]
 
 
-def session_settings(indexes_off):
-    return "".join(setting + ";\n" for setting in index_rules.SETTINGS + (("SET enable_indexscan = off", "SET enable_bitmapscan = off") if indexes_off else ()))
+def session_settings(indexes_off, ef_search):
+    """Production's settings; `ef_search` (not None) replaces production's value, for the diagnostic outside the method."""
+    settings = index_rules.SETTINGS + (("SET enable_indexscan = off", "SET enable_bitmapscan = off") if indexes_off else ())
+    return "".join(setting + ";\n" for setting in settings) + ("SET hnsw.ef_search = %d;\n" % ef_search if ef_search is not None else "")
 
 
-def answers(server, directory, database, window, indexes_off):
+def answers(server, directory, database, window, indexes_off, ef_search):
     queries = int(server.value(database, "SELECT count(*) FROM queries"))
     slots = [(index_rules.BASELINE, "a")] if indexes_off else list(index_rules.SLOTS)
-    script = [session_settings(indexes_off)]
+    script = [session_settings(indexes_off, ef_search)]
     for qid in range(queries):
         script.append("SELECT embedding::text AS v FROM queries WHERE qid = %d \\gset\n\\set qid %d\n\\echo @@ %d reference\n%s;\n"
                       % (qid, qid, qid, index_rules.reference_statement(OPERAND)))
@@ -199,7 +202,7 @@ def answers(server, directory, database, window, indexes_off):
         else:
             count, pieces, sessions = text.split("|")
             line[name] = {"candidates": int(count), "pieces": index_rules.parse_array(pieces), "sessions": index_rules.parse_array(sessions)}
-    path = os.path.join(directory, "answers-%d%s.jsonl" % (window, "-indexes-off" if indexes_off else ""))
+    path = os.path.join(directory, "answers-%d%s%s.jsonl" % (window, "-indexes-off" if indexes_off else "", "-ef-search-%d" % ef_search if ef_search is not None else ""))
     store.write_lines(path, [lines[qid] for qid in sorted(lines)])
     print(json.dumps({"queries": len(lines), "window": window, "indexes_off": indexes_off}))
 
@@ -212,7 +215,7 @@ def rounds(server, directory, database, window, count, label):
     with state:
         for number in range(len(earlier), count):
             order = index_rules.slot_order(number)
-            script = [session_settings(False)]
+            script = [session_settings(False, None)]
             for qid in range(queries):
                 script.append("SELECT embedding::text AS v FROM queries WHERE qid = %d \\gset\n" % qid)
                 for arm, slot in order:
@@ -256,6 +259,7 @@ def main():
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--label")
     parser.add_argument("--indexes-off", action="store_true")
+    parser.add_argument("--ef-search", type=int, help="answers only: another hnsw.ef_search than production's (a diagnostic outside the method)")
     arguments = parser.parse_args()
     data = store.require_data_dir(arguments.data_dir)
     server = Server(data, arguments.postgres_home)
@@ -276,7 +280,7 @@ def main():
     elif arguments.command == "answers":
         if arguments.window is None:
             sys.exit("--window is required")
-        answers(server, directory, database, arguments.window, arguments.indexes_off)
+        answers(server, directory, database, arguments.window, arguments.indexes_off, arguments.ef_search)
     else:
         if arguments.window is None or arguments.rounds is None or not arguments.label:
             sys.exit("--window, --rounds and --label are required")
