@@ -1,13 +1,18 @@
 package manure.storage.clickhouse
 
 import cats.effect.IO
+import java.time.Clock
+import manure.{AuthReads,AuthTxn,Exact,StoreAuthReads,StoreAuthTxn}
 import manure.storage.RootLease
-import ponygirls.clickhouse.ClickHouseEngine
+import ponygirls.auth.{AccountEffects,AccountRules}
+import ponygirls.auth.clickhouse.ClickHouseAccounts
+import ponygirls.clickhouse.{ClickHouseEngine,Parameter,SnapshotQuery,SnapshotTable}
 
 /** The units of work of Manure's storage on ClickHouse: the unit in which every member of [[manure.Metadata]] runs on
   * this store. It is the port's `transaction` and `read` over the storage's own view of a unit ([[WritingUnit]],
-  * [[ReadingUnit]]); the members of the port are views of those by groups of members, and come with the slices that
-  * build them. Nothing extends `Metadata` yet, and no configuration selects this storage.
+  * [[ReadingUnit]]); the members of the port are views of those by groups of members, of which the accounts are
+  * built and the artifacts' rows come next. Nothing extends `Metadata` yet, and no configuration selects this
+  * storage.
   *
   * What keeps each sentence of the port about a unit:
   *
@@ -38,12 +43,22 @@ import ponygirls.clickhouse.ClickHouseEngine
   *    and of its readers' admission (`admission-full`, `admission-timeout`, `runtime-closed`: the unit did not
   *    start). This storage's own refusal is [[StoreRefusal]]: here the fence's.
   *  - '''The fence''' ([[RootFence]]; `RootMigrationStore`: "no unit of work that may write ... takes effect for a
-  *    process whose start observed the store without that receipt"). The first use of a writing unit reads the two
-  *    rows of `manure.root` at the unit's head and compares them with what the process's start accepted
-  *    ([[UnitRows]]): where they differ the unit fails `root-binding-changed` and wrote nothing. A storage whose
-  *    start has not ended its unit of the binding has accepted nothing and runs no writing unit at all.
+  *    process whose start observed the store without that receipt"). Every writing unit reads the two rows of
+  *    `manure.root` at its head and is judged by what the process's start accepted ([[UnitRows]]): at its first
+  *    use, the accounts included, and where its work has returned without one, then, before its block and its
+  *    answer. Where the rows differ the unit fails `root-binding-changed` and wrote nothing. A storage whose start
+  *    has not ended its unit of the binding has accepted nothing and runs no writing unit at all.
   *  - '''What a unit read and wrote''' of the store's own rows is kept for the unit and for no longer
   *    ([[UnitRows]]): a row is read once in a unit.
+  *  - '''The accounts''' of a unit (`MetadataTxn.accounts`, `MetadataReads.accounts`) are Manure's one
+  *    implementation of its account port ([[manure.StoreAuthTxn]], [[manure.StoreAuthReads]]) over the account
+  *    library's storage of the unit's view (`ClickHouseAccounts.writing` and `reading`), under the standard rules
+  *    and with no effects, as on PostgreSQL: the account rows are read and written at the unit's head, and what a
+  *    unit writes of them is in the unit's one block with its other rows. The start-up of the account rows
+  *    (`AuthTxn.initialize`) is the layout of the account kinds, recorded or found recorded, which the start's unit
+  *    of the binding has written already ([[ClickHouseStartup]]). Manure's part of the identity history of the
+  *    imperative accounts is [[CreatorCheck]]. A refusal of the account storage that a work kept to itself is
+  *    raised when the work has returned, by the library, as the fence's is: such a unit commits nothing.
   *
   * Where it cannot equal PostgreSQL:
   *
@@ -61,9 +76,11 @@ import ponygirls.clickhouse.ClickHouseEngine
   *    is not refused the migration's commands; it fails its next unit that may write.
   *
   * `engine`: the engine of the process, over the store's database. `root`: the lease of the payload root under which
-  * the service's units run. `fence`: what the process's start accepted, which the storage's start-up port fills.
+  * the service's units run. `fence`: what the process's start accepted, which the storage's start-up port fills
+  * ([[ClickHouseStartup]]). `clock`: the time of the account storage, which stamps an issued token with its
+  * creation and by which a session's end and a token's are judged, as PostgreSQL's takes the system's clock.
   */
-private[clickhouse] final class ClickHouseUnits(engine: ClickHouseEngine,root: RootLease,fence: RootFence):
+private[clickhouse] final class ClickHouseUnits(engine: ClickHouseEngine,root: RootLease,fence: RootFence,clock: Clock):
   /** A unit of work that may write. `work` runs once, inside the root lease; its argument is not used after it
     * returns.
     * @throws IllegalStateException (in the effect) in a storage whose start has not ended its unit of the binding
@@ -71,7 +88,9 @@ private[clickhouse] final class ClickHouseUnits(engine: ClickHouseEngine,root: R
   def transaction[A](work: WritingUnit => A): IO[A] = engine.writeHolding { view =>
     val result = root.run {
       val rows = UnitRows.writing(view,fence)
-      val result = work(new WritingUnit(rows))
+      val result = ClickHouseAccounts.writing(view,clock,fingerprints => fingerprints,AccountRules.standard,AccountEffects.none) { store =>
+        work(new WritingUnit(rows,new StoreAuthTxn(store,() => ClickHouseAccounts.initialize(view),CreatorCheck.created(rows,_))))
+      }
       rows.verify()
       result
     }
@@ -81,10 +100,42 @@ private[clickhouse] final class ClickHouseUnits(engine: ClickHouseEngine,root: R
   }
   /** A unit of work that only reads. `work` runs once, inside the root lease; its argument is not used after it
     * returns. */
-  def read[A](work: ReadingUnit => A): IO[A] = engine.read(view => root.run(work(new ReadingUnit(UnitRows.reading(view)))))
+  def read[A](work: ReadingUnit => A): IO[A] = engine.read { view =>
+    root.run(ClickHouseAccounts.reading(view,clock,AccountRules.standard)(reads => work(new ReadingUnit(UnitRows.reading(view),new StoreAuthReads(reads)))))
+  }
 
-/** One unit of work of the storage that only reads: the store's own rows as the unit has them. */
-private[clickhouse] final class ReadingUnit(val rows: UnitRows)
+/** One unit of work of the storage that only reads: the store's own rows as the unit has them, and the reads of the
+  * accounts, [[manure.StoreAuthReads]] over the account library's reads of the unit's view. */
+private[clickhouse] final class ReadingUnit(val rows: UnitRows,val accounts: AuthReads)
 
-/** One unit of work of the storage that may write: the store's own rows as the unit has them. */
-private[clickhouse] final class WritingUnit(val rows: UnitRows)
+/** One unit of work of the storage that may write: the store's own rows as the unit has them, and the accounts. */
+private[clickhouse] final class WritingUnit(val rows: UnitRows,held: AuthTxn):
+  /** The accounts of the unit: [[manure.StoreAuthTxn]] over the account library's store of the unit's view. To ask
+    * for them is a use of the unit: the fence is judged first, and a unit that it refuses is handed no accounts.
+    * @throws StoreRefusal `root-binding-changed` where the fence refuses the unit, or has refused it */
+  def accounts: AuthTxn = { rows.use(); held }
+
+/** Manure's part of the identity history of the imperative accounts (`manure.StoreAuthTxn`: "whether an artifact
+  * records the name as its creator, read in the same unit of work"). PostgreSQL asks
+  * `EXISTS(SELECT 1 FROM manure.artifacts WHERE created_by_user=?)`; here it is one statement of the storage at the
+  * unit's snapshot over `manure.listed` with `LIMIT 1` (the design's 3.3), the row of an artifact that is written
+  * only when what a catalogue shows of it changes. It sees the unit's state: a row that the unit itself has put, no
+  * row that was removed, and of a row that was written again its newest version alone. As every statement of an
+  * adapter's own it reads every version of its kind, and the engine sends the floor's statement after it: two
+  * statements for a name.
+  *
+  * The creator of an artifact is the fifth element of `a1` of its row of `manure.listed`, whose elements are, by the
+  * design's 3.2: name, visibility, state, kind, creator, hostname or empty, project path or empty, reserved bytes,
+  * then the tags. The row's codec comes with the storage of the artifacts and writes the creator there; no row of
+  * the kind exists before. The name travels as a parameter and is compared byte for byte, U+0000 included; a name
+  * that UTF-8 cannot encode is refused as PostgreSQL's adapter refuses it, by the encoding's own failure, before
+  * anything is sent.
+  */
+private[clickhouse] object CreatorCheck:
+  /** The place of the creator in `a1` of a row of `manure.listed`, counted from 1 as ClickHouse counts. */
+  val Creator = 5
+  private val text = s"SELECT key FROM listed WHERE length(a1) >= $Creator AND a1[$Creator] = {creator:String} LIMIT 1"
+  /** Whether an artifact of the unit's state records `username` as its creator. */
+  def created(rows: UnitRows,username: String): Boolean =
+    Exact.utf8(username)
+    rows.select(SnapshotQuery(text,List(SnapshotTable("listed",ManureKinds.Listed,"")),List("creator" -> Parameter.Text(username))))(_.text("key")).nonEmpty

@@ -1,6 +1,7 @@
 package manure.storage.clickhouse
 
 import cats.effect.IO
+import java.time.Clock
 import manure.{Config,RootBindingStore,SearchProjection}
 import manure.storage.RootLease
 import ponygirls.auth.IndexingService
@@ -22,14 +23,14 @@ import ponygirls.retrieval.clickhouse.{ClickHouseRetrieval,PreferenceRows}
   *
   * `engine`: the engine of the process, over the store's database. `root`: the lease of the payload root, of the
   * kind the wiring picked with the store: every unit of work runs under it. `index`: the retrieval index of the store
-  * ([[ClickHouseStorage.index]]).
+  * ([[ClickHouseStorage.index]]). `clock`: the time of the account storage of the units ([[ClickHouseUnits]]).
   */
-final class ClickHouseStorage(engine: ClickHouseEngine,root: RootLease,index: ClickHouseRetrieval):
+final class ClickHouseStorage(engine: ClickHouseEngine,root: RootLease,index: ClickHouseRetrieval,clock: Clock):
   private val fence = new RootFence
   /** The store as start-up binds it to a payload root. A start's unit of the binding gives the fence what that
     * start accepted, and from then on the units that may write are judged by it. */
   val binding: RootBindingStore = new ClickHouseStartup(engine,root,index,fence)
-  private[clickhouse] val units: ClickHouseUnits = new ClickHouseUnits(engine,root,fence)
+  private[clickhouse] val units: ClickHouseUnits = new ClickHouseUnits(engine,root,fence,clock)
   /** Ends once a unit of work that may write was refused by the fence (`root-binding-changed`), and not before: the
     * store belongs to another binding than this process started on, and the process is to end, as on the engine's
     * fault (`ClickHouseEngine.faulted`). Nothing here ends it: a service races this with its serving. */
