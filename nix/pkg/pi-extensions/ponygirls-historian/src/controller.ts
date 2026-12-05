@@ -20,7 +20,7 @@ import { WorkerFailure, type AttemptFinish, type AttemptSummary, type FailureCod
 import { formatDuration } from './duration.ts';
 import { ChroniclePreferences, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
 import { chronicleTarget, type ChronicleBinding, type ChronicleStatus } from './chronicle-model.ts';
-import { approvedChronicleBinding, configuredChronicleBinding, resolveChronicleBinding, deliverChronicle, HttpChronicleTransport, CHRONICLE_TIMEOUT_MS } from './chronicle-upload.ts';
+import { enabledChronicleBinding, configuredChronicleBinding, resolveChronicleBinding, deliverChronicle, HttpChronicleTransport, CHRONICLE_TIMEOUT_MS } from './chronicle-upload.ts';
 
 export const RECONCILE_INTERVAL_MS = 10000;
 const MAX_BASELINE_PAGES = 1000;
@@ -278,7 +278,7 @@ export class HistorianController {
                   try {
                     this.chroniclePreferences.withSnapshot(upload => {
                       uploadObserved = true;
-                      const chronicle = upload.enabled ? approvedChronicleBinding(upload) : undefined;
+                      const chronicle = upload.enabled ? enabledChronicleBinding(upload) : undefined;
                       store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id, ...(chronicle === undefined ? {} : { chronicle }) });
                     });
                   } catch (error) {
@@ -347,7 +347,7 @@ export class HistorianController {
     const release = acquireSessionLock(this.directory, 'chronicle-uploader');
     try { this.chroniclePreferences.withSnapshot(settings => {
       this.checkChronicleSnapshot(settings, expected);
-      this.open().retryChronicle(approvedChronicleBinding(settings));
+      this.open().retryChronicle(enabledChronicleBinding(settings));
     }); }
     finally { release(); }
     this.uploadRetryAt = 0; this.uploadError = null;
@@ -365,7 +365,7 @@ export class HistorianController {
       const settings = this.chroniclePreferences.read();
       if (this.uploadError === UPLOAD_SETTINGS_UNAVAILABLE) this.uploadError = null;
       if (!settings.enabled) { this.uploadRequest?.abort(); this.uploadTarget = null; this.uploadError = null; return; }
-      binding = approvedChronicleBinding(settings);
+      binding = enabledChronicleBinding(settings);
     } catch { this.uploadRequest?.abort(); this.uploadError = UPLOAD_SETTINGS_UNAVAILABLE; return; }
     const target = chronicleTarget(binding);
     if (target !== this.uploadTarget) { this.uploadRequest?.abort(); this.uploadTarget = target; }
@@ -388,7 +388,7 @@ export class HistorianController {
     this.uploading = deliverChronicle(store, binding, new HttpChronicleTransport(CHRONICLE_TIMEOUT_MS), request.signal, (expected, admit) => {
       let authorized = false;
       this.chroniclePreferences.withSnapshot(current => {
-        if (this.disposed || request.signal.aborted || !current.enabled || JSON.stringify(approvedChronicleBinding(current)) !== JSON.stringify(expected)) return;
+        if (this.disposed || request.signal.aborted || !current.enabled || JSON.stringify(enabledChronicleBinding(current)) !== JSON.stringify(expected)) return;
         admit(); authorized = true;
       });
       return authorized;

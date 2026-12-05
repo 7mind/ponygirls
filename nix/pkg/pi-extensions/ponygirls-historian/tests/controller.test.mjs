@@ -141,7 +141,7 @@ test('an observed invalid-preference interval is not backfilled when the same ON
   });
   const controller = make(); t.after(() => controller.dispose()); await controller.reconcile();
   const saved = readFileSync(preferences.path, 'utf8'); writeFileSync(preferences.path, 'invalid preferences');
-  entries.push({ type: 'message', id: 'invalid-interval', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'SYNTHETIC_UNAPPROVED_INVALID_INTERVAL', timestamp: 1 } });
+  entries.push({ type: 'message', id: 'invalid-interval', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'SYNTHETIC_INVALID_INTERVAL', timestamp: 1 } });
   await controller.reconcile(); assert.match(controller.status(), /settings unavailable|Invalid/);
   writeFileSync(preferences.path, saved); await controller.settingsChanged(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(sent.length, 0, 'recovery must establish a fresh capture boundary'); assert.match(controller.status(), /pending events: 0/);
@@ -179,7 +179,7 @@ test('project OFF rejects a late admitted result and keeps its pending evidence'
   t.mock.method(HistorianWorker.prototype, 'run', () => { calls++; return new Promise(resolve => { finish = resolve; }); });
   const controller = make(); t.after(() => controller.dispose()); const signal = new AbortController().signal;
   await controller.applyProjectSettings([{ key: 'enabled', op: 'set', value: true }], signal);
-  entries.push({ type: 'message', id: 'approved-pending', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic approved work', timestamp: 1 } });
+  entries.push({ type: 'message', id: 'pending', parentId: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'Synthetic pending work', timestamp: 1 } });
   await controller.reconcile(); assert.equal(calls, 1);
   await controller.applyProjectSettings([{ key: 'enabled', op: 'set', value: false }], signal);
   finish({ proposals: [], metrics: { responseChars: 2, usage: null }, meta: { provider: 'fixture', model: 'scripted', thinking: 'off', objective: 'v1', usage: null } });
