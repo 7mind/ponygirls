@@ -89,9 +89,10 @@ enum HistoryRange(val code: String,val stepSeconds: Int,val points: Int,val hour
   *    (annotation); `inFlightMax` (a pair's entry only: the pairs' greatest numbers in flight were not at one
   *    moment); and `wait`, `request`, `total`, each with `count`, `p50`, `p95`, `p99` in microseconds. A number of a
   *    point is null where nothing was recorded in it, and a percentile where it has no observation. `range` holds
-  *    the same members once for the whole range, and `busiest`: null where no call ended in the range, else
-  *    `calls`, the most calls that ended in one minute, with `from` and `seconds` (60 or 3600), the minute it was
-  *    or, on the ranges read from hours, the hour it was in; of several such, the latest.
+  *    the same members once for the whole range, and `busiest`: null where no call ended in the range (a stored
+  *    reading of no ended call is none), else `calls`, the most calls that ended in one minute, with `from` and
+  *    `seconds` (60 or 3600), the minute it was or, on the ranges read from hours, the hour it was in; of several
+  *    such, the latest.
   *  - `index`: `sources`, `embedded`, `pending`, `failed` (the last reading of the point), `pendingMax` (its
   *    greatest); null in a point without a reading.
   *  - `marks`: `at` and `id` of the adoptions inside the range that replaced another, the oldest first, among the
@@ -224,6 +225,8 @@ object ModelsPlane {
   val ReadDeadline: FiniteDuration = 5.seconds
   /** The most bytes of an answer as compact JSON. */
   val MaxAnswerBytes = 2*1024*1024
+  /** The reading of a minute, or of an hour, in which no call ended: no busiest one. */
+  private val NoCalls = 0L
   private val NotFound = "not-found"
   private val Invalid = "invalid"
   private val Unavailable = "unavailable"
@@ -273,11 +276,14 @@ object ModelsPlane {
   private val endedSeries: List[Series] = ModelPair.values.toList.flatMap(Series.call(_,CallMeasure.EndedMax))++ModelRole.values.toList.map(Series.ended)
   private def seriesOf(pair: ModelPair): List[Series] = CallMeasure.of(pair.role).flatMap(Series.call(pair,_))++FailureName.values.toList.map(Series.failed(pair,_))
   private def peaks(points: List[Point],series: Series): List[(Long,Long)] = points.collect { case Point(start,of,Aggregate.Peak(greatest)) if of eq series => start -> greatest }
-  /** The latest of the rows with the greatest value. */
-  private def greatest(rows: List[(Long,Long)]): Option[(Long,Long)] = rows.maxByOption((start,value) => (value,start))
-  /** Of each series of ended calls that has a reading in `points`: the stored row (a minute, or an hour) with the
-    * most calls, the latest of several, and its calls. Where a point is several rows, the rows of the point that
-    * holds the most are read again one by one, in the same unit of work. */
+  /** The latest of the rows with the greatest value, among the rows in which a call ended: a stored reading of no
+    * ended call is no busiest row. */
+  private def greatest(rows: List[(Long,Long)]): Option[(Long,Long)] = rows.filter((_,value) => value>NoCalls).maxByOption((start,value) => (value,start))
+  /** Of each series of ended calls that has a reading above none in `points`: the stored row (a minute, or an hour)
+    * with the most calls, the latest of several, and its calls. Where a point is several rows, the rows of the point
+    * that holds the most are read again one by one, in the same unit of work: a read of its own, which answers the
+    * state it finds. Where another process's minute was committed between the two reads, the row given is that
+    * later state's, and its calls can be more than the answer's other numbers hold. */
   private def busiest(points: List[Point],stride: Int,rows: (Long,Long,Int) => List[Point]): Map[Series,(Long,Long)] = {
     val winners=endedSeries.flatMap(series => greatest(peaks(points,series)).map(series -> _))
     if(stride==1) winners.toMap

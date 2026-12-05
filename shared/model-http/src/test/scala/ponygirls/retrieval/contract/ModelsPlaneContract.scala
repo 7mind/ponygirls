@@ -382,6 +382,25 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     waiting.minute(minute-1,None)
     assertEquals(member(entry(quiet.ok(quiet.plane(quiet.bound(narrow33,Reported,verified),None),history(HistoryRange.Hour)),"embedding","queries"),"range","busiest"),Json.Null)
   }
+  test("MP: a stored reading of no ended call is no busiest minute: with a zero alone, a zero of the purposes together and a purpose without the series, every entry's busiest is null in every range; beside a minute in which a call ended, the zero is not the one given") {
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val ended=Series.call(ModelPair.Documents,CallMeasure.EndedMax).get
+    def stored(at: Long,documents: Option[Long]): Unit = f.unit(_.record(writer,at,List(Reading.of(Series.RecorderMinute,60),Reading.of(Series.call(ModelPair.Documents,CallMeasure.Completed).get,0),
+      Reading.of(Series.call(ModelPair.Queries,CallMeasure.Completed).get,0),Reading.of(Series.ended(ModelRole.Embedding),0))++documents.map(Reading.of(ended,_))))
+    // The port takes a zero as well formed; the recorder writes none. Two minutes of a zero, one of them later.
+    stored(minute-200,Some(0)); stored(minute-20,Some(0)); stored(minute-10,None)
+    f.unit(_.settle(hour-4))
+    def busiest(range: HistoryRange,purpose: String): Json = member(entry(f.ok(plane,history(range)),"embedding",purpose),"range","busiest")
+    HistoryRange.values.toList.foreach { range =>
+      assertEquals(entries(f.ok(plane,history(range))),List("embedding" -> "documents","embedding" -> "queries","embedding" -> "all"),range.toString)
+      assertEquals((busiest(range,"documents"),busiest(range,"queries"),busiest(range,"all")),(Json.Null,Json.Null,Json.Null),range.toString)
+    }
+    // A minute in which three calls ended, earlier than the zeros of its range: the latest row is not taken for the greatest.
+    f.unit(_.record(otherWriter,minute-30,List(Reading.of(ended,3))))
+    def held(from: String): Json = Json.obj("calls" -> number(3),"from" -> Json.fromString(from),"seconds" -> number(60))
+    assertEquals((busiest(HistoryRange.Hour,"documents"),busiest(HistoryRange.Day,"documents")),(held("2026-12-05T13:32:00Z"),held("2026-12-05T13:32:00Z")))
+    assertEquals((busiest(HistoryRange.Hour,"all"),busiest(HistoryRange.Day,"all"),busiest(HistoryRange.Hour,"queries")),(Json.Null,Json.Null,Json.Null))
+  }
   test("MP: the marks are the adoptions inside the range that replaced another, the oldest first: the ledger's first adoption is none, one outside the range is none, and of more adoptions than the plane asks for the oldest it was given is none") {
     val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
     def marks(range: HistoryRange): List[(String,String)] = elements(member(f.ok(plane,history(range)),"marks")).map(mark => text(member(mark,"at")) -> text(member(mark,"id")))
