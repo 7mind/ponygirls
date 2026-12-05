@@ -1,6 +1,6 @@
 # Context archive: at most 64 targets per batch. What is compared on live sessions, and the figures before
 
-**State on 5 December 2026, 14:00 UTC.** The bound is 64 in `main` (merge `977007474`) and in use on this host
+**State on 5 December 2026, 15:05 UTC.** The bound is 64 in `main` (merge `977007474`) and in use on this host
 for every Pi process started since 13:40:56 UTC that day. No session had run under it when the figures below
 were taken. The comparison the owner asked for (Q429: "afterwards compare batches and re-read per batch on live
 sessions with the same tools") needs several days of use; this document fixes beforehand what will be compared,
@@ -9,10 +9,11 @@ how it will be read, and what the sessions looked like before.
 - **One command makes the comparison**:
   `scripts/experiments/archive-candidates/live-comparison.sh WORK_DIR 2026-12-05T13:40:56Z`.
 - **What the replay expects of 64**: 14% fewer batches, 45% less re-read per batch on average, 53% less re-read
-  after batches per request, the same compactions.
-- **When to read it**: with at least 500 batches from that instant on, most of those that tell the two bounds
-  apart made under 64. The last two weeks made about 400 batches a day, but twelve of the thirteen Pi processes
-  now running were started before the change and keep the old bound until they are restarted.
+  after batches per request, nearly the same compactions (448 against 451).
+- **When to read it**: with at least 500 batches from that instant on and at least three sessions that show the
+  new bound, with 100 batches between them. The last two weeks made about 400 batches a day, but twelve of the
+  thirteen Pi processes running at 14:01 UTC were started before the change and keep the old bound until they
+  are restarted.
 
 ## What changed
 
@@ -62,8 +63,11 @@ Two comparisons, the first of which carries the conclusion:
 A third table says, for every batch, which bound explains it: the planner is run on the session's own state at
 that turn with 16 and with 64 targets. A batch that only 64 explains was made under the new bound; one that only
 16 explains under the old one; most batches are explained by either, because fewer than 16 entries were waiting.
-A session still on the old bound adds equal figures to both sides of the first comparison: it thins the
-difference and cannot produce one.
+A fourth lists the sessions from the instant on, each beside its replay.
+
+A session still on the old bound adds equal figures to both sides of the first comparison, unless its replay
+leaves it, as it did for 1 of the 75 sessions before (18 of that session's 759 batches). Apart from that it
+thins a difference and cannot make one; rule 2 below looks for the exception.
 
 ## The figures before
 
@@ -101,7 +105,9 @@ days. One session holds 35% of the batches and three hold 56%.
   per batch, one batch in eight with more than 16 entries, re-read per batch 39,254 on average (-45%) with the
   median nearly unchanged (23,585, -8%), re-read after batches per 1,000 requests 1.24 million (-53%), 448
   compactions against 451. It is the forecast of the earlier replay
-  ([results](20261205-0110-archive-replay-results.md)), made again on today's sessions.
+  ([results](20261205-0110-archive-replay-results.md)), made again on today's sessions. Those results give "a
+  third less re-reading" for 64: that figure also counts what a provider reads again at a compaction, which the
+  bound leaves as it is. After batches alone it was 53% less there too.
 - **Requests above 95% of the window**: 23 in the sessions, all in one session's stretches in which Pi was
   holding compaction back; the replay under 64 has 35 there. Outside such stretches there is none in any column.
 - **Which bound explains the batches**: either 6,810; only 16: 2,397 (26.0% of the batches were held to 16 with
@@ -119,46 +125,82 @@ The sessions by model (stretches in which the archive can fire):
 | anthropic/claude-fable-5-2 | 4,201 | 133 | 31.7 | 6.3 | 13,829 | 77,007 |
 | anthropic/claude-fable-5-1 | 1,265 | 25 | 19.8 | 9.2 | 23,130 | 125,557 |
 | openai-codex/gpt-6.2-astra | 425 | 11 | 25.9 | 15.3 | 36,525 | 283,836 |
+| Kimi-K3.1-Pro, through a third provider | 2 | 0 | 0.0 |  |  |  |
 
 ## How it will be read
 
-The thresholds are the assistant's, set before any session ran under the new bound; the owner can replace them.
-Every rule is applied to the columns "from the instant on", over the stretches in which the archive can fire:
-the sessions against their replay under 16. Sessions still on the old bound are in both columns alike, so the
-rules err towards "no effect". The column for the sessions that show the new bound is given beside them and
-carries no verdict: it leaves out sessions under 64 in which no batch happened to exceed 16 entries.
+The thresholds are the assistant's and the owner can replace them. They were written at 14:02 UTC on 5 December
+and changed at 14:12 and, after an independent reading of this document, at 15:05. One Pi process had been
+running under the new bound since 13:41. No figure of a batch made under 64 had been read by then: a look into
+the session files at 14:15 found 17 batches since the instant, none of more than 16 entries and none in that
+process's session.
 
-1. **Enough to read.** At least 500 batches from the instant on, in at least 8 sessions. With fewer the report
-   is given as preliminary and none of the rules below is applied.
-2. **The new bound is in use.** Of the batches from the instant on that only one bound explains, at least half
-   are explained by 64 alone (with the shares of the forecast, that is about two thirds of the batches made
-   under 64). If not, most of the period still ran under 16: the report says so and the comparison waits for the
-   old processes to end.
-3. **Batches.** As forecast: the sessions make at least 7% fewer batches than their replay under 16 (half of
-   the forecast). No effect: within 3% of it. In between: reported without a verdict.
-4. **Re-read.** As forecast: at least 25% less re-read after batches per 1,000 requests than the replay under
-   16 (half of the forecast).
-5. **Harm.** Either of these is reported to the owner with the sessions it lies in; the fallback named in the
-   replay results is a bound of 32.
-   - More than 10% fewer requests per compaction than the replay under 16, where that replay has at least 20
-     compactions in the period; with fewer, the two counts are given without a verdict.
-   - Any request above 95% of the window where Pi was not holding compaction back (the last row of the table),
-     while the replay under 16 has none.
-6. Sizes need no replay and are reported as they are: with 64 in use, batches of more than 16 entries exist
-   (forecast: one in eight), and batches of exactly 16 are no longer a quarter of all (forecast: 0.4%).
+Everything is read over the stretches in which the archive can fire, from two pairs of columns of the report:
+
+- **All**: "from the instant: sessions" beside "from the instant: replay under 16".
+- **Shown**: the same two for the sessions that show the new bound, those with at least one batch from the
+  instant on that only 64 explains.
+
+"Lower by 7%" means the sessions' figure against the replay's in the same pair. Sessions still under 16 stand
+in All with nearly equal figures on both sides, so a difference seen in All is at least as large among the
+sessions under 64. Shown holds only sessions in which the bound took effect at least once, so it overstates the
+effect: what is absent from Shown is absent.
+
+1. **Enough to read.** At least 500 batches in the sessions' column of All, in at least 8 sessions; and at
+   least 3 sessions in Shown, with at least 100 batches in its sessions' column. Otherwise the report is
+   preliminary: the figures are given, no rule below is applied, and the condition that is not met is named.
+   The instant stays 2026-12-05T13:40:56Z at every reading.
+2. **The check holds.** In the table by session, a session without a batch that only 64 explains has as many
+   batches as its replay, and no batch is explained by neither bound. A session that fails either is named with
+   its figures, and rules 3 to 5 are given twice: with it, and with its row taken out of both columns.
+3. **Batches** (the row "Batches"; both sides hold the same requests).
+   - As forecast: All is at least 7% lower (about half of the forecast).
+   - No effect: Shown is within 3%.
+   - Against the forecast: All or Shown is more than 3% higher.
+   - Otherwise no verdict. Where the third table has fewer batches that only 64 explains than batches that only
+     16 explains, most of the period ran under the old bound, and the comparison is made again later.
+4. **Re-read**, two rows, each read like rule 3.
+   - "Re-read per batch, mean" (forecast -45%). As forecast: All at least 20% lower. No effect: Shown within
+     10%. Against the forecast: All or Shown more than 10% higher.
+   - "Re-read after batches per 1,000 requests" (forecast -53%). As forecast: All at least 25% lower. No
+     effect: Shown within 10%. Against the forecast: All or Shown more than 10% higher.
+5. **Harm**, in All or in Shown, whichever shows it. Each is reported to the owner with the sessions it lies
+   in, from the table by session; the fallback named in the replay results is a bound of 32.
+   - "Requests per compaction" more than 10% lower than the replay's, where the replay's column has at least
+     20 compactions; with fewer, the two counts are given without a verdict.
+   - More requests above 95% of the window where Pi was not holding compaction back (the last row) than in the
+     replay.
+6. **Sizes** are reported and not judged. For sessions under 64 alone the forecast is one batch in eight with
+   more than 16 entries and 0.4% with exactly 16; All mixes in the sessions still under 16.
 
 ## What can mislead
 
 - **A replay is a model on one side.** The planner in it is the extension's own; what the provider would have
   counted under 16 is carried forward from the session's real figures. For a change of the bound alone the count
   does not depend on the growth density (scripted check below), but it does depend on the share of reasoning
-  that leaves at a batch: in the earlier sensitivity runs that moved the batches of a cell by up to five points.
+  that leaves at a batch. In the earlier sensitivity runs the difference in batches between 64 and 16 was 14.0%
+  as calibrated, 13.2% with that share at 1.3 times its value and 18.9% with none leaving; the re-read moved by
+  0.2 points. The thresholds of rules 3 and 4 lie 7 and at least 25 points below the forecast, more than that
+  spread.
 - **Pi 1.8.0 and the handling of stale thinking** came into use 80 minutes before the new bound, with
   generation 169. Both change what a provider counts and so how often the archive fires. They affect "before
-  against after" and not the first comparison, whose two sides hold the same requests.
+  against after" directly. They reach the first comparison through the replay: the share of reasoning that
+  leaves at a batch is fitted over all sessions, nearly all of them from before that change, and is applied to
+  sessions that run with it. The sizes are those of the point above.
+- **A batch written in two parts.** At the end of a run the extension is asked twice, at the turn's end and
+  before Pi settles. Where the context is still above the trigger after the first batch it writes a second, and
+  the tools read the two as one batch: under 16 one of up to 32 entries, which could pass for a batch that only
+  64 explains. None of the 9,207 batches before is one (the largest has 16 entries). Rule 1 asks for three
+  sessions in Shown for this reason among others.
+- **Windows and the trigger.** The tools know the context windows of 272,000, 500,000, 872,000 and 1,000,000
+  for models that are not Claude's and 1,000,000 for Claude's, and read every session with the trigger at 70%.
+  A batch below every trigger known for its model stops the run with the session named. A session with another
+  window or another trigger whose batches fit one of these is misread. None of the 75 sessions sets thresholds
+  of its own and the global settings file sets none; the one model that is neither Claude's nor OpenAI's has 2
+  requests and no batch.
 - **Old processes.** A session begun under 16 and restarted under 64 holds both kinds of batches; its first
   batches under 64 can be large, because they take the entries that batches of 16 left waiting.
-- **Few sessions carry most batches.** One long session can decide a total; the report lists the sessions.
+- **Few sessions carry most batches.** One long session can decide a total; the table by session shows which.
 - The figures are Pi's estimate (characters / 4), not provider tokens. Whether the provider's cache behaved as
   the re-read figure assumes is not measured.
 
@@ -168,14 +210,17 @@ carries no verdict: it leaves out sessions under 64 in which no batch happened t
   replayed under 16: usage at every request, every batch and every compaction equal an emulation under 16. For
   each batch the check names the bound that explains it: under 64 never the old one alone, and in the session
   that changes never the new one alone before the change or the old one alone after it.
-- **Planted defects.** 44 single defects in the code added for this comparison; each fails a case.
+- **Planted defects.** 54 single defects in the code added for this comparison; each fails a case.
 - **The instrument as it was.** With the calibration of the earlier grid, the instrument of today under Pi
   1.8.0 gives every figure of that grid (Pi 1.7.0) for 45 of 45 unchanged sessions under both bounds.
 - **The real stream, teacher-forced**, on the 75 sessions: 9,207 of 9,207 batches entry for entry; Pi's estimate
   and the cut of the compaction at 664 of 664 compactions; one planned batch the session did not make.
 - **The command itself** was run on 20 sessions under the old bound (9,584 requests, 113 batches): its report
   shows the replay under 16 equal to the sessions in every row. A session file that ends inside a line is cut at
-  its last line feed; a session without an archive is left out.
+  its last line feed; a session without an archive is left out. Started under a umask that lets others read, it
+  leaves nothing that others can read. The copies of the sessions are gone after a normal end, after a step
+  that failed, after SIGTERM and after an interrupt of its process group. It refuses a directory that exists, a
+  SINCE that is no instant and a root with a file it cannot read.
 - **A defect found on the way.** One session of 4 December could not be read: `node:readline` ends a line at
   U+2028 and U+2029 as well, which JSON leaves unescaped inside a string, and that session holds one U+2028 in
   a tool result (the only one of the 492 session files on this host with such a character). Both tools now
@@ -184,21 +229,23 @@ carries no verdict: it leaves out sessions under 64 in which no batch happened t
   replay's counts stayed within 0.5% of the window of an emulation's in nine runs. On the scripted session whose
   bound changes, the cell 1,024 / 256 is 2.5% of the window off at the typical request (batches and compactions
   still equal). The cell this comparison uses, the shipped minimum under 16, is exact there, and the one under
-  64 within 0.1% of the window.
+  64 within 0.1% of the window at the typical request.
 
 ## Make the comparison
 
 ```
 cd <main checkout of ponygirls>
-scripts/experiments/archive-candidates/live-comparison.sh /tmp/archive-live 2026-12-05T13:40:56Z
+scripts/experiments/archive-candidates/live-comparison.sh ~/archive-live-$(date -u +%Y%m%d) 2026-12-05T13:40:56Z
 ```
 
-It copies every session file with an archive manifest from `~/.pi/agent/sessions` (about 7 GB today; private
-conversations: delete `/tmp/archive-live/snapshot` afterwards), traces them, runs the teacher-forced check and
-the replay under 16 with the Pi SDK the flake builds, and prints the report (`/tmp/archive-live/report.md`). It
-stops with the sessions named if any step fails for any of them. The longest session takes about 3 GB of
-memory; the whole run about 45 minutes on this host. The outputs hold numbers, entry ids and model names, no
-message text.
+The directory must not exist; the command makes it, readable by the caller only. It copies into it every
+session file with an archive manifest from `~/.pi/agent/sessions` (about 7 GB today; private conversations) and
+removes the copies when it ends, however it ends. It traces the sessions, runs the teacher-forced check and the
+replay under 16 with the Pi SDK the flake builds, and prints the report (`report.md` in the directory). It
+stops with the sessions named if any step fails for any of them. To leave a session out, give it as third
+argument a root that holds the others (`cp -al` makes one without copying) and say so with the report. The
+longest session takes about 3 GB of memory. What stays in the directory holds numbers, entry ids and model
+names; the log of a failed step can quote a line of a session.
 
 The same report without an instant, beside a replay under another cell (how the tables above were made):
 

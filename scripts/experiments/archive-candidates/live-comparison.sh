@@ -4,15 +4,17 @@
 #
 #   scripts/experiments/archive-candidates/live-comparison.sh WORK_DIR SINCE [SESSIONS_ROOT]
 #
-# WORK_DIR       a new or empty directory. It receives a copy of every session file that holds an archive manifest (private
-#                conversations: delete WORK_DIR/snapshot afterwards) and the outputs, which hold numbers, entry ids and
-#                model names, no message text.
-# SINCE          the instant the new bound went into use, as an ISO date and time, e.g. 2026-12-06T09:00:00Z.
+# WORK_DIR       a directory that does not exist yet, in a directory of the caller's. The script makes it, readable by
+#                the caller only. It receives a copy of every session file that holds an archive manifest (private
+#                conversations), which is removed when the script ends, however it ends; and the outputs, which hold
+#                numbers, entry ids and model names. WORK_DIR/log can quote a line of a session where a step failed.
+# SINCE          the instant the new bound went into use, as an ISO date and time, e.g. 2026-12-05T13:40:56Z.
 # SESSIONS_ROOT  where Pi keeps its sessions; default ~/.pi/agent/sessions.
 #
 # Run from the repository's main checkout, on the host whose sessions are measured. Needs nix, node 24.22 or later and
-# python3. The largest session takes about 3 GB of memory and 10 to 25 minutes in the two long steps.
+# python3. The largest session takes about 3 GB of memory. The run stops, naming the sessions, when a step fails for any.
 set -euo pipefail
+umask 077
 
 if [ $# -lt 2 ] || [ $# -gt 3 ]; then echo "Usage: $0 WORK_DIR SINCE [SESSIONS_ROOT]" >&2; exit 2; fi
 work=$1; since=$2; root=${3:-$HOME/.pi/agent/sessions}
@@ -21,9 +23,13 @@ replay=$repo/scripts/experiments/archive-candidates/replay.mjs
 archive=$repo/nix/pkg/pi-extensions/ponygirls-context-archive/src/archive.ts
 manifest='"customType":"ponygirls.context-archive"'
 
-mkdir -p "$work"
-if [ -n "$(ls -A "$work")" ]; then echo "$work is not empty" >&2; exit 2; fi
+if ! node -e 'process.exit(Number.isNaN(Date.parse(process.argv[1])) ? 1 : 0)' "$since"; then echo "SINCE is not an instant: $since" >&2; exit 2; fi
+if [ ! -d "$root" ]; then echo "no directory $root" >&2; exit 2; fi
+if [ -e "$work" ] || [ -L "$work" ]; then echo "$work exists; name a directory that does not exist yet" >&2; exit 2; fi
+mkdir "$work"
 work=$(cd "$work" && pwd)
+# The copies of the sessions do not outlive the run.
+trap 'rm -rf -- "$work/snapshot"' EXIT
 PI_SDK_ROOT=$(nix build "$repo#pi-coding-agent" --no-link --print-out-paths)/lib/node_modules/pi-monorepo
 export PI_SDK_ROOT
 jobs=$(nproc); if [ "$jobs" -gt 32 ]; then jobs=32; fi
@@ -32,7 +38,10 @@ export WORK=$work REPLAY=$replay ARCHIVE=$archive RUN='node --max-old-space-size
 # A session file is copied up to its last line feed: a running session may be in the middle of a line, and every later
 # step must read the same bytes.
 mkdir "$work/snapshot" "$work/trace" "$work/verify" "$work/replay-16" "$work/log"
-grep -rlF --include='*.jsonl' -e "$manifest" "$root" | sort > "$work/sessions.list" || true
+found=0
+grep -rlF --include='*.jsonl' -e "$manifest" "$root" > "$work/sessions.found" || found=$?
+if [ "$found" -gt 1 ]; then echo "could not read every session file under $root" >&2; exit 1; fi
+sort "$work/sessions.found" > "$work/sessions.list"; rm "$work/sessions.found"
 if [ ! -s "$work/sessions.list" ]; then echo "no session with an archive manifest under $root" >&2; exit 1; fi
 python3 - "$work" <<'PY'
 import os, sys
@@ -66,4 +75,4 @@ mkdir "$work/replay-16/4096-16"
 step replay '$RUN "$REPLAY" sim "$ARCHIVE" "$WORK/snapshot/$1.jsonl" "$WORK/trace/$1.json" "$WORK/calibration.json" "$WORK/replay-16/4096-16/$1.json" 4096/16 ""'
 $RUN "$replay" batches "$work/trace" "$work/calibration.json" "$since" "$work/replay-16" "$work/verify" > "$work/report.md"
 cat "$work/report.md"
-echo "report: $work/report.md; delete $work/snapshot when done" >&2
+echo "report: $work/report.md" >&2
