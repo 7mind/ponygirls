@@ -2,8 +2,13 @@ package chronicle
 
 import chronicle.api.*
 import io.circe.Json
+import java.lang.reflect.{InvocationTargetException,Method,Proxy}
+import java.sql.{Connection,DriverManager,PreparedStatement,ResultSet}
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import ProblemPassages.{Decision,Part,Point}
 import UnmatchedDecision.{Held,Matched}
 
@@ -143,5 +148,57 @@ final class PublishedDecisionPostgresTest extends PublishedDecisionContract(Post
     continues(rebuilt,unfinished.jobId,unfinished.runId)
     assertEquals((0 to 2).map(ask(rebuilt,_)).toList,List.fill(3)(WindowDecision.Undecided))
     assertEquals(references(changed.db,rebuilt),Map.empty[Int,(UUID,UUID,Int,Int)])
+  }}
+
+  /** The logins of a pool that keep what each of its queries answered: the labels of the result's columns, and the
+    * number of rows that the store read of it. The store reads every result to its end (`Sql.rows`), so that number
+    * is the number of rows which the statement returned. */
+  private final class Answers extends ponygirls.runtime.JdbcConnectionFactory {
+    final case class Answer(labels: List[String],rows: AtomicInteger)
+    val answers=new ConcurrentLinkedQueue[Answer]()
+    private def forward(target: AnyRef,method: Method,args: Array[AnyRef]): AnyRef =
+      try method.invoke(target,Option(args).getOrElse(Array.empty[AnyRef])*) catch { case e: InvocationTargetException => throw e.getCause }
+    private def proxy[A](of: Class[A])(invoke: (Method,Array[AnyRef]) => AnyRef): A =
+      Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](of),(_,method,args) => invoke(method,args)).asInstanceOf[A]
+    def open(url: String,properties: java.util.Properties): Connection = {
+      val connection=DriverManager.getConnection(url,properties)
+      proxy(classOf[Connection]) { (method,args) => forward(connection,method,args) match {
+        case statement: PreparedStatement => proxy(classOf[PreparedStatement]) { (method,args) => forward(statement,method,args) match {
+          case result: ResultSet =>
+            val answer=Answer((1 to result.getMetaData.getColumnCount).map(result.getMetaData.getColumnLabel).toList,new AtomicInteger(0)); answers.add(answer)
+            proxy(classOf[ResultSet]) { (method,args) => val value=forward(result,method,args); if(method.getName=="next" && value==java.lang.Boolean.TRUE) answer.rows.incrementAndGet(); value }
+          case other => other
+        }}
+        case other => other
+      }}
+    }
+  }
+
+  test("U7.R11, step 4, and what its lookup reads: of five candidates of one content hash the lookup takes the published run's second, after its first, which is not verified, and before a newer revision's; the candidates are returned without their payloads, and one payload is read, the one of the candidate that is taken") { database { s =>
+    val session=new Session; val x=input("source","carry")
+    // Two superseded jobs each decided the input.
+    (1 to 2).foreach { _ => val superseded=session.next(s); s.archive.checkpoint(superseded,annotation(superseded,1,x),value(s"revision ${superseded.revision}")) }
+    // The published run holds two rows under the content hash of the input: at window 7 a decision for another
+    // input, and at window 8 a decision for the input.
+    val q=session.next(s)
+    s.archive.checkpoint(q,annotation(q,7,input("another source","carry")).copy(contentHash=Some(IndexCheckpoints.content(q.profile,x))),value("published, another input"))
+    s.archive.checkpoint(q,annotation(q,8,x),value("published"))
+    s.storePublication(q,Nil)
+    // The head's job, unfinished when the embedding space changes, decided the input at window 2.
+    val unfinished=session.next(s)
+    s.archive.checkpoint(unfinished,annotation(unfinished,2,x),value("unfinished"))
+    val changed=s.under(space(s.config,"space-2")); val taken=claim(changed,"a",lease)
+    assertEquals(changed.continuations.get((taken.jobId,taken.runId)),Some((unfinished.jobId,unfinished.runId)))
+    val candidates=changed.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id WHERE j.session_id=? AND k.content_hash=?",session.id,IndexCheckpoints.content(s.config.profile,x))(_.getInt(1)).get)
+    assertEquals(candidates,5)
+    // The read of window 1, which no run holds at its coordinates, on a pool that keeps what its queries answered.
+    val observed=new Answers; val pool=Database.withFactory(changed.config,changed.catalog,observed)
+    val decided=try new PostgresArchive(pool,changed.config).windowDecision(taken,annotation(taken,1,x),false) finally pool.close()
+    assertEquals(decided,WindowDecision.Reused(value("published")))
+    assertEquals(references(changed.db,taken),Map(1->(q.jobId,q.runId,8,0)))
+    // Each answer of the unit: whether it has a payload's column, and its rows.
+    val read=observed.answers.asScala.toList.map(answer => (answer.labels.contains("value"),answer.rows.get))
+    assertEquals(read.collect { case (true,rows) => rows }.sum,1,s"the rows that the unit read with a payload: $read")
+    assert(read.contains((false,candidates)),s"one statement returned the $candidates candidates, without a payload: $read")
   }}
 }

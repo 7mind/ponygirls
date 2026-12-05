@@ -199,12 +199,12 @@ trait IndexCheckpoints {
     *     for the input at the window, the nearest such run first. A run continues the run that a start's retargeting
     *     recorded for it ([[ArchiveLifecycle.start]]), and the runs which that one continues; none is asked twice.
     *  4. For a window that is not ''expected'' (expected: of published content, of a job of another space): ''by
-    *     content hash'', when the key carries one. A candidate is accepted work of the stage Annotation, other than
-    *     the run's own, of a job of the claim's source under a registered profile of the claim's annotation identity,
-    *     whose content hash is the key's for a job of the claim's profile, and for a job of another profile the one
-    *     of the key's input under that job's profile. The candidates are asked in [[windowWork]]'s order. One of the
-    *     claim's own profile is taken as `windowWork` takes it; one of another profile is taken only when it is a
-    *     decision that is verified for the input, and is passed over for the next one otherwise.
+    *     content hash'', when the key carries one. A candidate is a decision (accepted work of the stage Annotation
+    *     at part 0), other than the run's own, of a job of the claim's source under a registered profile of the
+    *     claim's annotation identity, whose content hash is the key's for a job of the claim's profile, and for a job
+    *     of another profile the one of the key's input under that job's profile. The candidates are asked in
+    *     [[windowWork]]'s order. One of the claim's own profile is taken as `windowWork` takes it; one of another
+    *     profile is taken only when it is verified for the input, and is passed over for the next one otherwise.
     *
     * A decision taken at 2 to 4 is recorded as the run's reference at the window's coordinates, as `windowWork`
     * records one, and answered `Reused`: the reference names the decision itself, never a reference through which it

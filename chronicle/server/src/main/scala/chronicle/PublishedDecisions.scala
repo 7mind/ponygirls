@@ -171,32 +171,36 @@ private[chronicle] object PublishedDecisions {
   }
   /** The lookup by content hash of `IndexCheckpoints.reusable`, over the jobs of the claim's source under every
     * registered profile of the claim's policy and descriptor (U7.R11, step 4); nothing for a key without a content
-    * hash. A candidate is accepted work of the stage Annotation, other than the run's own, whose content hash is the
-    * key's for a job of the claim's profile and, for a job of another profile, the one of the key's input under that
-    * job's profile: a content hash holds the profile, so work stored under the content hash that the input has under
-    * another profile than its job's is no candidate. The candidates are asked in that lookup's order: first one that
-    * the published lineage accepted, then the newest revision's. One of the claim's profile is taken as that lookup
-    * takes it. One of another profile is taken only when it is a decision that is verified for the input, and is
-    * passed over for the next one otherwise. */
+    * hash. A candidate is a decision (accepted work of the stage Annotation at part 0), other than the run's own,
+    * whose content hash is the key's for a job of the claim's profile and, for a job of another profile, the one of
+    * the key's input under that job's profile: a content hash holds the profile, so a decision stored under the
+    * content hash that the input has under another profile than its job's is no candidate. The candidates are asked
+    * in that lookup's order: first one that the published lineage accepted, then the newest revision's. One of the
+    * claim's profile is taken as that lookup takes it. One of another profile is taken only when it is verified for
+    * the input, and is passed over for the next one otherwise. The candidates are read without their values: a
+    * source holds one for each run that decided the input, and the value is read of the one that is taken alone
+    * ([[valued]]). */
   private def byContent(c: Connection,claim: Claim,key: CheckpointKey): Option[IndexCheckpoints.Reusable] = key.contentHash.flatMap { own =>
     val contents=Sql.rows(c,"""SELECT other.profile FROM ch_index_profiles own JOIN ch_index_profiles other ON other.policy=own.policy AND other.descriptor=own.descriptor
       WHERE own.profile=?""",claim.profile)(_.getString(1)).map(profile => profile -> (if(profile==claim.profile) own else IndexCheckpoints.content(profile,key.input))).toMap
-    var taken=Option.empty[IndexCheckpoints.Reusable]
     Sql.rows(c,"""WITH published AS (SELECT p.id,p.lineage,p.lineage_version,root.run_id AS root_run FROM ch_sources s JOIN ch_generations p ON p.id=s.published
         JOIN ch_generations root ON root.id=CASE WHEN p.lineage_version IS NULL THEN p.id ELSE p.lineage END WHERE s.id=?)
-      SELECT k.job_id,k.run_id,k.stage,k.window_ordinal,k.part,k.input_hash,k.output_hash,k.content_hash,k.value,j.profile FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id
-      WHERE k.content_hash=ANY(?::text[]) AND k.stage='Annotation' AND j.session_id=? AND (k.job_id,k.run_id)<>(?,?)
+      SELECT k.job_id,k.run_id,k.window_ordinal,k.input_hash,k.content_hash,j.profile FROM ch_index_checkpoints k JOIN ch_jobs j ON j.id=k.job_id
+      WHERE k.content_hash=ANY(?::text[]) AND k.stage='Annotation' AND k.part=0 AND j.session_id=? AND (k.job_id,k.run_id)<>(?,?)
       ORDER BY (EXISTS(SELECT 1 FROM published p JOIN ch_generations g ON g.run_id=k.run_id AND (g.id=p.id OR (p.lineage_version IS NOT NULL AND g.lineage=p.lineage AND g.lineage_version<=p.lineage_version)))
         OR EXISTS(SELECT 1 FROM published p JOIN ch_index_checkpoint_refs r ON r.run_id=p.root_run AND r.source_job=k.job_id AND r.source_run=k.run_id AND r.source_stage=k.stage
           AND r.source_window=k.window_ordinal AND r.source_part=k.part)) DESC,
         j.revision DESC,k.job_id,k.run_id,k.window_ordinal,k.part""",claim.sessionId,contents.values.toList.distinct.mkString("{",",","}"),claim.sessionId,claim.jobId,claim.runId) { row =>
-      val (job,run,window,part,profile)=(row.getObject("job_id",classOf[UUID]),row.getObject("run_id",classOf[UUID]),row.getInt("window_ordinal"),row.getInt("part"),row.getString("profile"))
-      if(taken.isEmpty && contents.get(profile).contains(row.getString("content_hash")) &&
-        (profile==claim.profile || decision(job,run,row.getString("stage"),window,part,row.getString("input_hash")).exists(verified(c,claim,_,key.input))))
-        taken=Some(IndexCheckpoints.Reusable(job,run,IndexingStage.Annotation,window,part,row.getString("output_hash"),IndexCheckpoints.verified(row)))
-    }
-    taken
+      (Stored(row.getObject("job_id",classOf[UUID]),row.getObject("run_id",classOf[UUID]),row.getInt("window_ordinal"),row.getString("input_hash")),row.getString("content_hash"),row.getString("profile"))
+    }.collectFirst { case (candidate,content,profile) if contents.get(profile).contains(content) && (profile==claim.profile || verified(c,claim,candidate,key.input)) => valued(c,candidate) }
   }
+  /** The decision `found`, which a statement of the caller's transaction selected, with its value, read by its
+    * key. A decision of a job of the claim's source is neither changed nor removed while that transaction holds the
+    * source's row, as a unit under a claim's authority does: one that is not there is an `internal` fault. */
+  private def valued(c: Connection,found: Stored): IndexCheckpoints.Reusable =
+    Sql.one(c,"SELECT output_hash,value FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND stage='Annotation' AND window_ordinal=? AND part=0",found.job,found.run,found.window) { row =>
+      IndexCheckpoints.Reusable(found.job,found.run,IndexingStage.Annotation,found.window,0,row.getString("output_hash"),IndexCheckpoints.verified(row))
+    }.getOrElse(throw DomainError("internal","a decision that the lookup by content hash selected is not stored"))
   /** Records `found` as the claim's run's reference at the key's coordinates and answers its value: the row that
     * `IndexCheckpoints.reuse` writes, with the claim's own input hash and the coordinates and the output hash of the
     * decision itself. The caller found nothing at those coordinates in the same transaction. */
