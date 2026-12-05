@@ -711,6 +711,19 @@ test('a commit that the store rejects is a failure of the attempt, paced like an
   assert.match(controller.journal(), /Synthetic episode/);
 });
 
+test('a streak ends with its error when Historian is found off; switched on again from elsewhere it starts fresh', async t => {
+  let calls = 0;
+  const { controller, entries, notices, pass, preferences, defaults } = paced(t, async () => { calls++; throw new WorkerFailure('provider-error', NO_METRICS); });
+  const shown = () => { const status = controller.statusSnapshot(); return { enabled: status.enabled, failures: status.failures, nextAttemptInMs: status.nextAttemptInMs, error: status.error }; };
+  await pass(0); entries.push(userEntry('streak'));
+  await pass(0); assert.deepEqual(shown(), { enabled: true, failures: 1, nextAttemptInMs: 10000, error: PROVIDER_ERROR });
+  preferences.write({ ...defaults, enabled: false }); await pass(0);
+  assert.deepEqual(shown(), { enabled: false, failures: 0, nextAttemptInMs: null, error: null });
+  assert.match(controller.status(), /; failed attempts in a row: 0\n/);
+  preferences.write(defaults); await pass(0);
+  assert.deepEqual({ calls, notices: notices.length, ...shown() }, { calls: 2, notices: 2, enabled: true, failures: 1, nextAttemptInMs: 10000, error: PROVIDER_ERROR });
+});
+
 test('after a receipt that cannot be finished the session attempts nothing more and notifies nothing more, whatever the settings do, until it is restarted', async t => {
   let calls = 0;
   const { controller, entries, notices, pass, preferences, defaults, make } = paced(t, async () => { calls++; throw new WorkerFailure('provider-error', NO_METRICS); });

@@ -368,11 +368,12 @@ to 48, and applied settings restore it. With a single event such a failure count
 
 Any other failed attempt, a `deadline` or a validated answer whose commit the journal rejects among them, is retried
 after 10 seconds, a second one in a row after 20 seconds, and from the third on every 10 minutes, for as long as
-evidence is pending and Historian is on. A validated and committed attempt or applied settings end the streak. A
-failure is notified when it starts a streak or differs from the failure before it; a repeated one updates the status
-only. The status text reads `failed attempts in a row: N; next attempt in 2m14s`, and the error row keeps the message
-of the last failure. An attempt whose receipt cannot be stored ends the session's attempts: the error row keeps the
-storage error, applied settings do not resume, and a restart of the session does.
+evidence is pending and Historian is on. A validated and committed attempt, applied settings or a pass that finds
+Historian off end the streak with its error and its wait. A failure is notified when it starts a streak or differs
+from the failure before it; a repeated one updates the status only. The status text reads
+`failed attempts in a row: N; next attempt in 2m14s`, and the error row keeps the message of the last failure. An
+attempt whose receipt cannot be stored ends the session's attempts: the error row keeps the storage error, applied
+settings do not resume, and a restart of the session does.
 
 ## Evidence and limitations
 
@@ -389,8 +390,8 @@ storage error, applied settings do not resume, and a restart of the session does
   accepted claims are retained; receipts keep refs/digests rather than duplicate
   batches. This is logical retention, **not guaranteed forensic erasure**.
 - Capture is paged, with at most 10,000 pending events; uncaptured cursors stay put.
-  Input/output/runtime/retry limits are explicit. Failures do not end a session's journaling: its evidence stays
-  pending and is retried at the pace above. No fixed freshness guarantee is
+  Input/output/runtime/retry limits are explicit. Failed attempts do not end a session's journaling, except one whose
+  receipt cannot be stored: evidence stays pending and is retried at the pace above. No fixed freshness guarantee is
   made under sustained backlog. Recent coverage notices are bounded to 100 per root.
 - Polling/backoff uses monotonic time. Source/recording timestamps are audit labels,
   not proof of causality or current external-system state.

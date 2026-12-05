@@ -187,7 +187,8 @@ export class HistorianController {
         if (prior !== null && prior.enabled) this.store.capture(this.owner, false, prior.cursors, [], [`${new Date().toISOString()}: Capture disabled: this interval is not backfilled`]);
         this.projectMarkdown(this.store);
       }
-      this.error = this.receiptFault; return;
+      // Off ends a streak as applied settings do: a later ON starts without the old count, wait and message.
+      this.error = this.receiptFault; this.failures = 0; this.retryAt = 0; return;
     }
     const model = config.model;
     if (model === null) throw new Error('Configure /historian model PROVIDER MODEL THINKING before enabling');
