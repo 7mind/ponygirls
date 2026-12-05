@@ -3,6 +3,11 @@
 // changes its size (the window becomes that narrow), and the strip is the only thing that is scrolled for it. Nothing else
 // moves the strip: a navigation that keeps the entry current leaves it where the reader scrolled it, and the reader's own
 // scrolling sets nothing off. At 360 px, where the strip is narrower than an entry, the entry shows from its start.
+// With path-mode hosting, in a window of 1100 px and narrower, the hosting chip shows its warning icon and the connection
+// pill its dot without their labels: the masthead then fits the window for the fixture's user (masthead-hostings.mjs: its
+// end group is no wider than with subdomain hosting for the same user) and at 390 px the strip has room. Above that width,
+// and with subdomain hosting, the labels show and the boxes that the cases compare are the desktop's. For the chip of
+// unknown isolation the labels show; its case checks nothing else: the geometry of that state is not compared.
 // Runnable alone: `node masthead-nav.mjs < payload.json` (payload from test_browser_masthead_nav.py).
 // Credentials arrive over stdin and never appear in the output.
 import assert from "node:assert/strict";
@@ -15,7 +20,18 @@ const input = JSON.parse(raw);
 const { chromium } = createRequire(path.join(input.core, "package.json"))("playwright-core");
 const browser = await chromium.launch({ executablePath: input.browser, args: ["--no-sandbox", "--no-proxy-server", `--host-resolver-rules=${input.resolver}`] });
 const results = [];
+// The fixture server's hosting: every artifact on an origin of its own ("separate"), or all under the dashboard's origin
+// ("path"), of which the masthead warns with a chip.
+const PATH_MODE = { separate: false, path: true }[input.hosting];
+assert.equal(typeof PATH_MODE, "boolean", `the hosting is "separate" or "path": ${input.hosting}`);
 const PHONE = { width: 390, height: 844 }, PHONE_TURNED = { width: PHONE.height, height: PHONE.width }, NARROW_PHONE = { width: 360, height: 800 };
+const DESKTOP = { width: 1440, height: 900 };
+// With path-mode hosting the chip and the pill show without their labels in a window this wide and narrower.
+const LABELS_CLIPPED_TO = 1100;
+// Widths between the phone's and that one, of which the first two did not hold the path-mode masthead with its labels.
+const BETWEEN = [721, 800, 1000];
+// In a window this wide and narrower the phone layout clips the user's name from view and gives the strip what is left.
+const PHONE_LAYOUT_TO = 720;
 // The entries in the strip's order, by address.
 const ENTRIES = { "#/artifacts": "Artifacts", "#/search": "Search", "#/upload": "Upload", "#/cli": "CLI" };
 const FIRST = "#/artifacts", LAST = "#/cli", ACCOUNT_PAGE = "#account/tokens";
@@ -30,12 +46,48 @@ const goTo = (page, hash) => page.evaluate((target) => { location.hash = target;
 // Two frames: what a frame's layout sets off (observers) has run when the next frame's callback does.
 const frames = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const listed = (page) => page.getByText(`End of list · ${input.records} artifacts`, { exact: true }).waitFor();
+// The masthead is complete: the account button is there, and the read of the capabilities has been answered or has
+// failed, which decides the hosting chip and with it the room of the strip.
+async function signedIn(page) {
+  await page.getByRole("button", { name: input.userId }).waitFor();
+  await page.waitForFunction(() => document.querySelector("#path-mode-warning").dataset.hosting !== undefined);
+}
 async function signIn(page, address) {
   await page.goto(input.base + "/" + address, { waitUntil: "domcontentloaded" });
   await page.locator("[data-account-login] input[name=login]").fill(input.login);
   await page.locator("[data-account-login] input[name=password]").fill(input.loginPassword);
   await page.locator("[data-account-login] button[type=submit]").click();
-  await page.getByRole("button", { name: input.userId }).waitFor();
+  await signedIn(page);
+}
+async function resize(page, width) {
+  await page.setViewportSize({ width, height: PHONE.height });
+  await page.waitForFunction((expected) => innerWidth === expected, width);
+  await frames(page);
+}
+// Runs in the page: the hosting chip and the connection pill as the reader sees them, and what they leave to the rest. A label
+// that is clipped from view is a box of one pixel; one that shows has the size of its text.
+function mastheadEnd() {
+  const shows = (element) => { const rect = element.getBoundingClientRect(); return rect.width > 1 && rect.height > 1; };
+  const chip = document.querySelector("#path-mode-warning"), pill = document.querySelector("#connection-button"), strip = document.querySelector("#main-nav");
+  const account = document.querySelector("#user-menu-button"), end = document.querySelector(".masthead-end").getBoundingClientRect();
+  const icon = chip.querySelector("svg").getBoundingClientRect(), chipBox = chip.getBoundingClientRect(), stripBox = strip.getBoundingClientRect();
+  // A control of the end group, measured from the group's start.
+  const within = (element) => { const rect = element.getBoundingClientRect(); return { from: rect.left - end.left, width: rect.width, height: rect.height }; };
+  return { windowWidth: innerWidth, documentWidth: document.documentElement.scrollWidth, accountEndsAt: account.getBoundingClientRect().right,
+    stripShows: strip.clientWidth, widestEntry: Math.max(...[...strip.children].map((entry) => entry.getBoundingClientRect().width)),
+    chip: chip.hidden ? null : { width: chipBox.width, hosting: chip.dataset.hosting, title: chip.title, label: chip.querySelector("#path-mode-label").textContent,
+      labelShows: shows(chip.querySelector("#path-mode-label")), iconShows: icon.width > 1 && icon.left >= chipBox.left && icon.right <= chipBox.right },
+    pill: { width: pill.getBoundingClientRect().width, label: pill.querySelector(".conn-text").textContent, labelShows: shows(pill.querySelector(".conn-text")),
+      dotWidth: parseFloat(getComputedStyle(pill, "::before").width) },
+    // Every control of the end group, the group measured from the window's end, and the strip measured from the window's start.
+    boxes: { chip: chip.hidden ? null : within(chip), pill: within(pill), theme: within(document.querySelector("#theme-button")), account: within(account),
+      end: { beforeWindowEnd: innerWidth - end.right, width: end.width }, strip: { from: stripBox.left, width: stripBox.width, height: stripBox.height } } };
+}
+/** The masthead's end group once the connection is Live (the pill's last label). */
+async function settledEnd(page) {
+  await page.getByRole("button", { name: "Connection: Live", exact: true }).waitFor();
+  await frames(page);
+  return page.evaluate(mastheadEnd);
 }
 // Runs in the page. The part of a strip that shows is its padding box: there its scrolled content is drawn.
 function measure(element) {
@@ -88,7 +140,7 @@ for (const [address, label] of Object.entries(ENTRIES)) {
     await signIn(page, address);
     await assertCurrentInView(page, label, "after signing in");
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.getByRole("button", { name: input.userId }).waitFor();
+    await signedIn(page);
     await assertCurrentInView(page, label, "after a reload");
     assert.deepEqual(await documentScroll(page), [0, 0], "a load leaves the document at its start");
   });
@@ -162,7 +214,8 @@ await check("a phone turned upright, whose window becomes 390 px wide and makes 
   assert.deepEqual(await documentScroll(page), [0, 0], "the document stays at its start");
 });
 
-await check("at 360 px, where the strip is narrower than an entry, the current entry shows from its start, and marking it again leaves the strip where it is", NARROW_PHONE, async (page) => {
+// With subdomain hosting only: with path-mode hosting the strip is wider than every entry at this width.
+if (!PATH_MODE) await check("at 360 px, where the strip is narrower than an entry, the current entry shows from its start, and marking it again leaves the strip where it is", NARROW_PHONE, async (page) => {
   const SEARCH = "#/search";
   // Where the current entry starts in the part of the strip that shows, and how wide the two are.
   const place = () => strip(page).evaluate((element) => {
@@ -178,6 +231,83 @@ await check("at 360 px, where the strip is narrower than an entry, the current e
   await goTo(page, `${SEARCH}?query=tag%3A${TAG}`);
   await page.waitForFunction((tag) => document.querySelector("#filter-text").value.includes(tag), TAG);
   assert.deepEqual(await place(), first, "the strip is where it was");
+});
+
+if (PATH_MODE) {
+  for (const width of [LABELS_CLIPPED_TO, PHONE.width]) {
+    await check(`with path-mode hosting at ${width} px the hosting chip shows its warning icon and the connection pill its dot without their labels, and each keeps its name and what it opens`, { width, height: PHONE.height }, async (page) => {
+      await signIn(page, FIRST);
+      const end = await settledEnd(page);
+      assert.ok(end.chip !== null && end.chip.hosting === "path" && end.chip.label === "Path-mode hosting", `the chip of path-mode hosting is in the masthead: ${JSON.stringify(end.chip)}`);
+      assert.ok(!end.chip.labelShows && end.chip.iconShows, `the chip shows its icon and not its label: ${JSON.stringify(end.chip)}`);
+      assert.ok(!end.pill.labelShows && end.pill.dotWidth > 0 && end.pill.width > end.pill.dotWidth, `the pill shows its dot and not its label: ${JSON.stringify(end.pill)}`);
+      // The names assistive technology reads, and the chip's tooltip (the pill has none).
+      assert.equal(await page.getByRole("button", { name: "Path-mode hosting", exact: true }).getAttribute("id"), "path-mode-warning", "the chip is named by its label");
+      assert.equal(await page.getByRole("button", { name: "Connection: Live", exact: true }).getAttribute("id"), "connection-button", "the pill is named by its state");
+      assert.ok(end.chip.title.startsWith("Low-security path hosting"), `the chip has its tooltip: ${end.chip.title}`);
+      // What they open: the chip its explanation, the pill the connection's details inside the window.
+      await page.locator("#path-mode-warning").click();
+      const explanation = page.locator("dialog[open]");
+      await explanation.getByText("same origin as the dashboard").waitFor();
+      await explanation.locator(".dialog-foot").getByRole("button", { name: "Close", exact: true }).click();
+      await explanation.waitFor({ state: "detached" });
+      await page.locator("#connection-button").click();
+      const details = page.getByRole("region", { name: "Connection details", exact: true });
+      await details.waitFor();
+      const box = await details.boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= width, `the connection's details are inside the window: ${JSON.stringify(box)}`);
+    });
+  }
+
+  await check(`with path-mode hosting the masthead fits the window for the fixture's user at ${[PHONE.width, ...BETWEEN].join(", ")} px, and at ${PHONE.width} px the strip has room for its widest entry`, PHONE, async (page) => {
+    await signIn(page, FIRST);
+    for (const width of [PHONE.width, ...BETWEEN]) {
+      await resize(page, width);
+      const end = await settledEnd(page);
+      assert.ok(end.chip !== null && end.chip.hosting === "path", `at ${width} px the chip of path-mode hosting is in the masthead: ${JSON.stringify(end.chip)}`);
+      assert.ok(end.documentWidth <= end.windowWidth, `at ${width} px the document is ${end.documentWidth} px wide in a window of ${end.windowWidth} px`);
+      assert.ok(end.accountEndsAt <= end.windowWidth, `at ${width} px the account button ends at ${end.accountEndsAt} px in a window of ${end.windowWidth} px`);
+      if (width === PHONE.width) assert.ok(end.stripShows >= end.widestEntry, `at ${width} px the strip shows ${end.stripShows} px and its widest entry is ${end.widestEntry} px wide`);
+    }
+  });
+
+  await check(`with path-mode hosting above ${LABELS_CLIPPED_TO} px nothing changes: at ${LABELS_CLIPPED_TO + 1} px the chip and the pill show their labels, and the end group's controls and the strip have their boxes of ${DESKTOP.width} px`, DESKTOP, async (page) => {
+    await signIn(page, FIRST);
+    const desktop = await settledEnd(page);
+    assert.ok(desktop.chip !== null && desktop.chip.labelShows && desktop.pill.labelShows, `at ${DESKTOP.width} px the chip and the pill show their labels: ${JSON.stringify(desktop)}`);
+    await resize(page, LABELS_CLIPPED_TO + 1);
+    const above = await settledEnd(page);
+    assert.ok(above.chip !== null && above.chip.labelShows && above.pill.labelShows, `at ${LABELS_CLIPPED_TO + 1} px the chip and the pill show their labels: ${JSON.stringify(above)}`);
+    assert.deepEqual(above.boxes, desktop.boxes, `the end group's controls and the strip are where and as large as on a desktop: ${JSON.stringify(above.boxes)} against ${JSON.stringify(desktop.boxes)}`);
+  });
+} else {
+  await check(`with subdomain hosting nothing changes at ${[PHONE.width, ...BETWEEN, DESKTOP.width].join(", ")} px: no hosting chip, the connection pill shows its label, and the end group's controls and the strip have their boxes of a desktop`, DESKTOP, async (page) => {
+    await signIn(page, FIRST);
+    const desktop = await settledEnd(page);
+    for (const width of [PHONE.width, ...BETWEEN, DESKTOP.width]) {
+      await resize(page, width);
+      const end = await settledEnd(page);
+      assert.equal(end.chip, null, `at ${width} px there is no hosting chip`);
+      assert.ok(end.pill.labelShows && end.pill.label === "Live", `at ${width} px the pill shows its label: ${JSON.stringify(end.pill)}`);
+      // Measured from the end group's start, the pill and the theme button are the desktop's boxes and the account button starts
+      // where it does there. Above the phone layout the account button and the strip have their size of a desktop as well.
+      const against = `${JSON.stringify(end.boxes)} against ${JSON.stringify(desktop.boxes)}`;
+      assert.deepEqual([end.boxes.pill, end.boxes.theme, end.boxes.account.from], [desktop.boxes.pill, desktop.boxes.theme, desktop.boxes.account.from],
+        `at ${width} px the pill, the theme button and the start of the account button are the desktop's: ${against}`);
+      if (width > PHONE_LAYOUT_TO) assert.deepEqual([end.boxes.account, end.boxes.strip.width, end.boxes.strip.height], [desktop.boxes.account, desktop.boxes.strip.width, desktop.boxes.strip.height],
+        `at ${width} px the account button and the strip are as large as on a desktop: ${against}`);
+    }
+  });
+}
+
+// The chip of unknown isolation is not the chip of path-mode hosting: whatever the hosting, it and the pill keep their labels.
+await check(`at ${PHONE.width} px the chip of unknown isolation, after a failed read of the capabilities, shows its label, and the connection pill its own`, PHONE, async (page) => {
+  await page.route("**/api/current", (route) => Object.hasOwn(route.request().postDataJSON().command, "GetCapabilities") ? route.abort() : route.continue());
+  await signIn(page, LAST);
+  await frames(page);
+  const end = await page.evaluate(mastheadEnd);
+  assert.ok(end.chip !== null && end.chip.hosting === "unknown" && end.chip.label === "Isolation unknown", `the chip of unknown isolation is in the masthead: ${JSON.stringify(end.chip)}`);
+  assert.ok(end.chip.labelShows && end.pill.labelShows, `the chip and the pill show their labels: ${JSON.stringify(end)}`);
 });
 
 await browser.close();
