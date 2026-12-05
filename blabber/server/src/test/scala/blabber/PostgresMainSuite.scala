@@ -79,12 +79,16 @@ final class PostgresMainSuite extends munit.FunSuite {
   /** What a child has said besides its access log, one JSON object for each request. */
   private def said(server: MainChild.Child): List[String] = server.output.linesIterator.filterNot(_.startsWith("{")).toList
 
-  test("with an embedding endpoint that reports its identity and that nothing serves, on a database without a saved manifest: migrate lays the database out and ends with exit 0, for it asks no embedding service; serve does not come up: one failure line of the stage manifest with the code model-identity-unknown, and exit 1") {
+  test("with an embedding endpoint that reports its identity and that nothing serves, on a database without a saved manifest: check-config refuses a manifest URL of another origin than the operation's, in the stage config; migrate lays the database out and ends with exit 0, for it asks no embedding service; serve does not come up: one failure line of the stage manifest with the code model-identity-unknown, and exit 1") {
     val deadline = System.nanoTime() + ChatSuite.Bound.toNanos
     def left: FiniteDuration = (deadline - System.nanoTime()).max(0L).nanos
     val dir = temp.directory("blabber-postgres-main")
     PostgresAdapter.database(PostgresAdapter.config).use(_ => IO.unit).unsafeRunSync()
     val (operationUrl, manifestUrl) = ManifestServer.nowhere()
+    // The shared service's own rule for a reported configuration, where the configuration is read.
+    val elsewhere = embedding(temp.directory("blabber-postgres-main"), freePort(), ManifestServer.reporting(operationUrl, ManifestServer.nowhere()._2, credential(dir)))
+    assertEquals(MainChild.run(dir, left, "check-config", elsewhere),
+      (1, List("blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: retrieval.embedding.manifestUrl\""), ""))
     val path = embedding(dir, freePort(), ManifestServer.reporting(operationUrl, manifestUrl, credential(dir)))
     assertEquals(MainChild.run(dir, left, "check-config", path), (0, Nil, ""))
     assertEquals(MainChild.run(dir, left, "migrate", path), (0, Nil, ""))

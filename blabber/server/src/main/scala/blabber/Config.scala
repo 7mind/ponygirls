@@ -10,7 +10,7 @@ import ponygirls.auth.{ImperativePolicy, IndexingPolicy}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import ponygirls.clickhouse.{ClickHouseWait, Endpoint}
 import ponygirls.losslessjson.LosslessJson
-import ponygirls.retrieval.{EmbeddingCodec, EmbeddingEndpoint, EmbeddingManifest, EmbeddingTransport, JsonHttp, RetrievalError}
+import ponygirls.retrieval.{EmbeddingCodec, EmbeddingEndpoint, EmbeddingManifest, EmbeddingTransport, HttpEmbeddingService, RetrievalError}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
@@ -105,9 +105,6 @@ object Config {
   /** What refuses a `retrieval.embedding` that states both kinds of identity, or neither: the members, never a value. */
   val EmbeddingKinds: String = s"retrieval.embedding: either $ManifestUrlMember (the service reports its identity) or " +
     s"${EmbeddingIdentityMembers.mkString(", ")} (the configuration declares it)"
-  /** The port of a URL that names none, by scheme: a manifest URL is compared with its operation's as the shared
-    * service compares them (`HttpEmbeddingService.reported`, which refuses again whatever this comparison let pass). */
-  private val DefaultPorts = Map("http" -> 80, "https" -> 443)
   /** The bounds of `authReloadMs`, those of Haystack's configuration. */
   val MinAuthReloadMs = 100
   val MaxAuthReloadMs = 60000
@@ -205,12 +202,6 @@ object Config {
     if (EmbeddingSizes.worstQueryInput(endpoint, SearchService.MaxQueryUnits) > endpoint.maxInputBytes) fail("retrieval.embedding.maxInputBytes")
     if (EmbeddingSizes.worstQueryRequest(endpoint, SearchService.MaxQueryUnits) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
     if (EmbeddingSizes.smallestAnswer(endpoint, batchSize) > endpoint.maxResponseBytes) fail("retrieval.embedding.maxResponseBytes")
-  }
-  /** Scheme, host and port of a full HTTP URL; a URL without a port has its scheme's. */
-  private def origin(url: String): (String, Option[org.http4s.Uri.Host], Int) = {
-    val uri = JsonHttp.operationUri(url)
-    val scheme = uri.scheme.fold("")(_.value)
-    (scheme, uri.host, uri.port.getOrElse(DefaultPorts(scheme)))
   }
 
   /** Read at start and again by every reload: the file after its symbolic links (an operator's managed link is followed
@@ -320,10 +311,11 @@ object Config {
         val transport = EmbeddingTransport(e.string("operationUrl"), e.absolutePath("credentialFile"), e.millis("deadlineMs", 1, 24 * hour),
           e.int("maxResponseBytes", 1, Int.MaxValue), e.int("maxBatch", 1, Int.MaxValue), e.int("maxInputBytes", 1, Int.MaxValue), e.int("maxRequestBytes", 1, Int.MaxValue))
         try transport.validate() catch { case _: RetrievalError => fail("retrieval.embedding") }
-        // The credential of the operation is sent to the manifest URL: it is of the operation's origin.
+        // What the shared service refuses of a reported configuration, refused here and not first at the start: with
+        // the transport within its bounds, a manifest URL that is no full HTTP URL or is not of the operation's
+        // origin (the credential of the operation is sent to it).
         val manifestUrl = e.string(ManifestUrlMember)
-        val sameOrigin = try origin(manifestUrl) == origin(transport.operationUrl) catch { case _: RetrievalError => false }
-        if (!sameOrigin) fail("retrieval.embedding." + ManifestUrlMember)
+        try HttpEmbeddingService.check(transport, manifestUrl) catch { case _: RetrievalError => fail("retrieval.embedding." + ManifestUrlMember) }
         if (batchSize > transport.maxBatch) fail("retrieval.batchSize")
         // What depends on the prefixes and the dimensions is asked at start, of the manifest the server goes on with.
         EmbeddingConfig.Reported(transport, manifestUrl)
