@@ -48,11 +48,11 @@ const server = http.createServer(async (request, response) => {
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 
-/** One signed-in browser context with the controlled API; `searches` records every search body. */
+/** One signed-in browser context with the controlled API; `searches` records every request body of the lists' search (`find`). */
 async function open(browser, { width, colorScheme }) {
   const context = await browser.newContext({ viewport: { width, height: HEIGHT }, colorScheme });
   const state = { signedIn: true, data: corpus(), searches: [], logouts: 0, dialogs: [], sockets: [], holds: [] };
-  // Defers the response to the next search matching `match` until `release()`; `seen` resolves when it arrives.
+  // Defers the response to the next search of a list matching `match` until `release()`; `seen` resolves when it arrives.
   state.hold = (match) => {
     const hold = { match };
     hold.seen = new Promise((resolve) => { hold.arrived = resolve; });
@@ -72,9 +72,19 @@ async function open(browser, { width, colorScheme }) {
     if (url.pathname === "/api/account/v1/logout") { state.logouts++; state.signedIn = false; await json(route, 200, { ok: true }); return; }
     if (!state.signedIn) { await json(route, 401, { code: "unauthorized", message: "unauthorized", spans: [], currentRevision: null }); return; }
     const user = { id: USER, login: USER, displayName: "Operator", actor: "actor-op" };
+    /** The page of the fixture's rows that `body` asks for, and the cursor of the next one. */
+    const pageOf = () => {
+      const rows = body.query.startsWith("linked-to:") ? [] : state.data[body.query] ?? [];
+      const start = body.cursor === null ? 0 : Number(body.cursor);
+      const end = start + body.limit;
+      return { rows: rows.slice(start, end), cursor: end < rows.length ? String(end) : null };
+    };
     switch (url.pathname) {
       case "/api/v1/whoami": await json(route, 200, { userId: USER, userType: "human", tokenId: "browser", activityProjectId: "corporate-activity" }); return;
-      case "/api/v1/search": {
+      // The masthead's Inbox count and the links of a record.
+      case "/api/v1/search": { const { rows, cursor } = pageOf(); await json(route, 200, { items: rows, cursor }); return; }
+      // The lists. Every query of this fixture is one of attribute terms: the answer names no mode and is in column order.
+      case "/api/v1/find": {
         state.searches.push(body);
         if (body.query.startsWith(INVALID_QUERY_PREFIX)) {
           await json(route, 400, { code: "invalid-query", message: "invalid query", spans: [INVALID_SPAN], currentRevision: null });
@@ -86,17 +96,16 @@ async function open(browser, { width, colorScheme }) {
           hold.arrived();
           await hold.released;
         }
-        const rows = body.query.startsWith("linked-to:") ? [] : state.data[body.query] ?? [];
-        const start = body.cursor === null ? 0 : Number(body.cursor);
-        const end = start + body.limit;
-        await json(route, 200, { items: rows.slice(start, end), cursor: end < rows.length ? String(end) : null });
+        const { rows, cursor } = pageOf();
+        await json(route, 200, { records: rows.map((row) => ({ summary: row, score: null, description: { text: "d", cut: false }, evidence: [] })), cursor,
+          mode: null, defaulted: false, fallbackReason: null, relevanceOrdered: false, total: null, nearestPerText: null, pending: "0" });
         return;
       }
       case "/api/v1/get": await json(route, 200, { key: body.key, revision: 1, document: { json: JSON.stringify({ title: `Title of ${body.key}`, description: "d", fields: {}, type: "fact", status: "actual", importance: "low", "human-attention": "cleared", links: [], tags: [] }) },
         metadata: { createdAt: "2026-11-17T21:00:00.000Z", createdBy: "agent", modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent" } }); return;
       case "/api/v1/history": await json(route, 200, { revisions: [{ revision: 1, modifiedAt: "2026-11-17T21:00:00.000Z", modifiedBy: "agent", tokenId: "default" }] }); return;
       case "/api/v1/complete": await json(route, 200, { suggestions: [] }); return;
-      case "/api/v1/query/analyze": await json(route, 200, { valid: true, spans: [] }); return;
+      case "/api/v1/find-analyze": await json(route, 200, { valid: true, spans: [] }); return;
       case "/api/account/v1": await json(route, 200, { user, tokens: [], scopes: ["api"] }); return;
       default: await notFound(route);
     }
@@ -152,9 +161,9 @@ try {
   await check("shell: the five presets and records are routes; Back to a preset, to a previous query or sort, or from a record restores its loaded rows, scroll and focus", async () => {
     const { context, page, state } = await open(browser, { width: 1440, colorScheme: "light" });
     try {
-      await signIn(page, "#/browse?q=start");
+      await signIn(page, "#/browse?q=tag%3Astart");
       for (const [label, query] of Object.entries(PRESET_QUERIES)) {
-        const searched = page.waitForRequest((request) => request.url().endsWith("/api/v1/search") && request.postDataJSON().query === query && request.postDataJSON().limit === PAGE);
+        const searched = page.waitForRequest((request) => request.url().endsWith("/api/v1/find") && request.postDataJSON().query === query && request.postDataJSON().limit === PAGE);
         await nav(page).getByRole("link", { name: label, exact: true }).click();
         await searched;
         assert.equal(new URL(page.url()).hash, `#/${PRESET_PATHS[label]}`);
@@ -225,7 +234,7 @@ try {
       await page.waitForFunction(() => location.hash.includes("sort=title"));
       await waitRows(page, PAGE);
       await backTo(route, 1, "sort round trip");
-      await query.fill("missing");
+      await query.fill("tag:missing");
       route = await keptRoute();
       await page.getByRole("button", { name: "Search", exact: true }).evaluate((button) => button.click());
       await page.getByRole("heading", { name: "No matching records", exact: true }).waitFor();
@@ -342,7 +351,7 @@ try {
       await waitRows(page, PAGE);
       const send = (key) => state.sockets.at(-1).send(JSON.stringify({ kind: "changed", key, revision: 2, nonce: null, clientTs: null, serverTs: null }));
       state.data[""].unshift(summary("notes:fresh", "Fresh record", {}));
-      const refreshed = page.waitForRequest((request) => request.url().endsWith("/api/v1/search") && request.postDataJSON().query === "");
+      const refreshed = page.waitForRequest((request) => request.url().endsWith("/api/v1/find") && request.postDataJSON().query === "");
       send("notes:fresh");
       await refreshed;
       await page.getByRole("button", { name: "notes:fresh", exact: true }).waitFor();
@@ -420,7 +429,7 @@ try {
       const query = page.getByRole("combobox", { name: "Query", exact: true });
       const submit = async (text) => { await query.fill(text); await page.getByRole("button", { name: "Search", exact: true }).click(); };
       const searchesOf = (match) => state.searches.filter(match).length;
-      const finished = (match) => page.waitForResponse((response) => response.url().endsWith("/api/v1/search") && match(response.request().postDataJSON()));
+      const finished = (match) => page.waitForResponse((response) => response.url().endsWith("/api/v1/find") && match(response.request().postDataJSON()));
       // A failed route comes back exactly as shown: error and diagnostics, no empty-result text, no new search.
       const invalid = `${INVALID_QUERY_PREFIX}(`;
       await submit(invalid);
