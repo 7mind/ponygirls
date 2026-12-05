@@ -96,6 +96,20 @@ class ArchiveSearchTest extends munit.FunSuite {
     // mode:lexical keeps the head's literal evidence.
     assertEquals(evidence("mode:lexical turbine",stemmed),List(ArchiveSourceMatch(ContentView(1,None),Span("m0",8,15),ArchiveMatchKind.Literal,"turbine",None)))
   }}
+  // PostgreSQL-only: beside ArchiveIndexContract's case of the same subject, the typed form with a separator, by its parts.
+  test("specified: the place of a word in a piece that begins inside its message is moved by the piece's span start") { database { f =>
+    // One message of two pieces: the word stands in the second, which begins at byte Fragments.maxBytes of the message.
+    val text="filler "*300+"then gateway_deploy.py and a copper bridge"
+    val request=snapshot(List(text))
+    val id=publishPieces(f,"a",request,_ => "a passage",_ => List(1.0,0.0,0.0))
+    assertEquals(f.archive.pageChunks("a",id,0,10,None).chunks.map(_.spans.map(span => (span.start,span.end))),List(List((0,Fragments.maxBytes)),List((Fragments.maxBytes,text.length))))
+    val bytes=text.getBytes(UTF_8)
+    List("copper" -> "copper","gateway_deploy.py" -> "gateway_deploy.py","deploy py" -> "deploy.py").foreach { (operand,marked) =>
+      val place=f.search(query(Json.fromString(operand).noSpaces),"a").evidence.head.matches.head
+      assertEquals((place.kind,place.span.messageId,new String(bytes.slice(place.span.start,place.span.end),UTF_8)),(ArchiveMatchKind.Literal,"m0",marked),operand)
+      assertEquals(place.span.start,text.indexOf(marked),operand)
+    }
+  }}
   /** `text` with every UUID replaced by a fixed one, the same for the same UUID, in the order of their first appearance. */
   private def withFixedIds(text: String): String = {
     val seen=scala.collection.mutable.LinkedHashMap.empty[String,String]
