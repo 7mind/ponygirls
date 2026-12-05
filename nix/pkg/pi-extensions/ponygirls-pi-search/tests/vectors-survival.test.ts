@@ -15,7 +15,7 @@ const SPACE = { id: 'space', dimensions: DIMENSIONS };
 const OTHER_SPACE = { id: 'other space', dimensions: 4 };
 const PAGE = { limit: 10, offset: 0 };
 const TEXTS = new Map([['one', 'alpha Drawer'], ['four', textOfChunks(4, 'four')], ['two', textOfChunks(2, 'two')]]);
-const CHUNKS = [...TEXTS].flatMap(([key, text]) => chunkRefs(key, text));
+const CHUNKS = [...TEXTS].flatMap(([key, text]) => chunkRefs(key, `digest of ${key}`, text));
 /** The tables and indexes of an index made by the store before it had vectors (merge ac10c5280), the rows of FTS5 aside. */
 const EARLIER_FORM = ['chunk', 'chunk_document', 'document', 'lit', 'version', 'words'];
 
@@ -97,7 +97,7 @@ test('after the text half was emptied, a document put again with another text ha
     const kept = storedForms(given.filter(({ chunk }) => chunk.key === 'one'));
     assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: CHUNKS.length, withVector: 1 });
     assert.deepEqual(other.counts(EVERYWHERE), { chunks: CHUNKS.length, withVector: 1 }, 'in every space');
-    assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), [...chunkRefs('four', changed), ...chunkRefs('two', TEXTS.get('two') as string)]);
+    assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), [...chunkRefs('four', 'another digest', changed), ...chunkRefs('two', 'digest of two', TEXTS.get('two') as string)]);
     assert.deepEqual(vectors.exact(query, 100, EVERYWHERE), nearestByLoop(query, kept, 100));
     assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH).map((vector) => vector.chunk.key), ['one']);
     // The first text of `four` again: its vectors were deleted when the other text came, not kept aside.
@@ -114,6 +114,8 @@ for (const [name, versions] of [
     const random = new Random(13);
     seeded(directory, random);
     const query = randomVector(random, DIMENSIONS);
+    const earlierIds = using(openSearchIndex({ directory }), (index) => [SPACE, OTHER_SPACE].flatMap((space) => openVectors(index, space).read(0, MAX_VECTOR_BATCH).map((vector) => vector.id)));
+    assert.equal(earlierIds.length, 2 * CHUNKS.length);
     using(openSearchIndexOfVersions(directory, versions), (index) => {
       assert.deepEqual(vectorSpaces(index), []);
       const vectors = openVectors(index, SPACE);
@@ -122,8 +124,14 @@ for (const [name, versions] of [
       assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: CHUNKS.length, withVector: 0 });
       assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH).length, CHUNKS.length);
       nothingServed(vectors, query);
+      assert.deepEqual(vectors.live(earlierIds), new Set());
       // The index is whole under its versions: vectors can be put, and are there when it is opened again.
       vectors.put([{ chunk: CHUNKS[0] as ChunkRef, vector: query }]);
+      // No id of a vector that was removed is given to the vector that came.
+      const [stored] = vectors.read(0, MAX_VECTOR_BATCH);
+      assert.equal(stored?.id, Math.max(...earlierIds) + 1);
+      assert.deepEqual(vectors.live(earlierIds), new Set());
+      assert.deepEqual(openVectors(index, OTHER_SPACE).live(earlierIds), new Set());
     });
     using(openSearchIndexOfVersions(directory, versions), (index) => {
       assert.deepEqual(openVectors(index, SPACE).counts(EVERYWHERE), { chunks: CHUNKS.length, withVector: 1 });
@@ -205,7 +213,7 @@ test('a vector stored for another digest than its document has now is not served
     const vectors = openVectors(index, SPACE);
     const fresh = storedForms(given.filter(({ chunk }) => chunk.key !== 'four'));
     assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: CHUNKS.length, withVector: fresh.length });
-    assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), chunkRefs('four', TEXTS.get('four') as string));
+    assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), chunkRefs('four', 'of a text put by earlier code', TEXTS.get('four') as string));
     assert.deepEqual(vectors.exact(query, 100, EVERYWHERE), nearestByLoop(query, fresh, 100));
     const read = vectors.read(0, MAX_VECTOR_BATCH);
     assert.deepEqual(read.map((vector) => vector.chunk), fresh.map(({ chunk }) => chunk));
