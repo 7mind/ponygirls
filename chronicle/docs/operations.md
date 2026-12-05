@@ -939,11 +939,11 @@ run can still present a claim.
   piece that search no longer serves keeps its text and loses its vector: the transaction that deletes a piece's
   search row (the retirement of a replaced generation, of the generations of a replaced lineage, of the ranges that an
   incremental version superseded) sets the piece's `ch_chunks.embedding` to NULL. NULL means that the chunk has no
-  search row and no vector. A chunk has a vector while it has a search row, while its generation is staged, and while a
-  source's published generation holds it: as that generation's own chunk, or through a piece segment of its lineage
-  that is valid at its version. Every earlier view of a session reads its chunks, passages and spans as before; search reads vectors from `ch_search_chunks` only, which this release does not change. An earlier
-  generation cannot be made searchable again without embedding its texts again. A rebuild's retirement deletes the
-  chunks themselves, as before.
+  search row and no vector. A chunk has a vector while it has a search row, while its generation is staged, and while
+  a source's published generation holds it: as that generation's own chunk, or through a piece segment of its lineage
+  that is valid at its version. Every earlier view of a session reads its chunks, passages and spans as before; search
+  reads vectors from `ch_search_chunks` only, which this release does not change. An earlier generation cannot be made
+  searchable again without embedding its texts again. A rebuild's retirement deletes the chunks themselves, as before.
 - **Migration 039** (applied by the start) drops `NOT NULL` from `ch_chunks.embedding`: a change of the catalog alone,
   no scan and no rewrite. The statement needs the table's ACCESS EXCLUSIVE lock, which is no new lock: every start
   takes it already, in migration 001 (`ALTER TABLE ch_chunks ADD COLUMN IF NOT EXISTS ordinal`, which asks for it
@@ -984,17 +984,16 @@ run can still present a claim.
   search row retirement left queued: it names chunks that a staged or a published generation holds origin=<id> pieceLo=<lo> pieceHi=<hi> chunks=<n>
   ```
 
-  The first is of a row of `ch_generation_retirements` (`generation`), the second of a row of
-  `ch_search_retirements` (`origin`, `piece_lo`, `piece_hi`); the worker's retirement after a switch adds
-  ` jobId=<id>`. (The server's log prints each value after its field's name, as in its other lines:
-  `generation=generation=<id> chunks=chunks=<n>`.) `<n>` is the number of such chunks in the unit that met them, at most 1,250, not in the whole
-  generation or range: every call ends at that unit, so what lies behind it is not retired while the row is as it
-  is. The maintenance pass logs the line again every 60 s for as long as the row is there. The pass does not fail
-  for it: its other retirements and its other steps run, and each pass reads the retirement's chunks up to that
-  unit and writes nothing (15 to 50 ms for each 1,250 chunks it walks). What to do when the line appears: nothing
-  is lost and nothing is urgent, since the unit erased nothing of what is held, and search and reads are as before.
-  Report the line to the owner of the archive, with what holds the chunks (read-only; `<id>` is the line's
-  `generation` or `origin`):
+  The first is of a row of `ch_generation_retirements` (`generation`), the second of a row of `ch_search_retirements`
+  (`origin`, `piece_lo`, `piece_hi`); the worker's retirement after a switch adds ` jobId=<id>`. (The server's log
+  prints each value after its field's name, as in its other lines: `generation=generation=<id> chunks=chunks=<n>`.)
+  `<n>` is the number of such chunks in the unit that met them, at most 1,250, not in the whole generation or range:
+  every call ends at that unit, so what lies behind it is not retired while the row is as it is. The maintenance pass
+  logs the line again every 60 s for as long as the row is there. The pass does not fail for it: its other retirements
+  and its other steps run, and each pass reads the retirement's chunks up to that unit and writes nothing (15 to 50 ms
+  for each 1,250 chunks it walks). What to do when the line appears: nothing is lost and nothing is urgent, since the
+  unit erased nothing of what is held, and search and reads are as before. Report the line to the owner of the
+  archive, with what holds the chunks (read-only; `<id>` is the line's `generation` or `origin`):
 
   ```
   SELECT s.id AS source, s.published, m.lineage, m.since, m.until, m.lo, m.hi
@@ -1055,19 +1054,19 @@ run can still present a claim.
   views, so it writes the served pieces again beside the old rows, and the space that the script and a vacuum free
   inside `ch_chunks` is where those rows go. A run writes write-ahead log for hours (below): it is not run beside
   another removal of that size.
-- **The preflight** is one statement of one snapshot, which reads `ch_chunks` three times and `ch_search_chunks`
-  twice (minutes): `UNSERVED.chunks`, `chunks.with_search_row`, `chunks.staged` (chunks of staged generations),
-  `chunks.cleared` (no vector), `chunks.to_clear` (clearable), `chunks.published_without_search_row`, the chunks
-  that a source's published generation holds and that have no search row, and `chunks.without_generation`, the
-  chunks without a generation that have a vector and no search row. The last two numbers are expected to be 0.
-  Such chunks are never cleared, and another number is a broken state to be looked at before an apply: of the
-  first, a published piece that search does not serve; of the second, chunks that no generation labels, which the
-  script leaves as they are and whose count is reported to the owner of the archive. Outcome `preflight-complete`.
-  The statement changes nothing and holds ACCESS SHARE on the six tables it reads for as long as it runs: 86 to 100 s
-  on the measurement's 17.5 million chunks, most of them narrow rows, where production's are 19 GiB of heap. No read and no write of a row
+- **The preflight** is one statement of one snapshot, which reads `ch_chunks` three times and `ch_search_chunks` twice
+  (minutes): `UNSERVED.chunks`, `chunks.with_search_row`, `chunks.staged` (chunks of staged generations),
+  `chunks.cleared` (no vector), `chunks.to_clear` (clearable), `chunks.published_without_search_row`, the chunks that
+  a source's published generation holds and that have no search row, and `chunks.without_generation`, the chunks
+  without a generation that have a vector and no search row. The last two numbers are expected to be 0. Such chunks
+  are never cleared, and another number is a broken state to be looked at before an apply: of the first, a published
+  piece that search does not serve; of the second, chunks that no generation labels, which the script leaves as they
+  are and whose count is reported to the owner of the archive. Outcome `preflight-complete`. The statement changes
+  nothing and holds ACCESS SHARE on the six tables it reads for as long as it runs: 86 s on the measurement's
+  17.5 million chunks, most of them narrow rows, where production's are 19 GiB of heap. No read and no write of a row
   waits for that lock. A start of another process does (migration 001 asks for ACCESS EXCLUSIVE on `ch_chunks`), and
-  the requests of a serving process queue behind the waiting start until it fails at its statement timeout: no
-  process is started while the preflight runs.
+  the requests of a serving process queue behind the waiting start until it fails at its statement timeout: no process
+  is started while the preflight runs.
 - **The apply** needs `-v apply_irreversible=yes -v confirm_database=<the database's name>`: it destroys vectors that
   only the embedding model can make again. It takes the generations in the order of their ids from `from_generation`
   (default: the first), and of each its clearable chunks in the order in which their publication wrote them,
