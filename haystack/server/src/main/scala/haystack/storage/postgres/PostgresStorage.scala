@@ -2,12 +2,13 @@ package haystack.storage.postgres
 
 import cats.effect.IO
 import haystack.retrieval.ProjectionPolicy
-import haystack.storage.{ExportView, HaystackStorage, PieceBounds, Retirement, StoreExport, StoreRetirement, StoreStanding}
-import ponygirls.auth.{AccountStorage, ConnectionTransactions, IdentityHistory, IndexingPolicy, IndexingService, SharedAccountStorage}
-import ponygirls.retrieval.{CandidatePolicy, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions, SemanticScan}
+import haystack.storage.{ExportView, HaystackStorage, IndexManifests, PieceBounds, Retirement, StoreExport, StoreRetirement, StoreStanding}
+import ponygirls.auth.{AccountStorage, ConnectionTransactions, IdentityHistory, IndexingPolicy, IndexingPreferenceSql, IndexingService, SharedAccountStorage}
+import ponygirls.retrieval.{AdoptedManifest, CandidatePolicy, EmbeddingManifest, ManifestSource, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresRetrieval, RetrievalTransactions, SemanticScan}
 import ponygirls.runtime.JdbcDatabase
 import java.sql.Connection
+import java.time.Instant
 import scala.util.Using
 
 /** Retained identities (design §4.1.3 rule 3): fingerprint rows, live or tombstoned, and every author or
@@ -58,6 +59,21 @@ object PostgresStorage {
     * tables, with the adaptive semantic scan, and the item search bound to the same preferences. */
   def apply(database: JdbcDatabase, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): PostgresStorage =
     new PostgresStorage(database, policy, new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)), Some(indexing))
+  /** The manifests adopted for the index of Haystack's namespace in the shared retrieval tables: the adapter's own
+    * ledger table (`PostgresManifestLedger`). `saved` is one transaction that brings the adapter's tables up to date
+    * (`PostgresRetrieval.migrate`, which a start of the index finds done) and reads the last adoption; it creates
+    * the preferences' table first, as the start of the account-controlled index does, so that every transaction
+    * takes the preferences' lock before the adapter's. `adopt` is a transaction of its own, under the ledger's lock
+    * of the namespace. Both run on the request admission of the pool. */
+  def manifests(database: JdbcDatabase): IndexManifests = new IndexManifests {
+    private val ledger = new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, HaystackStorage.IndexNamespace)
+    def saved: IO[Option[AdoptedManifest]] = database.transaction { c =>
+      IndexingPreferenceSql.initialize(c)
+      PostgresRetrieval.migrate(c)
+      ledger.on(c).current
+    }
+    def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): IO[AdoptedManifest] = database.transaction(c => ledger.on(c).adopt(manifest, source, at))
+  }
   /** The shared account tables in Haystack's transactions, with Haystack's retained identities. Reuses the
     * application's connection admission and transaction owner. */
   def accounts(database: JdbcDatabase): AccountStorage =

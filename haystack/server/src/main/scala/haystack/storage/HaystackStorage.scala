@@ -2,7 +2,8 @@ package haystack.storage
 
 import cats.effect.IO
 import ponygirls.auth.AccountStorage
-import ponygirls.retrieval.RetrievalStore
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestSource, RetrievalStore}
+import java.time.Instant
 
 /** The storage of one Haystack server, whatever keeps it: its items, its accounts and its retrieval index as views of one
   * state, opened for one server configuration (the corpus policy, the embedding profile if any, the accounts' indexing
@@ -83,4 +84,24 @@ trait HaystackStorage {
 object HaystackStorage {
   /** The namespace of Haystack's sources in an index: `index.namespace` of every storage, which the worker's log lines name. */
   val IndexNamespace = "haystack"
+}
+
+/** The embedding manifests Haystack's index in a store was built with, in the order of their adoption: the ledger of
+  * the index's namespace ([[ponygirls.retrieval.ManifestLedger]], whose documentation is the contract of what is read
+  * and recorded here). A server's start asks it before a storage is opened over the store to serve from: the profile
+  * of that storage's index is the adopted manifest's. Used after `migrate` of a storage of the store, whatever
+  * profile that storage has.
+  *
+  * Each call is one unit of work of the store, begun and ended by the call, so none is open between two calls, where
+  * a start asks its embedding service what it serves. The failures of the store are those [[HaystackStorage]] states
+  * of every unit of work. What is embedded again after a change of manifest follows from the index (the profile each
+  * source targets, [[HaystackStorage.initializeProjection]]), never from these records. */
+trait IndexManifests {
+  /** The adoption made last; none before the first. A store whose index has tables of its own brings them to the
+    * layout this binary reads in the same unit, as the start of the index does later: repeating it changes nothing. */
+  def saved: IO[Option[AdoptedManifest]]
+  /** Records `manifest` as adopted at `at` and answers the adoption (`ManifestLedger.adopt`, with its refusals): a
+    * manifest of the id of the adoption made last is not adopted again, and that adoption is the answer. Decided at
+    * the state of this unit, whatever `saved` answered before. */
+  def adopt(manifest: EmbeddingManifest, source: ManifestSource, at: Instant): IO[AdoptedManifest]
 }

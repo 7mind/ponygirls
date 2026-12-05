@@ -1,0 +1,185 @@
+package haystack
+
+import cats.effect.{IO, Resource}
+import cats.effect.unsafe.implicits.global
+import haystack.auth.{AuthFixtures, MainFixtures}
+import haystack.http.Wire
+import haystack.storage.{HaystackStorage, TestSupport}
+import io.circe.Json
+import java.net.URI
+import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.nio.file.Path
+import java.time.Duration as JavaDuration
+import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, OwnedServer, TestDatabase}
+import ponygirls.retrieval.{EmbeddingManifest, ManifestEvent, ManifestLedger, ManifestSource}
+import ponygirls.retrieval.clickhouse.ClickHouseManifestLedger
+import ponygirls.retrieval.postgres.PostgresManifestLedger
+import scala.concurrent.duration.*
+import scala.util.Using
+
+/** The server as `Main` runs it, in a child JVM as deployed, from a configuration file whose embedding block is of
+  * the reported kind, against [[ControlledEmbedding]]: that `Main` composes the start `EmbeddingStartContract` holds
+  * case by case. The lines of a start and of a binding are the server's standard output, a failed start is its one
+  * line on standard error, queries and writes go through HTTP, and the adoptions are read from the store by the
+  * shared ledger once the servers have ended. The watch has production's interval here: nothing in the case waits
+  * for it. On PostgreSQL and on ClickHouse. */
+abstract class EmbeddingMain(label: String) extends munit.FunSuite {
+  import AuthFixtures.*
+  import MainFixtures.*
+  override val munitTimeout = 240.seconds
+  /** A command that ends by itself does so within seconds; the bound only stops a hung child. */
+  private val ExitBound = 30.seconds
+  /** A server is ready, and its worker has embedded two items, well within this; the bound only ends a case whose
+    * server never is. */
+  private val ServingBound = 60.seconds
+  /** What is not the service's on the stderr of a child that made an HTTP client or came to serve. */
+  private val Serving = KnownJvmNotices ++ BoundListenerNotices
+  private val First = ControlledEmbedding.manifest("revision-1", 3)
+  private val Revised = ControlledEmbedding.manifest("revision-2", 3)
+
+  /** A store of the case's own, which `Main` reaches by a configuration. */
+  protected trait Held {
+    /** `json` as a configuration that selects this store. */
+    def selected(json: Json): Json
+    /** The adoptions the store holds for Haystack's index, the last one first, each by its manifest and its source;
+      * asked while no server runs on the store. */
+    def adoptions: IO[List[(EmbeddingManifest, ManifestSource)]]
+  }
+  protected def held: Resource[IO, Held]
+
+  private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
+  private def post(port: Int, path: String, body: Json): (Int, Json) = {
+    val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port$path")).timeout(JavaDuration.ofSeconds(30))
+      .header("Content-Type", "application/json").header("Authorization", "Bearer " + AliceToken).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
+    val answer = client.send(request, HttpResponse.BodyHandlers.ofString())
+    answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$path answered ${answer.statusCode} without JSON"), identity)
+  }
+  private def put(port: Int, key: String, title: String): Int =
+    post(port, "/api/v1/put", Wire.encode(api.PutRequest.codecJson, api.PutRequest(key, api.DocumentPayload(TestSupport.doc(title)), 0, java.util.UUID.fromString(TestSupport.requestId()))))._1
+  /** A query for `harbour`: the status, and of a page each source with the embedding space of its hit and the count
+    * of what is not embedded yet, of a failure its message. */
+  private def retrieve(port: Int, mode: api.RetrievalMode): (Int, Either[String, (List[(String, Option[String])], Long)]) = {
+    val (status, body) = post(port, "/api/v1/retrieve", Wire.encode(api.RetrieveRequest.codecJson, api.RetrieveRequest("harbour", mode, None, false, 0, 10)))
+    status -> (if (status == 200) { val page = Wire.decode(api.RetrieveResult.codecJson, body); Right(page.sources.map(source => source.key -> source.embeddingSpace) -> page.pending) }
+      else Left(Wire.decode(api.Failure.codecJson, body).message))
+  }
+  private def eventually[A](what: String)(probe: => Option[A]): A = {
+    val deadline = System.nanoTime() + ServingBound.toNanos
+    var found = probe
+    while (found.isEmpty && System.nanoTime() < deadline) { Thread.sleep(50); found = probe }
+    found.getOrElse(fail(s"$what did not happen within $ServingBound"))
+  }
+  /** What the server said on its standard output besides its access log, one JSON object for each request. */
+  private def said(server: Child): List[String] = server.output.linesIterator.filterNot(_.startsWith("{")).toList
+  /** `serve` from `path` until it is ready, `body` against it, then SIGTERM: it ends with exit 0 and no line of its
+    * own on standard error. What it said in all. */
+  private def serving(dir: Path, path: Path)(body: Child => Unit): List[String] = {
+    val server = start(dir, Vector.empty, "serve", path.toString)
+    try {
+      eventually("the server's ready line") {
+        if (!server.alive) fail("the server ended before it was ready: " + server.errors.mkString(" | "))
+        Option.when(said(server).contains("haystack: ready"))(())
+      }
+      body(server)
+      server.terminate()
+      assertEquals((server.exited(ExitBound), server.errors(Serving)), (Some(0), Nil))
+      said(server)
+    } finally server.close()
+  }
+
+  test(s"serve with a reported identity: with nothing saved and the embedding service away the start ends in the stage embedding with model-identity-unknown and exit 1; with the service there it adopts the manifest and says so, embeds what is written and answers semantic queries under the manifest's space; the next start keeps the manifest and embeds nothing; when the service reports another manifest the running server says that it holds, refuses semantic queries and answers lexical ones; the start after that adopts the other manifest, says that the index is embedded again, and embeds it [$label]") {
+    directory { dir => held.use { store => IO.blocking { Using.resource(new ControlledEmbedding) { service =>
+      val files = new java.util.concurrent.atomic.AtomicInteger
+      /** A complete configuration of this store with the reported block of the case's service, in a file of its own,
+        * and the port it listens on: a free one at each call. */
+      def configuration(): (Path, Int) = {
+        val port = Using.resource(new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")))(_.getLocalPort)
+        val block = Json.obj("operationUrl" -> Json.fromString(service.operationUrl), "manifestUrl" -> Json.fromString(service.manifestUrl),
+          "credentialFile" -> Json.fromString(write(dir, "embedding.credential", "")), "deadlineMs" -> Json.fromInt(5000), "maxResponseBytes" -> Json.fromInt(1048576),
+          "maxBatch" -> Json.fromInt(16), "maxInputBytes" -> Json.fromInt(8192), "maxRequestBytes" -> Json.fromInt(1048576))
+        val own = Vector("listenPort" -> Json.fromInt(port), "auth/cookieSecure" -> Json.False, "auth/allowedHosts" -> Json.arr(Json.fromString("127.0.0.1")),
+          "auth/allowedOrigins" -> Json.arr(Json.fromString(s"http://127.0.0.1:$port")), "auth/insecureHttpOrigins" -> Json.arr(), "retrieval/embedding" -> block)
+        val path = dir.resolve(s"service-${files.incrementAndGet()}.json")
+        java.nio.file.Files.writeString(path, store.selected(own.foldLeft(valid(dir)) { case (json, (member, value)) => set(json, member, value) }).noSpaces)
+        path -> port
+      }
+      val both = List("p:harbour", "p:meadow")
+      def found(port: Int, under: EmbeddingManifest): Boolean = retrieve(port, api.RetrievalMode.Semantic) match {
+        case (200, Right((sources, 0L))) if sources.map(_._1).sorted == both => assertEquals((sources.head._1, sources.map(_._2).distinct), ("p:harbour", List(Some(under.id)))); true
+        case (200, Right(_)) => false
+        case other => fail(s"a semantic query was answered $other")
+      }
+
+      // Nothing saved, and the service away: the server does not come up, and says why in one line.
+      val unknown = start(dir, Vector.empty, "serve", configuration()._1.toString)
+      try assertEquals((unknown.exited(ExitBound), unknown.errors(Serving), unknown.output),
+        (Some(1), List("haystack failure stage=embedding code=model-identity-unknown error=RetrievalError message=\"model-identity-unknown\""), ""))
+      finally unknown.close()
+      assertEquals(store.adoptions.unsafeRunSync(), Nil)
+
+      service.serve(First)
+      val (adopting, first) = configuration()
+      assertEquals(serving(dir, adopting) { _ =>
+        assertEquals(both.map(key => put(first, key, key.drop(2) + " notes")), List(200, 200))
+        eventually("both items are embedded and found")(Option.when(found(first, First))(()))
+      }, List("haystack: " + ManifestEvent.Adopted(None, First).line, "haystack: ready"))
+      assertEquals(service.documents.sorted, List("d", "d", "harbour notes", "meadow notes"))
+      assertEquals(store.adoptions.unsafeRunSync(), List(First -> ManifestSource.Reported))
+
+      val (keeping, second) = configuration()
+      assertEquals(serving(dir, keeping) { server =>
+        assert(found(second, First), "the published items are found at once")
+        // The service is replaced under the running server: the next answer carries the other stamp.
+        service.serve(Revised)
+        assertEquals(retrieve(second, api.RetrievalMode.Semantic), (503, Left("query embedding failed")))
+        eventually("the server says that it holds")(Option.when(said(server).contains("haystack: " + ManifestEvent.Changed(First.id, Revised).line))(()))
+        assertEquals(retrieve(second, api.RetrievalMode.Hybrid), (503, Left("query embedding failed")))
+        assertEquals(retrieve(second, api.RetrievalMode.Lexical), (200, Right((List("p:harbour" -> None), 0L))))
+      }, List("haystack: " + ManifestEvent.Kept(First.id).line, "haystack: ready", "haystack: " + ManifestEvent.Changed(First.id, Revised).line))
+      // Kept: no vector was computed by the second server.
+      assertEquals(service.documents.sorted, List("d", "d", "harbour notes", "meadow notes"))
+      assertEquals(store.adoptions.unsafeRunSync(), List(First -> ManifestSource.Reported))
+
+      val (again, third) = configuration()
+      assertEquals(serving(dir, again) { _ =>
+        eventually("both items are embedded again and found")(Option.when(found(third, Revised))(()))
+      }, List("haystack: " + ManifestEvent.Adopted(Some(First.id), Revised).line, "haystack: " + EmbeddingStart.EmbeddedAgain, "haystack: ready"))
+      assertEquals(service.documents.sorted, List("d", "d", "d", "d", "harbour notes", "harbour notes", "meadow notes", "meadow notes"))
+      assertEquals(store.adoptions.unsafeRunSync(), List(Revised -> ManifestSource.Reported, First -> ManifestSource.Reported))
+    } } }.unsafeRunSync() }
+  }
+}
+
+/** On PostgreSQL: a database of the case's own on the owned cluster. */
+final class PostgresEmbeddingMainTest extends EmbeddingMain("postgres") {
+  import MainFixtures.set
+  protected def held: Resource[IO, Held] = TestSupport.emptyDatabaseWithConfig.map { (config, database) =>
+    new Held {
+      // The smallest start wait passes a healthy database without a wait line.
+      def selected(json: Json): Json = Vector("database/jdbcUrl" -> Json.fromString(config.jdbcUrl), "database/user" -> Json.fromString(config.user),
+        "database/passwordFile" -> Json.fromString(config.passwordFile.toString), "database/limits/startWaitMs" -> Json.fromInt(1000)).foldLeft(json) { case (json, (member, value)) => set(json, member, value) }
+      // Before a start brought the index's tables up to date the ledger's table does not exist: no adoption.
+      def adoptions: IO[List[(EmbeddingManifest, ManifestSource)]] = database.transaction { c =>
+        val exists = Using.resource(c.createStatement())(statement => Using.resource(statement.executeQuery(s"SELECT to_regclass('${PostgresManifestLedger.AdapterTable}') IS NOT NULL")) { rows => rows.next(); rows.getBoolean(1) })
+        if (!exists) Nil
+        else new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, HaystackStorage.IndexNamespace).on(c).history(ManifestLedger.MaxHistory).map(adoption => adoption.manifest -> adoption.source)
+      }
+    }
+  }
+}
+
+/** On ClickHouse: a database of the case's own on the server the runner owns, and no section `database`. The engine
+  * that reads the adoptions is open only while it reads, between two servers: one process has one engine for a
+  * database. */
+final class ClickHouseEmbeddingMainTest extends EmbeddingMain("clickhouse") {
+  import MainFixtures.{clickhouse, onClickHouse}
+  protected def held: Resource[IO, Held] = Resource.make(IO.blocking(new TestDatabase(OwnedServer.required)))(db => IO.blocking(db.close())).map { db =>
+    new Held {
+      def selected(json: Json): Json = onClickHouse(json.mapObject(_.remove("database")),
+        clickhouse(db.server.uri.toString, db.name, db.server.user, db.server.passwordFile.map(file => "passwordFile" -> Json.fromString(file.toString)).toVector*))
+      def adoptions: IO[List[(EmbeddingManifest, ManifestSource)]] = ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).use { engine =>
+        engine.createTables(Nil) *> engine.read(new ClickHouseManifestLedger(HaystackStorage.IndexNamespace).history(_, ManifestLedger.MaxHistory)).map(_.map(adoption => adoption.manifest -> adoption.source))
+      }
+    }
+  }
+}
