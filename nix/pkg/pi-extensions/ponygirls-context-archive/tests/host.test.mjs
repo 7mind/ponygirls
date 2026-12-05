@@ -9,7 +9,7 @@ import { collectPonyEntries } from "@ponygirls/pi-ui";
 import { ARCHIVE_TYPE, RECALL_TOOL, recallArchive } from "../src/archive.ts";
 import { FilePreferenceStore } from "../src/preferences.ts";
 import { SESSION_SETTING_TYPE, sessionOverrides } from "../src/session-settings.ts";
-import { assistant, productionHistory, usage } from "./fixtures.mjs";
+import { assistant, manifests, productionHistory, recentTurns, toolGroup, usage } from "./fixtures.mjs";
 
 const extensionPath = resolve(import.meta.dirname, "../index.ts");
 const fixture = (t, contextWindow, beside = []) => fixtureOf(t, contextWindow, beside, "openai-completions", productionHistory, []);
@@ -168,6 +168,32 @@ test("real Pi: archive is on by default, counts cached provider usage, and inval
   assert.equal(recallArchive(f.manager.getBranch(), { action: "list", offset: 0, limit: 20 }).total, 2);
   assert.ok(f.session.getContextUsage().tokens < 700000);
   assert.equal(f.contexts.length, 2, "archiving never starts an extra request");
+  assert.deepEqual(f.errors, []);
+});
+
+test("real Pi: one boundary archives the 64 oldest results, the default bound, and the next request carries their stubs", { timeout: 30000 }, async (t) => {
+  // 160 old results of about 5,000 estimated tokens each in a window of 900,000: above the high watermark, and still
+  // above the low one after 64 of them are archived, so that the bound on targets is what ends the batch.
+  const history = (manager) => {
+    manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+    const results = Array.from({ length: 160 }, (_, i) => toolGroup(manager, `call-${i}`, 0).output);
+    recentTurns(manager);
+    return results;
+  };
+  const f = await fixtureOf(t, 900000, [], "openai-completions", history, []);
+  f.replies.push("Boundary reached"); await f.session.prompt("Continue");
+  const entries = f.manager.getEntries();
+  assert.deepEqual(entries.filter((e) => e.type === "context_edit").map((e) => e.targetId), f.ids.slice(0, 64));
+  assert.equal(manifests(entries).length, 64);
+  // One batch: after the answer the turn holds a manifest and an edit per target, and nothing else.
+  const answer = entries.findLastIndex((e) => e.type === "message" && e.message.role === "assistant");
+  assert.deepEqual(entries.slice(answer + 1).map((e) => e.type), Array.from({ length: 64 }, () => ["custom", "context_edit"]).flat());
+  f.replies.push("Stubs seen"); await f.session.prompt("Continue with the archived context");
+  const sent = f.contexts[1].messages.filter((m) => m.role === "toolResult").map((m) => JSON.stringify(m.content));
+  assert.equal(sent.length, 160);
+  assert.deepEqual(sent.map((content) => content.includes("Context archived")), Array.from({ length: 160 }, (_, i) => i < 64));
+  assert.equal(f.manager.getEntries().filter((e) => e.type === "context_edit").length, 64, "below the high watermark nothing more is archived");
+  assert.equal(recallArchive(f.manager.getBranch(), { action: "list", offset: 0, limit: 20 }).total, 64);
   assert.deepEqual(f.errors, []);
 });
 

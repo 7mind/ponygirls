@@ -116,7 +116,10 @@ Selection uses Pi's canonical, branch-local, compaction-aware projection:
 
 - Trigger/release use the effective session/global percentages of model capacity
   (**70% / 50%** initially), at least **4096 estimated tokens** per batch, at most
-  **16 targets**. These initial defaults are not empirically calibrated. Pressure uses
+  **64 targets**. The percentages and the batch minimum are initial defaults and not
+  empirically calibrated. The bound on targets was 16 until a replay of 71 sessions
+  (`docs/drafts/20261205-0110-archive-replay-results.md`) gave 14% fewer batches and
+  a third less uncached re-reading for 64, with as many compactions. Pressure uses
   Pi's public `getContextUsage`: valid provider accounting (including cached tokens)
   plus estimated trailing messages, with the resolved model's capacity. Pi invalidates
   old accounting after context edits/compaction; unknown usage falls back to the
