@@ -4,10 +4,11 @@
 # HAYSTACK_); optional paired PROVISION_COMMAND and PROXY_CONFIG_FILE.
 # Fails on any failing leg, a skip, or a run without a passing check.
 set -euo pipefail
-# The serial legs took 150-172 s under host load 147-167; about 2x that plus
-# npm ci and the web build.
+# The whole run (npm ci, the web build and the serial legs) took 337-363 s in
+# four runs on 2026-12-05, with the legs of the unified search; one of them
+# started under host load 193. The bound is a little under 2x that.
 if [[ "${HAYSTACK_BROWSER_BOUNDED:-}" != 1 ]]; then
-  exec timeout --signal=TERM --kill-after=10s 420s env HAYSTACK_BROWSER_BOUNDED=1 bash "$0" "$@"
+  exec timeout --signal=TERM --kill-after=10s 660s env HAYSTACK_BROWSER_BOUNDED=1 bash "$0" "$@"
 fi
 if [[ -n "${POSTGRES_HOME:-}" ]]; then export PATH="$POSTGRES_HOME/bin:$PATH"; fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
