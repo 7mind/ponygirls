@@ -134,9 +134,10 @@ trait ManifestLedgerStore {
 enum ManifestEvent {
   /** At start: the service reports the manifest adopted last. */
   case Kept(id: String)
-  /** At start: `manifest` is adopted in place of the manifest of id `replaced` (None: the first adoption). What the
-    * index holds under another embedding space is embedded again by the service's projection at start; a first
-    * adoption of the space the index was built under already (a service that declared it before) embeds nothing. */
+  /** At start: `manifest` is adopted in place of the manifest of id `replaced` (None: the first adoption). What
+    * follows for what the index holds under another embedding space is its service's to say and to log: a service on
+    * the shared index embeds it again by its projection at start; a first adoption of the space the index was built
+    * under already (a service that declared it before) changes nothing. */
   case Adopted(replaced: Option[String],manifest: EmbeddingManifest)
   /** At start, or while running: the service could not be asked (`code`); the manifest of `id` stays bound. */
   case Unverified(id: String,code: String)
@@ -147,7 +148,7 @@ enum ManifestEvent {
   case Restored(id: String)
   def line: String = this match {
     case Kept(id) => s"embedding manifest kept id=$id"
-    case Adopted(replaced,manifest) => s"embedding manifest adopted id=${manifest.id} ${ManifestEvent.named(manifest)} replaced=${replaced.getOrElse("none")}: what the index holds under another embedding space is embedded again"
+    case Adopted(replaced,manifest) => s"embedding manifest adopted id=${manifest.id} ${ManifestEvent.named(manifest)} replaced=${replaced.getOrElse("none")}"
     case Unverified(id,code) => s"embedding manifest unverified id=$id code=$code: the saved manifest stays bound"
     case Changed(bound,reported) => s"embedding service reports another manifest bound=$bound reported=${reported.id} ${ManifestEvent.named(reported)}: embedding is held; restart to adopt"
     case Restored(id) => s"embedding manifest verified again id=$id"
@@ -166,9 +167,9 @@ object ManifestEvent {
 enum Adoption {
   /** The service reports the saved manifest: nothing changes. */
   case Kept(manifest: EmbeddingManifest)
-  /** The service reports a manifest of another id than the saved one, or nothing was saved: it is adopted, and what
-    * the index holds under another embedding space is embedded again (the index decides that by the profile each
-    * source targets, not this decision). */
+  /** The service reports a manifest of another id than the saved one, or nothing was saved: it is adopted. What then
+    * happens to what the index holds under another embedding space is the service's (the shared index embeds it
+    * again, by the profile each source targets); this decision says only which manifest the index is opened under. */
   case Adopted(manifest: EmbeddingManifest,replaced: Option[EmbeddingManifest])
   /** The service could not be asked and a manifest is saved: the start goes on with it, unverified. */
   case Unverified(manifest: EmbeddingManifest,code: String)
@@ -179,10 +180,13 @@ enum Adoption {
   }
 }
 object Adoption {
-  /** The decision, without any effect. `reported`: what the service answered, or the fixed code of why it could not
-    * be asked. Nothing saved and no answer is no adoption: `model-identity-unknown`, which fails a start, because a
-    * service that has embedded nothing yet and cannot learn what it would embed with has no profile to open its index
-    * under, and "no profile" would be taken for "lexical only" and supersede every indexing job. */
+  /** The decision, without any effect. `reported`: what [[EmbeddingService.current]] answered, or the fixed code of
+    * its failure. A caller gives every failure of `current` here as its code, an answer that is no valid manifest
+    * (`model-identity`) included, with one exception: `config` (a configuration that cannot be used, such as a
+    * credential that cannot be read) fails the start itself and is never given here. Nothing saved and no answer is
+    * no adoption: `model-identity-unknown`, which fails a start, because a service that has embedded nothing yet and
+    * cannot learn what it would embed with has no profile to open its index under, and "no profile" would be taken
+    * for "lexical only" and supersede every indexing job. */
   def decide(saved: Option[AdoptedManifest],reported: Either[String,EmbeddingManifest]): Adoption = (saved,reported) match {
     case (Some(last),Right(manifest)) if last.manifest.id==manifest.id => Kept(manifest)
     case (last,Right(manifest)) => Adopted(manifest,last.map(_.manifest))
