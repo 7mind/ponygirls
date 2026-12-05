@@ -1436,7 +1436,7 @@
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
             chronicle-backend-full chronicle-clickhouse-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
-            blabber-clickhouse-jvm shared-jvm
+            blabber-clickhouse-jvm manure-clickhouse-jvm shared-jvm
             clickhouse-runtime-jvm
             service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
@@ -1666,7 +1666,10 @@
             };
             manure = {
               inherit (checks) manure manure-backend manure-native manure-client manure-config manure-direct-jni
-                manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
+                manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser
+                # Manure's ClickHouse storage, which no configuration selects yet, and the engine it is built on
+                # (shared/clickhouse-runtime).
+                manure-clickhouse-jvm clickhouse-runtime-jvm;
             };
             blabber = {
               inherit (checks) blabber blabber-jvm blabber-native blabber-contract-native blabber-browser blabber-contract-suite blabber-hm-eval blabber-hm-server blabber-proxy
