@@ -169,6 +169,27 @@ abstract class EmbeddingPartRetirementContract(adapter: StoreAdapter) extends mu
     assertEquals((state(receipt.jobId),accepted(receipt.jobId)),(JobState.Complete,(windows,0)))
   }}
 
+  test("a job that is Running under a valid lease when its source gets a newer revision keeps every embedding part, and publishes its own revision from them") { scene { s => import s.*
+    val receipt=ingested(messages(0,202))
+    // Where the publication starts, every part accepted: the source gets a newer revision, and the removals run. The job
+    // is then below its source's head and not Failed: its run has not ended.
+    var overtaken=Option.empty[(JobState,(Int,Int))]
+    val publishing=new ForwardingArchive(archive) {
+      override def publishProblems(c: Claim,p: ProblemRows): Boolean = {
+        if(overtaken.isEmpty) {
+          appended(receipt.sessionId,messages(0,203),1)
+          removal(c)
+          overtaken=Some((state(receipt.jobId),accepted(receipt.jobId)))
+        }
+        super.publishProblems(c,p)
+      }
+    }
+    val worker=ModelFixtures.worker(publishing,annotator,vectors,config,new WorkerLog().logger)
+    assertEquals(calls(assert(worker.once.unsafeRunSync())),(windows,parts))
+    assertEquals(overtaken,Some((JobState.Running,(windows,parts))))
+    assertEquals((state(receipt.jobId),accepted(receipt.jobId),archive.session("a",receipt.sessionId).indexedRevision),(JobState.Complete,(windows,0),Some(1)))
+  }}
+
   for(left <- List("held after a failure of the store","Running with an ended lease after a crash","queued again by a failure record"))
   test(s"a publication stopped by a crash or a failure, to be resumed, keeps every embedding part: its job $left") { scene { s => import s.*
     val receipt=ingested(messages(0,202))
@@ -681,8 +702,11 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
     } finally if(!index(db).contains(built)) { operator(s"DROP INDEX CONCURRENTLY IF EXISTS ${Database.embeddingPartIndex}"); db.initialize() }
   }}
 
-  test("a statement that removes nothing examines no more rows of ch_index_checkpoints than there are embedding parts and none of its out-of-line values") { database(Fixtures.config()) { (s,db) => import s.*
-    // An unfinished run's parts, which no removal selects, among many decisions; a part's value is stored out of line.
+  test("a statement that removes nothing examines no more rows of ch_index_checkpoints than there are embedding parts and none of its out-of-line values, where the embedding parts are few among the checkpoints and the planner reads them by their index") { database(Fixtures.config()) { (s,db) => import s.*
+    // The distribution on which the planner uses the index of the embedding parts: an unfinished run's 200 parts, which
+    // no removal selects, among 5,000 decisions; a part's value is stored out of line. On another distribution (a small
+    // table; embedding parts are most of the rows) the planner may read the heap in sequence, and then meets the
+    // decisions: this case does not say otherwise. No plan reads a value.
     val receipt=ingested(messages(0,202)); stoppedAtSixthPart(receipt.jobId)
     val runId=run(db,receipt.jobId)
     db.transaction { c =>
@@ -729,54 +753,122 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
   }
   private val classes=List("parts","removable","removable.earlier_run","removable.published","removable.superseded","pinned","open","failed_at_head","no_source")
   private val keys="EMBPARTS.database"::classes.flatMap(name => List(s"EMBPARTS.$name",s"EMBPARTS.$name.bytes")):::List("EMBPARTS.references.ended","EMBPARTS.references.other","EMBPARTS.result")
+  // The fixture holds, for every predicate of the script, a part or a reference whose class is another one when that
+  // predicate is removed or inverted; the expected numbers are written out, so that the script is held to them and the
+  // server's removals to the script. Rows the server never writes are planted by SQL where only they tell a predicate:
+  // the references to embedding parts (as the release before this one wrote them, and at coordinates of their own),
+  // the jobs without a source row, and a job that carries another job's run.
   test("the script's classes are the server's: what it counts removable is what the removals then remove, and every other class is as it was") { database(whole) { (s,db) => import s.*
-    // published: a Complete job's run, 13 parts, 4 of them pinned below. earlier_run: a retried Complete job's first run, 13.
+    type Part=(UUID,UUID,Int,Int)
+    // `first`: Complete under its one run, 13 parts. The other rows name them.
     val first=ingested(messages(0,202)); val earlier=crashed()
-    val retried=ingested(messages(0,202)); crashed(); store.retry(retried.jobId)
-    // open: the retried job's new run, stopped at its sixth part (5); and the first source's next revision, stopped
-    // likewise, whose run names the four parts of the first job's first window by reference (1 of its own). Each
-    // waits aside, so that the worker's next attempt is of the next job.
-    stoppedAtSixthPart(retried.jobId); aside(retried.jobId)
+    // `retried`: Complete under its second run; both runs hold their 13 parts.
+    val retried=ingested(messages(0,202)); val retriedA=crashed().runId; store.retry(retried.jobId); val retriedB=crashed().runId
+    // `again`: its first run published, 13 parts; its second run stopped at its sixth part, 5 parts. It waits aside, as
+    // every unfinished job below does, so that the worker's next attempt is of the next job.
+    val again=ingested(messages(0,202)); val againA=crashed().runId; store.retry(again.jobId)
+    stoppedAtSixthPart(again.jobId); aside(again.jobId)
+    // `second`: the first source's next revision, stopped at its sixth part. As the release before this one left it:
+    // the four parts of its first window are references to the first run's, and it holds its fifth part itself. Its
+    // run names the decisions of windows 0 and 1 of the first run.
     val second=appended(first.sessionId,messages(0,272),1); stoppedAtSixthPart(second.jobId); aside(second.jobId)
     hashed(db); assertEquals(referenced(db,second.jobId,first.jobId,1),4)
-    // superseded: a job stopped at its sixth part and Failed for good, whose source then got a newer revision (5);
-    // the newer job waits aside.
+    val secondRun=run(db,second.jobId)
+    assertEquals(store.references(second.jobId).keySet.filter(_._1==IndexingStage.Annotation),Set((IndexingStage.Annotation,0,0),(IndexingStage.Annotation,1,0)))
+    // `superseded`: stopped at its sixth part and Failed for good; then its source got a newer revision.
     val superseded=ingested(messages(0,202)); stoppedAtSixthPart(superseded.jobId)
     val failing=claim(); assertEquals(failing.jobId,superseded.jobId); archive.fail(failing,IndexingBudget.exceededCode)
     aside(appended(superseded.sessionId,messages(0,203),1).jobId)
-    // failed_at_head: stopped likewise and Failed for good at its source's head (5).
+    // `failed`: stopped likewise and Failed for good at its source's head.
     val failed=ingested(messages(0,202)); stoppedAtSixthPart(failed.jobId)
     val terminal=claim(); assertEquals(terminal.jobId,failed.jobId); archive.fail(terminal,IndexingBudget.exceededCode)
-    // no_source: a Complete job without a source row that holds a part; and a reference of an ended run to a pinned part.
-    db.transaction { c =>
-      val orphan=UUID.randomUUID(); val rows=UUID.randomUUID()
-      Sql.exec(c,"INSERT INTO ch_jobs(id,session_id,revision,profile,state,run_id) VALUES(?,NULL,1,'no-source','Complete',?)",orphan,rows)
-      Sql.exec(c,"INSERT INTO ch_index_checkpoints(job_id,run_id,stage,window_ordinal,part,input_hash,output_hash,value) VALUES(?,?,'Embedding',0,0,repeat('0',64),repeat('0',64),'[[1.0]]')",orphan,rows)
-      assertEquals(Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs(job_id,run_id,stage,window_ordinal,part,input_hash,source_job,source_run,source_stage,source_window,source_part,output_hash)
-        SELECT ?,?,'Embedding',0,0,k.input_hash,k.job_id,k.run_id,k.stage,k.window_ordinal,k.part,k.output_hash FROM ch_index_checkpoints k WHERE k.job_id=? AND k.stage='Embedding' AND k.window_ordinal=0 AND k.part=0""",
-        retried.jobId,earlier.runId,first.jobId),1)
+    // `running`: stopped likewise, claimed again, and Running under that lease when its source gets a newer revision:
+    // below its source's head and not Failed.
+    val running=ingested(messages(0,202)); stoppedAtSixthPart(running.jobId)
+    val lease=claim(); assertEquals(lease.jobId,running.jobId)
+    aside(appended(running.sessionId,messages(0,203),1).jobId)
+    assertEquals(List(first,retried,again,second,superseded,failed,running).map(receipt => state(receipt.jobId)),
+      List(JobState.Complete,JobState.Complete,JobState.Queued,JobState.Queued,JobState.Failed,JobState.Failed,JobState.Running))
+    val states=List("Complete","Queued","Failed")
+    /** A job without a source row and the run of its rows: its own run, or for "Queued" a run it no longer holds. */
+    def sourceless(c: java.sql.Connection,state: String,label: String,rows: UUID): (UUID,UUID) = {
+      val id=UUID.randomUUID()
+      assertEquals(Sql.exec(c,"INSERT INTO ch_jobs(id,session_id,revision,profile,state,run_id) VALUES(?,NULL,1,?,?,?)",id,label,state,if(state=="Queued") UUID.randomUUID() else rows),1)
+      (id,rows)
     }
-    def bytes(where: String): Long = db.transaction(c => Sql.one(c,s"SELECT coalesce(sum(pg_column_size(value)),0) FROM ch_index_checkpoints WHERE stage='Embedding'$where")(_.getLong(1)).get)
+    def holds(c: java.sql.Connection,job: UUID,rows: UUID,window: Int): Unit =
+      assertEquals(Sql.exec(c,"INSERT INTO ch_index_checkpoints(job_id,run_id,stage,window_ordinal,part,input_hash,output_hash,value) VALUES(?,?,'Embedding',?,0,repeat('0',64),repeat('0',64),'[[1.0]]')",job,rows,window),1)
+    /** A reference of the run (`job`, `rows`), at coordinates no part of it has, to the embedding part `named`. */
+    def names(c: java.sql.Connection,job: UUID,rows: UUID,at: Int,named: Part): Unit =
+      assertEquals(Sql.exec(c,"""INSERT INTO ch_index_checkpoint_refs(job_id,run_id,stage,window_ordinal,part,input_hash,source_job,source_run,source_stage,source_window,source_part,output_hash)
+        SELECT ?,?,'Embedding',?,0,k.input_hash,k.job_id,k.run_id,k.stage,k.window_ordinal,k.part,k.output_hash FROM ch_index_checkpoints k
+        WHERE k.job_id=? AND k.run_id=? AND k.stage='Embedding' AND k.window_ordinal=? AND k.part=?""",job,rows,at,named._1,named._2,named._3,named._4),1)
+    def of(window: Int,part: Int): Part = (first.jobId,earlier.runId,window,part)
+    val (holders,twin)=db.transaction { c =>
+      // References of runs that have ended, each by one clause alone: `again`'s first run (its job holds another run),
+      // `retried`'s second run (Complete), `superseded`'s run (Failed below its source's head). Each names a part of
+      // `first` that nothing else names, and goes with it; `again`'s first run also names one that `second` names.
+      names(c,again.jobId,againA,100000,of(0,0)); names(c,again.jobId,againA,100001,of(1,0))
+      names(c,retried.jobId,retriedB,100000,of(1,1))
+      names(c,superseded.jobId,failing.runId,100000,of(1,2))
+      // References of runs that have not ended, each to a part of `first` that nothing else names: `failed`'s (Failed
+      // at its source's head), `running`'s (Running below its source's head), and of three jobs without a source row,
+      // one Complete, one that holds another run, one Failed.
+      names(c,failed.jobId,terminal.runId,100000,of(1,3))
+      names(c,running.jobId,lease.runId,100000,of(2,0))
+      states.zipWithIndex.foreach { (state,index) => val (id,rows)=sourceless(c,state,s"referrer-$state",UUID.randomUUID()); names(c,id,rows,0,of(2,1+index)) }
+      // `second`'s run also names a part of `retried`'s first run: the second run's part at those coordinates is not named.
+      names(c,second.jobId,secondRun,100000,(retried.jobId,retriedA,2,0))
+      // Three jobs without a source row that hold a part each, in the same three states.
+      val holders=states.map { state => val (id,rows)=sourceless(c,state,s"holder-$state",UUID.randomUUID()); holds(c,id,rows,0); id }
+      // No server gives two jobs one run: a job without a source row that carries `first`'s run and holds a part at the
+      // coordinates of `first`'s last one, which `second`'s run names. `first`'s part there is not named.
+      val (twin,_)=sourceless(c,"Complete","holder-twin",earlier.runId); holds(c,twin,earlier.runId,3)
+      names(c,second.jobId,secondRun,100001,(twin,earlier.runId,3,0))
+      (holders,twin)
+    }
+    // What each class holds, by the rows above.
+    def in(job: UUID,rows: UUID): String = s"(k.job_id='$job' AND k.run_id='$rows')"
+    val named=s"(${in(first.jobId,earlier.runId)} AND (k.window_ordinal=0 OR (k.window_ordinal,k.part) IN((1,3),(2,0),(2,1),(2,2),(2,3))))"
+    val pinned=s"($named OR (${in(retried.jobId,retriedA)} AND (k.window_ordinal,k.part)=(2,0)))"
+    val expected=List(
+      "removable.earlier_run" -> (s"((${in(retried.jobId,retriedA)} OR ${in(again.jobId,againA)}) AND NOT $pinned)",2*parts-1),
+      "removable.published" -> (s"((${in(first.jobId,earlier.runId)} OR ${in(retried.jobId,retriedB)}) AND NOT $pinned)",(parts-9)+parts),
+      "removable.superseded" -> (s"k.job_id='${superseded.jobId}'",5),
+      "pinned" -> (pinned,9+1),
+      "open" -> (s"(k.job_id IN('${second.jobId}','${running.jobId}') OR (k.job_id='${again.jobId}' AND k.run_id<>'$againA'))",1+5+5),
+      "failed_at_head" -> (s"k.job_id='${failed.jobId}'",5),
+      "no_source" -> (s"k.job_id IN(${(twin::holders).map(id => s"'$id'").mkString(",")})",3+1))
+    def weighed(where: String): (Long,Long) = db.transaction(c => Sql.one(c,s"SELECT count(*),coalesce(sum(pg_column_size(k.value)),0) FROM ch_index_checkpoints k WHERE k.stage='Embedding' AND $where")(r => (r.getLong(1),r.getLong(2))).get)
     val before=counted(config)
     assertEquals((before.exit,before.lines.map(_.takeWhile(_!='|')),before.lines.last),(0,keys,"EMBPARTS.result|complete"),before.err)
     val counts=before.counters
-    assertEquals(classes.map(counts),List(parts+parts+5+1+5+5+1L,(parts-4)+parts+5L,parts.toLong,parts-4L,5L,4L,5+1L,5L,1L))
-    assertEquals((counts("references.ended"),counts("references.other")),(1L,4L))
-    assertEquals((counts("parts.bytes"),classes.drop(2).map(name => counts(s"$name.bytes")).sum,counts("removable.bytes"),counts("no_source.bytes")),
-      (bytes(""),bytes(""),List("earlier_run","published","superseded").map(name => counts(s"removable.$name.bytes")).sum,bytes(" AND value='[[1.0]]'")))
+    val all=weighed("TRUE")
+    assertEquals(all._1,(4*parts+4*5+1+3+1).toLong)
+    // Every class: its parts as written out here, and its parts and their stored bytes as the table holds them.
+    expected.foreach { case (name,(where,size)) => assertEquals(((counts(name),counts(s"$name.bytes")),counts(name)),(weighed(where),size.toLong),name) }
+    val removable=expected.take(3).map((name,_) => (counts(name),counts(s"$name.bytes")))
+    assertEquals(((counts("parts"),counts("parts.bytes")),(counts("removable"),counts("removable.bytes"))),(all,(removable.map(_._1).sum,removable.map(_._2).sum)))
+    assertEquals(expected.map((name,_) => counts(name)).sum,all._1,"every part is in one class")
+    // The references to embedding parts: four of runs that have ended; of the others `second`'s six, and one each of
+    // `failed`, `running` and the three jobs without a source row.
+    assertEquals((counts("references.ended"),counts("references.other"),stored(db)),(4L,6L+1+1+3,(all._1.toInt,15)))
     // Counts only: no id and no stored value.
     assert(!"[0-9a-f]{8}-[0-9a-f]{4}-".r.findFirstIn(before.lines.mkString("\n")).isDefined,before.lines.toString)
     assertEquals(before.lines.filterNot(_.startsWith("EMBPARTS.database|")).map(_.dropWhile(_!='|').drop(1)).filterNot(value => value.matches("[0-9]+") || value=="complete"),Nil)
     // The removals: the worker's for every claim that switched, and passes of the maintenance until one removes nothing.
-    val (held,weight)=(stored(db)._1,bytes(""))
     unretired.switched.foreach(archive.retire)
     Iterator.continually { val left=stored(db)._1; store.maintenance.retire.unsafeRunSync(); left-stored(db)._1 }.takeWhile(_>0).foreach(_ => ())
-    assertEquals((held-stored(db)._1,weight-bytes("")),(counts("removable").toInt,counts("removable.bytes")))
+    val left=weighed("TRUE")
+    assertEquals((all._1-left._1,all._2-left._2),(counts("removable"),counts("removable.bytes")))
+    // Three of the ended runs' references went with the parts they named; the fourth names a part that stays.
+    assertEquals(stored(db),(left._1.toInt,15-3))
     val after=counted(config).counters
     val kept=List("pinned","open","failed_at_head","no_source")
     assertEquals(List("removable","removable.earlier_run","removable.published","removable.superseded").map(after),List(0L,0L,0L,0L))
     assertEquals((kept.map(after),kept.map(name => after(s"$name.bytes"))),(kept.map(counts),kept.map(name => counts(s"$name.bytes"))))
-    assertEquals((after("parts"),after("references.ended"),after("references.other")),(kept.map(counts).sum,1L,4L),"the ended run's reference names a pinned part and stays with it")
+    assertEquals((after("parts"),after("references.ended"),after("references.other")),(kept.map(counts).sum,1L,11L))
+    expected.drop(3).foreach { case (name,(where,size)) => assertEquals((after(name),after(s"$name.bytes")),weighed(where),name) }
   }}
 
   test("a database without the service's tables is refused, and nothing is counted: EMBPARTS.result|refused-missing-objects, exit 3") {

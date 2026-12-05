@@ -72,7 +72,9 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
   /** Migration 038 builds [[Database.embeddingPartIndex]] inside the start's transaction only on a heap of at most
     * `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing index, and an invalid one (an
     * interrupted concurrent build) at any size, refuse the start with the operator's psql commands. Asked before the
-    * start's first migration, so a refused start has taken no table. */
+    * start's first migration, so a refused start has taken no table. The heap is therefore measured before the start's
+    * locks, and not again under them: the bound is a threshold of cost, and a heap that grows across it while the
+    * start waits for its locks is built inline at about the bound's size. */
   private def requireEmbeddingPartIndex(c: Connection,inlineBytes: Long): Unit = {
     val (index,bytes)=Sql.one(c,"SELECT coalesce((SELECT CASE WHEN indisvalid THEN 'valid' ELSE 'invalid' END FROM pg_index WHERE indexrelid=to_regclass(?)),'missing'),coalesce(pg_relation_size(to_regclass('ch_index_checkpoints')),0)",Database.embeddingPartIndex)(r => (r.getString(1),r.getLong(2))).get
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
