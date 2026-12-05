@@ -361,11 +361,13 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val arguments=query.filters.toList.flatMap { case AttributeFilter.Equal(k,v) => List[Value](k.value,bytes(v.value)) }
     ("s.namespace=? AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?) AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=ANY(string_to_array(?,',')))"+attributes,List[Value](ns,query.includeArchived,query.now.value,principalKeys(query.principals))++arguments)
   }
-  /** Decided per query, from a count bounded at threshold + 1. In controlled stores hidden data cannot force ANN. */
-  private def exactScan(c: Connection,base: String,baseArgs: List[Value]): Boolean = scan match {
+  /** Decided per query, from a count bounded at threshold + 1. In controlled stores hidden data cannot force ANN:
+    * `counted` is the query's scope there. The count reads no vector (a vector is stored out of line, and a test of
+    * its dimensions fetches it for every row counted). */
+  private def exactScan(c: Connection,counted: String,countedArgs: List[Value]): Boolean = scan match {
     case SemanticScan.Exact => true
     case SemanticScan.Adaptive(exactScanChunks) =>
-      val (scope,args)=if(controlsIndexing) (base,baseArgs) else ("ch.namespace=?",List[Value](ns))
+      val (scope,args)=if(controlsIndexing) (counted,countedArgs) else ("ch.namespace=?",List[Value](ns))
       one(c,s"SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks ch WHERE $scope LIMIT ?) bounded",(args:+(exactScanChunks.toLong+1))*)(_.getLong(1)).exists(_<=exactScanChunks)
   }
   private[postgres] def plan(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPlan = {
@@ -405,7 +407,10 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val authorized=s"(SELECT true FROM pony_retrieval_sources s WHERE s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation AND $scope$publication OFFSET 0)"
       val base=s"ch.namespace=? AND vector_dims(ch.embedding)=${p.space.dimensions} AND ch.profile=? AND $authorized"
       val baseArgs=List[Value](ns,p.id)++scopeArgs
-      val exact=exactScan(c,base,baseArgs)
+      // A chunk of the profile has the profile's dimensions (`accept` takes no other vector for a job of the profile,
+      // `publish` writes a job's accepted vectors under it): the count is `base` without the test that the partial
+      // HNSW index needs, as the exact scan is.
+      val exact=exactScan(c,s"ch.namespace=? AND ch.profile=? AND $authorized",baseArgs)
       if(!exact) CandidateSql.configureStatements.foreach(exec(c,_))
       // The window keeps each authorized source's best chunk. The exact scan orders every chunk by the reranking distance,
       // which no index serves, over the authorization join: the window is the nearest sources. The HNSW scan keeps the
