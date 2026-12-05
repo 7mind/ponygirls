@@ -67,7 +67,8 @@ change list is section 14.
 `Semantic`.
 - (a) No model change. A word match is evidence of kind `Literal`: the published view, and the bytes of the typed
   words where they stand in the piece as typed, else the whole piece (section 9). The hint of a hit reads "Text match
-  for …".
+  for …". The choice was made without reading what the web client demands of a `Literal`: it refused one that is
+  not pinned to the head's view, and with it the whole page. U3's review found that; the client's rule is R61 now.
 - (b) A third kind `Word` in the model (a new model version, codecs of the web UI and the CLI).
 
 **O3. Whether the archive's word rule is the store's own (decided: (a)).** Owner decision Q254 leaves "ranking and the
@@ -580,6 +581,17 @@ passed over and then not deleted is left for the next run (R34, R35).
 runs, so there is one definition of every object. (3) The lists, in batches. (4) The heads' metadata lists (R54).
 (5) The index. (6) The final check and the ledger row.
 
+*Step 2 under the start lock (added by U2b).* Before step 2 the script takes `pg_advisory_lock(71393721)`, the lock
+under which a start applies the migration files (`PostgresLifecycle.start`; there a transaction-level lock, here a
+session-level one, because the script runs in autocommit and a transaction-level lock would not span the file). It
+asks for it while `lock_timeout` is still 0, prints `BUILD036.start_lock|held`, runs the file under the 5 s, and
+gives the lock back; a session that ends inside step 2 gives it back by ending. Without the lock, sessions that run
+step 2 at the same moment fail by chance: `CREATE OR REPLACE FUNCTION` rewrites its catalog row also when the
+function exists (`tuple concurrently updated`), and two sessions can both find a table absent and create it (a
+duplicate key of the catalog) **[O the rehearsal of the coordinator's runner, 2 of the 7 runs that started five
+sessions together after a first one had made the objects; U2b's case of six sessions started together, on the
+script before the lock: 4 of 21 runs]**. A session that failed so had changed nothing and was run again.
+
 **R33. The probe decides.** The script holds the digest of R14 as a constant and stops before step 2 when the database
 gives another one, printing both: the database's parser or tables differ from the tested ones, and the lists would
 not be what the tests hold. What then: section 13.
@@ -588,7 +600,8 @@ not be what the tests hold. What then: section 13.
 that have no list and that no other transaction holds locked (`WHERE s.id > last AND s.id < until AND NOT EXISTS(list)
 ORDER BY s.id LIMIT 200 FOR KEY SHARE OF s SKIP LOCKED`), inserted with the expression of R20 and `ON CONFLICT DO
 NOTHING`. The number of rows (`batch_rows`) is a named value of the script. `-v from=… -v until=…` confine a run to a
-range of ids, both bounds exclusive, so that several sessions can share the work; without them it is all ids. A
+range of ids, both bounds exclusive, so that several sessions can share the work; without them it is all ids.
+Sessions over ranges may be started together: step 2 of each waits for the start lock (R32). A
 confined run ends after its batches with `BUILD036.result|range-complete` and prints how many search rows of its range
 have no list (`BUILD036.range.search_rows_without_list`); a bound that is no id is refused in the preflight
 (`refused-invalid-range`). A run that starts again skips what exists.
@@ -662,7 +675,9 @@ table that the service's role may not write, so every publication of the serving
 table ch_search_words"), and the next start's `CREATE OR REPLACE FUNCTION` fails ("must be owner of function") **[O
 `E/18-owner.txt`]**. The operations text says the same.
 
-**R72. The locks of the migration file beside a serving release.** The script runs the file under `lock_timeout` 5 s.
+**R72. The locks of the migration file beside a serving release.** The script runs the file under `lock_timeout` 5 s,
+and under the start lock (R32): a release that starts at that moment waits for the script's step 2, within its own
+lock timeout, and the script waits, without a bound, for a start's first phase.
 
 | Statement | Lock | It waits for | While it waits, at most 5 s |
 |---|---|---|---|
@@ -724,6 +739,13 @@ no lock.
   `retireRangeStep` and `ArchiveProjection.info` as the release before this campaign has them (their SQL repeated in
   the test) against a migrated database (R30).
 - "specified: the down-script leaves the schema as it was before migration 036": R38.
+- "specified: step 2 waits for the start lock, and the wait is not bounded by its lock timeout": a connection of the
+  case holds the lock; the script, given a short lock timeout, waits longer than that and has made no object; after
+  the release it ends as without the lock (R32).
+- "specified: the start lock is released before the batches": while the script is in its batches, and again while
+  its index build waits, a connection of the case gets the lock (R32).
+- "specified: sessions started together over ranges all end range-complete": six sessions at once on a database
+  without the objects, each over a range of its own; a last run without a range ends `built` (R32, R34).
 `NativeResourcesTest` and `META-INF/native-image/chronicle/native-image.properties` take the new migration file as they
 took 034.
 
@@ -770,6 +792,15 @@ lexical part has none; the expression applies every field afterwards, as it does
 
 **R43. The metadata part:** `v<i> AS MATERIALIZED(SELECT c.id FROM corpus c WHERE c.indexing_allowed AND EXISTS(SELECT 1
 FROM unnest(c.metadata_words) value(list) WHERE value.list @@ <Q>))` (section 8).
+
+*`<Q>` is evaluated once per statement and operand.* In R42 and R43 `<Q>` is written `(SELECT query FROM q<i>)`,
+and the expression of R41 stands in a CTE of its own, `q<i> AS MATERIALIZED(SELECT … AS query)`, for each operand
+that has a word. Written inline, a custom plan folds the expression to a constant, but a generic plan evaluates it
+for every row the predicate rechecks: 351 ms against 42 ms for 60,000 rechecked rows, 69 ms against 26 ms for the
+metadata part over 12,000 heads **[O U3's author, `…/campaign/evidence-u3/03-*`]**. The service's driver prepares a
+statement that a connection repeats, and which plan the server then keeps at production's size is not known (8 of
+8 custom on 3,300 rows **[O `04-*`]**). With the CTE the plan's conditions hold no `phraseto_tsquery` in either
+mode. The planner no longer sees the query's words; R22 does not rest on them (no statistics, one fixed estimate).
 
 **R44. Membership** of operand `i` in hybrid: `EXISTS(w<i>) OR EXISTS(v<i>) OR EXISTS(a<i>)`. `NOT` excludes what the
 operand selected, as today.
@@ -845,9 +876,13 @@ has no lexical part at all (R9, R41, O5 (a)), so the statement names no fragment
   `from_json` finds `fromJson` (R8, R41, O1).
 - `ArchiveWordSearchTest`, "regression: a word in every passage is read through the index": 5,000 synthetic search
   rows inserted by SQL; `EXPLAIN` of the hybrid page statement for a word that every one holds shows `Bitmap Index
-  Scan on ch_search_words_fts` and no `Seq Scan on ch_search_words`; the lexical part of the same statement over a
-  copy of the table that has statistics shows the `Seq Scan` (the reproduction: `E/07-table.txt`; the unit sets the
-  row count where the copy shows it) (R22, R42).
+  Scan on ch_search_words_fts` and no `Seq Scan on ch_search_words`, under `plan_cache_mode` `auto` and
+  `force_generic_plan`; the lexical part with its predicate in the inline form and the text as a constant, as a
+  custom plan saw it before the query moved into `q<i>`, over a copy of the table that has statistics shows the
+  `Seq Scan` (the reproduction: `E/07-table.txt`; 5,000 passages of about 100 words) (R22, R42).
+- `ArchiveWordSearchTest`, "specified: an operand's query is evaluated once, also in a generic plan": under
+  `force_generic_plan` the plan of the prepared page statement (not executed) has `phraseto_tsquery` in no
+  condition, for an operand of one word, one with parts, and both in one statement (R43).
 - `ArchiveRelevanceTest`: the present cases with the lexical term coming from words and metadata (R47);
   `ArchiveIndexContract`, "a relevance cursor names its rule": the PostgreSQL rule's name and the refusal of the
   unnamed cursor (R48).
@@ -926,7 +961,13 @@ as a head that holds an operand only in its metadata has none today. In `mode:le
 evidence is today's.
 
 **R61. Web.** `Search.tsx`'s hint of a hit of kind `Literal` reads "Text match for <operand>" (section 10). The link of
-a hit lands on the span, as today.
+a hit lands on the span, as today. The client's check of a page (`web/src/search-source.ts`,
+`validateArchiveSearchPage`) accepts a `Literal` match pinned to the head's view (the literal of `mode:lexical`) or
+to the row's published view (the place of a word, R59), in both cases without a summary, and refuses any other
+view. One file holds a result that both sides test, `chronicle/tests/archive-search-word-place.json`: a case of
+`ArchiveSearchTest` produces it from a real hybrid search (the ids replaced by fixed ones in order of first
+appearance) and compares it with the committed file; a case of `web/tests/archive-search-source.test.ts` decodes it
+with the generated codec and passes it through that check. The file is regenerated only together with the client.
 
 *Tests.* `WordRuleTest`: `place` on fixed values (the typed forms of R7 in a path, a camel-case name and a sentence;
 U+0130; a capital sigma; a stem-only match gives none; `toString` in `to string … toString` gives the second, and in
@@ -984,6 +1025,12 @@ Paragraphs are named by their first words: other branches edit the same files an
    lexical leg, and Lexical with a text, read it from the chunk's word list; a semantic leg's exact pass, Semantic
    and the empty Lexical query read the search row's, unknown for rows published before it: last)".
 
+9. (U3, added by ruling while it was built) "Column ordering retains version2 opaque cursors.": the second sentence
+   becomes "Relevance uses version4 with the name of the store's ranking (`postgres-words-1`), exact numeric score
+   text and nullable timestamp, binding the exact expression, reader, requested column tuple and UUID. A relevance
+   cursor of another ranking, or the unnamed version3 cursor of a release before the word search, fails `invalid`:
+   the page is asked again from its start." (R48).
+
 **`chronicle/web/README.md`** (U3), "The small Search syntax popover explains …": "Hybrid's unbounded exact lexical
 union" becomes "Hybrid's whole-word matching in published passages and metadata".
 
@@ -1017,6 +1064,13 @@ are single words in small letters that no stemmer changes and no stop list holds
 - The loops over `List("lexical","semantic","hybrid")` (`:242`, `:523`) and the indexing case (`:570`) keep their
   assertions where the hybrid row is published; where a loop relies on hybrid finding text of a head that is not
   published, the hybrid leg expects what R51 says.
+- The case "semantic witnesses come from exact retained candidates, not first chunks, and coexist with a newer HEAD
+  pin" (added by ruling; the first list had missed it): the hybrid search for the word of the unpublished head
+  revision asserts the published view as `matchedView`, every match `Semantic` at the published view and the nearest
+  retained piece first, without a number of matches; a new line asserts the head's view and a `Literal` first match
+  for `mode:lexical needle`.
+- The case of the word place also holds a piece that begins inside its message: the place is moved by the piece's
+  span start (R59).
 - New cases: "specified: hybrid finds a word of a published piece and of a head's metadata, and not a part of a word";
   "specified: hybrid does not find text that is not published; lexical does"; "specified: hybrid evidence of a word is
   a place in a published piece".
@@ -1034,7 +1088,8 @@ pieces' documents and the head's metadata values, and says so under "What a back
 | `Search.tsx:182` | "Plain words find passages by meaning and by exact text." | "Plain words find passages by meaning and by whole words." |
 | `Archive.tsx:183` | "… Its total is exact under those bounded candidate sets." | "… Its total is exact under those bounded candidate sets. Text also matches whole words in published passages and metadata." |
 
-`web/tests-browser/search-serp.mjs:197` asserts the second string and changes with it.
+`web/tests-browser/search-serp.mjs:197` asserts the second string and changes with it. `web/src/search-source.ts`
+gets the rule of R61, with a unit case and a browser case of a `Literal` at the published view.
 
 **For the ClickHouse campaign** (its files are not edited; this is a report to it). Under the new wording its
 `ArchiveIndex` adapter implements for hybrid: the window as designed; the word part over the pieces by its own
@@ -1170,7 +1225,7 @@ coordinator runs `scripts/verify chronicle` on the tree that lands: the unit's c
 |---|---|---|---|---|---|---|---|
 | U1 word rule | `WordRule`: `wordCharacter`, `words`, `spaced`, `parts`, `place`, `websearch` | this document, sections 2, 9 (R59), 11 (R62) | `server/src/main/scala/chronicle/WordRule.scala`; tests `WordRuleTest.scala`; one line in `scripts/fast-suites.txt` | every other file | the six functions with these signatures | `WordRuleTest` (pure) | `test.sh fast` |
 | U2 storage and rebuild | migration 036, the start, both scripts, the operations section | sections 3 to 6, 8 (R53, R54); U1 on `main` | `migrations/036_search_words.sql`; `PostgresLifecycle.scala` (start only), `Database.scala` (the two bounds); `native-image.properties` (the resource); `scripts/build-036-search-words.sql`, `scripts/down-036-search-words.sql`; `scripts/down-028-generation-lineage.sql` (its preflight, R70); `scripts/ann-budget.py:297` (below); `scripts/upload-bounds.py:1745-1751` (below); `nix/pkg/chronicle/source.nix` (the two new scripts in the list of scripts that the suites may read under `scripts/verify`); `docs/operations.md` (new section "Word lists (migration 036)", with R71 and R72); tests `WordRulePostgresTest`, `SearchWordsStorageTest`, `SearchWordsMigrationTest`, `NativeResourcesTest`, `GenerationLineageTest` (the down-028 case only) | `ArchiveIndex.scala`, `Search.scala`, `PassageStorage.scala`, `ArchiveProjection.scala`, `CONTRACT.md`, the web | the table, the column, the functions, a database whose every search row and head has its lists | the three suites and the down-028 case (PostgreSQL). None of them builds a query of an operand or reads a statement of `ArchiveIndex.scala` | `test.sh backend` (it runs the scripts against owned databases through `SearchWordsMigrationTest`) |
-| U3 archive default | hybrid by words, evidence, the port's wording, the web texts | sections 7, 9, 10; U1, U2 on `main` | `ArchiveIndex.scala`, `ArchiveSearch.scala`; `CONTRACT.md` items 1 to 6; `web/README.md` (one phrase); `web/src/Search.tsx`, `Archive.tsx`, `ExpressionEditor.tsx` (the strings of section 10), `web/tests-browser/search-serp.mjs`; tests `ArchiveWordSearchTest` (new: the matches of R7 to R9, the guard, the statement texts of R40 and R69, the plan case of R22), `ArchiveIndexContract`, `MemorySearch`, `MemorySearchRulesTest`, `ArchiveIndexTest`, `ArchiveSearchTest`, `ArchiveRelevanceTest`, `ArchiveLiteralWitnessTest` | `Search.scala`, `Mcp.scala`, migrations, `shared/`, the API model | hybrid on the lists; the named ranking | as listed (PostgreSQL; contract on both stores; browser) | `test.sh backend web browser` |
+| U3 archive default | hybrid by words, evidence, the port's wording, the web texts | sections 7, 9, 10; U1, U2 on `main` | `ArchiveIndex.scala`, `ArchiveSearch.scala`; `CONTRACT.md` items 1 to 6; `web/README.md` (one phrase); `web/src/Search.tsx`, `Archive.tsx`, `ExpressionEditor.tsx` (the strings of section 10), `web/src/search-source.ts` and `web/tests/archive-search-source.test.ts` (R61), `tests/archive-search-word-place.json` with its entry in `nix/pkg/chronicle/source.nix`, `web/tests-browser/search-serp.mjs`; tests `ArchiveWordSearchTest` (new: the matches of R7 to R9, the guard, the statement texts of R40 and R69, the plan case of R22), `ArchiveIndexContract`, `MemorySearch`, `MemorySearchRulesTest`, `ArchiveIndexTest`, `ArchiveSearchTest`, `ArchiveRelevanceTest`, `ArchiveLiteralWitnessTest` | `Search.scala`, `Mcp.scala`, migrations, `shared/`, the API model | hybrid on the lists; the named ranking | as listed (PostgreSQL; contract on both stores; browser) | `test.sh backend web browser` |
 | U4 MCP search | the MCP search on the lists | section 11; U1, U2 on `main` | `Search.scala`, `Mcp.scala` (one description); `CONTRACT.md` items 7 and 8, `README.md` (one sentence); `scripts/ann-budget.py:271`, `scripts/upload-bounds.py` (the oracle, below); tests `SearchRulesPostgresTest`, `IndexedSearchTest`, `SearchIndexTest` (PostgreSQL cases), `McpSearchGuidanceTest`, `WordRulePostgresTest` (the R63 case), `GenerationLineageTest` (the `hidden` fixture and the search assertions of the visibility case) | `ArchiveIndex.scala`, `ArchiveSearch.scala`, the web, `shared/` | nothing reads `document` or `ch_search_fts` any more | as listed | `test.sh backend`; `test-ann-budget.sh` on demand (below) |
 | U5 clean-up | R24 | U3, U4 on `main`; the gate O6 | a migration of the next free number (drop `ch_search_fts`, the two columns nullable); `PassageStorage.scala` (`writePieces`, `writeSearchRows`: no `document`); `scripts/upload-bounds.py` (`PIECE_FIELDS`, below); `docs/operations.md` | everything else | — | `SearchWordsStorageTest` (no `document` written; the index gone); a start on a database of U4's release | `test.sh backend` |
 
@@ -1188,7 +1243,7 @@ one and nullable, and the search table gets none. "Verify" below: `scripts/verif
 | `scripts/upload-bounds.py:2345-2347` | the same | compares `chunk.document` and `search.document` between publications | U5 | the two fields leave `PIECE_FIELDS` when the columns are no longer written |
 | `scripts/upload-bounds.py:1745-1751` | on demand (`test-upload-bounds.sh`, phase A, stage `l5`) | runs the down-scripts from 031 to 025 and asserts each applies | U2 | `down-036` goes first in `downs` (gone: `to_regclass('public.ch_search_words') IS NULL`); reported as not run |
 | `GenerationLineageTest.scala:226-290` | verify (backend) | runs `down-028` on a started database | U2 | R70: the refusal asserted, then `down-036` first |
-| `GenerationLineageTest.scala:336-408` (`hidden`, the visibility case's searches) | verify (backend) | the hidden word is only in `document` (`:381`, `:387`); `:398-408` search it through `PostgresSearch` | U4 | the hidden rows' chunk JSON gets the word in its `text` before the rows are inserted again; `:387` asks the lists |
+| `GenerationLineageTest.scala:336-408` (`hidden`, the visibility case's searches) | verify (backend) | the hidden word is only in `document` (`:381`, `:387`); `:398-408` search it through `PostgresSearch` | U4 | the hidden rows' chunk JSON gets the word in its `summary` before the rows are inserted again (first in its `text`, which made a piece longer than its span: U3-K of section 14); `:387` asks the lists |
 | `GenerationLineageTest.scala:409-417` (the visibility case's archive expressions) | verify (backend) | hybrid `goal` over rows whose summaries hold it | U3 | none expected: the hidden rows' lists hold `goal` too and R42's predicate must leave them out. U3 runs it and reports |
 | `MemorySearchRulesTest.scala:66` | verify (fast and backend) | "literal and window are two legs: 2, 2, 1" for `mode:hybrid needle` | U3 | the values stay (all three sessions are published); the words of the assertion and of `MemorySearch`'s ranking say "words and window" |
 | `IndexedSearchTest.scala:90` | verify (backend) | `targetterm` and `commonterm` only in `document` | U4 | the words go into the chunk JSON's `text` |
@@ -1246,6 +1301,15 @@ The trigger design keeps this campaign out of `PassageStorage.scala` and `Archiv
 - **Text outside the published pieces:** Context slices, conversations not indexed yet, text newer than the
   publication. Hybrid finds them by metadata only; `mode:lexical` finds them **[P: 0 to 15 % of the sampled lost
   conversations]**.
+- **A stored piece that is not its one span's bytes.** The place of a word is read from a piece with exactly one
+  source span whose byte length is its text's, as a publication stores it; a piece of another shape fails the page
+  that shows its place (`projection`), as an invalid semantic or literal witness does. A row-level sample of 1,760
+  published pieces on production has none **[O `…/out/94-piece-span-shape.txt`]**; a sample is no census, and the
+  read-only pass before the rebuild counts all of them (`…/rebuild-036/pass.sql`). Of the sampled pieces 967 begin
+  inside their message. A fixture that changes a piece's text by SQL has to keep the shape (U3-K of section 14).
+- **The Find box after a word hit.** The link of a hit carries `find=<operand>`, and the conversation's Find is a
+  substring search: a hit by stem, by parts or across another separator opens at the right place with a Find that
+  reports no hit, as hits by meaning do today (U3-I of section 14).
 - **Parts of words** (`kube` for `kubectl`, a name ending in the word after one letter): not found by words, by design.
 - **`mode:lexical`** stays unbounded: its statement, cost and the 30 s deadline are as on 2026-12-04. So does Find.
 - **The stemmer's oddities** (`lens` becomes `len` and does not find `lenses`).
@@ -1397,3 +1461,44 @@ mutations of a list fixed before its code existed (U4-K). The texts below are th
 | U4-I | For U5: the "before" side of four cases of `SearchRulesPostgresTest` reads `ch_search_chunks.document` as `TestPublications.scala:17`, `:21` write it; `chronicle/scripts/ann-recall-probe.py:42-43` mirrors the semantic leg with `ch.document` | section 12, the row of U5 | the author's requests |
 | U4-J | Not run by anybody: phase H of `test-upload-bounds.sh` (60 GiB, hours); the oracle's edit there compiles, and its rewrite equals the prototype on 200,000 generated texts. `test-ann-budget.sh` was run once on the unit's head before the corrections: 15 checks, none failed | section 12, harness scripts | the author's report |
 | U4-K | Three of the 15 mutations survived the unit's tests on its first head: the lexical score bound with the typed text, hybrid's ranking bound with the typed text, and hybrid's lexical leg without its limit. No "Tests" paragraph names these cases, so none blocked the landing. The correction of U4-F added a case for the second; cases for the other two are added after the landing, and the three mutations are run again (`…/campaign/review-u4/mutation-mapping.md`, "Second run") | section 11, tests | the mutation run |
+
+**While U3 was built and reviewed (2026-12-05).** U3's author asked the coordinator before writing two parts, and the
+coordinator ruled under the owner's decision Q75 (`…/campaign/RULINGS-while-U3-U4-build.md`); after the author's first
+report the coordinator ordered one correction before the review (U3-C). An independent reader then reviewed the unit
+(`…/campaign/review-u3/`): the statement, the result sets and the contract texts held, and two findings blocked (U3-D,
+U3-E); after the corrections the reader checked them once more. Its tests killed 15 of 17 mutations of a list fixed
+before its code existed; cases were added for the two survivors (U3-E, U3-J), and a second run killed both. For U4's
+three surviving mutations (U4-K) two cases were added after its landing, and a second run killed all three. The
+repository's verification failed three times on the way to this landing: once on the fixture of U3-K, and twice only
+in a case of another campaign whose leases run in real time (`ClaimOrderLargeClickHouseTest`, on a loaded host; every
+other member check passed in both runs). The run of record waited for a lull of the host's load and built that member
+check first and by itself (`…/campaign/landing/`). The texts below are the coordinator's and were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U3-A | The contract case "semantic witnesses … newer HEAD pin" asserts for hybrid the published view and semantic evidence only, and the head's pin for `mode:lexical` | section 10, `ArchiveIndexContract` | the first list had missed the case; the author's question; ruling. It changes the suite that the ClickHouse port implements |
+| U3-B | `CONTRACT.md`'s sentence on relevance cursors names version 4, the ranking's name and the refusal of older cursors | section 10, item 9 | R48 made the sentence untrue; the author's note; ruling |
+| U3-C | An operand's query stands in a CTE `q<i>` and is evaluated once in every plan; a plan case holds it under `force_generic_plan` | R43; section 7, tests | the author's measurement (a generic plan rechecks about eight times slower); the coordinator's correction before the review |
+| U3-D | The web client accepts a `Literal` match at the row's published view. Before, it refused the page: the default search would have failed in the browser for nearly every query that finds a word, with every suite passing (the unit test asserted the refusal, the browser fixture pinned its `Literal` to the head). One result file is now produced by a server test and checked by a web test | O2; R61; section 10, Web UI; section 12, the row of U3 | the reader's blocking finding: O2 (a) had been chosen without reading the client's rule; corrected, with the author's walk of every check the client makes on a page |
+| U3-E | Cases with a piece that begins inside its message hold the place's move by the span start, on PostgreSQL and in the contract's case on both stores | R59; section 10, `ArchiveIndexContract` | the reader's blocking finding: every fixture's pieces began at byte 0; corrected |
+| U3-F | Accepted as built, no requirement text changed: `MemorySearch`'s word part is its existing `words` (every word of the operand in one piece's document or one metadata value; no phrase, stem or case cut); the page column of the word places is charged with the page as semantic references are; a page row carries no metadata lists (the word statement lists the corpus columns, with an assertion); a hybrid statement without a text operand keeps its `matchedView` text; "a relevance cursor names its rule" is a case of `ArchiveRelevanceTest`, the contract's existing cursor case covers the refusal on both stores | sections 7, 9 | the author's open places 3 to 9 |
+| U3-G | Not committed as a test: the 114 distinct statements of reads without a hybrid text operand were byte-identical at base and head in a server-log comparison; the committed case of R69 asserts that such a statement names no word list | R69 | the author's report; the reader's note |
+| U3-H | `CONTRACT.md` item 3 has its clause on the MCP search since both units are on `main` | section 10, item 3 | section 12, "Parallel" |
+| U3-J | A published row that only a metadata value selected has no place of a word: a case on PostgreSQL and the same property in the contract's case of the word place, on both stores | R60; section 9, tests | the mutation run: the cases that asserted "metadata only: none" used a head without a published view, where no implementation could give a piece |
+| U3-K | `GenerationLineageTest`'s fixture `hidden` puts its word into the pieces' summary, not into their text. With the text, as the fixtures table had told U4, a piece was longer than its span and the archive's word place refused it: each unit alone passed the suite, the two together failed the repository's verification once (`…/campaign/evidence-u3/verify-925e503d7.log`). The fabricated pieces of `IndexedSearchTest`, of `SearchRulesPostgresTest` and of `ann-budget.py` are still of another shape; none of them is read by a hybrid archive search | section 12, fixtures; section 13 | the first verification of U3 on top of U4. The reader of U3 had named the shape as not established by reading; the coordinator measured it on production only after this failure |
+| U3-I | Known and left: the link of a hit carries `find=<operand>`, and the conversation's Find is a substring search. A word hit by stem, by parts or across another separator (`deploy py` for `deploy.py`) opens the conversation at the right place with a Find that reports no hit; hits by meaning behave so already. No test shows the page after landing | section 13 | the reader's note in the check of the corrections |
+
+**After U2 had landed: step 2 under the start lock (U2b, 2026-12-05).** A rehearsal of the coordinator's runner for
+the rebuild on production started five sessions of the script together, as the operations text allowed once a first
+session had printed `BUILD036.objects|present`, and one of them failed in step 2 (`tuple concurrently updated`). The
+instruction did not prevent what it named: every session runs the migration file. Unit U2b serializes step 2 by the
+start lock. An independent reader passed it, with two notes that became sentences of the operations text (the script
+is run only as `psql -f` in a session of its own; no release is started while sessions of the script are in step 2),
+and its tests killed 3 of 3 mutations of a list fixed before its code existed. The texts below are the coordinator's
+and were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U2-K | Step 2 of the script runs under the start lock (`pg_advisory_lock(71393721)`, session-level, asked for while `lock_timeout` is 0, released after the file); a new output line `BUILD036.start_lock|held`; sessions over ranges may be started together | R32, R34, R72; section 6, tests | the rehearsal of the runner (`…/rebuild-036/rehearsal/20261205T053016Z`, `…053622Z`); unit U2b (`…/campaign/unit-U2b-step2-lock.md`, `…/campaign/review-u2b/`) |
+| U2-L | The operations text no longer tells the operator to start one session and wait; it says what the start lock means for a release that starts beside the script | `chronicle/docs/operations.md`, "Word lists" | the same |
+| U2-M | Not covered by a test: a real start of a release against the script's lock (a session of the case stands in for it); the script behind a connection pooler in transaction mode (production's admin socket is a direct connection) | section 13 | U2b's author |
