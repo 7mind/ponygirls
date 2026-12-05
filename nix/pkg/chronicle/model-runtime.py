@@ -187,7 +187,7 @@ def dimension_settings(document):
     also sets the pooler's `dimensions`, which vLLM gives every request that names none: every answer is cut to them
     and normalised. Measured for EmbeddingGemma 2 under vLLM 0.32 and 0.34, with a manifest of the native dimensions
     and 303 texts: the vectors of requests that name no `dimensions` differ between a server with this declaration
-    and one with none by no more than between two starts of one server
+    and one with none in no component by more than between two starts of one server
     (docs/drafts/20261205-0030-embedding-models/u2-model-server-vllm-0.34.0.md, section 4). The declaration is what
     makes a server refuse other widths; `ready` then asks the started server, by sample (confirm_served)."""
     dimensions, native = document["dimensions"], document["details"]["nativeDimensions"]
