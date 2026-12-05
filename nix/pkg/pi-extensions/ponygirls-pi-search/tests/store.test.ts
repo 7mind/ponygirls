@@ -1,6 +1,6 @@
 // The store: what put, remove and a transaction leave behind, and what a file keeps.
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +11,7 @@ import { EVERYWHERE, places, withIndex } from './support.ts';
 
 const PAGE = { limit: 10, offset: 0 };
 const PRIVATE_MODE = 0o600;
+const READABLE_BY_OTHERS = 0o644;
 const PERMISSION_BITS = 0o777;
 
 const literalKeys = (index: SearchIndex, literal: string): string[] => {
@@ -154,6 +155,7 @@ test('a database that records no version is not a search index: it is refused, n
   const foreign = new DatabaseSync(path);
   foreign.exec("CREATE TABLE note(body TEXT); INSERT INTO note(body) VALUES('kept')");
   foreign.close();
+  chmodSync(path, PRIVATE_MODE);
   assert.throws(() => openSearchIndex({ path }), /not a search index/);
   const still = new DatabaseSync(path);
   try { assert.deepEqual(still.prepare('SELECT body FROM note').all().map((row) => row['body']), ['kept']); } finally { still.close(); }
@@ -177,6 +179,38 @@ test('two connections to one file: one reads what the other has committed, also 
     assert.deepEqual(wordKeys(writer, 'alpha'), ['second', 'third'], 'either connection may write');
   } finally { writer.close(); reader.close(); }
 }));
+
+test('a file that others can read is refused and left as it was', () => withFile((path) => {
+  writeFileSync(path, '');
+  chmodSync(path, READABLE_BY_OTHERS);
+  assert.throws(() => openSearchIndex({ path }), /accessible to others/);
+  assert.deepEqual([statSync(path).size, statSync(path).mode & PERMISSION_BITS], [0, READABLE_BY_OTHERS]);
+  chmodSync(path, PRIVATE_MODE);
+  const index = openSearchIndex({ path });
+  try {
+    index.put({ key: 'note', digest: 'one', text: 'alpha' });
+    assert.equal(statSync(path).mode & PERMISSION_BITS, PRIVATE_MODE, 'an empty private file is taken as it is');
+  } finally { index.close(); }
+}));
+
+test('a relative path is a file, also one that SQLite would read as a name of its own', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'pi-search-store-'));
+  const before = process.cwd();
+  try {
+    process.chdir(directory);
+    for (const path of [':memory:', 'file:index.sqlite?mode=memory', 'index.sqlite']) {
+      const first = openSearchIndex({ path });
+      first.put({ key: 'note', digest: 'one', text: 'alpha Drawer' });
+      first.close();
+      assert.ok(readdirSync(directory).includes(path), `${path} is a file of the directory`);
+      const second = openSearchIndex({ path });
+      try { assert.deepEqual([second.digestOf('note'), wordKeys(second, 'alpha')], ['one', ['note']], path); } finally { second.close(); }
+    }
+  } finally {
+    process.chdir(before);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test('the index file and its journal files are readable and writable by their owner only', () => withFile((path) => {
   const index = openSearchIndex({ path });
@@ -203,4 +237,28 @@ test('the file holds no text of a document', () => withFile((path) => {
       }
     }
   }
+}));
+
+test('the word index does not hold the order of a chunk\'s words', () => withFile((path) => {
+  const texts = ['owner code red owner', 'red owner owner code', 'code red owner owner'];
+  const index = openSearchIndex({ path });
+  texts.forEach((text, number) => index.put({ key: `order-${number}`, digest: 'd', text }));
+  assert.equal(index.words('owner code red', EVERYWHERE, PAGE).total, texts.length);
+  index.close();
+  // What anybody can read from the file: every term of every row of the word index with its place in the row.
+  const file = new DatabaseSync(path);
+  try {
+    file.exec("CREATE VIRTUAL TABLE temp.term_places USING fts5vocab(main, words, 'instance')");
+    const rows = file.prepare('SELECT doc, term FROM temp.term_places ORDER BY doc, "offset"').all();
+    const read = new Map<number, string[]>();
+    for (const row of rows) {
+      const terms = read.get(row['doc'] as number) ?? [];
+      terms.push(Buffer.from(row['term'] as string, 'hex').toString('utf8'));
+      read.set(row['doc'] as number, terms);
+    }
+    const sequences = [...read.values()].map((terms) => terms.join(' '));
+    assert.equal(sequences.length, texts.length);
+    assert.deepEqual(sequences, texts.map(() => 'code owner owner red'), 'the same words in any order leave the same row');
+    for (const text of texts) assert.ok(!sequences.includes(text));
+  } finally { file.close(); }
 }));

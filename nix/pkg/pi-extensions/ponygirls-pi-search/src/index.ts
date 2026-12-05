@@ -9,5 +9,5 @@ export { MAX_NAME_UNITS, MAX_PAGE_LIMIT, MIN_PAGE_LIMIT } from './search-index.t
 export type { Candidates, IndexCounts, Page, Scope, SearchDocument, SearchIndex, WordHit, WordPage } from './search-index.ts';
 export { IndexVersionChanged, SearchRefusal, type Refusal } from './errors.ts';
 export { MAX_CHUNK_BYTES } from './chunks.ts';
-export { MAX_WORD_BYTES, MAX_QUERY_WORDS } from './word-tokens.ts';
+export { MAX_WORD_BYTES } from './word-tokens.ts';
 export { fold, parts, runs, spaced, wordCharacter, words } from './word-rule.ts';

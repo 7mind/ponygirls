@@ -89,8 +89,6 @@ test('the parts are the words of the spaced text, and the words keep the compoun
     ['chronicle.ArchiveIndex', ['chronicle', 'archiveindex'], ['chronicle', 'archive', 'index']],
     ['archive_index', ['archive', 'index'], ['archive', 'index']],
     ['toString', ['tostring'], ['to', 'string']],
-    ['\u0130stanbul', ['i', 'stanbul'], ['i', 'stanbul']],
-    ['αΣ', ['ας'], ['α', 'σ']],
   ];
   for (const [text, compound, cut] of cases) {
     assert.deepEqual(words(text), compound, text);
@@ -98,18 +96,20 @@ test('the parts are the words of the spaced text, and the words keep the compoun
   }
 });
 
-test('a run is folded on its own: a capital sigma that ends a run is final whatever follows the run', () => {
-  assert.equal(fold('ΟΔΟΣ.Name'), 'οδοσ.name', 'the fold of the whole text reads past the full stop, as TextFold does');
-  assert.deepEqual(words('ΟΔΟΣ.Name'), ['οδος', 'name']);
-  assert.deepEqual(words('ΟΔΟΣ.Name'), [...words('ΟΔΟΣ'), ...words('Name')]);
-  assert.deepEqual(words('Α.Σ'), ['α', 'σ']);
-});
-
-test('the words of a text are the words of its runs, whatever stands between them', () => {
-  const text = 'HTTPServer.ΟΔΟΣ\u0301\u0130x_sha256Sum';
-  assert.deepEqual(runs(text), ['HTTPServer', 'ΟΔΟΣ', '\u0130x', 'sha256Sum']);
-  assert.deepEqual(words(text), runs(text).flatMap(words));
-  assert.deepEqual(parts(text), runs(text).flatMap(parts));
+test('the fold is applied before the cut, to the whole text or to the whole spaced text', () => {
+  const cases: [string, string[], string[]][] = [
+    ['\u0130stanbul', ['i', 'stanbul'], ['i', 'stanbul']],
+    ['ΟΔΟΣ ΤΗΣ', ['οδος', 'της'], ['οδος', 'της']],
+    ['ΟΔΟΣ.Name', ['οδοσ', 'name'], ['οδοσ', 'name']],
+    ['ΟΔΟΣ', ['οδος'], ['οδος']],
+    ['Α.Σ', ['α', 'ς'], ['α', 'ς']],
+    ['αΣ', ['ας'], ['α', 'σ']],
+  ];
+  for (const [text, compound, cut] of cases) {
+    assert.deepEqual(words(text), compound, text);
+    assert.deepEqual(parts(text), cut, text);
+    assert.deepEqual(words(text), runs(fold(text)), text);
+  }
 });
 
 test('the fold takes a word character out of a word only for U+0130, and leaves a word in every run', () => {

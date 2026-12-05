@@ -1,4 +1,5 @@
-import { closeSync, openSync } from 'node:fs';
+import { closeSync, fstatSync, openSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite';
 import { chunksOf } from './chunks.ts';
 import { IndexVersionChanged, SearchRefusal } from './errors.ts';
@@ -40,6 +41,7 @@ export const MIN_PAGE_LIMIT = 1;
 export const MAX_PAGE_LIMIT = 100;
 
 const INDEX_FILE_MODE = 0o600;
+const ACCESS_OF_OTHERS = 0o077;
 const IN_MEMORY = ':memory:';
 /** How long a statement waits for another connection's write transaction before it fails. */
 const BUSY_TIMEOUT_MILLISECONDS = 5_000;
@@ -132,11 +134,23 @@ function inTransaction<T>(database: DatabaseSync, mode: 'DEFERRED' | 'IMMEDIATE'
   }
 }
 
+/** Creates the file of an index where there is none, and returns its absolute path. The index is as private as the
+ *  text it was made from, and SQLite gives its journal files the mode of this file: a file that others can read or
+ *  write is refused. The path is made absolute because SQLite reads some names, `:memory:` among them, as no file. */
+function privateFile(path: string): string {
+  const absolute = resolve(path);
+  const descriptor = openSync(absolute, 'a', INDEX_FILE_MODE);
+  try {
+    if ((fstatSync(descriptor).mode & ACCESS_OF_OTHERS) !== 0) throw new Error(`the search index file is accessible to others than its owner: ${absolute}`);
+  } finally {
+    closeSync(descriptor);
+  }
+  return absolute;
+}
+
 /** Opens the index at `path` (null: in memory) for code of `versions`; `openSearchIndex` gives the current ones. */
 export function openSearchIndexOfVersions(path: string | null, versions: IndexVersions): SearchIndex {
-  // The index is as private as the text it was made from. SQLite gives its journal files the mode of this file.
-  if (path !== null) closeSync(openSync(path, 'a', INDEX_FILE_MODE));
-  const database = new DatabaseSync(path === null ? IN_MEMORY : path, { timeout: BUSY_TIMEOUT_MILLISECONDS });
+  const database = new DatabaseSync(path === null ? IN_MEMORY : privateFile(path), { timeout: BUSY_TIMEOUT_MILLISECONDS });
   try {
     if (path !== null) database.exec(FILE_SETTINGS);
     const current = (): boolean => { const recorded = recordedVersions(database); return recorded !== null && sameVersions(recorded, versions); };
