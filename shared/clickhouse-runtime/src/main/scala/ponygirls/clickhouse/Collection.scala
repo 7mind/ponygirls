@@ -18,7 +18,7 @@ import scala.concurrent.duration.*
   *   staging horizon and the stale bound of the `control` its engine started on ([[Collector.unnamedBefore]]). At
   *   least twice a unit's duration. An hour in production. Two engines over a store need not agree on it: an engine
   *   whose staging horizon is longer than a pass's is refused a stage below the stage floor that the pass recorded,
-  *   in a unit whose head has that floor, and stages its rows again
+  *   in a unit whose head has that floor
   * @param versionsPerDelete the target by which a pass sizes its buckets, and no bound on what one delete judges: a
   *   pass divides the keys of `control`, by a hash of kind and key, into as many buckets as the row versions at or
   *   below the floor need at this many a bucket, one at the least and `buckets` at the most, and sends its deletes
@@ -52,8 +52,7 @@ final case class CollectionLimits(horizon: FiniteDuration, stagingHorizon: Finit
 object CollectionLimits {
   private val Longest = 30.days
   /** A horizon of ten minutes, as the Chronicle design proposes (its 3.2, and the owner's "up
-    * to a day and ten minutes" of Q-C4); stages recorded by a unit whose opening read is within an hour of the
-    * stage's stamp (3.4). */
+    * to a day and ten minutes" of Q-C4); a staging horizon of an hour (3.4). */
   val production: CollectionLimits = CollectionLimits(10.minutes, 1.hour, 1000000L, 64, 10.minutes, 100.millis, 8)
 }
 
@@ -167,8 +166,8 @@ object Floor {
   *   than the horizon, or another writer kept taking the slot of the floor's unit
   * @param horizon the horizon the pass went by: the store's, when it is longer than the configuration's
   * @param floorConflicts how often another writer's commit took the slot of the unit that moves the floor
-  * @param superseded row versions that a newer version at or below the floor supersedes, counted as gone, by kind
-  * @param tombstones deletes that were the only version of their key at or below the floor, counted as gone, by kind
+  * @param superseded row versions that a newer version at or below the floor supersedes, counted as gone
+  * @param tombstones deletes that were the only version of their key at or below the floor, counted as gone
   * @param headers headers below the floor, counted as gone
   * @param staged rows of the stages that nothing names, opened before the stage floor, counted as gone, by table
   * @param stageFloor the stage floor the pass removed staged rows below, an instant of the server's clock in
@@ -566,8 +565,7 @@ private[clickhouse] final class Collector(client: ClickHouseClient, units: UnitL
   }
 
   /** The deletes of one table, in order: each is counted by its own condition, sent when the count is not nothing,
-    * and waited for before the next. Stops at a wait that answers `Ended` or `Running` ([[quiet]]), the wait before
-    * the first delete among them. */
+    * and waited for before the next. Stops at a wait that answers `Ended` or `Running` ([[quiet]]). */
   private final class Table(name: String) {
     var ended: Option[Collected.Ended] = None
     var running = false
