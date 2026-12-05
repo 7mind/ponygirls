@@ -859,6 +859,7 @@
           };
           chronicle-eval = pkgs.callPackage ./nix/tests/chronicle-eval.nix { };
           account-web-browser = pkgs.callPackage ./nix/tests/account-web-browser.nix { };
+          models-web-browser = pkgs.callPackage ./nix/tests/models-web-browser.nix { };
           manure-native = import ./nix/tests/manure-native.nix { inherit pkgs; manurePackage = self.packages.${system}.manure; };
           haystack-proxy = import ./nix/tests/haystack-proxy.nix { inherit pkgs inputs; haystackPackage = self.packages.${system}.haystack; };
           hm-service-unit-graph-vm = import ./nix/tests/hm-service-unit-graph-vm.nix {
@@ -1001,6 +1002,8 @@
             chronicle = {
               inherit (checks) chronicle chronicle-backend-full chronicle-browser chronicle-account-e2e chronicle-web chronicle-collector chronicle-protocol
                 chronicle-eval chronicle-modules chronicle-models chronicle-hm-server shared-jvm
+                # The shared Models view, which all four dashboards mount (shared/models-web).
+                models-web-browser
                 # Chronicle's ClickHouse storage, which no configuration selects yet, and the engine it is built on
                 # (shared/clickhouse-runtime).
                 chronicle-clickhouse-jvm clickhouse-runtime-jvm;
@@ -1008,7 +1011,7 @@
             };
             haystack = {
               inherit (checks) haystack haystack-jvm haystack-native haystack-browser haystack-proxy haystack-nixos-eval
-                haystack-hm-eval haystack-run-check shared-jvm account-web-browser
+                haystack-hm-eval haystack-run-check shared-jvm account-web-browser models-web-browser
                 # The modules' renderings for both stores against the native check-config.
                 haystack-module-config
                 # Haystack's ClickHouse storage, and the engine and the two shared adapters it is built on
@@ -1027,11 +1030,11 @@
             };
             manure = {
               inherit (checks) manure manure-backend manure-native manure-client manure-config manure-direct-jni
-                manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
+                manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser models-web-browser;
             };
             blabber = {
               inherit (checks) blabber blabber-jvm blabber-native blabber-contract-native blabber-browser blabber-contract-suite blabber-hm-eval blabber-hm-server blabber-proxy
-                ponygirls-blabber shared-jvm account-web-browser
+                ponygirls-blabber shared-jvm account-web-browser models-web-browser
                 # Blabber's ClickHouse storage, which no configuration selects yet, and the engine and the two shared
                 # adapters it is built on (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
                 blabber-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
