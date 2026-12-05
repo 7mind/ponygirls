@@ -356,6 +356,10 @@ class ManifestLaunchTests(unittest.TestCase):
             self.overrides = {"vision_config": None, name: "smuggled"}
             for document in (self.document(), self.document(dimensions=256)):
                 self.refused(f"must not set what the launcher derives from it: {name}$", document, self.served)
+        # A member's other name: with it vLLM would read the widths from a member the launcher does not set.
+        self.overrides = {"vision_config": None, "attribute_map": {"matryoshka_dimensions": "smuggled_widths"}, "smuggled_widths": [768, 256]}
+        for document in (self.document(), self.document(dimensions=256, sendDimensions=True)):
+            self.refused("must not set attribute_map, which gives a member of the model's configuration another name$", document, self.served)
         for other in (["vision_config"], "vision_config", None):
             self.overrides = other
             self.refused("must be a JSON object", self.document(), self.served)
