@@ -223,9 +223,11 @@ abstract class IndexingPreferenceGateTest extends BackendSuite {
       release <- Deferred[IO,Unit]
       docQueued <- Deferred[IO,Unit]
       telemetry = new EmbeddingTelemetry {
-        def queued(purpose: EmbeddingPurpose): IO[Unit] = if(purpose==EmbeddingPurpose.Document) docQueued.complete(()).void else IO.unit
-        def started(purpose: EmbeddingPurpose): IO[Unit] = IO.unit
-        def finished(purpose: EmbeddingPurpose,outcome: ModelOutcome): IO[Unit] = IO.unit
+        def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.pure(new EmbeddingCall {
+          def queued: IO[Unit] = if(purpose==EmbeddingPurpose.Document) docQueued.complete(()).void else IO.unit
+          def started: IO[Unit] = IO.unit
+          def ended(end: EmbeddingCallEnd): IO[Unit] = IO.unit
+        })
       }
       _ <- provider(calls,telemetry)(inputs => if(inputs==List("query:slot")) inQuery.complete(()).void *> release.get else IO.unit).use { client =>
         val worker=f.worker(client)

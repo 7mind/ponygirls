@@ -1,6 +1,6 @@
 package ponygirls.retrieval
 
-import cats.effect.{IO,Ref,Resource}
+import cats.effect.{IO,Outcome,Ref,Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import io.circe.Json
@@ -119,21 +119,52 @@ object EmbeddingCodec {
     RetrievalChecks(indexed.map(_._1).sorted==(0 until count).toList,"model-output","invalid embedding indices")
     indexed.sortBy(_._1).map(_._2)
   }
+  /** The most digits of a number of tokens that is read: every such number is a `Long`. */
+  val MaxTokenDigits = 18
+  /** The input tokens an embedding answer reports: `usage.prompt_tokens` where it is a whole number written in at
+    * most [[MaxTokenDigits]] digits, without sign, fraction or exponent. None for an answer without it and for any
+    * other value: what a provider says of its usage never fails a call. */
+  def inputTokens(json: Json): Option[Long] =
+    json.hcursor.downField("usage").downField("prompt_tokens").focus.flatMap(_.asNumber).map(_.toString)
+      .filter(digits => digits.nonEmpty && digits.length<=MaxTokenDigits && digits.forall(digit => digit>='0' && digit<='9')).map(_.toLong)
 }
 
 enum EmbeddingPurpose { case Document, Query }
-enum ModelOutcome { case Complete, Failed, Cancelled }
-/** Labels only: no URLs, owners, prompts, credentials, response bodies or vectors. */
+/** How a call of an embedding client ended, as its caller is told. */
+enum EmbeddingCallEnd {
+  /** The caller got its vectors. `texts`: the inputs of the request; `bytes`: their bytes as UTF-8 with the
+    * prefix; `tokens`: the input tokens the answer reported (`usage.prompt_tokens`, a whole number written in
+    * digits), None where it reported none. */
+  case Completed(texts: Int,bytes: Long,tokens: Option[Long])
+  /** The caller cancelled the call. */
+  case Cancelled
+  /** The call failed. `code`: the code of its [[RetrievalError]]; None for any other failure. */
+  case Failed(code: Option[String])
+}
+/** The marks of one call of an embedding client, in their order: `queued` when the call is admitted and waits for a
+  * running slot, `started` when it holds one, `ended` once when the call is over, whichever way: a call refused
+  * before admission (while its binding holds, for a bound of the request, by a full queue) is told `ended` alone, one
+  * that left the queue without a slot `queued` and `ended`. Nothing follows `ended`. Numbers and fixed codes only: no
+  * URLs, owners, prompts, credentials, response bodies or vectors. */
+trait EmbeddingCall {
+  def queued: IO[Unit]
+  def started: IO[Unit]
+  def ended(end: EmbeddingCallEnd): IO[Unit]
+}
+/** A mark never waits. A mark that fails loses that mark: the call goes on as if it had not been made. */
 trait EmbeddingTelemetry {
-  def queued(purpose: EmbeddingPurpose): IO[Unit]
-  def started(purpose: EmbeddingPurpose): IO[Unit]
-  def finished(purpose: EmbeddingPurpose,outcome: ModelOutcome): IO[Unit]
+  /** The marks of a call that begins now. */
+  def call(purpose: EmbeddingPurpose): IO[EmbeddingCall]
 }
 object EmbeddingTelemetry {
+  /** Marks that do nothing: those of [[noop]], and those a client goes on with when a telemetry gave it none. */
+  private[retrieval] val unmarked: EmbeddingCall = new EmbeddingCall {
+    def queued: IO[Unit] = IO.unit
+    def started: IO[Unit] = IO.unit
+    def ended(end: EmbeddingCallEnd): IO[Unit] = IO.unit
+  }
   val noop: EmbeddingTelemetry = new EmbeddingTelemetry {
-    def queued(purpose: EmbeddingPurpose): IO[Unit] = IO.unit
-    def started(purpose: EmbeddingPurpose): IO[Unit] = IO.unit
-    def finished(purpose: EmbeddingPurpose,outcome: ModelOutcome): IO[Unit] = IO.unit
+    def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.pure(unmarked)
   }
 }
 trait EmbeddingClient {
@@ -158,24 +189,41 @@ object EmbeddingClient {
     running <- Semaphore[IO](maxConcurrent.toLong)
     admitted <- Semaphore[IO](maxConcurrent.toLong+maxQueued.toLong)
   } yield new EmbeddingClient {
-    private def call(purpose: EmbeddingPurpose,text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = guard.before *> IO.defer {
+    /** A mark of the telemetry, which cannot fail the call it is made in. */
+    private def told(mark: => IO[Unit]): IO[Unit] = IO.defer(mark).handleError(_ => ())
+    /** The marks of a call; those that do nothing where the telemetry gave none. */
+    private def marks(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.defer(telemetry.call(purpose)).handleError(_ => EmbeddingTelemetry.unmarked)
+    /** How a call ended, as its caller is told: the deadline of the whole call is a failure of its code. */
+    private def end(outcome: Outcome[IO,Throwable,(List[List[Double]],EmbeddingCallEnd)]): IO[EmbeddingCallEnd] = outcome match {
+      case Outcome.Succeeded(result) => result.map(_._2)
+      case Outcome.Errored(error: RetrievalError) => IO.pure(EmbeddingCallEnd.Failed(Some(error.code)))
+      case Outcome.Errored(_) => IO.pure(EmbeddingCallEnd.Failed(None))
+      case Outcome.Canceled() => IO.pure(EmbeddingCallEnd.Cancelled)
+    }
+    /** The whole call runs between the marks of [[EmbeddingCall]], its first question to the guard included: whatever
+      * ends it, and wherever, `ended` is told once, with what the caller is told. */
+    private def call(purpose: EmbeddingPurpose,text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = marks(purpose).bracketCase { seen => guard.before *> IO.defer {
       val prefix=if(purpose==EmbeddingPurpose.Query) config.queryPrefix else config.documentPrefix
       val inputs=text.map(prefix+_)
       RetrievalChecks(inputs.nonEmpty && inputs.size<=config.maxBatch,"invalid","embedding batch bound")
-      RetrievalChecks(inputs.forall(s => UTF_8.newEncoder().canEncode(s) && s.getBytes(UTF_8).length<=config.maxInputBytes),"invalid","embedding input bound including prefix")
+      // The bound check encodes every input: the bytes of the request's inputs are what it measured, added.
+      val bytes=inputs.foldLeft(0L) { (sum,input) =>
+        RetrievalChecks(UTF_8.newEncoder().canEncode(input),"invalid","embedding input bound including prefix")
+        val length=input.getBytes(UTF_8).length
+        RetrievalChecks(length<=config.maxInputBytes,"invalid","embedding input bound including prefix")
+        sum+length
+      }
       val payload=EmbeddingCodec.payload(config.model,inputs,config.dimensions,config.sendDimensions)
       RetrievalChecks(payload.noSpaces.getBytes(UTF_8).length<=config.maxRequestBytes,"invalid","embedding request byte bound")
       val admission=Resource.make(admitted.tryAcquire.flatMap(ok => if(ok) IO.unit else IO.raiseError(RetrievalError("model-busy","model admission queue full"))))(_ => admitted.release)
-      admission.use { _ => telemetry.queued(purpose) *> running.permit.use { _ =>
-        Resource.makeCase(telemetry.started(purpose)) { (_,exit) => telemetry.finished(purpose,exit match {
-          case Resource.ExitCase.Succeeded => ModelOutcome.Complete
-          case Resource.ExitCase.Errored(_) => ModelOutcome.Failed
-          case Resource.ExitCase.Canceled => ModelOutcome.Cancelled
-        }) }.use { _ => JsonHttp.credential(config.credentialFile).flatMap { key =>
-          guard.before *> admit *> JsonHttp.postChecked(client,config.operationUrl,key,config.deadline,config.maxResponseBytes,payload)(guard.answer)(EmbeddingCodec.decode(_,inputs.size,config.dimensions))
-        } }
+      admission.use { _ => told(seen.queued) *> running.permit.use { _ =>
+        told(seen.started) *> JsonHttp.credential(config.credentialFile).flatMap { key =>
+          guard.before *> admit *> JsonHttp.postChecked(client,config.operationUrl,key,config.deadline,config.maxResponseBytes,payload)(guard.answer) { json =>
+            (EmbeddingCodec.decode(json,inputs.size,config.dimensions),EmbeddingCallEnd.Completed(inputs.size,bytes,EmbeddingCodec.inputTokens(json)))
+          }
+        }
       } }.timeoutTo(config.deadline,IO.raiseError(RetrievalError("model-timeout","model deadline exceeded")))
-    }
+    } } { (seen,outcome) => end(outcome).flatMap(ended => told(seen.ended(ended))) }.map(_._1)
     def documents(text: List[String]): IO[List[List[Double]]] = documents(text,IO.unit)
     override def documents(text: List[String],admit: IO[Unit]): IO[List[List[Double]]] = call(EmbeddingPurpose.Document,text,admit)
     def query(text: String): IO[List[Double]] = call(EmbeddingPurpose.Query,List(text),IO.unit).map(_.head)

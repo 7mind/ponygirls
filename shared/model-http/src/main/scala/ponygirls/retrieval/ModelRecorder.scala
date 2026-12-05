@@ -1,0 +1,226 @@
+package ponygirls.retrieval
+
+import cats.effect.IO
+import java.util.concurrent.atomic.{AtomicBoolean,AtomicLong,AtomicLongArray}
+import scala.util.control.NonFatal
+
+/** A monotonic clock in nanoseconds: the difference of two readings is a duration, and one reading alone says
+  * nothing. */
+trait MonotonicNanos {
+  def read(): Long
+}
+object MonotonicNanos {
+  /** The clock of the process. */
+  val system: MonotonicNanos = new MonotonicNanos {
+    def read(): Long = System.nanoTime()
+  }
+}
+
+/** What a call of an annotation model is for. */
+enum AnnotationPurpose { case Annotation, McpTest }
+/** How a call of an annotation model ended, as its caller is told. */
+enum AnnotationCallEnd {
+  /** The caller got its answer. `inputTokens`, `outputTokens`: the prompt and the completion tokens the answer
+    * reported, None where it reported none. */
+  case Completed(inputTokens: Option[Long],outputTokens: Option[Long])
+  /** The caller cancelled the call. */
+  case Cancelled
+  /** The call failed. `code`: the fixed code of its failure where it has one of the shared layer's; None otherwise. */
+  case Failed(code: Option[String])
+}
+/** The marks of one call of an annotation model, in the order and with the meaning of [[EmbeddingCall]]'s. */
+trait AnnotationCall {
+  def queued: IO[Unit]
+  def started: IO[Unit]
+  def ended(end: AnnotationCallEnd): IO[Unit]
+}
+
+/** What a recorder held when it was drained: the readings of its calls since the drain before, and the whole seconds
+  * that passed since then by its clock. */
+final case class Drained(seconds: Long,readings: List[Reading])
+
+/** The measurements of a process's model calls: what the marks of every call come to, series by series
+  * ([[Series]]), until a writer drains them ([[ModelReadingsWriter]]). `clock` gives every duration.
+  *
+  * '''What a call is counted as.''' It ends once: completed, cancelled, or failed under the name of its code
+  * ([[FailureName.of]]: a code outside the ten is `other`, and no code is ever kept as it came). The sizes and the
+  * tokens are those of completed calls. The wait is observed when a call gets its running slot, of every call that
+  * was told `queued` before; the request's time when a call that held a slot completes; the total, from `queued` to
+  * the end, when a call that was told `queued` completes. A failed or cancelled call has neither a request time nor
+  * a total: its time is its deadline's or its failure's, not the model's. In flight are the calls between `started`
+  * and `ended`.
+  *
+  * '''What a mark costs.''' A read of the clock, a few atomic additions into arrays made with the recorder, a search
+  * among sixty bounds, a lookup among eleven names. It takes no lock, waits for nothing, allocates nothing that
+  * grows with a request, calls no store and writes no log.
+  *
+  * '''A mark never fails.''' What goes wrong inside one (a clock that throws or runs backwards, a number below
+  * zero, a mark told after the call's end) is caught and counted in [[faults]], and that mark is lost; the calls in
+  * flight stay right whatever was lost. A drain leaves out a reading whose number is beyond what a reading may
+  * hold ([[ModelReadings.MaxValue]]) and counts it the same way: a missing number, never a wrong one.
+  *
+  * '''Nothing of a request is here''': a mark is given a purpose, numbers and a code. */
+final class ModelRecorder(clock: MonotonicNanos) {
+  import ModelRecorder.*
+  private val cells: Map[ModelPair,AtomicLongArray] = ModelPair.values.map(_ -> new AtomicLongArray(Cells)).toMap
+  private val flying: Map[ModelPair,AtomicLong] = ModelPair.values.map(_ -> new AtomicLong).toMap
+  private val peaks: Map[ModelPair,AtomicLong] = ModelPair.values.map(_ -> new AtomicLong).toMap
+  private val faulted=new AtomicLong
+  private val drainedAt=new AtomicLong(clock.read())
+
+  /** The marks that were lost and the readings that were left out since the recorder was made. */
+  def faults: Long = faulted.get
+  private def guarded(mark: => Unit): Unit = try mark catch { case NonFatal(_) => faulted.incrementAndGet(); () }
+
+  /** The marks of one call. They are told one after another, by whichever thread its fiber runs on. */
+  private final class Marks(pair: ModelPair) {
+    private val held=cells(pair)
+    @volatile private var queuedAt=Option.empty[Long]
+    @volatile private var startedAt=Option.empty[Long]
+    private val over=new AtomicBoolean
+    private def observe(total: Int,counts: Int,from: Long,until: Long): Unit = {
+      val micros=Math.subtractExact(until,from)/NanosAMicro
+      require(micros>=0,"a duration below zero")
+      held.addAndGet(total,micros)
+      held.incrementAndGet(counts+DurationBounds.place(micros))
+      ()
+    }
+    def queued(): Unit = guarded {
+      require(!over.get && queuedAt.isEmpty && startedAt.isEmpty,"a mark out of its order")
+      queuedAt=Some(clock.read())
+    }
+    def started(): Unit = guarded {
+      require(!over.get && startedAt.isEmpty,"a mark out of its order")
+      val now=clock.read()
+      startedAt=Some(now)
+      val level=flying(pair).incrementAndGet()
+      peaks(pair).accumulateAndGet(level,Math.max)
+      queuedAt.foreach(observe(WaitTotal,WaitCounts,_,now))
+    }
+    def ended(end: End): Unit = guarded {
+      require(over.compareAndSet(false,true),"a mark after the end of its call")
+      // The slot is given back before anything that can go wrong: the calls in flight stay right.
+      startedAt.foreach(_ => flying(pair).decrementAndGet())
+      end match {
+        case End.Completed(texts,bytes,inputTokens,outputTokens) =>
+          require(texts>=0 && bytes>=0 && inputTokens.forall(_>=0) && outputTokens.forall(_>=0),"a number below zero")
+          held.incrementAndGet(Completed)
+          held.addAndGet(Texts,texts.toLong)
+          held.addAndGet(Bytes,bytes)
+          inputTokens.foreach { tokens => held.addAndGet(InputTokens,tokens); held.incrementAndGet(UsageCalls) }
+          outputTokens.foreach(held.addAndGet(OutputTokens,_))
+          if(startedAt.nonEmpty || queuedAt.nonEmpty) {
+            val now=clock.read()
+            startedAt.foreach(observe(RequestTotal,RequestCounts,_,now))
+            queuedAt.foreach(observe(TotalTotal,TotalCounts,_,now))
+          }
+        case End.Cancelled => held.incrementAndGet(Cancelled); ()
+        case End.Failed(code) => held.incrementAndGet(Failures+FailureName.of(code).ordinal); ()
+      }
+    }
+  }
+
+  /** The telemetry of this process's embedding clients. */
+  val embedding: EmbeddingTelemetry = new EmbeddingTelemetry {
+    def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO {
+      val marks=new Marks(purpose match {
+        case EmbeddingPurpose.Document => ModelPair.Documents
+        case EmbeddingPurpose.Query => ModelPair.Queries
+      })
+      new EmbeddingCall {
+        def queued: IO[Unit] = IO(marks.queued())
+        def started: IO[Unit] = IO(marks.started())
+        def ended(end: EmbeddingCallEnd): IO[Unit] = IO(marks.ended(end match {
+          case EmbeddingCallEnd.Completed(texts,bytes,tokens) => End.Completed(texts,bytes,tokens,None)
+          case EmbeddingCallEnd.Cancelled => End.Cancelled
+          case EmbeddingCallEnd.Failed(code) => End.Failed(code)
+        }))
+      }
+    }
+  }
+  /** The marks of a call of the annotation model that begins now, for a caller that makes that request itself. */
+  def annotation(purpose: AnnotationPurpose): IO[AnnotationCall] = IO {
+    val marks=new Marks(purpose match {
+      case AnnotationPurpose.Annotation => ModelPair.Annotation
+      case AnnotationPurpose.McpTest => ModelPair.McpTest
+    })
+    new AnnotationCall {
+      def queued: IO[Unit] = IO(marks.queued())
+      def started: IO[Unit] = IO(marks.started())
+      def ended(end: AnnotationCallEnd): IO[Unit] = IO(marks.ended(end match {
+        case AnnotationCallEnd.Completed(inputTokens,outputTokens) => End.Completed(NoTexts,NoBytes,inputTokens,outputTokens)
+        case AnnotationCallEnd.Cancelled => End.Cancelled
+        case AnnotationCallEnd.Failed(code) => End.Failed(code)
+      }))
+    }
+  }
+
+  /** Takes what the recorder holds and leaves it empty: every series that holds something, as the reading of the
+    * minute its caller writes, and the seconds since the drain before (since the recorder was made, the first
+    * time). Each number is taken and set to zero in one step, so no call is lost and none is counted twice; a call
+    * that ends while a drain runs may have its numbers in this drain and the next. A series that holds nothing has
+    * no reading. The greatest number in flight starts again at the calls that are in flight now. */
+  def drain(): Drained = {
+    val now=clock.read()
+    val elapsed=now-drainedAt.getAndSet(now)
+    val seconds=if(elapsed>=0) (elapsed+NanosASecond/2)/NanosASecond else { faulted.incrementAndGet(); 0L }
+    val readings=ModelPair.values.toList.flatMap { pair =>
+      val held=cells(pair)
+      def taken(cell: Int): Long = held.getAndSet(cell,0L)
+      def histogram(series: Series,total: Int,counts: Int): Option[Reading] = {
+        val places=Vector.tabulate(DurationBounds.counts)(place => taken(counts+place))
+        val observations=places.sum
+        val micros=taken(total)
+        // A total whose observation is counted after this drain goes with it: it is put back.
+        if(observations==0L) { if(micros!=0L) held.addAndGet(total,micros); None }
+        else Some(Reading(series,observations,micros,places.reverse.dropWhile(_==0L).reverse))
+      }
+      val counted=counters.flatMap((measure,cell) => Series.call(pair,measure).map(_ -> taken(cell)))++
+        FailureName.values.toList.map(failure => Series.failed(pair,failure) -> taken(Failures+failure.ordinal))
+      val level=flying(pair).get
+      val peak=peaks(pair).getAndSet(level)
+      // A call that got its slot between the two lines above is in flight now: the next minute begins with it.
+      peaks(pair).accumulateAndGet(flying(pair).get,Math.max)
+      val gauges=Series.call(pair,CallMeasure.InFlightMax).map(_ -> peak).toList
+      (counted++gauges).collect { case (series,number) if number!=0L => Reading.of(series,number) }++
+        Series.call(pair,CallMeasure.Wait).flatMap(histogram(_,WaitTotal,WaitCounts))++
+        Series.call(pair,CallMeasure.Request).flatMap(histogram(_,RequestTotal,RequestCounts))++
+        Series.call(pair,CallMeasure.Total).flatMap(histogram(_,TotalTotal,TotalCounts))
+    }
+    val (kept,left)=readings.partition(_.wellFormed)
+    faulted.addAndGet(left.size.toLong)
+    Drained(seconds,kept)
+  }
+}
+object ModelRecorder {
+  /** How a call ended, whatever its role. */
+  private enum End {
+    case Completed(texts: Int,bytes: Long,inputTokens: Option[Long],outputTokens: Option[Long])
+    case Cancelled
+    case Failed(code: Option[String])
+  }
+  private val NanosAMicro = 1000L
+  private val NanosASecond = 1000000000L
+  /** An annotation call sends no texts of an embedding request. */
+  private val NoTexts = 0
+  private val NoBytes = 0L
+  // The places of a pair's numbers in its array.
+  private val Completed = 0
+  private val Cancelled = 1
+  private val Texts = 2
+  private val Bytes = 3
+  private val InputTokens = 4
+  private val OutputTokens = 5
+  private val UsageCalls = 6
+  private val Failures = 7
+  private val WaitTotal = Failures+FailureName.values.length
+  private val WaitCounts = WaitTotal+1
+  private val RequestTotal = WaitCounts+DurationBounds.counts
+  private val RequestCounts = RequestTotal+1
+  private val TotalTotal = RequestCounts+DurationBounds.counts
+  private val TotalCounts = TotalTotal+1
+  private val Cells = TotalCounts+DurationBounds.counts
+  /** The counters of a pair that are no failure, each with its place. */
+  private val counters: List[(CallMeasure,Int)] = List(CallMeasure.Completed -> Completed,CallMeasure.Cancelled -> Cancelled,CallMeasure.Texts -> Texts,
+    CallMeasure.Bytes -> Bytes,CallMeasure.InputTokens -> InputTokens,CallMeasure.OutputTokens -> OutputTokens,CallMeasure.UsageCalls -> UsageCalls)
+}

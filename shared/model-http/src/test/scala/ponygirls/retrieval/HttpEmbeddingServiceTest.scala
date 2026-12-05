@@ -97,9 +97,11 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
     case result => fail(s"no retrieval error: $result")
   }
   private def recording(calls: Ref[IO,List[String]]): EmbeddingTelemetry = new EmbeddingTelemetry {
-    def queued(purpose: EmbeddingPurpose): IO[Unit] = calls.update(_:+"queued")
-    def started(purpose: EmbeddingPurpose): IO[Unit] = calls.update(_:+"started")
-    def finished(purpose: EmbeddingPurpose,outcome: ModelOutcome): IO[Unit] = calls.update(_:+s"finished-$outcome")
+    def call(purpose: EmbeddingPurpose): IO[EmbeddingCall] = IO.pure(new EmbeddingCall {
+      def queued: IO[Unit] = calls.update(_:+"queued")
+      def started: IO[Unit] = calls.update(_:+"started")
+      def ended(end: EmbeddingCallEnd): IO[Unit] = calls.update(_:+s"ended-$end")
+    })
   }
   private def isVerified(state: IdentityState): Boolean = state match { case _: IdentityState.Verified => true; case _ => false }
   private def isUnverified(state: IdentityState): Boolean = state match { case _: IdentityState.Unverified => true; case _ => false }
@@ -318,7 +320,8 @@ class HttpEmbeddingServiceTest extends munit.FunSuite {
         List(heldDocuments,heldQuery).foreach(result => assertEquals(failure(result).code,"model-identity"))
         assertEquals(sent.size,2)
         assert(!ran)
-        assertEquals(held,reached)
+        // Neither held call waited or got a slot: each is told its end alone, with the code its caller is told.
+        assertEquals(held,reached++List.fill(2)("ended-Failed(Some(model-identity))"))
         assertEquals(events,List(ManifestEvent.Changed(bound.id,other)))
       } }
     } yield () }
