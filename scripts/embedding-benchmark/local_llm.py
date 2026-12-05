@@ -11,6 +11,9 @@ them: it is the same for every judge. The options are a JSON object with exactly
     config_format            the format of the model's configuration, where a family has its own ("mistral": params.json).
     load_format              the format of the weight files, where a family has its own ("mistral": consolidated*).
     limit_mm_per_prompt      the most items of each other modality a prompt may hold; 0 switches a modality off.
+    max_concurrent_sequences the most sequences the engine works on at once, where its own number is more than a
+                             model's cache on the GPU can hold and the engine then refuses to start (a model with
+                             a state of its own for each sequence).
     chat_template_arguments  arguments of the model's chat template, to switch a model's reasoning off: a judge
                              answers within the protocol's bound of tokens, and a model that spends them thinking
                              gives no grade.
@@ -26,14 +29,16 @@ import os
 
 MAX_MODEL_TOKENS = 8192
 ALLOWED_GPUS = ("1", "2", "3", "4", "5", "6", "7")
-OPTION_KEYS = ("gpus", "gpu_memory_share", "tokenizer_mode", "config_format", "load_format", "limit_mm_per_prompt", "chat_template_arguments")
-# Options that go to the engine under their own name when they are stated.
-_ENGINE_NAMES = ("tokenizer_mode", "config_format", "load_format", "limit_mm_per_prompt")
+OPTION_KEYS = ("gpus", "gpu_memory_share", "tokenizer_mode", "config_format", "load_format", "limit_mm_per_prompt", "max_concurrent_sequences",
+               "chat_template_arguments")
+# The engine's name of each option that goes to the engine when it is stated.
+_ENGINE_NAMES = {"tokenizer_mode": "tokenizer_mode", "config_format": "config_format", "load_format": "load_format", "limit_mm_per_prompt": "limit_mm_per_prompt",
+                 "max_concurrent_sequences": "max_num_seqs"}
 # How the harness loaded every model before a judge had options: one GPU, the share of memory below, and no other
 # argument. The first judge and the writer of queries (the same model) are loaded so; the first judge's options
 # file says the same.
 PLAIN_OPTIONS = {"gpus": 1, "gpu_memory_share": 0.92, "tokenizer_mode": None, "config_format": None, "load_format": None,
-                 "limit_mm_per_prompt": None, "chat_template_arguments": None}
+                 "limit_mm_per_prompt": None, "max_concurrent_sequences": None, "chat_template_arguments": None}
 
 
 def identity(model_dir):
@@ -62,6 +67,9 @@ def checked_options(options):
     limits = options["limit_mm_per_prompt"]
     if limits is not None and (not isinstance(limits, dict) or not limits or any(type(count) is not int or count < 0 for count in limits.values())):
         refuse("give limits of modalities that are neither null nor counts by modality")
+    sequences = options["max_concurrent_sequences"]
+    if sequences is not None and (type(sequences) is not int or sequences < 1):
+        refuse("give a number of concurrent sequences that is neither null nor a count of at least 1")
     template = options["chat_template_arguments"]
     if template is not None and (not isinstance(template, dict) or not template):
         refuse("give chat-template arguments that are neither null nor an object with arguments")
@@ -90,9 +98,9 @@ def engine_arguments(model_dir, options):
     arguments = {"model": model_dir, "max_model_len": MAX_MODEL_TOKENS, "gpu_memory_utilization": options["gpu_memory_share"], "seed": 0}
     if options["gpus"] > 1:
         arguments["tensor_parallel_size"] = options["gpus"]
-    for name in _ENGINE_NAMES:
+    for name, engine_name in _ENGINE_NAMES.items():
         if options[name] is not None:
-            arguments[name] = options[name]
+            arguments[engine_name] = options[name]
     return arguments
 
 

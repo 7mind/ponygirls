@@ -7,6 +7,7 @@
  "limit_mm_per_prompt": {
   "image": 0
  },
+ "max_concurrent_sequences": null,
  "chat_template_arguments": {
   "reasoning_effort": "none"
  }

@@ -38,10 +38,10 @@ class Options(unittest.TestCase):
 
     def test_a_stated_option_reaches_the_engine_and_a_null_one_is_not_named(self):
         options = dict(local_llm.PLAIN_OPTIONS, gpus=2, gpu_memory_share=0.8, tokenizer_mode="mistral", limit_mm_per_prompt={"image": 0},
-                       chat_template_arguments={"reasoning_effort": "none"})
+                       max_concurrent_sequences=256, chat_template_arguments={"reasoning_effort": "none"})
         self.assertEqual(local_llm.engine_arguments(MODEL, options), {
             "model": MODEL, "max_model_len": local_llm.MAX_MODEL_TOKENS, "gpu_memory_utilization": 0.8, "seed": 0, "tensor_parallel_size": 2,
-            "tokenizer_mode": "mistral", "limit_mm_per_prompt": {"image": 0}})
+            "tokenizer_mode": "mistral", "limit_mm_per_prompt": {"image": 0}, "max_num_seqs": 256})
         self.assertEqual(local_llm.chat_arguments(options), {"use_tqdm": False, "chat_template_kwargs": {"reasoning_effort": "none"}})
 
     def test_the_judging_protocol_is_no_option(self):
@@ -55,7 +55,7 @@ class Options(unittest.TestCase):
                 local_llm.checked_options({name: value for name, value in local_llm.PLAIN_OPTIONS.items() if name != key})
         for change in ({"gpus": 0}, {"gpus": 8}, {"gpus": "2"}, {"gpus": True}, {"gpu_memory_share": 0.0}, {"gpu_memory_share": 1.5}, {"gpu_memory_share": 1},
                        {"tokenizer_mode": ""}, {"config_format": 1}, {"load_format": []}, {"limit_mm_per_prompt": {}}, {"limit_mm_per_prompt": {"image": -1}},
-                       {"limit_mm_per_prompt": {"image": "0"}}, {"chat_template_arguments": {}}, {"chat_template_arguments": "enable_thinking"}):
+                       {"limit_mm_per_prompt": {"image": "0"}}, {"max_concurrent_sequences": 0}, {"max_concurrent_sequences": "256"}, {"chat_template_arguments": {}}, {"chat_template_arguments": "enable_thinking"}):
             with self.assertRaises(SystemExit, msg=change):
                 local_llm.checked_options(dict(local_llm.PLAIN_OPTIONS, **change))
         with self.assertRaises(SystemExit):

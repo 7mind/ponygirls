@@ -5,5 +5,6 @@
  "config_format": null,
  "load_format": null,
  "limit_mm_per_prompt": null,
+ "max_concurrent_sequences": null,
  "chat_template_arguments": null
 }
