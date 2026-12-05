@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  appendField, appendFilter, completionEdit, completionRange, directiveOf, directiveValues, hasConjunct, NO_SUGGESTION, replaceDirective, suggestionDetail,
-  suggestionList, toggleConjunct, withDirectivePrefix,
+  appendField, appendFilter, completionEdit, completionRange, DIRECTIVE_FIELD, directiveOf, directiveValueRange, directiveValues, hasConjunct, NO_SUGGESTION, replaceDirective,
+  suggestionDetail, suggestionList, toggleConjunct, withDirectivePrefix,
 } from "../src/query-edit.ts";
 
 test("legacy scope edits conjoin the entire OR body and encode exact literals", () => {
@@ -102,31 +102,46 @@ test("filter shortcuts toggle a top-level conjunct and append field prefixes to 
   assert.equal(appendField("a".repeat(4092), "tag"), null);
 });
 
-// Specification R43 (docs/drafts/20261204-2350-haystack-find-spec.md): a directive inside parentheses is refused (D2).
-test("J1: an edit that puts the body into parentheses leaves the directive outside them", () => {
-  assert.equal(appendFilter("deploy mode:lexical", "project", "x"), '(deploy) project:"x" mode:lexical');
-  assert.equal(appendFilter("MODE:Hybrid a AND b", "project", "x"), '(a AND b) project:"x" MODE:Hybrid', "the directive as typed");
-  assert.equal(appendFilter("mode:lexical", "archived", "all"), 'archived:"all" mode:lexical', "a directive alone browses everything");
-  assert.equal(appendFilter("(type:fact OR type:decision) deploy mode:semantic", "archived", "all"), '((type:fact OR type:decision) deploy) archived:"all" mode:semantic');
-  // The directive leaves with one adjacent AND, as a removed conjunct does.
-  assert.equal(appendFilter("a AND mode:lexical AND b", "project", "x"), '(a AND b) project:"x" mode:lexical');
-  assert.equal(appendFilter("mode:lexical AND a", "project", "x"), '(a) project:"x" mode:lexical');
-  assert.equal(appendFilter("a AND mode:lexical", "project", "x"), '(a) project:"x" mode:lexical');
-  // The lexer separates tokens at space, tab, line feed and carriage return only.
-  assert.equal(appendFilter('exists["/a"]\tmode:hybrid\r\ndeploy', "project", "x"), '(exists["/a"]\tdeploy) project:"x" mode:hybrid');
-  assert.equal(appendFilter("tag:x\u00a0mode:lexical", "project", "x"), '(tag:x\u00a0mode:lexical) project:"x"', "one tag value to the server, no directive");
+// Specification R43 (docs/drafts/20261204-2350-haystack-find-spec.md), as ruled after the review of this unit: an edit
+// never moves or removes the directive and never changes other text of the query for its sake.
+test("J1: a conjoining edit of a query that holds a directive appends its term after the query, one space between, and changes nothing before it", () => {
+  // A query the language accepts that holds a directive has no top-level OR: nothing needs parentheses.
+  const held: readonly string[] = [
+    "deploy mode:lexical", "MODE:Hybrid a AND b", "mode:lexical", "(type:fact OR type:decision) deploy mode:semantic", "a AND mode:lexical AND b", "mode:lexical AND a",
+    'exists["/a"]\tmode:hybrid\r\ndeploy', "deploy mode:lexical ",
+    // An AND that is a tag's value, and a tag's value that ends with a character the lexer does not separate at.
+    "tag: AND mode:lexical deploy", "tag:x\u00a0 mode:semantic",
+    // Drafts the server refuses (D2, D3): they are refused before and after the edit.
+    "mode:lexical a OR b", "mode:lexical a OR(b)", "NOT mode:lexical deploy", "mode:lexical deploy mode:hybrid", "a OR mode:lexical",
+  ];
+  for (const query of held) {
+    assert.equal(appendFilter(query, "project", "x"), `${query} project:"x"`, `appendFilter: ${JSON.stringify(query)}`);
+    assert.equal(toggleConjunct(query, "archived:true"), `${query} archived:true`, `toggleConjunct: ${JSON.stringify(query)}`);
+  }
+  assert.equal(appendFilter("tag: AND mode:lexical deploy", "archived", "all"), 'tag: AND mode:lexical deploy archived:"all"', "the AND that is the tag's value stays");
+  assert.equal(appendFilter("tag:x\u00a0 mode:semantic", "project", "x"), 'tag:x\u00a0 mode:semantic project:"x"', "the tag's value keeps its last character");
+  assert.equal(appendFilter(`${"a".repeat(4080)} mode:lexical`, "project", "x"), null, "past the query limit");
+  assert.equal(appendFilter('mode:lexical tag:"unfinished', "project", "x"), null, "an incomplete draft is not edited");
+  // A toggle is found and taken out as in any query.
+  assert.equal(hasConjunct("deploy mode:lexical archived:true", "archived:true"), true);
+  assert.equal(toggleConjunct("deploy mode:lexical archived:true", "archived:true"), "deploy mode:lexical");
+});
+
+test("J1: a query without a directive is edited as before: what only looks like one is no directive", () => {
+  assert.equal(appendFilter("tag:x\u00a0mode:lexical", "project", "x"), '(tag:x\u00a0mode:lexical) project:"x"', "one tag value to the server");
   assert.equal(appendFilter('"mode:lexical" deploy', "project", "x"), '("mode:lexical" deploy) project:"x"', "a phrase");
   assert.equal(appendFilter("tag:mode:lexical", "project", "x"), '(tag:mode:lexical) project:"x"', "a tag's value");
-  // A draft the server refuses stays refused: a negated directive is not moved, a second one is not dropped.
-  assert.equal(appendFilter("NOT mode:lexical deploy", "project", "x"), '(NOT mode:lexical deploy) project:"x"');
-  assert.equal(appendFilter("- mode:lexical deploy", "project", "x"), '(- mode:lexical deploy) project:"x"');
-  assert.equal(appendFilter("mode:lexical deploy mode:hybrid", "project", "x"), '(deploy) project:"x" mode:lexical mode:hybrid');
-  assert.equal(appendFilter("a OR mode:lexical", "project", "x"), null, "what is left of the body is incomplete");
-  assert.equal(toggleConjunct("mode:lexical a OR b", "archived:true"), "(a OR b) archived:true mode:lexical");
-  assert.equal(toggleConjunct("deploy mode:lexical", "archived:true"), "deploy mode:lexical archived:true", "no parentheses, nothing moves");
-  assert.equal(toggleConjunct("(a OR b) archived:true mode:lexical", "archived:true"), "(a OR b) mode:lexical");
-  assert.equal(hasConjunct("deploy mode:lexical archived:true", "archived:true"), true);
-  assert.equal(appendField("type:fact", "mode"), "type:fact mode:", "the inserter row offers mode:");
+  assert.equal(appendFilter("(deploy mode:lexical)", "project", "x"), '((deploy mode:lexical)) project:"x"', "not at the top level: the server refuses it before and after");
+  assert.equal(toggleConjunct("a OR mode:fast", "archived:true"), "(a OR mode:fast) archived:true");
+  assert.equal(toggleConjunct("type:todo OR type:fact", "archived:true"), "(type:todo OR type:fact) archived:true");
+});
+
+test("J1: the mode: inserter adds mode: to a draft without a directive, and selects the value of the one a draft holds", () => {
+  assert.equal(appendField("type:fact", DIRECTIVE_FIELD), "type:fact mode:");
+  assert.equal(directiveValueRange("type:fact"), null);
+  assert.deepEqual(directiveValueRange("deploy MODE:Hybrid"), { start: 12, end: 18 }, "nothing is inserted: the value is selected");
+  assert.deepEqual(directiveValueRange("mode:lexical deploy"), { start: 5, end: 12 });
+  assert.equal(directiveValueRange('"mode:lexical" deploy'), null);
 });
 
 /** The server refuses the query: the dashboard does not look for a directive in it. */

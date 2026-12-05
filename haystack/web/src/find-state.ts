@@ -49,18 +49,31 @@ export function afterRefusal(query: string, later: boolean): Refusal {
 }
 
 /**
- * What an event of the live connection does to a shown answer. A column-ordered first page at the top reloads in
- * place, and a list the reader has scrolled or extended announces, whatever the event. A relevance-ordered answer is
- * never reloaded by itself: that would call the embedding endpoint at every change of any record and reorder the rows
- * under the reader. It announces what `mayHaveChanged` records: a changed record, or a resynchronisation after the
+ * What an event of the live connection does to a view. A column-ordered first page at the top reloads in place, and a
+ * list the reader has scrolled or extended announces, whatever the event; a view that holds no answer because its
+ * search `failed` asks again in the same way, whatever its query. A relevance-ordered answer that is shown is never
+ * reloaded by itself: that would call the embedding endpoint at every change of any record and reorder the rows under
+ * the reader. It announces what `mayHaveChanged` records: a changed record, or a resynchronisation after the
  * connection was not live for a time; the replacement of a connection that stayed live missed nothing. While no column
- * is in force and no answer is there, the answer may be a relevance-ordered one: a search in flight announces, a
- * search that `failed` shows nothing that changed.
+ * is in force and a first page is in flight, the answer may be a relevance-ordered one, and the same holds.
  */
 export function liveChange(answer: FindAnswer | null, failed: boolean, order: ListOrder, atTop: boolean, loaded: number, mayHaveChanged: boolean): "reload" | "announce" | "ignore" {
-  const columnOrdered = answer === null ? order.kind === "column" : !answer.relevanceOrdered;
-  if (columnOrdered) return atTop && loaded <= PAGE_SIZE ? "reload" : "announce";
-  return mayHaveChanged && !failed ? "announce" : "ignore";
+  const asList = failed || (answer === null ? order.kind === "column" : !answer.relevanceOrdered);
+  if (asList) return atTop && loaded <= PAGE_SIZE ? "reload" : "announce";
+  return mayHaveChanged ? "announce" : "ignore";
+}
+
+/** The counts of the live connection's events: all of them, and those after which records may have changed. */
+export interface LiveCounts { readonly version: number; readonly changes: number }
+
+/**
+ * Whether a retained answer that is shown again announces a change: a relevance-ordered one when an event that
+ * qualifies for its announcement arrived since it was retained, a column-ordered one after any event, as before.
+ * `answer` null: cards before a query was applied, which show nothing that changed.
+ */
+export function changedSince(answer: FindAnswer | null, retained: LiveCounts, now: LiveCounts): boolean {
+  if (answer === null) return false;
+  return answer.relevanceOrdered ? retained.changes !== now.changes : retained.version !== now.version;
 }
 
 /** The column the table header marks: the one of the request while it is unanswered, none under a relevance-ordered answer. */

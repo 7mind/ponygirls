@@ -279,12 +279,12 @@ function Workspace({ identity, notice, onAuthLost }: { identity: Identity; notic
         <PendingWriteNotice />
         {notice !== "" && <p role="status" className="notice">{notice}</p>}
         {view.lists.map((entry) => <div key={entry.id} hidden={route.name !== "list" || entry.id !== view.shown} data-list={entry.route.preset} data-list-entry={entry.id}>
-          <Browse view={{ presentation: "list", preset: entry.route.preset }} initial={entry.route.state} active={!accountOpen && route.name === "list" && entry.id === view.shown}
+          <Browse view={{ presentation: "list", preset: entry.route.preset }} initial={entry.route.state} earlierSearchText={false} active={!accountOpen && route.name === "list" && entry.id === view.shown}
             userId={identity.userId} activityProjectId={identity.activityProjectId}
             onOpen={openItem} onAuthLost={onAuthLost} />
         </div>)}
         {view.search !== null && <div hidden={route.name !== "search"} data-search-entry="">
-          <Browse view={SEARCH_VIEW} initial={view.search.route.state} active={!accountOpen && route.name === "search"}
+          <Browse view={SEARCH_VIEW} initial={view.search.route.state} earlierSearchText={view.search.route.earlierText} active={!accountOpen && route.name === "search"}
             userId={identity.userId} activityProjectId={identity.activityProjectId}
             onOpen={openItem} onAuthLost={onAuthLost} />
         </div>}

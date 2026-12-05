@@ -3,7 +3,7 @@ import { test } from "node:test";
 import type { Evidence, FindAnswer } from "../src/api.ts";
 import { BY_RELEVANCE, DEFAULT_SORT, type BrowseState, type ListOrder } from "../src/browse-state.ts";
 import {
-  afterRefusal, cardRevision, EMBEDDING_FAILED, excerptParts, findQuery, lexicalNotice, liveChange, loadedCounter, modeLine, NOT_CONFIGURED, PAGE_SIZE, pendingNotice,
+  afterRefusal, cardRevision, changedSince, EMBEDDING_FAILED, excerptParts, findQuery, lexicalNotice, liveChange, loadedCounter, modeLine, NOT_CONFIGURED, PAGE_SIZE, pendingNotice,
   refreshLimit, rowEvidenceLabel, shortScore, shownSort,
 } from "../src/find-state.ts";
 
@@ -46,7 +46,7 @@ test("J1: a relevance-ordered answer is announced, never reloaded, on a live cha
   assert.equal(liveChange(hybrid, false, BY_RELEVANCE, true, 20, changed), "announce");
   assert.equal(liveChange({ ...hybrid, mode: "Lexical", nearestPerText: undefined }, false, BY_RELEVANCE, true, 3, changed), "announce", "whatever the mode");
   assert.equal(liveChange(null, false, BY_RELEVANCE, true, 0, changed), "announce", "a search in flight may be answered in relevance order");
-  assert.equal(liveChange(null, true, BY_RELEVANCE, true, 0, changed), "ignore", "a failed search shows nothing that changed, and is not run again by itself");
+  assert.equal(liveChange(null, true, BY_RELEVANCE, true, 0, changed), "reload", "a search that failed holds no answer: it is asked again, as a list is today");
   assert.equal(liveChange(noText, false, BY_RELEVANCE, true, 20, changed), "reload", "no search text: the list is in column order");
   assert.equal(liveChange({ ...hybrid, relevanceOrdered: false, total: undefined }, false, title, true, 20, changed), "reload");
   assert.equal(liveChange(null, false, title, true, 0, changed), "reload", "a column is never relevance");
@@ -63,6 +63,19 @@ test("J1: a resynchronisation of a connection that stayed live announces nothing
   assert.equal(liveChange(noText, false, BY_RELEVANCE, true, 20, replaced), "reload");
   assert.equal(liveChange(noText, false, BY_RELEVANCE, false, 20, replaced), "announce");
   assert.equal(liveChange(null, false, title, true, 0, replaced), "reload");
+  // A view without an answer because its request failed asks again at every event, whatever its query.
+  assert.equal(liveChange(null, true, BY_RELEVANCE, true, 0, replaced), "reload");
+  assert.equal(liveChange(null, true, title, true, 0, replaced), "reload");
+});
+
+test("J1: a retained answer shown again counts the events that qualify for its announcement, not every resynchronisation (R42)", () => {
+  const kept = { version: 4, changes: 2 };
+  assert.equal(changedSince(hybrid, kept, { version: 6, changes: 2 }), false, "connections that stayed live were replaced: no change was missed");
+  assert.equal(changedSince(hybrid, kept, { version: 5, changes: 3 }), true, "a record changed, or the connection was lost for a time");
+  assert.equal(changedSince(hybrid, kept, kept), false);
+  assert.equal(changedSince(noText, kept, { version: 6, changes: 2 }), true, "a column-ordered list counts every event, as before");
+  assert.equal(changedSince(noText, kept, kept), false);
+  assert.equal(changedSince(null, kept, { version: 9, changes: 5 }), false, "cards before a query is applied show nothing that changed");
 });
 
 test("J1: the mode line names the mode that answered, whether the query named it, and what it selects", () => {
