@@ -66,6 +66,16 @@ async function submitSearch(page, text) {
   await searchMain(page).getByRole('combobox', { name: 'Search conversations', exact: true }).fill(text);
   await searchMain(page).getByRole('button', { name: 'Search', exact: true }).click(); await searchSummary(page).waitFor();
 }
+const archiveMain = page => page.getByRole('main', { name: 'Archive', exact: true });
+const queryInput = scope => scope.getByRole('combobox', { name: 'Search conversations', exact: true });
+const searchReads = fixture => fixture.calls.filter(call => call.operation instanceof api.Operation_ArchiveSearch).map(call => call.operation.query);
+const querySent = query => [query.expression, query.sort, query.direction, query.preferRelevance];
+// The List / Cards switch of a view: each link's address and whether it is the current presentation.
+const presentation = scope => scope.getByRole('group', { name: 'Presentation', exact: true });
+const presentationLink = (scope, name) => presentation(scope).getByRole('link', { name, exact: true });
+const presentationLinks = scope => presentation(scope).getByRole('link').evaluateAll(links => Object.fromEntries(links.map(link => [link.textContent, [link.getAttribute('href'), link.getAttribute('aria-current')]])));
+const expressionParam = expression => new URLSearchParams([['q', expression]]).toString();
+const focused = locator => locator.evaluate(element => element === document.activeElement);
 function innerScrollers(page) {
   return page.evaluate(() => [...document.querySelectorAll('body *')].filter(element => {
     const style = getComputedStyle(element);
@@ -171,6 +181,72 @@ try {
     await page.evaluate(() => { location.hash = '#/archive?q='; }); await archiveQuery('');
     await page.waitForFunction(() => document.querySelector('table[aria-label="Conversations"]')?.getAttribute('aria-busy') === 'false');
     assert.deepEqual(lastArchive(), defaults, 'clearing the query in the address clears the filter');
+  });
+
+  await run('presentation switch: Cards carries Archive\'s applied expression, never its draft, into Search and its request; List carries Search\'s submitted expression back into Archive\'s own order; Tab and Enter operate it', { width: 1440, height: 900 }, fixture => { fixture.archiveRowCount = 30; }, async ({ page, fixture }) => {
+    const EXPRESSION = '(project:"Project 1" OR "a&b=c+d #1 100%") mode:lexical', DRAFT = `${EXPRESSION} AND branch:"unfinished`, SECOND = 'tag:"tag-1" AND NOT "x y"', SEARCH_DRAFT = 'unsubmitted draft', TAB_LIMIT = 8;
+    const ORDERED = [api.ArchiveSort.Title, api.SortDirection.Asc, false], archiveAt = expression => `#/archive?dir=Asc&${expressionParam(expression)}&rel=0&sort=Title`, searchAt = expression => `#/search?${expressionParam(expression)}`;
+    await page.goto(`${origin}/${PAGE}#/archive`); await archiveRows(page).first().waitFor();
+    const archive = archiveMain(page), search = searchMain(page);
+    assert.deepEqual(await presentationLinks(archive), { List: ['#/archive', 'true'], Cards: ['#/search', null] }, 'Archive is the List presentation; without an expression the links carry none');
+    await archive.getByRole('button', { name: 'Sort by Conversation', exact: true }).click(); await page.waitForFunction(() => location.hash === '#/archive?dir=Asc&rel=0&sort=Title');
+    await queryInput(archive).fill(EXPRESSION); await archive.getByRole('button', { name: 'Search', exact: true }).click();
+    await page.waitForFunction(expected => location.hash === expected, archiveAt(EXPRESSION));
+    await queryInput(archive).fill(DRAFT); await archive.getByRole('status', { name: 'Archive status', exact: true }).filter({ hasText: 'Complete the expression to update the search.' }).waitFor();
+    assert.deepEqual(await presentationLinks(archive), { List: [archiveAt(EXPRESSION), 'true'], Cards: [searchAt(EXPRESSION), null] }, 'the links carry the applied expression, not the draft');
+
+    await queryInput(archive).focus();
+    for (let presses = 0; presses < TAB_LIMIT && !(await focused(presentationLink(archive, 'Cards'))); presses++) await page.keyboard.press('Tab');
+    assert.equal(await focused(presentationLink(archive, 'Cards')), true, 'Tab reaches Cards from the query field');
+    assert.equal(searchReads(fixture).length, 0);
+    await page.keyboard.press('Enter'); await searchSummary(page).waitFor();
+    assert.equal(await hash(page), searchAt(EXPRESSION)); assert.deepEqual(await current(page), ['Search']);
+    assert.equal(await queryInput(search).inputValue(), EXPRESSION, 'Search holds the applied expression character for character');
+    assert.deepEqual(searchReads(fixture).map(querySent), [[EXPRESSION, api.ArchiveSort.LastTimestamp, api.SortDirection.Desc, true]], 'Search requests the expression once, in its own order');
+    assert.deepEqual(await presentationLinks(search), { List: [archiveAt(EXPRESSION), null], Cards: [searchAt(EXPRESSION), 'true'] }, 'Search is the Cards presentation; List is Archive\'s own route');
+
+    await queryInput(search).fill(SEARCH_DRAFT); await search.getByText('Query edited · Enter to update', { exact: true }).waitFor();
+    assert.deepEqual(await presentationLinks(search), { List: [archiveAt(EXPRESSION), null], Cards: [searchAt(EXPRESSION), 'true'] }, 'a draft that was not submitted is not carried');
+    await presentationLink(search, 'List').click(); await archive.waitFor();
+    assert.equal(await hash(page), archiveAt(EXPRESSION)); assert.deepEqual(await current(page), ['Archive']);
+    assert.equal(await queryInput(archive).inputValue(), DRAFT, 'Archive, whose applied expression the address names, keeps its draft');
+    assert.deepEqual(querySent(archiveReads(fixture).at(-1).operation.query), [EXPRESSION, ...ORDERED]);
+    await presentationLink(archive, 'Cards').click(); await search.getByText('Query edited · Enter to update', { exact: true }).waitFor();
+    assert.equal(await queryInput(search).inputValue(), SEARCH_DRAFT, 'Search, whose submitted expression the address names, keeps its draft');
+    assert.equal(searchReads(fixture).length, 1, 'and reads nothing again');
+
+    await submitSearch(page, SECOND); await page.waitForFunction(expected => location.hash === expected, searchAt(SECOND));
+    assert.deepEqual(await presentationLinks(search), { List: [archiveAt(SECOND), null], Cards: [searchAt(SECOND), 'true'] });
+    await presentationLink(search, 'List').click(); await archive.waitFor();
+    await fixture.waitUntil(() => archiveReads(fixture).at(-1).operation.query.expression === SECOND, 'Archive did not request the expression submitted in Search');
+    assert.deepEqual(querySent(archiveReads(fixture).at(-1).operation.query), [SECOND, ...ORDERED], 'Archive applies the expression in its own remembered order');
+    assert.equal(await hash(page), archiveAt(SECOND)); assert.equal(await queryInput(archive).inputValue(), SECOND);
+    assert.equal(await page.getByRole('columnheader', { name: /Conversation/ }).getAttribute('aria-sort'), 'ascending');
+    assert.deepEqual(await presentationLinks(archive), { List: [archiveAt(SECOND), 'true'], Cards: [searchAt(SECOND), null] });
+    const DESCENDING = `#/archive?${expressionParam(SECOND)}&rel=0&sort=Title`;
+    await archive.getByRole('button', { name: 'Sort by Conversation', exact: true }).click(); await page.waitForFunction(expected => location.hash === expected, DESCENDING);
+    await page.goBack(); await page.waitForFunction(expected => location.hash === expected, searchAt(SECOND)); assert.deepEqual(await current(page), ['Search'], 'the switch opens a history entry');
+    assert.deepEqual(await presentationLinks(search), { List: [DESCENDING, null], Cards: [searchAt(SECOND), 'true'] }, 'List follows an order Archive took while Search was hidden');
+  });
+
+  await run('presentation switch without an applied expression: List from a Search without a submission clears Archive\'s expression and keeps its order; Cards from an unfiltered Archive shows Search\'s intro and drops the search retained there', { width: 1440, height: 900 }, fixture => { fixture.archiveRowCount = 30; }, async ({ page, fixture }) => {
+    const ORDER = '#/archive?dir=Asc&sort=Title', FILTER = 'branch:"branch-2"';
+    await page.goto(`${origin}/${PAGE}${ORDER}&${expressionParam(FILTER)}`); await archiveRows(page).first().waitFor();
+    const archive = archiveMain(page), search = searchMain(page);
+    await navLink(page, 'Search').click(); await search.locator('[data-state="intro"]').waitFor();
+    assert.deepEqual(await presentationLinks(search), { List: [ORDER, null], Cards: ['#/search', 'true'] }, 'the switch is shown before a search was submitted');
+    assert.equal(await search.locator('[data-view-bar] [role="status"]').count(), 0, 'no counter before a submission');
+    await presentationLink(search, 'List').click(); await archive.waitFor();
+    await fixture.waitUntil(() => archiveReads(fixture).at(-1).operation.query.expression === '', 'Archive did not drop its expression');
+    assert.deepEqual(querySent(archiveReads(fixture).at(-1).operation.query), ['', api.ArchiveSort.Title, api.SortDirection.Asc, true], 'Archive without an expression, in its remembered order');
+    assert.equal(await hash(page), ORDER); assert.equal(await queryInput(archive).inputValue(), '');
+
+    await navLink(page, 'Search').click(); await submitSearch(page, SEARCH_TEXT);
+    await navLink(page, 'Archive').click(); await archive.waitFor();
+    assert.deepEqual(await presentationLinks(archive), { List: [ORDER, 'true'], Cards: ['#/search', null] });
+    await presentationLink(archive, 'Cards').click(); await search.locator('[data-state="intro"]').waitFor();
+    assert.equal(await hash(page), '#/search'); assert.equal(await queryInput(search).inputValue(), '', 'the retained search is dropped');
+    assert.equal(await search.locator('[data-row-id]').count(), 0); assert.equal(searchReads(fixture).length, 1, 'Search requests nothing');
   });
 
   for (const [width, height, theme] of [[1440, 900, 'light'], [1024, 700, 'dark'], [390, 844, 'light']]) {

@@ -13,7 +13,8 @@ import { FilterBar } from './FilterShortcuts.tsx';
 import { useStoredTableColumns, browserColumnChoices, ColumnMenu, TableColumnGroup, ColumnResize } from './TableColumns.tsx';
 import type { TableColumnSpec } from './table-widths.ts';
 import { Icon } from './Icon.tsx';
-import { RouteStateContext, formatRoute, routeSlot, sessionPlaceRoute, type Route } from './router.ts';
+import { RouteStateContext, formatRoute, routeSlot, sessionPlaceRoute, type PresentationLinks, type Route } from './router.ts';
+import { PresentationSwitch } from './PresentationSwitch.tsx';
 import type { ManagerStats } from './transport/types.ts';
 import './archive.css';
 const ARCHIVE_PAGE_SIZE = 50;
@@ -98,7 +99,7 @@ const plural = (count: bigint, noun: string) => `${count.toLocaleString()} ${nou
  * `openSession` shows a session page (a new history entry); `withdrawn` reports that a settled refresh no longer lists the
  * conversation whose page was opened from the list.
  */
-export function Archive({ connection, requests, stats, user, draft, setDraft, archive, setArchive, openSession, withdrawn }: { connection: ChronicleConnection; requests: ArchiveReadLane; stats: ManagerStats; user: UserInfo; draft: string; setDraft: (value: string) => void; archive: ArchiveState; setArchive: Dispatch<SetStateAction<ArchiveState>>; openSession: (route: Route) => void; withdrawn: (sessionId: string) => void }) {
+export function Archive({ connection, requests, stats, user, draft, setDraft, archive, setArchive, presentation, openSession, withdrawn }: { connection: ChronicleConnection; requests: ArchiveReadLane; stats: ManagerStats; user: UserInfo; draft: string; setDraft: (value: string) => void; archive: ArchiveState; setArchive: Dispatch<SetStateAction<ArchiveState>>; presentation: PresentationLinks; openSession: (route: Route) => void; withdrawn: (sessionId: string) => void }) {
   const [refresh, setRefresh] = useState(0), [composing, setComposing] = useState(false);
   const [readScope] = useState(() => Symbol('Archive mount')), mounted = useRef(true), timer = useRef<number | null>(null), input = useRef<HTMLInputElement>(null), main = useRef<HTMLElement>(null), sortline = useRef<HTMLDivElement>(null);
   const cache = useContext(RouteStateContext);
@@ -195,6 +196,7 @@ export function Archive({ connection, requests, stats, user, draft, setDraft, ar
     <div className="viewbar archive-viewbar">
       <QueryBar inputRef={input} label="Archive search" placeholder={PLACEHOLDER} value={draft} applied={archive.submitted} change={change} submit={submit} disabled={stats.activeId === null} completion={{ connection, stats, owner: user.id, target: new ExpressionHintTarget_Archive() }} compositionChange={compositionChange} composing={composing} submission="live"/>
       <div className="viewbar-meta" role="status" aria-label="Archive status">{counter}</div>
+      <PresentationSwitch current="list" links={presentation}/>
       <button type="button" className="btn btn-ghost btn-icon" aria-label="Refresh archive" title="Refresh" onClick={refreshArchive}><Icon name="refresh" small={false}/></button>
       <ColumnMenu name="Conversations" layout={table}/>
     </div>
