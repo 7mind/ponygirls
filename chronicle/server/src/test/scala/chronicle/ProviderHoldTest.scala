@@ -307,7 +307,7 @@ abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuit
       override def holdProvider(c: Claim,failure: ProviderFailure,deadline: Deadline): ProviderOutcome = { val outcome=super.holdProvider(c,failure,deadline); recordedAt=System.nanoTime(); outcome }
     }
     val id=s.ingest("a")
-    val w=new Worker(recording,new OpenAIProblemPassageAnnotator(ProviderBackoffFixtures.http(s.client,s.config),s.config),new OpenAIEmbedder(ProviderBackoffFixtures.http(s.client,s.config),s.config),
+    val w=new Worker(recording,new OpenAIProblemPassageAnnotator(ProviderBackoffFixtures.http(s.client,s.config),s.config),ModelFixtures.embedder(ProviderBackoffFixtures.http(s.client,s.config),s.config),
       s.config,IndexProfileCatalog.current(s.config),ModelAdmission.make(s.config.indexing).unsafeRunSync(),s.log.logger,backoff,ModelFixtures.snapshots)
     assert(s.claim(w))
     val idle=(System.nanoTime()-recordedAt).nanos

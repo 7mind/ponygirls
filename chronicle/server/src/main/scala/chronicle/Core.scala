@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import ponygirls.auth.{IndexingPolicy, Secrets}
+import ponygirls.retrieval.{EmbeddingManifest, HttpEmbeddingService, RetrievalError}
 import ponygirls.runtime.{BoundedSecretFile, DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
@@ -64,6 +65,107 @@ object DeclaredDirectoryRule {
 final case class StaticTokenConfig(id: UUID, userId: String, name: String, scopes: List[Scope], tokenFile: String, operateJobs: Boolean = false)
 final case class ModelConfig(endpoint: String, model: String, revision: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int, requestPolicy: AnnotationRequestPolicy)
 final case class EmbeddingConfig(endpoint: String, model: String, revision: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int, dimensions: Int, queryPrefix: String, documentPrefix: String, sendDimensions: Boolean)
+/** How the embedding operation is reached: what an `embedding` block states whichever way it states the identity. */
+final case class EmbeddingAccess(endpoint: String, credentialFile: String, timeoutSeconds: Int, maxResponseBytes: Int) {
+  /** The block of a resolved configuration: this access with the identity of `space`. */
+  def identified(space: EmbeddingSpaceDescriptor): EmbeddingConfig =
+    EmbeddingConfig(endpoint,space.model,space.revision,credentialFile,timeoutSeconds,maxResponseBytes,space.dimensions,space.queryPrefix,space.documentPrefix,space.sendDimensions)
+}
+/** The `embedding` block of a configuration file, as it is read. A block states the identity of what it embeds with
+  * in one of two ways, and one never stands in for the other:
+  *  - '''declared''': the block states the embedding space itself, by the six keys `model`, `revision`, `dimensions`,
+  *    `sendDimensions`, `queryPrefix` and `documentPrefix` (`sendDimensions` omitted is false). It is an
+  *    [[EmbeddingConfig]];
+  *  - '''reported''': the block names where its embedding service publishes its manifest, `manifestUrl`, and none of
+  *    the six. What the identity is, a start learns from the service and from what it adopted last
+  *    ([[EmbeddingIdentity]]): a reported block has no identity member, so nothing reads one before that.
+  * Both state `endpoint`, `credentialFile`, `timeoutSeconds` and `maxResponseBytes`. A block with `manifestUrl` and
+  * any of the six, and a block with neither, is no block: refused where the configuration is read, `config`, with a
+  * message that names the keys and no value. */
+enum EmbeddingBlock {
+  case Declared(embedding: EmbeddingConfig)
+  case Reported(reached: EmbeddingAccess,manifestUrl: String)
+  def access: EmbeddingAccess = this match {
+    case Declared(embedding) => EmbeddingAccess(embedding.endpoint,embedding.credentialFile,embedding.timeoutSeconds,embedding.maxResponseBytes)
+    case Reported(reached,_) => reached
+  }
+}
+object EmbeddingBlock {
+  /** The keys by which a block declares its identity, and the key by which it names a reported one. */
+  val identityKeys: List[String] = List("model","revision","dimensions","sendDimensions","queryPrefix","documentPrefix")
+  val reportedKey = "manifestUrl"
+  /** The refusals of a block that states its identity twice, or not at all (they name keys, never a value). */
+  val both = "embedding.manifestUrl excludes embedding.model, revision, dimensions, sendDimensions, queryPrefix and documentPrefix: an embedding identity is reported or declared, not both"
+  val neither = "embedding states no identity: it needs manifestUrl, or model, revision, dimensions, queryPrefix and documentPrefix"
+  /** The refusal of a reported block by a reader that resolves nothing ([[Config.load]], the decoder of [[Config]]). */
+  val unresolved = "embedding.manifestUrl is resolved by a start of the server: this reader takes a declared embedding identity only"
+  /** Decoding failures whose message names the keys, reported as they are where a configuration is read. */
+  val namedFailures: Set[String] = Set(both,neither,unresolved)
+  /** The refusals of a declared identity outside a manifest's bounds ([[bounded]]): each names its bound. */
+  val nameBound = s"embedding.model and embedding.revision must be 1..${EmbeddingManifest.MaxNameLength} characters"
+  val prefixBound = s"embedding.queryPrefix and embedding.documentPrefix must be at most ${EmbeddingManifest.MaxPrefixLength} characters"
+  val textBound = s"embedding.model, revision, queryPrefix and documentPrefix must be Unicode text without a character of U+007F to U+009F, and their manifest at most ${EmbeddingManifest.MaxBytes} bytes"
+  /** The refusal of an identity that Chronicle's catalogue cannot store ([[catalogued]]). */
+  val storedBound = "the embedding identity's model, revision, queryPrefix and documentPrefix must not hold U+0000: Chronicle's catalogue of embedding spaces cannot store that character"
+  /** The start registers the identity's space in the catalogue of embedding spaces as `jsonb` (IndexProfiles), which
+    * has no U+0000: an identity one of whose four texts holds it is refused, `config`, declared in a file or reported
+    * by a manifest alike (a manifest may hold the character; the ledger of adopted manifests stores it). */
+  def catalogued(embedding: EmbeddingConfig): Unit =
+    Check(!List(embedding.model,embedding.revision,embedding.queryPrefix,embedding.documentPrefix).exists(_.contains('\u0000')),"config",storedBound)
+  /** A declared identity is recorded in the ledger of adopted manifests as a manifest without details
+    * ([[EmbeddingLedger]]), so it is within a manifest's bounds (`EmbeddingManifest.validate`): `config` otherwise,
+    * with a message that names the bound and no value. A resolved identity is a manifest's, and so within them. */
+  def bounded(embedding: EmbeddingConfig): Unit = {
+    Check(List(embedding.model,embedding.revision).forall(text => text.nonEmpty && text.length<=EmbeddingManifest.MaxNameLength),"config",nameBound)
+    Check(List(embedding.queryPrefix,embedding.documentPrefix).forall(_.length<=EmbeddingManifest.MaxPrefixLength),"config",prefixBound)
+    // Everything else a manifest refuses, by the manifest's own check: no rule of it is restated here.
+    try EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None).validate() catch { case _: RetrievalError => throw DomainError("config",textBound) }
+  }
+}
+/** A configuration as its file states it, before a start resolved its embedding identity. `embedding` is the block as
+  * read. What the stages of a start before the resolution read is here by name: the listen address, and how the
+  * database is reached and waited for. Everything else is reached through `resolved` alone, as the [[Config]] the
+  * server is built from. It has no [[EmbeddingConfig]] and no profile, so a reported identity cannot be read as an
+  * identity before it is resolved.
+  *
+  * Where it is read ([[ConfigFile.parse]]) a file with a declared block is validated whole, as [[Config.validate]]
+  * does; a file with a reported block has everything validated but the identity ([[Config.validateSettings]]), which
+  * does not exist yet, and then what the embedding service would refuse of the block when it is acquired
+  * (`HttpEmbeddingService.check`: a transport outside its bounds, a manifest URL that is no full HTTP URL or is not
+  * of the embedding operation's origin), `config`, so that such a block is refused in the stage that reads the file. */
+final class ConfigFile private (val embedding: EmbeddingBlock,settings: EmbeddingConfig => Config,val listenHost: String,val listenPort: Int,val jdbcConfig: JdbcConfig,val databaseLimits: JdbcLimits,val databaseStartWait: FiniteDuration) {
+  /** The configuration under `manifest`: this file's settings, and an `embedding` whose identity members are those of
+    * the manifest's space. It is validated whole ([[Config.validate]]): every check that is made of a declared
+    * identity where its file is read is made of a reported one here, by the same code and with the same failure,
+    * before anything is built from it. For a declared block `manifest` is the block's own (the manifest of its space,
+    * without details), and the result is what the block states. */
+  def resolved(manifest: EmbeddingManifest): Config = {
+    val config=settings(embedding.access.identified(manifest.space))
+    config.validate()
+    config
+  }
+}
+object ConfigFile {
+  /** No identity: what stands in the place of one while the settings of a file with a reported block are validated
+    * ([[Config.validateSettings]], which reads no member of it). Every check of an identity refuses it, and the
+    * configuration that holds it does not leave [[parse]]. */
+  private val unidentified: EmbeddingSpaceDescriptor = ponygirls.retrieval.EmbeddingSpace("","",0,false,"","","")
+  /** The configuration `json` states: `config` with `invalid configuration` for a decoding failure, except one whose
+    * message names its keys (never a value), and the failure of the validation otherwise. */
+  def parse(json: Json): ConfigFile = {
+    val stated=json.as(using Config.stated).fold(failure => throw Config.unreadable(failure),identity)
+    val checked=stated.block match {
+      case EmbeddingBlock.Declared(embedding) => val config=stated.settings(embedding); config.validate(); config
+      case EmbeddingBlock.Reported(reached,manifestUrl) =>
+        val config=stated.settings(reached.identified(unidentified)); config.validateSettings()
+        try HttpEmbeddingService.check(EmbeddingIdentity.transport(reached),manifestUrl) catch { case error: RetrievalError => throw DomainError(error.code,error.detail) }
+        config
+    }
+    new ConfigFile(stated.block,stated.settings,checked.listenHost,checked.listenPort,checked.jdbcConfig,checked.databaseLimits,checked.databaseStartWait)
+  }
+  /** The server's configuration file ([[parse]]). */
+  def read(path: String): ConfigFile = parse(Wire.parse(Files.readString(Path.of(path))))
+}
 /** `incrementalPublication`: an append to an indexed session publishes only its tail as the next version of the published
   * generation's lineage (ingest-limits spec §5.6); false: every publication is a full one (a root). `metadataHorizonWindows`:
   * the metadata horizon of both kinds of publication (ProblemRows.metadataHorizonWindows; the default gives every piece its
@@ -129,7 +231,15 @@ final case class Config(listenHost: String, listenPort: Int, allowedOrigin: Stri
     JdbcPoolSizing.partitioned(databaseLimits,databaseRequestConnections,databaseBackgroundConnections,Config.minimumBackgroundConnections)
       .fold(invalid => throw DomainError("config",s"databaseLimits.$invalid"),identity)
   def profile: String = IndexProfileCatalog.current(this).preferred.profile
-  def validate(): Unit = {
+  def validate(): Unit = { validateSettings(); validateIdentity() }
+  /** The checks of the embedding identity, declared in the file or resolved by a start: the dimensions the index takes,
+    * the bounds of an embedding manifest ([[EmbeddingBlock.bounded]]) and what the catalogue of embedding spaces
+    * stores ([[EmbeddingBlock.catalogued]]). */
+  private[chronicle] def validateIdentity(): Unit = { SearchPolicy.dimensions(this); EmbeddingBlock.bounded(embedding); EmbeddingBlock.catalogued(embedding) }
+  /** Everything `validate` checks but the embedding identity. It reads no identity member of `embedding` (model,
+    * revision, dimensions, `sendDimensions`, the prefixes), so the settings of a file whose identity is reported are
+    * checked by it where the file is read, before an identity exists ([[ConfigFile.parse]]). */
+  private[chronicle] def validateSettings(): Unit = {
     indexing.validate()
     indexing.validatePublication(databaseLimits)
     try jdbcConfig.validate() catch { case _: IllegalArgumentException => throw DomainError("config","invalid database configuration") }
@@ -152,7 +262,6 @@ final case class Config(listenHost: String, listenPort: Int, allowedOrigin: Stri
       val path=Path.of(t.tokenFile)
       Check(path.isAbsolute && !path.normalize().startsWith(Path.of("/nix/store")),"config","static token requires runtime credential file")
     }
-    SearchPolicy.dimensions(this)
     Check(maxBodyBytes > 0 && maxBodyBytes <= Config.maximumBodyBytes && maxFileBytes > 0 && maxFiles > 0 && maxMessages > 0, "config", "invalid limits")
     Check(maxRawReadBytes > 0 && maxRawReadBytes <= Config.maximumRawReadBytes && maxIndexingBudgetBytes > 0 && maxSmallJobBudgetBytes.forall(_ > 0), "config", "invalid raw read or indexing budget limits")
     Check(maxRecordBytes >= Config.minimumRecordBytes && maxRecordBytes <= Config.maximumRecordBytes, "config", "maxRecordBytes must be 1048576..134217728")
@@ -240,6 +349,24 @@ object Config {
     documentPrefix <- cursor.get[String]("documentPrefix")
     sendDimensions <- if(cursor.downField("sendDimensions").focus.isEmpty) Right(omittedSendDimensions) else cursor.get[Boolean]("sendDimensions")
   } yield EmbeddingConfig(endpoint,model,revision,credential,timeout,bound,dimensions,queryPrefix,documentPrefix,sendDimensions) }
+  /** The block by the keys it has: `manifestUrl` alone of the identity's keys is a reported block, the declared keys
+    * without it a declared one (decoded as before), both and neither a failure that names the keys. */
+  given Decoder[EmbeddingBlock] = Decoder.instance { cursor =>
+    def has(key: String): Boolean = cursor.downField(key).focus.nonEmpty
+    def refused(message: String): Decoder.Result[EmbeddingBlock] = Left(io.circe.DecodingFailure(message,cursor.history))
+    val declared=EmbeddingBlock.identityKeys.exists(has)
+    if(!cursor.value.isObject) Left(io.circe.DecodingFailure("expected embedding object",cursor.history))
+    else if(has(EmbeddingBlock.reportedKey) && declared) refused(EmbeddingBlock.both)
+    else if(has(EmbeddingBlock.reportedKey)) for {
+      endpoint <- cursor.get[String]("endpoint")
+      credential <- cursor.get[String]("credentialFile")
+      timeout <- cursor.get[Int]("timeoutSeconds")
+      bound <- cursor.get[Int]("maxResponseBytes")
+      manifestUrl <- cursor.get[String](EmbeddingBlock.reportedKey)
+    } yield EmbeddingBlock.Reported(EmbeddingAccess(endpoint,credential,timeout,bound),manifestUrl)
+    else if(declared) cursor.as[EmbeddingConfig].map(EmbeddingBlock.Declared(_))
+    else refused(EmbeddingBlock.neither)
+  }
   /** Every key of the section is optional: an omitted capacity takes its default (a section may set only the switch). */
   given Decoder[IndexingCapacity] = Decoder.instance { cursor =>
     def integer(field: String): Decoder.Result[Int] = cursor.downField(field).focus.flatMap(_.asNumber).flatMap(_.toInt)
@@ -280,7 +407,10 @@ object Config {
     request <- present[Int](cursor,"requestConnections")
     background <- present[Int](cursor,"backgroundConnections")
   } yield (request,background))
-  given Decoder[Config] = Decoder.instance { cursor => for {
+  /** What a file states: its `embedding` block as read, and the configuration it gives for an [[EmbeddingConfig]]
+    * (the block's own for a declared block, a resolved one for a reported block: [[ConfigFile]]). */
+  private[chronicle] final class Stated(val block: EmbeddingBlock,val settings: EmbeddingConfig => Config)
+  private[chronicle] val stated: Decoder[Stated] = Decoder.instance { cursor => for {
     listenHost <- cursor.get[String]("listenHost")
     listenPort <- cursor.get[Int]("listenPort")
     allowedOrigin <- cursor.get[String]("allowedOrigin")
@@ -299,7 +429,7 @@ object Config {
     maxMessages <- cursor.get[Int]("maxMessages")
     sessionTtlSeconds <- cursor.get[Int]("sessionTtlSeconds")
     annotation <- cursor.get[ModelConfig]("annotation")
-    embedding <- cursor.get[EmbeddingConfig]("embedding")
+    block <- cursor.get[EmbeddingBlock]("embedding")
     allowInsecureHttp <- if(cursor.downField("allowInsecureHttp").focus.isEmpty) Right(false) else cursor.get[Boolean]("allowInsecureHttp")
     indexing <- if(cursor.downField("indexing").focus.isEmpty) Right(IndexingCapacity.defaults) else cursor.get[IndexingCapacity]("indexing")
     indexingPolicy <- IndexingPolicy.decode(cursor)
@@ -310,10 +440,22 @@ object Config {
     // Retired (ingest-limits spec §5.2.7): accepted and validated so existing configurations start, without effect.
     maxSmallJobBudgetBytes <- present[Long](cursor,"maxSmallJobBudgetBytes")
     maxRecordBytes <- optional(cursor,"maxRecordBytes",defaultMaxRecordBytes)
-  } yield Config(listenHost,listenPort,allowedOrigin,secureCookies,jdbcUrl,databaseUser,databasePasswordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,databaseLimits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,databaseStartWaitMs,pooled._1,pooled._2,indexingPolicy) }
-  /** The server's configuration file. A decoding failure is `invalid configuration`, except a failure that names its key
-    * (never a value). */
-  def load(path: String): Config = { val c = Wire.parse(Files.readString(Path.of(path))).as[Config].fold(failure => throw DomainError("config", if(IndexingCapacity.namedFailures(failure.message)) failure.message else "invalid configuration"), identity); c.validate(); c }
+  } yield new Stated(block,embedding => Config(listenHost,listenPort,allowedOrigin,secureCookies,jdbcUrl,databaseUser,databasePasswordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,databaseLimits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,databaseStartWaitMs,pooled._1,pooled._2,indexingPolicy)) }
+  /** A configuration whose `embedding` block declares its identity; a reported block is a failure
+    * ([[EmbeddingBlock.unresolved]]): only a start resolves one ([[ConfigFile]]). */
+  given Decoder[Config] = stated.emap(file => file.block match {
+    case EmbeddingBlock.Declared(embedding) => Right(file.settings(embedding))
+    case _: EmbeddingBlock.Reported => Left(EmbeddingBlock.unresolved)
+  })
+  /** Decoding failures whose message names its keys (never a value), reported as they are. */
+  private val namedFailures: Set[String] = IndexingCapacity.namedFailures++EmbeddingBlock.namedFailures
+  /** The failure of a configuration that cannot be decoded: `invalid configuration`, except a failure that names its
+    * keys. */
+  private[chronicle] def unreadable(failure: io.circe.DecodingFailure): DomainError =
+    DomainError("config",if(namedFailures(failure.message)) failure.message else "invalid configuration")
+  /** A configuration file whose `embedding` block declares its identity, for a reader that resolves nothing (tools and
+    * fixtures); the server reads its file with [[ConfigFile.read]]. */
+  def load(path: String): Config = { val c = Wire.parse(Files.readString(Path.of(path))).as[Config].fold(failure => throw unreadable(failure), identity); c.validate(); c }
   def credential(path: String): String = BoundedSecretFile.read(Path.of(path),16384).stripTrailing()
 }
 object Password {
@@ -505,10 +647,12 @@ object ClaimOrderSetting {
   *    only together with the versions that continue it (an explicit rebuild's publication retires them all at once).
   *
   * '''Retirement.''' After a switch some of what the store keeps has no reader left: what made a replaced generation,
-  * or the pieces an incremental version wrote again, searchable; and the content of generations that a rebuild's
-  * publication retired. `retire` removes it, as the store's maintenance does for what `retire` left. Neither changes
-  * what a read of a session or of a raw file answers, nor a hit of a search; whether a semantic search is answered at
-  * all can depend on them ([[StorageMaintenance]], ''Search''). */
+  * or the pieces an incremental version wrote again, searchable; the content of generations that a rebuild's
+  * publication retired; and the embedding parts of the claim's run, which ended with its switch ([[IndexCheckpoints]],
+  * ''What is kept''). `retire` removes it, as the store's maintenance does for what `retire` left and for the embedding
+  * parts of the runs that ended without a switch. Neither changes what a read of a session or of a raw file answers,
+  * nor a hit of a search; whether a semantic search is answered at all can depend on them ([[StorageMaintenance]],
+  * ''Search''). */
 trait SessionArchive extends IndexCheckpoints with JobClaims {
   def knownProfiles: Set[String]
   /** With each revision it stores, the archive stores the revision's lexical projection, which the archive index's
@@ -567,8 +711,9 @@ trait SessionArchive extends IndexCheckpoints with JobClaims {
     * again that the parent is still published. */
   def publicationParent(claim: Claim): Option[PublicationParent]
   /** Removes what the switches of the claim's source left without a reader (''Retirement'' above; ingest-limits spec
-    * §5.2.4), in bounded steps. It may fail or be interrupted at any step and be repeated; the store's maintenance
-    * completes what it leaves. A store that keeps nothing of the kind does nothing. */
+    * §5.2.4), and the embedding parts of the claim's own run if that run has ended (those of a run that has not, a
+    * claim that did not switch among them, stay), in bounded steps. It may fail or be interrupted at any step and be
+    * repeated; the store's maintenance completes what it leaves. A store that keeps nothing of the kind does nothing. */
   def retire(claim: Claim): Unit
   /** Records a failure of the claim's attempt that is charged to it (FailureRecord.failure), with its code and, if given,
     * its stage: the job Failed when the attempt was its last (Jobs.attemptLimit) or the code is terminal; ended superseded

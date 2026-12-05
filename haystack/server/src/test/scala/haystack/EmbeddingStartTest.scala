@@ -197,6 +197,15 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
       call("/api/v1/retrieve", Wire.encode(api.RetrieveRequest.codecJson, api.RetrieveRequest("harbour", mode, Some("p"), false, 0, 20))).map { (status, body) =>
         status -> (if (status == Status.Ok) Right(Wire.decode(api.RetrieveResult.codecJson, body).sources.map(_.key).toSet) else Left(Wire.decode(api.Failure.codecJson, body).message))
       }
+    /** `/api/v1/retrieve` where it refuses the mode: the status and the failure. */
+    def refused(mode: api.RetrievalMode): IO[(Status, api.Failure)] =
+      call("/api/v1/retrieve", Wire.encode(api.RetrieveRequest.codecJson, api.RetrieveRequest("harbour", mode, Some("p"), false, 0, 20))).map((status, body) => status -> Wire.decode(api.Failure.codecJson, body))
+    /** `/api/v1/find`, the unified search: a page by relevance of at most `limit` records, or the status and the
+      * failure of a refusal. */
+    def find(query: String, limit: Int, cursor: Option[String]): IO[Either[(Status, api.Failure), api.FindResult]] =
+      call("/api/v1/find", Wire.encode(api.FindRequest.codecJson, api.FindRequest(query, limit, cursor, api.SearchSort("modified-at", "desc"), true, false))).map { (status, body) =>
+        if (status == Status.Ok) Right(Wire.decode(api.FindResult.codecJson, body)) else Left(status -> Wire.decode(api.Failure.codecJson, body))
+      }
     /** The MCP tool `retrieve`: whether it failed, its text and its structured answer. */
     def tool(arguments: (String, Json)*): IO[(Boolean, String, Json)] = {
       val asked = Json.obj("name" -> Json.fromString("retrieve"), "arguments" -> Json.fromFields(Vector("query" -> Json.fromString("harbour"), "project" -> Json.fromString("p")) ++ arguments))
@@ -607,6 +616,65 @@ abstract class EmbeddingStartContract(adapter: StorageAdapter) extends ContractS
       } yield () }
       adoptions <- world.store.adoptions
       _ = assertEquals(adoptions, List(AdoptedManifest(Revised, ManifestSource.Reported, T2), AdoptedManifest(First, ManifestSource.Reported, T1)))
+    } yield ()
+  }
+
+  check("the unified search during a hold answers as it answers a failed query embedding, and none of its queries reaches the embedding service: without a directive a first page is lexical with that reason; a directive or a cursor that names semantic or hybrid is refused as the retrieval route refuses the mode; a lexical directive and a query without search text answer as without a hold; once the service reports the bound manifest again the defaulted query is hybrid again, without a restart") { world =>
+    val config = reported(world)
+    val keys = Titles.map(_._1).toSet
+    val EmbeddingFailed = "query embedding failed"
+    val Hybrid = (Option(api.RetrievalMode.Hybrid), true, Option.empty[String], Option(haystack.query.FindBounds.Production.nearestPerText))
+    def page(result: Either[(Status, api.Failure), api.FindResult]): api.FindResult = result.fold(refused => fail(s"the unified search was refused: $refused"), identity)
+    /** What an answer says of its mode: the mode, whether the server chose it, why it is lexical, the nearest sets. */
+    def answered(result: api.FindResult): (Option[api.RetrievalMode], Boolean, Option[String], Option[Int]) = (result.mode, result.defaulted, result.fallbackReason, result.nearestPerText)
+    def found(result: api.FindResult): List[String] = result.records.map(_.summary.key)
+    for {
+      _ <- IO(world.service.serve(First))
+      _ <- serving(world, config, Watched, T1).use { server => for {
+        _ <- Titles.traverse_(server.commit(_, _)) *> server.drained.map(assertEquals(_, 3))
+        routes <- surface(world, server)
+        // Without a hold. A defaulted query is hybrid: every published record, the one with the word first.
+        hybrid <- routes.find("harbour", 20, None).map(page)
+        _ = assertEquals((answered(hybrid), found(hybrid).toSet, found(hybrid).head), (Hybrid, keys, "p:harbour"))
+        first <- routes.find("harbour", 1, None).map(page)
+        cursor = first.cursor.getOrElse(fail("a page of one record of three has a cursor"))
+        _ = assertEquals((answered(first), found(first)), (Hybrid, List("p:harbour")))
+        byWords <- routes.find("mode:lexical harbour", 20, None).map(page)
+        _ = assertEquals((answered(byWords), found(byWords)), ((Some(api.RetrievalMode.Lexical), false, None, None), List("p:harbour")))
+        attributes <- routes.find("type:fact", 20, None).map(page)
+        _ = assertEquals((answered(attributes), found(attributes).toSet), ((None, false, None, None), keys))
+
+        // The service reports another manifest, and the binding learns it by its watch: the hold.
+        _ = world.service.serve(Revised)
+        lines = List(ManifestEvent.Adopted(None, First).line, ManifestEvent.Changed(First.id, Revised).line)
+        _ <- told(server, lines)
+        state <- server.state; _ = assertEquals(state, IdentityState.Changed(Revised, T1))
+        sent = world.service.inputs.size
+        // No directive, first page: lexical, the server's choice, with the reason of a failed query embedding.
+        defaulted <- routes.find("harbour", 20, None).map(page)
+        _ = assertEquals((answered(defaulted), defaulted.records), ((Some(api.RetrievalMode.Lexical), true, Some(EmbeddingFailed), None), byWords.records))
+        // A mode that a directive or a cursor names is refused as the retrieval route refuses it, never replaced.
+        retrieval <- routes.refused(api.RetrievalMode.Semantic)
+        _ = assertEquals(retrieval, (Status.ServiceUnavailable, api.Failure("unavailable", EmbeddingFailed, Nil, None)))
+        hybridRetrieval <- routes.refused(api.RetrievalMode.Hybrid); _ = assertEquals(hybridRetrieval, retrieval)
+        named <- List("mode:semantic harbour", "mode:hybrid harbour").traverse(routes.find(_, 20, None)); _ = assertEquals(named, List(Left(retrieval), Left(retrieval)))
+        continued <- routes.find("harbour", 1, Some(cursor)); _ = assertEquals(continued, Left(retrieval))
+        // What needs no query vector answers as without a hold.
+        lexicalDirective <- routes.find("mode:lexical harbour", 20, None).map(page); _ = assertEquals(lexicalDirective, byWords)
+        withoutText <- routes.find("type:fact", 20, None).map(page); _ = assertEquals(withoutText, attributes)
+        directed <- routes.find("mode:semantic type:fact", 20, None).map(page); _ = assertEquals((answered(directed), directed.records), (answered(attributes), attributes.records))
+        _ = assertEquals(world.service.inputs.size, sent)
+        held <- (server.state, server.lines).tupled; _ = assertEquals(held, (IdentityState.Changed(Revised, T1), lines))
+
+        // The service reports the bound manifest again: the same queries are hybrid again, in the same process.
+        _ = world.service.serve(First)
+        _ <- told(server, lines :+ ManifestEvent.Restored(First.id).line)
+        again <- routes.find("harbour", 20, None).map(page)
+        _ = assertEquals((answered(again), found(again).toSet, found(again).head), (Hybrid, keys, "p:harbour"))
+        next <- routes.find("harbour", 1, Some(cursor)).map(page)
+        _ = assertEquals((answered(next), next.records.size, found(next).forall(keys - "p:harbour")), (Hybrid, 1, true))
+        _ = assertEquals(world.service.inputs.drop(sent), List.fill(2)(ControlledEmbedding.QueryPrefix + "harbour"))
+      } yield () }
     } yield ()
   }
 }

@@ -165,7 +165,13 @@ final class ClaimOrderMigrationTest extends munit.FunSuite {
     val lines=failedErr.linesIterator.toList
     assert(lines.size==1 && lines.head.startsWith("chronicle failure stage=migrate "),failedErr)
     assertEquals(order(db,job),(None,None),"the failed start's fill rolled back")
-    assertEquals(captured(config,"migrate"),(0,"","chronicle claim order start fill rows=1\n"))
+    // After the fill's line, what the start settled with the ledger of adopted manifests (embedding identity, unit U6): the
+    // command's configuration declares another embedding space than the fixture's start adopted, and the fixture's three
+    // users keep their target in that one.
+    import Config.given
+    val commanded=Wire.parse(Files.readString(Path.of("config.example.json"))).hcursor.downField("embedding").as[EmbeddingConfig].toOption.get.copy(dimensions=3)
+    val adopted=ponygirls.retrieval.ManifestEvent.Adopted(Some(EmbeddingSpaceDescriptor.from(config.embedding).id),ponygirls.retrieval.EmbeddingManifest(EmbeddingSpaceDescriptor.from(commanded),None)).line
+    assertEquals(captured(config,"migrate"),(0,"",s"chronicle claim order start fill rows=1\nchronicle $adopted\nchronicle ${EmbeddingLedger.Settled.strandedLine(3)}\n"))
     assertEquals(order(db,job)._2,Some(false))
   }}
 

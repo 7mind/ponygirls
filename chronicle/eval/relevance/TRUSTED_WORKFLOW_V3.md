@@ -110,8 +110,9 @@ UUIDs and native ingest receipt membership, live owner, nonretired current
 publication/revision, exact run namespace/project, bound profile/owner target,
 Complete job/run identity and actual completed window count. Every message must
 match id, role, dense position, recordIndex, normalized byte length and SHA-256.
-Accepted annotation windows are checked; embedding checkpoint vector-array counts
-must match actual stored piece count (computed in SQL, vectors never returned).
+Accepted annotation windows are checked. Embedding checkpoints are not: the server
+removes a run's once the run has ended, so a published run may hold none; the
+vectors of the published pieces are checked where they are served (candidate SQL).
 The source publication is reread to detect changes while checked.
 
 The finite eligibility gate is **at least 1001 actual current published compatible

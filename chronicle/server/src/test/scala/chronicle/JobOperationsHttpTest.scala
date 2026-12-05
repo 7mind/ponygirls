@@ -113,7 +113,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
     val resources=for {
       client <- EmberClientBuilder.default[IO].build
       services <- ChronicleInjector().produceGet[RuntimeServices]((_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
-        make[Config].fromValue(config); make[Client[IO]].fromValue(client); make[JobBudget].fromValue(budget)
+        make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config)); make[Client[IO]].fromValue(client); make[JobBudget].fromValue(budget)
       })).toCats[IO]
       ws <- Resource.eval(WebSocketBuilder2[IO])
       plane <- services.http.accountPlane
