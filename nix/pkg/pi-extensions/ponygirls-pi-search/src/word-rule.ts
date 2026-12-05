@@ -28,11 +28,11 @@ export function spaced(text: string): string {
   return text.replace(CHANGE_OF_CASE, SPACE);
 }
 
-/** The words of `text`. Each run is folded on its own, so that a run gives the same words wherever it stands: in a
- *  chunk, in a query, beside any punctuation. The fold can end a word inside a run (U+0130 folds to `i` and a
- *  combining dot, which is no word character), hence the second cut. */
+/** The words of `text`: the longest runs of word characters of its fold. The fold is taken of the whole text, so
+ *  what stands beside a word can change it: a capital sigma is final or not by the letters around it, across
+ *  punctuation. The fold can also end a word (U+0130 folds to `i` and a combining dot, which is no word character). */
 export function words(text: string): string[] {
-  return runs(text).flatMap((run) => runs(fold(run)));
+  return runs(fold(text));
 }
 
 /** The parts of `text`: the words of its spaced form. */

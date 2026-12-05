@@ -1,29 +1,20 @@
 import { SearchRefusal } from './errors.ts';
-import { runs, spaced, words } from './word-rule.ts';
+import { parts, runs, words } from './word-rule.ts';
 
 /** The longest word that is indexed or asked, in bytes of UTF-8. */
 export const MAX_WORD_BYTES = 255;
-/** The most words one query may ask for, compounds and their parts counted: FTS5 parses a query in time that grows
- *  with the square of its terms. */
-export const MAX_QUERY_WORDS = 256;
 
 const UTF8 = 'utf8';
 const HEXADECIMAL = 'hex';
 const SPACE = ' ';
 const SPACE_IN_HEXADECIMAL = '20';
-/** A run of ASCII small letters and digits: the fold leaves it as it is and it has no change of case, so it is its
- *  own only word. Most runs of most texts are such, and this spares them the rule's Unicode tables. */
-const PLAIN_RUN = /^[a-z0-9]+$/;
 
-/** What one run of word characters gives: its words, and its parts where they are other words. */
+/** What one run of word characters of a query asks for: its words, and its parts where they are other words. */
 interface RunForms { readonly words: readonly string[]; readonly parts: readonly string[] | null }
 
 function formsOf(run: string): RunForms {
-  if (PLAIN_RUN.test(run)) return { words: [run], parts: null };
   const compound = words(run);
-  const cased = spaced(run);
-  if (cased === run) return { words: compound, parts: null };
-  const cut = words(cased);
+  const cut = parts(run);
   const same = cut.length === compound.length && cut.every((part, index) => part === compound[index]);
   return { words: compound, parts: same ? null : cut };
 }
@@ -42,25 +33,33 @@ function withinLimit(word: string): boolean {
   return word.length * MAX_BYTES_OF_UNIT <= MAX_WORD_BYTES || Buffer.byteLength(word, UTF8) <= MAX_WORD_BYTES;
 }
 
-/** The body of a chunk's row in the word index: of each run its words and, where they differ, its parts. A word
- *  above the limit is left out. */
+/** The body of a chunk's row in the word index: the words of the chunk and the words of its spaced form, each as
+ *  often as the list that holds it more often does, without the words above the limit. The tokens are sorted: FTS5
+ *  keeps the place of every token of a row, and in the order of the text that would be a copy of the chunk's words. */
 export function indexBody(chunk: string): string {
+  const plain = words(chunk).filter(withinLimit).sort();
+  const cut = parts(chunk).filter(withinLimit).sort();
   const tokens: string[] = [];
-  for (const run of runs(chunk)) {
-    const forms = formsOf(run);
-    for (const word of forms.words) if (withinLimit(word)) tokens.push(word);
-    if (forms.parts !== null) for (const word of forms.parts) if (withinLimit(word)) tokens.push(word);
+  for (let left = 0, right = 0; left < plain.length || right < cut.length;) {
+    const word = plain[left];
+    const part = cut[right];
+    if (word !== undefined && (part === undefined || word <= part)) {
+      tokens.push(word);
+      left++;
+      if (word === part) right++;
+    } else if (part !== undefined) {
+      tokens.push(part);
+      right++;
+    }
   }
   return encoded(tokens);
 }
 
-/** The FTS5 expression of a query: every run is required; a run whose parts differ from its words is asked as all
- *  of its words or all of its parts. */
+/** The FTS5 expression of a query: every run of word characters, as written, is required; a run whose parts differ
+ *  from its words is asked as all of its words or all of its parts. */
 export function wordExpression(query: string): string {
   const asked = runs(query).map(formsOf);
   if (asked.length === 0) throw new SearchRefusal({ kind: 'no-word' });
-  const count = asked.reduce((sum, forms) => sum + forms.words.length + (forms.parts === null ? 0 : forms.parts.length), 0);
-  if (count > MAX_QUERY_WORDS) throw new SearchRefusal({ kind: 'too-many-words', words: count, limit: MAX_QUERY_WORDS });
   return asked.map((forms) => forms.parts === null ? allOf(forms.words) : `(${allOf(forms.words)} OR ${allOf(forms.parts)})`).join(' AND ');
 }
 

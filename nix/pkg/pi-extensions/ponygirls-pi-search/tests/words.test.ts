@@ -1,7 +1,7 @@
 // The word leg: what a query requires is stated here with the word rule alone, and the index is held to it.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAX_PAGE_LIMIT, MAX_QUERY_WORDS, MAX_WORD_BYTES, SearchRefusal, parts, runs, words, type Refusal, type Scope, type SearchIndex, type WordHit } from '../src/index.ts';
+import { MAX_PAGE_LIMIT, MAX_WORD_BYTES, SearchRefusal, parts, runs, words, type Refusal, type Scope, type SearchIndex, type WordHit } from '../src/index.ts';
 import { chunksOf } from '../src/chunks.ts';
 import { indexBody } from '../src/word-tokens.ts';
 import { EVERYWHERE, Random, places, withIndex } from './support.ts';
@@ -109,6 +109,30 @@ for (const place of places()) {
     assert.deepEqual(found('the'), ['joined', 'server'], 'no stop word');
   }));
 
+  test(`${place.name}: a capital sigma of a chunk is folded by what stands around it in the chunk`, () => withIndex(place, (index) => {
+    index.put({ key: 'before a name', digest: 'd', text: 'ΟΔΟΣ.Name' });
+    index.put({ key: 'before a space', digest: 'd', text: 'ΟΔΟΣ ΤΗΣ' });
+    const found = (query: string): string[] => index.words(query, EVERYWHERE, all(0)).hits.map((hit) => hit.key).sort();
+    assert.deepEqual(found('οδοσ'), ['before a name'], 'a cased letter follows the sigma past the full stop: it is no final sigma');
+    assert.deepEqual(found('οδος'), ['before a space'], 'nothing cased follows: a final sigma');
+    assert.deepEqual(found('name'), ['before a name']);
+    assert.deepEqual(found('ΟΔΟΣ'), ['before a space'], 'a run of a query is folded on its own, where its sigma is final');
+    assert.deepEqual(found('ΟΔΟΣ.Name'), [], 'so the query that is the text itself does not find it');
+  }));
+
+  test(`${place.name}: a query of many runs is answered as any other`, () => withIndex(place, (index) => {
+    const numbered = Array.from({ length: 400 }, (_, number) => `w${number}`);
+    index.put({ key: 'alpha', digest: 'd', text: 'alpha' });
+    index.put({ key: 'numbered', digest: 'd', text: numbered.join(' ') });
+    assert.deepEqual(index.counts(), { documents: 2, chunks: 2 }, 'the numbered words are one chunk');
+    index.put({ key: 'camel', digest: 'd', text: 'make a camel case name' });
+    const found = (query: string): string[] => index.words(query, EVERYWHERE, all(0)).hits.map((hit) => hit.key);
+    assert.deepEqual(found(Array.from({ length: 257 }, () => 'alpha').join(' ')), ['alpha']);
+    assert.deepEqual(found(numbered.toReversed().join(', ')), ['numbered']);
+    assert.deepEqual(found(`${numbered.join(' ')} w400`), []);
+    assert.deepEqual(found(Array.from({ length: 300 }, () => 'camelCaseName').join(' ')), ['camel']);
+  }));
+
   test(`${place.name}: a hit is a chunk of its document, and a better match scores higher`, () => withIndex(place, (index) => {
     const line = 'filler words fill this line up to its end\n';
     const text = `${line.repeat(120)}needle needle needle\n${line.repeat(120)}one needle\n${line.repeat(10)}`;
@@ -148,10 +172,7 @@ for (const place of places()) {
     for (const offset of [-1, 0.5, Number.POSITIVE_INFINITY]) assert.deepEqual(refusal(() => index.words('alpha', EVERYWHERE, { limit: 10, offset })), { kind: 'offset-out-of-range', offset });
     assert.deepEqual(refusal(() => index.words('alpha', EVERYWHERE, { limit: 10, offset: 2 })), { kind: 'offset-beyond-total', offset: 2, total: 2 });
     assert.deepEqual(refusal(() => index.words('delta', EVERYWHERE, { limit: 10, offset: 1 })), { kind: 'offset-beyond-total', offset: 1, total: 0 });
-    const many = Array.from({ length: MAX_QUERY_WORDS + 1 }, (_, number) => `w${number}`).join(' ');
-    assert.deepEqual(refusal(() => index.words(many, EVERYWHERE, page)), { kind: 'too-many-words', words: MAX_QUERY_WORDS + 1, limit: MAX_QUERY_WORDS });
     assert.deepEqual(index.words('delta', EVERYWHERE, page), { hits: [], total: 0 }, 'no match is an answer: the one empty page');
     assert.equal(index.words('alpha', EVERYWHERE, { limit: 1, offset: 1 }).hits.length, 1);
-    assert.equal(index.words(Array.from({ length: MAX_QUERY_WORDS }, () => 'alpha').join(' '), EVERYWHERE, page).total, 2);
   }));
 }
