@@ -70,23 +70,32 @@ def _start(forms):
 
 def _work(texts):
     counts, holders = held(_FORMS["forms"], texts)
-    return counts, list(holders.values())
+    return counts, list(holders.values()), len(texts)
 
 
 def passage_chunks(base):
-    """The texts of the passages the trainer draws from, in chunks."""
-    left_out = {line["row"] for line in store.read_lines(os.path.join(base, "fq", "left_out.jsonl"))}
-    left_out |= {query["row"] for query in store.read_lines(os.path.join(base, "fq", "queries.jsonl")) if query["held_out"]}
-    chunk = []
-    for row, passage in enumerate(student_corpus.read_stream(os.path.join(base, "pool", "passages.jsonl"))):
-        if row in left_out:
-            continue
-        chunk.append(passage["t"])
-        if len(chunk) == CHUNK:
+    """The texts of the passages the trainer draws from, in chunks. What can be missing is looked for here, by the
+    caller, before the first chunk: a refusal inside the generator would be raised in the thread that feeds a
+    pool of workers, and the pool would wait for ever."""
+    left_out = {line["row"] for line in store.required_lines(os.path.join(base, "fq", "left_out.jsonl"))}
+    left_out |= {query["row"] for query in store.required_lines(os.path.join(base, "fq", "queries.jsonl")) if query["held_out"]}
+    passages = os.path.join(base, "pool", "passages.jsonl")
+    if not os.path.isfile(passages):
+        raise SystemExit("refused: %s is not there" % passages)
+
+    def chunks():
+        chunk = []
+        for row, passage in enumerate(student_corpus.read_stream(passages)):
+            if row in left_out:
+                continue
+            chunk.append(passage["t"])
+            if len(chunk) == CHUNK:
+                yield chunk
+                chunk = []
+        if chunk:
             yield chunk
-            chunk = []
-    if chunk:
-        yield chunk
+
+    return chunks()
 
 
 def queries(arguments):
@@ -95,19 +104,26 @@ def queries(arguments):
     started = time.monotonic()
     by_form = collections.OrderedDict()
     for name in arguments.slices.split(","):
-        for query in store.read_lines(os.path.join(run, "queries", name + ".jsonl")):
+        # A table that is not there is not a slice without queries: an audit of nothing would hold nothing.
+        for query in store.required_lines(os.path.join(run, "queries", name + ".jsonl")):
             by_form.setdefault(student_data.folded(query["text"]), []).append({"id": query["id"], "slice": name, "scored": query["scored"], "text": query["text"]})
     forms = list(by_form)
-    counts, passages, holding = [0] * len(forms), 0, collections.Counter()
+    built = store.required_json(os.path.join(student, arguments.name, "fq", "record.json"))
+    counts, passages, texts_read, holding = [0] * len(forms), 0, 0, collections.Counter()
     with multiprocessing.Pool(arguments.workers, initializer=_start, initargs=(forms,)) as pool:
-        for chunk_counts, holders in pool.imap_unordered(_work, passage_chunks(os.path.join(student, arguments.name)), chunksize=1):
+        for chunk_counts, holders, chunk_texts in pool.imap_unordered(_work, passage_chunks(os.path.join(student, arguments.name)), chunksize=1):
             passages += 1
+            texts_read += chunk_texts
             for index, count in enumerate(chunk_counts):
                 counts[index] += count
             for found in holders:
                 holding["any"] += 1
                 for name in {bucket_of(len(benchmark_eval.words(forms[index]))) for index in found}:
                     holding[name] += 1
+    # The passages are the trainer's: those of the table without the sources kept out for the builder's held-out queries.
+    if texts_read != built["passages_in_the_table"] - built["queries_held_out_by_the_builder"]:
+        raise SystemExit("refused: %d passages were read and the record of the table says %d without %d kept out" % (
+            texts_read, built["passages_in_the_table"], built["queries_held_out_by_the_builder"]))
     lines, table = [], collections.OrderedDict((name, {"queries": 0, "queries_a_passage_holds": 0, "passages_that_hold_one": holding[name]}) for _, _, name in BUCKETS)
     for form, count in zip(forms, counts):
         words = len(benchmark_eval.words(form))
@@ -121,7 +137,7 @@ def queries(arguments):
            "by_words_of_the_query": table, "scored_queries_a_passage_holds": {name: sum(1 for line in lines if line["slice"] == name and line["scored"] and line["passages"])
                                                                               for name in arguments.slices.split(",")},
            "scored_queries": {name: sum(1 for line in lines if line["slice"] == name and line["scored"]) for name in arguments.slices.split(",")},
-           "passage_chunks_of_%d" % CHUNK: passages, "seconds": round(time.monotonic() - started, 1)}
+           "passages_read": texts_read, "passage_chunks_of_%d" % CHUNK: passages, "seconds": round(time.monotonic() - started, 1)}
     os.makedirs(os.path.join(run, "results"), mode=0o700, exist_ok=True)
     store.write_json(os.path.join(run, "results", "audit-queries.json"), out)
     store.write_lines(os.path.join(run, "results", "audit-queries.jsonl"), lines)

@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import benchmark_data
 import final_prepare
@@ -219,9 +220,9 @@ class OnDisk(unittest.TestCase):
         self.assertIn("not as it was recorded", str(refusal.exception))
 
 
-class QueriesOnDisk(unittest.TestCase):
-    """The lay-out of the final run's queries over fabricated tables: a benchmark of two tuning and two held-out
-    queries, a corpus of 25 sessions, and a scan after the window's end with calls of three families."""
+class Fabricated(unittest.TestCase):
+    """Fabricated tables for the final run: a benchmark of two tuning and two held-out queries, a corpus of 25
+    sessions, and a scan after the window's end with calls of three families."""
 
     BEFORE, IN = final_prepare.LIMIT_MS - 5000, final_prepare.LIMIT_MS + 5000
 
@@ -245,13 +246,17 @@ class QueriesOnDisk(unittest.TestCase):
         store.write_lines(os.path.join(tuning, "haystack", "records.jsonl"), [{"place": place, "key": "k%d" % place, "project": "proj", "status": "actual", "created_ms": 1000,
                                                                               "first_piece": place, "pieces": 1} for place in range(25)])
         store.write_lines(os.path.join(tuning, "haystack", "texts.jsonl"), [{"t": "chunk", "s": "", "id": "k"}])
-        store.write_json(os.path.join(tuning, "prepare.json"), {"run": "tuning", "sessions": 25, "pieces": 25, "records": 25, "chunks": 1, "exports": {"chronicle": "x", "haystack": "y"}})
+        store.write_json(os.path.join(tuning, "prepare.json"), {"run": "tuning", "sessions": 25, "pieces": 25, "records": 25, "chunks": 1, "exports": {"chronicle": "x", "haystack": "y"},
+                                                                "slices": {name: {"queries": 1} for name in ("R", "T", "H")}})
         for name, texts in (("R", ["tuned chronicle"]), ("T", ["tuned haystack"]), ("H", ["tuned haystack"]), ("S", ["a synthetic one"])):
-            store.write_lines(os.path.join(tuning, "queries", name + ".jsonl"), [{"id": "t", "text": text} for text in texts])
+            store.write_lines(os.path.join(tuning, "queries", name + ".jsonl"), [{"id": "t", "text": text, "piece": 24} for text in texts])
+        store.write_json(os.path.join(tuning, "queries", "S.record.json"), {"written": 1, "eligible_pieces": 0, "drawn": 0, "seed": 0})
         dataset = [("chronicle", "tuned chronicle", "tuning"), ("haystack", "tuned haystack", "tuning"), ("haystack", "held one", "held-out"), ("chronicle", "held by the campaign", "held-out")]
         store.write_lines(os.path.join(self.data, "transcripts", "queries.jsonl"), [{"id": benchmark_data.query_id(service, text), "service": service, "query": text, "split": split}
                                                                                     for service, text, split in dataset])
         store.write_lines(os.path.join(self.student, "train", "fq", "queries.jsonl"), [{"id": "w", "text": "A written training query"}])
+        store.write_json(os.path.join(self.student, "train", "fq", "record.json"), {"queries": 1})
+        store.write_json(os.path.join(self.data, "transcripts", "record.json"), {"queries": 4})
         # The unit's tuning run: the benchmark's model by a link, a model of its own by a directory.
         os.makedirs(os.path.join(self.student, "runs", "tuning", "vectors", "LK-s1", "chronicle"))
         os.symlink(os.path.join(tuning, "vectors", "eg2"), os.path.join(self.student, "runs", "tuning", "vectors", "eg2"))
@@ -274,16 +279,21 @@ class QueriesOnDisk(unittest.TestCase):
         store.write_lines(os.path.join(self.scan, "transcripts", "calls.jsonl"), [
             {"service": service, "query": text, "mode": "hybrid", "asked_at_ms": at, "asked_in": asked_in, "asked_in_family": family, "other_arguments": {}}
             for service, text, at, asked_in, family in calls])
-        self.record = {"complete": True, "until": final_prepare.WINDOW_END, "began_at": "2026-12-08T01:05:00Z", "written_at": "2026-12-08T01:10:00Z", "files_in_outputs": 4}
+        self.record = {"complete": True, "until": final_prepare.WINDOW_END, "began_at": "2026-12-08T01:05:00Z", "written_at": "2026-12-08T01:10:00Z", "files_in_outputs": 4,
+                       "calls": 7, "sessions": 24}
         store.write_json(os.path.join(self.scan, "transcripts", "record.json"), self.record)
 
     def tearDown(self):
         self.temporary.cleanup()
 
-    def lay_out(self, campaign_session="camp-sub"):
+    def lay_out(self, campaign_session="camp-sub", train="train"):
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            final_prepare.queries(argparse.Namespace(data_dir=self.data, student_dir=self.student, scan_dir=self.scan, campaign_session=campaign_session, train="train", run="final"))
+            final_prepare.queries(argparse.Namespace(data_dir=self.data, student_dir=self.student, scan_dir=self.scan, campaign_session=campaign_session, train=train, run="final"))
         return json.loads(out.getvalue())
+
+
+class QueriesOnDisk(Fabricated):
+    """The lay-out of the final run's queries."""
 
     def test_a_campaign_transcript_removed_after_the_scan_changes_nothing(self):
         # The reviewer's sequence (C2): the scan saw the campaign's sub-agent; its transcript is gone when the queries
@@ -294,6 +304,45 @@ class QueriesOnDisk(unittest.TestCase):
         self.assertEqual(out["counts"]["calls_of_the_campaign_removed"], 2)
         self.assertEqual(out["counts"]["queries"]["held-out"], {"chronicle": 0, "haystack": 1})
         self.assertEqual([query["text"] for query in store.read_lines(os.path.join(self.student, "runs", "final", "queries", "R.jsonl"))], ["a later one"])
+
+    def refused(self, **arguments):
+        with self.assertRaises(SystemExit) as refusal:
+            self.lay_out(**arguments)
+        return str(refusal.exception)
+
+    def test_an_exclusion_table_that_is_not_there_is_a_refusal_that_names_it(self):
+        # C3. The reviewer's case is the last: without the written training queries a known training query was scored.
+        tuning = os.path.join(self.data, "runs", "tuning", "queries")
+        for path in [os.path.join(tuning, name + ".jsonl") for name in ("R", "T", "H", "S")] + [os.path.join(self.student, "train", "fq", "queries.jsonl")]:
+            kept = path + ".kept"
+            os.rename(path, kept)
+            self.assertIn(path, self.refused())
+            os.rename(kept, path)
+        self.assertIn(os.path.join(self.student, "nowhere", "fq"), self.refused(train="nowhere"))
+        self.assertFalse(os.path.exists(os.path.join(self.student, "runs", "final", "queries", "record.json")))
+
+    def test_an_empty_exclusion_table_is_refused_unless_its_record_says_that_none_was_written(self):
+        path = os.path.join(self.student, "train", "fq", "queries.jsonl")
+        store.write_lines(path, [])
+        message = self.refused()
+        self.assertIn(path, message)
+        self.assertIn("0", message)
+        store.write_json(os.path.join(self.student, "train", "fq", "record.json"), {"queries": 0})
+        out = self.lay_out()
+        # No written training query is known then: the call that equals one is a query of the later cohort.
+        self.assertEqual(out["counts"]["queries"]["later"], {"chronicle": 1, "haystack": 2})
+
+    def test_a_table_of_the_scan_or_of_the_export_that_is_not_there_is_a_refusal_that_names_it(self):
+        scan, tuning = os.path.join(self.scan, "transcripts"), os.path.join(self.data, "runs", "tuning")
+        for path in (os.path.join(scan, "calls.jsonl"), os.path.join(scan, "sessions.jsonl"), os.path.join(self.data, "transcripts", "queries.jsonl"),
+                     os.path.join(tuning, "chronicle", "sessions.jsonl"), os.path.join(tuning, "haystack", "records.jsonl")):
+            kept = path + ".kept"
+            os.rename(path, kept)
+            self.assertIn(path, self.refused())
+            os.rename(kept, path)
+        # A table that holds another number of lines than its record says is not the table that was written.
+        store.write_json(os.path.join(scan, "record.json"), dict(self.record, calls=8))
+        self.assertIn("calls.jsonl", self.refused())
 
     def test_a_scan_begun_before_the_window_s_end_is_refused_though_it_ended_after(self):
         # A file read before the end can lack calls made before the end (C2).
@@ -350,6 +399,107 @@ class QueriesOnDisk(unittest.TestCase):
         with self.assertRaises(SystemExit) as refusal:
             self.lay_out()
         self.assertEqual(str(refusal.exception), final_prepare.NO_CHOICE)
+
+
+class StubWriter:
+    """In the place of the writer model: for the passage "piece N" the query of number N, and for piece 13 the
+    query of piece 1, so that one piece of each new slice gets the same query; no answer at the first attempt for
+    N = 14."""
+
+    version = "stub"
+    asked = []
+
+    def __init__(self, model_dir, *options):
+        pass
+
+    def answers(self, prompts, sampling):
+        out = []
+        for prompt in prompts:
+            number = int(prompt.split("<passage>\npiece ")[1].split("\n")[0])
+            StubWriter.asked.append((number, sampling["temperature"]))
+            out.append("" if number == 14 and sampling["temperature"] == 0.0 else "which made up session holds the note of number %d" % (1 if number == 13 else number))
+        return out
+
+
+class Stopped(Exception):
+    pass
+
+
+class WrittenSlices(Fabricated):
+    """The two new written slices with a stub in the place of the writer: S2 from pieces 12 to 15 of the corpus, S2r
+    from pieces 0 to 2 of the reserved corpus (sessions 0 to 11)."""
+
+    def setUp(self):
+        super().setUp()
+        import student_runs
+        self.lay_out()
+        os.makedirs(os.path.join(self.student, "chronicle"))
+        store.write_json(os.path.join(self.student, "chronicle", "list.json"), {"reserved_families": ["fam-r"], "family_of_corpus_producer": {
+            "p%d" % place: ("fam-r" if place < 12 else "fam-t") for place in range(25)}})
+        store.write_json(os.path.join(self.student, "chronicle", "kept.json"), {"sessions": {"t": {"family": "fam-t"}}})
+        with contextlib.redirect_stdout(io.StringIO()):
+            student_runs.reserved(argparse.Namespace(student_dir=self.student, run="final", to="final-reserved", slices="R,T,H"))
+        os.makedirs(os.path.join(self.student, "final"), exist_ok=True)
+        store.write_json(os.path.join(self.student, "final", "synthetic-draw.json"), {"S2": [12, 13, 14, 15], "S2r": [0, 1, 2], "seeds": {}})
+        self.model = os.path.join(self.temporary.name, "writer")
+        os.makedirs(self.model)
+        for name in ("config.json", "model.safetensors.index.json"):
+            with open(os.path.join(self.model, name), "w") as handle:
+                handle.write("{}")
+        StubWriter.asked = []
+
+    def write(self, name):
+        import local_llm
+        run = "final" if name == "S2" else "final-reserved"
+        with mock.patch.object(local_llm, "LocalModel", StubWriter), contextlib.redirect_stdout(io.StringIO()) as out:
+            final_prepare.write(argparse.Namespace(data_dir=self.data, student_dir=self.student, train="train", run=run, slice=name, model_dir=self.model))
+        return json.loads(out.getvalue())
+
+    def table(self, run):
+        return store.read_lines(os.path.join(self.student, "runs", run, "queries", "S.jsonl"))
+
+    def test_the_slice_of_the_reserved_run_is_written_after_the_other_and_repeats_none_of_its_queries(self):
+        # C3: the texts the reserved run's slice may not repeat are the other slice's own table, and that table must
+        # be there, whole. Before, a file of texts that was not there was read as "no texts".
+        with self.assertRaises(SystemExit) as refusal:
+            self.write("S2r")
+        self.assertIn(os.path.join(self.student, "runs", "final", "queries", "S.record.json"), str(refusal.exception))
+        first = self.write("S2")
+        self.assertEqual((first["queries"], first["counts"]["first_empty"], first["counts"]["second_attempts"]), (4, 1, 1))
+        second = self.write("S2r")
+        self.assertEqual((second["queries"], second["dropped"]["equal to a query of the other new slice"]), (2, 1))
+        whole, reserved = self.table("final"), self.table("final-reserved")
+        self.assertEqual([query["piece"] for query in whole], [12, 13, 14, 15])
+        self.assertEqual([query["piece"] for query in reserved], [0, 2])
+        self.assertFalse({student_data.folded(query["text"]) for query in whole} & {student_data.folded(query["text"]) for query in reserved})
+        self.assertTrue(all(query["candidates"] == list(range(12)) and query["target_place"] == query["piece"] for query in reserved))
+        for name in ("S2", "S2r"):
+            with self.assertRaises(SystemExit):
+                self.write(name)
+
+    def test_a_slice_stopped_between_its_table_and_its_record_is_written_again_and_is_the_same(self):
+        # The stop of rehearsal (b): the process ends right after the slice's table is on the disk.
+        whole_table = os.path.join(self.student, "runs", "final", "queries", "S.jsonl")
+        original = store.write_lines
+
+        def stops_after_the_table(path, lines):
+            original(path, lines)
+            if path == whole_table:
+                raise Stopped()
+
+        with mock.patch.object(store, "write_lines", stops_after_the_table), self.assertRaises(Stopped):
+            self.write("S2")
+        stopped = self.table("final")
+        self.assertEqual(len(stopped), 4)
+        with self.assertRaises(SystemExit) as refusal:
+            self.write("S2r")
+        self.assertIn("S.record.json", str(refusal.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.student, "runs", "final-reserved", "queries", "S.jsonl")))
+        again = self.write("S2")
+        self.assertEqual(self.table("final"), stopped)
+        self.assertEqual(again["queries"], 4)
+        self.assertEqual(self.write("S2r")["dropped"]["equal to a query of the other new slice"], 1)
+        self.assertEqual([query["piece"] for query in self.table("final-reserved")], [0, 2])
 
 
 if __name__ == "__main__":

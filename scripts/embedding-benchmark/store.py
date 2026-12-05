@@ -59,6 +59,31 @@ def read_lines(path):
         return [json.loads(line) for line in handle if line.strip()]
 
 
+def required_lines(path):
+    """The values of a JSON-lines file that must exist. read_lines answers an empty list for a file that is not
+    there; where a table that is not there would be read as a table without lines (an exclusion table, a table of
+    queries), this is the reader: a missing file is a refusal that names it."""
+    if not os.path.isfile(path):
+        raise SystemExit("refused: %s is not there" % path)
+    return read_lines(path)
+
+
+def required_json(path):
+    """The value of a JSON file that must exist: a missing file is a refusal that names it."""
+    if not os.path.isfile(path):
+        raise SystemExit("refused: %s is not there" % path)
+    return read_json(path)
+
+
+def counted_lines(path, count, said_by):
+    """The values of a table that must exist and hold as many lines as the record of the run that wrote it says
+    (`count`, read from `said_by`): an empty table is taken only where its record says that none was written."""
+    lines = required_lines(path)
+    if not isinstance(count, int) or isinstance(count, bool) or len(lines) != count:
+        raise SystemExit("refused: %s holds %d lines and %s says %s" % (path, len(lines), said_by, count))
+    return lines
+
+
 def open_appended(path):
     """Opens a JSON-lines file that a run appends to and returns (its values, the handle to append with). A last
     line without its end (a run was stopped inside a write) is cut off; any other line that is not JSON is an
