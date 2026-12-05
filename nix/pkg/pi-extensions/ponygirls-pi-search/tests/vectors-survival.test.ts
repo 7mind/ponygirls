@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { IndexVersionChanged, MAX_VECTOR_BATCH, openSearchIndex, openVectors, vectorSpaces, type ChunkRef, type ChunkVector, type SearchIndex, type Vectors } from '../src/index.ts';
+import { IndexVersionChanged, MAX_VECTOR_BATCH, openSearchIndex, openVectors, vectorSpaces, type ChunkRef, type ChunkVector, type SearchIndex, type StoredVector, type Vectors } from '../src/index.ts';
 import { DATABASE_FILE_NAME, INDEX_VERSIONS, openSearchIndexOfVersions, type IndexVersions } from '../src/search-index.ts';
 import { EVERYWHERE, Random } from './support.ts';
-import { chunkRefs, randomVector, storedForms, nearestByLoop, textOfChunks } from './vector-support.ts';
+import { chunkRefs, place as placeOf, randomVector, storedForms, nearestByLoop, textOfChunks } from './vector-support.ts';
 
 const DIMENSIONS = 16;
 const SPACE = { id: 'space', dimensions: DIMENSIONS };
@@ -48,36 +48,77 @@ function nothingServed(vectors: Vectors, query: Float32Array): void {
   assert.deepEqual([vectors.read(0, MAX_VECTOR_BATCH), vectors.exact(query, 100, EVERYWHERE)], [[], []]);
 }
 
-test('an index emptied for other text versions keeps its vectors: the same documents put again have them', () => withDirectory((directory) => {
+test('an index emptied for other text versions keeps its vectors: the same documents put again have them, under new ids', () => withDirectory((directory) => {
   const random = new Random(11);
   const given = seeded(directory, random);
   const stored = storedForms(given);
   const query = randomVector(random, DIMENSIONS);
   const before = using(openSearchIndex({ directory }), (index) => {
     const vectors = openVectors(index, SPACE);
-    return { read: vectors.read(0, MAX_VECTOR_BATCH), nearest: vectors.exact(query, 100, EVERYWHERE) };
+    return { read: vectors.read(0, MAX_VECTOR_BATCH), other: openVectors(index, OTHER_SPACE).read(0, MAX_VECTOR_BATCH), nearest: vectors.exact(query, 100, EVERYWHERE) };
   });
   assert.deepEqual(before.nearest, nearestByLoop(query, stored, 100));
+  const withoutIds = (read: readonly StoredVector[]): unknown => read.map(({ chunk, vector }) => ({ chunk, vector })).toSorted((left, right) => placeOf(left.chunk).localeCompare(placeOf(right.chunk)));
 
   const others: IndexVersions[] = [{ ...INDEX_VERSIONS, wordRule: INDEX_VERSIONS.wordRule + 1 }, { ...INDEX_VERSIONS, wordRule: INDEX_VERSIONS.wordRule + 1, format: INDEX_VERSIONS.format + 1 }];
+  // Every id a vector of the index was ever given.
+  const everGiven = [...before.read, ...before.other].map((vector) => vector.id);
   for (const versions of others) {
     using(openSearchIndexOfVersions(directory, versions), (index) => {
       const vectors = openVectors(index, SPACE);
+      const other = openVectors(index, OTHER_SPACE);
       assert.deepEqual(index.counts(), { documents: 0, chunks: 0 }, 'the text half is emptied');
       assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: 0, withVector: 0 });
       assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), []);
       nothingServed(vectors, query);
-      assert.deepEqual(vectors.live(before.read.map((vector) => vector.id)), new Set(), 'no vector is served without its document');
+      assert.deepEqual(vectors.live(everGiven), new Set(), 'no vector is served without its document');
+      assert.deepEqual(vectors.stored(everGiven), []);
       assert.deepEqual(vectorSpaces(index), [{ space: OTHER_SPACE, vectors: 0 }, { space: SPACE, vectors: 0 }]);
 
       putDocuments(index);
       assert.deepEqual(vectors.missing(MAX_VECTOR_BATCH), [], 'nothing is to be embedded again');
       assert.deepEqual(vectors.counts(EVERYWHERE), { chunks: CHUNKS.length, withVector: CHUNKS.length });
-      assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH), before.read, 'the vectors and their ids are the ones stored before');
+      const again = vectors.read(0, MAX_VECTOR_BATCH);
+      const otherAgain = other.read(0, MAX_VECTOR_BATCH);
+      assert.deepEqual(withoutIds(again), withoutIds(before.read), 'the vectors are the ones stored before');
+      assert.deepEqual(withoutIds(otherAgain), withoutIds(before.other), 'in every space');
+      // An id is live once: the vectors that are live again have ids above every id given before.
+      const highest = Math.max(...everGiven);
+      const newIds = [...again, ...otherAgain].map((vector) => vector.id);
+      assert.ok(newIds.every((id) => id > highest), 'every id is new, and above every id given before');
+      assert.equal(new Set(newIds).size, 2 * CHUNKS.length);
+      assert.deepEqual([vectors.live(everGiven), vectors.stored(everGiven), other.live(everGiven)], [new Set(), [], new Set()], 'no id that was live before is live again');
+      assert.deepEqual(vectors.read(highest, MAX_VECTOR_BATCH), again, 'whoever read up to the highest id finds them all above it');
       assert.deepEqual(vectors.exact(query, 100, EVERYWHERE), before.nearest);
       assert.deepEqual(vectorSpaces(index), [{ space: OTHER_SPACE, vectors: CHUNKS.length }, { space: SPACE, vectors: CHUNKS.length }]);
+      // A document that the index holds, put again with its digest, keeps its vectors and their ids.
+      putDocuments(index);
+      assert.deepEqual(vectors.read(0, MAX_VECTOR_BATCH), again);
+      everGiven.push(...newIds);
     });
   }
+}));
+
+test('documents put again one by one after the text half was emptied: the vectors of each get the next ids', () => withDirectory((directory) => {
+  seeded(directory, new Random(111));
+  const idsOf = (index: SearchIndex, above: number): number[] => [SPACE, OTHER_SPACE].flatMap((space) => openVectors(index, space).read(above, MAX_VECTOR_BATCH).map((vector) => vector.id));
+  let highest = using(openSearchIndex({ directory }), (index) => Math.max(...idsOf(index, 0)));
+  using(openSearchIndexOfVersions(directory, { ...INDEX_VERSIONS, wordRule: INDEX_VERSIONS.wordRule + 1 }), (index) => {
+    const vectors = openVectors(index, SPACE);
+    for (const key of ['two', 'one', 'four']) {
+      const document = { key, digest: `digest of ${key}`, text: TEXTS.get(key) as string };
+      // A put that is taken back gives no id that stays.
+      const undone = new Error('taken back');
+      assert.throws(() => index.transaction(() => { index.put(document); throw undone; }), undone);
+      assert.deepEqual(idsOf(index, 0).filter((id) => id > highest), []);
+      index.put(document);
+      const ofDocument = CHUNKS.filter((chunk) => chunk.key === key);
+      assert.deepEqual(vectors.read(highest, MAX_VECTOR_BATCH).map((vector) => placeOf(vector.chunk)), ofDocument.map(placeOf), 'the vectors of the document, in the order they had');
+      assert.equal(idsOf(index, highest).length, 2 * ofDocument.length, 'in both spaces');
+      highest = Math.max(...idsOf(index, highest));
+    }
+    assert.equal(vectors.read(0, MAX_VECTOR_BATCH).length, CHUNKS.length);
+  });
 }));
 
 test('after the text half was emptied, a document put again with another text has lost its vectors, and one removed too', () => withDirectory((directory) => {
