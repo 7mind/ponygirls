@@ -185,3 +185,15 @@ Search link. It needs no server and establishes no server or protocol acceptance
 HAYSTACK_CHROMIUM=/absolute/pinned/chromium \
 nix develop .#chronicle --command bash -c 'cd haystack/web && node tests-browser/find-controlled.mjs'
 ```
+
+## Unified search against the server
+
+`node --import ../scripts/register-generated.mjs tests-browser/find.mjs` starts the selected server twice, each with
+its own owned database (as Browse): once with the loopback stub embedding endpoint of `embedding-stub.mjs`
+(deterministic vectors, requests recorded, no external network; its outage is a stop of its listener) and once
+lexical-only. It seeds records through the public API and drives the built `web/dist` in pinned Chromium: attribute
+terms in Search, search text and `mode:` in the list, Result order and a column heading, List and Cards with the
+record round trip and a preset's expression, the lexical notice with each of the server's two reasons, the refusal of
+a mode the query names and Search lexically instead, a refused later page with and without a `mode:` term, an old
+Search link, and a live change under a relevance-ordered answer with the pending notice. The stub proves wiring,
+fallbacks and refusals, never the quality of a ranking. It also runs in `test:browser`.

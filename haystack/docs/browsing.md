@@ -162,10 +162,13 @@ requests of every interaction, the order controls, the List and Cards switch,
 the mode line and notices, a refused mode and a refused later batch, what a
 live change does, and an old Search link. It needs no server.
 
-`web/tests-browser/retrieve.mjs` checks Search against two real servers: one
-configured with a loopback stub embedding endpoint started by the script
-(`embedding-stub.mjs`, deterministic vectors, requests recorded, no external
-network) and one lexical-only. It covers the default hybrid, the lexical-only
-notice and disabled modes, the lexical re-run and the explicit-mode refusal
-with the stub stopped, the pending notice, the record round trip and the
-keyboard path to the mode control.
+`web/tests-browser/find.mjs` checks the unified search against two real
+servers: one configured with a loopback stub embedding endpoint started by the
+script (`embedding-stub.mjs`, deterministic vectors, requests recorded, no
+external network) and one lexical-only. It covers attribute terms in Search,
+search text and `mode:` in the list, both order controls, List and Cards with
+the record round trip, the lexical notice on the lexical-only server and with
+the stub stopped, the refusal of a mode the query names and **Search lexically
+instead**, a refused later batch with and without a `mode:` term, an old Search
+link, and a live change under a relevance-ordered answer with the pending
+notice.
