@@ -78,15 +78,15 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     *
     * `sources`: the sources the index is to hold at `now`, whatever profile they were last projected for: eligible,
     * not expired at `now` (compared exactly, as a claim compares) and, in an account-controlled index, allowed by
-    * each owner of the head. They are the sources a semantic query at `now` by a reader who may see every source
-    * finds or counts as `pending` ([[RetrievalReads.search]]), so `sources` less `embedded` is that `pending`. A
+    * each owner of the head. `sources` less `embedded` is the `pending` that a semantic query at `now` reports to
+    * a reader who may see every source ([[RetrievalReads.search]]). A
     * source that is not eligible, that has expired or whose owners do not all allow is in none of the four numbers.
     * `embedded`: those whose head is published under the index's profile, as that query reads a publication: one
     * of the head's version, under the profile, whose own owners each allow. `failed`: of the rest, those whose job
     * of the head under the profile was returned by a failed attempt and waits for its retry (queued, with an
     * attempt made). `pending`: the rest, whatever their job is: queued without an attempt, running, complete
     * beside a publication that is not served, or none under the profile, as for a source that was projected for
-    * another profile and waits until it is projected again. So `embedded`, `failed` and `pending` add up to
+    * another profile. So `embedded`, `failed` and `pending` add up to
     * `sources`.
     *
     * One pass over the jobs and one over the sources, under the monitor of the rows: units of work wait for it,

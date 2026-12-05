@@ -797,13 +797,14 @@ bound is of that statement: the unit's opening read comes first, under the engin
 probe that its caller gave up can keep the server working for that read and then for up to `deadline`.
 
 A namespace of 100,000 sources of a thousand owners, written as the index writes its rows (the versions a
-projection, a claim, an acceptance and a publication leave; nine of ten embedded), seven probes each: **387 ms** without account control (337 to 478) and 382 ms with it (347 to 615) at a load average of about 47, and 449 ms and 578 ms at a load of about 97. The statement before its sources were counted whatever their profile took 358 ms and 376 ms at a load of about 60, on a namespace where it read the same rows.
+projection, a claim, an acceptance and a publication leave; nine of ten embedded), seven probes each, each timed whole with its opening read: **387 ms** without account control (337 to 478) and 382 ms with it (347 to 615) at a load average of about 47, and 449 ms and 578 ms at a load of about 97. The probe before its sources were counted whatever their profile took 358 ms and 376 ms at a load of about 60, on a namespace where it read the same rows.
 Two statements; 599,821 rows of `control` read (599,922 with the preferences), 173 MB as the server counts them: every
 version of those rows, as a semantic query without id prefixes reads the sources' and the publications'. Made with
 a deadline of 50 ms and of 10 ms, the probe of that namespace failed `unit-too-long` (after 115 ms and 27 ms in the
-first measurement, 116 ms and 28 ms in the last). The time of the probe's own statement is measured here, not
-asserted by a suite: the suite's case of the bound holds the mapping of the server's timeout on a stand-in
-statement (`MeasureProbe`, `scripts/measure-probe.sh 100000 1000 7`).
+first measurement, 116 ms and 28 ms in the last). These are times of whole probes
+(`MeasureProbe`, `scripts/measure-probe.sh 100000 1000 7`). How long the probe's own statement runs was not timed
+by itself and no suite asserts it: the suite's case of the bound holds the mapping of the server's timeout on a
+stand-in statement.
 
 ## Tests
 

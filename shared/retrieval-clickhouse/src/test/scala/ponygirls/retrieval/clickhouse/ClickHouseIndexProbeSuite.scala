@@ -64,7 +64,7 @@ final class ClickHouseIndexProbeSuite extends ServerSuite {
     })
   }
 
-  store.test("a timeout of the statement under the probe's bound is the probe's unit-too-long, shown on a stand-in statement: the server ends one that is not done at the bound, when the bound has passed and not before; over the wire as it is the same probe answers. How long the probe's own statement runs is measured, not asserted") { db =>
+  store.test("a timeout of the statement under the probe's bound is the probe's unit-too-long, shown on a stand-in statement: the server ends one that is not done at the bound, when the bound has passed and not before; over the wire as it is the same probe answers. How long the probe's own statement runs is not asserted") { db =>
     val index = new ClickHouseRetrieval("probed", Some(profile), CandidatePolicy.candidatesPerLeg, None)
     val Short = 300.millis
     val slow = new Outlasting(db.wire(), "0.300")

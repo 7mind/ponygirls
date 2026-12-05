@@ -12,10 +12,11 @@ import scala.concurrent.duration.*
   *
   * A state is written as its four numbers in [[IndexState]]'s order: sources, embedded, pending, failed.
   *
-  * '''The property every probe of a case is held to''' ([[Probed.told]]): `sources − embedded` is the `pending` of
+  * '''The property a probe is held to that a case makes through [[Probed.told]]''': `sources − embedded` is the `pending` of
   * a semantic query under the probe's profile, asked at the probe's instant by a reader who may see every source.
   * The port has no reader of every source: what stands for one is a query of the principal that is in the audience
-  * of every source of the cases, archived sources included and without a filter.
+  * of every source of the cases, archived sources included and without a filter. A probe that a case makes
+  * directly is not held to it: the empty index's, and those of the case that a probe writes nothing.
   *
   * '''Instants.''' Every instant a case gives to a claim, a failure or a probe is the fixture's clock's; none is the
   * wall clock's. A lease is no instant of a case: each store counts it on its own clock, thirty seconds here, and
@@ -86,7 +87,7 @@ abstract class IndexProbeContract extends BackendSuite {
     p.index.remove("removed")
     assertEquals(p.told(),nothing)
   }
-  test("IP: a source that was projected for another profile is a source of this one, and pending under it: it waits until it is projected again, and has no job under this profile to fail; projected again it is pending under the other in turn") {
+  test("IP: a source that was projected for another profile is a source of this one, and pending under it: it has no job under this profile to fail; projected again it is pending under the other in turn") {
     val f=fixture()
     val (mine,theirs)=(new Probed(f,None),new Probed(f,Some(other),None))
     theirs.index.put(text("elsewhere"))
