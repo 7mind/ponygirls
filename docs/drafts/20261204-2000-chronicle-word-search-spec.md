@@ -367,6 +367,13 @@ MCP query of at most 2,048 characters for at most 1,023 (two words and 1,022 one
 2,047 characters); the distance across a gap is 1,025 or more. The tags of a passage are one field: a phrase can run
 from one tag into the next, as it can today.
 
+*A known limit, found in U4's review.* The arithmetic above takes a stop word to need two typed characters. The
+letter U+0130 folds to `i` and a combining mark, which the cut removes, so one typed character is a stop word of its
+own; an MCP query with more than 1,024 of them between two words asks for a distance beyond the gap and can match a
+passage that holds the two words in different fields at exactly that distance **[I: the reader of U4; not run]**.
+Only a crafted query does that, and the passage it finds holds both words. It is left: the gap is built into the
+stored lists, and an archive operand (512 bytes, two bytes for that letter) stays below it.
+
 **R18. Bounds of a vector.** A piece's text has at most 2,048 bytes, its summary at most 1,000 code points, its at most
 16 tags at most 64 each **[C `ProblemPassages.scala:19-26`]**. A field of `n` characters has at most `n/2+1` positions
 in its words' run (a word that R13 splits has at least two characters a token) and at most `n` in its parts' run, so
@@ -455,7 +462,8 @@ matches and, for a word that most passages hold, reads the whole table and every
 where the index needs 7 to 8 ms **[O `E/07-table.txt`, `E/08-plan.txt`]**; at 5.8 million rows that plan is a
 `deadline`. Without statistics it has one fixed estimate and takes the index. An index on `session_id` would offer the
 planner the other bad plan (every list of every session of the corpus); the MCP search's scope does not need it for a
-lexical leg, which starts from the word index.
+lexical leg, which starts from the word index. The empty lexical query has no word to start from, and does not read
+the lists at all (R65).
 
 **R23. Cost of the trigger and of the foreign key.** The trigger computes the list where the search row is inserted:
 the two statements that inserted 60,720 search rows took 28.8 s and 24.3 s with it, 0.8 to 0.95 ms a row **[O
@@ -971,7 +979,10 @@ Paragraphs are named by their first words: other branches edit the same files an
    contract" gets ", applied to the word-cut terms".
 8. (U4) "Exact ties (equal cover density, …": "A candidate receives lexical RRF credit only when its document satisfies
    the full `@@ websearch_to_tsquery('english', query)` predicate" becomes "… only when its word list satisfies the
-   full `@@ websearch_to_tsquery('english', …)` predicate of the word-cut query".
+   full `@@ websearch_to_tsquery('english', …)` predicate of the word-cut query". The same paragraph's first sentence
+   says where a chunk's place is read (added while U4 was reviewed, U4-E of section 14): "(Hybrid's ranking and
+   lexical leg, and Lexical with a text, read it from the chunk's word list; a semantic leg's exact pass, Semantic
+   and the empty Lexical query read the search row's, unknown for rows published before it: last)".
 
 **`chronicle/web/README.md`** (U3), "The small Search syntax popover explains …": "Hybrid's unbounded exact lexical
 union" becomes "Hybrid's whole-word matching in published passages and metadata".
@@ -1100,18 +1111,26 @@ holds today the lexeme `for-each`, which typed `for-each` matches; the rewrite g
 row. The same for `it.each`, `if-then`, `do-while`, `or-a` **[O `E/14-stop-compounds.txt`]**. It follows from O1 (a).
 A term with one word that is no stop word still matches (`read-only` is asked as `read`, `flake.lock` as `flake lock`).
 
-**R65. Statements.** Lexical mode reads `ch_search_words` alone (it has every column the authorization and the order
-need). Hybrid: the nearest pieces as today, joined to their lists by id; the lexical leg takes its best
-`candidatesPerLeg` pieces from `ch_search_words` (profile compatible, list matches, authorized, scope) and joins
-`ch_search_chunks` for the vectors of those. The empty query lists the sessions with a piece, as today (every search
-row has a list, R20). It is the typed text being empty, tested where today's code tests it **[C `Search.scala:322`]**;
-every other typed text is bound rewritten. A text without a lexeme (`->`, `!=`, blanks only) is no empty query: it
+**R65. Statements.** Lexical mode with a text reads `ch_search_words` alone (it has every column the authorization and
+the order need: a chunk's place in its session is the list row's `ordinal`). Hybrid: the nearest pieces as today,
+joined to their lists by id; the lexical leg takes its best `candidatesPerLeg` pieces from `ch_search_words` (profile
+compatible, list matches, authorized, scope) and joins `ch_search_chunks` for the vectors of those. The empty query
+lists the sessions with a piece, as today (every search row has a list, R20). It is the typed text being empty,
+tested where today's code tests it **[C `Search.scala:322`]**; every other typed text is bound rewritten. *The empty
+lexical query does not read the lists:* under a scope ("is this session indexed") it would scan every list, where
+today it reaches the scope's rows through the index `ch_search_session` of `ch_search_chunks`; R22 gives the lists
+no index on `session_id`. Its statement stays today's on `ch_search_chunks`, without `document` and with the lexical
+score the constant 0 (U4-B of section 14). A text without a lexeme (`->`, `!=`, blanks only) is no empty query: it
 matches nothing in lexical mode, today and rewritten alike; the rewrites are `-""`, `""` and the empty text **[O
 `…/out/81-empty-tsquery.txt`, `82-rewritten-arrow.txt`: production's server, own strings]**. The scope's predicate
 stands on the list row's `session_id`. Today's lexical leg tests the vector's dimension before its limit **[C
 `Search.scala:339`]**; the list row has no vector, so the leg selects without that test and keeps it where it joins
 `ch_search_chunks`. This move changes the candidates only where a piece of a compatible profile holds a vector of
-another dimension **[I]**.
+another dimension **[I]**; rows the product wrote cannot hold one **[C `Retrieval.scala:38-40`,
+`IndexProfiles.scala:79-80`, `:99`, `Database.scala:808`: U4's author]**. *Semantic mode* reads no list. The shared
+rerank asks the candidates of every mode for a column `document` **[C `CandidateSql.scala:26-28`]**; the semantic
+statement gives it `NULL::tsvector`, so that no statement reads a table's `document` (the offer to U5). Its results
+do not change: the lexical score orders only a window that semantic mode does not read (U4-C of section 14).
 
 **R66.** `PostgresSearch.searchLegacy` (the suites' oracle) computes `ch_passage_words(ch.value)` in its statement and
 takes the same rewritten text, so that it stays the oracle of the same rule.
@@ -1173,6 +1192,8 @@ one and nullable, and the search table gets none. "Verify" below: `scripts/verif
 | `GenerationLineageTest.scala:409-417` (the visibility case's archive expressions) | verify (backend) | hybrid `goal` over rows whose summaries hold it | U3 | none expected: the hidden rows' lists hold `goal` too and R42's predicate must leave them out. U3 runs it and reports |
 | `MemorySearchRulesTest.scala:66` | verify (fast and backend) | "literal and window are two legs: 2, 2, 1" for `mode:hybrid needle` | U3 | the values stay (all three sessions are published); the words of the assertion and of `MemorySearch`'s ranking say "words and window" |
 | `IndexedSearchTest.scala:90` | verify (backend) | `targetterm` and `commonterm` only in `document` | U4 | the words go into the chunk JSON's `text` |
+| `GenerationLineageTest.scala:496` | verify (backend) | asserts that the plan of every page reads `ch_search_chunks` | U4, by ruling (U4-A) | for the Lexical page the relation asserted is `ch_search_words`, where its candidates come from |
+| `McpSourceBoundaryTest.scala:182` | verify (backend) | grants its SELECT-only role an enumerated list of tables | U4, by ruling (U4-D) | the list gets `ch_search_words`: `related_sessions` is a lexical search and reads the lists |
 | `ArchiveIndexTest.scala:80-81`, `:88-96` | verify (backend) | `needlealpha` in `document` and in the fragments; hybrid over 1,105 unpublished heads | U3 | already U3's suite: hybrid expects R51 |
 | `IndexedSearchSnapshotTest.scala:71`, `VersionedSearchTest.scala:28` | verify (backend) | `document` given apart from the chunk JSON; the searches are semantic, or lexical for `archive` | none | the chunk JSON's text is "synthetic PostgreSQL archive" (`Fixtures.scala:100`), which holds both searched words |
 | `GenerationLineageTest.scala:79`, `:362`, `TestPublications.scala:17` | verify (backend) | `document` from a parameter or from the chunk | none | the chunk JSON is complete; the lists come from it |
@@ -1356,3 +1377,23 @@ texts below are the coordinator's and were not reviewed.
 | U2-H | `ann-budget.py:136` no longer overrides `annotation.requestPolicy` with a string. With the override the harness stops at its first server start (seen on U2's branch; the line is `main`'s since `2a964acc7`). Without it U2 ran `test-ann-budget.sh` once: 15 checks, none failed | no requirement; section 12's table of fixtures names the harness | found by U2's on-demand run |
 | U2-I | Noted, not changed: a start that finds revisions without an epoch whose archive projection is missing or of another lexical version rewrites the info rows of several sessions in one transaction (`ArchiveProjection.scala:132-156`). Beside the script's step 4 (one `UPDATE` of the heads' info rows, about 2 s) the two could deadlock; PostgreSQL would end one of them, and either is run again. No test covers it | R54 | reader B's check of the corrections (read, not run), not blocking |
 | U2-J | The operations text: a deletion can meet several running batches one after another, about a second each; 5.9 million search rows in both places | `chronicle/docs/operations.md`, "Word lists" | reader B's notes 1 and 3 |
+
+**While U4 was built and reviewed (2026-12-05).** U4's author asked the coordinator four times before writing a part;
+the coordinator ruled under the owner's decision Q75 (`…/campaign/RULINGS-while-U3-U4-build.md`). An independent
+reader reviewed the unit (`…/campaign/review-u4/`): everything on the bar held except one sentence of `CONTRACT.md`
+that the author had amended (U4-E); after the correction the reader checked it once more. Its tests killed 12 of 15
+mutations of a list fixed before its code existed (U4-K). The texts below are the coordinator's and were not reviewed.
+
+| Item | Change | Where | Source |
+|---|---|---|---|
+| U4-A | `GenerationLineageTest.scala:496` asserts, for the Lexical page, the relation its candidates come from (`ch_search_words`); the page stays within the case's two authorization bounds (17 against 32, 16 against 22) | section 12, fixtures | the fixtures table had missed the line; the author's question; ruling |
+| U4-B | The empty lexical query keeps today's statement on `ch_search_chunks`, without `document`, the lexical score 0; a plan case holds that the scoped statement goes through `ch_search_session`. Rejected again: an index on `ch_search_words(session_id)` | R22, R65 | the author's question (R65 against R22 for one supported input); ruling |
+| U4-C | The semantic statement gives its candidates `NULL::tsvector AS document`; a case drops `ch_search_fts` and both `document` columns in a database of its own and every mode, pass, the empty query and the oracle answer as before | R65 | the author's question (ruling 8 of his brief against the offer to U5); ruling |
+| U4-D | `McpSourceBoundaryTest.scala:182`: the SELECT-only role may read `ch_search_words`. A role of its own that runs the read tools needs that grant from this release on; production has no such role | section 12, fixtures; `chronicle/docs/operations.md` | the author's question after a failed case; ruling; the coordinator's read of production's roles |
+| U4-E | In hybrid's ranking and lexical leg and in lexical mode with a text a chunk's place is the list row's `ordinal`; a semantic leg's exact pass, semantic mode and the empty lexical query read the search row's, which is unknown for rows from before migration 028. `CONTRACT.md`'s sentence on exact ties says so | R65; section 10, item 8 | the author's open point; the reader's blocking finding on the first wording; corrected |
+| U4-F | Two cases hold the rewritten text in hybrid for a term the rule cuts: at the lexical leg (a piece that only the leg can bring) and at the shared rerank (the credit decides the order). The first runs under a scope, so through the exact pass only | section 11, tests | the reader's note: binding the typed text there passed every suite |
+| U4-G | A known limit of R17 for one crafted input (U+0130) | R17 | the reader's note; not run |
+| U4-H | Accepted as built, no requirement text changed: hybrid's nearest pieces are joined to their lists by an inner join (R26: every search row has its list); the oracle computes the lists in every mode and binds the rewritten text in semantic mode too, unused; `Operation.Related` (`related_sessions`) is a lexical search whose seed text is now rewritten like any other | R65, R66 | the author's open points 4 and 5, his list of callers |
+| U4-I | For U5: the "before" side of four cases of `SearchRulesPostgresTest` reads `ch_search_chunks.document` as `TestPublications.scala:17`, `:21` write it; `chronicle/scripts/ann-recall-probe.py:42-43` mirrors the semantic leg with `ch.document` | section 12, the row of U5 | the author's requests |
+| U4-J | Not run by anybody: phase H of `test-upload-bounds.sh` (60 GiB, hours); the oracle's edit there compiles, and its rewrite equals the prototype on 200,000 generated texts. `test-ann-budget.sh` was run once on the unit's head before the corrections: 15 checks, none failed | section 12, harness scripts | the author's report |
+| U4-K | Three of the 15 mutations survived the unit's tests on its first head: the lexical score bound with the typed text, hybrid's ranking bound with the typed text, and hybrid's lexical leg without its limit. No "Tests" paragraph names these cases, so none blocked the landing. The correction of U4-F added a case for the second; cases for the other two are added after the landing, and the three mutations are run again (`…/campaign/review-u4/mutation-mapping.md`, "Second run") | section 11, tests | the mutation run |

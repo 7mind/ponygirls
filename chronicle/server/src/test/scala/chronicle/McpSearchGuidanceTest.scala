@@ -51,6 +51,7 @@ class McpSearchGuidanceTest extends munit.FunSuite {
     def description(name: String): String=tool(name).hcursor.get[String]("description").toOption.get
     def field(name: String,key: String): String=tool(name).hcursor.downField("inputSchema").downField("properties").downField(key).get[String]("description").toOption.getOrElse("")
     includes(field("search_sessions","query"),"websearch_to_tsquery('english'", "implicit AND", "quoted phrases", "uppercase OR", "leading minus", "parentheses", "NOT", "field:colon", "natural language", "lexical leg only", "not a hard semantic filter")
+    includes(field("search_sessions","query"),"Each term and phrase is cut into words at every character that is not a letter or a digit (gateway_deploy.py is the phrase gateway deploy py); passages are indexed by the same cut and by the parts of camel-case names.")
     includes(field("search_sessions","mode"),"lexical", "semantic", "hybrid")
     includes(field("search_sessions","query"),"yolo-profile:", "not supported here", "get_session", "recorded root claim", "not host or launch attestation")
     includes(description("get_session"),"source.discoveryRootId", "recorded named yolo profile", "native", "unrecognized")
