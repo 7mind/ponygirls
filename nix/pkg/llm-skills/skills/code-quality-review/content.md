@@ -36,24 +36,26 @@ structural pack is written out below, and section 7 is its test.
   |---|---|---|
   | `inadmissible` | a cited path or line does not check out | 5 |
   | `admitted` | passed the mechanical checks; nothing decided yet | 5 |
-  | `deferred` | needs a decision only the user can take | 5 |
+  | `deferred` | needs a decision only the user can take | 5, 7 |
   | `alternative` | another record on the same sites went forward | 5 |
   | `untested` | cut by a cap; says nothing about its merit | 5 |
   | `refuted` | reading showed a hard falsifier | 6 |
   | `supported` | no hard falsifier; its checks wait for a spike | 6 |
   | `failed` | a check or a gate failed in the spike | 7 |
   | `confirmed` | measured, checks held, a test notices a fault | 7 |
-  | `confirmed-unguarded` | measured, but no test notices a fault | 7 |
+  | `confirmed-unguarded` | measured, but a planted fault went unnoticed | 7 |
 
 - **What no proposal may be bought with** (unless the hypothesis is about
   exactly that and says so): a test that the patch makes fail or skips, an
   assertion that it removes or loosens, or fewer executed test cases, other
   than cases that test only deleted code; a changed wire format, CLI,
-  configuration key, stored data format or public API; validation, error
-  handling or logging removed at a trust boundary; a dependency edge in a
-  direction the project does not allow; and, where something observes it, an
-  object that changes between per use and shared, a changed order of
-  effects, or a worse cost class on unbounded input.
+  configuration key, stored data format or public API, "public" being the
+  surface that `scope.md` states (section 1); validation, error handling or
+  logging removed at a trust boundary; a dependency edge in a direction the
+  project does not allow; where something observes it, an object that
+  changes between per use and shared, a changed order of effects, or a worse
+  cost class on unbounded input; and, on a path that `scope.md` names as
+  speed-sensitive, a slowdown beyond the factor fixed there.
 - **A new third-party dependency** is never "reuse": it is `deferred`.
 - **Project rules outrank lens cards.** A rule that requires the present
   shape refutes a proposal against it.
@@ -89,18 +91,35 @@ structural pack is written out below, and section 7 is its test.
    '<pattern>' <paths> > <run>/manifest.tsv 2> <run>/baseline.txt`; adjust
    `--test` until test files have the role `test`.
 6. **Partitions.** What one reader can read in full: at most a third of its
-   model's context window, taking tokens as bytes ÷ 3. Usually a cohesive
-   directory; across components, the files of one concern in every
-   component, split by concern and never by component. Production and test
-   code are separate partitions.
-7. **Documents.** List by file what readers read first: instruction files,
-   contracts, rules and recorded decisions of the components in scope.
+   model's context window, taking tokens as bytes ÷ 3 until the first pass
+   has shown the real ratio (code is often denser: one run measured a third
+   more tokens). Usually a cohesive directory; across components, the files
+   of one concern in every component, split by concern and never by
+   component. Production and test code are separate partitions.
+7. **Documents and public surface.** List by file what readers read first:
+   instruction files, contracts, rules and recorded decisions of the
+   components in scope. State per component what its public surface is:
+   which packages of which published artifacts, the command line, wire and
+   stored formats, generated output, documented extension points.
+   Visibility in the language does not settle it; where the repository does
+   not say, ask the user. Name the paths where speed matters and the
+   slowdown factor beyond which a change there fails, or say that there are
+   none. Readers, refuters and spikers get these statements.
 8. **Inner loop.** Per component a build command and a command that runs a
    named subset of its tests and lists the executed cases (the project's
    runner, or a wrapper that says which script it mirrors), safe in several
    work trees at once. Run the tests twice on the frozen commit, in another
    work tree: a case that fails in one run and passes in the other is
-   *flaky*. Note the flaky cases and the host's load in `scope.md`.
+   *flaky*. Note the flaky cases and the host's load in `scope.md`. Keep the
+   result of every executed case of both runs: spikes look their guarding
+   tests up there. Bound the builds, test runs and generation runs that go at
+   a time on the host with a lock in the commands, set from the load you
+   measured; agents that only read do not count against it. Where the code
+   under review generates artifacts (a compiler, a code generator,
+   templates), generate them twice, in work trees other than the frozen one,
+   and record a hash per file. If the two generations are identical, this
+   corpus is a gate of the spikes; if they differ, say so in `scope.md`: it
+   is not a gate.
 9. **Bundles.** One file per partition holding all its files, each under a
    header with its path, lines numbered; one for the documents; one for the
    shared modules that a reuse lens reads. Cut them at file boundaries into
@@ -131,8 +150,16 @@ leads of its lenses and partition.
 ## 3. Plan and budget, then stop
 
 - **Caps**: hypotheses per lens pass (default 10), hypotheses sent to
-  reading, spikes (about as many as you expect to survive reading).
-  Promoted alternatives and second opinions are outside the caps.
+  reading, spikes (about as many as you expect to survive reading). Promoted
+  alternatives and second opinions are outside the caps. After the first
+  partition, give the user the funnel before the caps are final: records
+  returned, admitted and going forward per pass, and the measured cost per
+  record returned; the cost per record read by a refuter and per spike and
+  the wall time of a spike, measured on a few records of that partition or
+  marked as estimates; and for each cap you offer, a number per class or a
+  threshold on predicted effect, the records and the spend it implies per
+  stage. Readers and refuters produce candidates; only spikes produce the
+  working set, and they are the slowest stage.
 - **Allocation.** One reader per lens or, under a budget, one per affinity
   group of the pack: in one comparison the groups cost half as much and
   reached nine tenths of the topics. The reader model is the largest cost
@@ -145,8 +172,11 @@ leads of its lenses and partition.
 - **Plan**: commit, paths, exclusions, baseline, partitions, readers and
   lenses, models, caps, expected cost. Wait for the user's go-ahead unless
   the request fixed scope and budget.
-- At most five agents at a time. Put one partition through every lens first
-  and look at the numbers (section 10) before the others.
+- At most five agents whose answers you judge (readers, refuters, spikers,
+  patch reviewers) at a time. An agent that only runs queue scripts and
+  waits is a clerk and is not counted; where a nested agent runs on its
+  parent's model, use one clerk per model. Put one partition through every
+  lens first and look at the numbers (section 10) before the others.
 
 ## 4. Lens passes
 
@@ -158,15 +188,19 @@ You review code read-only. Edit nothing.
 Tree: <frozen work tree, absolute path>, commit <sha>. Partition: <paths>.
 Read first, in full and in order: <documents bundle parts>; <partition
 bundle parts>; <shared-modules bundle, for reuse lenses>. Open other files
-of the tree as you need them.
+of the tree as you need them. Read the parts in batches of about ten read
+calls in one turn, and batch your follow-up lookups the same way.
 Lens (apply only this one): <lens card, verbatim>
 Out of scope: <the pack's list>
+Public surface and speed-sensitive paths: <the statements of section 1.7>
 Leads (where to look; not findings): <lead files of this lens>
 Refuted or failed in earlier runs (do not repeat without new evidence):
 <list, or none>
 Return a JSON array of at most <N> hypothesis records in the schema below,
 largest predicted effect first. An empty array is a valid answer.
 - One intervention per record; independent changes are separate records.
+  Name in it every edit the change needs outside the sites: callers,
+  bindings, constructor parameters, documents.
 - Every site carries an `anchor`: one line of the cited range copied
   verbatim, or at least 30 consecutive characters of a long line.
 - List every difference between the sites, also the harmless-looking ones.
@@ -177,7 +211,9 @@ largest predicted effect first. An empty array is a valid answer.
 - Name the guarding tests by file and case.
 After the array: per Look-for item of the card one line (found, with ids;
 looked and found nothing; not looked); one line per candidate you set
-aside, with the reason; the bundle parts and files you did not read in full.
+aside, with the reason; one line per suspected defect, and per test, check
+or script that nothing invokes, with path and lines and what you saw; the
+bundle parts and files you did not read in full.
 ```
 
 Hypothesis record (the `predicted` field is the pack's):
@@ -220,7 +256,9 @@ Mechanical checks first: they remove invented material.
    cited range (check with a script; never paste an anchor into a shell
    command). An `existing` that names a repository path exists and carries a
    matching anchor; it may lie outside the scope. Every falsifier has a kind
-   and a check, and every guard that names a file names one that exists.
+   and a check, and every guard that names a file names one that exists (a
+   partial path counts when exactly one tracked path ends with it at a
+   boundary between path components).
    What fails is `inadmissible`, with the reason; do not repair a record.
    What passes is `admitted`. A site in an `unmeasured` format cannot be
    spiked.
@@ -247,11 +285,16 @@ Mechanical checks first: they remove invented material.
    by precedence (delete, reuse, library, generalize, new) and the others
    are `alternative`; when it is refuted or fails, the next goes forward. A
    record that spans separate clusters is `alternative` to each. Opposite
-   interventions on the same sites (merge them, split it) are rivals: both
-   go forward.
+   interventions on the same sites (merge them, split it; inline it, extract
+   it) are rivals: both go forward. Two ways to the same end, such as reuse
+   and a new helper for the same copies, are not rivals: precedence decides.
+   Whoever marks a rival pair quotes both interventions.
 5. **By-products.** Copies that differ where one looks wrong, and other
    suspected defects, go into `defects.md` with path and lines, for the
-   project's defect procedure. They are not a status.
+   project's defect procedure. They are not a status. A test, check or
+   script that nothing invokes is a by-product as well: record it with what
+   it says about how it is run, and do not run it for this purpose. It is
+   dead weight only when shown redundant.
 6. **Rank and cut.** Inside each class rank by predicted effect, production
    and test together, lower risk first among equals. Fill the cap for
    reading by taking the best remaining record of each class in turn, in
@@ -273,7 +316,9 @@ history of its sites as files.
 Check this change hypothesis by reading. Read-only. Tree: <frozen work tree>, commit <sha>.
 Scope: sites may lie in <paths>; say so if the change needs an edit elsewhere.
 <claim, sites, existing, intervention, predicted>
-<what no proposal may be bought with, from section 0; the pack's and the lens's falsifiers>
+<what no proposal may be bought with, from section 0; the public surface and
+ the speed-sensitive paths, from section 1.7; the pack's and the lens's
+ falsifiers>
 1. Read every site in full and list the differences between them yourself.
 2. Hard falsifiers, which reading can show. The change is not feasible: a
    symbol is missing at the locked version, the runtime or the packaging
@@ -297,14 +342,20 @@ Scope: sites may lie in <paths>; say so if the change needs an edit elsewhere.
    step 3.
 6. Name the tests that exercise these sites, by file and case, or say that
    you found none.
+7. If the hypothesis removes test cases or assertions that cover code which
+   stays: for each removed case and each removed assertion name the remaining
+   one that implies it, or say that none does. A fault that only a removed
+   case would catch counts when it is a fault of the code under test, in code
+   that stays; a fault in a helper of the test file does not.
 Verdict: `refuted` (a hard falsifier observed that no correction of the
 wording or of the site list removes); `reword` (the change stands but cannot
 be carried out as worded: it would not compile, a caller is missing from the
 sites, or it holds at all sites but one or two; give the correction and
-answer steps 2 to 6 for it); otherwise `not-refuted`.
+answer steps 2 to 7 for it); otherwise `not-refuted`.
 Return the verdict; your differences; each hard falsifier with its outcome;
-the two token counts; the behaviour checks; the guarding tests; what you
-read. Propose no improvements.
+the two token counts; the behaviour checks; the guarding tests; for step 7
+the remaining case or assertion per removed one; what you read. Propose no
+improvements.
 ```
 
 **Ledger.** Per hypothesis keep one list of all falsifiers: the reader's and
@@ -313,19 +364,50 @@ refuter's. A hard one that the refuter did not settle goes back to it once.
 A behaviour check is `unchecked` until a spike has run it.
 
 **Accepting a kill.** Read the cited lines, or redo the count, of every
-`observed`. A question of behaviour is no kill: move it to the checks. If
-you doubt a kill for another reason, give that one falsifier to a second
-refuter; the record stays `admitted` meanwhile. Two `observed` refute;
-otherwise the entry is `unchecked`, goes to the spike with the record, and
-is decided on the patch (section 7). A
-rule you want to apply to verdicts goes into `scope.md` before you read
+`observed`, and record one decision per falsifier, with its reason:
+
+- *accept*: the lines show it.
+- *behaviour*: a question of behaviour is no kill; move it to the checks.
+- *not a kill by rule*, in these cases only, each for one kind of claim: a
+  missing site or a wrong count, when the corrected site list or count
+  leaves nothing of the falsifier (the verdict is `reword`); a claim that
+  something is public, when the statement of section 1.7 does not count
+  that surface as public; a claim that something still uses the code, when
+  every use cited lies inside the code the hypothesis deletes or is an edit
+  the intervention names. A falsifier of any other kind is never set aside
+  this way. Ask the same refuter, if it is still open, for its verdict
+  without that point.
+- *doubt*, for anything else you do not accept: give that one falsifier to a
+  second refuter; the record stays `admitted` meanwhile. Two `observed`
+  refute; otherwise the entry is `unchecked`, goes to the spike with the
+  record, and is decided on the patch (section 7).
+
+A rule you want to apply to verdicts goes into `scope.md` before you read
 them, and applies to all of them.
 
-One accepted hard falsifier makes the hypothesis `refuted`. `reword`
-corrects the record, marked as the refuter's correction; the corrected
-record passes steps 1, 2 and 4 of section 5 again. Everything else is
-`supported`, with its checks. A hypothesis whose counted gain is under 40
+One accepted hard falsifier makes the hypothesis `refuted`. Everything else
+is `supported`, with its checks. A hypothesis whose counted gain is under 40
 tokens is *thin*: it is spiked only if slots are left over.
+
+**Rewording** is common (one run saw three records in ten reworded), so it
+has its own loop. `reword` makes a new record beside the original (`<id>~r`):
+the corrected intervention and site list, marked as the refuter's correction;
+the original becomes `alternative` to it. The new record passes steps 1, 2
+and 4 of section 5 again. The new record is read once more, with a fresh
+context and, where available, on another model than the one that worded the
+correction; say in the report when it was the same. A second correction is
+recorded as the record's wording and passes steps 1, 2 and 4 again; the
+record then goes forward as `supported`, with the caveat that its last
+wording was not read by a refuter. A falsifier you doubt still gets its
+second refuter.
+
+**Hypotheses that remove tests** are decided by redundancy, not by the list
+of section 0 alone: every removed case or assertion must be implied by one
+that stays (step 7 of the brief). This concerns cases and assertions that
+cover code which stays; those that test only deleted code go with it, as
+section 0 says. A removed case or assertion that covers remaining code and
+that nothing implies is an observed hard falsifier; when keeping it removes
+the falsifier, the verdict is `reword`.
 
 ## 7. Spikes
 
@@ -333,8 +415,12 @@ Only a spike settles behaviour. Spike `supported` hypotheses in the order in
 which section 5 took them, thin ones last, until the cap is used; what is
 not spiked stays `supported`, with the reason. Each spiker gets one
 hypothesis, its own work tree of the frozen commit, and a scratch directory
-of its own that you create and name in the brief. On a loaded host, or where
-the commands are not safe side by side, spikes run one at a time.
+of its own that you create and name in the brief. Where the commands are
+not safe side by side, spikes run one at a time. On a loaded host they run
+one at a time as well, unless every build, test and generation command of
+a spike goes through the lock of section 1.8: then they may run side by
+side, a failure that the patch does not explain is rerun alone before it
+counts, and timing is measured with no other run of the review in progress.
 
 ```text
 Implement exactly this one change in your own work tree of commit <sha>.
@@ -343,13 +429,18 @@ Keep the formatting of the surrounding code.
 Scratch directory, yours alone: <path>. Build output, test reports and
 measurement files go there or stay inside your work tree. Write nowhere else.
 <record; its ledger; the guarding tests; the flaky cases from scope.md; what
- no proposal may be bought with, from section 0; the pack's pass condition;
- paths of measure.py and of the baseline manifest; the inner-loop commands>
+ no proposal may be bought with, from section 0; the public surface and the
+ speed-sensitive paths, from section 1.7; the pack's pass condition; paths
+ of measure.py, of the baseline manifest, of the baseline results per
+ executed case and of the corpus hashes, where the corpus is a gate;
+ the inner-loop commands>
 0. Before editing, run the tests that cover the sites with the subset command
-   and keep the list of executed cases. The guarding tests of the record must
-   be in it; if they are not, find the suites that run them. If a case that
-   is not flaky fails, stop: `failed`, baseline not green. If no test covers
-   the sites, say so and go on.
+   and keep the list of executed cases; where the brief names the results
+   of the baseline runs per case, look the cases up there instead. The
+   guarding tests of the record must be in it; if they are not, find the
+   suites that run them. If a case that is not flaky fails, or failed in a
+   baseline run, stop: `failed`, baseline not green. If no test covers the
+   sites, say so and go on.
 1. Make the smallest patch that implements the intervention at the stated
    sites, and stage it (`git add -A`) before building anything.
    Documentation that the project's rules require for the change belongs to
@@ -362,51 +453,80 @@ measurement files go there or stay inside your work tree. Write nowhere else.
 3. Run every behaviour check of the ledger on the base commit and with the
    patch; where the ledger names a dependent without a runnable check, write
    one. A check that passes on the base and fails with the patch, by the
-   rerun rule of step 2 where it is a test, is an observed falsifier. A probe you had to build because nothing in the
-   repository observes the difference shows that the difference exists, not
-   that anything depends on it: report it as an open point. Say which checks
-   you could not run, and why. Afterwards delete your checks, or stage those
-   the project should keep, and say which.
+   rerun rule of step 2 where it is a test, is an observed falsifier. A probe
+   you had to build because nothing in the repository observes the difference
+   shows that the difference exists, not that anything depends on it: report
+   it as an open point. Say which checks you could not run, and why. Where
+   the brief names a baseline corpus of generated artifacts, generate them
+   and compare: identical byte for byte unless the hypothesis states the
+   difference; list the files that differ. If any edit of the patch lies on a
+   path that the brief names as speed-sensitive, time the changed operation
+   on the base commit and with the patch, alternately, and report the ratio.
+   Afterwards delete your checks, or stage those the project should keep, and
+   say which.
 4. `git status --porcelain` must show the staged patch and nothing else.
    Measure from the root of your work tree: `python3 <measure.py> --compare
    <baseline manifest> > <scratch directory>/after.tsv`. Every file of the
    patch must be a row of the baseline manifest or of `after.tsv`; name any
    that is not: it is not measured.
-5. Negative control: put one deliberate fault into the changed code path,
-   confirm that a test fails, remove the fault. If nothing fails, or no test
-   covered the sites in step 0, say `unguarded`. A pure deletion has no
-   changed path: search the whole repository again for references to the
-   deleted names and build every component that could refer to them. If the
-   patch removes tests that also reached production code which stays, put a
-   fault into that code: a remaining test must fail, otherwise the verdict
-   is `failed`.
+5. Negative control: put one deliberate fault into each function, branch or
+   table row that the patch rewrites and that can fail by itself; confirm
+   for each that a test fails; remove the faults. Report per fault what
+   noticed it: a test assertion, a compile error of generated code, or
+   nothing. If a fault goes unnoticed, or no test covered the sites in step
+   0, say `unguarded` and name the paths. A pure deletion has no changed
+   path: search the whole repository again for references to the deleted
+   names and build every component that could refer to them. If the patch
+   removes tests that also reached production code which stays, put a fault
+   into each part of that code that a removed case exercised: a remaining
+   test must fail for each, otherwise the verdict is `failed`.
 Report `failed` when a falsifier is observed; when the tests pass only after
 changing behaviour or a test; when edits beyond the stated sites cancel the
 gain; when the pack's pass condition is not met; or when code moved into a
-file the script does not measure.
+file the script does not measure. If instead literals repeated in code
+moved into one new data file that the script does not measure, report
+`deferred`, with the script's numbers and the lines of the new file: the
+owner decides whether such a file counts.
+When a failure is confined to sites or cases that the patch could leave
+out, say so and name them. Do not narrow the patch yourself.
 Return: verdict; each command with its exit status; the comparison output;
 the executed-case comparison with every rerun; the outcome of each check;
-the negative-control result; open points; deviations from the hypothesis.
-Leave the patch staged in your work tree.
+the negative-control result per fault; open points; deviations from the
+hypothesis; defects you saw and did not fix, with path, lines and how each
+was observed. Leave the patch staged in your work tree.
 ```
 
 **Patch review.** Take each patch from the spiker's work tree (`git diff
---cached <sha>`) and measure it yourself. Someone who did not write it (you,
-or a refuter) reads it against section 0, against the lens card's criteria,
-now on the code as written, and for what it newly introduces: a flag
-parameter, a shared object that was per use, a loop inside a loop over the
-same data, a changed order, a swallowed error. A hard violation makes the
-hypothesis `failed`. A suspected change of behaviour is not judged by
+--cached <sha>`), apply it to a clean copy of the frozen commit and measure
+it there yourself; where the scoped loop is cheap, run it there as well: the
+spiker's run is a claim. Keep the spiker's session and work tree until the
+review is in. Someone who did not write it (you, or a refuter) reads it
+against section 0, against the lens card's criteria, now on the code as
+written, and for what it newly introduces: a flag parameter, a shared object
+that was per use, a loop inside a loop over the same data, a changed order, a
+swallowed error. A hard violation makes the hypothesis `failed`. One that you
+doubt goes to a second reviewer; you do not weigh two readings yourself. If
+the second reviewer observes it too, the hypothesis is `failed`; if not, it
+is `deferred`: the entry quotes both readings and the owner decides. When a
+violation or a failed gate is confined to sites or cases that the change
+could leave out, the hypothesis is `failed` as worded, and the narrowed
+change becomes a corrected record (`<id>~r`, section 6): `supported`, with
+what the spike showed. A suspected change of behaviour is not judged by
 reading here either: it goes back to the spiker once, as a check to run on
-the base commit and with the patch.
+the base commit and with the patch. When the spiker is gone, run the check
+yourself or list the suspicion as an open point.
 
 Results: `confirmed`; `confirmed-unguarded` (it needs a test that notices a
 fault before it is applied; for a pure deletion the reference search and the
-builds stand in for that test, and the result is `confirmed`); or `failed`,
-with the reason. Checks not run, reruns and open points are written into the
-record and listed with the result; they do not change it and are the user's
-to weigh. Store each patch as `spikes/<id>.patch` with its base commit.
-Nothing is merged from a spike here.
+builds stand in for that test, and the result is `confirmed`); `deferred`,
+when repeated literals moved into a data file that the script does not
+measure, or when two reviewers disagree about a hard violation; or `failed`,
+with the reason. An identical generated corpus shows that the patch keeps the
+output for the configurations generated; it does not guard the changed path,
+which the negative control decides. Checks not run, reruns and open points
+are written into the record and listed with the result; they do not change it
+and are the user's to weigh. Store each patch as `spikes/<id>.patch` with its
+base commit. Nothing is merged from a spike here.
 
 ## 8. Working set and report
 
@@ -414,20 +534,30 @@ The working set is every `confirmed` and `confirmed-unguarded` hypothesis.
 Generate both files with a script from the records, `passes.tsv` and
 `defects.md`, so that counts cannot drift from statuses.
 
+**Applied together.** Apply the working set to one clean copy of the frozen
+commit in the order of section 9 and, inside a class, the larger measured
+effect first, then by id; report the order. Say which patches apply and which
+change lines that an earlier one changed; measure that tree: this is the
+measured total. Run the whole loop on it once. Two patches that each pass may
+fail together; what the run finds is an open point of the entries involved
+and changes no verdict.
+
 `report.md` is what the user reads: a summary in one paragraph and the scope
 (commit, paths, exclusions, baseline, partitions, lenses, models); then
 
 1. the working set: id, lens, intervention, sites, measured effect, status,
    checks run, checks not run and open points, guarding tests, risk, and the
-   measured total (effects on shared sites do not add up);
+   measured total of the tree with the working set applied together (the
+   sum of the entries overstates it);
 2. the candidates: every `supported` hypothesis with its predicted effect,
-   its open checks and why it was not spiked; and the calibration: the
+   its open checks and why it was not spiked, marked where it shares lines
+   with an entry of the working set; and the calibration: the
    median of measured ÷ predicted change in lines over the spikes, with
    their number;
 3. what is `deferred`, with the decision the user has to take;
 4. `refuted` and `failed`, one line each with the falsifier or the reason,
    so that nobody proposes them again;
-5. suspected defects, from `defects.md`;
+5. suspected defects, from `defects.md` and from what the spikers saw;
 6. the residue in numbers, the yield per lens by status, and the cost per
    stage: agents, tokens and cost as your tools report them, wall time, and
    what they do not report;
@@ -446,7 +576,8 @@ Work under the project's change procedure, one hypothesis per commit, in the
 order deletions, reuse, library use, generalization, new abstractions.
 `confirmed`: re-apply the spike patch if its base still matches, otherwise
 implement again. `supported`: run section 7 first. `confirmed-unguarded`:
-first add a test that fails under the negative control, as its own commit.
+first add, as its own commit, a test for each path named as unguarded that
+fails under that path's fault.
 Applying one hypothesis voids every other one on the same sites until it has
 been tested again on the new tree. Finish with the project's completion
 gate, report the measured total and what was skipped, and remove the spike
@@ -472,6 +603,29 @@ because of which proposals you like.
 - Nothing admissible on two partitions: park the lens and report the leads
   it leaves unfollowed. Empty or truncated answers: fewer agents at a time,
   or smaller partitions.
+
+## Scripts of a run
+
+Only `measure.py`, below, ships with this text. A run of any size needs
+more, written or reused per run and kept in the run directory; without them
+the supervisor does by hand what section 0 tells it to script. Each reads
+and writes the files of section 1.3. Test them on the first partition
+before the others run.
+
+- **Admission** (5.1): anchors, paths, guards; sets the status and reason.
+- **Clustering** (5.3, 5.4, 5.6): overlap by file and line range, twins,
+  precedence, the cap; again for each reworded record.
+- **Ledger and queue of refutation** (6): one row per falsifier with kind,
+  source, outcome and your decision; batches for refuters; rewords as new
+  records; the count of readings per proposal.
+- **Spike queue and briefs** (7), and **verification**: apply the patch to a
+  clean copy, measure, run the scoped loop, compare the executed cases with
+  the baseline lists and the generated corpus with the baseline hashes.
+- **Report** (8), with the tree of the working set applied together.
+
+Writers of `hypotheses.jsonl` take a file lock. Do not change a script
+while a run that uses it is in progress. Times written into `scope.md` are
+read from the clock.
 
 ## Lens pack: structure
 
@@ -552,7 +706,9 @@ Each card goes to a reader verbatim; its falsifiers also go to the refuter.
   concurrency, limits.
 - **Falsifiers.** The symbol does not exist at the locked version. An edge
   case differs and a test or caller depends on it. The replacement is not
-  available in that runtime, or has a worse cost class on unbounded input.
+  available in that runtime, has a worse cost class on unbounded input, or
+  is slower beyond the stated factor on a path that `scope.md` names as
+  speed-sensitive.
 
 ### missing-abstraction
 
@@ -588,9 +744,11 @@ Each card goes to a reader verbatim; its falsifiers also go to the refuter.
   single form that replaces them (data table, value, type or function
   parameter, generic component), and its callers.
 - **Falsifiers.** More than about three variation points, or any flag or mode
-  parameter that selects behaviour. Variants with separate histories. A form
-  that needs casts, reflection or dispatch on strings. Materially worse type
-  errors or stack traces.
+  parameter that selects behaviour. Variants that changed apart after they
+  were introduced, for different reasons, in at least two commits;
+  introduction by separate commits alone does not count. A form that needs
+  casts, reflection or dispatch on strings. Materially worse type errors or
+  stack traces.
 
 ### abstraction-fitness
 
@@ -609,7 +767,8 @@ Each card goes to a reader verbatim; its falsifiers also go to the refuter.
   that enforce a policy. Shapes a framework requires. Published contracts.
 - **Record must state.** The intervention as one of inline, delete, split by
   caller group, move to the owner, narrow the interface; and the callers.
-- **Falsifiers.** A second implementation exists or is documented as planned.
+- **Falsifiers.** For removing or inlining an interface: a second
+  implementation exists or is documented as planned.
   For an inlining: the abstraction has two or more callers, so its body
   would be copied. A consumer relies on an invariant that the wrapper
   enforces.
@@ -652,11 +811,15 @@ Each card goes to a reader verbatim; its falsifiers also go to the refuter.
 - **Skip.** Use by name at run time (reflection, string dispatch, discovery
   by a container, serialization, entry points, templates, SQL). Public and
   wire contracts and stored data. Checks at a trust boundary. Anything a
-  runbook or document tells a person to run. Comments.
+  runbook or document tells a person to run, the file's own header or
+  docstring included. A test, check or script that nothing invokes, unless
+  it is shown redundant: it is a by-product (section 5.5). Comments.
 - **Record must state.** The proof of non-use: the name searched as text in
   code, scripts, build, deployment and documentation files, the entry points
   checked, the producers and stored data checked; for code that only tests
-  use, the tests that go with it and what else those tests exercise.
+  use, the tests that go with it and what else those tests exercise. For a
+  file: what it says itself about how it is run. For a removed test case:
+  the remaining case that implies it.
 - **Falsifiers.** A reference from outside the code proposed for deletion. A
   stored datum or a client version that still needs the path. An error text,
   log line or metric that something consumes.
@@ -835,8 +998,12 @@ for part, role in sorted({k[:2] for k in total}):
 - A smaller codebase is not the goal when it costs a contract, a guard or a
   reader's understanding; section 0 decides, not the total.
 - A review can end with little found. In three runs on one repository the
-  confirmed changes were 0.2% to 1.2% of the production lines read.
+  confirmed changes were 0.2% to 1.2% of the production lines read; in a
+  full run on another, the patches that applied together removed 1.4% of
+  the production lines and 4.1% of the test lines.
 
-Status: v0.6. Versions 0.3 to 0.5 were each run once, on one repository.
-This version is a trim of v0.5 with the rules those runs called for; it has
-been run once, on a second repository.
+Status: v0.7, a draft. Versions 0.3 to 0.5 were each run once, on one
+repository. v0.6, a trim of v0.5 with the rules those runs called for, was
+run once on a second repository and once in full (947 records, 40 spikes)
+on baboon. This version adds the rules that the last run called for; it has
+not been run.
