@@ -6,7 +6,7 @@ import haystack.retrieval.ProjectionPolicy
 import ponygirls.auth.IndexingPolicy
 import ponygirls.clickhouse.{ClickHouseWait,Endpoint}
 import ponygirls.runtime.{DatabaseWait,JdbcConfig,JdbcLimits,JdbcPoolSizing}
-import ponygirls.retrieval.{EmbeddingEndpoint,EmbeddingManifest,EmbeddingSpace,EmbeddingTransport,JsonHttp,RetrievalChecks}
+import ponygirls.retrieval.{EmbeddingEndpoint,EmbeddingManifest,EmbeddingSpace,EmbeddingTransport,HttpEmbeddingService}
 import io.circe.{Json,HCursor}
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
@@ -64,15 +64,6 @@ object Config {
   private val DefaultMaxUsers=100
   private val DefaultEnrollmentTtlSeconds=86400L
   private[haystack] def fail():Nothing=throw Fault("config","invalid service configuration")
-  /** The port of a URL that names none, by scheme. */
-  private val SchemePorts=Map("http"->80,"https"->443)
-  /** Scheme, host and port of a full HTTP URL (else `config`). It is the rule by which `HttpEmbeddingService.reported`
-    * compares a manifest URL with its operation's, which that module keeps to itself: the credential of the operation
-    * is sent to the manifest URL. `StartupConfigTest` holds the two verdicts equal. */
-  private def origin(url:String)={
-    val uri=JsonHttp.operationUri(url);val scheme=uri.scheme.fold("")(_.value)
-    (scheme,uri.host,uri.port.getOrElse(SchemePorts(scheme)))
-  }
   private def expand(raw:String):String={
     val prefix="$CREDENTIALS_DIRECTORY/"
     if(!raw.startsWith(prefix))raw
@@ -143,14 +134,13 @@ object Config {
       if(declared)EmbeddingConfig.Declared(transport.endpoint(EmbeddingSpace(get[String](e,"model"),get[String](e,"revision"),number[Int](e,"dimensions"),get[Boolean](e,"sendDimensions"),get[String](e,"queryPrefix"),get[String](e,"documentPrefix"),get[String](e,"normalization"))))
       else EmbeddingConfig.Reported(transport,get[String](e,ManifestUrlKey))
     }
-    // What the embedding service of the block refuses where it is constructed, refused here under the same codes, so
-    // that `check-config` tells what a start would: an endpoint or a transport outside its bounds, a declared space
-    // outside a manifest's, and a manifest URL that is no full HTTP URL or not of the operation's origin.
+    // What the embedding service of the block refuses where it is constructed, refused here by the shared code's own
+    // checks and under its codes, so that `check-config` tells what a start would: an endpoint or a transport outside
+    // its bounds, a declared space outside a manifest's, and a manifest URL that is no full HTTP URL or not of the
+    // operation's origin.
     embedding.foreach {
       case EmbeddingConfig.Declared(endpoint)=>endpoint.validate();EmbeddingManifest(endpoint.space,None).validate()
-      case EmbeddingConfig.Reported(transport,manifestUrl)=>
-        transport.validate()
-        RetrievalChecks(origin(manifestUrl)==origin(transport.operationUrl),"config","the manifest URL is not of the embedding operation's origin")
+      case EmbeddingConfig.Reported(transport,manifestUrl)=>HttpEmbeddingService.check(transport,manifestUrl)
     }
     val concurrent=number[Int](r,"maxConcurrent");val queued=number[Int](r,"maxQueued");val batch=number[Int](r,"batchSize")
     if(concurrent<1||concurrent>32||queued<0||queued>1024||batch<1||batch>1024)fail()
