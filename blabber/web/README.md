@@ -167,8 +167,12 @@ room at its message, or "Back to results" when retention removed it).
   way where the masthead's row has no room for the current room's id (the row keeps its right padding: the label is cut
   before the row's last control enters it). A dialog that names a room (Join, Remove, Archive, Unarchive) breaks the id
   inside its heading and its sentences instead: the person confirms an act on that room and reads its id whole. Recorded
-  limit: above 720 px the switcher's menu starts behind the brand's name, whose width no token holds, and is not
-  bounded: with an id of 63 letters "w" it reaches beyond a viewport of 721 to 869 px.
+  limits of the switcher's menu: its bound in the narrow layout is the viewport's width, which includes a classic
+  vertical scrollbar, so in a window that shows one (a desktop browser, a page taller than the window) a menu that
+  reaches the bound ends the scrollbar's width beyond the row: with a scrollbar of 15 px, 7 px beyond the width beside
+  it, and the document overflows by as much while the menu is open; above 720 px the menu starts behind the brand's name,
+  whose width no token holds, and is not bounded: with an id of 63 letters "w" it reaches beyond a viewport of 721 to
+  869 px.
 - **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one, set by `rate-limited` and
   `unavailable` alike on every route, reads and acts. Nothing of that route is sent before it, Retry included (it
   shows the wait); an act asked for meanwhile is refused by the page, a read is sent once at the deadline; a read mark
@@ -437,7 +441,8 @@ page, where the row leaves the menu less than its minimum; the Join dialog (also
 the Archive dialog and the Remove dialog, at 390 and at 1440 px, are not wider inside than their box and not scrolled
 sideways, the id wrapped whole; at 721 px, the narrowest wide layout, the masthead's row on the room's page is not wider
 than its content box, the switcher's button with the id in its title and the account button inside the viewport. Every
-label that is cut is one line that ends in an ellipsis (the computed `text-overflow`).
+label that is cut is one line that ends in an ellipsis (the computed `text-overflow`). Like every browser case these run
+in a viewport without a classic scrollbar (Playwright hides scrollbars in a headless Chromium).
 
 What this test double does not exercise: the real server and its account transport (the account plane answers
 sign-in, sign-out and the degraded account read, and where a case asks for it the policy, the profile, a password change,

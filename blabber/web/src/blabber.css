@@ -23,7 +23,9 @@
   .room-switch-btn { max-width: 150px; padding: 0 var(--space-2); }
   /* A room id has up to 63 characters: the switcher's menu ends where the masthead's row does, and an entry is cut there
    * (its title holds the id whole). The menu starts behind the row's padding, the brand mark (24 px wide: the shared
-   * .brand-mark) and one gap; what the row has left bounds the menu, and the menu's minimum too where it is less. */
+   * .brand-mark) and one gap; what the row has left bounds the menu, and the menu's minimum too where it is less. The
+   * row's width is taken as the viewport's (100vw), which includes a classic vertical scrollbar: in a window that shows
+   * one the menu ends the scrollbar's width beyond the row. */
   .room-switch .menu { --bb-menu-max-w: calc(100vw - 2 * var(--space-2) - 24px - var(--space-1)); min-width: min(var(--bb-menu-min-w), var(--bb-menu-max-w)); max-width: var(--bb-menu-max-w); }
   .conn { padding: 0 var(--space-2); }
 }
