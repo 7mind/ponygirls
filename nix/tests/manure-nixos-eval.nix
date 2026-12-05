@@ -214,6 +214,20 @@ let
   allAssertions = c: lib.all (a: a.assertion) c.assertions;
   bindingLauncher = mode: (bindingConfig { rootBindingMode = mode; }).systemd.services.manure.serviceConfig.ExecStart;
 
+  # The embedding endpoint by who states the identity of what it serves: the configuration (declared, the seven
+  # members of the embedding space) or the embedding service (reported, `manifestUrl` in their place).
+  embeddingRest = {
+    operationUrl = "http://127.0.0.1:8081/v1/embeddings"; credentialFile = "/run/secrets/embedding-key"; deadlineMs = 30000; maxResponseBytes = 1048576; maxBatch = 16; maxInputBytes = 16384; maxRequestBytes = 1048576;
+    maxConcurrent = 2; maxQueued = 8; batchSize = 4; leaseSeconds = 120; pollIntervalMs = 500;
+  };
+  embeddingSpace = { model = "fixture-embedding"; revision = "fixture-v1"; dimensions = 384; sendDimensions = false; documentPrefix = "passage: "; queryPrefix = "query: "; normalization = "cosine"; };
+  embeddingManifest = { manifestUrl = "http://127.0.0.1:8081/v1/embeddings/manifest"; };
+  embeddingRule = "smind.services.manure: embedding states either manifestUrl (the embedding service reports its identity) or all of model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix and normalization (the configuration declares it), never both and never neither.";
+  withEmbedding = embedding: bindingConfig { inherit embedding; };
+  embeddingFailures = embedding: map (a: a.message) (lib.filter (a: !a.assertion) (withEmbedding embedding).assertions);
+  # The block as the template holds it: the credential's place in the unit's directory, which the launcher names again.
+  templated = embedding: embedding // { credentialFile = "/run/credentials/manure.service/embedding-key"; };
+
   apiVhost = full.services.nginx.virtualHosts."artifacts.example.net";
   contentVhost = full.services.nginx.virtualHosts."content-content.example.net";
   apiLoc = apiVhost.locations."/";
@@ -368,6 +382,16 @@ assert full.networking.firewall.allowedTCPPorts == [ ];
 assert !(noProxy.services.nginx.virtualHosts ? "artifacts.example.net");
 assert noProxy.networking.firewall.allowedTCPPorts == [ ];
 assert noProxy.systemd.services.manure.description != "";
+# An embedding endpoint states its identity in exactly one way: every member of the space, or `manifestUrl` alone.
+# Both at once, neither, and a space with a member missing are refused with the rule, which names the options; no
+# endpoint and either kind are accepted, and the unit loads the endpoint's key for either. (What each kind renders:
+# the build below.)
+assert embeddingFailures null == [ ] && embeddingFailures (embeddingRest // embeddingSpace) == [ ] && embeddingFailures (embeddingRest // embeddingManifest) == [ ];
+assert embeddingFailures (embeddingRest // embeddingSpace // embeddingManifest) == [ embeddingRule ] && embeddingFailures embeddingRest == [ embeddingRule ];
+assert lib.all (member: embeddingFailures (embeddingRest // embeddingManifest // { ${member} = embeddingSpace.${member}; }) == [ embeddingRule ]
+  && embeddingFailures (embeddingRest // builtins.removeAttrs embeddingSpace [ member ]) == [ embeddingRule ]) (builtins.attrNames embeddingSpace);
+assert lib.all (embedding: builtins.elem "embedding-key:/run/secrets/embedding-key" (withEmbedding embedding).systemd.services.manure.serviceConfig.LoadCredential)
+  [ (embeddingRest // embeddingSpace) (embeddingRest // embeddingManifest) ];
 # Negative cases: each fails some assertion or throws; which assertion is not checked.
 assert !noUsers.success;
 assert !httpProd.success;
@@ -386,7 +410,11 @@ pkgs.runCommandLocal "manure-nixos-eval-test"
 {
   # Realized template: grep the actual bytes (credential names only;
   # no digest material, no /run/secrets paths).
-  nativeBuildInputs = [ pkgs.python3 ];
+  nativeBuildInputs = [ pkgs.python3 pkgs.jq ];
+  declaredLauncherBin = (withEmbedding (embeddingRest // embeddingSpace)).systemd.services.manure.serviceConfig.ExecStart;
+  reportedLauncherBin = (withEmbedding (embeddingRest // embeddingManifest)).systemd.services.manure.serviceConfig.ExecStart;
+  declaredEmbedding = builtins.toJSON (templated (embeddingRest // embeddingSpace));
+  reportedEmbedding = builtins.toJSON (templated (embeddingRest // embeddingManifest));
   anchoredLauncherBin = bindingLauncher "inode-anchored";
   unsafeLauncherBin = bindingLauncher "unsafe-off";
   strictLauncherBin = bindingLauncher "strict";
@@ -413,6 +441,11 @@ pkgs.runCommandLocal "manure-nixos-eval-test"
   grep -q '"content_mode":"path"' "$pathTmpl"
   if grep -q '"content_suffix"' "$pathTmpl"; then echo 'unexpected: "content_suffix" in the path-mode config template' >&2; exit 1; fi
   grep -q '"content_mode":"subdomain"' "$tmpl"
+  # The embedding block of each kind, key for key: a declared one has no manifestUrl, a reported one no member of the
+  # space; without an endpoint the member is null.
+  jq -e '.embedding == null' "$tmpl"
+  jq -e --argjson block "$declaredEmbedding" '.embedding == $block' "$(grep -o '/nix/store/[^ "]*manure-config.template.json' "$declaredLauncherBin" | head -n 1)"
+  jq -e --argjson block "$reportedEmbedding" '.embedding == $block' "$(grep -o '/nix/store/[^ "]*manure-config.template.json' "$reportedLauncherBin" | head -n 1)"
   python3 - "$strictLauncherBin" "$anchoredLauncherBin" "$unsafeLauncherBin" <<'PYTEST'
   import json, pathlib, re, sys
   for launcher, mode in zip(sys.argv[1:], ["strict", "inode-anchored", "unsafe-off"]):

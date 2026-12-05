@@ -50,6 +50,12 @@ let
     maxInputBytes = 16384;
     maxRequestBytes = 1048576;
   };
+  # The same endpoint with the identity the embedding service reports: `manifestUrl` in the place of the seven members
+  # of the embedding space.
+  embeddingSpace = [ "model" "revision" "dimensions" "sendDimensions" "documentPrefix" "queryPrefix" "normalization" ];
+  reportedEmbedding = builtins.removeAttrs embedding embeddingSpace // { manifestUrl = "http://127.0.0.1:8081/v1/embeddings/manifest"; };
+  reported = withBlabber { retrieval.embedding = reportedEmbedding; };
+  embeddingRule = "smind.hm.services.agentic: blabber.retrieval.embedding states either manifestUrl (the embedding service reports its identity) or all of model, revision, dimensions, sendDimensions, queryPrefix, documentPrefix and normalization (the configuration declares it), never both and never neither.";
   full = withBlabber {
     agentTokenFile = "/run/secrets/blabber-agent-token";
     operator.passwordHashFile = "/run/secrets/blabber-operator.pbkdf2";
@@ -90,6 +96,9 @@ let
     embeddingUserInfo = { retrieval.embedding = embedding // { operationUrl = "https://key:synthetic-secret@embeddings.example/v1/embeddings"; }; };
     embeddingQuery = { retrieval.embedding = embedding // { operationUrl = "https://embeddings.example/v1/embeddings?api_key=synthetic-secret"; }; };
     embeddingFragment = { retrieval.embedding = embedding // { operationUrl = "https://embeddings.example/v1/embeddings#synthetic-secret"; }; };
+    manifestUserInfo = { retrieval.embedding = reportedEmbedding // { manifestUrl = "http://key:synthetic-secret@127.0.0.1:8081/v1/embeddings/manifest"; }; };
+    manifestQuery = { retrieval.embedding = reportedEmbedding // { manifestUrl = "http://127.0.0.1:8081/v1/embeddings/manifest?api_key=synthetic-secret"; }; };
+    manifestFragment = { retrieval.embedding = reportedEmbedding // { manifestUrl = "http://127.0.0.1:8081/v1/embeddings/manifest#synthetic-secret"; }; };
   };
   credentialUrlRefused = name: settings:
     let config = withBlabber settings;
@@ -149,6 +158,7 @@ let
     main = rendered main;
     headless = rendered headless;
     full = rendered full;
+    reported = rendered reported;
     explicitKey = rendered explicitKey;
     http = rendered http;
     edge = rendered edge;
@@ -272,6 +282,19 @@ assert (rendered explicitKey).auth.accounts.keyFile == "/run/secrets/blabber-acc
 assert (rendered full).administrators.othersDirect == false;
 assert (rendered full).indexing == { defaultEnabled = true; allowOptIn = false; allowOptOut = true; };
 assert (rendered full).retrieval.embedding == embedding;
+# The identity the embedding service reports: `manifestUrl` and no member of the space, key for key. The sizes that
+# follow from the prefixes and the dimensions are the server's to hold at start, against the manifest: a block whose
+# bounds a declared identity of the fixture's would not fit is accepted. What the endpoint's own members bound is held.
+assert failures reported == [ ] && (rendered reported).retrieval.embedding == reportedEmbedding;
+assert failures (withBlabber { retrieval.embedding = reportedEmbedding // { maxRequestBytes = 1; maxResponseBytes = 1; maxInputBytes = 1; }; }) == [ ];
+assert refused "blabber.retrieval.batchSize must not exceed retrieval.embedding.maxBatch" (withBlabber { retrieval = { embedding = reportedEmbedding; batchSize = 17; }; });
+assert refused "maxBatch must be at most 1024" (withBlabber { retrieval.embedding = reportedEmbedding // { maxBatch = 1025; }; });
+# Exactly one kind: both at once, neither, and a space with a member missing are refused with the rule, which names
+# the options, and with nothing else (no size is computed from a member that is not stated).
+assert failures (withBlabber { retrieval.embedding = embedding // { inherit (reportedEmbedding) manifestUrl; }; }) == [ embeddingRule ];
+assert failures (withBlabber { retrieval.embedding = builtins.removeAttrs embedding embeddingSpace; }) == [ embeddingRule ];
+assert lib.all (member: failures (withBlabber { retrieval.embedding = reportedEmbedding // { ${member} = embedding.${member}; }; }) == [ embeddingRule ]
+  && failures (withBlabber { retrieval.embedding = builtins.removeAttrs embedding [ member ]; }) == [ embeddingRule ]) embeddingSpace;
 # Plain HTTP on a trusted private network: the listener's origin is an insecure one and the cookie not Secure.
 assert failures http == [ ];
 assert (rendered http).auth.cookieSecure == false;
