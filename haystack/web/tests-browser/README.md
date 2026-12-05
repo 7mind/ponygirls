@@ -15,8 +15,6 @@ Run from the repository root inside the pinned shell (provision the locked npm
 cache first if needed; the runner's `npm ci --offline` never changes the lock):
 
 ```sh
-HAYSTACK_ARTIFACT_KIND=jvm \
-HAYSTACK_SERVER_ARTIFACT_FILE=/absolute/haystack-server.jar \
 HAYSTACK_SERVER_COMMAND='java -jar /absolute/haystack-server.jar' \
 HAYSTACK_CHROMIUM=/absolute/pinned/chromium \
 HAYSTACK_NGINX=/absolute/pinned/nginx \
@@ -24,24 +22,26 @@ HAYSTACK_REPORT_DIR=/absolute/fresh-report \
 nix develop .#chronicle --command bash haystack/scripts/test-browser.sh
 ```
 
-For native acceptance set `HAYSTACK_ARTIFACT_KIND=native`, provide the exact ELF
-in `HAYSTACK_SERVER_ARTIFACT_FILE`, and select that executable with
-`HAYSTACK_SERVER_COMMAND`. JVM results are not native behavioral acceptance.
+The server under test is the one `HAYSTACK_SERVER_COMMAND` starts: for native
+acceptance, the native executable. JVM results are not native behavioral
+acceptance. `haystack/scripts/test.sh browser` runs this script with the native
+executable built from the tree and the pinned Chromium and nginx.
 
 The runner needs pinned Node/npm, PostgreSQL (including pgvector), Python 3,
-Bash, timeout, curl, Nix, OpenSSL, Chromium and nginx. It bounds the **whole** job
-to 575 seconds plus a ten-second termination grace; individual assertion,
-heartbeat, concurrency and restart deadlines are unchanged. Use the parent's
-background execution lane rather than extending foreground tool timeouts.
+Bash, timeout, curl, OpenSSL, Chromium and nginx, and Nix unless
+`HAYSTACK_PROXY_CONFIG_FILE` is set. It bounds the **whole** job to 660 seconds
+plus a ten-second termination grace; the legs keep their own assertion,
+heartbeat, concurrency and restart deadlines. Use the parent's background
+execution lane rather than extending foreground tool timeouts.
 
-`inventory.json` is checked exactly against all 81 JUnit leaf cases (82 Node
-cases including the helper-mode group), 39 main browser checks, sixteen controlled
-layout checks, the controlled account fixture, five shell checks, HTTPS restart,
-preview restart, and markup case. The original 36 atomic cases remain.
-A fresh report records source and inventory hashes, dependency identities,
-JAR/ELF SHA256 before and after, complete logs, XML, and a zero-skip receipt.
-Failed/missing case inventories fail the runner; existing reports are never
-reused or overwritten.
+The report directory (`HAYSTACK_REPORT_DIR`, an absolute path; without it a new
+directory under `haystack/web/target/`) receives the logs of the run: those of
+the owned PostgreSQL (`initdb.log`, `pg-start.log`, `postgres.log`,
+`admin-init.log`, `cleanup.log`), `npm-ci.log`, `build.log`, and `browser.log`
+with the output of every leg, which is also printed; the restart leg works in
+`artifacts/` and removes its files when it ends. A directory that exists and
+is not empty is refused. The run fails when a leg fails, when a check was
+skipped (`# SKIP` in `browser.log`) and when no check passed.
 
 ## Optional paired provisioning helper
 
@@ -136,7 +136,9 @@ checks. The fixture records the three asset SHA-256 digests without secrets.
 Chromium against page-routed API responses and a routed live socket (no backend):
 the five preset routes and record/edit routes with a state-preserving Back,
 the masthead at 1440, 1024 and 390 pixels in both themes, live changes on scrolled
-and untouched lists, which searches a route keeps (only settled ones), the account
+and untouched lists, which searches a route keeps (only settled ones), the session's
+end when a 401 answers the read of a link's target of the record shown, that a list
+which went with the reader's sign-out applies no late analysis of its draft, the account
 outlet over a kept list and module-owned sign-out, and no native dialogs. Needs `HAYSTACK_CHROMIUM` and a prior `npm run build`.
 
 ## Masthead navigation
@@ -190,7 +192,9 @@ the live socket itself (the socket stand-in answers pings and sends the changes 
 own connection manager runs). It checks what the list and the cards ask for each interaction and what they draw
 from an answer: relevance and column order with the Result order control, the mode line and notices, the evidence
 under a row and on a card, the List and Cards switch (one group exposed at every width; at 390 pixels in the
-shortcut row), the completion of `mode:`, a refused mode and a refused later page, what a changed record, a replaced
+shortcut row), the completion of `mode:`, a refused mode, a refused later page and a refused cursor, the counter at
+the end of a chain whose last page names more records than were loaded, the offer to include archived records on an
+empty result, what a changed record, a replaced
 connection and a lost connection do to a relevance-ordered answer, the one limit of a reloaded chain, and an old
 Search link. It needs no server and establishes no server or protocol acceptance. It also runs in `test:browser`.
 
