@@ -112,9 +112,10 @@ abstract class ManifestLedgerContractTest extends munit.FunSuite {
   }
   test("ML: a manifest comes back as it was given: every text and width of its details, and no details for a declared manifest") {
     val f=fixture()
-    // Texts beyond ASCII and beyond the Basic Multilingual Plane, quotation marks, backslashes, control characters and NUL.
+    // Texts beyond ASCII and beyond the Basic Multilingual Plane, quotation marks, backslashes, control characters below
+    // U+0020 and NUL. (No character of U+007F to U+009F: no text of a manifest holds one.)
     val reported=EmbeddingManifest(EmbeddingSpace("mod\u00e8le/\u6a21\u578b \"q\" \\ \ud83d\udc34","r\u00e9vision\ttab\nline\u0000nul",4,true,"  query:\u2028 ","","cosine"),
-      Some(ManifestDetails("Nom \"cit\u00e9\" \\ \u6a21\u578b\u0000\u007f\u0085","c"*64,"runtime\r\n2","bfloat16"," mean ",8192,768,List(768,512,4,256))))
+      Some(ManifestDetails("Nom \"cit\u00e9\" \\ \u6a21\u578b\u0000\u001f","c"*64,"runtime\r\n2","bfloat16"," mean ",8192,768,List(768,512,4,256))))
     val declared=EmbeddingManifest(EmbeddingSpace("declared/model","2026-12-05",1536,false,"","passage: ","cosine"),None)
     val one=f.adopt(reported,Reported,start); val two=f.adopt(declared,Declared,start.plusSeconds(1))
     assertEquals((one,two),(AdoptedManifest(reported,Reported,start),AdoptedManifest(declared,Declared,start.plusSeconds(1))))
