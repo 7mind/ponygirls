@@ -242,7 +242,9 @@ def piece_class(text, key, corpus_keys, earlier_keys, placeholders):
 
 def group_of(families, key):
     """The group of a passage for the trainer's contrastive term, written into the builder's `url`: its family; a
-    text that occurs in several families is a group of its own. `families`: the sorted families of the sessions
+    text that occurs in several families is a group of its own. The trainer never takes a passage of the positive's
+    group as a negative: so no passage of the positive's family alone, while a text of several families can be a
+    negative for any query, one of its own families' among them. `families`: the sorted families of the sessions
     whose pieces hold the text; `key`: text_key of the text."""
     return "family:" + families[0] if len(families) == 1 else "text:" + key.hex()
 
@@ -423,3 +425,26 @@ def attachments(passage_families, source_of, held_out):
         carried[queries[turn.get(family, 0) % len(queries)]].append(row)
         turn[family] = turn.get(family, 0) + 1
     return carried, nothing
+
+
+# --- the delivered directory (ruling 6; A4) -----------------------------------------------------------------------
+
+def files_identity(files):
+    """One digest for a directory: over every file's path below it and SHA-256, in the order of the paths. `files`:
+    {path: SHA-256}. Two directories have one identity only if they hold the same files with the same content: a
+    tokenizer or a pooling file can change vectors without a change of a weight."""
+    return hashlib.sha256(json.dumps(sorted(files.items())).encode("utf-8")).hexdigest()
+
+
+def files_differences(recorded, found):
+    """How a directory differs from its record, as sorted (path, what) pairs; none when it is identical. `recorded`
+    and `found`: {path: SHA-256}."""
+    out = []
+    for path in sorted(set(recorded) | set(found)):
+        if path not in found:
+            out.append((path, "missing"))
+        elif path not in recorded:
+            out.append((path, "not in the record"))
+        elif recorded[path] != found[path]:
+            out.append((path, "other content"))
+    return out
