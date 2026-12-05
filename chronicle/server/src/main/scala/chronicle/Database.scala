@@ -674,6 +674,18 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     checkpointAuthority(c,claim)
     work
   }
+  def windowDecision(claim: Claim,key: CheckpointKey,published: Boolean): WindowDecision = db.transaction { c =>
+    checkpointAuthority(c,claim)
+    val decision=IndexCheckpoints.decision(c,claim,key,published)
+    checkpointAuthority(c,claim)
+    decision
+  }
+  def publishedContent(claim: Claim): Option[PublishedContent] = db.transaction { c =>
+    checkpointAuthority(c,claim)
+    val published=PublishedDecisions.published(c,claim)
+    checkpointAuthority(c,claim)
+    published
+  }
   def discardCheckpoints(claim: Claim,stage: IndexingStage,window: Int): Int = db.transaction { c =>
     checkpointAuthority(c,claim)
     val discarded=IndexCheckpoints.discard(c,claim,stage,window)
