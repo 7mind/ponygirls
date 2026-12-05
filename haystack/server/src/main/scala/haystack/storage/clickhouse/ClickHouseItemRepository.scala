@@ -2,7 +2,7 @@ package haystack.storage.clickhouse
 
 import cats.effect.IO
 import haystack.domain.*
-import haystack.query.{FindInput, FindKernel, FindPage, Search, SearchInput, SearchResult}
+import haystack.query.{FindBounds, FindInput, FindKernel, FindPage, Search, SearchInput, SearchResult}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.{CommitSuccess, ImportRules, ItemRepository, Mutation, RecordedWrite, RevisionSnapshot, StoreImport, TransferRefusal, TransferRefused}
 import java.time.Instant
@@ -88,6 +88,8 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     }
   }
 
+  /** A read of the index is one answer of the engine, under its bound, with the text of every hit's chunk: a page. */
+  val findBounds: FindBounds = FindBounds.Paged
   /** The whole page in one unit: the items, the index's pages of each nearest set and, for a search text's words and a
     * negated atom, the preferences of the accounts an item names are of one state, the one at the unit's opening
     * read. The kernel answers in this process over every current item, as `search` does. */

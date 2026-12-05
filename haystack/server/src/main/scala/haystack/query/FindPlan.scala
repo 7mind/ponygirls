@@ -1,7 +1,8 @@
 package haystack.query
 
 import ponygirls.losslessjson.LosslessJson as J
-import ponygirls.retrieval.{AttributeFilter, AttributeKey, AttributeValue, RetrievalUnit}
+import ponygirls.retrieval.{AttributeFilter, AttributeKey, AttributeValue, CandidatePolicy, RetrievalMode, RetrievalUnit}
+import haystack.retrieval.ProjectionPolicy
 
 /** The expression of a find after the archive default, with each search text in the place of its first atom. */
 sealed trait FindNode
@@ -107,11 +108,25 @@ object FindPlan {
     plan.texts.find(_.embeddingText.length > RetrievalUnit.MaxQueryLength).foreach(text => refuse(TextTooLongText, text.span))
   }
 }
-/** How many records a nearest set holds, and how many hits one page of the index's reading has. */
-final case class FindBounds(nearestPerText: Int, nearestPage: Int) {
+/** How many records a nearest set holds, how many hits a page of the index's ranking has, and how many hits a read
+  * of the ranking after the first asks for: a whole number of pages. The first read asks for one page; whatever a
+  * read carries, its hits are taken page by page ([[Nearest.read]]). */
+final case class FindBounds(nearestPerText: Int, nearestPage: Int, nearestLater: Int) {
   require(nearestPerText >= 1 && nearestPage >= 1, "the bounds of a nearest set are positive")
+  require(nearestLater >= nearestPage && nearestLater % nearestPage == 0, "a later read of a nearest set asks for a whole number of pages")
 }
 object FindBounds {
-  val Production: FindBounds = FindBounds(100, 100)
+  val NearestPerText = 100
+  val NearestPage = 100
+  /** Every read a page: the bounds of a store whose index bounds one answer (ClickHouse: a read is one answer of the
+    * engine, which carries the text of every hit's chunk). */
+  val Paged: FindBounds = FindBounds(NearestPerText, NearestPage, NearestPage)
+  /** The bounds of a store whose index bounds no answer (PostgreSQL, the in-memory store), under `policy`: a read
+    * after the first asks for as many pages as carry at most the chunk text of the heaviest page a policy admits
+    * (`NearestPage` hits of `ProjectionPolicy.MaxChunkBytes` each), at least one page and at most the ranking
+    * (`CandidatePolicy.rankingLimit`). Under chunks of 8 192 bytes that is the whole ranking; under the largest
+    * chunks, a page, as [[Paged]]. */
+  def weighed(policy: ProjectionPolicy): FindBounds =
+    FindBounds(NearestPerText, NearestPage, NearestPage * math.min(ProjectionPolicy.MaxChunkBytes / policy.maxChunkBytes, CandidatePolicy.rankingLimit(RetrievalMode.Semantic) / NearestPage))
   val MaxSemanticTexts = 8
 }

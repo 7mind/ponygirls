@@ -26,10 +26,15 @@ object Nearest {
   private def identity(): Nothing = throw Fault("unavailable", "invalid published projection identity")
 
   /** The nearest set of `text`: the index's semantic ranking for `vector` under the filters of the text's context,
-    * read page by page from one view until the set is full, a page is short or the ranking ends, keeping the records
-    * `verdicts` passes. `verdicts` answers one verdict for each published revision, in their order. A record the
-    * index repeats is taken once. A hit whose id is no qualified key, whose version names no revision from 1 to
-    * `MaxRevision`, or whose revision the store does not hold (`ContextVerdict.Absent`) fails the answer. */
+    * read from one view until the set is full, a read is short or the ranking ends, keeping the records `verdicts`
+    * passes. The first read asks for a page, each later one for `bounds.nearestLater` hits. The hits of a read are
+    * taken page by page, and a page only while the set is not full: `verdicts` is asked once for each page taken,
+    * about its records the index did not give before, and answers one verdict for each published revision, in
+    * their order. A record the index repeats is taken once. A hit of a page taken whose id is no qualified key,
+    * whose version names no revision from 1 to `MaxRevision`, or whose revision the store does not hold
+    * (`ContextVerdict.Absent`) fails the answer; a hit of a page that is not taken is not looked at. So the set, its
+    * `pending`, the calls of `verdicts` and the failures are those of a reading that asks for one page at a time,
+    * whatever `bounds.nearestLater` is, while the ranking is the same for every read. */
   def read(index: RetrievalReads, text: SearchText, vector: List[Double], includeArchived: Boolean, now: Instant,
     bounds: FindBounds, verdicts: Vector[PublishedRevision] => Vector[ContextVerdict]): NearestSet = {
     val filters = FindPlan.filters(text)
@@ -41,22 +46,30 @@ object Nearest {
     var pending = Option.empty[Long]
     var more = true
     while (more) {
-      val page = index.search(RetrievalQuery(Principals.one(Audience), text.embeddingText, RetrievalMode.Semantic, filters, includeArchived, offset, bounds.nearestPage, at), Some(vector))
-      if (pending.isEmpty) pending = Some(page.pending)
-      val fresh = page.hits.toVector.flatMap { hit =>
-        val key = try QualifiedId.decodeKey(hit.id) catch { case NonFatal(_) => identity() }
-        val revision = HaystackRetrieval.originatingRevision(hit.version).filter(_ <= MaxRevision).getOrElse(identity())
-        Option.when(seen.add(key))((key, revision, hit))
+      val asked = if (offset == 0) bounds.nearestPage else bounds.nearestLater
+      val read = index.search(RetrievalQuery(Principals.one(Audience), text.embeddingText, RetrievalMode.Semantic, filters, includeArchived, offset, asked, at), Some(vector))
+      if (pending.isEmpty) pending = Some(read.pending)
+      val pages = read.hits.toVector.grouped(bounds.nearestPage)
+      var taken = 0
+      // The first page of a read is taken as the read was asked for; a later one where a read of its own would be.
+      while (pages.hasNext && (taken == 0 || (held < bounds.nearestPerText && offset + taken < read.total))) {
+        val page = pages.next()
+        taken += page.size
+        val fresh = page.flatMap { hit =>
+          val key = try QualifiedId.decodeKey(hit.id) catch { case NonFatal(_) => identity() }
+          val revision = HaystackRetrieval.originatingRevision(hit.version).filter(_ <= MaxRevision).getOrElse(identity())
+          Option.when(seen.add(key))((key, revision, hit))
+        }
+        val answered = verdicts(fresh.map((key, revision, _) => PublishedRevision(key, revision)))
+        if (answered.length != fresh.length) throw new IllegalArgumentException("one verdict for each published revision")
+        fresh.zip(answered).foreach {
+          case (member, ContextVerdict.Passes) => kept += member; held += 1
+          case (_, ContextVerdict.Fails) => ()
+          case (_, ContextVerdict.Absent) => identity()
+        }
       }
-      val answered = verdicts(fresh.map((key, revision, _) => PublishedRevision(key, revision)))
-      if (answered.length != fresh.length) throw new IllegalArgumentException("one verdict for each published revision")
-      fresh.zip(answered).foreach {
-        case (member, ContextVerdict.Passes) => kept += member; held += 1
-        case (_, ContextVerdict.Fails) => ()
-        case (_, ContextVerdict.Absent) => identity()
-      }
-      offset += page.hits.size
-      more = held < bounds.nearestPerText && page.hits.size >= bounds.nearestPage && offset < page.total
+      offset += read.hits.size
+      more = held < bounds.nearestPerText && read.hits.size >= asked && offset < read.total
     }
     val members = kept.result().take(bounds.nearestPerText).zipWithIndex.map { case ((key, revision, hit), index) => NearestMember(key, index + 1, revision, hit) }
     NearestSet(members, pending.getOrElse(0L))

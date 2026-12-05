@@ -13,8 +13,8 @@ class FindKernelTest extends FunSuite {
   private val vector = List(1.0, 0.0, 0.0)
   private def plan(query: String): FindPlan = FindPlan.of(query, Parser.parseUnified(query))
   private val byKey = FindOrder.Column(SearchSort("key", "asc"))
-  private val text = FindInput(plan("deploy"), Some(RetrievalMode.Hybrid), Map(0 -> vector), FindOrder.Relevance, None, 20, false, at, FindBounds.Production)
-  private val browse = FindInput(plan("type:fact"), None, Map.empty, byKey, None, 20, false, at, FindBounds.Production)
+  private val text = FindInput(plan("deploy"), Some(RetrievalMode.Hybrid), Map(0 -> vector), FindOrder.Relevance, None, 20, false, at, FindBounds.Paged)
+  private val browse = FindInput(plan("type:fact"), None, Map.empty, byKey, None, 20, false, at, FindBounds.Paged)
   private val relevanceAt = FindPosition.Relevance(Score.contribution(1), at, "p", "a")
   private val columnAt = FindPosition.Column(SearchPosition("p", "a", "p"))
   private def refused(build: => FindInput)(implicit location: munit.Location): Unit = { intercept[IllegalArgumentException](build); () }
