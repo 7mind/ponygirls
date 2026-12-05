@@ -564,7 +564,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
         room <- told(storage.chat.read(_.chatMessages(MainRoom, None, 0, SearchService.ProjectionBatch).map(_.seq)))
         start <- told(world.search.reproject)
         _ = assertEquals((history, pull, unread, room, start),
-          (Right(posted.map(_ -> true)), Right((posted, 0, 10)), Right(Some(Reading(0, 10, 0))), Right(posted), Right(())))
+          (Right(posted.map(_ -> true)), Right((posted, 0, 10)), Right(Some(Reading(0, 10, 0))), Right(posted), Right(posted.size.toLong)))
       } yield ()
     })
   }
@@ -721,7 +721,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
         room <- told(second.chat.read(_.chatMessages(MainRoom, None, 0, SearchService.ProjectionBatch).map(_.seq)))
         start <- told(world.search.reproject)
         _ = assertEquals((earlier, history, pull, unread, room, start),
-          (Right(posted), Right(posted.map(_ -> true)), Right((posted, 0, 8)), Right(Some(Reading(0, 8, 0))), Right(posted), Right(())))
+          (Right(posted), Right(posted.map(_ -> true)), Right((posted, 0, 8)), Right(Some(Reading(0, 8, 0))), Right(posted), Right(posted.size.toLong)))
       } yield ()
     })
   }

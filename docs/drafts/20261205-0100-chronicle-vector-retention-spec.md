@@ -621,11 +621,20 @@ an index built inside a start (`Database.scala:64-67`: 1 GiB from a disk at 100 
 of another process for that time and nothing of search. The start follows the rule of migration 017
 (`PostgresLifecycle.scala:60-100`): above a named bound of 1 GiB of heap a missing index refuses the start with
 `migration-required` and the operator's `CREATE INDEX CONCURRENTLY IF NOT EXISTS …` command, and an invalid index
-refuses it at any size. The migration is listed in `PostgresLifecycle.start` (`PostgresLifecycle.scala:125-140`) and in
+refuses it at any size. The heap is measured when the start begins, before its locks, as migration 017's is: the
+bound is a threshold of cost, and a heap that grows across it while the start waits for its locks is built inline
+at about the bound's size (review of E1, by experiment; not rechecked under the lock). The migration is listed in `PostgresLifecycle.start` (`PostgresLifecycle.scala:125-140`) and in
 `chronicle/server/src/main/resources/META-INF/native-image/chronicle/native-image.properties:1`. It needs no rollback
 script: the previous release runs with the index.
-A statement of E1.R8 that finds nothing to remove reads index entries of embedding parts and the job and source rows
-of their runs, no checkpoint value and no row of stage `Annotation`.
+A statement of E1.R8 that finds nothing to remove reads no checkpoint value, whatever the plan. Where the planner
+uses this index it reads index entries of embedding parts and the job and source rows of their runs, and no row of
+stage `Annotation`: that is the steady state, in which embedding parts are few. The planner may instead read the
+heap in sequence, and then meets annotation rows: on a small table (review of E1, by experiment: a table of two
+rows), and where embedding parts are most of the rows, as on production before the first removal (639,068 of
+824,640 rows **[M 04]**); the heap's size, 0.37 GiB **[M 02]**, bounds such a read. The index does not bound what a
+statement reads while a long run of kept parts precedes the removable ones: each statement passes over them again
+(E1.R8 has no cursor), so the time of a statement on production's distribution is measured before the removal is
+enabled there (operations; the counting script gives the classes).
 *Tests:* `NativeResourcesTest` (the resource is listed). `EmbeddingPartRetirementTest`: "a start creates the index and
 a second start changes nothing"; "a start refuses a missing index above the bound and an invalid one, naming the
 command"; "a statement that removes nothing examines no more rows of `ch_index_checkpoints` than there are embedding

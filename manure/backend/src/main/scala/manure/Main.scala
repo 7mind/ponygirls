@@ -10,7 +10,7 @@ import manure.storage.{ConfinedDirectory,RelativeName,RootLease,RootLocked}
 import ponygirls.auth.CredentialGate
 import ponygirls.runtime.{CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{StageFailure,stage,staged,unstage}
-import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry}
+import ponygirls.retrieval.{Adoption,EmbeddingService,RetrievalError}
 import org.http4s.ember.server.EmberServerBuilder
 import scala.concurrent.duration.*
 import java.nio.file.{Files,Path,NoSuchFileException}
@@ -21,7 +21,7 @@ object Main extends IOApp:
     case List("check-casefold") => IO.blocking(UnicodeCaseFoldProbe.main(Array.empty[String])).as(ExitCode.Success)
     case List("serve",path) => runServer(path).as(ExitCode.Success)
     case List("check-config",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(_ => IO.println("MANURE_CONFIG_OK")).as(ExitCode.Success)
-    case List("migrate",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(config => buildResources(config,false,config.rootAuthority.map(RootAuthorityProvider.kubernetes)).use(_ => IO.unit)).as(ExitCode.Success)
+    case List("migrate",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(config => buildResources(config,false,config.rootAuthority.map(RootAuthorityProvider.kubernetes),SearchEmbedding.Watch.production,standardError).use(_ => IO.unit)).as(ExitCode.Success)
     case List("plan-root-identity",path,output,evidence) => stage("plan-root-identity",for
       config <- IO.blocking(Config.load(Path.of(path)))
       plan <- RootIdentityMigration.prepare(config,StorageWiring.migration(config),RootAuthorityProvider.configured(config),evidence)
@@ -45,7 +45,11 @@ object Main extends IOApp:
     */
   private val category: StartFailure.Known =
     case a: ponygirls.auth.AccountFailure => (a.code,a.code)
+    // The one refusal of a configuration that says which keys it is about; the text is fixed and holds no value.
+    case DomainError(EmbeddingIdentity.Refused,_) => (EmbeddingIdentity.Refused,EmbeddingIdentity.RefusedMessage)
     case d: DomainError => (d.code,d.code)
+    // The embedding service's side of a start (`model-identity-unknown`, `config`): the fixed code, never the detail.
+    case r: RetrievalError => (r.code,r.code)
     case n: manure.storage.NativeFailure => ("posix-" + n.errno(),"native call failed")
     case _: RootLocked => ("root-locked","root locked")
     case _: java.nio.file.FileSystemException => ("filesystem","file system failure")
@@ -74,25 +78,38 @@ object Main extends IOApp:
     * refusals stay raw (Main.resources callers match them). */
   private val firstUse: PartialFunction[Throwable,Throwable] =
     case error if !error.isInstanceOf[DomainError] && !error.isInstanceOf[StageFailure] => StageFailure("database",None,error)
-  private def embedding(config: Config): Resource[IO,Option[EmbeddingClient]] = config.embedding match
+  /** Where a start writes its lines, and a server the lines of its embedding identity: the process's standard error,
+    * as the indexing events. */
+  private val standardError: String => IO[Unit] = line => IO(System.err.println(line))
+  /** The embedding service the configuration names, for the life of the server; `lines` is told each transition of
+    * its binding. Nothing is asked of it here. */
+  private def embedding(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Option[EmbeddingService]] = config.embedding match
     case None => Resource.pure(None)
-    case Some(settings) => EmbeddingClient.resource(settings.endpoint,settings.maxConcurrent,settings.maxQueued,EmbeddingTelemetry.noop).map(Some(_))
+    case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_))
   /** Acquisition order is security-critical: physical root claim and service lease
     * precede JDBC/migrations/recovery/HTTP/workers. Release reverses that order,
     * awaiting uncancelable JDBC and streamed file cleanup before releasing claim:
     * the files of answers that were made and never read are closed by [[Http.end]],
     * first of all that is released here.
     */
-  def resources(config: Config): Resource[IO,RuntimeServices] = buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes))
-  private[manure] def resourcesWithAuthority(config: Config,provider: RootAuthorityProvider): Resource[IO,RuntimeServices] = buildResources(config,true,Some(provider))
-  private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider]): Resource[IO,RuntimeServices] = for
+  def resources(config: Config): Resource[IO,RuntimeServices] = buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),SearchEmbedding.Watch.production,standardError)
+  private[manure] def resourcesWithAuthority(config: Config,provider: RootAuthorityProvider): Resource[IO,RuntimeServices] = buildResources(config,true,Some(provider),SearchEmbedding.Watch.production,standardError)
+  /** `serve`'s resources whose binding asks its embedding service at `watch`, where production has
+    * [[SearchEmbedding.Watch.production]], and whose lines are given to `lines`, where production has the standard
+    * error. */
+  private[manure] def resourcesWatching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,RuntimeServices] =
+    buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),watch,lines)
+  /** `recover` is `serve`; without it (`migrate`) no embedding service is built and none is asked: the index is
+    * brought up without a profile, and the manifest's ledger is neither read nor written. `lines` is given what the
+    * start writes beside its failure, and afterwards each transition of the embedding service's binding. */
+  private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,RuntimeServices] = for
     files <- RootDirectories.resource(config,recover,StorageWiring.lease)
     directory=files.payload
     lease=files.lease
     _ <- Resource.eval(stage("database-wait",StorageWiring.await(config)))
     // The process's one pool (restart-robustness spec §5); `migrate` opens the compatible pool on use (one connection).
     storage <- StorageWiring.pool(config,recover).adaptError(staged("database"))
-    models <- if recover then embedding(config) else Resource.pure[IO,Option[EmbeddingClient]](None)
+    models <- if recover then embedding(config,watch,lines).adaptError(staged("embedding")) else Resource.pure[IO,Option[EmbeddingService]](None)
     gate <- Resource.eval(Semaphore[IO](1L))
     credentials <- CredentialGate.resource
     graph <- Resource.make(IO.pure(CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
@@ -101,7 +118,7 @@ object Main extends IOApp:
       make[Config].fromValue(config)
       make[ConfinedDirectory].fromValue(directory)
       make[RootLease].fromValue(lease)
-      make[Option[EmbeddingClient]].fromValue(models)
+      make[Option[EmbeddingService]].fromValue(models)
       make[Semaphore[IO]].fromValue(gate)
       make[CredentialGate].fromValue(credentials)
     })))(_ => IO.unit)
@@ -112,22 +129,27 @@ object Main extends IOApp:
     // the payload root are released, which is the order of this list reversed. The root refuses to close while a
     // file of it is open.
     _ <- Resource.onFinalize(services.http.end)
-    _ <- Resource.eval(startup(config,recover,provider,files,services.binding,services.accounts,services.artifacts,services.searchStore))
+    decision <- Resource.eval(startup(config,recover,provider,files,services.binding,services.accounts,services.artifacts,services.searchStore,services.embedding,lines))
+    _ <- services.embedding.bind(decision).adaptError(staged("embedding"))
   yield services
   /** Start-up over the stores of a wired service, from its first use of the store to the last step before it serves,
     * in the order `buildResources` documents: the read-only observation, the verification of the payload root
-    * against it, the schema, the binding, recovery. Every start goes through it, whichever store the wiring picked.
+    * against it, the schema, the decision about the manifest of the embedding service ([[SearchEmbedding.decide]]),
+    * the unit of the binding, which after its own check of the root records that decision and opens the index under
+    * it, recovery, the projection. Every start goes through it, whichever store the wiring picked. Its answer is what
+    * it decided about the manifest, for [[SearchEmbedding.bind]] once the start is done: None for a server without an
+    * embedding service.
     */
   private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
-    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore): IO[Unit] =
-    startup(config,recover,provider,files,store,accounts,artifacts,search,line => IO(System.err.println(line)))
+    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding): IO[Option[Adoption]] =
+    startup(config,recover,provider,files,store,accounts,artifacts,search,embedding,standardError)
   /** The line of a start whose recovery passed artifacts by because the store ended their unit of work as too long:
     * how many were left as they are, and the code ([[Artifacts.reconcile]]). */
   private[manure] def passedByLine(left: Int): String =
     s"manure warning stage=reconcile left=$left code=${ponygirls.storage.StorageFailureClass.UnitTooLong.code}"
   /** That start-up, with the lines it writes beside its failure given to `lines`: the process's standard error. */
   private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
-    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,lines: String => IO[Unit]): IO[Unit] = for
+    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding,lines: String => IO[Unit]): IO[Option[Adoption]] = for
     // Read-only observation: no root-owner adoption or artifact mutation may
     // precede complete imported payload verification.
     observation <- store.observe().adaptError(firstUse)
@@ -157,6 +179,9 @@ object Main extends IOApp:
           case _ => ()
     }
     _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate())
+    // Decided before the unit of the binding and written by it: that unit opens the index under the decided
+    // manifest's profile after its check of the root, so a start that is refused there records no adoption.
+    opening <- stage("embedding",embedding.decide(search))
     _ <- store.initialize { unit =>
       if recover then
         // File/hash validation above ran without an open unit of work. Both
@@ -170,11 +195,12 @@ object Main extends IOApp:
           Require(unit.stored.exists(java.util.Arrays.equals(_,bytes)), "migration-required")
         }
     }
+    _ <- opening.toList.flatMap(decided => SearchEmbedding.lines(decided.decision)).traverse_(line => lines("manure " + line))
     _ <- stage("auth",if recover then accounts.initialize() else IO.unit)
     passedBy <- stage("reconcile",if recover then artifacts.initialize() else IO.pure(0))
     _ <- if passedBy > 0 then lines(passedByLine(passedBy)) else IO.unit
     _ <- stage("projection",if recover then search.reproject() else IO.unit)
-  yield ()
+  yield opening.map(_.decision)
   /** A configured asset directory that does not exist would answer every request that needs it with a JSON not-found, so `serve`
     * refuses to start. `check-config` stays free of filesystem access and does not look. */
   private def requireAssetDirectories(config: Config): IO[Unit] = IO.blocking {
