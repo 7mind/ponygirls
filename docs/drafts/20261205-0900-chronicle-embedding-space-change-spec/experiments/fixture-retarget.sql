@@ -17,7 +17,7 @@ INSERT INTO ch_index_profiles(profile,embedding_space,policy,descriptor) VALUES
 INSERT INTO ch_owner_targets(owner,profile,epoch) VALUES('a','P1',4),('x','PX',0),('d','P2',0);
 CREATE TEMP TABLE x_s(name text,owner text,head integer,tombstone boolean) ON COMMIT DROP;
 INSERT INTO x_s VALUES
-  ('published at its head','a',1,false),('head ahead, its job queued as fresh work','a',2,false),('head ahead, its job running under a lease','a',2,false),
+  ('published at its head','a',1,false),('published at its head, a retry of its job failed','a',1,false),('head ahead, its job queued as fresh work','a',2,false),('head ahead, its job running under a lease','a',2,false),
   ('head ahead, its job failed','a',2,false),('never published, its job queued','a',1,false),('never published, its job held','a',1,false),
   ('published under another annotation identity, no job under the target','a',1,false),('purged','a',1,true),
   ('published under the new profile at its head','a',1,false),('published under the earlier profile, a superseded job of the new one','a',1,false),
@@ -26,7 +26,7 @@ INSERT INTO x_s VALUES
 INSERT INTO ch_sources(id,owner,source_key,revision,tombstone) SELECT x_id(name),owner,name,head,tombstone FROM x_s;
 INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT x_id(name),r,'{}'::jsonb FROM x_s CROSS JOIN LATERAL generate_series(1,head) r;
 CREATE TEMP TABLE x_g(name text,revision integer,profile text) ON COMMIT DROP;
-INSERT INTO x_g VALUES ('published at its head',1,'P1'),('head ahead, its job queued as fresh work',1,'P1'),('head ahead, its job running under a lease',1,'P1'),
+INSERT INTO x_g VALUES ('published at its head',1,'P1'),('published at its head, a retry of its job failed',1,'P1'),('head ahead, its job queued as fresh work',1,'P1'),('head ahead, its job running under a lease',1,'P1'),
   ('head ahead, its job failed',1,'P1'),('published under another annotation identity, no job under the target',1,'P0'),
   ('published under the new profile at its head',1,'P2'),('published under the earlier profile, a superseded job of the new one',1,'P1'),
   ('member of a rebuild that has not reached it',1,'P1'),('of an owner on another annotation identity',1,'PX'),('of an owner on the new profile',1,'P2');
@@ -37,6 +37,7 @@ UPDATE ch_sources s SET published=x_id('g:'||g.name) FROM x_g g WHERE s.id=x_id(
 CREATE TEMP TABLE x_j(name text,revision integer,profile text,state text,error text,lease interval,waited interval,bulk boolean) ON COMMIT DROP;
 INSERT INTO x_j VALUES
   ('published at its head',1,'P1','Complete',NULL,NULL,NULL,NULL),
+  ('published at its head, a retry of its job failed',1,'P1','Failed','model-http',NULL,'6 days',true),
   ('head ahead, its job queued as fresh work',1,'P1','Complete',NULL,NULL,NULL,NULL),('head ahead, its job queued as fresh work',2,'P1','Queued',NULL,NULL,'90 seconds',false),
   ('head ahead, its job running under a lease',1,'P1','Complete',NULL,NULL,NULL,NULL),('head ahead, its job running under a lease',2,'P1','Running',NULL,'5 minutes','2 hours',false),
   ('head ahead, its job failed',1,'P1','Complete',NULL,NULL,NULL,NULL),('head ahead, its job failed',2,'P1','Failed','annotation-exhausted',NULL,'3 days',false),

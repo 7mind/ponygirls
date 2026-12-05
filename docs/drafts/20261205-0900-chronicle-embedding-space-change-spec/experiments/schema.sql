@@ -45,4 +45,5 @@ BEGIN;
 \i :B/038_embedding_part_index.sql
 \i :M/036_search_words.sql
 \i :B/039_chunk_vector_nullable.sql
+\ir u7-tables.sql
 COMMIT;

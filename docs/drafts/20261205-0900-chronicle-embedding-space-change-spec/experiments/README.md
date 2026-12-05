@@ -8,27 +8,47 @@ team's database.
 
 `schema.sql` makes the schema from the repository's migration files, in the order of `PostgresLifecycle.start`, with
 the three migrations of the units in review (037 of `agent/em-chronicle-identity`, 038 of `agent/em-e1`, 039 of
-`agent/em-e2`), which `reset.sh` takes from a directory of copies made with `git show <branch>:<path>`. The copies
-are of 08:32 UTC; at 09:45 UTC the files of 037 and 039 were the same on their branches and that of 038 differed in
-its comment only. The vector index and migrations 017 and 034 are not made.
+`agent/em-e2`), which `reset.sh` takes from a directory of copies made with `git show <branch>:<path>`, and then
+`u7-tables.sql`, the two tables of this unit's own migration in reference form (specification U7.R31). The copies
+of the first round were of 08:32 UTC; at 09:45 UTC the files of 037 and 039 were the same on their branches and
+that of 038 differed in its comment only. The vector index and migrations 017 and 034 are not made.
+
+The experiments of the correction round (the last five rows of the table, and `retarget.out` again) were run on
+2026-12-05 between 11:10 and 12:00 UTC on a second scratch cluster of the same kind (load average 12 to 40), with
+037 and 038 taken from `main` at `ef46c4003` and 039 from `agent/em-e2` at `e4625a60f`. `decisions.out`,
+`production-size.out`, `index-of-a-new-dimension.out` and `stored-forms.out` are of the first round and were not
+run again: `production-size.out` measured the retargeting's statement as the first version had it, without the
+rows of U7.R30 and U7.R8.
 
 Every row is synthetic and holds no text of any session. A hash that the server computes over a window's input is
 replaced by a stand-in of the same structure: `h_in(run, window)` stands for the input hash that the run stored for
 the window (`IndexCheckpoints.key`), and a statement that compares with "the input hash recomputed for the earlier
-run" compares with `h_in` of that run. So the experiments show what the statements select among stored rows, their
+run" compares with `h_in` of that run. `fixture-unpublished.sql` has stand-ins of the server's structure instead:
+`h_key(run, profile, binding, digest, input)` for the input hash and `h_content(profile, input)` for the content key,
+over a label that stands for a window's input, so that a statement can recompute the hash of any stored decision for
+the run that holds it. So the experiments show what the statements select among stored rows, their
 plans and their times. They do not show that the server recomputes the hash of a real window correctly: that is the
 building unit's test (the specification, section 10).
 
 | File | What it shows | Cited in |
 |---|---|---|
 | `predicates.sql` | the predicates of the code that the statements share, as psql variables | – |
-| `fixture-retarget.sql`, `retarget.sql`, `retarget-report.sql`, `retarget-parts.sql`, `retarget.out` | the retargeting of a start, one source for each situation: before, after, the embedding parts' runs by E1's condition, a second start, and the return to the earlier profile | 3.2, 3.4, 4.7, 4.8, 7.2 |
+| `fixture-retarget.sql`, `retarget.sql`, `retarget-report.sql`, `retarget-parts.sql`, `retarget-run.sh`, `retarget.out` | the retargeting of a start, one source for each situation: before, after, the embedding parts' runs by E1's condition, the record of the retargeting, a second start, and the return to the earlier profile. `retarget.sql` is the corrected statement: it queues the job of a published head whatever the state of the job it replaces, writes the run that each new job continues and the record, and deletes and counts the unfinished annotation chains | 3.2, 3.4, 3.6, 4.7, 4.8, 7.2 |
 | `fixture-decisions.sql`, `published-chain.sql`, `decisions-walk.sql`, `decisions-take.sql`, `decisions.out` | the versions of a published lineage, the decision taken for each window, the windows where nothing matches, and the same walk through the references of a generation that a change published; the read's time at the team's counts | 4.3, 7.1 |
 | `fixture-production.sql`, `mid-change.sql`, `refusal-today.sql`, `refusal.sql`, `production-size.out` | at the team's row counts (12,352 published sources, about 37,900 generations, 59,000 jobs, 143,000 decisions): the times of today's refusal and of the read that replaces it, before, at the beginning of and half way through a change; the time and the write-ahead log of the retargeting | 3.2, 6.1, 6.2 |
 | `index-of-a-new-dimension.sql`, `index-of-a-new-dimension.out` | what the index of a dimension that no row has costs to create over 100,000 vectors of 768 components: the scan, the lock inside a transaction, the concurrent build | 3.5 |
 | `stored-forms.sql`, `stored-forms.out` | the bytes of a stored vector in pgvector's 4-byte and 2-byte forms, and that the functions of the search statements exist for the 2-byte form | 8.4, 11 (O5) |
+| `u7-tables.sql` | the two tables of U7's migration, in reference form | 9 (U7.R31) |
+| `fixture-unpublished.sql`, `decision-read.sql`, `reference-names-another-input.sql`, `continuations-report.sql`, `unpublished-run.sh`, `unpublished.out` | corrections K1 and K2. K1: a published reference that carries the genuine input hash of its window and names a genuine decision of another input, of another annotation identity, of another session: what the first version's rule takes and what the corrected rule takes. K2: after a retargeting, which run each new job continues; window by window, what the job takes and from where (a run it continues, the published chain, the content key under the earlier profile, nothing); a job that the start replaced before it had run; a session whose published decisions cannot be verified and whose failed job had decided them again; a change during a change and a return, with the chain of runs | 4.3, 4.5, 4.6, 4.9, 7.1, 7.2 |
+| `index-for-each-space.sql`, `index-for-each-space.out` | one vector index for each dimension against one for each profile, on 100,000 rows of an earlier profile and 10,000 of a new one, 768 components, vectors without structure: what the creation of the new index reads, the time of the insertions into a graph that holds the earlier entries and into an empty one, and the plans of a leg through the index (which predicates the planner needs) | 6.4, 6.7, 11 (O7) |
+| `index-for-each-space-end.sql`, `index-for-each-space-end.out` | on the same tables, the end of the change: the vacuum of the shared graph after the earlier rows are deleted, against dropping the earlier profile's index | 6.7, 11 (O7) |
 
 To run them again: enter `nix develop .#chronicle`, make a cluster (`initdb`, `pg_ctl` with `listen_addresses=''` and
 a socket directory), export `SCR` (the socket directory), `PGH` (`$POSTGRES_HOME`), `W` (the worktree) and `B` (the
 directory with the three branch migrations), then `./reset.sh <database> <fixture>` and the statements with the psql
-variables each file names.
+variables each file names. `./retarget-run.sh <database>` and `./unpublished-run.sh <database>` make their outputs
+whole. The two files of the index comparison are run one after the other in one database made by `reset.sh`; the
+second takes minutes in its first vacuum. Their outputs here are of a run from copies of the two files; the path
+of the copy in psql's own messages is rewritten to the file's name, and nothing else is changed. A first attempt at
+the end of the change deleted all 100,000 earlier rows at once: the vacuum of the shared graph ran 26 min 26 s in
+one run and 9 min 30 s in a second without finishing, and both were cancelled; their output is not kept.
