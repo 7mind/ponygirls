@@ -852,6 +852,30 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     assertEquals(expected.map((text,_) => text -> found(store,text)),expected)
   }}
 
+  test("specified: no search reads the old document columns or their index: every mode, both passes of the semantic leg, the empty query and the oracle answer the same once they are dropped") {
+    // A database of the case's own: the columns go, which no other suite may find gone.
+    OwnedDatabase.created("search_without_document") { config => OwnedDatabase.service(config) { db =>
+      db.initialize()
+      val store=new PostgresStore(config,IndexProfileCatalog.current(config),db)
+      val sessions=List("copper bridge over the river","copper narrow bridge","copper tunnel","update flake.lock and commit","the mount is read-only today").zipWithIndex.map((text,index) => piece(store,s"dropped-$index",text,"synthetic",Nil))
+      val texts=List("","copper bridge","\"copper bridge\"","copper -bridge","copper OR flake.lock","read-only","->","neitherword")
+      // Without a scope the semantic leg runs through the index; under one it ranks the scope's pieces exactly.
+      val scopes=List("no scope" -> SessionScope.none,"scope" -> SessionScope(sessions.take(4),Nil))
+      def shown(result: SearchResult): String = s"${result.hits.map(hit => (hit.session.id,hit.chunks.map(_.id),hit.score))} total ${result.total} ${result.countScope} ${result.rankingLimit}"
+      def answers(): List[(String,String)] = for(mode <- List(SearchMode.Lexical,SearchMode.Semantic,SearchMode.Hybrid); text <- texts; read <- scopes.map(_._1):+"oracle") yield {
+        val query=SearchQuery(text,mode,unfiltered,lexicalPage,0); val vector=Option.when(mode!=SearchMode.Lexical)(ProblemPublicationFixtures.vector)
+        s"$mode [$text] $read" -> shown(scopes.toMap.get(read).fold(store.search.searchLegacy("a",query,vector))(scope => store.search.search("a",query,scope,vector,ReadBudget.unrestricted)))
+      }
+      val before=answers()
+      assertEquals(before.size,3*texts.size*3)
+      assert(before.exists((read,answer) => read=="Lexical [copper bridge] no scope" && answer.contains("total 2 ")) && before.exists((read,answer) => read=="Semantic [] scope" && answer.contains("total 4 ")),before.mkString("\n"))
+      OwnedDatabase.connected(config) { c =>
+        List("DROP INDEX ch_search_fts","ALTER TABLE ch_search_chunks DROP COLUMN document","ALTER TABLE ch_chunks DROP COLUMN document").foreach(Sql.exec(c,_))
+      }
+      assertEquals(answers(),before)
+    }}
+  }
+
   /** A session of the archive as a case ingests it: by the layout before epochs or by epochs, and its revisions in
     * their order, the last of which is its head. */
   private final case class Planned(label: String,legacy: Boolean,revisions: List[IngestRequest]) {
