@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import registerHistorian from '../index.ts';
 import {
-  CONSENT_TYPE, ENABLED_TYPE, FOCUS_TYPE, PreferenceStore,
+  ENABLED_TYPE, FOCUS_TYPE, MODEL_TYPE, PreferenceStore,
 } from '../src/preferences.ts';
 import { ProjectSettings } from '../src/project-settings.ts';
 import {
@@ -24,12 +24,6 @@ const candidateModel = Object.freeze({
   provider: 'fixture-b', id: 'candidate', thinking: 'high',
 });
 
-function deferred() {
-  let resolve;
-  const promise = new Promise(done => { resolve = done; });
-  return { promise, resolve };
-}
-
 async function eventually(check) {
   const deadline = Date.now() + 5000;
   while (!check()) {
@@ -41,7 +35,7 @@ async function eventually(check) {
 function uiFixture() {
   const h = {
     panels: [], notices: [], inputs: [], inputValues: [],
-    confirmations: [], answer: async () => true,
+    confirmations: [],
   };
   const theme = {
     fg: (_color, value) => value,
@@ -81,15 +75,10 @@ function uiFixture() {
           );
           h.panels.push(record);
           record.component.render(100);
+          // A pane that asks the operator to confirm: no Historian setting opens one.
           if (options !== undefined && options.blocked?.kind === 'permission') {
-            const rendered = record.component.render(20000);
-            const request = { title: options.blocked.message, prompt: JSON.parse(rendered[2]) };
-            h.confirmations.push(request);
-            void Promise.resolve().then(() => h.answer(request)).then(accepted => {
-              if (record.closed) return;
-              if (accepted) record.component.handleInput('\x1b[C');
-              record.component.handleInput('\r');
-            }, reject);
+            h.confirmations.push(options.blocked.message);
+            reject(new Error(`Unexpected confirmation: ${options.blocked.message}`));
           }
         } catch (error) {
           reject(error);
@@ -119,7 +108,7 @@ function adapterFixture(t) {
   );
   const manager = SessionManager.inMemory();
   const dialogs = uiFixture();
-  const state = { current: true, trusted: true };
+  const state = { current: true, trusted: true, beforeApply() {} };
   const ctx = {
     cwd, mode: 'tui', hasUI: true,
     isProjectTrusted: () => state.trusted,
@@ -143,10 +132,11 @@ function adapterFixture(t) {
   const callbacks = {
     current: () => state.current,
     read: () => owner.settingsSnapshot(ctx),
-    apply(scope, changes, signal, target, confirm) {
+    async apply(scope, changes, signal, target) {
       applyRequests.push({ scope, changes, signal, target });
-      return owner.applyScoped(
-        ctx, scope, changes, signal, target, confirm,
+      state.beforeApply();
+      owner.applyScoped(
+        ctx, scope, changes, signal, target,
       );
     },
     applied(snapshot, scope) { applied.push({ snapshot, scope }); },
@@ -208,10 +198,15 @@ async function stageOn(f, scope) {
   return controller;
 }
 
+/** The fixture without a managed model: no scope has one. */
+function withoutModel(f) {
+  f.managedBytes = JSON.stringify({ version: 1, journalRoot: f.journalRoot, model: null });
+  writeFileSync(f.managedPath, f.managedBytes);
+}
+
 function assertUntouched(f) {
   assert.equal(existsSync(f.preferences.path), false);
   assert.deepEqual(f.preferences.readOverrides(), {});
-  assert.equal(f.preferences.read().approvedModel, null);
   assert.equal(
     f.manager.getEntries().filter(entry => entry.type === 'custom').length,
     0,
@@ -250,101 +245,92 @@ test('managed model/root are truthful read-only UI metadata', async t => {
     focus: 'Writable global focus',
   });
   assert.deepEqual(f.preferences.read().model, managedModel);
-  assert.equal(f.preferences.read().approvedModel, null);
   assert.equal(f.preferences.journalRoot(), f.journalRoot);
   assert.equal(readFileSync(f.managedPath, 'utf8'), f.managedBytes);
   assert.equal(f.dialogs.confirmations.length, 0);
 });
 
 for (const scope of ['global', 'session', 'project']) {
-  test(`${scope}: staged model/focus/ON confirms only the candidate on Apply`, async t => {
+  test(`${scope}: Apply writes the staged model/focus/ON and shows no confirmation`, async t => {
     const f = adapterFixture(t);
     const controller = await stageOn(f, scope);
 
     assert.equal(controller.pending(scope).length, 3);
-    assert.equal(f.dialogs.confirmations.length, 0);
     assert.equal(f.applyRequests.length, 0);
     assertUntouched(f);
-
-    f.dialogs.answer = async request => {
-      assert.match(request.prompt, /fixture-b\/candidate/);
-      assert.match(request.prompt, /Thinking: high/);
-      assert.doesNotMatch(request.prompt, /fixture-a\/managed/);
-      assert.ok(f.applyRequests.at(-1).signal instanceof AbortSignal);
-      assertUntouched(f);
-      return true;
-    };
+    const inputs = f.dialogs.inputs.length;
 
     await run(controller.beginApply());
 
-    assert.equal(f.dialogs.confirmations.length, 1);
+    assert.equal(f.dialogs.confirmations.length, 0);
+    assert.equal(f.dialogs.panels.length, 0);
+    assert.equal(f.dialogs.inputs.length, inputs);
     assert.equal(f.applyRequests.length, 1);
     assert.equal(f.applyRequests[0].scope, scope);
+    assert.ok(f.applyRequests[0].signal instanceof AbortSignal);
     assert.equal(f.applied.length, 1);
     assert.deepEqual(controller.pending(scope), []);
+    assert.equal(row(controller, 'enabled').inactive, '', 'capture runs: the switch needs nothing more');
 
     const actual = f.owner.read(f.ctx, null);
     assert.equal(actual.enabled, true);
+    assert.equal(actual.enabledSource, scope);
     assert.deepEqual(actual.model, candidateModel);
     assert.equal(actual.focus, 'Candidate-only focus');
-    assert.equal(actual.disclosureApproved, true);
 
+    const records = f.manager.getEntries().filter(entry => entry.type === 'custom').map(entry => entry.customType);
+    assert.deepEqual(records, scope === 'session' ? [MODEL_TYPE, FOCUS_TYPE, ENABLED_TYPE] : []);
+    assert.equal(existsSync(f.projectTarget), scope === 'project');
     if (scope === 'global') {
-      assert.deepEqual(
-        f.preferences.read().approvedModel,
-        candidateModel,
-      );
+      assert.deepEqual(JSON.parse(readFileSync(f.preferences.path, 'utf8')), {
+        version: 2, enabled: true, model: candidateModel, focus: 'Candidate-only focus',
+        enabledGeneration: 1, approvedModel: null,
+      });
     } else {
-      assert.equal(f.preferences.read().approvedModel, null);
+      assert.equal(existsSync(f.preferences.path), false);
     }
 
     if (scope === 'project') {
       const document = JSON.parse(
         readFileSync(f.projectTarget, 'utf8'),
       );
-      assert.equal(Object.hasOwn(document, 'approvedModel'), false);
-      assert.equal(Object.hasOwn(document, 'disclosureApproved'), false);
+      assert.deepEqual(Object.keys(document).sort(), ['enabled', 'enabledGeneration', 'focus', 'model', 'revision', 'version']);
     }
 
     assert.equal(readFileSync(f.managedPath, 'utf8'), f.managedBytes);
   });
 
-  for (const outcome of ['decline', 'abort']) {
-    test(`${scope}: ${outcome} keeps the mixed draft without issuing approval`, async t => {
+  for (const outcome of ['an abort', 'a missing model']) {
+    test(`${scope}: ${outcome} keeps the mixed draft and writes nothing`, async t => {
       const f = adapterFixture(t);
-      const controller = await stageOn(f, scope);
+      let controller;
+      if (outcome === 'an abort') {
+        controller = await stageOn(f, scope);
+      } else {
+        withoutModel(f);
+        controller = f.make();
+        controller.selectScope(scope);
+        await edit(controller, f.dialogs, 'focus', 'Candidate-only focus');
+        select(controller, 'enabled');
+        controller.toggleSelected();
+        assert.equal(row(controller, 'enabled').inactive, 'needs a model');
+      }
       const pending = structuredClone(controller.pending(scope));
-      const answer = deferred();
-      f.dialogs.answer = () => outcome === 'decline'
-        ? Promise.resolve(false)
-        : answer.promise;
 
       const action = controller.beginApply();
       assert.ok(action);
       const abort = new AbortController();
-      const running = action.run(abort.signal);
-      t.after(() => {
-        abort.abort();
-        answer.resolve(false);
-      });
+      if (outcome === 'an abort') f.state.beforeApply = () => abort.abort();
+      await action.run(abort.signal);
 
-      await eventually(() => f.dialogs.confirmations.length === 1);
-      if (outcome === 'abort') {
-        assert.equal(
-          f.applyRequests[0].signal,
-          abort.signal,
-        );
-        abort.abort();
-        answer.resolve(true);
-      }
-      await running;
-
+      assert.equal(f.applyRequests.length, 1);
+      assert.equal(f.applyRequests[0].signal, abort.signal);
       assert.deepEqual(controller.pending(scope), pending);
       assert.equal(f.applied.length, 0);
-      assert.equal(f.owner.read(f.ctx, null).disclosureApproved, false);
+      assert.equal(f.dialogs.confirmations.length, 0);
       assert.match(
         controller.state().notice,
-        /cancel|abort|did not complete/i,
+        outcome === 'an abort' ? /cancel|abort|did not complete/i : /Configure a Historian model before/,
       );
       assertUntouched(f);
     });
@@ -362,6 +348,7 @@ test('the row note says what capture still needs, on the switch only', async t =
   );
   assert.equal(row(controller, 'model').inactive, '');
   assert.equal(row(controller, 'focus').inactive, '');
+  for (const item of controller.state().rows) assert.doesNotMatch(`${item.description} ${item.inactive}`, /approv|consent|disclos|grant|project on/i);
 });
 
 test('cancelled owner editors preserve existing drafts, not inheritance', async t => {
@@ -516,15 +503,51 @@ async function extensionFixture(t) {
   };
 }
 
-test('legacy session ON cannot append enablement after consent callback retires its owner', async t => {
-  const f = await extensionFixture(t); let shutdown;
+test('real extension factory: the dialog switches capture on at Apply, without a confirmation or a record beside the setting', {
+  timeout: 15000,
+}, async t => {
+  const f = await extensionFixture(t);
   f.preferences.update(() => ({ model: managedModel }));
+  const showing = f.command.handler('settings', f.ctxB);
+  const errors = () => f.commandUI.notices.some(notice => notice.level === 'error');
+  await eventually(() => f.commandUI.panels.length >= 1 || errors());
+  assert.equal(f.commandUI.panels.length, 1, JSON.stringify(f.commandUI.notices));
+  f.commandUI.panels[0].component.handleInput(' ');
+  f.commandUI.panels[0].component.handleInput('\x13');
+  await eventually(() => f.commandUI.panels.length >= 2 || errors());
+  assert.equal(f.commandUI.panels.length, 2, JSON.stringify(f.commandUI.notices));
+  assert.equal(errors(), false);
+  assert.equal(f.commandUI.confirmations.length, 0);
+  assert.equal(f.commandUI.inputs.length, 0);
+  assert.deepEqual(f.manager.getEntries().filter(entry => entry.type === 'custom').map(entry => [entry.customType, entry.data.enabled]), [[ENABLED_TYPE, true]]);
+  await f.command.handler('', { ...f.ctxB, mode: 'rpc' });
+  assert.match(f.commandUI.notices.at(-1).message, /^Historian ON \(session\)\n/);
+  assert.match(f.commandUI.notices.at(-1).message, /\nError: none\n/);
+  f.commandUI.panels[1].component.handleInput('\x1b');
+  await showing;
+});
+
+test('real extension factory: a session shutdown from the callback of the model record ends the Apply before it appends enablement', {
+  timeout: 15000,
+}, async t => {
+  const f = await extensionFixture(t); let shutdown;
   f.setAppendHook(type => {
-    if (type === CONSENT_TYPE) shutdown = f.handlers.get('session_shutdown')({ type: 'session_shutdown', reason: 'quit' }, f.ctxA);
+    if (type === MODEL_TYPE) shutdown = f.handlers.get('session_shutdown')({ type: 'session_shutdown', reason: 'quit' }, f.ctxA);
   });
-  await f.command.handler('on', f.ctxB); await shutdown;
-  assert.equal(f.manager.getEntries().some(entry => entry.type === 'custom' && entry.customType === CONSENT_TYPE), true);
-  assert.equal(f.manager.getEntries().some(entry => entry.type === 'custom' && entry.customType === ENABLED_TYPE), false);
+  const records = () => f.manager.getEntries().filter(entry => entry.type === 'custom').map(entry => entry.customType);
+  f.commandUI.inputValues.push('fixture-b candidate high');
+  const showing = f.command.handler('settings', f.ctxB);
+  await eventually(() => f.commandUI.panels.length >= 1);
+  const first = f.commandUI.panels[0].component;
+  first.handleInput(' ');
+  first.handleInput('\x1b[B');
+  first.handleInput('\r');
+  await eventually(() => f.commandUI.panels.length >= 2);
+  assert.deepEqual(records(), [], 'the switch and the model are staged only');
+  f.commandUI.panels[1].component.handleInput('\x13');
+  await eventually(() => shutdown !== undefined);
+  await shutdown; await showing;
+  assert.deepEqual(records(), [MODEL_TYPE]);
 });
 
 test('real extension factory: bare status and functional fresh-context settings', {
@@ -591,9 +614,9 @@ test('real extension factory: bare status and functional fresh-context settings'
   );
   assert.equal(focus.length, 1);
   assert.equal(focus[0].data.focus, 'Fresh command-context focus');
-  assert.equal(
-    f.manager.getEntries().some(entry => entry.customType === CONSENT_TYPE),
-    false,
+  assert.deepEqual(
+    f.manager.getEntries().filter(entry => entry.type === 'custom').map(entry => entry.customType),
+    [FOCUS_TYPE],
   );
   assert.equal(f.commandUI.confirmations.length, 0);
   assert.equal(errors(), false);

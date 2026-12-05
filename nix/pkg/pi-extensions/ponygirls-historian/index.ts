@@ -1,12 +1,12 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, StatusView, borderBadge, borderBadgeCompact, confirmOperatorAction, providePonyEntry, type BorderBadge } from '@ponygirls/pi-ui';
+import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, StatusView, borderBadge, borderBadgeCompact, providePonyEntry, type BorderBadge } from '@ponygirls/pi-ui';
 import { parseToggleCommand } from '@ponygirls/pi-settings';
 import { HistorianController } from './src/controller.ts';
 import { completeHistorianArguments } from './src/complete.ts';
 import { historianOverview, historianStatusView, styleHistorianJournal } from './src/presentation.ts';
-import { createHistorianDisclosureConfirmation, createHistorianSettingsController, newHistorianSettingsView } from './src/settings-view.ts';
+import { createHistorianSettingsController, newHistorianSettingsView } from './src/settings-view.ts';
 import { PreferenceStore, parseModel } from './src/preferences.ts';
 import type { ProjectChange } from './src/project-config.ts';
 
@@ -24,10 +24,10 @@ export default function (pi: ExtensionAPI): void {
   let pane = new CustomViewToggle();
   let context: ExtensionContext | null = null;
   let settingsView = newHistorianSettingsView();
-  let directProjectApproval: AbortController | null = null;
+  let chronicleDialog: AbortController | null = null;
   let generation = 0;
-  const cancelDirectApproval = () => {
-    const pending = directProjectApproval; directProjectApproval = null; pending?.abort();
+  const cancelChronicleDialog = () => {
+    const pending = chronicleDialog; chronicleDialog = null; pending?.abort();
   };
   const currentOwner = (selected: HistorianController, ctx: ExtensionContext): (() => boolean) => {
     const owner = ctx.sessionManager.getSessionId(), cwd = ctx.cwd, revision = generation;
@@ -54,7 +54,7 @@ export default function (pi: ExtensionAPI): void {
   };
   async function show(ctx: ExtensionContext, journal: boolean): Promise<void> {
     if (controller === null) { ctx.ui.notify('Historian is unavailable for this session', 'error'); return; }
-    settingsView.dispose(); settingsView = newHistorianSettingsView(); cancelDirectApproval();
+    settingsView.dispose(); settingsView = newHistorianSettingsView(); cancelChronicleDialog();
     const value = journal ? controller.journal() : controller.status();
     if (ctx.mode !== 'tui' || !ctx.hasUI) { ctx.ui.notify(value, 'info'); return; }
     if (journal) {
@@ -70,10 +70,10 @@ export default function (pi: ExtensionAPI): void {
     const selected = controller;
     if (selected === null) throw new Error('Historian session initialization failed');
     const current = currentOwner(selected, ctx);
-    cancelDirectApproval(); pane.dispose(); pane = new CustomViewToggle();
+    cancelChronicleDialog(); pane.dispose(); pane = new CustomViewToggle();
     await settingsView.show(ctx, () => createHistorianSettingsController({
       current, read: () => selected.settingsSnapshot(),
-      apply: (scope, changes, signal, target, confirm) => selected.applyScopedSettings(scope, changes, signal, target, confirm),
+      apply: (scope, changes, signal, target) => selected.applyScopedSettings(scope, changes, signal, target),
       applied: () => publish(),
     }, ctx), { title: 'Historian settings' });
   }
@@ -85,8 +85,8 @@ export default function (pi: ExtensionAPI): void {
     if (command === '' || command === 'status') { ctx.ui.notify(selected.chronicleStatus(), 'info'); return; }
     if (command === 'settings') {
       if (ctx.mode !== 'tui' || !ctx.hasUI) throw new Error('Chronicle settings dialog requires interactive TUI mode; use chronicle configure/on/off/status/retry');
-      settingsView.dispose(); settingsView = newHistorianSettingsView(); pane.dispose(); pane = new CustomViewToggle(); cancelDirectApproval();
-      const operation = new AbortController(); directProjectApproval = operation;
+      settingsView.dispose(); settingsView = newHistorianSettingsView(); pane.dispose(); pane = new CustomViewToggle(); cancelChronicleDialog();
+      const operation = new AbortController(); chronicleDialog = operation;
       const signal = ctx.signal === undefined ? operation.signal : AbortSignal.any([operation.signal, ctx.signal]);
       try {
         const before = JSON.stringify(selected.chronicleConfiguration());
@@ -104,14 +104,10 @@ export default function (pi: ExtensionAPI): void {
           const tokenFile = await ctx.ui.input('Private Chronicle Ingest-token file (absolute path, not token)', configuration.tokenFile, { signal });
           if (tokenFile === undefined) return; fresh();
           await selected.configureChronicle(endpoint, tokenFile, configuration);
-        } else if (action === 'Enable uploads') {
-          const approved = await confirmOperatorAction(ctx, 'Approve Chronicle summary upload',
-            `Upload newly committed Historian summaries from active/future project journals to ${configuration.endpoint}? No historical scan or evidence bodies. New revisions may repeat old claims. Redaction is best effort; Chronicle indexing providers and account sharing apply. OFF retains queued work and cannot retract admitted requests or remote copies.`, signal);
-          fresh(); if (!approved) return;
-          await selected.enableChronicle(true, configuration);
-        } else if (action === 'Disable uploads') await selected.enableChronicle(false, configuration);
+        } else if (action === 'Enable uploads') await selected.enableChronicle(true, configuration);
+        else if (action === 'Disable uploads') await selected.enableChronicle(false, configuration);
         else if (action === 'Retry stopped uploads') await selected.retryChronicle(configuration);
-      } finally { if (directProjectApproval === operation) directProjectApproval = null; }
+      } finally { if (chronicleDialog === operation) chronicleDialog = null; }
       if (current()) { publish(); ctx.ui.notify(selected.chronicleStatus(), 'info'); }
       return;
     }
@@ -127,7 +123,7 @@ export default function (pi: ExtensionAPI): void {
   async function retire(): Promise<void> {
     const selected = controller, previous = context;
     controller = null; context = null;
-    settingsView.dispose(); pane.dispose(); cancelDirectApproval();
+    settingsView.dispose(); pane.dispose(); cancelChronicleDialog();
     try { previous?.ui.setWidget('historian', undefined); }
     finally { await selected?.dispose(); }
   }
@@ -141,21 +137,6 @@ export default function (pi: ExtensionAPI): void {
         const trimmed = args.trim();
         if (trimmed === 'chronicle' || trimmed.startsWith('chronicle ')) { await chronicleCommand(trimmed.slice('chronicle'.length), ctx); return; }
         if (trimmed === 'settings') { await showSettings(ctx); return; }
-        if (trimmed === 'project on') {
-          const selected = controller;
-          if (directProjectApproval !== null) throw new Error('Historian project approval is already open');
-          settingsView.dispose(); settingsView = newHistorianSettingsView(); pane.dispose(); pane = new CustomViewToggle();
-          const operation = new AbortController(); directProjectApproval = operation;
-          const signal = ctx.signal === undefined ? operation.signal : AbortSignal.any([operation.signal, ctx.signal]);
-          const current = currentOwner(selected, ctx);
-          try {
-            const snapshot = selected.settingsSnapshot();
-            await selected.applyScopedSettings('project', [{ key: 'enabled', op: 'set', value: true }], signal,
-              snapshot.targets.project, createHistorianDisclosureConfirmation(ctx, current));
-            if (current()) { publish(); ctx.ui.notify(selected.status(), 'info'); }
-          } finally { if (directProjectApproval === operation) directProjectApproval = null; }
-          return;
-        }
         if (trimmed === 'journal') { await show(ctx, true); return; }
         const toggle = parseToggleCommand(trimmed);
         if (toggle?.kind === 'status') { await show(ctx, false); return; }
@@ -181,8 +162,7 @@ export default function (pi: ExtensionAPI): void {
         }
         const snapshot = selected.settingsSnapshot();
         if (!current()) throw new Error('Historian settings context is stale');
-        // Only explicit legacy ON commands provide approval without another dialog.
-        await selected.applyScopedSettings(scope, changes, ctx.signal ?? new AbortController().signal, snapshot.targets[scope], async () => true);
+        await selected.applyScopedSettings(scope, changes, ctx.signal ?? new AbortController().signal, snapshot.targets[scope]);
         if (current()) { publish(); ctx.ui.notify(selected.status(), 'info'); }
       } catch (error) { if (generation === enteredGeneration) ctx.ui.notify(`Historian: ${String(error)}`, 'error'); }
     },

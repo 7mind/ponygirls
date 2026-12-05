@@ -15,7 +15,7 @@ test('a hundred reads of the configuration copy an unchanged journal once; a rea
   const dir = mkdtempSync(join(tmpdir(), 'historian-session-settings-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const preferences = new PreferenceStore(join(dir, 'historian.json'));
-  preferences.write({ enabled: false, model: a, approvedModel: a, focus: DEFAULT_FOCUS });
+  preferences.write({ enabled: false, model: a, focus: DEFAULT_FOCUS });
   const j = countedJournal('root');
   for (let n = 0; n < 300; n++) j.message(`message ${n}`);
   j.setting(FOCUS_TYPE, { focus: 'Recorded early' });

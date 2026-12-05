@@ -77,11 +77,11 @@ test('bare /historian and /historian status open the facts pane in the TUI; deta
     const facts = pane.render(120);
     assert.match(facts[0], /^── Historian ─+ off · global ──$/);
     assert.equal(facts[1], '  State      off (global setting) · not capturing this session');
-    assert.equal(facts[2], '  Model      not configured · disclosure approval required');
+    assert.equal(facts[2], '  Model      not configured');
     assert.equal(facts[3], `  Project    ${homeRelative(f.cwd, homedir())}`);
     assert.equal(facts[4], `  Journal    ${homeRelative(join(f.agentDir, 'historian', 'projects'), homedir())}/${digest(f.cwd).slice(0, 8)}…/journal.md`);
     assert.equal(facts.at(-1), '↑↓ scroll  d details  esc close');
-    assert.doesNotMatch(facts.join('\n'), /Historian OFF|Disclosure approval:|Coverage:/);
+    assert.doesNotMatch(facts.join('\n'), /Historian OFF|Model origin:|Coverage:/);
     pane.handleInput('d');
     const details = pane.render(400).slice(1, -2).map(line => line.trimEnd()).filter(line => line !== '');
     // The same builder feeds print/RPC mode, so nothing shown before this pane existed is lost.
@@ -103,6 +103,8 @@ test('outside the TUI the status stays the complete text notification', async t 
     assert.equal(notice.level, 'info');
     assert.match(notice.message, /^Historian OFF \(global\)\nProject: /);
     assert.match(notice.message, /\nError: none\nMarkdown projection error: none\nCoverage: not capturing\n/);
+    assert.match(notice.message, /\nJournal: [^\n]+\nModel origin: default\nFocus source: default\nModel: unconfigured \(global\)\n/);
+    assert.doesNotMatch(notice.message, /approv|consent|disclos|grant/i);
   }
   assert.equal(f.commandUI.panels.length, 0);
 });
@@ -120,7 +122,7 @@ test('the badge click toggles the same facts pane', async t => {
   assert.match(facts[0], /^── Historian ─+ on · session ──$/);
   // Two notices: no subagent history feed in this fixture, and the activation boundary.
   assert.equal(facts[1], '  State      on (session setting) · capturing this session · 2 coverage notices');
-  assert.equal(facts[2], '  Model      fixture/scripted · off · disclosure approved');
+  assert.equal(facts[2], '  Model      fixture/scripted · off');
   assert.equal(facts.at(-1), '↑↓ scroll  d details  esc close');
   f.startUI.panels[0].component.handleInput('d');
   assert.match(f.startUI.panels[0].component.render(120).join('\n'), /Historian ON \(session\)/);
@@ -133,7 +135,7 @@ function controllerFixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'historian-status-snapshot-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const preferences = new PreferenceStore(join(dir, 'historian.json'));
-  preferences.write({ enabled: true, model, approvedModel: model, focus: DEFAULT_FOCUS });
+  preferences.write({ enabled: true, model, focus: DEFAULT_FOCUS });
   const entries = [], header = {};
   const ctx = { cwd: dir, isProjectTrusted: () => false, sessionManager: { getSessionId: () => 'root', getHeader: () => header, getEntryCount: () => entries.length, getEntries: () => entries },
     modelRegistry: { find: () => undefined }, ui: { notify() {} } };
@@ -150,8 +152,8 @@ test('the structured status agrees with the status text through failure, retry a
   const controller = make(); t.after(() => controller.dispose());
   const before = controller.statusSnapshot();
   assert.equal(before.kind, 'ready');
-  assert.deepEqual({ enabled: before.enabled, source: before.enabledSource, approved: before.disclosureApproved, model: before.model },
-    { enabled: true, source: 'global', approved: true, model });
+  assert.deepEqual({ enabled: before.enabled, source: before.enabledSource, model: before.model },
+    { enabled: true, source: 'global', model });
   assert.equal(before.project, dir);
   assert.equal(before.projectDigest, digest(dir));
   assert.equal(before.journal, join(controller.directory, 'journal.md'));

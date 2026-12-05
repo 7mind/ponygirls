@@ -11,7 +11,7 @@ import type { PreferenceStore } from './preferences.ts';
 import type { ScopedConfiguration } from './project-config.ts';
 import { journalOf, type ScopedSettingsScope } from '@ponygirls/pi-settings';
 import type { HistorianSettingsSnapshot } from './scoped-values.ts';
-import { ProjectSettings, type ConfirmDisclosure, type ProjectApplyResult } from './project-settings.ts';
+import { ProjectSettings, type ProjectApplyResult } from './project-settings.ts';
 import { ConfigurationFence, type ConfigurationObservation } from './configuration-fence.ts';
 import { acquireSessionLock, JournalStore, LockHeld } from './store.ts';
 import { JournalEntries } from './journal-entries.ts';
@@ -20,7 +20,7 @@ import { WorkerFailure, type AttemptFinish, type AttemptSummary, type FailureCod
 import { formatDuration } from './duration.ts';
 import { ChroniclePreferences, type ChroniclePreferencesValue } from './chronicle-preferences.ts';
 import { chronicleTarget, type ChronicleBinding, type ChronicleStatus } from './chronicle-model.ts';
-import { approvedChronicleBinding, configuredChronicleBinding, resolveChronicleBinding, deliverChronicle, HttpChronicleTransport, CHRONICLE_TIMEOUT_MS } from './chronicle-upload.ts';
+import { enabledChronicleBinding, configuredChronicleBinding, resolveChronicleBinding, deliverChronicle, HttpChronicleTransport, CHRONICLE_TIMEOUT_MS } from './chronicle-upload.ts';
 
 export const RECONCILE_INTERVAL_MS = 10000;
 const MAX_BASELINE_PAGES = 1000;
@@ -45,7 +45,7 @@ export type HistorianStatus =
   | { kind: 'fault'; message: string }
   | {
     kind: 'ready';
-    enabled: boolean; enabledSource: ScopedConfiguration['enabledSource']; disclosureApproved: boolean; model: ScopedConfiguration['model'];
+    enabled: boolean; enabledSource: ScopedConfiguration['enabledSource']; model: ScopedConfiguration['model'];
     project: string; journal: string; projectDigest: string;
     capturing: boolean; coverageNotices: number;
     activity: 'idle' | 'journaling' | 'draining'; pendingEvents: number; lastCommit: string | null;
@@ -123,7 +123,7 @@ export class HistorianController {
     try {
       return this.projectSettings.withSnapshot(this.ctx, config => {
         const current = this.observeConfiguration(config);
-        if (this.disposed || !config.enabled || !config.disclosureApproved || current.observation.key !== key) {
+        if (this.disposed || !config.enabled || current.observation.key !== key) {
           this.schedule(0); return undefined;
         }
         return use();
@@ -192,7 +192,6 @@ export class HistorianController {
     }
     const model = config.model;
     if (model === null) throw new Error('Configure /historian model PROVIDER MODEL THINKING before enabling');
-    if (!config.disclosureApproved) throw new Error('Model disclosure not approved; use /historian on, /historian default on, or explicitly approve project ON in settings');
     const key = current.observation.key;
     if (this.activeConfiguration !== key) { this.request?.abort(); this.activeConfiguration = key; }
     const store = this.open(); this.discoverFeed();
@@ -279,7 +278,7 @@ export class HistorianController {
                   try {
                     this.chroniclePreferences.withSnapshot(upload => {
                       uploadObserved = true;
-                      const chronicle = upload.enabled ? approvedChronicleBinding(upload) : undefined;
+                      const chronicle = upload.enabled ? enabledChronicleBinding(upload) : undefined;
                       store.commit(batch, result.proposals, { ...result.meta, attemptId: attempt.id, ...(chronicle === undefined ? {} : { chronicle }) });
                     });
                   } catch (error) {
@@ -348,7 +347,7 @@ export class HistorianController {
     const release = acquireSessionLock(this.directory, 'chronicle-uploader');
     try { this.chroniclePreferences.withSnapshot(settings => {
       this.checkChronicleSnapshot(settings, expected);
-      this.open().retryChronicle(approvedChronicleBinding(settings));
+      this.open().retryChronicle(enabledChronicleBinding(settings));
     }); }
     finally { release(); }
     this.uploadRetryAt = 0; this.uploadError = null;
@@ -366,7 +365,7 @@ export class HistorianController {
       const settings = this.chroniclePreferences.read();
       if (this.uploadError === UPLOAD_SETTINGS_UNAVAILABLE) this.uploadError = null;
       if (!settings.enabled) { this.uploadRequest?.abort(); this.uploadTarget = null; this.uploadError = null; return; }
-      binding = approvedChronicleBinding(settings);
+      binding = enabledChronicleBinding(settings);
     } catch { this.uploadRequest?.abort(); this.uploadError = UPLOAD_SETTINGS_UNAVAILABLE; return; }
     const target = chronicleTarget(binding);
     if (target !== this.uploadTarget) { this.uploadRequest?.abort(); this.uploadTarget = target; }
@@ -389,7 +388,7 @@ export class HistorianController {
     this.uploading = deliverChronicle(store, binding, new HttpChronicleTransport(CHRONICLE_TIMEOUT_MS), request.signal, (expected, admit) => {
       let authorized = false;
       this.chroniclePreferences.withSnapshot(current => {
-        if (this.disposed || request.signal.aborted || !current.enabled || JSON.stringify(approvedChronicleBinding(current)) !== JSON.stringify(expected)) return;
+        if (this.disposed || request.signal.aborted || !current.enabled || JSON.stringify(enabledChronicleBinding(current)) !== JSON.stringify(expected)) return;
         admit(); authorized = true;
       });
       return authorized;
@@ -442,8 +441,8 @@ export class HistorianController {
     if (this.capture !== null) await this.capture;
     await this.reconcile();
   }
-  async applyProjectSettings(changes: unknown, signal: AbortSignal, confirm: ConfirmDisclosure): Promise<ProjectApplyResult> {
-    const result = await this.projectSettings.apply(this.ctx, changes, signal, confirm);
+  async applyProjectSettings(changes: unknown, signal: AbortSignal): Promise<ProjectApplyResult> {
+    const result = this.projectSettings.apply(this.ctx, changes, signal);
     if (result.status === 'applied') await this.settingsChanged();
     return result;
   }
@@ -455,9 +454,8 @@ export class HistorianController {
       return snapshot;
     } catch (error) { this.configurationFault(); throw error; }
   }
-  async applyScopedSettings(scope: ScopedSettingsScope, changes: unknown, signal: AbortSignal,
-    expectedTarget: string, confirm: ConfirmDisclosure): Promise<void> {
-    try { await this.projectSettings.applyScoped(this.ctx, scope, changes, signal, expectedTarget, confirm); }
+  async applyScopedSettings(scope: ScopedSettingsScope, changes: unknown, signal: AbortSignal, expectedTarget: string): Promise<void> {
+    try { this.projectSettings.applyScoped(this.ctx, scope, changes, signal, expectedTarget); }
     catch (error) {
       try { this.configuration(); }
       catch (observationError) { throw new AggregateError([error, observationError], 'Historian settings failed and current configuration is unavailable'); }
@@ -481,7 +479,7 @@ export class HistorianController {
     const wait = this.retryWaitMs(config.enabled);
     return `Historian ${config.enabled ? 'ON' : 'OFF'} (${config.enabledSource})\n` +
       `Project: ${this.project}\nJournal: ${join(this.directory, 'journal.md')}\n` +
-      `Disclosure approval: ${config.disclosureApproved ? 'approved' : 'required'}\nModel origin: ${config.modelOrigin}\nFocus source: ${config.focusSource}\n` +
+      `Model origin: ${config.modelOrigin}\nFocus source: ${config.focusSource}\n` +
       `Model: ${config.model === null ? 'unconfigured' : `${config.model.provider}/${config.model.id} (${config.model.thinking})`} (${config.modelSource})\n` +
       `Activity: ${this.working !== null ? 'journaling' : this.worker.busy ? 'cancelled; waiting for provider drain' : 'idle'}; pending events: ${this.store === null ? 0 : this.store.pending(this.owner)}\n` +
       `Last commit this runtime: ${this.lastCommit ?? 'none'}; failed attempts in a row: ${this.failures}${wait === null ? '' : `; next attempt in ${formatDuration(wait)}`}\n` +
@@ -505,7 +503,7 @@ export class HistorianController {
     try { config = this.effective(); } catch (error) { return { kind: 'fault', message: error instanceof Error ? error.message : String(error) }; }
     const state = this.store === null ? null : this.store.state(this.owner);
     return {
-      kind: 'ready', enabled: config.enabled, enabledSource: config.enabledSource, disclosureApproved: config.disclosureApproved, model: config.model,
+      kind: 'ready', enabled: config.enabled, enabledSource: config.enabledSource, model: config.model,
       project: this.project, journal: join(this.directory, 'journal.md'), projectDigest: digest(this.project),
       capturing: config.enabled && state !== null && state.enabled, coverageNotices: state === null ? 0 : state.gaps.length,
       activity: this.working !== null ? 'journaling' : this.worker.busy ? 'draining' : 'idle',
@@ -518,7 +516,7 @@ export class HistorianController {
   /** Border badge state: null while Historian is off and healthy. */
   badge(): 'idle' | 'working' | 'attention' | null {
     if (this.error !== null || this.projectionError !== null || this.uploadError !== null) return 'attention';
-    try { const config = this.effective(); if (!config.enabled) return null; if (!config.disclosureApproved) return 'attention'; } catch { return 'attention'; }
+    try { if (!this.effective().enabled) return null; } catch { return 'attention'; }
     return this.working === null ? 'idle' : 'working';
   }
   journal(): string { return this.open().render(); }

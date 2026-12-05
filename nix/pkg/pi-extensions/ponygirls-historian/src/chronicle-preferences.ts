@@ -51,7 +51,7 @@ function checkedValue(raw: unknown): ChroniclePreferencesValue {
   if (!collectorNamespace.isWellFormed()) throw new Error('Chronicle collector namespace must contain Unicode scalar values');
   const tokenHash = value.tokenHash;
   if (tokenHash !== null && (typeof tokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(tokenHash))) throw new Error('Chronicle token hash must be null or a lowercase SHA-256 digest');
-  if (value.enabled && (endpoint === '' || tokenFile === '' || collectorNamespace === '' || tokenHash === null)) throw new Error('Chronicle ON requires a complete destination and an explicitly approved bearer hash');
+  if (value.enabled && (endpoint === '' || tokenFile === '' || collectorNamespace === '' || tokenHash === null)) throw new Error('Chronicle ON requires a complete destination and a token fingerprint');
   return { enabled: value.enabled, endpoint, tokenFile, collectorNamespace, tokenHash };
 }
 function checkedLocal(raw: unknown): ChroniclePreferencesValue {
