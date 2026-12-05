@@ -94,7 +94,9 @@
 .chart-card .card-head > span { flex: 1; min-width: 0; color: var(--text-muted); font-size: var(--text-xs); }
 .chart-body { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4) var(--space-2); }
 .chart-legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-4); min-height: 20px; color: var(--text-muted); font-size: var(--text-xs); }
-.chart-legend li { display: inline-flex; align-items: center; gap: var(--space-1); white-space: nowrap; }
+/* An item stays on one line while the card has room for it; a sentence longer than a narrow card ("… of the calls that
+   reported their tokens" on a phone) wraps inside it. */
+.chart-legend li { display: inline-flex; align-items: center; gap: var(--space-1); }
 .chart-legend svg { flex: none; }
 .chart-legend-note { margin-left: auto; }
 /* The plot. Geometry is SVG attributes; colours, stroke widths and type are the classes below. */
