@@ -11,7 +11,7 @@ import manure.storage.{ConfinedDirectory,RootLease}
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.typelevel.ci.CIString
 import ponygirls.auth.CredentialGate
-import ponygirls.retrieval.{EmbeddingClient,EmbeddingEndpoint}
+import ponygirls.retrieval.{BoundEmbedding,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,ManifestSource}
 import ponygirls.runtime.{CatsIOInjector,JdbcDatabase,JdbcPoolSizing,RuntimeFailure}
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -29,9 +29,11 @@ final class PoolWiringSuite extends FunSuite:
     fibers <- List.fill(count)(transaction(_ => { entered.countDown(); release.await() })).traverse(_.start)
     _ <- IO.blocking(entered.await())
   yield IO(release.countDown()) *> fibers.traverse_(_.joinWithNever)
-  private val embedding: EmbeddingClient = new EmbeddingClient:
-    def documents(text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("no embedding"))
-    def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("no embedding"))
+  private val embedding: EmbeddingService = new EmbeddingService:
+    def source: ManifestSource = ManifestSource.Declared
+    def current: IO[EmbeddingManifest] = IO.raiseError(new AssertionError("no embedding"))
+    def bind(manifest: EmbeddingManifest,verified: Boolean): cats.effect.Resource[IO,BoundEmbedding] =
+      cats.effect.Resource.raiseError[IO,BoundEmbedding,Throwable](new AssertionError("no embedding"))
 
   test("D8 the search worker and the sweeper run on the background admission: saturated, the worker's claim fails admission-timeout and the sweep waits on it while a list is served; a saturated request admission answers 503 with Retry-After 5") {
     BackendFixture.resource(true).use { f =>
@@ -40,7 +42,7 @@ final class PoolWiringSuite extends FunSuite:
       val limits = f.config.database.limits.copy(maxConnections=8,queueTimeout=1.second)
       val config = f.config.copy(apiOrigin=ApiOrigin.parse("http://127.0.0.1:47329"),port=47329,database=f.config.database.copy(limits=limits),
         databasePool=JdbcPoolSizing.partitioned(limits,None,None,0).toOption.get,
-        embedding=Some(EmbeddingSettings(EmbeddingEndpoint("http://127.0.0.1:1/embeddings","fixture","immutable",3,false,"","","cosine","/nonexistent-unused",
+        embedding=Some(BackendFixture.declared(EmbeddingEndpoint("http://127.0.0.1:1/embeddings","fixture","immutable",3,false,"","","cosine","/nonexistent-unused",
           5.seconds,1024,1,1024,4096),1,1,1,30,1.second)))
       assertEquals((config.databasePool.request,config.databasePool.background),(3,3))
       val list = Request[IO](Method.POST,Uri.unsafeFromString("/api/current"))
@@ -54,10 +56,12 @@ final class PoolWiringSuite extends FunSuite:
           make[ConfinedDirectory].fromValue(f.root)
           make[RootLease].fromValue(f.lease)
           make[JdbcDatabase].fromValue(pool)
-          make[Option[EmbeddingClient]].fromValue(Some(embedding))
+          make[Option[EmbeddingService]].fromValue(Some(embedding))
           make[Semaphore[IO]].fromValue(gate)
           make[CredentialGate].fromValue(credentials)
         }).use { services => for
+          // The graph without its start: the index is opened as a start of this configuration opens it.
+          _ <- services.searchStore.open(BackendFixture.profile(config))
           releaseBackground <- held(3)(f => pool.background.transaction(f))
           outcomes <- (services.worker.once().attempt,services.artifacts.sweep().attempt.timed,services.http.app.run(list)).tupled.guarantee(releaseBackground)
           (claimed,(sweptAfter,swept),served) = outcomes

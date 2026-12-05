@@ -10,7 +10,8 @@ import scala.jdk.CollectionConverters.*
 import manure.plugins.RuntimeTransactions
 import manure.storage.*
 import ponygirls.runtime.{JdbcDatabase,JdbcConfig}
-import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry}
+import ponygirls.retrieval.{AdoptedManifest,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,ManifestLedger,RetrievalProfile}
+import scala.concurrent.duration.FiniteDuration
 import io.circe.Json
 
 final class TestClock(var now: Double) extends DomainClock
@@ -38,10 +39,15 @@ object Stores:
     def transaction[A](body: SearchTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
     override def read[A](body: SearchReads => A): IO[A] = underlying.read(ponygirls.auth.UnitsOpen.unit(body))
     def indexing: ponygirls.retrieval.RetrievalStore = underlying.indexing
+    def adopted(): IO[Option[AdoptedManifest]] = underlying.adopted()
+    def adopt(manifest: EmbeddingManifest,source: ponygirls.retrieval.ManifestSource,at: java.time.Instant): IO[Unit] = underlying.adopt(manifest,source,at)
+    def open(profile: Option[RetrievalProfile]): IO[Unit] = underlying.open(profile)
     def reproject(): IO[Unit] = underlying.reproject()
 /** A fixture's data on one backend, PostgreSQL or memory. */
 trait StoreBackend:
-  /** The stores of the service configured by `config`, as a start of the service with that configuration builds them. */
+  /** The stores of the service configured by `config`, as a start of the service with that configuration builds them
+    * and opens their index: under the profile of the space `config` declares, or without one. The index of a
+    * configuration whose embedding service reports its identity is opened by a start alone. */
   def stores(config: Config): Stores
   /** What start-up does to the store before the service uses it under `config`: on PostgreSQL the bootstrap of the
     * index, which registers a configured embedding profile; nothing in memory. */
@@ -56,13 +62,17 @@ final case class BackendFixture(config: Config,rootPath: Path,root: ConfinedDire
   search: SearchStore,backend: StoreBackend)
 /** The storage ports a start uses, as one deployment builds them: what a case that fails a unit of a start wraps. */
 final case class StartStores(metadata: Metadata,search: SearchStore,binding: RootBindingStore)
-/** A started service as the suites use it, on either backend. */
-final case class Started(artifacts: Artifacts,search: Search,worker: SearchWorker,metadata: Metadata,accounts: Accounts)
+/** A started service as the suites use it, on either backend. `embedding` is its embedding service and the binding
+  * its start made of it. */
+final case class Started(artifacts: Artifacts,search: Search,worker: SearchWorker,metadata: Metadata,accounts: Accounts,embedding: SearchEmbedding)
 /** A deployment that is started more than once over the same data and payload root. `start` is the whole of start-up:
   * `Main.resources` on PostgreSQL, the same root claims, services and start-up (`Main.startup`) over one `MemoryStore`
   * in memory. */
 final case class Deployment(config: Config,ownerToken: String,otherToken: String,store: DeploymentStore):
   def start(config: Config): Resource[IO,Started] = store.start(config,None)
+  /** `start` of a service whose binding asks its embedding service at `watch`, where a start has the production
+    * interval and deadline, and whose lines are given to `lines`, where a start writes them to its standard error. */
+  def watching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Started] = store.watching(config,watch,lines)
 /** The store of a deployment beside its starts, on one backend: the other entries of the process, the ports as those
   * entries build them, what a suite may look at, and what history or an administrator did to the store. The last
   * group arranges a case and is never the service's behaviour: on PostgreSQL it is SQL of the fixture, in memory a
@@ -71,6 +81,10 @@ final case class Deployment(config: Config,ownerToken: String,otherToken: String
 trait DeploymentStore:
   /** `serve`'s start-up over the store; `authority` is the root authority the configuration would name. */
   def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started]
+  /** `serve`'s start-up over the store, with `watch` in the place of the production interval and deadline at which a
+    * binding asks its embedding service, and `lines` in the place of the standard error: what the start writes beside
+    * its failure and, afterwards, each transition of the binding. */
+  def watching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Started]
   /** `serve`'s start-up over the store with its ports as `around` hands them on, for the cases that fail a unit of a
     * start: the services of a start wired by hand, since the production graph has no place for a port of a case, and
     * the one `Main.startup` over them. `lines` is given what the start writes beside its failure, which the process
@@ -90,6 +104,9 @@ trait DeploymentStore:
   /** Everything the store holds of artifacts, receipts, grants, passwords and snapshots, in a form that is equal
     * exactly while none of it changed; neither the binding nor the migration receipt is part of it. */
   def contents: IO[AnyRef]
+  /** The manifests the index was built with as the store's ledger holds them, the adoption made last first; of a
+    * store whose schema a start brought up. */
+  def manifests: IO[List[AdoptedManifest]]
   /** Another client of the store, of the account the service uses, connected while the resource is held. */
   def client: Resource[IO,Unit]
   /** Arranges: `identity` in the place of the stored binding, as another node or an administrator left it. */
@@ -136,6 +153,16 @@ object BackendFixture:
       execute("CREATE EXTENSION IF NOT EXISTS vector; REVOKE ALL ON DATABASE " + database + " FROM PUBLIC; GRANT CONNECT ON DATABASE " + database + " TO " + user + "; REVOKE CREATE ON SCHEMA public FROM PUBLIC; CREATE SCHEMA manure; GRANT USAGE,CREATE ON SCHEMA public,manure TO " + user)
     Resource.make(acquire.as((user,file)))(_ => execute("DROP OWNED BY " + user + " CASCADE; DROP ROLE " + user))
 
+  /** The `embedding` block of a declared identity: `endpoint` is its transport and the space it declares. */
+  def declared(endpoint: EmbeddingEndpoint,maxConcurrent: Int,maxQueued: Int,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration): EmbeddingSettings =
+    EmbeddingSettings(EmbeddingTransport(endpoint.operationUrl,endpoint.credentialFile,endpoint.deadline,endpoint.maxResponseBytes,endpoint.maxBatch,endpoint.maxInputBytes,endpoint.maxRequestBytes),
+      EmbeddingIdentity.Declared(endpoint.space),maxConcurrent,maxQueued,batchSize,leaseSeconds,pollInterval)
+  /** The profile a start opens the index under for a configuration that declares its embedding space or has no
+    * embedding service. A configuration whose service reports its identity has none before a start asked. */
+  private[manure] def profile(config: Config): Option[RetrievalProfile] = config.embedding.map(_.identity).map {
+    case EmbeddingIdentity.Declared(space) => SearchProjection.profile(EmbeddingManifest(space,None))
+    case EmbeddingIdentity.Reported(_) => throw new IllegalArgumentException("the index of a reported identity is opened by a start")
+  }
   /** PBKDF2 at the production iteration count costs about 0.2 s of CPU; every fixture verifies the same fixture password. */
   private lazy val fixturePasswordHash: String = ponygirls.auth.Password.hash("fixture-password".toCharArray)
   def config(path: Path,url: String,token: String,otherToken: String,quota: Long): Config =
@@ -201,7 +228,13 @@ object BackendFixture:
     service = new Artifacts(repo,new GatedPayloads(payloads,gate),cfg.limits,clock,auth,lease,gate,faults,wired)
     _ <- Resource.eval(new Accounts(repo,auth,wired).initialize() *> service.initialize())
   yield BackendFixture(cfg,cfg.dataDir,root,lease,auth,auth.authenticate(token).get,auth.authenticate(otherToken).get,clock,faults,repo,service,payloads,token,transactions,index,stores.search,backend)
-  private def postgresSearch(config: Config): PostgresSearch = new PostgresSearch(PostgresSearch.retrieval(config),new SearchProjection(config))
+  /** The search side of the store as the graph builds it for `config`: its index is not opened. */
+  private def unopenedSearch(config: Config): PostgresSearch = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
+  /** That search side with its index opened as a start of `config` opens it ([[profile]]). */
+  private def postgresSearch(config: Config): PostgresSearch =
+    val search = unopenedSearch(config)
+    search.open(profile(config))
+    search
   private final class PostgresBackend(database: JdbcDatabase,transactions: JdbcTransactions,lease: RootLease) extends StoreBackend:
     def stores(config: Config): Stores =
       val search = postgresSearch(config)
@@ -212,6 +245,7 @@ object BackendFixture:
     private val store = new MemoryStore(choices)
     def stores(config: Config): Stores =
       val metadata = new MemoryMetadata(store,lease,config)
+      metadata.open(profile(config))
       Stores.counted(Stores(metadata,metadata.search))
     def bootstrap(config: Config): IO[Unit] = IO.unit
     def binding(config: Config): RootBindingStore = new MemoryRootBinding(store,lease)
@@ -225,7 +259,7 @@ object BackendFixture:
       base <- Resource.eval(IO.blocking(config(temp,"jdbc:postgresql://127.0.0.1:1/unused",ownerToken,otherToken,21474836480L)))
     yield Deployment(base,ownerToken,otherToken,new MemoryDeployment(new MemoryStore(MemoryChoices.asPostgres)))
   private def started(services: manure.plugins.RuntimeServices): Started =
-    Started(services.artifacts,services.search,services.worker,services.metadata,services.accounts)
+    Started(services.artifacts,services.search,services.worker,services.metadata,services.accounts,services.embedding)
   /** The store of `base`'s database. Its arrangements run as the runtime role, except the import record, which the
     * converter's administrator writes: that one refuses any database but a disposable one of this fixture. */
   private final class PostgresDeployment(base: Config) extends DeploymentStore:
@@ -241,21 +275,25 @@ object BackendFixture:
     }
     def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] =
       authority.fold(Main.resources(config))(Main.resourcesWithAuthority(config,_)).map(started)
+    def watching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Started] = Main.resourcesWatching(config,watch,lines).map(started)
     def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = for
       files <- RootDirectories.resource(config,true)
       database <- JdbcDatabase.resource(config.database)
       transactions = new RuntimeTransactions(database,files.lease)
-      index = postgresSearch(config)
+      index = unopenedSearch(config)
       stores = around(StartStores(new PostgresMetadata(transactions,files.lease,index),new PostgresSearchStore(transactions,files.lease,index),
         new PostgresRootBinding(database,transactions,index)))
       gate <- Resource.eval(Semaphore[IO](1L))
       auth = new Auth(config.users,config.accounts)
       artifacts = new Artifacts(stores.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,Gate.single(gate),NoFaults,wired)
       accounts = new Accounts(stores.metadata,auth,wired)
-      search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),None)
-      _ <- Resource.eval(Main.startup(config,true,None,files,stores.binding,accounts,artifacts,stores.search,lines))
-    yield Started(artifacts,search,new SearchWorker(stores.search.indexing,None,config.embedding),stores.metadata,accounts)
-    def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = Main.buildResources(config,false,authority).use(_ => IO.unit)
+      // No embedding service, whatever `config` names: the cases of a failed unit of a start are lexical.
+      embedding = new SearchEmbedding(None,config.embedding)
+      search = new Search(stores.search,files.lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
+      decision <- Resource.eval(Main.startup(config,true,None,files,stores.binding,accounts,artifacts,stores.search,embedding,lines))
+      _ <- embedding.bind(decision)
+    yield Started(artifacts,search,new SearchWorker(stores.search.indexing,embedding.client,config.embedding),stores.metadata,accounts,embedding)
+    def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = Main.buildResources(config,false,authority,SearchEmbedding.Watch.production,standardError).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] =
       JdbcDatabase.resource(config.database).map(database => new PostgresRootBinding(database,new RuntimeTransactions(database,files.lease),postgresSearch(config)))
     def migration(config: Config): Resource[IO,RootMigrationStore] = PostgresRootMigration.resource(config)
@@ -270,6 +308,7 @@ object BackendFixture:
         table -> Jdbc.rows(c,"SELECT pg_catalog.record_send(t) FROM manure."+quoted+" t")(r => SecretCodec.sha256(r.getBytes(1))).sorted
       }
     }
+    def manifests: IO[List[AdoptedManifest]] = runtime(c => PostgresSearch.ledger.on(c).history(ManifestLedger.MaxHistory))
     def client: Resource[IO,Unit] = Resource.make(IO.blocking {
       DriverManager.getConnection(base.database.jdbcUrl,base.database.user,Files.readString(base.database.passwordFile).stripSuffix("\n"))
     })(connection => IO.blocking(connection.close())).void
@@ -285,14 +324,16 @@ object BackendFixture:
     }
   private final class MemoryDeployment(store: MemoryStore) extends DeploymentStore:
     private def arrange(change: MemoryRootState => MemoryRootState): IO[Unit] = IO.blocking(store.rootUnit(None)(unit => unit.state = change(unit.state)))
-    def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = memoryService(store,config,true,authority,identity,standardError)
-    def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = memoryService(store,config,true,None,around,lines)
-    def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = memoryService(store,config,false,authority,identity,standardError).use(_ => IO.unit)
+    def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] = memoryService(store,config,true,authority,identity,standardError,SearchEmbedding.Watch.production)
+    def watching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Started] = memoryService(store,config,true,None,identity,lines,watch)
+    def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = memoryService(store,config,true,None,around,lines,SearchEmbedding.Watch.production)
+    def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = memoryService(store,config,false,authority,identity,standardError,SearchEmbedding.Watch.production).use(_ => IO.unit)
     def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] = store.client.as(new MemoryRootBinding(store,files.lease))
     def migration(config: Config): Resource[IO,RootMigrationStore] = MemoryRootMigration.resource(store,config)
     def observe: IO[RootOwnershipState] = IO.blocking(store.rootUnit(None)(_.observation))
     def pristine: IO[Boolean] = IO.blocking(store.pristine)
     def contents: IO[AnyRef] = IO.blocking(store.data)
+    def manifests: IO[List[AdoptedManifest]] = IO.blocking(store.manifests(_.history(ManifestLedger.MaxHistory)))
     def client: Resource[IO,Unit] = store.client.void
     def rebind(identity: Array[Byte]): IO[Unit] = arrange { state =>
       Require(state.binding.nonEmpty,"fixture-unbound")
@@ -301,21 +342,23 @@ object BackendFixture:
     def unbind: IO[Unit] = arrange(_.copy(binding=None))
     def imported(record: ImportedDestination): IO[Unit] = arrange(_.copy(destination=Some(record)))
   /** A start in memory, in `Main.buildResources`' order without the database: the claims on the root directories, the
-    * services over one `MemoryStore`, of which the start is a client while it runs, then `Main.startup`. The services
-    * and the start use the store's ports as `around` hands them on. */
+    * embedding service the configuration names (`serve` only), the services over one `MemoryStore`, of which the start
+    * is a client while it runs, then `Main.startup` and the binding of the embedding service. The services and the
+    * start use the store's ports as `around` hands them on. */
   private val standardError: String => IO[Unit] = line => IO(System.err.println(line))
   /** What the graph binds for a later part's failure: the wiring's word on its store's failures, to standard error.
     * The services the fixture builds by hand take it, as the graph's do. */
   private val wired: LaterParts = manure.plugins.StorageWiring.laterParts(line => System.err.println(line))
   private def memoryService(store: MemoryStore,config: Config,recover: Boolean,authority: Option[RootAuthorityProvider],
-    around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = for
+    around: StartStores => StartStores,lines: String => IO[Unit],watch: SearchEmbedding.Watch): Resource[IO,Started] = for
     process <- Resource.eval(IO(kinds.get))
     files <- RootDirectories.resource(config,recover,process.lease)
     root = files.payload
     lease = files.lease
     models <- config.embedding.filter(_ => recover) match
-      case None => Resource.pure[IO,Option[EmbeddingClient]](None)
-      case Some(settings) => EmbeddingClient.resource(settings.endpoint,settings.maxConcurrent,settings.maxQueued,EmbeddingTelemetry.noop).map(Some(_))
+      case None => Resource.pure[IO,Option[EmbeddingService]](None)
+      case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_)).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
+    embedding = new SearchEmbedding(models,config.embedding)
     gate <- Resource.eval(process.gate)
     _ <- store.client
     memory = new MemoryMetadata(store,lease,config)
@@ -324,6 +367,7 @@ object BackendFixture:
     auth = new Auth(config.users,config.accounts)
     artifacts = new Artifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults,wired)
     accounts = new Accounts(metadata,auth,wired)
-    search = new Search(stores.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),models)
-    _ <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search,lines))
-  yield Started(artifacts,search,new SearchWorker(stores.search.indexing,models,config.embedding),metadata,accounts)
+    search = new Search(stores.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),embedding.client)
+    decision <- Resource.eval(Main.startup(config,recover,authority,files,stores.binding,accounts,artifacts,stores.search,embedding,lines))
+    _ <- embedding.bind(decision).adaptError(ponygirls.runtime.StartFailure.staged("embedding"))
+  yield Started(artifacts,search,new SearchWorker(stores.search.indexing,embedding.client,config.embedding),metadata,accounts,embedding)
