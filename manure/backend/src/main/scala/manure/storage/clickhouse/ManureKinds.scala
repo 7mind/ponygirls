@@ -12,8 +12,10 @@ package manure.storage.clickhouse
   *  - `manure.root`, key `binding`: the binding of the payload root. Key `receipt`: the receipt of a root-identity
   *    migration. Key `destination`: the record an offline import left.
   *
-  * Of `manure.artifact` this build asks one thing, whether a row exists. The keys and the bodies of that kind and of
-  * the ones after it come with the storage of the artifacts (slice S2-M2).
+  * Of `manure.artifact` this build asks one thing, whether a row exists; and of `manure.listed` one, whether a row
+  * records a name as its creator, at the place the design's 3.2 gives the creator ([[CreatorCheck]]). It writes
+  * neither. The keys and the bodies of those kinds and of the ones after them come with the storage of the
+  * artifacts (slice S2-M2b).
   */
 private[manure] object ManureKinds:
   /** What every kind of Manure's own begins with, and no kind of another adapter. */

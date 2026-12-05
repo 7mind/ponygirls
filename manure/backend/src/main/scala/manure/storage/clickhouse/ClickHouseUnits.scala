@@ -77,8 +77,8 @@ import ponygirls.clickhouse.{ClickHouseEngine,Parameter,SnapshotQuery,SnapshotTa
   *
   * `engine`: the engine of the process, over the store's database. `root`: the lease of the payload root under which
   * the service's units run. `fence`: what the process's start accepted, which the storage's start-up port fills
-  * ([[ClickHouseStartup]]). `clock`: the time of the account storage, which stamps an issued token with its
-  * creation and by which a session's end and a token's are judged, as PostgreSQL's takes the system's clock.
+  * ([[ClickHouseStartup]]). `clock`: the clock of the account storage, which the account library takes on this
+  * store as a value: it stamps what the accounts create, an issued token with its creation time.
   */
 private[clickhouse] final class ClickHouseUnits(engine: ClickHouseEngine,root: RootLease,fence: RootFence,clock: Clock):
   /** A unit of work that may write. `work` runs once, inside the root lease; its argument is not used after it

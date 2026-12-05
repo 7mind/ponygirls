@@ -112,17 +112,19 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
     }}.unsafeRunSync()
   }
 
-  /** The uses of a unit that may write which are no read of the store's rows by their keys, each with the statements
-    * of a unit that makes it first and nothing else, in a store where the fence holds: the opening read and the
-    * fence's two rows, and then the use's own. */
+  /** The uses of a unit that may write, each with the statements of a unit that makes it first and nothing else, in
+    * a store where the fence holds: the opening read and the fence's two rows, which ride with a read of the store's
+    * rows by their keys and are a statement of their own before every other use, and then the use's own. */
   private val uses: List[(String,WritingUnit => Any,Int,String)] = List(
+    ("a read of a row",_.rows.get(Password,"a"),2,"none: the fence's two rows ride with the read"),
+    ("a write",_.rows.put(row("written first","by a first use")),4,"the block and its read-back"),
     ("a deletion",_.rows.delete(Password,"never there"),4,"the block and its read-back"),
     ("a range",_.rows.range(KeyRange(Password,"",None,10,reverse = false)),3,"the range"),
     ("a statement of the storage's own",_.rows.select(SnapshotQuery("SELECT key FROM passwords ORDER BY key",List(SnapshotTable("passwords",Password,"")),Nil))(_.text("key")),4,"the statement, and the floor's statement that the engine sends after a statement of an adapter's own"),
     ("the unit's view for an adapter that reads",_.rows.view.get("account.layout","version"),3,"the adapter's read"),
     ("the unit's view for an adapter that writes",_.rows.writing.get("account.layout","version"),3,"the adapter's read"))
 
-  test("the fence is judged at the first use of a unit that may write, whatever the use: before a deletion, a range, a statement of the storage's own and the unit's view for an adapter that reads or writes, the two rows are read by a statement of their own; once a root-identity migration began each such unit fails root-binding-changed there, its work goes no further, and nothing but the opening read and the two rows was sent") {
+  test("the fence is judged at the first use of a unit that may write, whatever the use: the two rows ride with a read of the store's rows, and before a write, a deletion, a range, a statement of the storage's own and the unit's view for an adapter that reads or writes they are read by a statement of their own; once a root-identity migration began each such unit fails root-binding-changed there, its work goes no further, and nothing but the opening read and the two rows was sent") {
     recorded(None).use { (s,wire) =>
       for
         process <- started(s,true)
@@ -177,7 +179,7 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
-  test("what a unit read and wrote of the store's rows is kept for the unit, and the fence's two rows ride with its first read: a row is asked of the store once, a write of the unit answers the reads after it, a unit whose first use is a write reads the two rows by a statement of their own, one that uses nothing reads them when its work has returned, and a unit that only reads reads no fence; nothing is kept beyond the unit") {
+  test("what a unit read and wrote of the store's rows is kept for the unit, and the fence's two rows ride with its first read: a row is asked of the store once, a write or a deletion of the unit replaces what the unit read of the row, a unit that uses nothing reads the two rows when its work has returned, and a unit that only reads reads no fence; nothing is kept beyond the unit; and a row of another adapter's kind is not asked of the store's own rows") {
     recorded(None).use { (s,wire) =>
       for
         process <- started(s,true)
@@ -189,19 +191,28 @@ final class ClickHouseUnitsSuite extends munit.FunSuite:
           (first,unit.rows.get(Password,"a").map(_.body),unit.rows.get(Password,"b"))
         })
         writes <- sent(wire)(units.transaction { unit =>
+          val before = unit.rows.all(Vector(Password -> "a",Password -> "b")).map(_.map(_.body))
           unit.rows.put(row("b","2"))
           unit.rows.delete(Password,"a")
-          (unit.rows.get(Password,"b").map(_.body),unit.rows.get(Password,"a"),unit.rows.get("manure.root","receipt"))
+          (before,unit.rows.get(Password,"b").map(_.body),unit.rows.get(Password,"a"),unit.rows.get("manure.root","receipt"))
         })
         nothing <- sent(wire)(units.transaction(_ => "nothing used"))
         looked <- sent(wire)(units.transaction(unit => unit.rows.head > 0 && unit.rows.stamp > 0))
         only <- sent(wire)(units.read(unit => (unit.rows.get(Password,"b").map(_.body),unit.rows.get(Password,"b").map(_.body))))
         unread <- sent(wire)(units.read(_ => "nothing read"))
+        // The rows of the accounts and of the index are their adapters': by a key, a range, a write or a deletion.
+        foreign <- List[UnitRows => Any](_.get("account.layout","version"),_.all(Vector(Password -> "b","retrieval.layout" -> "x")),
+          _.read(Vector.empty,Vector(KeyRange("account.token","",None,1,reverse = false))),_.range(KeyRange("account.token","",None,1,reverse = false)),
+          _.put(Row("account.layout","version","3",Columns.empty)),_.delete("account.layout","version")).traverse(use => sent(wire)(failed(units.transaction(unit => use(unit.rows)))))
         _ <- s.store.own.write(_.put(row("b","3")))
         anew <- units.read(_.rows.get(Password,"b").map(_.body))
+        layout <- s.store.own.read(_.get("account.layout","version").map(_.body))
       yield
+        // The opening read alone: the refusal comes before anything is asked of the store.
+        foreign.foreach((failure,statements) => assert(failure.isInstanceOf[IllegalStateException] && statements == 1,(failure,statements)))
+        assertEquals(layout,None,"a row of the accounts was written through the store's own rows")
         assertEquals(reads,((Vector(Option("1"),None),Option("1"),None),2),"the opening read, and one statement for the two rows and the fence's two")
-        assertEquals(writes,((Option("2"),None,None),4),"the opening read, the fence's two rows, the block and its read-back")
+        assertEquals(writes,((Vector(Option("1"),None),Option("2"),None,None),4),"the opening read, one statement for the two rows and the fence's two, the block and its read-back: a write of the unit did not replace what the unit had read")
         assertEquals((nothing,looked),(("nothing used",2),(true,2)),"the opening read, and the fence's two rows when the work has returned")
         assertEquals((only,unread),(((Option("2"),Option("2")),2),("nothing read",1)),"the opening read and one read of the row; the opening read alone")
         assertEquals(anew,Option("3"),"a row was kept beyond its unit")
