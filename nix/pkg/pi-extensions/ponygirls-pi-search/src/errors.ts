@@ -41,6 +41,16 @@ export class IndexDirectoryNotPrivate extends Error {
   }
 }
 
+/** The real path of the directory of an index is not valid UTF-8, so no JavaScript string names it. */
+export class IndexDirectoryNotNameable extends Error {
+  readonly directory: string;
+  constructor(directory: string) {
+    super(`the real path of the search index directory is not valid UTF-8: ${directory}`);
+    this.name = 'IndexDirectoryNotNameable';
+    this.directory = directory;
+  }
+}
+
 /** The index was emptied and rebuilt by a process of other versions while this connection was open. */
 export class IndexVersionChanged extends Error {
   constructor() {

@@ -7,7 +7,7 @@ export function openSearchIndex(options: { readonly directory: string | null }):
 
 export { MAX_NAME_UNITS, MAX_PAGE_LIMIT, MIN_PAGE_LIMIT } from './search-index.ts';
 export type { Candidates, IndexCounts, Page, Scope, SearchDocument, SearchIndex, WordHit, WordPage } from './search-index.ts';
-export { IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal, type Refusal } from './errors.ts';
+export { IndexDirectoryNotNameable, IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal, type Refusal } from './errors.ts';
 export { MAX_CHUNK_BYTES } from './chunks.ts';
 export { MAX_QUERY_UNITS, MAX_WORD_BYTES } from './word-tokens.ts';
 export { MAX_LITERAL_UNITS } from './literal.ts';

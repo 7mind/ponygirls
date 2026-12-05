@@ -1,8 +1,8 @@
-import { mkdirSync, realpathSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite';
 import { chunksOf } from './chunks.ts';
-import { IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal } from './errors.ts';
+import { IndexDirectoryNotNameable, IndexDirectoryNotPrivate, IndexVersionChanged, SearchRefusal } from './errors.ts';
 import { literalForm, trigramExpression } from './literal.ts';
 import { indexBody, wordExpression } from './word-tokens.ts';
 
@@ -43,6 +43,8 @@ export const MAX_PAGE_LIMIT = 100;
 const DIRECTORY_MODE = 0o700;
 const ACCESS_OF_OTHERS = 0o077;
 const ALREADY_EXISTS = 'EEXIST';
+const BYTES = 'buffer';
+const UTF8 = 'utf8';
 /** The database of an index inside the index's directory. */
 export const DATABASE_FILE_NAME = 'index.sqlite';
 const IN_MEMORY = ':memory:';
@@ -138,17 +140,22 @@ function inTransaction<T>(database: DatabaseSync, mode: 'DEFERRED' | 'IMMEDIATE'
 }
 
 /** The path of the database of the index that lives in `directory`, which is created where there is none. The
- *  directory is the index's privacy against other users of the host: one that is not the user's own, or that its
- *  group or others can read, write or enter, is refused as it is. The real path is taken so that a symbolic link
- *  and `..` mean what the operating system says; being absolute, it is none of SQLite's special names either. */
+ *  directory is the index's privacy against other users of the host, by its owner and its mode bits: one that is
+ *  not the user's own, or whose mode lets its group or others read, write or enter it, is refused as it is. The
+ *  real path is taken so that a symbolic link and `..` mean what the operating system says; being absolute, it is
+ *  none of SQLite's special names either. */
 function databaseIn(directory: string): string {
   try {
     mkdirSync(directory, DIRECTORY_MODE);
+    // The umask took part in the mode of the new directory; a directory that existed keeps its mode.
+    chmodSync(directory, DIRECTORY_MODE);
   } catch (error) {
     if (!(error instanceof Error && 'code' in error && error.code === ALREADY_EXISTS)) throw error;
   }
   // The native call is the operating system's; Node's own realpathSync first reads `..` as text.
-  const real = realpathSync.native(directory);
+  const bytes = realpathSync.native(directory, BYTES);
+  const real = bytes.toString(UTF8);
+  if (!Buffer.from(real, UTF8).equals(bytes)) throw new IndexDirectoryNotNameable(directory);
   const status = statSync(real);
   if (process.geteuid === undefined) throw new Error('the search index needs a platform with user ids');
   if (status.uid !== process.geteuid()) throw new IndexDirectoryNotPrivate(real, 'not-owned');

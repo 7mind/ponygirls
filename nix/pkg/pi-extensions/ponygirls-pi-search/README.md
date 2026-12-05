@@ -9,9 +9,11 @@ it indexes. It depends on Node's own modules only. Vectors, embedding and the to
 import { openSearchIndex } from '@ponygirls/pi-search';
 
 const index = openSearchIndex({ directory: '/path/to/session.jsonl.search' });   // directory: null: in memory
-index.put({ key: 'entry-17', digest: sha256OfText, text }); index.literalCandidates('Drawer 123', { kind: 'all' });
-// { kind: 'narrowed', keys } or { kind: 'unnarrowed' } index.words('HTTPServer restart', { kind: 'keys', keys }, {
-limit: 10, offset: 0 });   // { hits, total } index.close(); ```
+index.put({ key: 'entry-17', digest: sha256OfText, text });
+index.literalCandidates('Drawer 123', { kind: 'all' });             // { kind: 'narrowed', keys } or { kind: 'unnarrowed' }
+index.words('HTTPServer restart', { kind: 'keys', keys }, { limit: 10, offset: 0 });   // { hits, total }
+index.close();
+```
 
 ## The contract as built
 
@@ -68,13 +70,18 @@ one meaning: no chunk in scope matches. Within the bound every query is answered
 **Scope** restricts both searches to the documents whose keys it lists, inside SQLite. An `unnarrowed` answer
 stays `unnarrowed` under a scope.
 
-**The directory.** An index on disk is a directory that the engine owns. `openSearchIndex` creates it with mode
-0700 where there is none (its parent must exist), takes its real path as the operating system resolves it (symbolic
-links and `..` included), and keeps its database in a file of a fixed name inside. A directory that is not the
-user's own, or that its group or others can read, write or enter, is refused with `IndexDirectoryNotPrivate` and
-left as it is. That check is the index's privacy against other users of the host. The engine checks and changes no
-mode of a file inside, and it does not defend against the user's own processes. A directory may have any name:
-only `directory: null` is memory.
+**The directory.** An index on disk is a directory that the engine owns. `openSearchIndex` creates it where there
+is none (its parent must exist) and sets the directory it created to mode 0700, whatever the process's umask. It
+takes the directory's real path as the operating system resolves it (symbolic links and `..` included) and keeps its
+database in a file of a fixed name inside. A real path that is not valid UTF-8 cannot be named by a JavaScript
+string and is refused with `IndexDirectoryNotNameable`. A directory may have any other name: only `directory: null`
+is memory.
+
+**Privacy** is one check of the directory's owner and mode bits. A directory that is not the user's own, or whose
+mode lets its group or others read, write or enter it, is refused with `IndexDirectoryNotPrivate` and left as it
+is; the mode of a directory that already existed is never changed. This protects the index against other users of
+the host by owner and mode bits, and by nothing more: access-control lists are not examined, no file inside the
+directory is checked or changed, and the user's own processes are not defended against.
 
 Several connections and processes may open one index (WAL). Every call is one transaction, a mutating one a write
 transaction; `transaction(body)` makes the calls of `body` one transaction that takes effect as a whole or, when
