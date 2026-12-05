@@ -70,8 +70,12 @@ class EmbeddingManifestTest extends munit.FunSuite {
   }
   test("EM: a manifest whose document is beyond the bound is refused, so that every valid manifest can be written and read back") {
     val manifest=EmbeddingManifest.parse(listed("valid").head._2)
+    // A control character is six bytes of a document: both prefixes and the four texts of the details at their
+    // greatest lengths are within every other bound and beyond this one.
     val controls="\u0001"*EmbeddingManifest.MaxPrefixLength
-    val wide=manifest.copy(space=manifest.space.copy(queryPrefix=controls,documentPrefix=controls))
+    val names="\u0001"*EmbeddingManifest.MaxNameLength
+    val wide=manifest.copy(space=manifest.space.copy(queryPrefix=controls,documentPrefix=controls),
+      details=manifest.details.map(_.copy(name=names,runtime=names,dtype=names,pooling=names)))
     assert(wide.json.noSpaces.getBytes(UTF_8).length>EmbeddingManifest.MaxBytes)
     assertEquals(intercept[RetrievalError](wide.validate()).code,"model-identity")
     val within=manifest.copy(space=manifest.space.copy(queryPrefix="q"*EmbeddingManifest.MaxPrefixLength,documentPrefix="d"*EmbeddingManifest.MaxPrefixLength))
