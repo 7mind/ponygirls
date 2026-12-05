@@ -20,7 +20,7 @@ class HttpTest extends munit.FunSuite {
   private val SlowModelDelay=2500.millis
   private def withLiveness(c: Config,client: org.http4s.client.Client[IO],liveness: _root_.chronicle.Http.SocketLiveness): Module = {
     val production: Module=_root_.chronicle.plugins.ChroniclePlugin
-    production.overriddenBy(new ModuleDef { make[Config].fromValue(c); make[org.http4s.client.Client[IO]].fromValue(client); make[_root_.chronicle.Http.SocketLiveness].fromValue(liveness) })
+    production.overriddenBy(new ModuleDef { make[Config].fromValue(c); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(c)); make[org.http4s.client.Client[IO]].fromValue(client); make[_root_.chronicle.Http.SocketLiveness].fromValue(liveness) })
   }
   test("BG-GoodCommunication regression: valid slow semantic query does not prevent correlated server Pong processing") {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
@@ -125,7 +125,7 @@ class HttpTest extends munit.FunSuite {
     val c=Fixtures.config().copy(allowedOrigin="http://192.168.50.10:47330",allowInsecureHttp=true)
     c.validate()
     EmberClientBuilder.default[IO].build.use { client =>
-      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(c); make[org.http4s.client.Client[IO]].fromValue(client) }
+      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(c); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(c)); make[org.http4s.client.Client[IO]].fromValue(client) }
       ChronicleInjector().produceGet[RuntimeServices](module).use { s =>
         IO.blocking(s.database.initialize()) *> s.http.accountPlane.use { plane =>
           EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => s.http.routes(ws,plane).orNotFound).build.use { server =>

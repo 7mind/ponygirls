@@ -1,121 +1,139 @@
-# Unit U6, part A: Chronicle's embedding identity from a manifest
+# Unit U6: Chronicle's embedding identity from a manifest, as built
 
-Design, 2026-12-05; nothing is built. Line references are to `5621ad874`; the ledger was read on `agent/em-ledger`
-at `cc565372a` (03:18 UTC), which is not on the line.
+Design of 2026-12-05 (part A, `972e89fac`), brought to what part B built after the coordinator's rulings
+(`unit-U6-partB.md`). Section 7 says where the build left the accepted design and why. The names are those of
+`chronicle/server/src/main/scala/chronicle`.
 
 ## 1. The configuration
 
-`Config` and `EmbeddingConfig` (`Core.scala:66`) keep their members: they are the resolved configuration, the only one
-the server and the fixtures see. What a file states is new:
+`Config` and `EmbeddingConfig` keep their members: they are the resolved configuration, the only one the server and
+the fixtures see. What a file states is new (`Core.scala`):
 
 - `EmbeddingAccess(endpoint, credentialFile, timeoutSeconds, maxResponseBytes)`;
-- `enum EmbeddingBlock`: `Declared(access, space: EmbeddingSpace)`, `Reported(access, manifestUrl)`;
-- `ConfigFile` (private constructor): the block, what the earlier stages read (listen address, `jdbcConfig`,
-  `databaseLimits`, `databaseStartWait`) and `resolved(manifest): Config`; no `EmbeddingConfig`, no `profile`.
+- `enum EmbeddingBlock`: `Declared(embedding: EmbeddingConfig)`, today's block; `Reported(reached: EmbeddingAccess,
+  manifestUrl)`, which has no identity member;
+- `ConfigFile` (private constructor): the block, what the stages before the resolution read (listen address,
+  `jdbcConfig`, `databaseLimits`, `databaseStartWait`) and `resolved(manifest): Config`. It has no `EmbeddingConfig`
+  and no profile.
 
-`Main` reads with `Config.read(path): ConfigFile`; the decoder of `Config` yields `EmbeddingConfig => Config`, so the
-keys stay listed once. `manifestUrl` beside any of the six keys, and a block with neither, are decoding failures with
-fixed messages that name the keys. `Config.validate()` becomes
-`validateSettings()` and the identity's checks (`SearchPolicy.dimensions`; new, the bounds of
-`EmbeddingManifest.validate`, as `config`). A declared file is validated whole where it is read. A reported file has
-its settings validated there; `resolved` runs the whole `validate()`: the same code and failure, before the graph
-exists. `Config.load` stays for declared files (suites and the tools of `chronicle/eval` call it).
+`Main` reads with `ConfigFile.read(path)`. The decoder of the file yields the block and a function
+`EmbeddingConfig => Config`, so the keys stay listed once. `manifestUrl` beside any of the six identity keys, and a
+block with neither, are decoding failures with fixed messages that name the keys (`EmbeddingBlock.both`, `.neither`).
+`Config.validate()` is `validateSettings()` and `validateIdentity()` (`SearchPolicy.dimensions`, and the bounds of an
+embedding manifest as `config` with a message that names the bound). A declared file is validated whole where it is
+read. A reported file has its settings validated there, on a `Config` whose identity is empty (every identity check
+refuses it), which does not leave `ConfigFile.parse`; `resolved` runs the whole `validate()` on its result.
+`Config.load` and the decoder of `Config` stay for declared files and refuse a reported one
+(`EmbeddingBlock.unresolved`).
 
 ## 2. Where the resolution runs
 
-Proposed, placement A: a stage `identity` of `Main` between `database-wait` and `wiring`.
+A stage `identity` of `Main` between `database-wait` and `wiring` (`Main.identified`), for `serve`, `serve-standby`,
+`migrate` and `reseed-claim-order`:
 
-1. `config`: `Config.read`. A reported block's `HttpEmbeddingService.reported` is acquired here for the life of the
-   process: the acquisition refuses its transport and a manifest URL of another origin.
+1. `config`: `ConfigFile.read`. A reported block's `HttpEmbeddingService.reported` is acquired here for the life of
+   the process; the acquisition refuses its transport and a manifest URL of another origin.
 2. `database-wait`.
-3. `identity`: the saved adoption is read in one transaction on a pool of its own (one connection, closed before the
-   graph opens the service pool): none when `to_regclass('ch_embedding_manifests')` is null, else the ledger's
-   `current`. Then, no transaction open: `service.current` (a declared block states its own, without a service
-   object), `Adoption.decide`, `file.resolved`, and for a reported block `service.bind`.
-   The result is the `Config` and `EmbeddingIdentity(manifest, source, guard)`. A `RetrievalError` leaves as a
-   `DomainError` of its code: `stage=identity code=model-identity-unknown`.
-4. `wiring`, `migrate`, `serve`, from the resolved `Config` and the identity.
+3. `identity` (`EmbeddingIdentity.resolve`), for a reported block: the saved adoption is read in one transaction on a
+   pool of its own (one connection, closed before the graph opens the service pool): none when
+   `to_regclass('ch_embedding_manifests')` is null, else the ledger's `current`. Then, with no transaction open,
+   `service.current`, bounded by the manifest's deadline; every failure is its code, but `config`, which fails the
+   start. `Adoption.decide`; `file.resolved`. With nothing saved and no answer: `stage=identity
+   code=model-identity-unknown`. A declared block asks nothing and reads nothing: its manifest is the block's.
+4. A process that serves binds the service to the manifest (`EmbeddingIdentity.bound`) for its life.
+5. `wiring`, `migrate`, `serve`, from the resolved `Config` and the identity.
 
-`migrate` and `reseed-claim-order` run steps 1 to 3 and give `PostgresLifecycle.command` both values.
+What is carried on: `EmbeddingResolution(manifest, source, answer)`, for the archive's start (`answer`: what the
+service answered, or the code of why it could not be asked); and `EmbeddingIdentity(resolution, guard, state, told)`,
+the one value the graph takes beside `Config` (`told`: where the start tells what it settled).
+`EmbeddingIdentity.declared(config, told)` is the declared one.
 
-Rejected, placement B: the identity as a component of the graph, from which `Config` is derived.
+Rejected, placement B: the identity as a component of the graph, from which `Config` is derived. The one-shot
+commands have no graph and most suites build the archive from a `Config`, so the resolution must be a function
+before the graph anyway.
 
-| | A | B |
+## 3. The guard, the hold, search
+
+- `OpenAIEmbedder(http, config, identity)` refuses an identity that is not the space of `config.embedding`
+  (`internal`) and calls `ModelHttp.postGuarded`: `guard.before` when the call begins and again after admission and
+  the credential, before `beforeDispatch`; then `JsonHttp.postCheckedF(…)(guard.answer)`. A refusal leaves as
+  `DomainError("model-identity", …)`. `postDecoded`, the annotation's path, runs the same exchange with
+  `EmbeddingGuard.none`.
+- The hold (ruling 7.1 c): `Embedder.onHold` is `identity.held`, true exactly while the state is `Changed`.
+  `Worker.step` asks it before a claim: a held lane claims nothing and waits the idle delay. A job in flight when the
+  hold begins is charged the one attempt (`model-identity`, stage `Embedding`). `Unverified` is no hold.
+- A refusal outside a hold (an answer without the bound stamp while the service reports the bound manifest) is the
+  charged record it was: the job is `Failed` at the fifth attempt.
+- Search maps `model-identity` of its query embedding to `unavailable` with one fixed detail
+  (`Application.embeddingHeld`); every other failure leaves as before. Archive search answered `unavailable` already.
+- The transitions of the binding go through a queue; `Main.served` logs them from the end of the start on.
+
+## 4. The ledger in the start
+
+`chronicle/migrations/037_embedding_manifests.sql`: `CREATE TABLE IF NOT EXISTS ch_embedding_manifests(…)`, the
+shared definition but for `IF NOT EXISTS` (a test holds the two equal), and ledger row 37; listed in
+`PostgresLifecycle.start` after 033 and in `native-image.properties`. `EmbeddingLedger` is
+`PostgresManifestLedger("ch_embedding_manifests", "chronicle")`.
+
+`PostgresLifecycle` is constructed with the resolution and `told`. In its first transaction, under the start lock
+(`71393721`) and before the profiles are registered, `EmbeddingLedger.settle` **decides again**, from the adoption
+the ledger holds then and the answer the process got before it was built:
+
+| The process was answered | The ledger holds | The start |
 |---|---|---|
-| Readers of `config.embedding` | unchanged | unchanged; `Config` is an effect of the graph |
-| One-shot commands | the same steps | have no graph: a second path |
-| Tests | constructing a `Config`: no change; building the graph: one value bound | binding `Config`: the file and the component bound, or both overridden |
+| a manifest | the same one | keeps it; writes nothing |
+| a manifest | another one, or none | adopts the answered one; the line names what it replaced |
+| nothing | the manifest the process is built under | unverified; writes nothing |
+| nothing | another manifest (another process's start adopted it after this process read the ledger) | fails, `embedding-manifest-adopted-meanwhile`; nothing of the start exists |
 
-Both read the saved adoption on a connection of their own: `Database` takes the catalogue, which needs the identity.
-Deciding reason: the commands and most suites build the archive from a `Config` without the graph, so the resolution
-must be a function before the graph anyway.
+So the index is never opened under a manifest that the ledger does not name, and two processes that start together
+on one manifest both start. After an adoption the start counts the owners whose target is a profile of another
+embedding space and says so in a second line (ruling 7.7). The lines go to `told`, not to the port's `report`, whose
+contract (one line) and suites are unchanged; `Main` logs both among the start's lines, and `migrate` prints both.
+The ledger's lock is of two keys, another key space than Chronicle's `7139372x`. `ArchiveDeclaration` and
+`storage/clickhouse` are untouched; that store keeps no ledger.
 
-## 3. The binding and the guard
+## 5. Tests
 
-`Main` holds the binding's resource around the graph. `EmbeddingIdentity.declared(config)` is the declared identity
-(`EmbeddingGuard.none`): `Main` uses it for a declared block and suites spell it. `OpenAIEmbedder(http, config,
-identity)` refuses an identity whose id is not that of `config.embedding`'s space (`internal`) and calls a new
-`ModelHttp.postGuarded(…, beforeDispatch, guard)`: `guard.before` when the call begins and again after admission and
-the credential, before `beforeDispatch`; then `JsonHttp.postCheckedF(…)(guard.answer)(decode)` where `postDecoded`
-calls `JsonHttp.postF` (`Models.scala:101`); a refusal leaves as `DomainError("model-identity", …)`. `JsonHttp` lacks
-nothing. `postDecoded`, the annotation's path, is unchanged.
+- `EmbeddingBlockTest` (no database): the two kinds; the refused blocks; a declared identity outside a manifest's
+  bounds; the settings' failures alike for both kinds; `validateSettings` on an identity that every identity check
+  refuses; the production watch; the transport's bounds and the largest request; the service's refusals; migration
+  037 against the shared definition.
+- `EmbeddingGuardRequestTest` (no database): where `postGuarded` asks the guard and what a refusal leaves undone;
+  the embedder's wiring check and `onHold` by state.
+- `EmbeddingIdentityStartTest` (PostgreSQL, `Main.served` and `Main.run` against `ProviderStub`, which serves
+  `/manifest` and stamps): the first and the second start; the manifest's deadline; declared to reported with the
+  same values, and unreachable at that start; a changed manifest with the refusals of a changed block and the
+  rebuild; nothing saved and unreachable; configuration failures; `migrate` and `reseed-claim-order`; the start's
+  decision in its transaction, with another start's adoption meanwhile.
+- `EmbeddingHoldTest` (PostgreSQL, one lane, claims and embedding requests counted): the hold and its end; answers
+  without the stamp; a service that cannot be asked.
+- Existing suites: 25 bindings of `EmbeddingIdentity` beside `make[Config]` in 22 files
+  (`ModelFixtures.declared(config)`); seven constructions of `OpenAIEmbedder` through `ModelFixtures.embedder`; two
+  constructions of `PostgresLifecycle`. One assertion changed (`ClaimOrderMigrationTest`, the lines of `migrate`) and
+  one arrangement (`McpSourceBoundaryTest`, a descriptor outside a manifest's bounds is planted by SQL).
 
-`reported`'s sink is a queue: `Main` logs the decision's line among the start's lines and drains the queue into the
-service log after the start.
+## 6. The rulings, applied
 
-## 4. A failure for the hold
+7.1 (c) lanes claim nothing while `Changed`. 7.2 nothing for ClickHouse. 7.3 the file says `IF NOT EXISTS`, tested
+against the definition. 7.4 a declared identity outside the bounds is refused where it is read. 7.5 the private
+`Config`, with the two conditions tested. 7.6 every code but `config`. 7.7 Chronicle's own consequence line. 7.8 the
+embedder's bounds are named and are the transport's. 7.9 the call stays, no case. 7.10 the line was merged first.
+`reseed-claim-order` resolves the identity and settles nothing. Search maps the guard's refusal to `unavailable`.
 
-Indexing: `Worker.Windows.embed` (`Models.scala:396`) stages it `Embedding`. In `Worker.attempt` (`:619-641`) it is
-not fatal and no storage failure, and `ProviderBackoff.classify` (`ProviderBackoff.scala:45`) knows only HTTP
-statuses, `model-timeout` and `model-transport`. So it is `archive.fail(claim,"model-identity",Embedding)`, the
-**charged** record (`Database.scala:904`): queued again at once, `Failed` at the fifth attempt. That is not right
-for a hold that lasts until an operator acts: point 7.1.
+## 7. Where the build left the accepted design
 
-A query: `Application.query` (`:127`) passes the failure on, so Search answers `model-identity` (the design's 4.3 says
-`unavailable`); Archive search (`:121`) answers `unavailable`. Lexical search embeds nothing.
-
-## 5. The migration, the table, the lock
-
-`chronicle/migrations/037_embedding_manifests.sql` (other branches hold 035):
-`CREATE TABLE IF NOT EXISTS ch_embedding_manifests(…)` with the adapter's columns and key, and ledger row 37. Listed
-in `PostgresLifecycle.start` after 033 and in `native-image.properties`; `nix/pkg/chronicle/source.nix` takes the
-directory whole. The ledger is `PostgresManifestLedger("ch_embedding_manifests", "chronicle")`.
-
-`PostgresLifecycle` is constructed with the identity; `ArchiveDeclaration` and `storage/clickhouse` are untouched. In
-the first transaction, before `IndexProfiles.register` (`PostgresLifecycle.scala:148`), every start calls
-`adopt(manifest, source, now)`: the ledger writes nothing for its current manifest (kept, unverified), and writes
-when another start adopted a different one after the read. Locks: the start's (`71393721`, one key), then the
-ledger's (`71393726` and `hashtext` of table and namespace, two keys): another key space than Chronicle's `7139372x`.
-
-## 6. Tests
-
-- `EmbeddingBlockTest`: both kinds; the mixed and the empty block; a declared block outside a manifest's
-  bounds; a resolved configuration fails `validate` as a declared one; the watch's production interval and deadline.
-- `EmbeddingIdentityStartTest`, `EmbeddingHoldTest` (PostgreSQL, `Main`'s stages; `ProviderStub` extended by
-  `/manifest`, a scripted stamp and call counts): the brief's cases.
-- Existing suites: those building the graph from `ChroniclePlugin` (23 files name it) bind
-  `EmbeddingIdentity.declared(config)`; seven constructions of `OpenAIEmbedder` and two of `PostgresLifecycle` pass
-  it. One that only constructs or decodes a `Config` does not change.
-
-## 7. What does not fit, with options
-
-1. **The hold fails jobs (brief, point 3).** Every job claimed during it ends `Failed model-identity` after five
-   unheld attempts, until its owner retries it. (a) As the brief says. (b) A refunded class of `ProviderBackoff`:
-   only with `indexing.providerBackoff`, and `Failed` at the tenth hold. (c) Proposed: a lane claims nothing while
-   the binding is `Changed`; a refusal outside a hold stays charged.
-2. **No configuration selects ClickHouse (point 6):** `Config` has no `storage` key (`chronicle/README.md:173`);
-   nothing can be refused or tested. Proposed: nothing; whoever adds the key refuses beside it.
-3. **`definition(table)` is `CREATE TABLE`;** Chronicle's migration files run at every start. Proposed: the file says
-   `IF NOT EXISTS` and a test compares the two. Else: a definition that runs again.
-4. **A declared block is not unchanged:** recorded in the ledger, it must be within a manifest's bounds (model and
-   revision of 1 to 512 characters, prefixes to 1,024, no U+007F to U+009F). Else: no record for such a block.
-5. **A reported file's settings** are validated on a `Config` with an empty identity, which every identity check
-   refuses and which never leaves `Config.read`. Else: a second record of the 27 other members.
-6. `Adoption.decide` leaves open which failures of `current` mean "could not be asked". Proposed: every code but
-   `config`, which fails the start.
-7. `ManifestEvent.Adopted.line` says the index "is embedded again"; Chronicle does not before U7.
-8. `reported` wants three client bounds; Chronicle makes no client of the binding: its literals 16 and 16,384 get
-   names, `maxRequestBytes` bounds nothing.
-9. No manifest has more than 4,000 dimensions: `SearchPolicy.dimensions` cannot fail for a reported identity.
-10. The worktree predates U2's landing (`29242f3d8`, seen 03:27 UTC), where `operations.md:703` says "Chronicle does
-    not read the document yet"; part B merges the line first.
+1. **The start decides in its transaction** instead of calling `adopt` at every start (part A) or failing whenever
+   the ledger changed after the read (the ruling's "simplest correct behaviour"). Reasons: a declared identity then
+   needs no read before the start, so a `Config` alone gives its identity (the fixtures and 22 suites bind it without
+   a database read at a moment that could go stale); and two processes that start together on a fresh database with
+   the same reported manifest both start, where the simpler rule fails the second. The start still fails in the one
+   case in which no consistent state can be reached.
+2. **The start's lines of the ledger go to a sink of their own** (`told`), not to `report`: the port's contract says
+   one line, and the contract suite compares the lines of every store.
+3. **`Embedder.onHold`**, not a state on `Worker`: the worker asks the component that knows, and its four
+   constructors and 22 constructions in suites are unchanged.
+4. **`EmbeddingBlock.Declared` holds the `EmbeddingConfig`** itself; the decoder of `EmbeddingConfig`, which a suite
+   uses, is the declared block's.
+5. **No `HttpEmbeddingService.declared`**: a declared identity needs no service object; it would add an unused HTTP
+   transport and its endpoint bounds to today's block.

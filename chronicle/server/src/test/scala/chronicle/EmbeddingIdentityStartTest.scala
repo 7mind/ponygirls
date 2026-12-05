@@ -1,0 +1,285 @@
+package chronicle
+
+import chronicle.api.*
+import java.time.Clock
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import ponygirls.retrieval.{EmbeddingManifest,ManifestEvent,ManifestSource}
+import ponygirls.runtime.StartFailure
+import scala.collection.mutable.ListBuffer
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
+
+/** A start resolves the embedding identity before anything is built from it and records it in the ledger of adopted
+  * manifests: Chronicle's own stages (`Main.served`, the commands of `Main.run`) and `PostgresLifecycle.start` on the
+  * suite's database, against a loopback embedding service that reports its manifest and stamps its answers. */
+final class EmbeddingIdentityStartTest extends munit.FunSuite {
+  import IdentityCases.*
+  override val munitTimeout: scala.concurrent.duration.Duration = scala.concurrent.duration.DurationInt(5).minutes
+  private def catalog(config: Config): IndexProfileCatalog = IndexProfileCatalog.current(config)
+  /** Adapters of the configuration a server resolved, on a pool of their own: the catalogue of `config`. */
+  private def under[A](config: Config)(use: (Database,PostgresArchive) => A): A = Using.resource(new Database(config,catalog(config)))(db => use(db,new PostgresArchive(db,config)))
+  private def complete(store: PostgresStore,id: UUID): Unit = awaited(s"the job is indexed: ${job(store.db,id)}")(job(store.db,id)._1=="Complete")
+  private def total(found: Either[Failure,SearchResult]): Either[(String,String),Int] = found.map(_.total).left.map(failure => (failure.code,failure.message))
+  private def manifestLines(lines: List[String]): List[String] = lines.filter(_.startsWith("embedding manifest"))
+  private def space(config: Config): String = EmbeddingSpaceDescriptor.from(config.embedding).id
+
+  test("a first start with a reported identity adopts the manifest and registers its space; the server is built with the manifest's identity, and indexing and semantic search work under it; a second start keeps it and changes nothing") {
+    scenario(identity) { (fixture,store,stub) =>
+      // The service serves another space than the database was started with, of another model, width and prefixes, and
+      // no user has a target yet.
+      val config=fixture.copy(embedding=fixture.embedding.copy(model="reported-model",revision="reported-"+UUID.randomUUID(),dimensions=5,sendDimensions=true,queryPrefix="q5: ",documentPrefix="d5: "))
+      val served=manifest(config)
+      stub.serve(served); withoutLedger(store.db)
+      val token=readToken(store.db,fixture,"a")
+      store.db.transaction { c => Sql.exec(c,"DELETE FROM ch_owner_targets"); Sql.exec(c,"DROP INDEX IF EXISTS ch_search_hnsw_d5") }
+      assert(!registered(store.db)._1.contains(served.id))
+      // The sessions of the database that hold a transaction open while the start asks its service: none.
+      val open=new AtomicInteger(-1)
+      stub.beforeManifest = n => if(n==1) open.set(store.db.transaction(c =>
+        Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND state LIKE 'idle in transaction%'")(_.getInt(1)).get))
+      val file=reportedFile(fixture,stub)
+      val receipt=serving(file) { server =>
+        assertEquals(open.get,0,"the service is asked with no transaction open")
+        assertEquals(manifestLines(server.startLines),List(ManifestEvent.Adopted(None,served).line))
+        assertEquals(ledger(store.db),List((served.id,"reported",true)))
+        assert(registered(store.db)._1.contains(served.id) && registered(store.db)._2.contains(config.profile),"the space and the profile of the manifest are registered")
+        assertEquals(store.db.transaction(c => Sql.rows(c,"SELECT DISTINCT profile FROM ch_owner_targets")(_.getString(1))),List(config.profile),"every user's target is the profile of the adopted manifest")
+        assertEquals(store.db.transaction(c => Sql.one(c,"SELECT to_regclass('ch_search_hnsw_d5') IS NOT NULL")(_.getBoolean(1))),Some(true),"the start made the index of the manifest's dimensions")
+        val receipt=under(config)((_,archive) => archive.ingest("a",Fixtures.snapshot()))
+        complete(store,receipt.jobId)
+        assertEquals(store.db.transaction(c => Sql.one(c,"SELECT g.profile FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",receipt.sessionId)(_.getString(1))),Some(config.profile))
+        assertEquals(store.db.transaction(c => Sql.rows(c,"SELECT DISTINCT vector_dims(embedding) FROM ch_search_chunks")(_.getInt(1))),List(5))
+        assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(1))
+        assertEquals(total(server.search(token,"archive",SearchMode.Hybrid)),Right(1))
+        assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
+        // The embedder's requests: the manifest's model, its dimensions sent, its prefixes.
+        val requests=stub.embeddingRequests.asScala.toList.map(Wire.parse(_).hcursor)
+        assertEquals(requests.map(_.get[String]("model").toOption).distinct,List(Some("reported-model")))
+        assertEquals(requests.map(_.get[Int]("dimensions").toOption).distinct,List(Some(5)))
+        val inputs=requests.map(_.get[List[String]]("input").toOption.get)
+        assert(inputs.head.nonEmpty && inputs.head.forall(_.startsWith("d5: ")),"the indexing batch has the manifest's document prefix")
+        assertEquals(inputs.tail,List(List("q5: archive"),List("q5: archive")),"the queries have the manifest's query prefix")
+        receipt
+      }
+      val before=(ledger(store.db),registered(store.db),jobs(store.db),targets(store.db),vectors(store.db))
+      serving(file) { server =>
+        assertEquals(manifestLines(server.startLines),List(ManifestEvent.Kept(served.id).line))
+        assertEquals((ledger(store.db),registered(store.db),jobs(store.db),targets(store.db),vectors(store.db)),before,"nothing is registered anew and no job changes")
+        assertEquals(job(store.db,receipt.jobId)._1,"Complete")
+        assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(1))
+      }
+    }
+  }
+  test("the manifest's deadline bounds a start's wait for its service: a manifest that arrives after it is not taken, and the saved one stays bound") {
+    scenario(identity) { (config,store,stub) =>
+      // Saved: the fixture's start adopted the declared manifest of this space. The service answers its manifest late.
+      assertEquals(ledger(store.db).map(_._1).lastOption,Some(space(config)))
+      stub.serve(manifest(config))
+      stub.stall = (path,_) => path=="/manifest"
+      val deadline=scala.concurrent.duration.DurationInt(300).millis
+      assert(stub.stallFor>=deadline*4)
+      val rows=ledger(store.db)
+      serving(reportedFile(config,stub),EmbeddingIdentity.Watch(scala.concurrent.duration.DurationInt(100).millis,deadline)) { server =>
+        assertEquals(manifestLines(server.startLines),List(ManifestEvent.Unverified(space(config),"model-timeout").line))
+        assert(stub.manifestCalls.get>=1)
+        assertEquals(ledger(store.db),rows)
+      }
+    }
+  }
+  test("the switch from a declared identity to a reported one of the same values changes nothing, and with the service unreachable at that start the saved manifest stays bound and the server serves") {
+    scenario(identity) { (config,store,stub) =>
+      withoutLedger(store.db)
+      val token=readToken(store.db,config,"a")
+      val stated=EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding),None)
+      val first=serving(declaredFile(config)) { server =>
+        assertEquals(manifestLines(server.startLines),List(ManifestEvent.Adopted(None,stated).line))
+        val receipt=store.postgres.ingest("a",Fixtures.snapshot()); complete(store,receipt.jobId)
+        assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(1))
+        assertEquals(stub.manifestCalls.get,0,"a declared identity asks its service nothing")
+        receipt
+      }
+      assertEquals(ledger(store.db),List((space(config),"declared",false)))
+      val before=(ledger(store.db),registered(store.db),jobs(store.db),targets(store.db),vectors(store.db))
+      // The service now reports the manifest of the same seven values, with its details, and stamps its answers.
+      val served=manifest(config); assertEquals(served.id,stated.id)
+      stub.serve(served)
+      val file=reportedFile(config,stub)
+      val second=serving(file) { server =>
+        assertEquals(manifestLines(server.startLines),List(ManifestEvent.Kept(served.id).line))
+        assertEquals((ledger(store.db),registered(store.db),jobs(store.db),targets(store.db),vectors(store.db)),before,"the same space and profile, no target, no job and no vector changed, and nothing adopted")
+        assert(stub.manifestCalls.get>=1)
+        assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(1))
+        // No owner's target is refused: the owner ingests, and the session is indexed under the profile it had.
+        val receipt=store.postgres.ingest("a",Fixtures.snapshot()); complete(store,receipt.jobId)
+        assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(2))
+        receipt
+      }
+      assertEquals(store.db.transaction(c => Sql.rows(c,"SELECT DISTINCT j.profile FROM ch_jobs j")(_.getString(1))),List(config.profile))
+      // The service cannot be asked at the next start (its manifest path answers 503); it still serves the model.
+      stub.manifest=None
+      val kept=(ledger(store.db),registered(store.db),jobs(store.db),targets(store.db),vectors(store.db))
+      serving(file) { server =>
+        assertEquals(manifestLines(server.startLines),List(ManifestEvent.Unverified(served.id,"model-http").line))
+        assertEquals((ledger(store.db),registered(store.db),jobs(store.db),targets(store.db),vectors(store.db)),kept)
+        assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(2))
+        assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(2))
+        // Unverified is no hold: the lanes claim and index.
+        val receipt=store.postgres.ingest("a",Fixtures.snapshot()); complete(store,receipt.jobId)
+        assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(3))
+      }
+      assertEquals(List(first,second).map(receipt => job(store.db,receipt.jobId)._1),List("Complete","Complete"))
+    }
+  }
+  test("a start after the service's manifest changed adopts it, and then Chronicle is as after a changed embedding block: targets stay, the owners' ingest, Activity reads and retries and semantic search are refused, a switch without backfill refuses the space, a rebuild is the way forward") {
+    scenario(identity) { (config,store,stub) =>
+      withoutLedger(store.db)
+      val earlier=manifest(config); stub.serve(earlier)
+      val file=reportedFile(config,stub)
+      val token=readToken(store.db,config,"a")
+      val receipt=serving(file) { server =>
+        val receipt=store.postgres.ingest("a",Fixtures.snapshot()); complete(store,receipt.jobId)
+        assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(1))
+        receipt
+      }
+      val next=revised(config,"changed-"+UUID.randomUUID()); val changed=manifest(next)
+      stub.serve(changed)
+      val (kept,published)=(targets(store.db),vectors(store.db))
+      serving(file) { server =>
+        assertEquals(manifestLines(server.startLines),List(ManifestEvent.Adopted(Some(earlier.id),changed).line,EmbeddingLedger.Settled.strandedLine(3)))
+        assertEquals(ledger(store.db),List((earlier.id,"reported",true),(changed.id,"reported",true)))
+        assert(registered(store.db)._1.contains(changed.id) && registered(store.db)._2.contains(next.profile))
+        assertEquals((targets(store.db),vectors(store.db)),(kept,published),"the owners keep their target, and what is published stays")
+        def refused(work: => Any): (String,String) = { val error=intercept[DomainError](work); (error.code,error.detail) }
+        under(next) { (db,archive) =>
+          assertEquals(refused(archive.ingest("a",Fixtures.snapshot())),("unavailable","retained target profile is not executable by this deployment"))
+          assertEquals(refused(new PostgresActivity(db,Clock.systemUTC()).jobs("a",ActivityJobsQuery(None,ActivityJobScope.Current,"",ActivityJobSort.JobId,SortDirection.Asc,None,20))),
+            ("unavailable","retained target profile is not executable by this deployment"))
+          assertEquals(refused(archive.retry("a",receipt.jobId)),("unavailable","retained target profile is not executable by this deployment"))
+          assertEquals(refused(db.transaction(c => OwnerProfileSwitch.preview(c,"a",catalog(next)))),("unavailable","incompatible embedding space for profile switch"))
+          List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+            assertEquals(total(server.search(token,"archive",mode)),Left(("unavailable","visible publications or owner targets have an unknown or incompatible embedding profile")),mode.toString)
+          }
+          assertEquals(total(server.search(token,"archive",SearchMode.Lexical)),Right(1))
+          assertEquals(job(store.db,receipt.jobId)._1,"Complete","the earlier profile's job is as it was")
+          // The way forward: the owner rebuilds their archive index; the worker indexes it under the adopted manifest.
+          Fixtures.rebuild(db,"a")
+          val rebuilt=db.transaction(c => Sql.one(c,"SELECT j.id FROM ch_jobs j WHERE j.session_id=? AND j.profile=?",receipt.sessionId,next.profile)(_.getObject(1,classOf[UUID])).get)
+          complete(store,rebuilt)
+          assertEquals(total(server.search(token,"archive",SearchMode.Semantic)),Right(1))
+          archive.ingest("a",Fixtures.snapshot())
+        }
+      }
+    }
+  }
+  test("nothing saved and the service unreachable: the start fails with its one line, model-identity-unknown, before anything is written") {
+    scenario(identity) { (config,store,stub) =>
+      val unknown="""chronicle failure stage=identity code=model-identity-unknown error=DomainError message="model-identity-unknown""""
+      written(json(config,reported(config,stub.manifestUrl))) { path =>
+        // A database without a ledger table, and one whose ledger is empty.
+        List[() => Unit](() => withoutLedger(store.db),() => { store.db.initialize(); store.db.transaction(c => Sql.exec(c,"DELETE FROM ch_embedding_manifests")); () }).foreach { arrange =>
+          arrange()
+          val before=(registered(store.db),targets(store.db),store.db.transaction(c => Sql.one(c,"SELECT to_regclass('ch_embedding_manifests') IS NOT NULL")(_.getBoolean(1)).get))
+          List("serve","serve-standby","migrate","reseed-claim-order").foreach { name =>
+            assertEquals(command(name,path),(1,"",List(unknown)),name)
+          }
+          assertEquals((registered(store.db),targets(store.db),store.db.transaction(c => Sql.one(c,"SELECT to_regclass('ch_embedding_manifests') IS NOT NULL")(_.getBoolean(1)).get)),before)
+        }
+        // An answer that is no manifest is a service that could not be asked, too.
+        stub.manifest=Some("""{"format":"embedding-manifest-v1"}""")
+        assertEquals(command("migrate",path),(1,"",List(unknown)))
+        // A manifest without details is none that a service reports.
+        stub.manifest=Some(EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding),None).json.noSpaces)
+        assertEquals(command("migrate",path),(1,"",List(unknown)))
+        assert(stub.manifestCalls.get>=10)
+      }
+    }
+  }
+  test("a configuration that cannot be used fails the start as a configuration failure, whatever is saved: an unreadable credential in the stage identity, a manifest URL of another origin where the file is read") {
+    scenario(identity) { (config,store,stub) =>
+      stub.serve(manifest(config))
+      // Something is saved: the fixture's start adopted the declared manifest.
+      assertEquals(ledger(store.db).map(_._1).lastOption,Some(space(config)))
+      val missing=config.copy(embedding=config.embedding.copy(credentialFile=config.embedding.credentialFile+".missing"))
+      written(json(missing,reported(missing,stub.manifestUrl))) { path =>
+        assertEquals(command("migrate",path),(1,"",List("""chronicle failure stage=identity code=config error=DomainError message="model credential file unavailable"""")))
+      }
+      written(json(config,reported(config,"http://127.0.0.1:1/manifest"))) { path =>
+        List("serve","migrate").foreach { name =>
+          assertEquals(command(name,path),(1,"",List("""chronicle failure stage=config code=config error=DomainError message="the manifest URL is not of the embedding operation's origin"""")),name)
+        }
+      }
+      written(json(config,reported(config,stub.manifestUrl).mapObject(_.add("model",io.circe.Json.fromString("m"))))) { path =>
+        assertEquals(command("serve",path),(1,"",List(s"""chronicle failure stage=config code=config error=DomainError message="${EmbeddingBlock.both}"""")))
+      }
+    }
+  }
+  test("migrate resolves a reported identity as a serving start does and reports the decision among its lines; reseed-claim-order resolves it and settles nothing") {
+    scenario(identity) { (config,store,stub) =>
+      withoutLedger(store.db)
+      val served=manifest(config); stub.serve(served)
+      written(json(config,reported(config,stub.manifestUrl))) { path =>
+        assertEquals(command("migrate",path),(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Adopted(None,served).line)))
+        assertEquals(ledger(store.db),List((served.id,"reported",true)))
+        assertEquals(command("migrate",path),(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Kept(served.id).line)))
+        assertEquals(command("reseed-claim-order",path),(0,"claim order reseed rows=0 bulk=0 fresh=0\n",Nil))
+        // The service reports another manifest: a migration adopts it, and says what it means for the owners.
+        val changed=manifest(revised(config,"migrated-"+UUID.randomUUID())); stub.serve(changed)
+        assertEquals(command("reseed-claim-order",path),(0,"claim order reseed rows=0 bulk=0 fresh=0\n",Nil))
+        assertEquals(ledger(store.db),List((served.id,"reported",true)),"a reseed is no start: it adopts nothing")
+        assertEquals(command("migrate",path),(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Adopted(Some(served.id),changed).line,"chronicle "+EmbeddingLedger.Settled.strandedLine(3))))
+        assertEquals(ledger(store.db),List((served.id,"reported",true),(changed.id,"reported",true)))
+        // The service cannot be asked: the saved manifest is the identity, unverified, and nothing is written.
+        stub.manifest=None
+        assertEquals(command("migrate",path),(0,"",List("chronicle claim order start fill rows=0","chronicle "+ManifestEvent.Unverified(changed.id,"model-http").line)))
+        assertEquals(ledger(store.db).size,2)
+      }
+    }
+  }
+  test("a start decides in its transaction from the ledger as it is then: another start's adoption meanwhile is kept, replaced, or, when the service could not be asked, fails the start and leaves nothing") {
+    scenario(identity) { (config,store,_) =>
+      val (b,c)=(revised(config,"b-"+UUID.randomUUID()),revised(config,"c-"+UUID.randomUUID()))
+      /** What a process built under the manifest of `of` tells its start: its service answered that manifest, or could not be asked. */
+      def told(of: Config,answered: Boolean,code: String="model-transport"): EmbeddingResolution =
+        EmbeddingResolution(manifest(of),ManifestSource.Reported,if(answered) Right(manifest(of)) else Left(code))
+      /** A start of a process built under `of` and told `resolution`: what it told of the ledger, or its failure. */
+      def start(of: Config,resolution: EmbeddingResolution): Either[(String,String),List[String]] = Using.resource(new Database(of,catalog(of))) { db =>
+        val told=ListBuffer.empty[String]
+        try { new PostgresLifecycle(db,of,resolution,line => { told+=line; () }).start(ArchiveDeclaration.of(of,catalog(of)),_ => ()); Right(told.toList) }
+        catch { case error: DomainError => Left((error.code,error.detail)) }
+      }
+      val (ma,mb,mc)=(manifest(config),manifest(b),manifest(c))
+      withoutLedger(store.db)
+      // Two processes read an empty ledger and their service answered the same manifest: the first adopts, the second keeps.
+      assertEquals(start(config,told(config,true)),Right(List(ManifestEvent.Adopted(None,ma).line)))
+      assertEquals(start(config,told(config,true)),Right(List(ManifestEvent.Kept(ma.id).line)))
+      assertEquals(ledger(store.db).map(_._1),List(ma.id))
+      // A process read A and was answered B; another process's start adopted C meanwhile: B is adopted after C, and the line says so.
+      assertEquals(start(c,told(c,true)).map(_.head),Right(ManifestEvent.Adopted(Some(ma.id),mc).line))
+      assertEquals(start(b,told(b,true)).map(_.head),Right(ManifestEvent.Adopted(Some(mc.id),mb).line))
+      assertEquals(ledger(store.db).map(_._1),List(ma.id,mc.id,mb.id))
+      // A process read B and could not ask its service: it is built under B, unverified. Without another start it writes nothing.
+      assertEquals(start(b,told(b,false)),Right(List(ManifestEvent.Unverified(mb.id,"model-transport").line)))
+      assertEquals(ledger(store.db).map(_._1),List(ma.id,mc.id,mb.id))
+      // Another process's start adopted C meanwhile: the index is not opened under B while the ledger names C.
+      assertEquals(start(c,told(c,true)).map(_.head),Right(ManifestEvent.Adopted(Some(mb.id),mc).line))
+      val before=(ledger(store.db),registered(store.db),targets(store.db),jobs(store.db))
+      store.db.transaction(x => Sql.exec(x,"DROP INDEX IF EXISTS ch_search_hnsw_d3"))
+      val overtaken=start(b,told(b,false))
+      assertEquals(overtaken.left.map(_._1),Left("embedding-manifest-adopted-meanwhile"))
+      assertEquals((ledger(store.db),registered(store.db),targets(store.db),jobs(store.db)),before)
+      assertEquals(store.db.transaction(x => Sql.one(x,"SELECT to_regclass('ch_search_hnsw_d3') IS NOT NULL")(_.getBoolean(1))),Some(false),"nothing of the failed start exists")
+      assertEquals(Main.failureLine(StartFailure.StageFailure("migrate",None,DomainError(EmbeddingLedger.overtaken,overtaken.left.toOption.get._2))),
+        """chronicle failure stage=migrate code=embedding-manifest-adopted-meanwhile error=DomainError message="embedding-manifest-adopted-meanwhile"""")
+      // The start made again reads the ledger anew: the process is then built under C.
+      assertEquals(start(c,told(c,false,"model-timeout")),Right(List(ManifestEvent.Unverified(mc.id,"model-timeout").line)))
+      // A declared start decides the same way: it adopts its own manifest after whatever is current, and keeps it afterwards.
+      val declared=EmbeddingResolution.declared(config)
+      assertEquals(start(config,declared).map(_.head),Right(ManifestEvent.Adopted(Some(mc.id),declared.manifest).line))
+      assertEquals(start(config,declared),Right(List(ManifestEvent.Kept(ma.id).line)))
+      assertEquals(ledger(store.db).last,(ma.id,"declared",false))
+      // A start told another identity than its configuration's is a wiring fault, before anything is read.
+      assertEquals(start(config,told(b,true)).left.map(_._1),Left("internal"))
+    }
+  }
+}
