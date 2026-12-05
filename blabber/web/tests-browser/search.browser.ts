@@ -45,7 +45,7 @@ const row = (page: Page) => page.getByRole("group", { name: "Filter shortcuts" }
 const scopeButton = (page: Page, name: string) => row(page).getByRole("button", { name, exact: true });
 const inserter = (page: Page, name: string) => row(page).getByRole("button", { name: `Add ${name} filter`, exact: true });
 const syntaxButton = (page: Page) => row(page).getByRole("button", { name: "Query syntax", exact: true });
-const syntax = (page: Page) => page.getByRole("region", { name: "Query syntax" });
+const syntax = (page: Page) => page.getByRole("dialog", { name: "Query syntax" });
 const refusal = (page: Page, kind: string) => page.locator(`[data-search-check="${kind}"]`);
 const notice = (page: Page, kind: string) => page.locator(`[data-search-notice="${kind}"]`);
 const where = (page: Page) => page.locator("[data-search-where]");
@@ -67,6 +67,14 @@ function sentSince(on: World, account: string, from: number, expected: ReadonlyA
   same(received(on, account).slice(from), expected, what);
 }
 
+/** The query of the last search the service received from `account` is `text` (the query itself is never printed). */
+const lastQueryIs = (on: World, account: string, text: string): boolean =>
+  (on.service.log.filter((call) => call.operation === "search" && call.account === account).at(-1)?.request as SearchRequest | undefined)?.query === text;
+const noOverflow = (page: Page): Promise<boolean> => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+/** Whether what `locator` names lies inside the viewport, from its left edge to its right one. */
+const inside = (locator: ReturnType<typeof field>): Promise<boolean> =>
+  locator.evaluate((element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.left >= 0 && box.right <= innerWidth; });
+
 /** The sequences of the hits shown, in the answer's order. */
 async function shownHits(page: Page): Promise<string[]> {
   return hits(page).evaluateAll((items) => items.map((item) => item.getAttribute("data-hit") ?? ""));
@@ -76,9 +84,10 @@ async function search(page: Page, into: ReturnType<typeof field>, query: string)
   await redacted(() => into.fill(query), "type the query");
   await redacted(() => into.press("Enter"), "press Enter");
 }
-/** Types `text` at the caret of the focused field, as the person does after a room's menu left its term there, and
- * presses Enter. */
+/** Types `text` at the caret of the search page's field, as the person does after a room's menu left its term there,
+ * and presses Enter. The page gives the field the focus with the render that shows it: the keys wait for that render. */
 async function typeOn(page: Page, text: string): Promise<void> {
+  await field(page).waitFor();
   await redacted(() => page.keyboard.type(text), "type at the caret");
   await redacted(() => page.keyboard.press("Enter"), "press Enter");
 }
@@ -184,16 +193,21 @@ test("9b, 9d, choice 10: Search this room opens the page with the room's term as
     sentSince(world, "alice", absent, [asked({ room: "scoped" })], "one search of the room");
     await shows(main(page), "No messages match.", "9d");
     await shows(main(page), "Messages of archived rooms are not searched.", "9d's sentence");
+    // The draft is changed and not submitted: a result's button edits the draft's term and submits the draft, not the
+    // page's search (ruling 12).
+    await redacted(() => field(page).fill("room:elsewhere kind:direct other-absent"), "change the draft");
     const archived = received(world, "alice").length;
     await page.locator("[data-search-empty]").getByRole("button", { name: "Include archived rooms" }).click();
     await until(page, () => document.querySelector("[data-search-empty]")?.textContent?.includes("Messages of archived rooms are not searched.") === false, "searched again with archived rooms");
-    sentSince(world, "alice", archived, [asked({ room: "scoped", includeArchived: true })], "the room, with includeArchived");
-    same((await fieldState(page)).draft, "archived:true room:scoped absent-word", "Include archived rooms put its term into the draft");
+    sentSince(world, "alice", archived, [asked({ room: "elsewhere", direct: true, includeArchived: true })], "the draft's room and kind, with includeArchived: the draft was submitted, not the page's search");
+    same([(await fieldState(page)).draft, lastQueryIs(world, "alice", "other-absent")], ["archived:true room:elsewhere kind:direct other-absent", true], "Include archived rooms put its term into the draft; the draft's text was searched");
+    await redacted(() => field(page).fill("archived:true room:elsewhere sender:alice third-absent"), "change the draft again");
     const everywhere = received(world, "alice").length;
     await page.locator("[data-search-empty]").getByRole("button", { name: "Search all my rooms" }).click();
     await until(page, () => document.querySelector("[data-search-empty]")?.textContent?.includes("in your rooms") === true, "searched again in every room");
-    sentSince(world, "alice", everywhere, [asked({ includeArchived: true })], "every room, with includeArchived");
-    same([(await fieldState(page)).draft, await scopes()], ["archived:true absent-word", ["false", "true"]], "Search all my rooms took the room: term out of the draft");
+    sentSince(world, "alice", everywhere, [asked({ sender: "alice", includeArchived: true })], "every room, with the draft's sender and archived rooms: the draft was submitted");
+    same([(await fieldState(page)).draft, lastQueryIs(world, "alice", "third-absent"), await scopes()], ["archived:true sender:alice third-absent", true, ["false", "true"]],
+      "Search all my rooms took the room: term out of the draft; the draft's text was searched");
   });
 });
 
@@ -558,10 +572,6 @@ test("labels belong to the page shown (U18-RESULT-LABELS): the administrator's n
   });
 });
 
-/** The query of the last search the service received from `account` is `text` (the query itself is never printed). */
-const lastQueryIs = (on: World, account: string, text: string): boolean =>
-  (on.service.log.filter((call) => call.operation === "search" && call.account === account).at(-1)?.request as SearchRequest | undefined)?.query === text;
-const noOverflow = (page: Page): Promise<boolean> => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
 
 test("the page of the mockup (B1): room:ops sender:alice deploy failed, typed after a room's menu left its term; the request the old form sent; the shortcut row under the field; nothing of the query in the address or in storage", async () => {
   for (const account of ["alice", "bob"]) await semantic.join(account, "ops");
@@ -652,7 +662,7 @@ test("the shortcut row by the keyboard (B1): Tab reaches the scope buttons, ever
     await syntaxButton(page).focus();
     await page.keyboard.press("Enter");
     await syntax(page).waitFor();
-    same(await syntaxButton(page).getAttribute("aria-expanded"), "true", "Query syntax opened by the keyboard");
+    same([await syntaxButton(page).getAttribute("aria-expanded"), await syntaxButton(page).getAttribute("aria-haspopup")], ["true", "dialog"], "Query syntax opened by the keyboard: the dialog its control announces");
     for (const term of ["room:<room id>", "sender:<account id>", "kind:room|direct", "archived:true", "mode:lexical|semantic|hybrid"]) await shows(syntax(page), term, "the popover names a term of the dialect");
     await shows(syntax(page), "text that holds a colon goes into quotes, \"error: timeout\"", "and how text with a colon is written");
     await page.keyboard.press("Escape");
@@ -684,4 +694,58 @@ test("the search page at 390 px (B1): the field, the wrapped row, a refusal, res
     same(await syntax(page).evaluate((popover) => { const box = popover.getBoundingClientRect(); return box.left >= 0 && box.right <= innerWidth && box.width > 0; }), true, "the popover is inside the viewport");
     same(await noOverflow(page), true, "with the popover open");
   }, { width: 390, height: 844 });
+});
+
+test("a quoted phrase (B1, F2): sent with its quotes; a hit whose chunk holds the phrase late and without quote characters shows it in the excerpt, its words marked, without the semantic-match note", async () => {
+  await semantic.join("alice", "phrased");
+  const held = await semantic.say("alice", "phrased", `${"filler words before the phrase ".repeat(12)}the deploy failed at the health check ${"and words after it ".repeat(6)}`);
+  await scene(semantic, "alice", "#/search", async ({ page }) => {
+    const start = received(semantic, "alice").length;
+    await search(page, field(page), "room:phrased \"deploy failed\"");
+    await answered(page);
+    sentSince(semantic, "alice", start, [asked({ mode: SearchMode.Hybrid, room: "phrased" })], "one search of the room, automatic as Hybrid");
+    same(lastQueryIs(semantic, "alice", "\"deploy failed\""), true, "the phrase is sent in its raw spelling, with its quotes");
+    const found = hit(page, "phrased", held);
+    same([await found.locator(".hit-excerpt mark").allInnerTexts(), await found.locator(".hit-note").count(), (await text(found.locator(".hit-excerpt"))).startsWith("…")],
+      [["deploy", "failed"], 0, true], "the phrase's words are marked, no semantic-match note, the excerpt placed at the phrase");
+  });
+});
+
+test("a room id of the greatest length at 390 px (B1, F3): the scope button, the administrator's chip and a hit's room chip stay inside the viewport, their label cut, the name and the title keeping the whole id; entering the page, with results, with an empty result and with the not-found notice the document does not overflow sideways", async () => {
+  const long = "w".repeat(63);
+  await world.join("alice", long);
+  const posted = await world.say("alice", long, "longid words");
+  for (const account of ["alice", "operator"] as const) {
+    await scene(world, account, `#/room/${long}`, async ({ page }) => {
+      await message(page, posted).waitFor();
+      await page.evaluate(() => { (document.activeElement as HTMLElement | null)?.blur(); });
+      await page.keyboard.press("/");
+      await field(page).waitFor();
+      // Found by its accessible name: the whole id.
+      const button = scopeButton(page, `This room: ${long}`);
+      same([await button.getAttribute("title"), await button.getAttribute("aria-pressed"), await inside(button)], [`room:${long}`, "true", true], `${account}: This room keeps the whole id in its name and title, inside the viewport`);
+      if (account === "operator") {
+        const chip = row(page).locator(".chip");
+        same([await chip.getAttribute("title"), await text(chip), await inside(chip)], [`Room ${long} (as administrator)`, `Room ${long} (as administrator)`, true],
+          "the administrator's chip keeps the whole id in its text and title, inside the viewport");
+      }
+      same(await row(page).getByRole("button").evaluateAll((buttons) => buttons.every((item) => { const box = item.getBoundingClientRect(); return box.width > 0 && box.left >= 0 && box.right <= innerWidth; })), true,
+        `${account}: every button of the row is inside the viewport`);
+      same(await noOverflow(page), true, `${account}: entering the page, the document does not overflow sideways`);
+      await typeOn(page, "longid");
+      await answered(page);
+      const chip = hit(page, long, posted).locator(".hit-head .chip").first();
+      same([await chip.getAttribute("title"), await text(chip), await inside(chip)], [`#${long}`, `#${long}`, true], `${account}: the hit's room chip keeps the whole id in its text and title, inside the viewport`);
+      assert.ok((await text(page.locator("[data-search-summary]"))).endsWith(` · in ${long}`), `${account}: the summary names the room in full`);
+      same(await noOverflow(page), true, `${account}: with results, the document does not overflow sideways`);
+      await search(page, field(page), `room:${long} absentword`);
+      await page.locator("[data-search-empty]").waitFor();
+      await shows(page.locator("[data-search-empty]"), `in ${long}.`, `${account}: the empty result names the room in full`);
+      same(await noOverflow(page), true, `${account}: with an empty result, the document does not overflow sideways`);
+      const nowhere = "m".repeat(63);
+      await search(page, field(page), `room:${nowhere} words`);
+      await shows(page.locator('[data-search-failed="not-found"]'), `The room ${nowhere} does not exist, or you may not read it.`, `${account}: the not-found notice names the room in full`);
+      same(await noOverflow(page), true, `${account}: with the not-found notice, the document does not overflow sideways`);
+    }, { width: 390, height: 844 });
+  }
 });

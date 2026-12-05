@@ -74,6 +74,9 @@ export interface SearchSpec {
   readonly source: string;
   /** The search text, the request's `query`. */
   readonly query: string;
+  /** The search text read plainly, a quoted token as the string it stands for (`Query.plain`): what the excerpt of a
+   * hit looks for. */
+  readonly plain: string;
   readonly mode: ModeChoice;
   readonly kind: SearchKind;
   /** An account id, or "" for any sender. */
@@ -193,12 +196,12 @@ export function searchOf(source: string): Compiled {
   const refuse = (check: SearchCheck): Compiled => ({ spec: null, check });
   const parsed = parseQuery(source);
   if (parsed.query === null) return refuse(parsed.refusal);
-  const { text, terms } = parsed.query;
+  const { text, plain, terms } = parsed.query;
   // No text token: the search text is empty, R37's blank query (a text token is never blank).
   if (text === "") return refuse({ kind: Object.values(terms).some((value) => value !== null) ? "terms-only" : "blank" });
   if (text.length > SEARCH_BOUNDS.queryUnits) return refuse({ kind: "too-long", units: text.length });
   if (text.includes("\u0000")) return refuse({ kind: "nul" });
-  return { spec: { source, query: text, mode: terms.mode ?? "automatic", kind: terms.direct === null ? "all" : terms.direct ? "direct" : "room",
+  return { spec: { source, query: text, plain, mode: terms.mode ?? "automatic", kind: terms.direct === null ? "all" : terms.direct ? "direct" : "room",
     sender: terms.sender ?? "", includeArchived: terms.archived === true, room: terms.room }, check: null };
 }
 
@@ -272,9 +275,10 @@ function boundary(text: string, index: number): number {
 /**
  * The excerpt of a hit (design 8.5, 6.3 of the brief): the best chunk (`chunkStart` to `chunkEnd`, UTF-16 units of the
  * body), at most `EXCERPT_UNITS` of it around the first word of the query found in it, with the words of the query marked
- * where they occur (case-insensitively). It is plain text: a chunk can begin or end inside Markdown (a code fence, a
- * link), so the excerpt is never formatted; the view renders it as text nodes. `before`/`after`: body text precedes or
- * follows what is shown.
+ * where they occur (case-insensitively). `query` is the search text read plainly (`SearchSpec.plain`): the words of a
+ * quoted token are those of the string it stands for. The excerpt is plain text: a chunk can begin or end inside
+ * Markdown (a code fence, a link), so it is never formatted; the view renders it as text nodes. `before`/`after`: body
+ * text precedes or follows what is shown.
  */
 export function excerptOf(body: string, chunkStart: number, chunkEnd: number, query: string): Excerpt {
   const chunk = body.slice(chunkStart, chunkEnd);

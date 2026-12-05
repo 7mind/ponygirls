@@ -16,8 +16,9 @@ const NONE: QueryTerms = { room: null, sender: null, direct: null, archived: nul
 const terms = (over: Partial<QueryTerms>): QueryTerms => ({ ...NONE, ...over });
 const LONE_HIGH = "\ud800";
 
-test("the dialect: tokens are separated by white space; a bare token with a colon is a term, its name in any case, its value bare or a JSON string; every other token is search text, joined by one space in its order, a quoted token in its raw spelling", () => {
-  const accepted: ReadonlyArray<[name: string, source: string, text: string, held: QueryTerms]> = [
+test("the dialect: tokens are separated by white space; a bare token with a colon is a term, its name in any case, its value bare or a JSON string; every other token is search text, joined by one space in its order, a quoted token in its raw spelling; read plainly, a quoted token is the string it stands for", () => {
+  // `plain`: the search text with each quoted token as its string; given where it differs from the text that is sent.
+  const accepted: ReadonlyArray<[name: string, source: string, text: string, held: QueryTerms, plain?: string]> = [
     ["words alone", "deploy failed", "deploy failed", NONE],
     ["white space of every kind between and around tokens", " \tdeploy \u00a0\n failed\u2028again\r\n", "deploy failed again", NONE],
     ["mode:lexical", "mode:lexical deploy", "deploy", terms({ mode: SearchMode.Lexical })],
@@ -38,21 +39,23 @@ test("the dialect: tokens are separated by white space; a bare token with a colo
     ["values as JSON strings", 'room:"ops" sender:"alice" kind:"direct" archived:"true" mode:"semantic" deploy', "deploy",
       { room: "ops", sender: "alice", direct: true, archived: true, mode: SearchMode.Semantic }],
     ["a JSON value with an escape", 'sender:"\\u0061lice" deploy', "deploy", terms({ sender: "alice" })],
-    ["quoted text with a colon", '"error: timeout"', '"error: timeout"', NONE],
-    ["quoted text that spells a term", '"room:ops" deploy', '"room:ops" deploy', NONE],
-    ["quoted text keeps its inner white space and its escapes as typed", '"deploy   \\t failed"   now', '"deploy   \\t failed" now', NONE],
-    ["the order of the text tokens, repeated ones too", 'b a "c d" room:ops a', 'b a "c d" a', terms({ room: "ops" })],
-    ["an escaped surrogate pair in a quoted text", '"\\ud83d\\ude00" deploy', '"\\ud83d\\ude00" deploy', NONE],
+    ["quoted text with a colon", '"error: timeout"', '"error: timeout"', NONE, "error: timeout"],
+    ["a quoted phrase between words", 'the "deploy failed" twice', 'the "deploy failed" twice', NONE, "the deploy failed twice"],
+    ["quoted text that spells a term", '"room:ops" deploy', '"room:ops" deploy', NONE, "room:ops deploy"],
+    ["quoted text keeps its inner white space and its escapes as typed", '"deploy   \\t failed"   now', '"deploy   \\t failed" now', NONE, "deploy   \t failed now"],
+    ["the order of the text tokens, repeated ones too", 'b a "c d" room:ops a', 'b a "c d" a', terms({ room: "ops" }), "b a c d a"],
+    ["an escaped surrogate pair in a quoted text", '"\\ud83d\\ude00" deploy', '"\\ud83d\\ude00" deploy', NONE, "😀 deploy"],
     ["a character outside the BMP in a bare word", "😀 deploy", "😀 deploy", NONE],
-    ["an empty quoted text", '""', '""', NONE],
+    ["an empty quoted text", '""', '""', NONE, ""],
     ["terms alone", "room:ops kind:direct", "", terms({ room: "ops", direct: true })],
     ["nothing", "", "", NONE],
     ["white space alone", " \t\n\r\u2028\u2029\ufeff\u00a0", "", NONE],
   ];
-  for (const [name, source, text, held] of accepted) {
+  for (const [name, source, text, held, plain] of accepted) {
     const parsed = parseQuery(source);
     same(parsed.refusal, null, `${name}: accepted`);
     same([parsed.query?.text, parsed.query?.terms], [text, held], `${name}: its search text and its terms`);
+    same(parsed.query?.plain, plain === undefined ? text : plain, `${name}: its search text read plainly`);
   }
 });
 
@@ -76,6 +79,9 @@ test("the dialect's refusals: an unknown name, a second term of a name, an empty
     ["a word that ends with a colon", "error: timeout", "unknown-name", "error", 0, UNKNOWN_WORDS],
     ["a word that starts with a colon", "deploy :x", "unknown-name", ":x", 7, UNKNOWN_WORDS],
     ["an unknown name with a quoted value", 'tag:"x" deploy', "unknown-name", "tag", 0, UNKNOWN_WORDS],
+    ["an unknown name whose value is no JSON string", 'deploy error:"bad\\q"', "unknown-name", "error", 7, UNKNOWN_WORDS],
+    ["an unknown name whose value has an open quote", 'deploy error:"open', "unknown-name", "error", 7, UNKNOWN_WORDS],
+    ["an unknown name whose value has a double quote inside", 'deploy error:a"b"', "unknown-name", "error", 7, UNKNOWN_WORDS],
     ["room: twice", "room:a deploy room:b", "repeated-name", "room:b", 14, twice("room")],
     ["room: twice in different case, the same value", "Room:a ROOM:a deploy", "repeated-name", "ROOM:a", 7, twice("room")],
     ["sender: twice", "sender:alice sender:bob deploy", "repeated-name", "sender:bob", 13, twice("sender")],

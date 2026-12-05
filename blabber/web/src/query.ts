@@ -8,9 +8,11 @@
  *   `room:<room id>` (R28), `sender:<account id>` (R46), `kind:room|direct`, `archived:true|false`,
  *   `mode:lexical|semantic|hybrid`; closed values are lower case, exact.
  * - Every other token is search text: those tokens joined by one space, in their order, a quoted one in its raw
- *   spelling with its quotes (the server's word search reads quotes as a phrase).
+ *   spelling with its quotes (the server's word search reads quotes as a phrase). Read plainly, for what the page
+ *   itself looks for in a hit, a quoted token is the string it stands for.
  * - Nothing is taken as text silently and no term is ignored: an unknown name, a second term of a name, an empty or
- *   invalid value and a malformed JSON string are refusals, the first in the string, with its UTF-16 range.
+ *   invalid value and a malformed JSON string are refusals, the first in the string, with its UTF-16 range. A name is
+ *   judged before the form of its value: an unknown one is refused as such, whatever follows its colon.
  *
  * The shortcut row edits a draft through this module (`withRoom`, `withoutRoom`, `withArchived`, `withField`) and shows
  * what the draft holds (`draftScope`). It reads the same tokens, never the text by a pattern, and rewrites only closed
@@ -36,8 +38,11 @@ export interface QueryTerms {
   readonly mode: SearchMode | null;
 }
 export interface Query {
-  /** The search text; empty when the string holds no text token. */
+  /** The search text as it is sent; empty when the string holds no text token. */
   readonly text: string;
+  /** The search text read plainly: each text token as the string it stands for (a quoted one decoded), joined by one
+   * space. Never sent: the page looks for its words in a hit's chunk. */
+  readonly plain: string;
   readonly terms: QueryTerms;
 }
 
@@ -125,32 +130,35 @@ function isTermName(name: string): name is TermName { return (TERM_NAMES as read
 /** Reads a query string: its search text and its terms, or the first thing in it that is wrong. */
 export function parseQuery(source: string): Parsed {
   const refuse = (refusal: QueryRefusal): Parsed => ({ query: null, refusal });
-  const text: string[] = [];
+  const text: string[] = [], plain: string[] = [];
   const given = new Set<TermName>();
   let terms = NO_TERMS;
   for (const token of scan(source)) {
     const { start, end } = token;
-    if (token.open !== null) return refuse({ kind: "unclosed-string", start: token.open, end });
     const term = termOf(token);
     if (term === null) {
+      if (token.open !== null) return refuse({ kind: "unclosed-string", start: token.open, end });
       const quoted = literal(token.raw);
       if (quoted.refusal !== null) return refuse({ kind: quoted.refusal, start, end });
       text.push(token.raw);
+      plain.push(quoted.value);
       continue;
     }
+    const name = term.name;
+    // Before the form of its value: text with a colon is to be told that it goes into quotes, whatever follows the colon.
+    if (!isTermName(name)) return refuse({ kind: "unknown-name", start, end: name === "" ? end : term.value - COLON.length });
+    if (token.open !== null) return refuse({ kind: "unclosed-string", start: token.open, end });
     const written = source.slice(term.value, end);
     const read = literal(written);
     // A double quote that is no part of the value's one JSON string concerns the whole token.
     if (read.refusal !== null) return refuse({ kind: read.refusal, start: read.refusal === "stray-quote" ? start : term.value, end });
-    const name = term.name;
-    if (!isTermName(name)) return refuse({ kind: "unknown-name", start, end: name === "" ? end : term.value - COLON.length });
     if (given.has(name)) return refuse({ kind: "repeated-name", name, start, end });
     given.add(name);
     const said = READ[name](read.value);
     if (said === null) return refuse({ kind: "invalid-value", name, start: written === "" ? start : term.value, end });
     terms = { ...terms, ...said };
   }
-  return { query: { text: text.join(" "), terms }, refusal: null };
+  return { query: { text: text.join(" "), plain: plain.join(" "), terms }, refusal: null };
 }
 
 /** The rooms a draft would search, as the shortcut row shows it: every room (no `room:` term), one room (one closed
