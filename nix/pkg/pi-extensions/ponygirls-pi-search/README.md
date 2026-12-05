@@ -26,7 +26,9 @@ U+FFFD and so two keys as one. Such a key in a scope, in `digestOf` or in `remov
 
 **No text.** The two FTS5 tables are contentless; the other tables hold keys, digests and positions. The file is
 created with mode 0600, and SQLite gives its journal files the same mode. A file that exists keeps its mode. The
-index is still as private as its text: it holds every word and every trigram of it.
+index is still as private as its text: it holds the trigrams of every document and the folded words of every chunk
+with their positions among the chunk's words, which FTS5 needs for BM25. The words of a chunk and their order can
+therefore be read from the file; their case, the punctuation and everything else between them cannot.
 
 **Chunks.** A text is cut into chunks that cover it without gap or overlap, each at most 2,048 bytes of UTF-8
 (`MAX_CHUNK_BYTES`; an unpaired surrogate counts three), none ending inside a surrogate pair. Where the rest of the
