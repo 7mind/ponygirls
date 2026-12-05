@@ -397,7 +397,8 @@ whose first statement, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ON
 the statements after it read one snapshot, so the nearest sets, the selection, the order, `total`, `pending` and the
 evidence of an answer are of one state, and nothing is asked again at delivery. `PostgresFind`, which has the
 statements, refuses a connection whose transaction is neither repeatable read nor serializable (`PostgresFindTest`,
-case X1); it does not check that the transaction only reads. The values of a query,
+case X1); it does not check that the transaction only reads. That the transaction of a find through the port only
+reads is pinned by case X2, in which PostgreSQL refuses a statement of the find that would write. The values of a query,
 the keys and contributions of the nearest sets and a cursor's position are bound values of closed templates. Its
 statements:
 
