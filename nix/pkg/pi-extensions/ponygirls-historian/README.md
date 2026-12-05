@@ -366,12 +366,13 @@ as many events. That failure has its receipt and the status line `Batch limit: K
 it is not counted in the streak, sets no error and is not notified. Every committed batch doubles the limit again, up
 to 48, and applied settings restore it. With a single event such a failure counts like any other.
 
-Any other failed attempt, a `deadline` among them, is retried after 10 seconds, a second one in a row after 20
-seconds, and from the third on every 10 minutes, for as long as evidence is pending and Historian is on. A validated
-and committed attempt or applied settings end the streak. A failure is notified when it starts a streak or differs from the failure before it; a
-repeated one updates the status only. The status text reads `failed attempts in a row: N; next attempt in 2m14s`, and
-the error row keeps the message of the last failure. An attempt whose receipt cannot be stored schedules no retry:
-the error row shows the storage error, and applied settings or a restart resume.
+Any other failed attempt, a `deadline` or a validated answer whose commit the journal rejects among them, is retried
+after 10 seconds, a second one in a row after 20 seconds, and from the third on every 10 minutes, for as long as
+evidence is pending and Historian is on. A validated and committed attempt or applied settings end the streak. A
+failure is notified when it starts a streak or differs from the failure before it; a repeated one updates the status
+only. The status text reads `failed attempts in a row: N; next attempt in 2m14s`, and the error row keeps the message
+of the last failure. An attempt whose receipt cannot be stored schedules no retry: the error row shows the storage
+error, and applied settings or a restart resume.
 
 ## Evidence and limitations
 
