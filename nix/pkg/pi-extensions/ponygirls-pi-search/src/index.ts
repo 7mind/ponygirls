@@ -13,3 +13,4 @@ export { MAX_QUERY_UNITS, MAX_WORD_BYTES } from './word-tokens.ts';
 export { MAX_LITERAL_UNITS } from './literal.ts';
 export { fold, parts, runs, spaced, wordCharacter, words } from './word-rule.ts';
 export * from './vectors/index.ts';
+export * from './graph/index.ts';
