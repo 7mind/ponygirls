@@ -180,4 +180,3 @@
   .models .table td[data-label]::before { content: attr(data-label) / ''; display: block; color: var(--text-muted); font-size: var(--text-xs); }
   .models .table tbody tr:hover td { background: none; }
 }
-.models-toolbar .segmented > button:disabled { color: var(--text-faint); cursor: not-allowed; }
