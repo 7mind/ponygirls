@@ -1,5 +1,6 @@
 package ponygirls.retrieval.contract
 
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import ponygirls.retrieval.*
@@ -7,6 +8,7 @@ import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 /** What the contract of the ledger of adopted manifests asks of an implementation beyond the port. */
 private[retrieval] trait LedgerBackend {
@@ -18,11 +20,23 @@ private[retrieval] final class MemoryLedgerBackend extends LedgerBackend {
   private val rows=new MemoryManifestLedger.Rows
   def ledger(namespace: String): ManifestLedgerStore = ManifestLedgerStore.memory(new MemoryManifestLedger(namespace,rows))
 }
+/** A store held to its word that `work` runs once: each unit of work counts the calls of its `work`, and fails
+  * where the store made another number of them. None is the number of a unit that the store failed before it began;
+  * every unit that succeeds, and every one that `work` failed, made one. */
+private[retrieval] final class CountedStore(inner: ManifestLedgerStore) extends ManifestLedgerStore {
+  def unit[A](work: ManifestLedger => A): IO[A] = IO.defer {
+    val calls=new AtomicInteger
+    inner.unit { ledger => calls.incrementAndGet(); work(ledger) }.attempt.flatMap { outcome =>
+      IO(munit.Assertions.assert(calls.get==1 || (calls.get==0 && outcome.isLeft),s"a unit of work ran its work ${calls.get} times")) *> IO.fromEither(outcome)
+    }
+  }
+}
 /** One namespace of a backend for one case, through the production seam. */
 private[retrieval] final class LedgerFixture(backend: LedgerBackend) {
   val namespace="controlled-"+UUID.randomUUID().toString
-  /** Another store object over the same rows of the namespace. */
-  def open(): ManifestLedgerStore = backend.ledger(namespace)
+  /** Another store object over the same rows of the namespace; every unit of work of it counts the calls of its work
+    * ([[CountedStore]]). */
+  def open(): ManifestLedgerStore = new CountedStore(backend.ledger(namespace))
   val store: ManifestLedgerStore = open()
   def unit[A](work: ManifestLedger => A): A = store.unit(work).unsafeRunSync()
   def adopt(manifest: EmbeddingManifest,source: ManifestSource,at: Instant): AdoptedManifest = unit(_.adopt(manifest,source,at))
@@ -140,6 +154,19 @@ abstract class ManifestLedgerContractTest extends munit.FunSuite {
     }
     assertEquals((current,last,all),(Some(two),List(two),List(two,one)))
     assertEquals(f.held,(Some(two),List(two,one)))
+  }
+  test("ML: the work of a unit of work runs once: where it returns, where it throws, and where the ledger refuses") {
+    val f=fixture(); val calls=new AtomicInteger
+    val held=f.unit { ledger => calls.incrementAndGet(); ledger.adopt(first,Reported,start) }
+    assertEquals(calls.get,1)
+    assertEquals(f.unit { ledger => calls.incrementAndGet(); ledger.adopt(first.copy(details=None),Declared,start.plusSeconds(1)) },held)
+    assertEquals(calls.get,2)
+    intercept[IllegalStateException](f.unit { ledger => calls.incrementAndGet(); ledger.adopt(second,Reported,start.plusSeconds(2)); throw new IllegalStateException("controlled failure") })
+    assertEquals(calls.get,3)
+    assertEquals(refused(f.unit { ledger => calls.incrementAndGet(); ledger.history(0) }),"invalid")
+    assertEquals(calls.get,4)
+    assertEquals(f.unit { ledger => calls.incrementAndGet(); (ledger.current,ledger.history(ManifestLedger.MaxHistory)) },(Some(held),List(held)))
+    assertEquals(calls.get,5)
   }
   test("ML: a unit of work that throws after an adoption leaves nothing") {
     val f=fixture()

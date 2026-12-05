@@ -295,8 +295,9 @@ ledger.units(engine): ManifestLedgerStore                     // for code with u
   locked.
 - **Rows that the ledger did not write** are the fault they are on PostgreSQL, in the same words: a body that is no
   valid manifest (no JSON, another format, a value outside the manifest's bounds, a text beyond
-  `EmbeddingManifest.MaxBytes`), an `s1` that is not the document's id, an `s2` that is no source; and here a key
-  under the namespace that names no place. The call that reads the row fails with an `IllegalStateException`
+  `EmbeddingManifest.MaxBytes`), or that is not, letter for letter, the compact document of the manifest it holds (a
+  member stated twice, a space, another order or escape: what a reader of JSON takes for the same manifest), an `s1`
+  that is not the document's id, an `s2` that is no source; and here a key under the namespace that names no place. The call that reads the row fails with an `IllegalStateException`
   ("retrieval invariant: a row of the manifest ledger ..."), never with a text of the row, and the row is neither
   left out nor rewritten. `current` and `adopt` read the last row, `history` the rows it answers with.
 
@@ -817,9 +818,11 @@ they fail without its environment.
 - **The ledger of adopted manifests.** `ClickHouseManifestLedgerContractTest` runs the ledger's contract suite
   (`ManifestLedgerContractTest` of `shared/model-http`, 18 cases) on a database with the engine's tables and none of
   an index, through two engines in turn: the units of its two cases that adopt at the same time are of two writers,
-  and those that lose a slot fail `conflict-with-writer`, as the cases allow. `ClickHouseManifestLedgerSuite` (seven
+  and those that lose a slot fail `conflict-with-writer`, as the cases allow. `ClickHouseManifestLedgerSuite` (eight
   cases) has what only this store has: the rows as `control` holds them and what each call sends, read on the
-  engine's wire; a start in the order of "What a start calls" on a namespace that a binary of layout 1 wrote, where
+  engine's wire, with what shows that a manifest of the current adoption's id writes nothing (no block, the log's
+  head where it was, one version of the row in `control`); more adoptions than a history may ask, each with its row
+  and none written twice; a start in the order of "What a start calls" on a namespace that a binary of layout 1 wrote, where
   the ledger changes no row of the index and what the namespace held is found and claimed; two writers, where the
   unit that adopts after the other's commit is refused, and made again answers the other's adoption without a
   block or is the later one; an adoption beside a projection and a row of the caller's in one block, and none of the

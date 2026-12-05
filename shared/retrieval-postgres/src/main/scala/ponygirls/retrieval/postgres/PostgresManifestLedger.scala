@@ -27,10 +27,12 @@ import java.time.temporal.ChronoUnit
   * order. `current` and `history` take no lock and wait for no transaction. A transaction that also applies the
   * adapter's migrations or initializes an index does so before it adopts: the adapter's lock before the namespace's.
   *
-  * '''What the table holds is checked at every read.''' A row whose document is no valid manifest, whose id is not
-  * its document's, or whose source is none of [[ManifestSource]] is not what `adopt` writes: the call that reads it
-  * fails with an `IllegalStateException` ("retrieval invariant"), and the row is neither left out nor rewritten.
-  * `current` and `adopt` read the last row, `history` the rows it answers with. */
+  * '''What the table holds is checked at every read.''' A row is what `adopt` writes or it is a fault: its document
+  * is a valid manifest and, letter for letter, the compact document of that manifest (a text that a reader of JSON
+  * would take for the same manifest is not: a member stated twice, a space, another order or escape); its id is its
+  * document's; its source is one of [[ManifestSource]]. The call that reads any other row fails with an
+  * `IllegalStateException` ("retrieval invariant"), and the row is neither left out nor rewritten. `current` and
+  * `adopt` read the last row, `history` the rows it answers with. */
 final class PostgresManifestLedger(val namespace: String) {
   import Jdbc.*
   import PostgresManifestLedger.*
@@ -83,7 +85,10 @@ private[postgres] object PostgresManifestLedger {
   private val sources: Map[String,ManifestSource] = ManifestSource.values.map(source => code(source) -> source).toMap
   private def fault(detail: String): Nothing = throw new IllegalStateException("retrieval invariant: "+detail)
   private def read(r: ResultSet): (Long,AdoptedManifest) = {
-    val manifest=try EmbeddingManifest.parse(r.getString("document")) catch { case _: RetrievalError => fault("a row of the manifest ledger holds no valid manifest") }
+    val document=r.getString("document")
+    val manifest=try EmbeddingManifest.parse(document) catch { case _: RetrievalError => fault("a row of the manifest ledger holds no valid manifest") }
+    // A reader of JSON keeps one of two equal members and passes over spaces: only the text `adopt` writes is the row's.
+    if(manifest.json.noSpaces!=document) fault("a row of the manifest ledger holds a text that is not its manifest's document")
     if(manifest.id!=r.getString("id")) fault("a row of the manifest ledger names another id than its document's")
     val source=sources.getOrElse(r.getString("source"),fault("a row of the manifest ledger names no known source"))
     (r.getLong("ordinal"),AdoptedManifest(manifest,source,r.getObject("adopted_at",classOf[OffsetDateTime]).toInstant))
