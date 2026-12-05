@@ -22,16 +22,28 @@ vectors and for how many of the 303 queries the ten nearest of the 303 documents
 order; and for the queries of the candidate against the documents of the reference, the same against the
 reference's own ranking. Then one line, the verdict (`verdict`): "within what was benchmarked" (exit status 0) when
 the smallest cosine between the runtimes and the number of queries with the same ten are at least the two bounds
-below, else "beyond what was benchmarked" (exit status 1).
+below, else "beyond what was benchmarked" (exit status 3). "Within" says that the candidate meets those two bounds
+on these texts and nothing more: the bounds admit a little more difference than the one upgrade that was measured
+on the benchmark showed, and a candidate that meets them was not itself benchmarked.
+
+Every other ending is no verdict: a line that says what was refused or what failed, and exit status 1 (2 for
+arguments the parser refuses). One runtime given twice is refused, in `run` and in `compare`, by the real path of
+the program each role starts: it would compare nothing and meet both bounds. Two builds of one vLLM version at two
+store paths are two programs and are compared. `compare` checks the saved vectors before it computes a figure:
+every start's file, 303 vectors of 768 finite numbers for each prefix, one version and one program for the two
+starts of a role.
 
 The texts are public (this repository's tracked Markdown at TEXTS_COMMIT, read from git, and three sentences); no
 private text is part of this check. A commit that is not in the repository (a shallow clone) ends the run with a
 line that names it. --weights-root and --weights-spec are the launcher's: the directory that holds the verified
 copy of the weights and the list they were verified against (EmbeddingGemma 2 at the deployed revision).
 --driver-lib is the directory of the host's NVIDIA driver libraries alone, as the packaged runtime requires;
---temporary is a directory with a short path, in which vLLM binds a socket. Nothing is started while nvidia-smi
-shows memory in use on the GPU or the port answers. A key is made for each start, kept in a file of mode 0600 and
-removed at its stop; nothing of a key is printed. Needs Python 3.12, nix, git and nvidia-smi.
+--temporary is a directory with a short path, in which vLLM binds a socket. --gpu is the GPU's index as nvidia-smi
+shows it; the server is given the same number with CUDA_DEVICE_ORDER=PCI_BUS_ID, and the run ends where nvidia-smi
+does not number the GPUs in that order (`memory_used`), so the GPU that is probed is the GPU that is used. Nothing
+is started while nvidia-smi shows memory in use on the GPU or the port answers. A key is made for each start, kept
+in a file of mode 0600 and removed however the start ends; nothing of a key is printed. Needs Python 3.12, nix,
+git and nvidia-smi.
 
 When the verdict is "beyond what was benchmarked", the benchmark's comparison is owed. It is, in five lines:
 1. Start the reference and the candidate through the launcher with the deployment's manifest text unchanged.
@@ -75,6 +87,7 @@ RECORD_SENTENCES = ["how does the launcher verify the weight files",
                     "Matryoshka representation learning trains one embedding whose leading components are themselves usable embeddings."]
 LENGTH_CLASSES = [(12, 79), (80, 299), (300, 999), (1000, 2999), (3000, 8000)]
 TEXTS_PER_CLASS = 60
+TEXT_COUNT = len(LENGTH_CLASSES) * TEXTS_PER_CLASS + len(RECORD_SENTENCES)
 
 # What is served: EmbeddingGemma 2 as deployed, text only, production's prompts.
 MODEL = "google/embeddinggemma-2"
@@ -94,16 +107,22 @@ STOP_SECONDS = 90
 RELEASE_SECONDS = 120
 STARTS = (("reference-a", "reference"), ("candidate-a", "candidate"), ("reference-b", "reference"), ("candidate-b", "candidate"))
 
-# The verdict's two bounds: fixed by the campaign's coordinator on 2026-12-05 and told to the owner. The upgrade
-# that was measured on the benchmark, vLLM 0.32.0 to 0.34.0, gave 0.999913 and 280 of 303 here, and its comparison
-# on the benchmark held: the queries of 0.34.0 against the documents of 0.32.0 differed from 0.32.0 alone by +0.01
-# points of nDCG@10 on the real queries (95 % interval -0.18 to +0.20), by +0.00 of recall@10 on the synthetic ones
-# (-0.25 to +0.25) and by -0.07 on the guard (-0.42 to +0.26)
-# (docs/drafts/20261205-0030-embedding-models/runtime-upgrade-comparison.md). The bounds say that an upgrade
-# differs on these texts no more than that one did; they are no measure of search quality themselves.
+# The verdict's two bounds, each met by the value itself: fixed by the campaign's coordinator on 2026-12-05 and told
+# to the owner. They are not the figures of a measured upgrade. The one upgrade whose comparison on the benchmark was
+# made, vLLM 0.32.0 to 0.34.0, gave MEASURED_COSINE and MEASURED_SAME_TEN of 303 on these texts, and that comparison
+# held: the queries of 0.34.0 against the documents of 0.32.0 differed from 0.32.0 alone by +0.01 points of nDCG@10
+# on the real queries (95 % interval -0.18 to +0.20), by +0.00 of recall@10 on the synthetic ones (-0.25 to +0.25)
+# and by -0.07 on the guard (-0.42 to +0.26)
+# (docs/drafts/20261205-0030-embedding-models/runtime-upgrade-comparison.md). The bounds admit more difference than
+# that upgrade showed (0.999900 and 270 meet them), so a candidate that meets them is not shown to differ as little
+# as 0.34.0 did from 0.32.0, and was not benchmarked; nor are the bounds a measure of search quality.
 MIN_COSINE_BETWEEN_RUNTIMES = 0.9999
 MIN_QUERIES_WITH_THE_SAME_TEN = 270
+MEASURED_COSINE, MEASURED_SAME_TEN = "0.999913", 280
 WITHIN, BEYOND = "within what was benchmarked", "beyond what was benchmarked"
+# The exit status of each verdict. Every other ending is 1 (a refusal or a failure, with its line) or 2 (the
+# argument parser's), so that no status of a verdict is also that of a run that reached none.
+VERDICT_STATUS = {WITHIN: 0, BEYOND: 3}
 
 
 def public_texts():
@@ -134,8 +153,8 @@ def public_texts():
 
 
 def built_runtime(reference):
-    """The program of a runtime: of a store path as it is; of a flake reference, of its embedding-runtime.nix built
-    with that flake's own nixpkgs."""
+    """The program of a runtime, by its real path: of a store path as it is; of a flake reference, of its
+    embedding-runtime.nix built with that flake's own nixpkgs."""
     if reference.startswith("/"):
         program = Path(reference) / RUNTIME_PROGRAM
     else:
@@ -147,7 +166,7 @@ def built_runtime(reference):
         program = Path(built.stdout.strip()) / RUNTIME_PROGRAM
     if not program.is_file():
         sys.exit(f"no {RUNTIME_PROGRAM} in the runtime of {reference}")
-    return str(program)
+    return os.path.realpath(program)
 
 
 def weights_identity(spec):
@@ -169,8 +188,19 @@ def space_id(document):
 
 
 def memory_used(gpu):
-    answer = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"], check=True, capture_output=True, text=True).stdout
-    return {int(line.split(",")[0]): int(line.split(",")[1]) for line in answer.strip().splitlines()}[gpu]
+    """The memory in use, in MiB, on the GPU that nvidia-smi shows under the index `gpu`. A server is given the same
+    number as its one visible device with CUDA_DEVICE_ORDER=PCI_BUS_ID, under which CUDA numbers the GPUs by their
+    PCI bus ids in ascending order. nvidia-smi's index is "the natural enumeration returned by the driver", which
+    its manual does not promise to be that order: it is required here at every probe, and a host where it is not
+    that order ends the run, so that the GPU that is probed is the GPU a server is started on."""
+    answer = subprocess.run(["nvidia-smi", "--query-gpu=index,pci.bus_id,memory.used", "--format=csv,noheader,nounits"], check=True, capture_output=True, text=True).stdout
+    rows = [[field.strip() for field in line.split(",")] for line in answer.strip().splitlines()]
+    by_bus = sorted(rows, key=lambda row: [int(part, 16) for part in re.split("[:.]", row[1])])
+    if [int(row[0]) for row in by_bus] != list(range(len(rows))):
+        sys.exit("nothing is started: nvidia-smi does not number this host's GPUs in the order of their PCI bus ids, the order in which a server is given its GPU")
+    if not 0 <= gpu < len(rows):
+        sys.exit(f"nothing is started: nvidia-smi shows no GPU of index {gpu}")
+    return int(by_bus[gpu][2])
 
 
 def listening(port):
@@ -201,63 +231,67 @@ def one_start(arguments, name, program, spec, texts):
     credentials = directory / "credentials"
     credentials.mkdir(mode=0o700)
     (credentials / "api-key").touch(mode=0o600)
-    key = secrets.token_urlsafe(32)
-    (credentials / "api-key").write_text(key)
-    document = manifest(spec)
-    (directory / "manifest.json").write_text(json.dumps(document, indent=1))
-    # vLLM takes a configuration file by its name's ending; JSON is YAML.
-    (directory / "vllm.yaml").write_text(json.dumps({"served-model-name": MODEL, "host": "127.0.0.1", "port": arguments.port, "runner": "pooling", "dtype": "bfloat16",
-                                                     "max-model-len": MAX_INPUT_TOKENS, "gpu-memory-utilization": GPU_MEMORY_SHARE, "enforce-eager": True}))
-    (directory / "runtime.json").write_text(json.dumps({"root": arguments.weights_root, "weights": spec, "executable": program, "vllmConfig": str(directory / "vllm.yaml"),
-                                                        "manifest": {"document": str(directory / "manifest.json"), "middleware": str(MIDDLEWARE), "hfOverrides": TEXT_ONLY},
-                                                        "url": url, "model": MODEL, "readyTimeout": READY_SECONDS}))
-    home = work / "cache"
-    home.mkdir(exist_ok=True)
-    environment = {"PATH": os.environ["PATH"], "CUDA_VISIBLE_DEVICES": str(arguments.gpu), "VLLM_TARGET_DEVICE": "cuda", "CHRONICLE_NVIDIA_DRIVER_LIB": arguments.driver_lib,
-                   "LD_LIBRARY_PATH": "", "HOME": str(home), "XDG_CACHE_HOME": str(home), "HF_HOME": str(home / "hf"), "VLLM_CACHE_ROOT": str(home / "vllm"),
-                   "TRITON_CACHE_DIR": str(home / "triton"), "CUDA_CACHE_PATH": str(home / "cuda"), "TMPDIR": arguments.temporary,
-                   "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_HUB_DISABLE_TELEMETRY": "1", "CREDENTIALS_DIRECTORY": str(credentials), "PYTHONDONTWRITEBYTECODE": "1"}
-    with (directory / "server.log").open("wb") as log:
-        server = subprocess.Popen([sys.executable, str(LAUNCHER), "serve", str(directory / "runtime.json")], env=environment, stdin=subprocess.DEVNULL, stdout=log,
-                                  stderr=subprocess.STDOUT, start_new_session=True)
+    # The key's file exists from here to the end of this block and no longer, however the block is left.
     try:
-        ready = subprocess.Popen([sys.executable, str(LAUNCHER), "ready", str(directory / "runtime.json")],
-                                 env={"PATH": os.environ["PATH"], "CREDENTIALS_DIRECTORY": str(credentials), "PYTHONDONTWRITEBYTECODE": "1"},
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        while ready.poll() is None and server.poll() is None:
-            time.sleep(2)
-        if ready.poll() is None:
-            ready.kill()
-        _, errors = ready.communicate()
-        if ready.returncode != 0 or server.poll() is not None:
-            sys.exit(f"{name}: the server did not become ready (the launcher's ready: exit {ready.returncode}, {errors.strip()!r}); its log is {directory / 'server.log'}")
-        status, _, body = call(url, "GET", "/version", key, None)
-        if status != 200:
-            sys.exit(f"{name}: GET /version answered {status}")
-        version = json.loads(body)["version"]
-        found, identifier = {}, space_id(document)
-        for kind, prefix in (("query", QUERY_PREFIX), ("document", DOCUMENT_PREFIX)):
-            found[kind] = []
-            for first in range(0, len(texts), TEXTS_PER_REQUEST):
-                status, stamps, body = call(url, "POST", "/v1/embeddings", key, {"model": MODEL, "input": [prefix + text for text in texts[first:first + TEXTS_PER_REQUEST]], "encoding_format": "float"})
-                if status != 200 or stamps != [identifier]:
-                    sys.exit(f"{name}: a request for {kind} vectors was answered {status}, or without the manifest's stamp")
-                found[kind].extend(entry["embedding"] for entry in sorted(json.loads(body)["data"], key=lambda entry: entry["index"]))
-        if any(len(vector) != NATIVE_DIMENSIONS for kind in found for vector in found[kind]) or any(len(found[kind]) != len(texts) for kind in found):
-            sys.exit(f"{name}: the server did not answer one vector of {NATIVE_DIMENSIONS} components for every text")
-        (work / f"vectors-{name}.json").write_text(json.dumps({"runtime": version, "program": program, **found}))
-        return version
-    finally:
-        if server.poll() is None:
-            os.killpg(server.pid, signal.SIGTERM)
+        key = secrets.token_urlsafe(32)
+        (credentials / "api-key").write_text(key)
+        document = manifest(spec)
+        (directory / "manifest.json").write_text(json.dumps(document, indent=1))
+        # vLLM takes a configuration file by its name's ending; JSON is YAML.
+        (directory / "vllm.yaml").write_text(json.dumps({"served-model-name": MODEL, "host": "127.0.0.1", "port": arguments.port, "runner": "pooling", "dtype": "bfloat16",
+                                                         "max-model-len": MAX_INPUT_TOKENS, "gpu-memory-utilization": GPU_MEMORY_SHARE, "enforce-eager": True}))
+        (directory / "runtime.json").write_text(json.dumps({"root": arguments.weights_root, "weights": spec, "executable": program, "vllmConfig": str(directory / "vllm.yaml"),
+                                                            "manifest": {"document": str(directory / "manifest.json"), "middleware": str(MIDDLEWARE), "hfOverrides": TEXT_ONLY},
+                                                            "url": url, "model": MODEL, "readyTimeout": READY_SECONDS}))
+        home = work / "cache"
+        home.mkdir(exist_ok=True)
+        # CUDA_DEVICE_ORDER: the number names the GPU that memory_used probes.
+        environment = {"PATH": os.environ["PATH"], "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(arguments.gpu), "VLLM_TARGET_DEVICE": "cuda",
+                       "CHRONICLE_NVIDIA_DRIVER_LIB": arguments.driver_lib, "LD_LIBRARY_PATH": "", "HOME": str(home), "XDG_CACHE_HOME": str(home), "HF_HOME": str(home / "hf"),
+                       "VLLM_CACHE_ROOT": str(home / "vllm"), "TRITON_CACHE_DIR": str(home / "triton"), "CUDA_CACHE_PATH": str(home / "cuda"), "TMPDIR": arguments.temporary,
+                       "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_HUB_DISABLE_TELEMETRY": "1", "CREDENTIALS_DIRECTORY": str(credentials), "PYTHONDONTWRITEBYTECODE": "1"}
+        with (directory / "server.log").open("wb") as log:
+            server = subprocess.Popen([sys.executable, str(LAUNCHER), "serve", str(directory / "runtime.json")], env=environment, stdin=subprocess.DEVNULL, stdout=log,
+                                      stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            server.wait(STOP_SECONDS)
-        except subprocess.TimeoutExpired:
-            os.killpg(server.pid, signal.SIGKILL)
-            server.wait()
-        deadline = time.monotonic() + RELEASE_SECONDS
-        while memory_used(arguments.gpu) != 0 and time.monotonic() < deadline:
-            time.sleep(2)
+            ready = subprocess.Popen([sys.executable, str(LAUNCHER), "ready", str(directory / "runtime.json")],
+                                     env={"PATH": os.environ["PATH"], "CREDENTIALS_DIRECTORY": str(credentials), "PYTHONDONTWRITEBYTECODE": "1"},
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            while ready.poll() is None and server.poll() is None:
+                time.sleep(2)
+            if ready.poll() is None:
+                ready.kill()
+            _, errors = ready.communicate()
+            if ready.returncode != 0 or server.poll() is not None:
+                sys.exit(f"{name}: the server did not become ready (the launcher's ready: exit {ready.returncode}, {errors.strip()!r}); its log is {directory / 'server.log'}")
+            status, _, body = call(url, "GET", "/version", key, None)
+            if status != 200:
+                sys.exit(f"{name}: GET /version answered {status}")
+            version = json.loads(body)["version"]
+            found, identifier = {}, space_id(document)
+            for kind, prefix in (("query", QUERY_PREFIX), ("document", DOCUMENT_PREFIX)):
+                found[kind] = []
+                for first in range(0, len(texts), TEXTS_PER_REQUEST):
+                    status, stamps, body = call(url, "POST", "/v1/embeddings", key, {"model": MODEL, "input": [prefix + text for text in texts[first:first + TEXTS_PER_REQUEST]], "encoding_format": "float"})
+                    if status != 200 or stamps != [identifier]:
+                        sys.exit(f"{name}: a request for {kind} vectors was answered {status}, or without the manifest's stamp")
+                    found[kind].extend(entry["embedding"] for entry in sorted(json.loads(body)["data"], key=lambda entry: entry["index"]))
+            if any(len(vector) != NATIVE_DIMENSIONS for kind in found for vector in found[kind]) or any(len(found[kind]) != len(texts) for kind in found):
+                sys.exit(f"{name}: the server did not answer one vector of {NATIVE_DIMENSIONS} components for every text")
+            (work / f"vectors-{name}.json").write_text(json.dumps({"runtime": version, "program": program, **found}))
+            return version
+        finally:
+            if server.poll() is None:
+                os.killpg(server.pid, signal.SIGTERM)
+            try:
+                server.wait(STOP_SECONDS)
+            except subprocess.TimeoutExpired:
+                os.killpg(server.pid, signal.SIGKILL)
+                server.wait()
+            deadline = time.monotonic() + RELEASE_SECONDS
+            while memory_used(arguments.gpu) != 0 and time.monotonic() < deadline:
+                time.sleep(2)
+    finally:
         (credentials / "api-key").unlink()
 
 
@@ -270,6 +304,9 @@ def run(arguments):
     spec = json.loads(Path(arguments.weights_spec).read_text())
     texts = public_texts()
     programs = {"reference": built_runtime(arguments.reference), "candidate": built_runtime(f"git+file://{REPOSITORY}")}
+    if programs["reference"] == programs["candidate"]:
+        sys.exit(f"refused: --reference {arguments.reference} is the program {programs['reference']}, which is also the candidate's, the pin of this tree: "
+                 "one runtime given twice compares nothing. Give the runtime before the change.")
     print(f"texts: {len(texts)} of commit {TEXTS_COMMIT}, list {TEXTS_SHA256}")
     for role, program in programs.items():
         print(f"{role}: {program}")
@@ -278,9 +315,6 @@ def run(arguments):
         started = time.monotonic()
         versions[name] = one_start(arguments, name, programs[role], spec, texts)
         print(f"{name}: GET /version {versions[name]}, {2 * len(texts)} vectors, {round(time.monotonic() - started)} s", flush=True)
-    for role in ("reference", "candidate"):
-        if versions[role + "-a"] != versions[role + "-b"]:
-            sys.exit(f"the two starts of the {role} answered two versions")
     compare(arguments)
 
 
@@ -324,17 +358,63 @@ def verdict(between):
     cosine = min(figures["smallestCosineOfOneText"] for figures in between)
     same = min(figures["mixed"]["sameSet"] for figures in between)
     queries = between[0]["queries"]
-    read = (f"smallest cosine between the runtimes {cosine:.6f} (at least {MIN_COSINE_BETWEEN_RUNTIMES}), the same ten for {same} of {queries} queries of the candidate "
-            f"against the reference's documents (at least {MIN_QUERIES_WITH_THE_SAME_TEN})")
-    if cosine >= MIN_COSINE_BETWEEN_RUNTIMES and same >= MIN_QUERIES_WITH_THE_SAME_TEN:
-        return WITHIN, f"VERDICT: {WITHIN}: {read}. The candidate differs from the reference on these texts no more than vLLM 0.34.0 did from 0.32.0, whose comparison on the benchmark held."
-    return BEYOND, (f"VERDICT: {BEYOND}: {read}. The benchmark's comparison (this script's header; docs/drafts/20261205-0030-embedding-models/runtime-upgrade-comparison.md) "
-                    "is owed before the candidate serves an index that the reference built.")
+    met = cosine >= MIN_COSINE_BETWEEN_RUNTIMES, same >= MIN_QUERIES_WITH_THE_SAME_TEN
+    said = {True: "met", False: "not met"}
+    read = (f"smallest cosine between the runtimes {cosine:.6f} (bound: at least {MIN_COSINE_BETWEEN_RUNTIMES}, {said[met[0]]}), the same ten for {same} of {queries} queries of the "
+            f"candidate against the reference's documents (bound: at least {MIN_QUERIES_WITH_THE_SAME_TEN}, {said[met[1]]})")
+    if all(met):
+        return WITHIN, (f"VERDICT: {WITHIN}: the candidate meets both bounds of this check: {read}. The one upgrade whose comparison on the benchmark was made, "
+                        f"vLLM 0.32.0 to 0.34.0, gave {MEASURED_COSINE} and {MEASURED_SAME_TEN} on these texts; the bounds admit more difference than that, "
+                        "and meeting them is not having been benchmarked.")
+    return BEYOND, (f"VERDICT: {BEYOND}: the candidate does not meet both bounds of this check: {read}. The benchmark's comparison (this script's header; "
+                    "docs/drafts/20261205-0030-embedding-models/runtime-upgrade-comparison.md) is owed before the candidate serves an index that the reference built.")
+
+
+def finite(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def saved_starts(work):
+    """The vectors `run` saved, checked before any figure is computed from them. Every start has its file, which
+    names its runtime's version and program and holds for each prefix TEXT_COUNT vectors of NATIVE_DIMENSIONS finite
+    numbers, none of them all zeros; the two starts of a role name one version and one program; and the two roles
+    name two programs by their real paths, for one runtime given twice compares nothing and meets both bounds.
+    Anything else ends the comparison with a line that says what was found."""
+    starts = {}
+    for name, _ in STARTS:
+        file = work / f"vectors-{name}.json"
+        try:
+            found = json.loads(file.read_text())
+        except (OSError, ValueError) as error:
+            sys.exit(f"refused: {file} cannot be read as the vectors of a start ({type(error).__name__})")
+        if not isinstance(found, dict) or not all(isinstance(found.get(member), str) and found[member] for member in ("runtime", "program")):
+            sys.exit(f"refused: {file} does not name its runtime's version and program")
+        for kind in ("query", "document"):
+            rows = found.get(kind)
+            if not isinstance(rows, list) or len(rows) != TEXT_COUNT:
+                sys.exit(f"refused: {file} holds {len(rows) if isinstance(rows, list) else 'no list of'} vectors of the {kind} prefix, not {TEXT_COUNT}")
+            for row in rows:
+                if not isinstance(row, list) or len(row) != NATIVE_DIMENSIONS:
+                    sys.exit(f"refused: {file} holds, for the {kind} prefix, a vector of {len(row) if isinstance(row, list) else 'no list of'} components, not {NATIVE_DIMENSIONS}")
+                if not all(finite(value) for value in row) or not any(row):
+                    sys.exit(f"refused: {file} holds, for the {kind} prefix, a vector with a component that is no finite number, or a vector of zeros")
+        starts[name] = found
+    for role in ("reference", "candidate"):
+        for member, said in (("runtime", "versions"), ("program", "programs")):
+            if starts[role + "-a"][member] != starts[role + "-b"][member]:
+                sys.exit(f"refused: the two starts of the {role} name two {said}: {starts[role + '-a'][member]} and {starts[role + '-b'][member]}")
+    programs = {role: os.path.realpath(starts[role + "-a"]["program"]) for role in ("reference", "candidate")}
+    if programs["reference"] == programs["candidate"]:
+        sys.exit(f"refused: the saved vectors of the reference and of the candidate name one program, {programs['reference']}: one runtime given twice compares nothing")
+    return starts
 
 
 def compare(arguments):
     work = Path(arguments.work)
-    starts = {name: json.loads((work / f"vectors-{name}.json").read_text()) for name, _ in STARTS}
+    starts = saved_starts(work)
     for role in ("reference", "candidate"):
         print(f"{role}: vLLM {starts[role + '-a']['runtime']}, {starts[role + '-a']['program']}")
 
@@ -358,7 +438,7 @@ def compare(arguments):
     results["verdict"], line = verdict(between)
     (work / "comparison.json").write_text(json.dumps(results, indent=1))
     print(line)
-    sys.exit(0 if results["verdict"] == WITHIN else 1)
+    sys.exit(VERDICT_STATUS[results["verdict"]])
 
 
 def main():
@@ -369,7 +449,7 @@ def main():
     running.add_argument("--weights-root", required=True, help="the launcher's root of verified weights")
     running.add_argument("--weights-spec", required=True, help="the list the weights were verified against: a JSON file of repository, revision and files")
     running.add_argument("--driver-lib", required=True, help="a directory that holds the host's NVIDIA driver libraries and nothing else")
-    running.add_argument("--gpu", required=True, type=int)
+    running.add_argument("--gpu", required=True, type=int, help="the GPU's index as nvidia-smi shows it")
     running.add_argument("--port", required=True, type=int)
     running.add_argument("--work", required=True, help="an empty directory: the starts' files and logs, the vectors, the comparison")
     running.add_argument("--temporary", required=True, help="a directory with a short path")

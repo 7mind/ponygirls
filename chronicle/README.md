@@ -96,10 +96,12 @@ On demand, not part of full verification; run them when you change what they gua
 - the CUDA embedding runtime: [`docs/cuda-validation.md`](docs/cuda-validation.md) (`scripts/test-cuda.sh`);
 - two embedding runtimes on 303 public texts (each started twice through the launcher; the vectors between the starts
   and between the runtimes, and the ten nearest for the queries of the changed runtime against the documents of the
-  one before), with a verdict on whether the upgrade is within what the benchmark of the services' own search
-  measured: [`scripts/compare-embedding-runtimes.py`](scripts/compare-embedding-runtimes.py), whose header has the
-  invocation; run it on a GPU when the pin of the embedding runtime (`nix/pkg/chronicle/embedding-runtime.nix`,
-  `embedding-wheels.json`) changes;
+  one before), with a verdict on whether the changed runtime meets the check's two bounds (a smallest cosine of at
+  least 0.9999, the same ten for at least 270 of the 303 queries). The one upgrade measured on the benchmark of the
+  services' own search, vLLM 0.32.0 to 0.34.0, gave 0.999913 and 280; a runtime that does not meet the bounds owes
+  that benchmark's comparison: [`scripts/compare-embedding-runtimes.py`](scripts/compare-embedding-runtimes.py),
+  whose header has the invocation; run it on a GPU when the pin of the embedding runtime
+  (`nix/pkg/chronicle/embedding-runtime.nix`, `embedding-wheels.json`) changes;
 - the relevance workflow's controlled real-server and live-provider legs: [`eval/relevance/README.md`](eval/relevance/README.md).
 
 ### Controlled search relevance experiments
