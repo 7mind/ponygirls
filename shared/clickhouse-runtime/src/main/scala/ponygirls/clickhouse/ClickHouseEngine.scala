@@ -150,7 +150,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
 
   /** A unit of work that only reads: it does not wait for writing units and holds none back. `work` sees one state
     * (see [[ReadView]]). Fails with what `work` threw, with the storage failure `unit-too-long` (a read's, as
-    * [[ReadView]] says), with a [[ClickHouseFailure]] (`store-unavailable`, `store-fault`), or with the readers'
+    * [[ReadView]] says), with a [[ClickHouseFailure]], or with the readers'
     * admission failure. */
   def read[A](work: ReadView => A): IO[A] = readers.run(IO.blocking { tables.verify(Nil, made = false); reader.run(work) })
 
@@ -238,8 +238,9 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     *     the unit's slot on a writer whose check of the chain breaks at or below the floor goes on from the floor's
     *     header, and every unit that records a stage whose
     *     age passes reads the stage floor.
-    *  2. The rows of `control` at the recorded floor, the keys in as many buckets as their number needs: the row
-    *     versions that a newer version at or below the floor supersedes; then the
+    *  2. The rows of `control` at the recorded floor, for each bucket of its keys
+    *     ([[CollectionLimits.versionsPerDelete]]): the row versions that a newer version at or below the floor
+    *     supersedes, then the
     *     deletes that are the only version of their key at or below the floor; and last the headers below the floor.
     *  3. The staged tables among `staged` that declare what names their stages ([[StagedTable.named]]): the rows of
     *     the stages that no version left in `control` names and that were opened before a recorded stage floor,
@@ -248,10 +249,8 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * Each delete is an `ALTER TABLE … DELETE` that the pass counts by its own condition, sends when the count is not
     * nothing, and waits for by the server's list of unfinished deletes before it sends the next.
     *
-    * What units are promised beside a pass and after it. Every unit whose head is not below a recorded floor reads
-    * its one state, whole: no read returns a row that a unit deleted, none lacks a row its snapshot holds, whichever
-    * parts a delete has rewritten when the read runs; and a read that a check of the recorded floor refuses
-    * fails `unit-too-long` (time is no fence: below). That is the order of the deletes: a delete
+    * What units are promised beside a pass and after it. What a unit whose head is not below a recorded floor is
+    * answered, [[ReadView]] says, with its proviso. The deletes go in this order: a delete
     * of a row is removed only once every older version of its
     * key is gone, and never in one statement with them (a statement removes part after part, and a reader between
     * two parts got the deleted row back: `CollectionSuite`). A unit that opened before the floor moved is a unit like
