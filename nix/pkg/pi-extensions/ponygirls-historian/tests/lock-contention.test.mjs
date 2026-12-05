@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { acquireSessionLock, acquireSettingsLock, SETTINGS_LOCK_TIMEOUT_MS } from '../src/store.ts';
+import { acquireSessionLock, acquireSettingsLock, LockHeld, SETTINGS_LOCK_TIMEOUT_MS } from '../src/store.ts';
 import { digest } from '../src/evidence.ts';
 import { PreferenceStore } from '../src/preferences.ts';
 import { ChroniclePreferences } from '../src/chronicle-preferences.ts';
@@ -91,4 +91,16 @@ test('a corrupt lock database is not misreported as another live session owner',
       return true;
     });
   }
+});
+
+test('a lock that another holder has is told apart by its error type from a lock that cannot be taken', t => {
+  const { directory } = fixture(t, 'global');
+  const release = acquireSessionLock(directory, 'held');
+  try {
+    assert.throws(() => acquireSessionLock(directory, 'held'),
+      error => error instanceof LockHeld && error.message === 'Historian session is already owned by another process');
+  } finally { release(); }
+  writeFileSync(join(directory, `session-${digest('corrupt')}.lock.sqlite`), 'not a SQLite database', { mode: 0o600 });
+  assert.throws(() => acquireSessionLock(directory, 'corrupt'),
+    error => !(error instanceof LockHeld) && error.message === 'Historian session lock acquisition failed');
 });

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JournalStore } from '../src/store.ts';
+import { MAX_BATCH_EVENTS } from '../src/model.ts';
 import { evidenceFromEntry } from '../src/evidence.ts';
 
 const binding = { endpoint: 'https://chronicle.example/api/ingest', tokenFile: '/private/token', collectorNamespace: 'historian-fixture', tokenHash: 'a'.repeat(64) };
@@ -11,7 +12,7 @@ const meta = { provider: 'fixture', model: 'scripted', thinking: 'off', objectiv
 function publish(store, id, upload, previous) {
   const evidence = evidenceFromEntry('native', 'root', { type: 'message', id, parentId: null, timestamp: '2026-11-16T12:00:00Z', message: { role: 'user', content: 'PRIVATE_RAW_EVIDENCE_BODY', timestamp: 1 } });
   store.capture('root', true, [], [evidence], ['Synthetic coverage gap']);
-  const revisions = store.commit(store.batch('root'), [{ episodeId: previous === null ? null : previous.episodeId, expectedRevision: previous === null ? 0 : previous.revision, title: 'Synthetic discovery', kind: 'discovery', status: 'ongoing', claims: [{ section: 'observation', basis: 'reported', text: 'Summary-only claim', evidence: [evidence.ref] }] }], { ...meta, ...(upload === null ? {} : { chronicle: upload }) });
+  const revisions = store.commit(store.batch('root', MAX_BATCH_EVENTS), [{ episodeId: previous === null ? null : previous.episodeId, expectedRevision: previous === null ? 0 : previous.revision, title: 'Synthetic discovery', kind: 'discovery', status: 'ongoing', claims: [{ section: 'observation', basis: 'reported', text: 'Summary-only claim', evidence: [evidence.ref] }] }], { ...meta, ...(upload === null ? {} : { chronicle: upload }) });
   return revisions[0];
 }
 for (const memory of [true, false]) test(`Chronicle outbox (${memory ? 'memory' : 'file'} SQLite): no backfill, atomic queue and immutable evidence references`, t => {
@@ -38,7 +39,7 @@ for (const memory of [true, false]) test(`Chronicle outbox (${memory ? 'memory' 
 test('replaying a commit after enabling upload cannot mint eligibility for its old revisions', t => {
   const store = new JournalStore(':memory:', '/repo/.git'); t.after(() => store.close());
   const e = evidenceFromEntry('native', 'root', { type: 'message', id: 'old-batch', parentId: null, timestamp: '2026-11-16T12:00:00Z', message: { role: 'user', content: 'Synthetic old evidence', timestamp: 1 } });
-  store.capture('root', true, [], [e], []); const batch = store.batch('root');
+  store.capture('root', true, [], [e], []); const batch = store.batch('root', MAX_BATCH_EVENTS);
   const proposals = [{ episodeId: null, expectedRevision: 0, title: 'Old summary', kind: 'discovery', status: 'ongoing', claims: [{ section: 'observation', basis: 'reported', text: 'Old claim', evidence: [e.ref] }] }];
   const committed = store.commit(batch, proposals, meta);
   assert.deepEqual(store.commit(batch, proposals, { ...meta, chronicle: binding }), committed);

@@ -15,6 +15,11 @@ set/inherit operations, editor/apply admission and reload/target checks.
 `{ key, op: 'set', value: null }` is distinct from `{ key, op: 'inherit' }` for a
 field whose domain permits null. Callers must not use null as a generic reset marker.
 
+A field may name where its value is stored in a scope when that is not the scope's
+own target (`targets`, optional, per scope). It is display only: the row of the
+field carries it for the selected scope (`target`), and drafts, Apply and the
+target checks keep using the snapshot's `targets`.
+
 The structural controller port is rendered by `@ponygirls/pi-ui`. Its
 `beginEdit()`/`beginApply()` actions run outside the pane. Disposing the controller
 invalidates callbacks; asynchronous results cannot revive a disposed interaction.
