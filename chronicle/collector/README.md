@@ -222,7 +222,7 @@ counters remain historical, while held IDs are recomputed from current controls.
 
 ### `--summary PATH`
 
-`--summary PATH` is the short reading for a program that polls the collector, such as a status pane: whether the daemon runs, the controls, the queue in numbers and whether `PATH` is excluded. `PATH` is resolved as for `--exclude` and need not exist. Without `--json` it prints a few lines of text. With `--json` it prints one line, an object in which every field is always present (shown here on several lines):
+`--summary PATH` is the short reading for a program that polls the collector, such as a status pane: whether the daemon runs, the controls, the queue in numbers and whether `PATH` is excluded. `PATH` is resolved as for `--exclude` and need not exist. An argument that begins with `--` is not taken as `PATH` (a usage error); `./--name` names a directory of that name. Without `--json` it prints a few lines of text. With `--json` it prints one line, an object in which every field is always present (shown here on several lines):
 
 ```json
 {
