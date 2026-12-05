@@ -84,8 +84,6 @@ or by either. For a query with search text and no directive the server itself
 chooses the mode of the first page: hybrid when it offers it, and lexical, with the
 reason in the answer, when it offers none or a query embedding fails. A mode that a
 directive or a cursor names is served or typed unavailable as above, never replaced.
-It asks the embedding endpoint for one query vector for each distinct embedding
-text, and for none when the query has no search text or its mode is lexical.
 `includeMetadata` explicitly approves title/description/tags.
 `approvedFieldPrefixes` are RFC6901 pointers rooted at fields; `[]` approves no
 field leaves, `[""]` deliberately approves all string leaves. Do not approve
@@ -281,7 +279,7 @@ statements:
 - for a semantic or hybrid answer, for each page of 100 hits of each search text: the index's own statements on the
   same connection (`PostgresRetrieval.reads(c)`: a bounded count that decides between the exact and the approximate
   scan, then the semantic page, before which the approximate scan sets its four `hnsw` settings for the
-  transaction), and, unless the page of hits is empty, one statement that says of the page's records whether the
+  transaction), and at most one statement that says of the page's records whether the
   store holds the revision of each hit and whether the record's current revision passes the search text's context;
 - one statement for the page. The nearest sets are joined to the items as bound arrays; a search text is true by
   its words, by its join or by either; everything else of the query is compiled as `PostgresSearch` compiles it for

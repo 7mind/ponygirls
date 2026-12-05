@@ -23,16 +23,14 @@ atom        := word | quoted-string | predicate
   diagnostic, not match-all. Only an entirely empty/whitespace query browses
   (all eligible items, keyset order).
 
-`search` and `query/analyze` read this language and refuse a `mode:` token as
-an unknown attribute; `complete` completes a fragment of it and does not suggest
-the directive. `find` and `find-analyze` read it with one addition, the
+`search` and `query/analyze` read this language; `complete` completes a fragment
+of it and does not suggest the directive. `find` and `find-analyze` read it with one addition, the
 directive `mode:` (§7).
 
 ### Browser editor
 
 The browser's one query field takes the unified language of §7, this language
-with the directive `mode:`: a changed query is checked by `find-analyze` before
-it is applied, and `find` runs it. `complete` completes the names and values of
+with the directive `mode:`; `find` runs it. `complete` completes the names and values of
 attributes; the directive, which `complete` does not know, is completed by the
 dashboard itself. Project, tag, and
 archive constraints are expression predicates, not separate filter controls.
@@ -316,8 +314,7 @@ returns twice is taken once.
   current one; the context is evaluated on the current revision.
 - **The window.** The index ranks at most 1 000 records for one search text,
   under its filters alone. Records the context then drops take places among
-  them (with an archive selector the index ranks archived and other records
-  alike, whatever the selector asks for), so a nearest set can hold fewer than
+  them, so a nearest set can hold fewer than
   100 records although more would qualify.
 - **The approximate scan.** On PostgreSQL the window is the exact nearest 1 000
   while at most 20 000 published chunks are in the query's scope. Above that
@@ -373,9 +370,7 @@ cursor is checked before a model is called or the store is read.
 - A relevance cursor holds the score, the modification time and the key of the
   page's last record. For a cursor the server issued, the next page holds the
   records after that position in relevance order; a column cursor continues as
-  in §6. Two limits: a record whose modification time lies outside the years
-  0001 to 9999 gets a cursor that is refused, and on PostgreSQL a hand-made
-  position finer than a microsecond is compared after rounding.
+  in §6.
 - Pages are live views, as in §6: between two pages records and nearest sets
   can change, so a record can be missed or met twice. A relevance page that
   begins after the last record is empty and carries `total`.
@@ -400,9 +395,8 @@ entries, in this order:
   search text. `field` and `pointer` name it as the index names a chunk
   (`title` `/title`, `description` `/description`, `tags` `/tags/<index>`,
   `fields` with the RFC 6901 pointer under `fields`, empty for a string at the
-  root of `fields`); `revision` is the current revision. The excerpt begins 60
-  code units before the first run of letters, digits and marks that holds a word
-  of the search text, or at the segment's start, and has at most 240 code units.
+  root of `fields`); `revision` is the current revision. The excerpt has at most 240
+  code units.
   `marks` are the parts of those runs that lie inside the excerpt, as half-open
   UTF-16 ranges of the excerpt, ascending.
 - `Meaning`, in semantic and hybrid mode, when the record is in a nearest set:
