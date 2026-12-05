@@ -1,8 +1,19 @@
+From b52928420d7ca7188a211401cd2b30beb79ef406 Mon Sep 17 00:00:00 2001
+From: Pi patch replay <pi-replay@localhost>
+Date: Sat, 5 Dec 2026 00:29:45 +0000
+Subject: [PATCH] Apply boundary-preview-without-drafts.patch
+
+---
+ .../coding-agent/src/core/agent-session.ts    |  15 +-
+ .../agent-session-boundary-preview.test.ts    | 243 ++++++++++++++++++
+ 2 files changed, 257 insertions(+), 1 deletion(-)
+ create mode 100644 packages/coding-agent/test/suite/agent-session-boundary-preview.test.ts
+
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index e72167c..18435e0 100644
+index c91449f..0a34bbd 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
-@@ -1126,6 +1126,19 @@ export class AgentSession {
+@@ -1148,6 +1148,19 @@ export class AgentSession {
  		return manager;
  	}
  
@@ -22,7 +33,7 @@ index e72167c..18435e0 100644
  	private _getPendingBoundaryMessages(): AgentMessage[] {
  		return [...this.agent.peekQueuedMessages(), ...this._pendingCustomMessages.map((pending) => pending.message)];
  	}
-@@ -1134,7 +1147,7 @@ export class AgentSession {
+@@ -1156,7 +1169,7 @@ export class AgentSession {
  		drafts: SessionBoundaryDraft[],
  		boundary: "turn_end" | "agent_before_settle",
  	): BoundaryContextPreview {
@@ -280,3 +291,6 @@ index 0000000..1aade08
 +		for (const preview of seen) expect(preview.messages).toEqual(preview.session);
 +	});
 +});
+-- 
+2.56.1
+

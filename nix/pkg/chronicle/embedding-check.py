@@ -61,10 +61,10 @@ from vllm.model_executor.models import ModelRegistry
 assert torch.__version__.split("+")[0] == "2.14.0", torch.__version__
 assert torch.version.cuda == "13.0", torch.version.cuda
 assert transformers.__version__ == "5.19.0"
-assert vllm.__version__ == "0.33.0"
+assert vllm.__version__ == "0.34.0"
 assert "EmbeddingGemma2Model" in ModelRegistry.get_supported_archs()
 backend_hash = hashlib.sha256((Path(sys.prefix) / "lib/python3.12/site-packages/build_backend.py").read_bytes()).hexdigest()
-assert backend_hash == "54a69428da79de604d4b7d21d96cfa7574ca37c48191bcd391669af5cb28b20d", backend_hash
+assert backend_hash == "2e0bd73223080166fbe242c3f328e8395e0381c6b9ff3c639c6d75265d33fa9f", backend_hash
 import triton
 import tokenspeed_triton
 

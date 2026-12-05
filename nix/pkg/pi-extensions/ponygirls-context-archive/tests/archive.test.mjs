@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { ARCHIVE_TYPE, RECALL_TOOL, DEFAULT_POLICY, planArchive, recallArchive, restoreArchive, restoreRequest } from "../src/archive.ts";
+import { recentTurns, toolGroup } from "./fixtures.mjs";
 
 export const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 export function assistant(content, overrides = {}) {
@@ -88,6 +89,18 @@ test("hysteresis, batch minimum, target bound, six-turn and token-floor protecti
   assert.throws(() => planArchive([], [], 0, policy, context(null)), /positive model context/);
   assert.equal(planArchive(f.manager.getBranch(), f.manager.buildSessionProjection().entries, 4000, policy, context(0)).entries.length, 0);
   for (const tokens of [-1, NaN, Infinity]) assert.throws(() => planArchive([], [], 4000, policy, context(tokens)), /non-negative context usage/);
+});
+
+test("under the default policy a batch takes the 64 oldest targets and no more", () => {
+  const manager = SessionManager.inMemory();
+  manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
+  const results = Array.from({ length: 70 }, (_, i) => toolGroup(manager, `call-${i}`, 0).output);
+  recentTurns(manager);
+  // The context stays far above the low watermark whatever the batch releases: only the bound on targets ends it.
+  const targets = (custom) => planArchive(manager.getBranch(), manager.buildSessionProjection().entries, 1000000, custom, context(990000)).entries
+    .filter((e) => e.type === "context_edit").map((e) => e.targetId);
+  assert.deepEqual(targets(DEFAULT_POLICY), results.slice(0, 64));
+  assert.deepEqual(targets({ ...DEFAULT_POLICY, maxTargets: 65 }), results.slice(0, 65));
 });
 
 for (const protection of ["labeled input", "labeled output", "error", "image", "unfinished sibling", "duplicate result", "foreign input edit", "foreign output edit", "name mismatch", "aborted assistant"]) {
