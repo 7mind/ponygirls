@@ -786,17 +786,23 @@ the row versions and the accepted range returns up to 1 000 rows).
 (`IndexState`: sources, embedded, pending, failed; `MemoryRetrieval.indexState` states the numbers), in the caller's
 unit, and `ClickHouseRetrieval.probe(engine,clock,deadline)` the `IndexProbe` over it (`shared/model-http`): one unit
 that only reads, which is an opening read and one statement over the namespace's sources, publications and jobs, and
-over the accounts' preferences in an account-controlled index. `deadline` is the statement's own bound
-(`SnapshotQuery.within`): the server ends a statement that outlasts it and the probe fails `unit-too-long`. Neither
-call is of the port.
+over the accounts' preferences in an account-controlled index. The sources counted are the eligible, unexpired,
+owner-allowed heads whatever profile they were last projected for; a job decides only where it is of the index's
+profile. Neither call is of the port.
+
+`deadline` is the statement's own bound (`SnapshotQuery.within`), sent in whole milliseconds, rounded down; below
+one it is `config`. The server ends a statement that has run that long and the probe fails `unit-too-long`. The
+bound is of that statement: the unit's opening read comes first, under the engine's bound of every statement, so a
+probe that its caller gave up can keep the server working for that read and then for up to `deadline`.
 
 A namespace of 100,000 sources of a thousand owners, written as the index writes its rows (the versions a
-projection, a claim, an acceptance and a publication leave; nine of ten embedded), seven probes at a load of about
-60: **358 ms** without account control (324 to 534) and 376 ms with it (326 to 423); two statements, 599,821 rows of
-`control` read (599,922 with the preferences), 173 MB as the server counts them. It reads every version of those
-rows, as a semantic query without id prefixes reads the sources' and the publications'. Made with a deadline of
-50 ms and of 10 ms, the probe of that namespace failed `unit-too-long` after 115 ms and 27 ms (`MeasureProbe`,
-`scripts/measure-probe.sh 100000 1000 7`).
+projection, a claim, an acceptance and a publication leave; nine of ten embedded), seven probes each: **387 ms** without account control (337 to 478) and 382 ms with it (347 to 615) at a load average of about 47, and 449 ms and 578 ms at a load of about 97. The statement before its sources were counted whatever their profile took 358 ms and 376 ms at a load of about 60, on a namespace where it read the same rows.
+Two statements; 599,821 rows of `control` read (599,922 with the preferences), 173 MB as the server counts them: every
+version of those rows, as a semantic query without id prefixes reads the sources' and the publications'. Made with
+a deadline of 50 ms and of 10 ms, the probe of that namespace failed `unit-too-long` (after 115 ms and 27 ms in the
+first measurement, 116 ms and 28 ms in the last). The time of the probe's own statement is measured here, not
+asserted by a suite: the suite's case of the bound holds the mapping of the server's timeout on a stand-in
+statement (`MeasureProbe`, `scripts/measure-probe.sh 100000 1000 7`).
 
 ## Tests
 

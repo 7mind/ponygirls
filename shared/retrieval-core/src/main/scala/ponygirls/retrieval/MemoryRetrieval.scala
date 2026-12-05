@@ -76,27 +76,42 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     * reads. It is no call of the port: the index's probe is each store's own, and the three stores have it under
     * this name.
     *
-    * `sources`: the sources the index is to hold under its profile at `now`, which are those a claim at `now` may
-    * take or has embedded: eligible, targeted at the profile, not expired at `now` (compared exactly, as a claim
-    * compares) and, in an account-controlled index, allowed by each owner of the head. A source that is not
-    * eligible, that targets another profile, that has expired or whose owners do not all allow is in none of the
-    * four numbers, so `sources` is not every source the index holds. `embedded`: those of them whose head is
-    * published under the profile, as a semantic query's `pending` reads a publication ([[RetrievalReads.search]]):
-    * one of the head's version, under the profile, whose own owners each allow. `failed`: of the rest, those whose
-    * job of the head was returned by a failed attempt and waits for its retry (queued, with an attempt made).
-    * `pending`: the rest, whatever their job is: queued without an attempt, running, complete beside a publication
-    * that is not served (one that names no owner yet in an account-controlled index), or none. So `embedded`,
-    * `failed` and `pending` add up to `sources`.
+    * `sources`: the sources the index is to hold at `now`, whatever profile they were last projected for: eligible,
+    * not expired at `now` (compared exactly, as a claim compares) and, in an account-controlled index, allowed by
+    * each owner of the head. They are the sources a semantic query at `now` by a reader who may see every source
+    * finds or counts as `pending` ([[RetrievalReads.search]]), so `sources` less `embedded` is that `pending`. A
+    * source that is not eligible, that has expired or whose owners do not all allow is in none of the four numbers.
+    * `embedded`: those whose head is published under the index's profile, as that query reads a publication: one
+    * of the head's version, under the profile, whose own owners each allow. `failed`: of the rest, those whose job
+    * of the head under the profile was returned by a failed attempt and waits for its retry (queued, with an
+    * attempt made). `pending`: the rest, whatever their job is: queued without an attempt, running, complete
+    * beside a publication that is not served, or none under the profile, as for a source that was projected for
+    * another profile and waits until it is projected again. So `embedded`, `failed` and `pending` add up to
+    * `sources`.
+    *
+    * One pass over the jobs and one over the sources, under the monitor of the rows: units of work wait for it,
+    * and nothing interrupts it. Within the call a set of owners is asked of the preferences once. Two different
+    * sets are asked at two instants, so a preference that changes while the call runs can decide one of them as it
+    * was and the other as it is; PostgreSQL and ClickHouse read the preferences in the statement that answers.
     *
     * `config` for an index without a profile: it has nothing to embed with, and no state to tell. */
   def indexState(now: Instant): IndexState = {
     val p=profile.getOrElse(throw RetrievalError("config",IndexState.NoProfile))
     val at=EpochSeconds.fromInstant(now).value
     rows.exclusive(namespace) { before =>
-      val held=before.sources.toList.filter((_,source) => source.eligible && source.targetProfile==p.id && source.expiresAt.forall(_.value>at) && allowed(source.owners))
-      val (embedded,rest)=held.partition((_,source) => source.published.flatMap(before.generations.get).exists(generation => generation.profile==p.id && generation.version==source.version && allowed(generation.owners)))
-      val failed=rest.count((id,source) => before.jobs.values.exists(job => job.source==id && job.epoch==source.epoch && job.state==JobState.Queued && job.attempts>0))
-      (before,IndexState(held.size.toLong,embedded.size.toLong,(rest.size-failed).toLong,failed.toLong))
+      val asked=scala.collection.mutable.Map.empty[Set[String],Boolean]
+      def allows(owners: Set[String]): Boolean = asked.getOrElseUpdate(owners,allowed(owners))
+      // The jobs under the profile that a failed attempt returned, by their source and its epoch.
+      val returned=before.jobs.valuesIterator.collect { case job if job.profile==p.id && job.state==JobState.Queued && job.attempts>0 => (job.source,job.epoch) }.toSet
+      var (sources,embedded,failed)=(0L,0L,0L)
+      before.sources.foreach { (id,source) =>
+        if(source.eligible && source.expiresAt.forall(_.value>at) && allows(source.owners)) {
+          sources+=1
+          if(source.published.flatMap(before.generations.get).exists(generation => generation.profile==p.id && generation.version==source.version && allows(generation.owners))) embedded+=1
+          else if(returned((id,source.epoch))) failed+=1
+        }
+      }
+      (before,IndexState(sources,embedded,sources-embedded-failed,failed))
     }
   }
 

@@ -58,7 +58,7 @@ class PostgresIndexProbeContract extends IndexProbeContract with OnPostgres {
     List(Duration.Zero,999.micros).foreach(deadline => assertEquals(refusal(intercept[RetrievalError](index.probe(PostgresBackend.transactions,IO.pure(At),deadline))),"config",deadline.toString))
     assertEquals(refusal(intercept[RetrievalError](tx(c => PostgresBackend.adapter(f.namespace,None,None).indexState(c,At)))),"config")
   }
-  test("IP: PostgreSQL ends the probe's statement at the deadline the probe was made with, when it has passed and not before, and the probe fails; once nothing holds the statement, the same probe answers") {
+  test("IP: the database ends the probe's statement at the bound the probe was made with: while another transaction holds a table of it, the statement is cancelled when the bound has passed and not before (how long after is not asserted), and the probe fails; once nothing holds the statement, the same probe answers") {
     inSchema { scoped =>
       scoped.tx(c => scoped.index.put(c,source("held","alpha held",Set("reader"))))
       val Short=300.millis
