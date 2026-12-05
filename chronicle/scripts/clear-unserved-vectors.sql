@@ -60,9 +60,14 @@
 -- by the whole cluster and the time taken from before the transaction's request for ch_chunks to after its commit.
 --
 -- A transaction of the loop that locks ch_chunks, a statement's or a count's, may take 60 s and no more
--- (transaction_timeout, set for that transaction alone, so that the waits between statements are not counted). While
--- such a transaction runs no process of the service can start, because a start asks for ch_chunks exclusively, and
--- the loop has no statement timeout. PostgreSQL ends a transaction that takes longer by ending the script's session:
+-- (transaction_timeout, set for that transaction alone). The 60 s are counted from the statement that sets them,
+-- which stands right before the transaction's request for ch_chunks: so its wait for the table is inside them
+-- (lock_timeout ends that wait earlier). They end with the transaction's commit, and a wait between statements comes
+-- before the next transaction sets its own, so the waits are not counted. While such a transaction runs no process of
+-- the service can start, because a start asks for ch_chunks exclusively, and the loop has no statement timeout.
+-- The times measured for a statement (0.2 to 1.7 s in generations of up to 100,000 chunks, docs/operations.md) are of
+-- the sizes measured: a margin, not a guarantee. PostgreSQL may read and sort all that a generation has left, and
+-- what bounds a transaction is this timeout. PostgreSQL ends one that takes longer by ending the script's session:
 -- `FATAL: terminating connection due to transaction timeout`, and psql exits 2. That transaction is rolled back and
 -- none of its chunks is changed; every earlier statement stays committed; no total and no `UNSERVED.result` line is
 -- printed. The script is then run again, with from_generation the generation of the last `UNSERVED.batch` line. A run
