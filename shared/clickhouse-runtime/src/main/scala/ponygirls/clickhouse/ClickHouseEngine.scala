@@ -170,9 +170,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * verified already sends their `CREATE TABLE IF NOT EXISTS` and no read of a definition. The last statement of
     * every call reads what collection recorded in the store, and a store whose rules this engine cannot keep is
     * refused the same way ([[Floor.check]]). An engine whose `createTables` was
-    * not called verifies `control` and `incarnation` before a unit runs, reading or writing, and creates nothing;
-    * where one of them is not there its units fail `store-unavailable`, with the server's code for a table it does
-    * not know, as before; no statement of a unit is sent to a table that was not verified.
+    * not called verifies `control` and `incarnation` before a unit runs, reading or writing, and creates nothing.
     *
     * Several statements: not atomic (design 6, P5). Fails `store-unavailable` when the server did not answer one of
     * them or refused it (with the server's exception code). */

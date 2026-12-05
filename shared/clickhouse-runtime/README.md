@@ -2116,8 +2116,8 @@ its first unit. Once found to be the engine's, the table is known to that engine
 tables it has verified
 sends their `CREATE TABLE IF NOT EXISTS` and no read of a definition (the last statement of every `createTables`
 reads what collection recorded in the store: "Collection"). An engine whose `createTables` was not called verifies
-`control` and `incarnation` before a unit runs, reading or writing, and creates nothing; a staged table is
-verified only where it is declared. No unit of an engine runs on a `control` it has not verified.
+`control` and `incarnation` before a unit runs, reading or writing, and creates nothing.
+No unit of an engine runs on a `control` it has not verified.
 
 For the author of an adapter: the first start of a store on an engine sends one read of the definitions, after the
 tables' statements, for the tables it declares to that engine for the first time, and a list of the statements of

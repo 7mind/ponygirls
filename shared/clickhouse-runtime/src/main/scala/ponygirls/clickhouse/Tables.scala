@@ -307,9 +307,8 @@ private[clickhouse] final class TableCheck(client: ClickHouseClient, database: S
     * is sent when there is none.
     * @param made the tables' own statements were acknowledged just before (`createTables`): one that is not there
     *   is then refused. Otherwise (before a unit, and before a
-    *   pass's deletes) a table that is not there is no layout, and what asked does not run either: it fails
-    *   `store-unavailable` here, with the server's code for a table it does not know, as the unit's own statement
-    *   was answered before the tables were verified, and the table is looked for again the next time. (The unit
+    *   pass's deletes) a table that is not there is no layout, and what asked does not run either,
+    *   and the table is looked for again the next time. (The unit
     *   used to go on to its own statements: a `control` made between this read and the unit's opening, by anything,
     *   was then written to without ever having been verified; `TablesSuite` makes one without deduplication there.)
     * @throws ClickHouseFailure `store-layout` when one of them is not what the engine creates; `store-unavailable`
