@@ -605,11 +605,12 @@ the two apart without a second judge. The confirming measure is this writer's ta
 every pair of every arm's top lists in R, T and H has a grade before a figure is read; `judge.py` is run again
 until the store holds every pooled pair. The harness asks a pair once and stores an answer without a grade as
 such (none of the store's 20,408 answers is one **[R]**): if a pair's answer has no grade, the verdict is withheld
-and the count is reported. The decision figures stay the benchmark's (a query with nothing relevant in its pool
-has no value). **The verdict is therefore over the scored queries for which the measure is defined** (those with
-something relevant in their pool), and is worded so; the number of the others is given beside it, and so is the
-figure that counts them as zero for every arm (`…_with_zero`). That leaving them out is the stricter reading is
-not claimed: it holds for the mean, not necessarily for a clustered interval.
+and the count is reported. (Amended: 12.7: such a pair is asked again; if it still has no grade, the figures are
+given under every grade it could have.) The decision figures stay the benchmark's (a query with nothing relevant
+in its pool has no value). **The verdict is therefore over the scored queries for which the measure is defined**
+(those with something relevant in their pool), and is worded so; the number of the others is given beside it, and
+so is the figure that counts them as zero for every arm (`…_with_zero`). That leaving them out is the stricter
+reading is not claimed: it holds for the mean, not necessarily for a clustered interval.
 
 **A8. The conversion is asserted before the teacher's vectors are computed** (`student_corpus.py table`, `check`;
 its rules in `student_data.py`). The pool is 3.3's. A passage whose text occurs in several families is a group of
@@ -734,3 +735,38 @@ batches of the whole table. At twice the pair's distance both controls would hav
    takes none). Each smallest cosine must be below 0.999; a fault that is not below 0.99 is named as barely seen.
 3. A real control below its threshold stops the unit with what it showed. No threshold is moved after a real
    control has been read. The real figures and the wrong computations' figures are given with stage 1's counts.
+
+### 12.7 A7, an answer without a grade, amended 2026-12-05 at 21:53 UTC, before any figure of an arm was read
+
+**What fired [R].** In stage 2 the judge graded 18,856 new pairs (6,459 of the whole-corpus run, 12,397 of the
+reserved run); its store then held 39,264 answers. One answer, of the whole-corpus run's grading, holds no grade
+(258 characters, no "GRADE"); its pair is in the pools of both runs. `student_rule.py graded` stopped both runs
+before `measure.py`. A7 as written above withholds the verdict for it; the classification's A7 has the judge run
+again on what is ungraded. The harness asks a pair once and never again, so the two differed, and the coordinator
+ruled.
+
+**What was known when the amendment was made [R].** No figure of an arm had been read: `measure.py` had not run
+on the judge's view of either run. Each run was measured in scratch copies of the view with that pair's grade set
+to 0, 1, 2 and 3, and a comparison printed which values differ under the four grades and how far, never a value
+(`plan/b/impute.sh`, `impute_compare.py` in the private directory):
+
+- Whole-corpus run: the pair is of one scored query of T and stands in six top lists, all of LK or LK128 at 768
+  or 512. Of 12,122 measured values 384 differ, all of those six arms: no value of any arm at 256 or 128 depends
+  on the pair.
+- Reserved run: the pair stands in 13 top lists, among them LK's and LK128's at 256 (both seeds) and LK128's at
+  128 (seed 1). Of 12,122 values 832 differ, 320 of them of an arm at 256 or 128; the primary difference moves by
+  at most 0.04 points with the grade and an end of its interval by at most 0.05.
+- K's arms, the baseline and the benchmark's arms depend on the pair in neither run.
+
+**The coordinator's ruling, for this stage and for the final test** (`student_regrade.py again`, `figures`):
+
+1. A pair whose answer has no grade is asked again, at most twice, with the same prompt, options and sampling,
+   and the first answer with a grade is its grade (every answer is kept; readers take the last).
+2. If it still has none, every figure is computed under each of the four grades, a figure that differs is given
+   with its range, and a condition of the rule or of eligibility counts as held only if it holds under all four.
+
+The count of such pairs is reported with every table. The harness's own handling (the query left out for every
+arm) is not used. The amendment is admissible because of when it was made: what was measured of the pair decides
+nothing about any arm. "Withheld" would have discarded a stage whose every condition may hold whatever that one
+grade is; the envelope claims what holds under every grade the judge could have given and nothing more. The owner
+is told of it as one of this unit's rulings that can be struck.
