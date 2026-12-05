@@ -1239,7 +1239,7 @@ belief, and what follows where it fails.
   engine's message as its own, and its error is then told as the snapshot's refusal, `unit-too-long`, with the
   floor not asked. Nothing in the engine prevents that; a user that is refused the table cannot do it.
 - *Every process over a store has one configuration of collection.* An engine is checked against the recorded horizon
-  by `createTables`, by a pass and by a writer that found the log's beginning moved.
+  by `createTables`, by a pass and by a writer whose check of its chain reads the floor.
   The staging horizons of two engines need not agree: one that is longer than a pass's costs its engine a
   stage that is refused, and no row. Every pass over staged tables whose unit commits records the longer of the
   store's staging horizon and its own, and every later pass takes its candidate by what is recorded: that gives
