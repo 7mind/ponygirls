@@ -32,16 +32,18 @@ private[retrieval] object ModelsAnswerExamples {
   private def threeAdoptions(f: PlaneFixture): Unit = {
     f.adopt(wide32,Reported,at("2026-10-01T09:00:00Z")); f.adopt(wide33,Reported,at("2026-11-26T10:05:00Z")); f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z")); ()
   }
-  /** The readings of the index under the two earlier adoptions, and the index's state of the minute before now. */
+  /** The readings of the index under the two earlier adoptions, and the index's state of the minute before now, as
+    * the process bound under the adoption in use wrote it. */
   private def counted(f: PlaneFixture): Unit = f.unit { readings =>
     readings.recordIndex(AdoptionKey(wide32.id,at("2026-10-01T09:00:00Z")),minuteOf(at("2026-11-26T10:04:00Z")),IndexState(5700012,5699870,140,2))
     readings.recordIndex(AdoptionKey(wide33.id,at("2026-11-26T10:05:00Z")),minuteOf(at("2026-12-04T21:59:00Z")),IndexState(5812443,5812101,330,12))
     f.process(writer).write(readings,minute-1,Some(IndexState(5812443,1801857,4010583,3)))
+    readings.recordIndex(narrowAdoption,minute-1,IndexState(5812443,1801857,4010583,3))
   }
   private def summary(binding: PlaneFixture => Option[ModelsBinding],annotation: Option[AnnotationModel])(prepare: PlaneFixture => Unit): PlaneFixture => Json =
     f => { prepare(f); f.ok(f.plane(binding(f),annotation),Summary) }
   private def past(range: HistoryRange)(prepare: PlaneFixture => Unit): PlaneFixture => Json =
-    f => { prepare(f); f.ok(f.plane(f.bound(narrow33,Reported,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None),history(range)) }
+    f => { prepare(f); f.ok(f.plane(f.bound(narrow33,Reported,narrowAdoption,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None),history(range)) }
 
   /** Calls of both purposes in the minutes `from` to `until` that `recorded` admits, by a fixed pattern of the
     * minute's number: documents in batches, queries one by one, now and then a failure, a cancellation, a wait. */
@@ -108,17 +110,21 @@ private[retrieval] object ModelsAnswerExamples {
 
   val all: List[Example] = List(
     Example("summary/no-embedding",summary(_ => None,None)(_ => ())),
-    Example("summary/declared",summary(_.bound(declared,Declared,IdentityState.Declared),None) { f =>
-      f.adopt(declared,Declared,at("2026-11-20T08:30:00Z")); f.process(writer).minute(minute-1,index(278,0))
+    Example("summary/declared",summary(_.bound(declared,Declared,AdoptionKey(declared.id,at("2026-11-20T08:30:00Z")),IdentityState.Declared),None) { f =>
+      f.process(writer).minuteUnder(AdoptionKey.of(f.adopt(declared,Declared,at("2026-11-20T08:30:00Z"))),minute-1,IndexState(281,278,0,3))
     }),
-    Example("summary/verified",summary(_.bound(narrow33,Reported,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),Some(annotator)) { f => threeAdoptions(f); counted(f) }),
-    Example("summary/unverified",summary(_.bound(narrow33,Reported,IdentityState.Unverified(at("2026-12-05T13:40:00Z"))),None) { f => threeAdoptions(f); counted(f) }),
-    Example("summary/changed",summary(_.bound(wide32,Reported,IdentityState.Changed(narrow33,at("2026-12-05T11:48:00Z"))),None) { f =>
-      f.adopt(wide32,Reported,at("2026-11-26T10:05:00Z")); f.process(writer).minute(minute-1,Some(IndexState(5812443,5812101,330,12)))
+    Example("summary/verified",summary(_.bound(narrow33,Reported,narrowAdoption,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),Some(annotator)) { f => threeAdoptions(f); counted(f) }),
+    Example("summary/unverified",summary(_.bound(narrow33,Reported,narrowAdoption,IdentityState.Unverified(at("2026-12-05T13:40:00Z"))),None) { f => threeAdoptions(f); counted(f) }),
+    Example("summary/changed",summary(_.bound(wide32,Reported,AdoptionKey(wide32.id,at("2026-11-26T10:05:00Z")),IdentityState.Changed(narrow33,at("2026-12-05T11:48:00Z"))),None) { f =>
+      f.process(writer).minuteUnder(AdoptionKey.of(f.adopt(wide32,Reported,at("2026-11-26T10:05:00Z"))),minute-1,IndexState(5812443,5812101,330,12))
     }),
-    Example("summary/adopted-elsewhere",summary(_.bound(wide33,Reported,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None) { f => threeAdoptions(f); counted(f) }),
-    Example("summary/index-not-read",summary(_.bound(narrow33,Reported,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None)(f => { f.adopt(narrow33,Reported,at("2026-12-05T14:01:00Z")); () })),
-    Example("summary/earlier-counts",summary(_.bound(narrow33,Reported,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None) { f =>
+    // A process that holds its binding while another adopted: it goes on reading the index under its own adoption, by now an earlier one.
+    Example("summary/adopted-elsewhere",summary(_.bound(wide33,Reported,AdoptionKey(wide33.id,at("2026-11-26T10:05:00Z")),IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None) { f =>
+      threeAdoptions(f); counted(f)
+      f.process(otherWriter).minuteUnder(AdoptionKey(wide33.id,at("2026-11-26T10:05:00Z")),minute-1,IndexState(5812443,5812101,330,12))
+    }),
+    Example("summary/index-not-read",summary(_.bound(narrow33,Reported,AdoptionKey(narrow33.id,at("2026-12-05T14:01:00Z")),IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None)(f => { f.adopt(narrow33,Reported,at("2026-12-05T14:01:00Z")); () })),
+    Example("summary/earlier-counts",summary(_.bound(narrow33,Reported,narrowAdoption,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None) { f =>
       // The first model, another, the first again, and the one in use: the two adoptions of the first have a count each, the other has none.
       f.adopt(wide32,Reported,at("2026-09-01T09:00:00Z")); f.adopt(wide33,Reported,at("2026-10-01T09:00:00Z"))
       f.adopt(wide32,Reported,at("2026-11-01T09:00:00Z")); f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z"))
@@ -127,19 +133,19 @@ private[retrieval] object ModelsAnswerExamples {
         readings.recordIndex(AdoptionKey(wide32.id,at("2026-11-01T09:00:00Z")),minuteOf(at("2026-12-04T21:59:00Z")),IndexState(5800000,5799500,480,20))
       }
     }),
-    Example("summary/earlier-truncated",summary(_.bound(narrow33,Reported,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None) { f =>
+    Example("summary/earlier-truncated",summary(_.bound(narrow33,Reported,narrowAdoption,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None) { f =>
       // Twenty-four adoptions of two manifests in turn, a day apart, and then the one in use: more than an answer shows.
       (0 until 24).foreach(n => f.adopt(if(n%2==0) wide32 else wide33,Reported,at("2026-11-01T09:00:00Z").plusSeconds(n*86400L)))
       f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z")); ()
     }),
     Example("summary/rebuilding",f => {
       threeAdoptions(f); counted(f)
-      f.ok(f.plane(Some(ModelsBinding(narrow33,Reported,cats.effect.IO.pure(IdentityState.Verified(at("2026-12-05T14:02:18Z"))),cats.effect.IO.pure(true))),None),Summary)
+      f.ok(f.plane(Some(ModelsBinding(narrow33,Reported,narrowAdoption,cats.effect.IO.pure(IdentityState.Verified(at("2026-12-05T14:02:18Z"))),cats.effect.IO.pure(true))),None),Summary)
     }),
     // A service that has an annotation model and no embedding block.
     Example("summary/no-embedding-annotation",summary(_ => None,Some(annotator))(_ => ())),
-    // A bound manifest while the service's ledger answers no adoption (a store that keeps no ledger): no adoption is given and none is earlier.
-    Example("summary/adopted-none",summary(_.bound(narrow33,Reported,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None)(f => f.process(writer).minute(minute-1,Some(IndexState(5812443,5812101,330,12))))),
+    // A bound manifest while the service's read of its ledger answers no adoption: none is given and none is earlier; the index is the reading under the binding's own.
+    Example("summary/adopted-none",summary(_.bound(narrow33,Reported,narrowAdoption,IdentityState.Verified(at("2026-12-05T14:02:18Z"))),None)(f => f.process(writer).minuteUnder(narrowAdoption,minute-1,IndexState(5812443,5812101,330,12)))),
     Example("history/1h",past(HistoryRange.Hour)(f => f.unit(traffic(f,_,minute-70,minute,_ => true)))),
     Example("history/24h",past(HistoryRange.Day)(f => f.unit(traffic(f,_,minute-1450,minute,at => at%5!=4)))),
     Example("history/7d",past(HistoryRange.Week)(f => settledTraffic(f,hour-170,hour,_ => true))),

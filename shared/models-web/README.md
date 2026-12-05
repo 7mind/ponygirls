@@ -213,6 +213,10 @@ No page of the confirmed mockups draws these; they are this unit's proposals for
   opened again ("Refresh and cost").
 - **A refresh due while the view has no box** is skipped; "at once on return" is of a return the browser reports
   ("Host contract").
+- **The count of an earlier model** is the last reading written under that adoption (`earlier[].embedded`, with its
+  minute in `at`, which the table does not show). The column's hover title says "… embedded with the model when it
+  was replaced", as the confirmed pages have it. A process that still runs under a replaced adoption goes on
+  writing its reading, so for that row the count can be later than "Until".
 
 ## Charts
 
