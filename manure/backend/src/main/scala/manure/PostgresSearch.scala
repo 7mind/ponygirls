@@ -6,7 +6,7 @@ import java.time.Instant
 import manure.{api => wire}
 import manure.storage.RootLease
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
-import ponygirls.retrieval.{AdoptedManifest,CandidatePolicy,EmbeddingManifest,ManifestSource,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
+import ponygirls.retrieval.{AdoptedManifest,CandidatePolicy,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
 import ponygirls.retrieval.postgres.{PostgresManifestLedger,PostgresRetrieval,RetrievalTransactions,SemanticScan}
 
 object PostgresSearch:
@@ -22,15 +22,19 @@ object PostgresSearch:
   * runs on it and takes part in the caller's transaction; none begins or ends one. `put`, `remove`, `backfill` and
   * `pinned` are [[SearchProjection]]'s on that connection.
   *
-  * The index has the profile a start opens it under ([[open]], [[SearchStore.open]]): the service is wired before its
-  * start learns the manifest of its embedding service, so the index is constructed then and not with this object.
-  * `adopted` and `adopt` need no opened index; everything else does, and is a fault before (`IllegalStateException`).
+  * The index has the profile a start opens it under: the service is wired before its start learns the manifest of its
+  * embedding service, so the index is constructed by the start's unit ([[opening]], [[initialize]]) and not with this
+  * object. `adopted` needs no opened index; everything else does, and is a fault before (`IllegalStateException`).
   */
 final class PostgresSearch(ledger: PostgresManifestLedger,policy: IndexingPolicy,projection: SearchProjection):
   private val opened = new java.util.concurrent.atomic.AtomicReference(Option.empty[PostgresRetrieval])
+  /** What a start told this store to open its index under, until the start's unit took it. */
+  private val told = new java.util.concurrent.atomic.AtomicReference(Option.empty[Option[IndexOpening]])
   private def engine: PostgresRetrieval =
     opened.get.getOrElse(throw new IllegalStateException("manure invariant: the search index is used before a start opened it"))
-  /** The index is the one of `profile` from here on: once; again under the same profile it changes nothing. */
+  /** The index is the one of `profile` from here on: once; again under the same profile it changes nothing. It reads
+    * and writes nothing: what a start's unit does after its record ([[initialize]]), and what opens the index of a
+    * store that a start brought up before. */
   def open(profile: Option[RetrievalProfile]): Unit =
     if !opened.compareAndSet(None,Some(PostgresSearch.retrieval(policy,profile))) && engine.profile.map(_.id) != profile.map(_.id) then
       throw new IllegalStateException("manure invariant: the search index is opened under a second profile")
@@ -41,10 +45,23 @@ final class PostgresSearch(ledger: PostgresManifestLedger,policy: IndexingPolicy
     IndexingPreferenceSql.initialize(c)
     PostgresRetrieval.migrate(c)
     ledger.on(c).current
-  def adopt(c: Connection,manifest: EmbeddingManifest,source: ManifestSource,at: Instant): Unit =
-    ledger.on(c).adopt(manifest,source,at)
-    ()
+  /** What the next [[initialize]] opens the index under ([[SearchStore.opening]]). */
+  def opening(opening: Option[IndexOpening]): Unit = told.set(Some(opening))
+  /** The index's part of the start's unit of the payload root, after that unit's own work. For an opening a start
+    * told: the account preferences' lock and the adapter's (from `PostgresRetrieval.migrate` to the end of the
+    * transaction starts run one after another, so the ledger this reads next is the one the record is compared
+    * with), the record of the decision (`conflict` when another start adopted since this one read; an adoption is
+    * written), then the index constructed under the decided profile. Then, whatever opened the index, its tables,
+    * its profile's row and vector index, and the snapshots' table. */
   def initialize(c: Connection): Unit =
+    told.getAndSet(None).foreach { opening =>
+      opening.foreach { decided =>
+        IndexingPreferenceSql.initialize(c)
+        PostgresRetrieval.migrate(c)
+        decided.record(ledger.on(c))
+      }
+      open(opening.map(_.profile))
+    }
     engine.initialize(c)
     Jdbc.exec(c,"CREATE TABLE IF NOT EXISTS manure.search_versions(artifact_id bytea NOT NULL REFERENCES manure.artifacts(id) ON DELETE CASCADE, version bytea NOT NULL, metadata bytea NOT NULL, PRIMARY KEY(artifact_id,version))")
   def on(c: Connection): SearchTxn = new PostgresSearchTxn(c,engine)
@@ -99,8 +116,7 @@ final class PostgresSearchStore(database: JdbcTransactions,root: RootLease,searc
     def transaction[A](f: Connection => A): IO[A] = database.background.transaction(c => root.run(f(c)))
   val indexing: RetrievalStore = search.units(background)
   def adopted(): IO[Option[AdoptedManifest]] = database.transaction(search.adopted)
-  def adopt(manifest: EmbeddingManifest,source: ManifestSource,at: Instant): IO[Unit] = database.transaction(c => search.adopt(c,manifest,source,at))
-  def open(profile: Option[RetrievalProfile]): IO[Unit] = IO(search.open(profile))
+  def opening(opening: Option[IndexOpening]): IO[Unit] = IO(search.opening(opening))
   def reproject(): IO[Unit] =
     def loop(after: Option[String]): IO[Unit] = database.transaction { c =>
       val tx = new PostgresTxn(c,search)

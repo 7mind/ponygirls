@@ -10,7 +10,7 @@ import scala.jdk.CollectionConverters.*
 import manure.plugins.RuntimeTransactions
 import manure.storage.*
 import ponygirls.runtime.{JdbcDatabase,JdbcConfig}
-import ponygirls.retrieval.{AdoptedManifest,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,ManifestLedger,RetrievalProfile}
+import ponygirls.retrieval.{AdoptedManifest,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,ManifestLedger,ManifestSource,RetrievalProfile}
 import scala.concurrent.duration.FiniteDuration
 import io.circe.Json
 
@@ -40,8 +40,7 @@ object Stores:
     override def read[A](body: SearchReads => A): IO[A] = underlying.read(ponygirls.auth.UnitsOpen.unit(body))
     def indexing: ponygirls.retrieval.RetrievalStore = underlying.indexing
     def adopted(): IO[Option[AdoptedManifest]] = underlying.adopted()
-    def adopt(manifest: EmbeddingManifest,source: ponygirls.retrieval.ManifestSource,at: java.time.Instant): IO[Unit] = underlying.adopt(manifest,source,at)
-    def open(profile: Option[RetrievalProfile]): IO[Unit] = underlying.open(profile)
+    def opening(opening: Option[IndexOpening]): IO[Unit] = underlying.opening(opening)
     def reproject(): IO[Unit] = underlying.reproject()
 /** A fixture's data on one backend, PostgreSQL or memory. */
 trait StoreBackend:
@@ -107,6 +106,8 @@ trait DeploymentStore:
   /** The manifests the index was built with as the store's ledger holds them, the adoption made last first; of a
     * store whose schema a start brought up. */
   def manifests: IO[List[AdoptedManifest]]
+  /** Arranges: `manifest` recorded as adopted now, as another start of the store left it. */
+  def adopt(manifest: EmbeddingManifest,source: ManifestSource): IO[Unit]
   /** Another client of the store, of the account the service uses, connected while the resource is held. */
   def client: Resource[IO,Unit]
   /** Arranges: `identity` in the place of the stored binding, as another node or an administrator left it. */
@@ -243,12 +244,16 @@ object BackendFixture:
     def binding(config: Config): RootBindingStore = new PostgresRootBinding(database,transactions,postgresSearch(config))
   private final class MemoryBackend(lease: RootLease,choices: MemoryChoices) extends StoreBackend:
     private val store = new MemoryStore(choices)
-    def stores(config: Config): Stores =
+    /** The in-memory ports of `config` with their index opened as a start of `config` opens it ([[profile]]). */
+    private def opened(config: Config): MemoryMetadata =
       val metadata = new MemoryMetadata(store,lease,config)
       metadata.open(profile(config))
+      metadata
+    def stores(config: Config): Stores =
+      val metadata = opened(config)
       Stores.counted(Stores(metadata,metadata.search))
     def bootstrap(config: Config): IO[Unit] = IO.unit
-    def binding(config: Config): RootBindingStore = new MemoryRootBinding(store,lease)
+    def binding(config: Config): RootBindingStore = new MemoryRootBinding(store,lease,opened(config))
   /** A deployment for the suites that start the service more than once, or use the store beside its starts. */
   def deployment(postgres: Boolean): Resource[IO,Deployment] =
     if postgres then configuration.map((config,ownerToken,otherToken) => Deployment(config,ownerToken,otherToken,new PostgresDeployment(config)))
@@ -309,6 +314,7 @@ object BackendFixture:
       }
     }
     def manifests: IO[List[AdoptedManifest]] = runtime(c => PostgresSearch.ledger.on(c).history(ManifestLedger.MaxHistory))
+    def adopt(manifest: EmbeddingManifest,source: ManifestSource): IO[Unit] = runtime(c => PostgresSearch.ledger.on(c).adopt(manifest,source,java.time.Instant.now())).void
     def client: Resource[IO,Unit] = Resource.make(IO.blocking {
       DriverManager.getConnection(base.database.jdbcUrl,base.database.user,Files.readString(base.database.passwordFile).stripSuffix("\n"))
     })(connection => IO.blocking(connection.close())).void
@@ -328,12 +334,17 @@ object BackendFixture:
     def watching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Started] = memoryService(store,config,true,None,identity,lines,watch)
     def startOver(config: Config,around: StartStores => StartStores,lines: String => IO[Unit]): Resource[IO,Started] = memoryService(store,config,true,None,around,lines,SearchEmbedding.Watch.production)
     def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] = memoryService(store,config,false,authority,identity,standardError,SearchEmbedding.Watch.production).use(_ => IO.unit)
-    def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] = store.client.as(new MemoryRootBinding(store,files.lease))
+    def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] = store.client.as {
+      val metadata = new MemoryMetadata(store,files.lease,config)
+      metadata.open(profile(config))
+      new MemoryRootBinding(store,files.lease,metadata)
+    }
     def migration(config: Config): Resource[IO,RootMigrationStore] = MemoryRootMigration.resource(store,config)
     def observe: IO[RootOwnershipState] = IO.blocking(store.rootUnit(None)(_.observation))
     def pristine: IO[Boolean] = IO.blocking(store.pristine)
     def contents: IO[AnyRef] = IO.blocking(store.data)
     def manifests: IO[List[AdoptedManifest]] = IO.blocking(store.manifests(_.history(ManifestLedger.MaxHistory)))
+    def adopt(manifest: EmbeddingManifest,source: ManifestSource): IO[Unit] = IO.blocking(store.manifests(_.adopt(manifest,source,java.time.Instant.now()))).void
     def client: Resource[IO,Unit] = store.client.void
     def rebind(identity: Array[Byte]): IO[Unit] = arrange { state =>
       Require(state.binding.nonEmpty,"fixture-unbound")
@@ -365,7 +376,7 @@ object BackendFixture:
     gate <- Resource.eval(process.gate)
     _ <- store.client
     memory = new MemoryMetadata(store,lease,config)
-    stores = around(StartStores(memory,memory.search,new MemoryRootBinding(store,lease)))
+    stores = around(StartStores(memory,memory.search,new MemoryRootBinding(store,lease,memory)))
     metadata = stores.metadata
     auth = new Auth(config.users,config.accounts)
     artifacts = new Artifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults,wired)

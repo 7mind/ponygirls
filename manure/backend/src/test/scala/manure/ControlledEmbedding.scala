@@ -15,7 +15,8 @@ import scala.concurrent.duration.*
   * relevance. It publishes the manifest it serves at [[manifestUrl]] and answers the embedding operation at
   * [[operationUrl]] with one fixed vector of that manifest's dimensions for every text, stamped with that manifest's
   * id ([[EmbeddingService.SpaceHeader]]). A case says what it serves and reads what it was asked; it can be told what
-  * to do whenever its manifest is asked for, and to keep its embedding answers back until the case lets them go.
+  * to do whenever its manifest is asked for, to keep its embedding answers back until the case lets them go, and to
+  * refuse the embedding operation while it goes on publishing its manifest.
   *
   * Until its first [[serve]] nothing listens at its address, and nothing else can: the port is held by a socket that
   * is bound and does not listen, so a connection to it is refused. That is an embedding service that cannot be
@@ -31,9 +32,9 @@ final class ControlledEmbedding private (port: Int,held: Ref[IO,Option[Socket]],
   /** The answer of the embedding operation for `texts` under what is served, which counts them; kept back while a
     * case suspended the answers. */
   private def embedded(texts: List[String]): IO[Response[IO]] = state.modify { now =>
-    val documents = now.serving.toList.flatMap(manifest => texts.filter(_.startsWith(manifest.space.documentPrefix)).map(_.stripPrefix(manifest.space.documentPrefix)))
-    (now.copy(documents=now.documents ++ documents,queries=now.queries+texts.size-documents.size),now)
-  }.flatMap(now => now.suspended.traverse_(_.get).as(now.serving)).map {
+    val documents = now.serving.filterNot(_ => now.refusing).toList.flatMap(manifest => texts.filter(_.startsWith(manifest.space.documentPrefix)).map(_.stripPrefix(manifest.space.documentPrefix)))
+    (if now.refusing then now else now.copy(documents=now.documents ++ documents,queries=now.queries+texts.size-documents.size),now)
+  }.flatMap(now => now.suspended.traverse_(_.get).as(now.serving.filterNot(_ => now.refusing))).map {
     case None => json(Status.ServiceUnavailable,Json.obj())
     case Some(manifest) =>
       val vector = Json.fromValues(Json.fromInt(1) +: Vector.fill(manifest.space.dimensions-1)(Json.fromInt(0)))
@@ -64,13 +65,15 @@ final class ControlledEmbedding private (port: Int,held: Ref[IO,Option[Socket]],
   def queries: IO[Int] = state.get.map(_.queries)
   /** How often the service was asked for what it publishes. */
   def asked: IO[Int] = state.get.map(_.asked)
+  /** While `refusing`, the embedding operation answers 503 and embeds nothing; the manifest is published as before. */
+  def refuse(refusing: Boolean): IO[Unit] = state.update(_.copy(refusing=refusing))
   /** Runs `action` each time the manifest is asked for, before the answer is given. */
   def whenAsked(action: IO[Unit]): IO[Unit] = state.update(_.copy(whenAsked=action))
   /** Keeps every answer of the embedding operation back, each after its texts were counted, until the answered
     * effect runs. */
   def suspend: IO[IO[Unit]] = Deferred[IO,Unit].flatMap(gate => state.update(_.copy(suspended=Some(gate))).as(state.update(_.copy(suspended=None)) *> gate.complete(()).void))
 object ControlledEmbedding:
-  private final case class State(serving: Option[EmbeddingManifest],documents: Vector[String],queries: Int,asked: Int,whenAsked: IO[Unit],suspended: Option[Deferred[IO,Unit]])
+  private final case class State(serving: Option[EmbeddingManifest],documents: Vector[String],queries: Int,asked: Int,whenAsked: IO[Unit],suspended: Option[Deferred[IO,Unit]],refusing: Boolean)
   /** How long a service that is stopped waits for its connections: the cases' clients are released before it. */
   private val ShutdownBound = 1.second
   /** A service that cannot be reached until a case makes it serve a manifest. */
@@ -78,7 +81,7 @@ object ControlledEmbedding:
     socket <- IO.blocking { val socket = new Socket(); socket.bind(new InetSocketAddress(InetAddress.getLoopbackAddress,0)); socket }
     held <- Ref.of[IO,Option[Socket]](Some(socket))
     stop <- Ref.of[IO,Option[IO[Unit]]](None)
-    state <- Ref.of[IO,State](State(None,Vector.empty,0,0,IO.unit,None))
+    state <- Ref.of[IO,State](State(None,Vector.empty,0,0,IO.unit,None,false))
   yield (new ControlledEmbedding(socket.getLocalPort,held,stop,state),held,stop)) { (_,held,stop) =>
     stop.getAndSet(None).flatMap(_.getOrElse(IO.unit)) *> held.getAndSet(None).flatMap(_.fold(IO.unit)(socket => IO.blocking(socket.close())))
   }.map(_._1)
