@@ -3,8 +3,10 @@
 The text half of the local search engine of the Pi extensions
 (`docs/drafts/20261205-1815-local-search-engine.md`, section 6): a SQLite index (`node:sqlite`, FTS5) that names the
 documents that can contain a literal and ranks chunks by words. It stores no text, and it is as private as the text
-it indexes. It also stores the embedding vectors of chunks and ranks them exactly (below, Vectors). It depends on
-Node's own modules only. Embedding, the approximate vector index and the tools are not here.
+it indexes. It also stores the embedding vectors of chunks and ranks them exactly (below, Vectors), and answers
+"the chunks nearest to this vector" from a USearch graph built over them (below, The graph). The text half and the
+stored vectors depend on Node's own modules only; the USearch addon is loaded when a graph is opened. Embedding and
+the tools are not here.
 
 ```ts
 import { openSearchIndex } from '@ponygirls/pi-search';
@@ -94,9 +96,9 @@ rule and of the chunk rule: opening an index of other ones empties the text half
 again. Its vectors record the version of their stored form and of the chunk rule: opening an index of other ones
 removes every vector and every space. So a change of the format or of the word rule empties the text and keeps the
 vectors, and a change of the chunk rule empties both. An index made before the store had vectors gains their tables
-when it is opened and loses nothing. A connection whose index was emptied, in either half, by a process of other
-versions fails each call with `IndexVersionChanged`. A database without a version record is not touched: opening it
-fails.
+when it is opened and loses nothing, and so does one made before the store recorded graph files with the table of
+those records. A connection whose index was emptied, in either half, by a process of other versions fails each call
+with `IndexVersionChanged`. A database without a version record is not touched: opening it fails.
 
 ## Vectors
 
@@ -151,14 +153,16 @@ scores by key (by code point), then start. `k` is 1 to 100 (`k-out-of-range`). I
 
 **`read(afterId, limit)`** returns up to `limit` (1 to 1,024) live stored vectors of the space with an id above
 `afterId`, ids ascending, each with its chunk. **`live(ids)`** returns those of `ids` that are the id of a live
-vector of the space; anything else in `ids` is left out.
+vector of the space; anything else in `ids` is left out. **`stored(ids)`** returns the live stored vectors whose
+id is among `ids` (at most 1,024 different ones), ids ascending, each with its chunk.
 
 **Spaces.** A space is named by its id (a string under the bounds of a key) and has one number of dimensions. It is
 held from its first `put` until it is dropped. `openVectors` writes nothing; it refuses a space that the index holds
 with another number of dimensions (`space-of-other-dimensions`), and so does every later call. Spaces do not see
 each other's vectors or ids. `vectorSpaces(index)` lists the held spaces by id with the number of their live
 vectors; `dropVectorSpace(index, id)` deletes a space with its vectors, after which the id can be held with another
-number of dimensions. An id that no space is held under, or that no space can have, deletes nothing.
+number of dimensions. An id that no space is held under, or that no space can have, deletes nothing. A space
+dropped also loses the record of its graph file (below).
 
 **Scope, transactions and connections** are those of the store: a scope is filtered inside SQLite, every call is
 one transaction or part of the caller's, and what one connection commits another reads.
@@ -168,6 +172,121 @@ visits the vectors of every space of the index to find those of one, and those o
 scope. `missing` reads the chunks from the first key on at each call (40 ms for 20,000 chunks that all have
 vectors). No table of a text half of a later format may have a name that begins with `vector`: emptying the text
 half drops every table whose name does not.
+
+## The graph
+
+```ts
+import { openVectorGraph } from '@ponygirls/pi-search';
+
+const graph = openVectorGraph(index, vectors, { clock: performance });
+while (graph.advance({ vectors: 256, milliseconds: 50 }) > 0) await nextTurn();   // builds in slices
+graph.nearest(queryVector, 10, { kind: 'all' });      // { hits, lacking, method: 'graph' }
+graph.save(false);
+graph.close();
+```
+
+**What it is.** A USearch graph (HNSW) over the stored vectors of one space, in the memory of the process that
+opened it. The vectors are in the store and the graph is derived from them: its keys are vector ids, it is built
+by `advance` from `Vectors.read`, and it can always be built again. `vectors` must be the vectors of `index`. The
+settings are those of the measurement in the proposal's section 4.3 and are not options: inner product over the
+stored unit vectors, 2-byte floats, connectivity 32 (`GRAPH_CONNECTIVITY`), 256 candidates at insertion
+(`GRAPH_EXPANSION_ADD`), search effort 1,024 (`GRAPH_EXPANSION_SEARCH`). Insertion and search run on one thread:
+with more, the addon leaves inserted vectors unreachable
+(`docs/drafts/20261205-1815-local-search-engine/usearch-addon-facts.md`).
+
+**The addon** is the flake package `usearch-node`, linked as `node_modules/usearch` of the built package. It is
+loaded by `openVectorGraph` and by nothing else, so the rest of the package works where it cannot load; there,
+`openVectorGraph` throws `VectorGraphUnavailable` with the loader's error as its cause.
+
+**`nearest(query, k, scope)`** gives the `k` chunks in scope nearest to the query. The query is checked and brought
+to unit length, and `k` bounded (1 to 100), as `Vectors.exact` does it, with the same refusals. Every key the graph
+returns is looked up in the table before it is handed out, so a hit is a chunk of the index now, in scope, and its
+score is that of its own stored vector as `exact` computes it; the order is that of `exact`. What the graph itself
+ranked by, distances over 2-byte floats, is not handed out. The answer is approximate in one way only: a chunk that
+belongs among the `k` nearest may be missing from it (`agreement` measures how often).
+
+- **Scope `all`** is always answered by the graph: `method: 'graph'`.
+- **A scope of keys** with at most 1,024 live vectors (`SMALL_SCOPE_VECTORS`) is ranked by `Vectors.exact`:
+  `method: 'exact'`, and nothing is lacking. A larger one is answered by the graph, which cannot filter: it is asked
+  for 1,024 keys, what is outside the scope is dropped, and while fewer than `k` are left and the graph has more, it
+  is asked for four times as many. The last question asks for every key the graph holds.
+- **`lacking`** is the number of live vectors in scope that the graph does not hold, counted in the store at each
+  call. `nearest` adds nothing to the graph: an empty graph answers no hits and counts every vector in scope.
+
+**`advance(budget)`** is the only thing that grows the graph. It adds the stored vectors that the graph does not
+hold, in the order of their ids, 64 read at a time (`ADVANCE_PAGE_VECTORS`), and stops after `budget.vectors`
+insertions or when `budget.milliseconds` have passed on the clock given to `openVectorGraph`, which it reads once
+when it begins and once before each insertion. It returns how many live vectors of the space the graph still lacks.
+A budget that is not a whole number of vectors from 1 and a time above 0 is refused.
+
+**Keys of vectors that are gone.** A document replaced or removed deletes its vector rows; their keys stay in the
+graph until `nearest` meets them, drops them from the answer and takes them out of the graph. When more than a
+quarter of the keys of a graph (`STALE_KEYS_SHARE`) belong to rows that are gone, the next `advance` discards the
+graph and begins to build it again; until it is built, `nearest` answers from what is there and `lacking` counts the
+rest.
+
+**Vectors that are not live for a time.** After the text half was emptied for other versions the vector rows are
+there and not live until their documents are put again (Vectors, above). A graph drops such a key when `nearest`
+meets it and `advance` does not add such a row, but both remember the id: when the document is put again the vector
+is counted in `lacking`, and the next `advance` adds it.
+
+**`agreement(queries, k)`** is the share of the `k` nearest by `Vectors.exact`, over all the queries and scope
+`all`, that `nearest` returns; 1 where `exact` returns nothing. It measures the graph as it is, a graph that lacks
+vectors included.
+
+**The file** is a cache of the graph for the next start, and only an index in a directory has one (`save` of a
+graph of an index in memory answers `in-memory`). It is `graph-<space>-<generation>.usearch` in the index's
+directory, `<space>` being the number of the space in the store. The store records, per space, the generation that
+is current, the last vector id and the number of keys the file holds, the file's size in bytes, and what the graph
+was built under (the settings above, the dimensions, and the version of this code's way of building,
+`GRAPH_FORM_VERSION`).
+
+- **Open.** The graph starts from the file when the store names one, it was built under the same settings, it is
+  there with the recorded size, the addon loads it, and it then has the recorded number of keys, the dimensions of
+  the space and the connectivity above. Otherwise the graph starts empty and `advance` builds it. A graph file in
+  the directory that no record names is removed.
+- **`save(force)`** writes the graph under a temporary name. Then, in one write transaction of the store: if the
+  recorded generation is still the one this graph started from or last recorded, the file is renamed to the name of
+  the next generation and recorded, and the graph files that no record names, the one of the generation before
+  among them, are removed; if another graph recorded a generation in between, the temporary file is removed,
+  nothing else changes, and this and every later `save` of this graph answers `superseded`. Because a file gets
+  the name of a generation only inside that transaction, two savers never write one name, and a graph file without
+  a record is never a save under way. A temporary file of another process may be one, and is never removed.
+- **When.** Unforced, `save` writes when at least 512 vectors (`SAVE_MIN_VECTORS`) were added since the graph was
+  loaded or last written, and at least a quarter (`SAVE_SHARE`) of the number of keys of that file; otherwise it
+  answers `below-threshold`. Forced, it writes when any vector was added; `nothing-new` otherwise.
+- **The record goes with the vectors.** `dropVectorSpace` deletes the record of the space, and versions that remove
+  the vectors remove every record. The file is then one that no record names. A graph that was open on a dropped
+  space goes on answering from the table, and its `save` answers `superseded`.
+
+**Several graphs** on one index, in one process or in several, each have their own graph in memory. A vector put
+through one connection is added by the `advance` of another's graph, and a document removed through one is not
+answered by another's, because every answer is checked against the table.
+
+**Transactions.** A graph is not transactional. `openVectorGraph`, `advance` and `save` read committed state and
+are refused inside a transaction of the index (`VectorGraphRefusal`, `in-transaction`). `nearest` inside one answers
+from the graph as it is, checked against what the transaction sees: a document it removed is not answered, a vector
+it put is counted in `lacking`; the graph itself is not changed there, since the transaction may be taken back.
+
+**Limits.**
+
+- A graph of 20,000 vectors of 768 dimensions, on a busy host: `advance` took 1 ms a vector (19 s in all; 2 ms a
+  vector was measured for vectors without clusters), `nearest` under scope `all` 2.5 ms, under a scope of 5,000
+  keys 19 ms, a small scope ranked exactly 40 ms; `save` 26 ms for a file of 35 MB; opening from the file 66 ms.
+- A graph is loaded whole into memory by every process that opens it, beside the store.
+- `lacking` is a count in the store at each call. While the graph is far behind it reads every live vector after
+  the last one held (43 ms for 20,000 with an empty graph); when the graph has caught up it reads next to nothing.
+- A scope is filtered after the graph answered. A scope that holds few of the vectors near the query makes the
+  graph answer with all its keys: time that grows with the graph, not with `k`.
+- `advance` and `save` block the process while they run: a slice is as long as its budget and one insertion, a
+  save as long as writing the file.
+- A graph that lost a `save` to another never writes a file again; the next start begins from the other's file
+  and adds what that lacks.
+- A graph opened at the instant another process saves may find the file of the generation it read removed; it then
+  starts empty.
+- The temporary file of a saver that died while writing stays in the directory.
+- Only the size of the file is compared with the record before the addon is given it. A file of that size that is
+  no graph is refused by the addon, which may first make room for the number of vectors such a file claims.
 
 ## Where the fold differs from `TextFold`
 
@@ -216,4 +335,7 @@ The flake check `ponygirls-pi-search` type-checks the sources and the tests and 
 (Node 24.22 or later) under the repository's JUnit gate, which rejects a failure, an error, a skip and a run without
 a test. A bare `node --test` does not reject a skip. The contract cases run against an index in memory and one in a
 directory. The exact ranking is held to a plain loop in the tests over vectors whose stored form the tests work
-out themselves.
+out themselves. The tests of the graph run the real addon, which the check links as `node_modules/usearch`, over
+seeded vectors in clusters; they hold every hit to the scores of `Vectors.exact`, and the graph's agreement with the
+exact ranking to a bound (0.97; observed 0.99867 over 300 queries on 6,000 vectors of 64 dimensions). One test
+runs a copy of the sources from which the addon cannot be resolved.
