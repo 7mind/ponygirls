@@ -393,6 +393,15 @@
             test "$(readlink ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/pi-settings)" = ${self.packages.${system}.ponygirls-pi-settings}
             touch $out
           '';
+          usearch-node = pkgs.runCommand "usearch-node-test" {
+            nativeBuildInputs = [ pkgs.nodejs ];
+          } ''
+            mkdir -p node_modules scratch
+            ln -s ${self.packages.${system}.usearch-node} node_modules/usearch
+            cp ${./nix/pkg/usearch-node/check.mjs} check.mjs
+            node check.mjs "$PWD/scratch"
+            touch $out
+          '';
           ponygirls-model-picker = pkgs.runCommand "ponygirls-model-picker-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
