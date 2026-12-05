@@ -23,6 +23,11 @@
 -- build it waits for the transactions that have written the table. (6) The final check (no search row without a list,
 -- no head without metadata lists, the index valid) and only then the ledger row 36.
 --
+-- The start lock. Step 2 runs under the lock under which a start applies the migration files (PostgresLifecycle.start:
+-- pg_advisory_xact_lock(71393721)), taken here as a session-level lock before lock_timeout is set and given back after
+-- the file. So sessions of the script that are started together, and a start beside them, run the file one after
+-- another, and the wait for the lock is not bounded by the 5 s.
+--
 -- It only inserts into ch_search_words, sets the `words` of head rows of ch_revision_info that have none, and creates
 -- objects. It can be interrupted at any point and run again: what exists is passed over. A run confined by `from` or
 -- `until` ends after step 3 with `BUILD036.result|range-complete`, so that several sessions can share the lists; a run
@@ -133,12 +138,17 @@ SELECT :'b_probe' = :'probe_expected' AS b_probed \gset
 DO $$ BEGIN RAISE EXCEPTION 'build-036 refused before any object: the probe of this database is not the tested one (its text search parser or its Unicode tables differ), so its word lists would not be the ones the tests hold'; END $$;
 \endif
 
--- (2) The objects, by the file a start runs.
+-- (2) The objects, by the file a start runs, under the start lock (a session-level lock: in autocommit a
+-- transaction-level one would not span the file). It is asked for while lock_timeout is 0; a session that ends inside
+-- this step gives it back by ending.
+SELECT pg_advisory_lock(71393721) AS b_start_lock \gset
+\echo BUILD036.start_lock|held
 SET lock_timeout = :'lock_timeout';
 SELECT current_setting('lock_timeout') AS b_lock_timeout \gset
 \echo BUILD036.lock_timeout|:b_lock_timeout
 \ir ../migrations/036_search_words.sql
 SET lock_timeout = 0;
+SELECT pg_advisory_unlock(71393721) AS b_start_lock_released \gset
 \echo BUILD036.objects|present
 
 -- (3) The lists of the search rows that have none. A batch locks the search rows it lists before it lists them and
