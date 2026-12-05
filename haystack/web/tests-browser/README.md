@@ -25,7 +25,10 @@ nix develop .#chronicle --command bash haystack/scripts/test-browser.sh
 The server under test is the one `HAYSTACK_SERVER_COMMAND` starts: for native
 acceptance, the native executable. JVM results are not native behavioral
 acceptance. `haystack/scripts/test.sh browser` runs this script with the native
-executable built from the tree and the pinned Chromium and nginx.
+executable built from the tree and the pinned Chromium and nginx, after it has
+built the package from the tree (`nix build .#haystack`): without
+`HAYSTACK_PROXY_CONFIG_FILE` the restart leg serves the web root that the
+evaluated module names, the package's, and the evaluation builds nothing.
 
 The runner needs pinned Node/npm, PostgreSQL (including pgvector), Python 3,
 Bash, timeout, curl, OpenSSL, Chromium and nginx, and Nix unless
