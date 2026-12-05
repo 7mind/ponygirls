@@ -10,10 +10,10 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createReadStream, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
 const E2_MIN_STRING_CHARS = 1024, MIN_BATCH_TOKENS = 4096, HIGH_WATERMARK = 0.7, GAIN_BAR = 0.10, REACH_BAR = 0.25, INCREMENT_BAR = 0.05;
@@ -315,10 +315,28 @@ function analyze(ctx, entries, catalogue) {
     sessionSettings: entries.filter((entry) => entry.type === 'custom' && SESSION_SETTING_TYPES.includes(entry.customType)).length, batchCheck, states };
 }
 
+/**
+ * The lines of a file, split at line feeds only, as Pi splits a session file. `node:readline` also breaks a line at
+ * U+2028 and U+2029, which JSON leaves unescaped inside a string.
+ */
+async function* linesOf(file) {
+  let pending = [];
+  for await (const chunk of createReadStream(file)) {
+    let from = 0;
+    for (let at = chunk.indexOf(10, from); at !== -1; at = chunk.indexOf(10, from)) {
+      pending.push(chunk.subarray(from, at));
+      yield Buffer.concat(pending).toString('utf8');
+      pending = []; from = at + 1;
+    }
+    if (from < chunk.length) pending.push(chunk.subarray(from));
+  }
+  if (pending.length > 0) yield Buffer.concat(pending).toString('utf8');
+}
+
 async function readSession(file) {
   const entries = [];
   let header = null;
-  for await (const line of createInterface({ input: createReadStream(file), crlfDelay: Infinity })) {
+  for await (const line of linesOf(file)) {
     if (!line.trim()) continue;
     const entry = JSON.parse(line);
     if (entry.type === 'session') header = entry; else entries.push(entry);
@@ -474,6 +492,16 @@ async function selftest([archiveArg]) {
     const rows = population([{ file: 'f', states: report.states, batchCheck: report.batchCheck }]);
     assert.deepEqual(rows.map((r) => [r.signA, r.signB, r.inP]), [[true, false, true], [false, false, false]]);
   });
+  // A session file is split at line feeds only, as Pi splits it: U+2028, U+2029 and U+0085 stand unescaped inside JSON strings.
+  const scratch = mkdtempSync(join(tmpdir(), 'archive-census-'));
+  try {
+    const odd = `a\u2028b\u2029c\u0085d ${'x'.repeat(300000)}`, sessionFile = join(scratch, 'session.jsonl');
+    writeFileSync(sessionFile, `${JSON.stringify({ type: 'session', id: 's', version: 3 })}\n${JSON.stringify({ type: 'message', id: 'e1', parentId: null, message: { role: 'user', content: odd } })}\n\n${JSON.stringify({ type: 'message', id: 'e2', parentId: 'e1', message: { role: 'user', content: 'last, without a line feed' } })}`);
+    assert.ok(readFileSync(sessionFile, 'utf8').includes('a\u2028b'), 'the fixture holds the separators unescaped');
+    const read = await readSession(sessionFile);
+    assert.deepEqual([read.header.id, read.entries.map((entry) => entry.id), read.entries[0].message.content === odd], ['s', ['e1', 'e2'], true]);
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+  cases.push('a session file is read by line feeds only: separators that JSON leaves unescaped, a long entry, no final line feed');
   console.log(`selftest: ${cases.length} cases passed (Pi SDK ${sdk.sdkVersion})\n- ${cases.join('\n- ')}`);
 }
 

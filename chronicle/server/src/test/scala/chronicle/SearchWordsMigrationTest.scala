@@ -450,6 +450,66 @@ final class SearchWordsMigrationTest extends munit.FunSuite {
     assertEquals((index(config),ledger(config),headsWithoutLists(config)),("valid",1,0))
   }}
 
+  /** The entries read from the lists' primary-key index, as the statistics hold them once the runs of the script so far,
+    * which have made `lists` lists, have ended and reported. A backend reports what it counted when it ends, a moment
+    * after psql has returned. The wait for that report reads two states and sleeps for nothing but its next reading: the
+    * inserts into ch_search_words that the statistics hold are the lists made (the last of them are reported in the
+    * step that reports the index's entries), and no session of the script is left in pg_stat_activity. It relies on the
+    * order in which a PostgreSQL backend ends (read in REL_18_STABLE): it reports its counters in pgstat_shutdown_hook,
+    * a before_shmem_exit callback (utils/activity/pgstat.c), and gives up its place in pg_stat_activity in
+    * pgstat_beshutdown_hook, an on_shmem_exit callback (utils/activity/backend_status.c); shmem_exit runs every
+    * before_shmem_exit callback before any on_shmem_exit one (storage/ipc/ipc.c). The inserts alone would not do: a
+    * session also reports whenever it is idle a second after its last report, so a run's inserts can be reported before
+    * its last statement has read the index. */
+  private def indexEntriesRead(config: Config,lists: Int): Long = connected(config) { c =>
+    def reported: (Long,Int) = Sql.one(c,"""SELECT coalesce((SELECT n_tup_ins FROM pg_stat_user_tables WHERE relname='ch_search_words'),-1),
+      (SELECT count(*) FROM pg_stat_activity WHERE application_name=? AND datname=current_database())""",scriptSession)(r => (r.getLong(1),r.getInt(2))).get
+    val deadline=System.nanoTime()+childLimit.toNanos
+    var seen=reported
+    while(seen!=(lists.toLong,0)) {
+      assert(System.nanoTime()<deadline,s"the statistics hold $seen (inserted lists, sessions of the script) and not ($lists,0) within $childLimit")
+      Thread.sleep(5)
+      seen=reported
+    }
+    Sql.one(c,"SELECT idx_tup_read FROM pg_stat_user_indexes WHERE indexrelname='ch_search_words_pkey'")(_.getLong(1)).get
+  }
+
+  test("specified: a run over a range does not read the lists below it") { started { (config,db) =>
+    val below=1000
+    val above=2*batchRows+1
+    val planting=generation(config,db)
+    earlier(config)
+    planted(config,planting,1,below+above+1)
+    // The lists of the lower part, by a run confined to it.
+    val lower=script(config,"until"->id(below+1).toString)
+    assertEquals((lower.exit,lower.last,lower.value("BUILD036.batches"),lower.value("BUILD036.range.search_rows_without_list")),(0,"BUILD036.result|range-complete","5","0"),lower.all)
+    // The device: a session that may use no nested loop, no hash join and no sort plans the batch's anti-join as the
+    // planner does on an archive of millions of rows and not on this one: a merge join over the two primary-key indexes.
+    // Its scan of the lists starts at the smallest id it is allowed, so without bounds of its own every batch reads the
+    // lists of the lower part. The device also makes merge joins of the batch's other joins, which then walk
+    // ch_search_chunks_pkey and ch_chunks_pkey; on production those are nested loops, and the case does not count them.
+    val device=List("SET enable_nestloop = off","SET enable_hashjoin = off","SET enable_sort = off")
+    // The control of the device, which fails when a later planner plans otherwise under it and the device needs replacing.
+    // History, not the script's text: the batch's select as it was before its lists had the range's bounds
+    // (build-036-search-words.sql at cff132175), over the upper range, planned and not executed.
+    val unbounded=s"SELECT s.id FROM ch_search_chunks s WHERE s.id > '${id(below)}' AND s.id < 'ffffffff-ffff-ffff-ffff-ffffffffffff' AND NOT EXISTS(SELECT 1 FROM ch_search_words w WHERE w.id = s.id) ORDER BY s.id LIMIT $batchRows FOR KEY SHARE OF s SKIP LOCKED"
+    val plan=connected(config) { c => exec(c,device*); Sql.rows(c,"EXPLAIN "+unbounded)(_.getString(1)) }
+    val join=plan.indexWhere(_.contains("->  Merge Anti Join"))
+    val scan=plan.indexWhere(line => "->  Index (Only )?Scan using ch_search_words_pkey on ch_search_words w".r.findFirstIn(line).nonEmpty)
+    val ofScan=plan.drop(scan+1).takeWhile(!_.contains("->"))
+    assert(join>=0 && scan>join && !ofScan.exists(_.contains("Index Cond")),
+      "the device no longer gives a merge anti-join that scans the lists' primary key without a condition; it needs replacing:\n"+plan.mkString("\n"))
+    val before=indexEntriesRead(config,below)
+    val upper=psql(config,build,device.flatMap(setting => List("-c",setting)),"from"->id(below).toString)
+    assertEquals((upper.exit,upper.last,upper.value("BUILD036.batches"),upper.value("BUILD036.range.search_rows_without_list")),(0,"BUILD036.result|range-complete","3","0"),upper.all)
+    val read=indexEntriesRead(config,below+above)-before
+    assert(read<below,s"the run over the upper part read $read entries of ch_search_words_pkey; $below lists lie below its range")
+    // Every search row above the bound has its one list (the lists' id is their primary key).
+    assertEquals((count(config,"SELECT count(*) FROM ch_search_chunks WHERE id>?",id(below)),count(config,"SELECT count(*) FROM ch_search_chunks s JOIN ch_search_words w ON w.id=s.id WHERE s.id>?",id(below))),(above,above))
+    complete(config,below+above)
+    assertEquals((index(config),ledger(config)),("missing",0))
+  }}
+
   test("specified: a large archive refuses the start until the lists are built") { started { (config,db) =>
     assertEquals((Database.startupWordRows,Database.startupWordHeads),(10000,50000))
     val planting=generation(config,db)
