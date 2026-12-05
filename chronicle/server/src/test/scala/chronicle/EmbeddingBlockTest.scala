@@ -95,7 +95,7 @@ final class EmbeddingBlockTest extends munit.FunSuite {
     // At the bounds a block is accepted, and the ledger takes its manifest.
     val widest=config.embedding.copy(model="m"*name,revision="r"*name,queryPrefix="q"*prefix,documentPrefix="d"*prefix)
     assertEquals(ConfigFile.parse(declaring(_ => widest)).embedding,EmbeddingBlock.Declared(widest))
-    EmbeddingResolution.declared(config.copy(embedding=widest)).manifest.validate()
+    EmbeddingResolution.declared(config.copy(embedding=widest),None).manifest.validate()
     // The dimensions keep their own refusal.
     assertEquals(refusal(declaring(_.copy(dimensions=4001))),("config","indexed embeddings require 1..4000 dimensions"))
   }

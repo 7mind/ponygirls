@@ -34,13 +34,12 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * operator's script (`wordLists`). An earlier release serves unchanged on a database that has them.
   *
   * The first phase also keeps the ledger of adopted manifests (migration 037, [[EmbeddingLedger]]): before the
-  * declaration's profiles are registered it decides, from the adoption the ledger holds and from what the process's
-  * embedding service answered, whether `identity`'s manifest is kept, adopted or bound unverified, and writes an
-  * adoption ([[EmbeddingLedger.settle]]; a kept and an unverified manifest write nothing). A start whose process could
-  * not ask its service and finds that another start adopted another manifest meanwhile fails,
-  * `embedding-manifest-adopted-meanwhile`, and leaves nothing. `told` receives the lines of the decision after the
-  * whole start succeeded, as `report` receives its own; an adoption that leaves owners on a profile of another
-  * embedding space says so in a second line. An earlier release ignores the table. */
+  * declaration's profiles are registered it records the decision `identity` carries ([[EmbeddingLedger.record]]): an
+  * adoption is written, a kept and an unverified manifest write nothing. The ledger must still hold the adoption the
+  * decision was made on: a start that finds another one, because another process's start adopted meanwhile, fails,
+  * `conflict`, and leaves nothing; the start made again decides on what it finds. `told` receives the lines of the
+  * decision after the whole start succeeded, as `report` receives its own; an adoption that leaves owners on a
+  * profile of another embedding space says so in a second line. An earlier release ignores the table. */
 final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int) extends ArchiveLifecycle {
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long) = this(db,config,identity,told,startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads)
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit) = this(db,config,identity,told,Database.startupCandidateIndexBytes)
@@ -159,7 +158,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val dimensions=SearchPolicy.dimensions(config)
     Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ch_search_hnsw_d$dimensions ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec($dimensions)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$dimensions")
     // The ledger of adopted manifests, before the space of the manifest is registered.
-    val decision=EmbeddingLedger.settle(c,identity)
+    EmbeddingLedger.record(c,identity)
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
     declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
     val configured=declaration.users
@@ -191,11 +190,11 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     StaticTokens.reconcile(c,declaration.tokens)
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users ON CONFLICT DO NOTHING",declaration.profiles.preferred.profile)
     // After an adoption: the owners whose target stays a profile of another embedding space, every user having a target now.
-    val stranded=decision match {
+    val stranded=identity.decision match {
       case ponygirls.retrieval.Adoption.Adopted(manifest,_) => EmbeddingLedger.stranded(c,manifest)
       case _ => 0
     }
-    settled=Some(EmbeddingLedger.Settled(decision,stranded))
+    settled=Some(EmbeddingLedger.Settled(identity.decision,stranded))
     }
     ArchiveProjection.backfill(db)
     db.transaction { c =>

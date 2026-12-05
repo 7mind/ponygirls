@@ -9,19 +9,20 @@ import ponygirls.retrieval.postgres.PostgresManifestLedger
 import ponygirls.runtime.{BlockingJdbcDatabase,JdbcConfig,JdbcLimits,JdbcPoolSizing}
 import scala.concurrent.duration.*
 
-/** What a start of the archive is told of the embedding identity its process is built under. `manifest`: the
-  * identity; the configuration the process is built from has its space ([[ConfigFile.resolved]]). `source`: how the
-  * process came by it. `answer`: what its embedding service answered when the process asked it before this start, or
-  * the fixed code of why it could not be asked (the second argument of `Adoption.decide`); a declared identity
-  * answers itself. */
-final case class EmbeddingResolution(manifest: EmbeddingManifest,source: ManifestSource,answer: Either[String,EmbeddingManifest])
+/** What a start of the archive is told of the embedding identity its process is built under. `saved`: the adoption
+  * the process read from the ledger before it was built (none: an empty ledger, or a database that has no ledger
+  * table yet). `decision`: what the process made of it and of what its embedding service answered
+  * (`Adoption.decide`). `source`: how the process came by the decided manifest. The identity is the decision's
+  * manifest; the configuration the process is built from has its space ([[ConfigFile.resolved]]). */
+final case class EmbeddingResolution(saved: Option[AdoptedManifest],decision: Adoption,source: ManifestSource) {
+  def manifest: EmbeddingManifest = decision.manifest
+}
 object EmbeddingResolution {
-  /** The identity `config` states, for a configuration whose identity nothing reports: the manifest of its embedding
-    * space without details, declared, answering itself. */
-  def declared(config: Config): EmbeddingResolution = {
-    val manifest=EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding),None)
-    EmbeddingResolution(manifest,ManifestSource.Declared,Right(manifest))
-  }
+  /** The resolution of a configuration whose identity nothing reports, decided on the adoption `saved`: the identity
+    * is the manifest of the configuration's embedding space, without details, and answers itself, so it is kept when
+    * it is the saved one and adopted otherwise. */
+  def declared(config: Config,saved: Option[AdoptedManifest]): EmbeddingResolution =
+    EmbeddingResolution(saved,Adoption.decide(saved,Right(EmbeddingManifest(EmbeddingSpaceDescriptor.from(config.embedding),None))),ManifestSource.Declared)
 }
 
 /** Chronicle's ledger of adopted manifests: the shared ledger on PostgreSQL (`PostgresManifestLedger`) in a table of
@@ -34,18 +35,18 @@ object EmbeddingResolution {
 object EmbeddingLedger {
   val table = "ch_embedding_manifests"
   val namespace = "chronicle"
-  /** The code of a start that fails because another process's start adopted another manifest after this process read
-    * the ledger, and this process could not ask its service ([[settle]]). The start is made again. */
-  val overtaken = "embedding-manifest-adopted-meanwhile"
   private val ledger=new PostgresManifestLedger(table,namespace)
   /** What `work` raises of the shared ledger's and the decision's refusals, as this server's error of the same code
     * (their details are fixed texts). */
   private[chronicle] def translated[A](work: => A): A = try work catch { case error: RetrievalError => throw DomainError(error.code,error.detail) }
-  /** The adoption saved last, in the caller's transaction: none before the first, and none in a database that has no
-    * ledger table yet (no start of this release applied migration 037). Takes no lock. A row that the ledger did not
-    * write fails the read (`IllegalStateException`), and with it the start, until it is corrected by hand. */
+  /** The adoption saved last, in the caller's transaction: none before the first, and none where no start of this
+    * release applied migration 037 yet. The ledger is looked for in the schema where a start makes its relations (the
+    * first of the connection's search path, as `CREATE TABLE IF NOT EXISTS` looks), not along the path: a table of
+    * the name in a later schema is another archive's, and the start will make and read its own. Takes no lock. A row
+    * that the ledger did not write fails the read (`IllegalStateException`), and with it the start, until it is
+    * corrected by hand. */
   def saved(c: Connection): Option[AdoptedManifest] =
-    if(Sql.one(c,"SELECT to_regclass(?) IS NOT NULL",table)(_.getBoolean(1)).contains(true)) translated(ledger.on(c).current) else None
+    if(Sql.one(c,"SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname=? AND relnamespace=current_schema()::regnamespace)",table)(_.getBoolean(1)).contains(true)) translated(ledger.on(c).current) else None
   /** [[saved]] before the process has a pool: one transaction on a pool of its own, which opens one connection and is
     * closed with it. It is not the process's service pool, so the pool of the graph, opened later, is the process's
     * only one. A failure of the database leaves as a StorageFailure, as from every unit of the PostgreSQL adapters. */
@@ -53,8 +54,8 @@ object EmbeddingLedger {
     val runtime=new BlockingJdbcDatabase(jdbc,JdbcPoolSizing.compatible(limits),Database.controlConnections)
     try PostgresFailures.boundary(runtime.transaction(saved)) finally runtime.close()
   }
-  /** What a start settled with the ledger: its decision, and after an adoption the owners whose target is a profile of
-    * another embedding space than the adopted manifest's. */
+  /** What a start settled with the ledger: the decision it recorded, and after an adoption the owners whose target is
+    * a profile of another embedding space than the adopted manifest's. */
   final case class Settled(decision: Adoption,strandedOwners: Int) {
     /** The lines of the start's log: the decision's (`ManifestEvent`), and after an adoption that leaves owners on a
       * profile of another embedding space, what that means for them. */
@@ -71,31 +72,14 @@ object EmbeddingLedger {
     def strandedLine(owners: Int): String =
       s"embedding manifest adopted: owners whose target profile is of another embedding space keep their earlier profile until they rebuild their archive index owners=$owners"
   }
-  /** The ledger's part of a start's first transaction, under the start lock, before the profile of `resolution`'s
-    * manifest is registered. The start decides again here, from the adoption the ledger holds now and the answer the
-    * process got from its service before it was built (`Adoption.decide`): the ledger cannot change between this
-    * decision and its record, because every writer of the ledger is a start and holds the start lock.
-    *
-    *  - The decision names the manifest the process is built under (always, when the service answered: its answer is
-    *    that manifest; and when it could not be asked while nothing else was adopted since the process read the
-    *    ledger). An adoption is written (the ledger's `adopt`, at the database's clock); a kept and an unverified
-    *    manifest write nothing. A start that finds another manifest current than the one its process read, because
-    *    another process adopted meanwhile, so adopts its own after it or keeps the one both report, and its line says
-    *    which manifest it replaced.
-    *  - The decision names another manifest: the service could not be asked, the process is built under the manifest
-    *    it read, and another process's start adopted another one meanwhile. The index is not opened under a manifest
-    *    that the ledger does not name: the start fails, [[overtaken]], and nothing of it exists. The start made again
-    *    reads the ledger anew. */
-  def settle(c: Connection,resolution: EmbeddingResolution): Adoption = translated {
-    val view=ledger.on(c)
-    val decision=Adoption.decide(view.current,resolution.answer)
-    Check(decision.manifest.id==resolution.manifest.id,overtaken,"another start adopted another embedding manifest after this process read the ledger, and its embedding service could not be asked")
-    decision match {
-      case Adoption.Adopted(manifest,_) =>
-        view.adopt(manifest,resolution.source,Sql.one(c,"SELECT clock_timestamp()")(_.getObject(1,classOf[OffsetDateTime]).toInstant).get); ()
-      case _ => ()
-    }
-    decision
+  /** The ledger's part of a start's first transaction, under the start lock and before the profile of the decided
+    * manifest is registered: the decision made durable (`Adoption.record`). The ledger must still hold the adoption
+    * the decision was made on, `resolution.saved`: when another process's start adopted since this process read the
+    * ledger, the start fails, `conflict`, and nothing of it exists; the start made again reads the ledger anew and
+    * decides on what it finds. Every writer of the ledger is a start and holds the start lock, so the comparison is
+    * exact. Then an adoption is written, at the database's clock; a kept and an unverified manifest write nothing. */
+  def record(c: Connection,resolution: EmbeddingResolution): Unit = translated {
+    Adoption.record(ledger.on(c),resolution.saved,resolution.decision,resolution.source,Sql.one(c,"SELECT clock_timestamp()")(_.getObject(1,classOf[OffsetDateTime]).toInstant).get)
   }
   /** The owners whose target is a profile of another embedding space than `manifest`'s, read once the start has given
     * every user a target: after this start they are as owners are after a start with a changed `embedding` block. */
@@ -129,10 +113,10 @@ object EmbeddingIdentity {
   object Watch {
     val production: Watch = Watch(HttpEmbeddingService.WatchInterval,HttpEmbeddingService.ManifestDeadline)
   }
-  /** The identity of a configuration whose identity nothing reports ([[EmbeddingResolution.declared]]): nothing is
-    * asked and no answer is checked. */
-  def declared(config: Config,told: String => Unit): EmbeddingIdentity =
-    new EmbeddingIdentity(EmbeddingResolution.declared(config),EmbeddingGuard.none,IO.pure(IdentityState.Declared),told)
+  /** The identity of a process whose configuration declares it ([[EmbeddingResolution.declared]]): nothing is asked
+    * of the embedding service and no answer is checked. */
+  def declared(resolution: EmbeddingResolution,told: String => Unit): EmbeddingIdentity =
+    new EmbeddingIdentity(resolution,EmbeddingGuard.none,IO.pure(IdentityState.Declared),told)
   /** How the shared embedding service reaches Chronicle's embedding operation: the block's access, and the bounds of
     * the requests [[OpenAIEmbedder]] makes. */
   def transport(access: EmbeddingAccess): EmbeddingTransport =
@@ -159,14 +143,14 @@ object EmbeddingIdentity {
     * saved last ([[EmbeddingLedger.saved]]); then, with no transaction open, asks `service` what it serves, bounded by
     * the watch's deadline; decides (`Adoption.decide`: the reported manifest, or the saved one while the service
     * cannot be asked; with neither, `model-identity-unknown`); and gives the configuration under the decided manifest
-    * ([[ConfigFile.resolved]]). It writes nothing: the archive's start records the adoption
-    * ([[EmbeddingLedger.settle]]). */
+    * ([[ConfigFile.resolved]]). It writes nothing: the archive's start records the decision
+    * ([[EmbeddingLedger.record]]). */
   def resolve(file: ConfigFile,service: EmbeddingService): IO[Resolved] = for {
     saved <- IO.blocking(EmbeddingLedger.saved(file.jdbcConfig,file.databaseLimits))
     answer <- asked(service)
     adoption <- IO(EmbeddingLedger.translated(Adoption.decide(saved,answer)))
     config <- IO(file.resolved(adoption.manifest))
-  } yield Resolved(config,EmbeddingResolution(adoption.manifest,ManifestSource.Reported,answer),adoption.verified)
+  } yield Resolved(config,EmbeddingResolution(saved,adoption,ManifestSource.Reported),adoption.verified)
   /** Binds `service` to the resolved manifest for the life of the resource (`EmbeddingService.bind`: the binding
     * watches its service and never rebinds). */
   def bound(resolved: Resolved,service: EmbeddingService,told: String => Unit): Resource[IO,EmbeddingIdentity] =

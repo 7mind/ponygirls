@@ -13,9 +13,11 @@ object ModelFixtures {
   val failureBackoff: Worker.FailureBackoff = Worker.FailureBackoff(scala.concurrent.duration.DurationInt(10).millis)
   /** `config` with `indexing.annotationContinuations` (ANNOT2) `on`; the default configuration has it off. */
   def continuations(config: Config,on: Boolean=true): Config = config.copy(indexing=config.indexing.copy(annotationContinuations=on))
-  /** The embedding identity `config` declares, as a process whose configuration states it has it: nothing is asked, no
-    * answer is checked, and what a start settles with the ledger is told to no one. */
-  def declared(config: Config): EmbeddingIdentity = EmbeddingIdentity.declared(config,_ => ())
+  /** The embedding identity `config` declares, as a process has it whose configuration states it and whose archive has
+    * adopted nothing yet: nothing is asked, no answer is checked, and what a start settles with the ledger is told to
+    * no one. A graph bound to it serves; the archive's start of a case is the fixture's own (Database.initialize, a
+    * store's lifecycle), which reads the ledger first. */
+  def declared(config: Config): EmbeddingIdentity = EmbeddingIdentity.declared(EmbeddingResolution.declared(config,None),_ => ())
   /** The embedder of a declared identity. */
   def embedder(http: ModelHttp,config: Config): OpenAIEmbedder = new OpenAIEmbedder(http,config,declared(config))
   def http(client: Client[IO],config: Config): ModelHttp = {
