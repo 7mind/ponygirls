@@ -3,7 +3,8 @@
 The text half of the local search engine of the Pi extensions
 (`docs/drafts/20261205-1815-local-search-engine.md`, section 6): a SQLite index (`node:sqlite`, FTS5) that names the
 documents that can contain a literal and ranks chunks by words. It stores no text, and it is as private as the text
-it indexes. It depends on Node's own modules only. Vectors, embedding and the tools are not here.
+it indexes. It also stores the embedding vectors of chunks and ranks them exactly (below, Vectors). It depends on
+Node's own modules only. Embedding, the approximate vector index and the tools are not here.
 
 ```ts
 import { openSearchIndex } from '@ponygirls/pi-search';
@@ -86,10 +87,87 @@ directory is checked or changed, and the user's own processes are not defended a
 Several connections and processes may open one index (WAL). Every call is one transaction, a mutating one a write
 transaction; `transaction(body)` makes the calls of `body` one transaction that takes effect as a whole or, when
 `body` throws, not at all. A call waits up to five seconds for another connection's write transaction and then fails
-with SQLite's error. The index records the version of its format, of the word rule and of the chunk rule. Opening an
-index of other versions empties it; the consumer puts its documents again. A connection whose index was emptied by a
-process of other versions fails each call with `IndexVersionChanged`. A database without a version record is not
-touched: opening it fails.
+with SQLite's error.
+
+**Versions.** The index records two sets of versions. Its text half records the version of its format, of the word
+rule and of the chunk rule: opening an index of other ones empties the text half, and the consumer puts its documents
+again. Its vectors record the version of their stored form and of the chunk rule: opening an index of other ones
+removes every vector and every space. So a change of the format or of the word rule empties the text and keeps the
+vectors, and a change of the chunk rule empties both. An index made before the store had vectors gains their tables
+when it is opened and loses nothing. A connection whose index was emptied, in either half, by a process of other
+versions fails each call with `IndexVersionChanged`. A database without a version record is not touched: opening it
+fails.
+
+## Vectors
+
+```ts
+import { openVectors } from '@ponygirls/pi-search';
+
+const vectors = openVectors(index, { id: spaceId, dimensions: 768 });
+const chunks = vectors.missing(64);                       // chunks of the index without a vector in this space
+vectors.put(chunks.map((chunk, at) => ({ chunk, vector: embedded[at] })));
+vectors.exact(queryVector, 10, { kind: 'all' });          // [{ chunk: { key, digest, start, length }, score }, ...]
+```
+
+**What a vector belongs to.** A vector is stored for a space, a document's key and digest, and a chunk's start and
+length. It is live while the index has a document of that key with that digest and a chunk of that start and
+length. Only live vectors are counted, ranked, read or reported. A chunk is named everywhere with its digest
+(`ChunkRef`: key, digest, start, length): `missing` gives the digest of the text to embed, and `put` stores a vector
+only while the index still holds that text under the key. A document replaced while its text was being embedded
+refuses the vector, also where the new text has a chunk at the same start and length.
+
+**When a document goes, its vectors go.** `put` of a document deletes, in its transaction, the vectors stored under
+that key for another digest, in every space; `remove` deletes those of the key. Both do so whether or not the index
+holds the document, because the vectors outlive the text half (above). The same key and digest put again after the
+text half was emptied makes that document's vectors live again: they are not `missing`. Vectors of a key that is
+never put or removed again stay in the database, unserved.
+
+**The stored form.** A vector is brought to unit length (the norm is the square root of the sum of the squares,
+added in the order of the components in double precision; each quotient is rounded to a 4-byte float) and each
+component is stored as the nearest 2-byte float, little-endian. `read` and `exact` work from the stored components,
+so a vector read back is the stored one, not the one given, and its length is 1 only to the precision of 2-byte
+floats. A platform that is not little-endian is refused.
+
+**Ids.** Ids ascend over all spaces of an index, and the id of a committed vector is never given to another
+vector, also when the vectors are removed for other versions: the highest id given is carried over. A second vector
+for a chunk deletes the first and gets a new id. What a transaction sees of its own writes, ids included, is undone
+with it when it is taken back, so a caller that keeps an id, such as the builder of an index over the vectors, reads
+it from committed state.
+
+**`put(vectors)`** stores one vector for each chunk named, all or none, also inside a transaction of the caller's
+that goes on after a refusal. A `VectorRefusal` with its `reason` is thrown, and nothing stored, for: more than
+1,024 vectors (`too-many-vectors`, `MAX_VECTOR_BATCH`); a vector of another length than the space's dimensions
+(`wrong-dimensions`); a component that is not finite (`not-finite`); nothing but zeros (`zero-vector`); a chunk that
+is not, by key, digest, start and length, a chunk of the index now (`not-a-chunk`).
+
+**`missing(limit)`** is the first `limit` chunks of the index without a live vector in the space, by key (by code
+point), then start. **`counts(scope)`** is the chunks in scope and how many of them have one. `limit` is 1 to 1,024.
+
+**`exact(query, k, scope)`** brings the query to unit length as it does a stored vector (and refuses what `put`
+would refuse), and gives every live vector in scope a score: the products of the query's components and the stored
+ones, added in the order of the components in double precision. It returns the `k` best, higher score first, equal
+scores by key (by code point), then start. `k` is 1 to 100 (`k-out-of-range`). It reads the vectors in pages of
+1,024 by ascending id inside one read transaction, and keeps only the best `k` between pages.
+
+**`read(afterId, limit)`** returns up to `limit` (1 to 1,024) live stored vectors of the space with an id above
+`afterId`, ids ascending, each with its chunk. **`live(ids)`** returns those of `ids` that are the id of a live
+vector of the space; anything else in `ids` is left out.
+
+**Spaces.** A space is named by its id (a string under the bounds of a key) and has one number of dimensions. It is
+held from its first `put` until it is dropped. `openVectors` writes nothing; it refuses a space that the index holds
+with another number of dimensions (`space-of-other-dimensions`), and so does every later call. Spaces do not see
+each other's vectors or ids. `vectorSpaces(index)` lists the held spaces by id with the number of their live
+vectors; `dropVectorSpace(index, id)` deletes a space with its vectors, after which the id can be held with another
+number of dimensions. An id that no space is held under, or that no space can have, deletes nothing.
+
+**Scope, transactions and connections** are those of the store: a scope is filtered inside SQLite, every call is
+one transaction or part of the caller's, and what one connection commits another reads.
+
+**Limits.** `exact` is a measuring instrument: 20,000 vectors of 768 dimensions took 0.15 to 0.2 s in memory. It
+visits the vectors of every space of the index to find those of one, and those of every key to find those of a
+scope. `missing` reads the chunks from the first key on at each call (40 ms for 20,000 chunks that all have
+vectors). No table of a text half of a later format may have a name that begins with `vector`: emptying the text
+half drops every table whose name does not.
 
 ## Where the fold differs from `TextFold`
 
@@ -137,4 +215,5 @@ above U+FFFF are among its characters).
 The flake check `ponygirls-pi-search` type-checks the sources and the tests and runs `node --test tests/*.test.ts`
 (Node 24.22 or later) under the repository's JUnit gate, which rejects a failure, an error, a skip and a run without
 a test. A bare `node --test` does not reject a skip. The contract cases run against an index in memory and one in a
-directory.
+directory. The exact ranking is held to a plain loop in the tests over vectors whose stored form the tests work
+out themselves.
