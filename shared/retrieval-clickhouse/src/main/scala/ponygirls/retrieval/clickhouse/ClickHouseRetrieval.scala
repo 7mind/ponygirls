@@ -4,9 +4,10 @@ import cats.effect.IO
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, StagedTable, WriteView}
-import ponygirls.retrieval.{CandidatePolicy, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
+import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
+import scala.concurrent.duration.*
 
 /** Where an account-controlled index finds the accounts' indexing preferences: rows of the service's `control` table
   * that the service's account adapter writes. What `IndexingPreferenceSql.allowsAllSql` and `epochSql` are to the
@@ -216,6 +217,28 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
   /** As [[on]], for a unit of the caller that only reads: the view has no call that writes. */
   def reads(view: ReadView): RetrievalReads = new RetrievalViews(this, view)
 
+  /** The state of the index at `now`, for the models' readings: `MemoryRetrieval.indexState` states the four
+    * numbers, and this is the same call on ClickHouse, in the caller's unit. It is no call of the port. One statement
+    * at the unit's state ([[RetrievalStatements.state]]), which the server ends at the engine's bound of every
+    * statement; nothing is written. `config` for an index without a profile. */
+  def indexState(view: ReadView, now: Instant): IndexState = new RetrievalViews(this, view).indexState(now, None)
+  /** The index's probe for a writer loop of the models' readings: each `state` is [[indexState]] at the instant
+    * `clock` gives, in one unit of `engine` that only reads, which does not wait for the writers' queue. `deadline`
+    * is the statement's own bound (`SnapshotQuery.within`): the server ends a statement that outlasts it, so a probe
+    * that its caller gave up does not keep the server working beyond `deadline`, and the probe fails
+    * `unit-too-long`. A mounting service gives the loop's own wait (`ModelReadingsWriter.ProbeDeadline`). It answers
+    * numbers or fails, never None. `config` for an index without a profile (a service without an embedding block
+    * gives `IndexProbe.none`) and for a deadline that is no whole number of milliseconds, at least one. A deadline
+    * beyond what `engine` lets a statement run is refused by the engine at each probe, before anything is sent. */
+  def probe(engine: ClickHouseEngine, clock: IO[Instant], deadline: FiniteDuration): IndexProbe = {
+    RetrievalChecks(profile.nonEmpty, "config", IndexState.NoProfile)
+    RetrievalChecks(deadline >= 1.milli && deadline.toMicros % ClickHouseRetrieval.MicrosPerMilli == 0, "config", "the probe of an index needs a deadline of whole milliseconds, at least one")
+    val index = this
+    new IndexProbe {
+      def state: IO[Option[IndexState]] = clock.flatMap(now => engine.read(view => Some(new RetrievalViews(index, view).indexState(now, Some(deadline)))))
+    }
+  }
+
   /** The index as a store: each unit of work is one unit of `engine`, a unit that only reads one that does not wait for
     * the writers' queue. A unit with a claim that ended well leaves this object what it found of the queue
     * ([[floor]]) and of the namespace's layout, so the next claim reads less.
@@ -272,6 +295,7 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
   }
 }
 object ClickHouseRetrieval {
+  private val MicrosPerMilli = 1000L
   /** The production candidate window. */
   val CandidatesPerLeg: Int = CandidatePolicy.candidatesPerLeg
   /** Every kind the index writes in a service's `control` table: a store that holds no row of them holds nothing of

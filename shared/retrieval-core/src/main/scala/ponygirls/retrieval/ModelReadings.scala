@@ -220,6 +220,10 @@ final case class IndexState(sources: Long,embedded: Long,pending: Long,failed: L
   def readings: List[Reading] = List(Reading.of(Series.IndexSources,sources),Reading.of(Series.IndexEmbedded,embedded),
     Reading.of(Series.IndexPending,pending),Reading.of(Series.IndexFailed,failed))
 }
+object IndexState {
+  /** What an index without a profile refuses a call for its state with (`config`): it has nothing to embed with. */
+  val NoProfile = "the state of an index is told of its profile, and this index has none"
+}
 
 /** One adoption of a manifest, as a manifest ledger gives it ([[AdoptedManifest]]): the manifest's id and the time of
   * the adoption. A manifest that was adopted, replaced and adopted anew has two adoptions, of two keys. */
