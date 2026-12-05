@@ -33,11 +33,12 @@ import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestLedger, 
   * of it exists. Made again, it reads what the first left: a manifest of that adoption's id is answered and nothing is
   * written, another one becomes the later adoption. A unit that adopts nothing writes nothing and takes no slot.
   *
-  * '''What the rows hold is checked at every read''', as on PostgreSQL and with the same words: a row whose body is
-  * no valid manifest, whose `s1` is not its document's id, whose `s2` is no source, or whose key names no place is not
-  * what `adopt` writes. The call that reads it fails with an `IllegalStateException` ("retrieval invariant"), and the
-  * row is neither left out nor rewritten. `current` and `adopt` read the last row, `history` the rows it answers
-  * with. */
+  * '''What the rows hold is checked at every read''', as on PostgreSQL and with the same words. A row is what `adopt`
+  * writes or it is a fault: its body is a valid manifest and, letter for letter, the compact document of that manifest
+  * (a text that a reader of JSON would take for the same manifest is not: a member stated twice, a space, another
+  * order or escape); its `s1` is its document's id; its `s2` is a source; its key names a place. The call that reads
+  * any other row fails with an `IllegalStateException` ("retrieval invariant"), and the row is neither left out nor
+  * rewritten. `current` and `adopt` read the last row, `history` the rows it answers with. */
 final class ClickHouseManifestLedger(val namespace: String) {
   import ClickHouseManifestLedger.*
   RetrievalChecks.text(namespace, 128)
@@ -107,6 +108,8 @@ object ClickHouseManifestLedger {
     val ordinal = Option.when(digits.length == PlaceDigits && digits.forall(digit => digit >= '0' && digit <= '9'))(digits).flatMap(_.toLongOption).filter(_ >= FirstPlace)
       .getOrElse(fault("a row of the manifest ledger names no place in the order"))
     val manifest = try EmbeddingManifest.parse(row.body) catch { case _: RetrievalError => fault("a row of the manifest ledger holds no valid manifest") }
+    // A reader of JSON keeps one of two equal members and passes over spaces: only the text `adopt` writes is the row's.
+    if (manifest.json.noSpaces != row.body) fault("a row of the manifest ledger holds a text that is not its manifest's document")
     if (manifest.id != row.columns.s1) fault("a row of the manifest ledger names another id than its document's")
     val source = sources.getOrElse(row.columns.s2, fault("a row of the manifest ledger names no known source"))
     (ordinal, AdoptedManifest(manifest, source, Instant.ofEpochSecond(Math.floorDiv(row.columns.t1, MicrosPerSecond), Math.floorMod(row.columns.t1, MicrosPerSecond) * NanosPerMicro)))

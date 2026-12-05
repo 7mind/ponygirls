@@ -55,7 +55,19 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
     tx(c => Jdbc.exec(c,s"CREATE SCHEMA $schema"))
     try body(new Scoped(schema)) finally tx(c => Jdbc.exec(c,s"DROP SCHEMA $schema CASCADE"))
   }
-  private val applied=List(1 -> Schema.v1,2 -> Schema.v2,3 -> Schema.v3,4 -> Schema.v4).map((version,ddl) => version -> RetrievalChecks.hash(ddl))
+  /** The SHA-256 of each migration's text, as the databases that applied it recorded it: the first three by every
+    * release since 2026-11-25, the fourth by this one. An edit of a migration's text, a space of it included, fails
+    * every such database at its next start (`retrieval migration checksum mismatch`). */
+  private val applied=List(
+    1 -> "93840245f23954261d766b561c564cda4baa66237767c8408a9d9a425bb92b1a",
+    2 -> "939f8647a306e192af5986c86d6a4e4f2f6efdc3645a5b03c153b1828f26d206",
+    3 -> "4f7cd027aad26b6b11518a28e347afb20aefaff8ac6d3803a58382344e3f1383",
+    4 -> "4a67d274c75d2825590c4cad6ead68b0910712e682540ec403ebd8c8d944b32b")
+
+  test("ML: the text of each migration has the SHA-256 that databases recorded when they applied it, and the migrations are these four in their order") {
+    assertEquals(Schema.migrations.map((version,ddl) => version -> RetrievalChecks.hash(ddl)),applied)
+    assertEquals(Schema.migrations.map(_._2),List(Schema.v1,Schema.v2,Schema.v3,Schema.v4))
+  }
 
   test("ML: PostgreSQL keeps a row for each adoption: its place in their order from 1, the manifest's id, its document without spaces, its source and its time") {
     val f=new PgLedger; val declared=second.copy(details=None)
@@ -64,17 +76,44 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
     f.adopt(first,Reported,start)
     assertEquals(f.rows.map(row => (row._1,row._2)),List(1L -> first.id,2L -> declared.id,3L -> first.id))
   }
+  test("ML: a manifest of the current adoption's id writes nothing: the row keeps its system columns, and the transaction that asked is assigned no id, as one that adopts is") {
+    val f=new PgLedger; val held=f.adopt(first,Reported,start)
+    def system: List[(String,String)] = tx(c => Jdbc.rows(c,"SELECT xmin::text,ctid::text FROM pony_retrieval_manifests WHERE namespace=? ORDER BY ordinal",Jdbc.key(f.ledger.namespace))(r => (r.getString(1),r.getString(2))))
+    // The answer of `adopt` in a transaction of its own, and whether that transaction wrote: PostgreSQL assigns a
+    // transaction its id at its first write.
+    def adopting(manifest: EmbeddingManifest,source: ManifestSource,at: Instant): (AdoptedManifest,Option[Boolean]) =
+      tx(c => (f.ledger.on(c).adopt(manifest,source,at),Jdbc.one(c,"SELECT pg_current_xact_id_if_assigned() IS NOT NULL")(_.getBoolean(1))))
+    val before=system
+    assertEquals(before.size,1)
+    List((first,Reported,start),(first.copy(details=None),Declared,start.plusSeconds(1)),(first.copy(details=Some(details.copy(runtime="another runtime"))),Reported,start.minusSeconds(1))).foreach { (manifest,source,at) =>
+      assertEquals(adopting(manifest,source,at),(held,Some(false)))
+      assertEquals(system,before)
+    }
+    assertEquals(adopting(second,Reported,start.plusSeconds(2)),(AdoptedManifest(second,Reported,start.plusSeconds(2)),Some(true)))
+    assertEquals(system.take(1),before)
+    assertEquals(f.rows.map(row => (row._1,row._2)),List(1L -> first.id,2L -> second.id))
+  }
+  test("ML: the ledger is never pruned: after more adoptions than a history may ask, of two manifests in turn, every one has its row, and a history is the newest of them") {
+    val f=new PgLedger; val Adoptions=ManifestLedger.MaxHistory+3; val InTransaction=100
+    def turn(n: Int): EmbeddingManifest = if(n%2==1) first else second
+    val adopted=(1 to Adoptions).toList.grouped(InTransaction).flatMap(group => tx(c => group.map(n => f.ledger.on(c).adopt(turn(n),Reported,start.plusSeconds(n))))).toList
+    assertEquals(adopted,(1 to Adoptions).toList.map(n => AdoptedManifest(turn(n),Reported,start.plusSeconds(n))))
+    assertEquals(tx(c => Jdbc.one(c,"SELECT count(*),min(ordinal),max(ordinal) FROM pony_retrieval_manifests WHERE namespace=?",Jdbc.key(f.ledger.namespace))(r => (r.getLong(1),r.getLong(2),r.getLong(3)))),Some((Adoptions.toLong,1L,Adoptions.toLong)))
+    assertEquals(f.rows.map(row => (row._1,row._2)),(1 to Adoptions).toList.map(n => n.toLong -> turn(n).id))
+    assertEquals(tx(c => (f.ledger.on(c).current,f.ledger.on(c).history(ManifestLedger.MaxHistory))),(adopted.lastOption,adopted.reverse.take(ManifestLedger.MaxHistory)))
+  }
   test("ML: a database that an earlier release initialized gets the ledger's table at its next start, by the migrations without an index or by an index's initialize; what it held stays, and a later start changes nothing") {
     val index=new PostgresRetrieval("controlled-earlier",Some(profile))
     val ledger=new PostgresManifestLedger(index.namespace)
     List[Connection => Unit](PostgresRetrieval.migrate,index.initialize).foreach { next =>
       inSchema { s =>
         s.tx { c =>
-          // What the release before the ledger left: its three migrations applied and recorded, and a source.
+          // What the release before the ledger left: its three migrations applied, each recorded with the digest that
+          // release computed (not with what this source gives), and a source.
           Jdbc.exec(c,"CREATE TABLE pony_retrieval_migrations(version integer PRIMARY KEY,digest text NOT NULL)")
-          List(1 -> Schema.v1,2 -> Schema.v2,3 -> Schema.v3).foreach { (version,ddl) =>
+          List(Schema.v1,Schema.v2,Schema.v3).zip(applied).foreach { case (ddl,(version,digest)) =>
             Using.resource(c.createStatement())(_.execute(ddl))
-            Jdbc.exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,RetrievalChecks.hash(ddl))
+            Jdbc.exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,digest)
           }
           index.put(c,source("one","alpha",Set("reader")))
         }
@@ -200,11 +239,17 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
   test("ML: a row that the ledger did not write fails every call that reads it; it is neither left out nor rewritten") {
     val valid=first.json.noSpaces; val unbounded=first.copy(space=first.space.copy(dimensions=3))
     val noManifest="retrieval invariant: a row of the manifest ledger holds no valid manifest"
+    val otherText="retrieval invariant: a row of the manifest ledger holds a text that is not its manifest's document"
     List[(String,String,String,String)](
       (first.id,"{","reported",noManifest),
       (first.id,"[]","reported",noManifest),
       (first.id,valid.replace(EmbeddingManifest.Format,"embedding-manifest-v0"),"reported",noManifest),
       (first.id,valid+" "*EmbeddingManifest.MaxBytes,"reported",noManifest),
+      // Texts that a reader of JSON takes for the manifest of the id, and that are not its document: a member stated
+      // twice (the reader keeps the last), spaces, and details stated as null.
+      (first.id,"{\"format\":\"not-an-embedding-manifest\","+valid.drop(1),"reported",otherText),
+      (first.id,first.json.spaces2,"reported",otherText),
+      (first.id,first.copy(details=None).json.noSpaces.dropRight(1)+",\"details\":null}","reported",otherText),
       (unbounded.id,unbounded.json.noSpaces,"reported",noManifest),
       (second.id,valid,"reported","retrieval invariant: a row of the manifest ledger names another id than its document's"),
       (first.id,valid,"Reported","retrieval invariant: a row of the manifest ledger names no known source")

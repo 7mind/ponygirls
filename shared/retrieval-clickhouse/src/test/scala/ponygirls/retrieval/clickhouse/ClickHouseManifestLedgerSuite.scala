@@ -51,8 +51,13 @@ final class ClickHouseManifestLedgerSuite extends ServerSuite with SentStatement
       assertEquals(store.unit(_.history(ManifestLedger.MaxHistory)).unsafeRunSync(), Nil)
       assertEquals(sent(wire)(store.unit(_.current)).unsafeRunSync(), List("opening read", range(Kind, 1)))
       assertEquals(sent(wire)(store.unit(_.adopt(first, Reported, start))).unsafeRunSync(), List("opening read", range(Kind, 1), "block", "read-back"))
-      // A manifest of the current adoption's id: the read, and no block.
+      // A manifest of the current adoption's id writes nothing: its unit sends the read and no block, the log's head
+      // stays, and `control`, which keeps every version of a row, holds one version of the one row.
+      def versions(): Long = db.rows(s"SELECT count() AS versions FROM control WHERE kind = '$Kind'").head.whole("versions")
+      val head = engine.read(_.head).unsafeRunSync()
+      assertEquals(versions(), 1L)
       assertEquals(sent(wire)(store.unit(_.adopt(first.copy(details = None), Declared, start.plusSeconds(9)))).unsafeRunSync(), List("opening read", range(Kind, 1)))
+      assertEquals((engine.read(_.head).unsafeRunSync(), versions()), (head, 1L))
       val two = store.unit(_.adopt(declared, Declared, start.plusNanos(1999))).unsafeRunSync()
       val other = longer.units(engine).unit(_.adopt(second, Reported, start)).unsafeRunSync()
       assertEquals(rows(engine), Vector(
@@ -199,6 +204,20 @@ final class ClickHouseManifestLedgerSuite extends ServerSuite with SentStatement
     } })
   }
 
+  store.test("the ledger is never pruned: after more adoptions than a history may ask, of two manifests in turn, every one has its row, and a history is the newest of them") { db =>
+    long(Engines.engine(db, Engines.Units).use { engine => IO.blocking {
+      val ledger = new ClickHouseManifestLedger("unpruned")
+      val (adoptions, inUnit) = (ManifestLedger.MaxHistory + 3, 100)
+      def turn(n: Int): EmbeddingManifest = if (n % 2 == 1) first else second
+      val adopted = (1 to adoptions).toList.grouped(inUnit).flatMap(group => ledger.units(engine).unit(held => group.map(n => held.adopt(turn(n), Reported, start.plusSeconds(n)))).unsafeRunSync()).toList
+      assertEquals(adopted, (1 to adoptions).toList.map(n => AdoptedManifest(turn(n), Reported, start.plusSeconds(n))))
+      assertEquals(rows(engine).map(row => (row.key, row.columns.s1)), (1 to adoptions).toVector.map(n => (Names.base64("unpruned") + "/" + "%019d".format(n), turn(n).id)))
+      // As many versions as rows: none was written twice, and none deleted.
+      assertEquals(db.rows(s"SELECT count() AS versions, countIf(deleted = 1) AS deletes FROM control WHERE kind = '$Kind'").map(row => (row.whole("versions"), row.whole("deletes"))), Vector((adoptions.toLong, 0L)))
+      assertEquals(engine.read(view => (ledger.current(view), ledger.history(view, ManifestLedger.MaxHistory))).unsafeRunSync(), (adopted.lastOption, adopted.reverse.take(ManifestLedger.MaxHistory)))
+    } })
+  }
+
   store.test("the longest history a call may ask, of manifests whose texts are at their greatest lengths, is one answer of the engine: the last adoption first") { db =>
     long(writers(db).use { (engine, _, wire) => IO.blocking {
       val ledger = new ClickHouseManifestLedger("longest")
@@ -230,6 +249,7 @@ final class ClickHouseManifestLedgerSuite extends ServerSuite with SentStatement
       val valid = first.json.noSpaces
       val unbounded = first.copy(space = first.space.copy(dimensions = 3))
       val noManifest = "retrieval invariant: a row of the manifest ledger holds no valid manifest"
+      val otherText = "retrieval invariant: a row of the manifest ledger holds a text that is not its manifest's document"
       val noPlace = "retrieval invariant: a row of the manifest ledger names no place in the order"
       def place(ordinal: Int): String = "0" * (ClickHouseManifestLedger.PlaceDigits - 1) + ordinal
       def ledgerOf(name: String): (ClickHouseManifestLedger, ManifestLedgerStore, String) = {
@@ -243,6 +263,11 @@ final class ClickHouseManifestLedgerSuite extends ServerSuite with SentStatement
         (first.id, "[]", "reported", noManifest),
         (first.id, valid.replace(EmbeddingManifest.Format, "embedding-manifest-v0"), "reported", noManifest),
         (first.id, valid + " " * EmbeddingManifest.MaxBytes, "reported", noManifest),
+        // Texts that a reader of JSON takes for the manifest of the id, and that are not its document: a member
+        // stated twice (the reader keeps the last), spaces, and details stated as null.
+        (first.id, "{\"format\":\"not-an-embedding-manifest\"," + valid.drop(1), "reported", otherText),
+        (first.id, first.json.spaces2, "reported", otherText),
+        (first.id, first.copy(details = None).json.noSpaces.dropRight(1) + ",\"details\":null}", "reported", otherText),
         (unbounded.id, unbounded.json.noSpaces, "reported", noManifest),
         (second.id, valid, "reported", "retrieval invariant: a row of the manifest ledger names another id than its document's"),
         (first.id, valid, "Reported", "retrieval invariant: a row of the manifest ledger names no known source")
