@@ -34,6 +34,17 @@ data RetrievedSource { key: str revision: i32 pointer: str text: str score: f64 
 root data RetrieveResult { sources: lst[RetrievedSource] mode: RetrievalMode countScope: str total: i64 rankingLimit: opt[i32] pending: i64 }
 // Modes this server can serve: Lexical always; Semantic and Hybrid only with a configured embedding.
 root data RetrievalCapabilities { modes: lst[RetrievalMode] }
+// Unified search of the dashboard (POST /api/v1/find). Mark offsets are UTF-16 code units of `excerpt`.
+data FindMark { start: i32 end: i32 }
+enum FindEvidenceKind { Words Meaning }
+data FindEvidence { kind: FindEvidenceKind field: str pointer: str revision: i32 excerpt: str cutBefore: bit cutAfter: bit marks: lst[FindMark] }
+data FindDescription { text: str cut: bit }
+// `score`: decimal text, present in a relevance-ordered answer. `description`: present when evidence was requested.
+data FindRecord { summary: Summary score: opt[str] description: opt[FindDescription] evidence: lst[FindEvidence] }
+root data FindRequest { query: str limit: i32 cursor: opt[str] sort: SearchSort preferRelevance: bit evidence: bit }
+// `mode`: absent for a query without search text. `fallbackReason`: the fixed message of a defaulted lexical answer.
+// `total`: present in a relevance-ordered answer. `nearestPerText`: present when nearest sets were read.
+root data FindResult { records: lst[FindRecord] cursor: opt[str] mode: opt[RetrievalMode] defaulted: bit fallbackReason: opt[str] relevanceOrdered: bit total: opt[i64] nearestPerText: opt[i32] pending: i64 }
 // Process-local current-contract invalidations and application heartbeat.
 // f64 here is only an ephemeral finite clock echo, never document JSON.
 root data LiveFrame { kind: str key: opt[str] revision: opt[i32] nonce: opt[str] clientTs: opt[f64] serverTs: opt[f64] }
