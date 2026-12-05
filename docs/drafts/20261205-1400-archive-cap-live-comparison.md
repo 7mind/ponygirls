@@ -1,6 +1,6 @@
 # Context archive: at most 64 targets per batch. What is compared on live sessions, and the figures before
 
-**State on 5 December 2026, 15:28 UTC.** The bound is 64 in `main` (merge `977007474`) and in use on this host
+**State on 5 December 2026, 15:45 UTC.** The bound is 64 in `main` (merge `977007474`) and in use on this host
 for every Pi process started since 13:40:56 UTC that day. No session had run under it when the figures below
 were taken. The comparison the owner asked for (Q429: "afterwards compare batches and re-read per batch on live
 sessions with the same tools") needs several days of use; this document fixes beforehand what will be compared,
@@ -13,6 +13,8 @@ how it will be read, and what the sessions looked like before.
 - **When to read it**: with at least 500 batches from that instant on and at least three sessions that show the
   new bound. The last two weeks made about 400 batches a day, but twelve of the thirteen Pi processes running at
   14:01 UTC were started before the change and keep the old bound until they are restarted.
+- **A first reading**, 86 minutes after the instant, is preliminary: 27 batches, none of them made under the
+  new bound ("Readings" below).
 
 ## What changed
 
@@ -130,7 +132,7 @@ The sessions by model (stretches in which the archive can fire):
 ## How it will be read
 
 The thresholds are the assistant's and the owner can replace them. They were written at 14:02 UTC on 5 December
-and changed at 14:12, at 15:05 after an independent reading of this document, and at 15:28 after that reader's
+and changed at 14:12, at 15:05 after an independent reading of this document, and at 15:27 after that reader's
 check of the corrections. One Pi process had been running under the new bound since 13:41. No figure of a batch
 made under 64 had been read by then: a look into the session files at 14:15 found 17 batches since the instant,
 none of more than 16 entries and none in that process's session; the first run of the command on the host's
@@ -231,6 +233,10 @@ effect".
   leaves nothing that others can read. The copies of the sessions are gone after a normal end, after a step
   that failed, after SIGTERM and after an interrupt of its process group. It refuses a directory that exists, a
   SINCE that is no instant and a root with a file it cannot read.
+- **The command on the host's sessions**, started at 15:07 UTC: 75 sessions, done in 30 minutes. It left a
+  directory that only the caller can enter, with no copies of sessions. Its check on the real stream: 9,260 of
+  9,260 batches entry for entry, 669 of 669 compactions, one planned batch the session did not make; the replay
+  under 16 is the session batch for batch in 74 of the 75, the exception being the known one.
 - **A defect found on the way.** One session of 4 December could not be read: `node:readline` ends a line at
   U+2028 and U+2029 as well, which JSON leaves unescaped inside a string, and that session holds one U+2028 in
   a tool result (the only one of the 492 session files on this host with such a character). Both tools now
@@ -240,6 +246,32 @@ effect".
   bound changes, the cell 1,024 / 256 is 2.5% of the window off at the typical request (batches and compactions
   still equal). The cell this comparison uses, the shipped minimum under 16, is exact there, and the one under
   64 within 0.1% of the window at the typical request.
+
+## Readings
+
+**1. Sessions as they were at 15:07 UTC on 5 December 2026, 86 minutes after the instant. Preliminary by rule
+1**: 27 batches where 500 are asked for, and no session that shows the new bound where 3 are asked for. No
+rule is applied.
+
+| From the instant on, where the archive can fire | The sessions | Their replay under 16 |
+|---|---:|---:|
+| Requests with a usage figure | 1,029 | 1,029 |
+| Batches | 27 | 27 |
+| Batches per 1,000 requests | 26.2 | 26.2 |
+| Entries per batch | 9.3 | 9.3 |
+| Largest batch, entries | 16 | 16 |
+| Re-read per batch, mean | 96,944 | 96,944 |
+| Re-read after batches per 1,000 requests | 2,543,725 | 2,543,725 |
+| Compactions | 4 | 4 |
+| Requests counted above 95% of the window | 0 | 0 |
+
+- Eleven sessions have requests in the period and eight of them a batch. Each has the four figures of its
+  replay.
+- Of the 27 batches, 11 are explained by 16 alone, 16 by either bound, none by 64 alone and none by neither:
+  no batch of the period was made under the new bound. The 11 lie in six sessions, which therefore ran under
+  the old bound; the session of the one process started after the instant had no batch and no archive entry.
+- The period is too short to say anything of the bound. It shows the command working on the host's sessions
+  and the two sides agreeing where the bound is the same.
 
 ## Make the comparison
 
@@ -260,8 +292,9 @@ and prints the report (`report.md` in the directory). It stops with the sessions
 any of them. To leave a session out, give as third argument a root that holds the others, and say so with the
 report. Make that root in a directory that only the caller can enter, as hard links (`cp -al`) or copies, and
 take a session out of it by removing its file there: a hard link is the session file itself, and a change to
-it is a change to the session. The longest session takes about 3 GB of memory. What stays in the directory
-holds numbers, entry ids and model names; the log of a failed step can quote a line of a session.
+it is a change to the session. The run took 30 minutes for 75 sessions on this host; it starts up to 32
+processes at once, and the one for the longest session took 6 GB of memory. What stays in the directory (100
+MB) holds numbers, entry ids and model names; the log of a failed step can quote a line of a session.
 
 The same report without an instant, beside a replay under another cell (how the tables above were made):
 

@@ -6,13 +6,16 @@
 #
 # WORK_DIR       a directory that does not exist yet, in a directory of the caller's. The script makes it, readable by
 #                the caller only. It receives a copy of every session file that holds an archive manifest (private
-#                conversations), which is removed when the script ends, however it ends; and the outputs, which hold
-#                numbers, entry ids and model names. WORK_DIR/log can quote a line of a session where a step failed.
+#                conversations) in WORK_DIR/snapshot, which is removed when the script ends: normally, after a failed
+#                step, on SIGTERM or on an interrupt. A script that is killed outright (SIGKILL, as Pi's bash tool does
+#                on a timeout or an abort) leaves it: delete it by hand. The outputs hold numbers, entry ids and model
+#                names. WORK_DIR/log can quote a line of a session where a step failed.
 # SINCE          the instant the new bound went into use, as an ISO date and time, e.g. 2026-12-05T13:40:56Z.
 # SESSIONS_ROOT  where Pi keeps its sessions; default ~/.pi/agent/sessions.
 #
 # Run from the repository's main checkout, on the host whose sessions are measured. Needs nix, node 24.22 or later and
-# python3. The largest session takes about 3 GB of memory. The run stops, naming the sessions, when a step fails for any.
+# python3. One process per session, up to 32 at once; the longest session takes up to 6 GB of memory. The run stops,
+# naming the sessions, when a step fails for any.
 set -euo pipefail
 umask 077
 
@@ -25,7 +28,7 @@ manifest='"customType":"ponygirls.context-archive"'
 
 if ! node -e 'process.exit(Number.isNaN(Date.parse(process.argv[1])) ? 1 : 0)' "$since"; then echo "SINCE is not an instant: $since" >&2; exit 2; fi
 if [ ! -d "$root" ]; then echo "no directory $root" >&2; exit 2; fi
-if [ -e "$work" ] || [ -L "$work" ]; then echo "$work exists; name a directory that does not exist yet" >&2; exit 2; fi
+if [ -e "$work" ] || [ -L "$work" ]; then echo "$work exists; name a directory that does not exist yet (if it is left from a run that was killed, delete its snapshot directory: it holds copies of the sessions)" >&2; exit 2; fi
 mkdir "$work"
 work=$(cd "$work" && pwd)
 # The copies of the sessions do not outlive the run.
