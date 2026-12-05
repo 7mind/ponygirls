@@ -19,7 +19,7 @@ enum FaultPoint:
   *
   * A unit is named by its port: `metadata` (a unit of [[Metadata]] of either kind), `search` (a unit of
   * [[SearchStore]] of either kind), `reproject`, `indexing` (a unit of the worker's store, its claim included),
-  * `manifests` (a unit of the ledger of the index's manifests at a start), `observe`,
+  * `manifests` (the unit of a start that reads the ledger of the index's manifests), `observe`,
   * `migrate`, `initialize` ([[RootBindingStore]]) and `snapshot`, `read`, `exclusive` ([[RootMigrationStore]]).
   */
 final class StoreFaults:
@@ -67,9 +67,7 @@ final class StoreFaults:
       def claim(leaseSeconds: Int,now: java.time.Instant): IO[Option[WorkClaim]] = around("indexing","claim")(inner.claim(leaseSeconds,now))
       def failureCode(error: Throwable): Option[String] = inner.failureCode(error)
     def adopted(): IO[Option[ponygirls.retrieval.AdoptedManifest]] = around("manifests","adopted")(underlying.adopted())
-    def adopt(manifest: ponygirls.retrieval.EmbeddingManifest,source: ponygirls.retrieval.ManifestSource,at: java.time.Instant): IO[Unit] =
-      around("manifests","adopt")(underlying.adopt(manifest,source,at))
-    def open(profile: Option[ponygirls.retrieval.RetrievalProfile]): IO[Unit] = underlying.open(profile)
+    def opening(opening: Option[IndexOpening]): IO[Unit] = underlying.opening(opening)
     def reproject(): IO[Unit] = around("reproject","unit")(underlying.reproject())
   def binding(underlying: RootBindingStore): RootBindingStore = new RootBindingStore:
     def observe(): IO[RootOwnershipState] = around("observe","unit")(underlying.observe())

@@ -92,6 +92,10 @@ final class EmbeddingIdentityConfigSuite extends FunSuite:
     assertEquals(load(reached.deepMerge(Json.obj("manifestUrl" -> Json.fromString("embedding-manifest")))),unusable)
     assertEquals(load(reached.deepMerge(Json.obj("manifestUrl" -> Json.fromString("file:///etc/manifest.json")))),unusable)
     assertEquals(load(reached.deepMerge(published).deepMerge(Json.obj("maxBatch" -> Json.fromInt(0)))),unusable)
+    // The operation's credential is sent to the manifest's address: another scheme, host or port is another origin.
+    List("https://127.0.0.1:1/v1/embedding-manifest","http://localhost:1/v1/embedding-manifest","http://127.0.0.1:2/v1/embedding-manifest","http://127.0.0.1/v1/embedding-manifest")
+      .foreach(elsewhere => assertEquals(load(reached.deepMerge(Json.obj("manifestUrl" -> Json.fromString(elsewhere)))),unusable,clue(elsewhere)))
+    assert(load(reached.deepMerge(Json.obj("manifestUrl" -> Json.fromString("http://127.0.0.1:1/elsewhere/manifest?of=the-same-origin")))).isRight)
     assertEquals(load(reached.deepMerge(published).deepMerge(Json.obj("manifestUrl" -> Json.fromInt(1)))),refused("bad-envelope","DomainError","bad-envelope"))
     assertEquals(load(reached.deepMerge(published).deepMerge(Json.obj("batchSize" -> Json.fromInt(9)))),refused("bad-envelope","DomainError","bad-envelope"))
   }

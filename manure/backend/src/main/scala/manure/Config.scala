@@ -4,7 +4,7 @@ import io.circe.{Json, HCursor}
 import java.net.{InetAddress, URI}
 import java.nio.file.{Files, Path}
 import ponygirls.auth.IndexingPolicy
-import ponygirls.retrieval.{EmbeddingManifest, EmbeddingSpace, EmbeddingTransport, JsonHttp}
+import ponygirls.retrieval.{EmbeddingManifest, EmbeddingSpace, EmbeddingTransport, HttpEmbeddingService}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
@@ -64,16 +64,16 @@ object EmbeddingIdentity:
 final case class EmbeddingSettings(transport: EmbeddingTransport,identity: EmbeddingIdentity,maxConcurrent: Int,maxQueued: Int,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration):
   /** What is checked where the configuration is read. A declared identity: the endpoint it makes with the transport,
     * and the bounds of a manifest ([[ponygirls.retrieval.EmbeddingManifest.validate]]), within which a declared space
-    * is as a reported one. A reported identity: the transport, and that the manifest's address is a full HTTP URL;
-    * what its manifest states is checked by the same rules when a start has learned it. */
+    * is as a reported one. A reported identity: what its service refuses of a configuration
+    * ([[ponygirls.retrieval.HttpEmbeddingService.check]]: the transport's bounds, a manifest URL that is no full HTTP
+    * URL or of another origin than the operation's); what its manifest states is checked by the same rules when a
+    * start has learned it. */
   def validate(): Unit =
     identity match
       case EmbeddingIdentity.Declared(space) =>
         transport.endpoint(space).validate()
         EmbeddingManifest(space,None).validate()
-      case EmbeddingIdentity.Reported(manifestUrl) =>
-        transport.validate()
-        JsonHttp.operationUri(manifestUrl)
+      case EmbeddingIdentity.Reported(manifestUrl) => HttpEmbeddingService.check(transport,manifestUrl)
     Require(maxConcurrent > 0 && maxQueued >= 0 && batchSize > 0 && batchSize <= transport.maxBatch && leaseSeconds >= 3 && leaseSeconds <= 3600 && pollInterval > Duration.Zero, "bad-envelope")
 
 final case class AccountSignupConfig(enabled: Boolean, requireApproval: Boolean, maxUsers: Int)

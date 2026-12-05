@@ -61,7 +61,7 @@ final class PoolWiringSuite extends FunSuite:
           make[CredentialGate].fromValue(credentials)
         }).use { services => for
           // The graph without its start: the index is opened as a start of this configuration opens it.
-          _ <- services.searchStore.open(BackendFixture.profile(config))
+          _ <- IO(services.postgres.open(BackendFixture.profile(config)))
           releaseBackground <- held(3)(f => pool.background.transaction(f))
           outcomes <- (services.worker.once().attempt,services.artifacts.sweep().attempt.timed,services.http.app.run(list)).tupled.guarantee(releaseBackground)
           (claimed,(sweptAfter,swept),served) = outcomes

@@ -127,10 +127,11 @@ object Main extends IOApp:
   yield services
   /** Start-up over the stores of a wired service, from its first use of the store to the last step before it serves,
     * in the order `buildResources` documents: the read-only observation, the verification of the payload root
-    * against it, the schema, the manifest of the embedding service and the opening of the index under it
-    * ([[SearchEmbedding.adopt]]), the binding, recovery, the projection. Every start goes through it, whichever store
-    * the wiring picked. Its answer is what it decided about the manifest, for [[SearchEmbedding.bind]] once the start
-    * is done: None for a server without an embedding service.
+    * against it, the schema, the decision about the manifest of the embedding service ([[SearchEmbedding.decide]]),
+    * the unit of the binding, which after its own check of the root records that decision and opens the index under
+    * it, recovery, the projection. Every start goes through it, whichever store the wiring picked. Its answer is what
+    * it decided about the manifest, for [[SearchEmbedding.bind]] once the start is done: None for a server without an
+    * embedding service.
     */
   private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
     store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore,embedding: SearchEmbedding): IO[Option[Adoption]] =
@@ -171,8 +172,9 @@ object Main extends IOApp:
           case _ => ()
     }
     _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate())
-    // Before the index is brought up: its profile is the one of the manifest this decides on.
-    decision <- stage("embedding",embedding.adopt(search,lines))
+    // Decided before the unit of the binding and written by it: that unit opens the index under the decided
+    // manifest's profile after its check of the root, so a start that is refused there records no adoption.
+    opening <- stage("embedding",embedding.decide(search))
     _ <- store.initialize { unit =>
       if recover then
         // File/hash validation above ran without an open unit of work. Both
@@ -186,11 +188,12 @@ object Main extends IOApp:
           Require(unit.stored.exists(java.util.Arrays.equals(_,bytes)), "migration-required")
         }
     }
+    _ <- opening.toList.flatMap(decided => SearchEmbedding.lines(decided.decision)).traverse_(line => lines("manure " + line))
     _ <- stage("auth",if recover then accounts.initialize() else IO.unit)
     passedBy <- stage("reconcile",if recover then artifacts.initialize() else IO.pure(0))
     _ <- if passedBy > 0 then lines(passedByLine(passedBy)) else IO.unit
     _ <- stage("projection",if recover then search.reproject() else IO.unit)
-  yield decision
+  yield opening.map(_.decision)
   /** A configured asset directory that does not exist would answer every request that needs it with a JSON not-found, so `serve`
     * refuses to start. `check-config` stays free of filesystem access and does not look. */
   private def requireAssetDirectories(config: Config): IO[Unit] = IO.blocking {

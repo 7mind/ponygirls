@@ -4,7 +4,7 @@ import cats.effect.{IO,Resource}
 import java.time.Instant
 import manure.storage.RootLease
 import ponygirls.auth.{AccountEffects,AccountRules,IndexingPolicy,IndexingPreference,IndexingService,MemoryAccountRows}
-import ponygirls.retrieval.{AdoptedManifest,CandidatePolicy,EmbeddingManifest,IndexingAllowance,ManifestLedger,ManifestSource,MemoryManifestLedger,MemoryRetrieval,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
+import ponygirls.retrieval.{AdoptedManifest,CandidatePolicy,IndexingAllowance,ManifestLedger,MemoryManifestLedger,MemoryRetrieval,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
 
 /** Manure's own rows. The account rows are not among them: they are the account library's in-memory rows
   * (`MemoryAccountRows`), which the store holds beside these and keeps or undoes with each unit. */
@@ -117,8 +117,9 @@ object MemoryStore:
   * It implements both ports over one [[MemoryStore]]: `transaction` is [[Metadata]], `search` is [[SearchStore]], and
   * an artifact and its projection into [[ponygirls.retrieval.MemoryRetrieval]] change in the same serialized step.
   * The index is account-controlled by the indexing preferences of the in-memory accounts, under `config`'s policy,
-  * and has the profile it is opened under ([[open]], [[SearchStore.open]]), as on PostgreSQL: a use of it before is
-  * a fault. `config` is otherwise used as [[SearchProjection]] uses it.
+  * and has the profile it is opened under, as on PostgreSQL: by the unit of the binding of a start that told it
+  * what to open ([[SearchStore.opening]], [[initialize]]), or at once for a store a start brought up before
+  * ([[open]]); a use of it before is a fault. `config` is otherwise used as [[SearchProjection]] uses it.
   *
   * The accounts are not written by hand: `MetadataTxn.accounts` is [[StoreAuthTxn]], the implementation PostgreSQL
   * has, over the account library's in-memory rows (`ponygirls.auth.MemoryAccountRows`), which refuse what the shared
@@ -142,10 +143,19 @@ object MemoryStore:
 final class MemoryMetadata(store: MemoryStore,root: RootLease,config: Config) extends Metadata:
   private val projection = new SearchProjection(config)
   private val opened = new java.util.concurrent.atomic.AtomicReference(Option.empty[Option[RetrievalProfile]])
+  /** What a start told this store to open its index under, until the start's unit took it. */
+  private val told = new java.util.concurrent.atomic.AtomicReference(Option.empty[Option[IndexOpening]])
   /** The index is the one of `profile` from here on: once; again under the same profile it changes nothing. */
   def open(profile: Option[RetrievalProfile]): Unit =
     if !opened.compareAndSet(None,Some(profile)) && opened.get.exists(_.map(_.id) != profile.map(_.id)) then
       throw new IllegalStateException("manure invariant: the search index is opened under a second profile")
+  /** The index's part of the start's unit of the payload root ([[MemoryRootBinding.initialize]]), after that unit's
+    * own work and on its ledger: the record of the decision of an opening a start told, then the index under the
+    * decided profile. Nothing for a store no start told anything. */
+  private[manure] def initialize(ledger: ManifestLedger): Unit = told.getAndSet(None).foreach { opening =>
+    opening.foreach(_.record(ledger))
+    open(opening.map(_.profile))
+  }
   /** The index of one unit of work: account-controlled by the preferences that unit sees. */
   private def index(rows: MemoryRetrieval.Rows,changes: MemoryChanges): MemoryRetrieval =
     val allowance = new IndexingAllowance:
@@ -168,8 +178,7 @@ final class MemoryMetadata(store: MemoryStore,root: RootLease,config: Config) ex
       def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds,now))
       def failureCode(error: Throwable): Option[String] = None
     def adopted(): IO[Option[AdoptedManifest]] = IO.blocking(store.manifests(_.current))
-    def adopt(manifest: EmbeddingManifest,source: ManifestSource,at: Instant): IO[Unit] = IO.blocking(store.manifests(_.adopt(manifest,source,at))).void
-    def open(profile: Option[RetrievalProfile]): IO[Unit] = IO(MemoryMetadata.this.open(profile))
+    def opening(opening: Option[IndexOpening]): IO[Unit] = IO(told.set(Some(opening)))
     def reproject(): IO[Unit] = IO.blocking(unit(tx => tx.stored.foreach(projection.backfill(tx,_))))
 object MemoryMetadata:
   /** The index's namespace, as on PostgreSQL. */
