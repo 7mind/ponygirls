@@ -6,9 +6,8 @@ sentences written for the run; no private text was involved.
 
 ## 1. What was started
 
-- Runtime: the packaged vLLM 0.32.0,
-  `/nix/store/nrnibq4mdlaqd4bfaqyg231jx872ia3x-chronicle-embedding-runtime-0.32.0/bin/chronicle-embedding-runtime`
-  (`GET /version` answered `{"version":"0.32.0"}`).
+- Runtime: the packaged vLLM 0.32.0, the build `chronicle-embedding-runtime-0.32.0` of store hash
+  `nrnibq4mdlaqd4bfaqyg231jx872ia3x` (`GET /version` answered `{"version":"0.32.0"}`).
 - Model: `google/embeddinggemma-2` at `914f7f89142e33e77833254d9c9b90c3cef7303b`, 13 files. The launcher's `provision`
   copied them from the local Hugging Face cache into a directory of its own and verified each against the pinned list;
   the identity of the list is `a5a720932e92ad90b8a6501282ef9706e8da3fbebe4cc82e3fa918694d30b3d4`.
@@ -17,7 +16,11 @@ sentences written for the run; no private text was involved.
   memory in use before each start and after each stop), `127.0.0.1:47392`, an API key made for the start in a file of
   mode 0600. vLLM configuration: served name `google/embeddinggemma-2`, `runner: pooling`, `dtype: bfloat16`,
   `max-model-len: 8192`, `gpu-memory-utilization: 0.1`, `enforce-eager: true`,
-  `hf-overrides: {vision_config: null, audio_config: null}`.
+  `hf-overrides: {vision_config: null, audio_config: null}`. The run passed these two overrides through the vLLM
+  file; the launcher now refuses `hf-overrides` there and takes the two as `hfOverrides` of its own configuration,
+  from which vLLM 0.32.0's argument parser ends with the same options for each of the four manifests (the launcher's
+  test pins the argument lists). What sections 3 and 6 say of the launcher's reading of the file is its state at
+  the commit of the run.
 - Six starts. The five that were to come up passed the launcher's readiness check after 127 to 178 seconds:
 
 | Start | Manifest | What the launcher added to `vllm serve <dir> --config <file>` |
@@ -146,7 +149,8 @@ Each was made as said here and is the coordinator's to strike.
    the launcher's key `model`, which `ready` compares with the running server.
 7. **A stricter reader than the services'.** `768.0` for a dimension, a member named twice and a text with an
    unpaired surrogate are refused here; the Scala reader takes the first for 768. A server never publishes what a
-   reader refuses, so the difference is one way.
+   reader refuses, so the difference is one way. (The format has since been made to refuse the first and the third
+   for every reader.)
 8. **What a stamp does not say** (section 3, last item): a request's own `use_activation: false`. Closing it means
    the middleware reads every request body, or the services' client checks the norm; neither was done.
 9. **New required options** of the NixOS embedding role (`manifest.name`, `.nativeDimensions`, `.matryoshka`,
@@ -154,14 +158,11 @@ Each was made as said here and is the coordinator's to strike.
    image reference or the package's store path, the value the revision is derived from.
 10. **`ready` does not ask for the manifest**; a server whose middleware failed to load never listens (section 2).
 
-## 7. Files
+## 7. Evidence
 
-- Scripts (the repository ignores `debug/`, so copies are kept with the evidence):
-  `debug/20261205-010000-u2-provision-weights.py`, `debug/20261205-011500-u2-gpu-run.py`,
-  `debug/20261205-014500-u2-lifespan-probe.py`, `debug/20261205-015000-u2-middleware-order-probe.py`; copies in
-  `/mnt/jade-locust/pshirshov/ponygirls-embedding-models/u2/scripts/`.
-- Evidence: `/mnt/jade-locust/pshirshov/ponygirls-embedding-models/u2/run-20261205T012727Z/evidence.json` (71
-  records, 16 observations) and a `server.log`, `manifest.json`, `vllm.yaml` and `runtime.json` per start beside it.
-  An earlier run, `run-20261205T010721Z`, is the one in which `dimensions: 768` was refused (1 of 70 failed), before
-  the launcher declared `embedding_size`.
-- vLLM 0.33.0 as read: `/mnt/jade-locust/pshirshov/ponygirls-embedding-models/u2/vllm-0.33.0/`.
+The raw evidence of the run is kept on the host that ran it and is not part of the repository: the record of the 71
+checks and 16 observations, one server log, manifest and configuration per start, the scripts that started the
+servers and made the requests (the repository ignores `debug/`), the two probes of section 3 that need no GPU, and
+the unpacked vLLM 0.33.0 wheel of section 4. The figures above are taken from it. An earlier run of the same script,
+in which 1 of 70 checks failed, is the one in which `dimensions: 768` was refused, before the launcher declared
+`embedding_size`.
