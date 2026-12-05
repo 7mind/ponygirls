@@ -261,9 +261,8 @@ object StagedTable {
   * The user of a service reads this of its own tables without a grant beyond `SELECT` on its database (`system.tables`
   * shows a user the tables it may read; observed as the provider's restricted user, `nix/clickhouse/README.md`).
   *
-  * A table is verified by an engine where it is first declared ([[ClickHouseEngine.createTables]]), or, for the
-  * engine's two tables, before the first unit of an engine whose `createTables` was not called; afterwards it is
-  * known, and nothing is sent for it. Nothing is held while a definition is read: a unit never waits for another
+  * A table is known to an engine once [[verify]] has found it to be the engine's; afterwards [[verify]] sends
+  * nothing for it. Nothing is held while a definition is read: a unit never waits for another
   * caller's read, and two callers that meet a table unverified at once may each read it. A table that somebody
   * alters under a running engine is met by the next start.
   *
@@ -307,10 +306,9 @@ private[clickhouse] final class TableCheck(client: ClickHouseClient, database: S
   /** The engine's two tables and `staged`, those of them this engine has not verified yet, by one statement; nothing
     * is sent when there is none.
     * @param made the tables' own statements were acknowledged just before (`createTables`): one that is not there
-    *   is then refused. Otherwise (before a unit of an engine whose `createTables` was not called, and before a
-    *   pass's deletes) a table that is not there is no layout, and what asked does not run either: it fails
-    *   `store-unavailable` here, with the server's code for a table it does not know, as the unit's own statement
-    *   was answered before the tables were verified, and the table is looked for again the next time. (The unit
+    *   is then refused. Otherwise (before a unit, and before a
+    *   pass's deletes) a table that is not there is no layout, and what asked does not run either,
+    *   and the table is looked for again the next time. (The unit
     *   used to go on to its own statements: a `control` made between this read and the unit's opening, by anything,
     *   was then written to without ever having been verified; `TablesSuite` makes one without deduplication there.)
     * @throws ClickHouseFailure `store-layout` when one of them is not what the engine creates; `store-unavailable`
@@ -350,7 +348,7 @@ private[clickhouse] final class TableCheck(client: ClickHouseClient, database: S
   /** Whether the table named `incarnation` is the engine's own, for the one state in which nothing else says so
     * before a table is made beside it: `incarnation` there and `control` not ([[ClickHouseEngine.laidOut]]). The
     * comparison is the one [[verify]] makes of that table, asked for it alone by one statement. Nothing is marked as
-    * verified: a start, and the first unit of an engine that was not started, read the definitions they read before.
+    * verified: [[verify]] reads the definitions it read before.
     * @throws ClickHouseFailure `store-layout` when the table is not what the engine creates; `store-unavailable`
     *   when the server did not answer, and, with the server's code for a table it does not know, when the table is
     *   not there any more: it is looked for again the next time */

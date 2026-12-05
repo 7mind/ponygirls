@@ -38,7 +38,9 @@ object StoreRefusal:
     case NotLaidOut extends Reason("store-not-laid-out")
     /** The store's layout row is not this build's ([[ManureKinds.LayoutVersion]]). `RootBindingStore.migrate`: "A
       * store whose recorded history is not a prefix of this build's is refused by the store's own failure"; and no
-      * unit of this storage that reads the layout goes on over rows another layout wrote. */
+      * unit of this storage that reads the layout goes on over rows another layout wrote. So is a store whose search
+      * index holds more jobs of its layout before the queue than the start's one unit of the binding lays out
+      * ([[ClickHouseStartup]]): no build of this storage wrote them. */
     case OtherLayout extends Reason("store-layout-unknown")
     /** `RootMigrationUnit.begin`: "Refused by the store's own failure when the store has a receipt already, whatever
       * its plan and state". */
@@ -63,3 +65,12 @@ object StoreRefusal:
       * not; `RootBindingStore.migrate`: "After a call that was refused every reader finds what it found before";
       * `RootMigrationStore`: "A failure of the store itself is raised as the store's own failure." */
     case PartlyThere extends Reason("store-partly-there")
+    /** The two rows of the store that say which payload root it belongs to, the binding's and the receipt's of a
+      * root-identity migration, are not what the start of this process accepted: a migration began or ended since,
+      * or the binding was replaced. It is the fence of a store that shows no connected client. `RootMigrationStore`:
+      * "once a receipt exists, no unit of work that may write, of [[manure.Metadata]] or of [[manure.SearchStore]],
+      * takes effect for a process whose start observed the store without that receipt; such a unit fails
+      * `root-binding-changed`, and its process ends." The unit wrote nothing. A start's unit of the binding fails so
+      * as well where the receipt is no longer the one that start observed: the start ends, and the next one
+      * observes anew. */
+    case RootBindingChanged extends Reason("root-binding-changed")

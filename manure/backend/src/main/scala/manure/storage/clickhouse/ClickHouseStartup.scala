@@ -1,0 +1,83 @@
+package manure.storage.clickhouse
+
+import cats.effect.IO
+import java.util.concurrent.atomic.AtomicReference
+import manure.{RootBindingStore,RootBindingUnit,RootOwnershipState}
+import manure.storage.RootLease
+import ponygirls.auth.clickhouse.ClickHouseAccounts
+import ponygirls.clickhouse.ClickHouseEngine
+import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+
+/** [[RootBindingStore]] of a serving storage on ClickHouse: the start-up port over the root's rows
+  * ([[ClickHouseRootBinding]], whose sentences on the binding, the layout and the mark of a start hold here as they
+  * are written there), with what the store's other parts need of a start and with what the start accepted, which the
+  * fence of the units goes by ([[RootFence]]). No configuration selects this storage yet.
+  *
+  * What it adds to each operation:
+  *
+  *  - '''`observe`''' is that port's, and this port remembers what it found of the receipt: its plan's hash and its
+  *    status, or that the store had none.
+  *  - '''`migrate`''' is that port's (the engine's tables, then the layout's row and the store's number in one
+  *    unit), and then the staged tables of the index (`engine.createTables` with them: several statements, each
+  *    repeatable). The index's tables are made only in a store of this layout: a store that the layout's unit
+  *    refuses gets none, and a call that failed between the two leaves a store that is laid out and whose next
+  *    `migrate`, which every start makes, makes them. Made again it writes nothing and takes no slot.
+  *  - '''`initialize`''' is that port's unit, the same code ([[ClickHouseRootBinding.unit]]), with three things
+  *    more in it when `work` has returned, as the port says ("`work` runs first ... then the store prepares what
+  *    the search index and the accounts need of it"). They run inside the entry of the root lease in which `work`
+  *    ran, and the root is validated again after them, before the mark is put and the block is sent: a root that
+  *    was replaced under its path while the unit prepared writes nothing. First the receipt's row is read at the
+  *    unit's head: where this port observed before, it is the receipt of that observation, by its plan's hash and
+  *    its status, or the unit fails `root-binding-changed` ([[StoreRefusal]]) and wrote nothing, neither a binding
+  *    it adopted. A start verifies its payload root against its observation, outside the store; a root-identity
+  *    migration that began or ended since is one it has not verified. Then the layout of the account kinds is
+  *    recorded, or found recorded (`ClickHouseAccounts.initialize`), and the layout of the index's rows
+  *    (`ClickHouseRetrieval.migrate`, the part of one unit): the binding, both rows and the mark are one block. In
+  *    a store whose rows this build wrote each is one read, and nothing but the mark is written. When the unit has
+  *    committed, the fence is given what the start accepted: that receipt's row; and the binding's row as `work`
+  *    last saw it, read or adopted, where `work` asked for the binding at all (a start in a mode that enforces none
+  *    does not, and has none compared).
+  *  - '''The unit holds its caller''' (`engine.writeHolding`), where that port's own lets a cancelled caller go
+  *    (`engine.write`). A start that is cancelled while its unit runs is let go only when the unit has been
+  *    answered: when its block is committed and read back, when the unit has failed, or, for a commit in doubt, at
+  *    the unit's deadline, where the answer is `outcome-unknown`. After the first two nothing of the start is on
+  *    its way to the store when the caller goes on. After `outcome-unknown` the block may still land, or its slot
+  *    be closed, while the engine resolves it: such a start is not decided for its caller by the hold, and what
+  *    decides its block for the store is the mark of the next start's unit ([[ClickHouseRootBinding]], "The mark of
+  *    a start"). A start that was cancelled has given the fence nothing, and a storage whose start has not ended
+  *    runs no unit of work that may write.
+  *
+  * Failures beside that port's. A store whose account kinds or whose index another layout wrote is refused by that
+  * adapter's own refusal, as PostgreSQL's adapter passes the account library's on: `ponygirls.auth.AccountFailure`
+  * and `ponygirls.retrieval.RetrievalError`, each `config`; the unit wrote nothing. An index without its layout's
+  * row is laid out in the unit: its row is written, and jobs of the layout before the queue, fewer than the page
+  * of 1 000 that one unit lays out, are given their rows of the queue. Where there are more, the index asks for
+  * further units, which a start's one unit of the binding does not have: no build of this storage has written such
+  * rows, each wrote the layout's row in its first start's unit, so the unit is refused `store-layout-unknown`
+  * ([[StoreRefusal]]) and wrote nothing.
+  *
+  * Where it cannot equal PostgreSQL: the bootstrap of the index is not in the unit of the binding as a whole. Its
+  * tables are made by `migrate`, outside any unit, and only its layout's row is in the unit; PostgreSQL makes the
+  * tables of the index and of the accounts inside the transaction of `initialize`.
+  *
+  * `engine`: the engine of the process. `root`: the lease of the payload root under which the service's units run.
+  * `index`: the retrieval index of the store. `fence`: what the units of this storage are judged by.
+  */
+final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root: RootLease,index: ClickHouseRetrieval,fence: RootFence) extends RootBindingStore:
+  import ManureKinds.*
+  private val port = new ClickHouseRootBinding(engine,root)
+  /** What this port's last observation found of the receipt: its plan's hash and its status, or that there was
+    * none. Nothing before the first observation. */
+  private val observed = new AtomicReference(Option.empty[Option[(String,String)]])
+  def observe(): IO[RootOwnershipState] = port.observe().flatTap(state => IO(observed.set(Some(state.migration.map(found => (found.plan.sha256,found.status))))))
+  def migrate(): IO[Unit] = port.migrate() *> engine.createTables(index.tables)
+  def initialize(work: RootBindingUnit => Unit): IO[Unit] = port.unit(work,holding = true) { (view,binding) =>
+    val receipt = view.get(Root,ReceiptKey)
+    val held = receipt.map(ManureRows.receipt).map(found => (found.plan.sha256,found.status))
+    if observed.get.exists(_ != held) then throw StoreRefusal(StoreRefusal.Reason.RootBindingChanged)
+    ClickHouseAccounts.initialize(view)
+    // The index lays out a page of jobs in a unit and asks for another unit where there are more: jobs that no build
+    // of this storage wrote, since each wrote the layout's row in its first start's unit.
+    if index.migrate(view,None).nonEmpty then throw StoreRefusal(StoreRefusal.Reason.OtherLayout)
+    RootAccepted(receipt,binding.accepted)
+  }.flatMap(accepted => IO(fence.accept(accepted)))
