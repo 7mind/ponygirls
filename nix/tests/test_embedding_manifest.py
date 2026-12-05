@@ -1,5 +1,6 @@
 """The embedding manifest module against the shared cases and a stub ASGI application; no vLLM, no network."""
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -245,6 +246,10 @@ class StartTests(unittest.TestCase):
         self.file = Path(self.temp.name) / "manifest.json"
         self.file.write_text(json.dumps(TODAY["document"], indent=1))
 
+    def checked(self):
+        """The variables of a start whose manifest file was checked as it is now."""
+        return {manifests.MANIFEST_ENVIRONMENT: str(self.file), manifests.DIGEST_ENVIRONMENT: hashlib.sha256(self.file.read_bytes()).hexdigest()}
+
     def serving(self, environment):
         with mock.patch.dict(os.environ, environment, clear=True):
             return getattr(manifests, manifests.SERVING)
@@ -260,7 +265,7 @@ class StartTests(unittest.TestCase):
         return line
 
     def test_the_middleware_vllm_takes_serves_the_manifest_of_the_file_under_vllms_key(self):
-        serving = self.serving({manifests.MANIFEST_ENVIRONMENT: str(self.file), manifests.KEY_ENVIRONMENT: KEY})
+        serving = self.serving({**self.checked(), manifests.KEY_ENVIRONMENT: KEY})
         self.assertTrue(isinstance(serving, type))
         inner = Application(*answer_of(200, b"{}"))
         middleware = serving(inner)
@@ -273,25 +278,49 @@ class StartTests(unittest.TestCase):
 
     def test_without_vllms_key_the_manifest_is_open(self):
         for environment in ({}, {manifests.KEY_ENVIRONMENT: ""}):
-            serving = self.serving({manifests.MANIFEST_ENVIRONMENT: str(self.file), **environment})
+            serving = self.serving({**self.checked(), **environment})
             self.assertEqual(exchange(serving(Application()), "GET", manifests.MANIFEST_PATH)[0]["status"], 200)
 
+    def test_only_the_bytes_that_were_checked_are_served(self):
+        checked = self.checked()
+        self.assertEqual(checked[manifests.DIGEST_ENVIRONMENT], manifests.digest(self.file.read_bytes()))
+        self.assertTrue(isinstance(self.serving(checked), type))
+        another = dict(TODAY["document"], model="another/model", details=dict(TODAY["document"]["details"], weights="b" * 64))
+        for replacement in (json.dumps(another, indent=1), json.dumps(TODAY["document"]), json.dumps(TODAY["document"], indent=1) + "\n"):
+            with self.subTest(replacement[:40]):
+                # A valid manifest, even the same document written otherwise: not the bytes that were checked.
+                self.file.write_text(replacement)
+                self.assertTrue(manifests.reported(self.file.read_bytes()).id)
+                self.assertIn("not the one that was checked", self.refused(checked))
+        self.file.write_text(json.dumps(TODAY["document"], indent=1))
+        self.assertTrue(isinstance(self.serving(checked), type))
+        right = checked[manifests.DIGEST_ENVIRONMENT]
+        for wrong in ("0" * 64, right.upper(), right[:-1], right + "0", "sha256:" + right, ""):
+            with self.subTest(wrong):
+                self.assertIn("not the one that was checked", self.refused({**checked, manifests.DIGEST_ENVIRONMENT: wrong}))
+
+    def test_a_start_that_states_no_digest_or_names_no_file_is_refused(self):
+        checked = self.checked()
+        self.assertIn(manifests.DIGEST_ENVIRONMENT, self.refused({manifests.MANIFEST_ENVIRONMENT: checked[manifests.MANIFEST_ENVIRONMENT]}))
+        self.assertIn(manifests.MANIFEST_ENVIRONMENT, self.refused({manifests.DIGEST_ENVIRONMENT: checked[manifests.DIGEST_ENVIRONMENT]}))
+        self.assertIn(manifests.MANIFEST_ENVIRONMENT, self.refused({}))
+        self.assertIn("cannot be read", self.refused({**checked, manifests.MANIFEST_ENVIRONMENT: str(self.file) + ".absent"}))
+        self.assertIn("cannot be read", self.refused({**checked, manifests.MANIFEST_ENVIRONMENT: self.temp.name}))
+
     def test_an_invalid_manifest_stops_the_start_with_one_line_that_holds_none_of_its_text(self):
+        # Who starts vLLM by hand states the digest of the file meant: a file that is no manifest is refused all the same.
         for name, document in ((case["name"], case["document"]) for case in cases["refused"]):
             with self.subTest(name):
                 self.file.write_text(json.dumps(document))
-                self.refused({manifests.MANIFEST_ENVIRONMENT: str(self.file)})
+                self.refused(self.checked())
         self.file.write_text(json.dumps({name: TODAY["document"][name] for name in manifests.IDENTITY_MEMBERS}))
-        self.assertIn("no details", self.refused({manifests.MANIFEST_ENVIRONMENT: str(self.file)}))
+        self.assertIn("no details", self.refused(self.checked()))
         self.file.write_text(json.dumps(TODAY["document"])[:-1])
-        self.assertIn("no JSON", self.refused({manifests.MANIFEST_ENVIRONMENT: str(self.file)}))
+        self.assertIn("no JSON", self.refused(self.checked()))
         self.file.write_bytes(b"")
-        self.assertIn("no JSON", self.refused({manifests.MANIFEST_ENVIRONMENT: str(self.file)}))
-
-    def test_a_missing_manifest_file_and_a_missing_variable_stop_the_start(self):
-        self.assertIn("cannot be read", self.refused({manifests.MANIFEST_ENVIRONMENT: str(self.file) + ".absent"}))
-        self.assertIn("cannot be read", self.refused({manifests.MANIFEST_ENVIRONMENT: self.temp.name}))
-        self.assertIn(manifests.MANIFEST_ENVIRONMENT, self.refused({}))
+        self.assertIn("no JSON", self.refused(self.checked()))
+        self.file.write_bytes(json.dumps(TODAY["document"]).encode() + b" " * manifests.MAX_BYTES)
+        self.assertIn("larger than its bound", self.refused({**self.checked(), manifests.DIGEST_ENVIRONMENT: manifests.digest(manifests.read(self.file))}))
 
     def test_the_module_has_no_other_attribute_that_reads_the_environment(self):
         with mock.patch.dict(os.environ, {}, clear=True):

@@ -70,7 +70,7 @@ let
           maxInputTokens = model.maxModelLength;
         };
       });
-      manifest = if role == "embedding" then { document = "${manifestDocument}"; middleware = "${manifestMiddleware}/embedding_manifest.py"; } else null;
+      manifest = if role == "embedding" then { document = "${manifestDocument}"; middleware = "${manifestMiddleware}/embedding_manifest.py"; hfOverrides = { }; } else null;
       container = model.backend == "container";
       cache = "/var/cache/${unit}";
       runtime = "/run/${unit}";

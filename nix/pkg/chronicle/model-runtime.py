@@ -153,8 +153,12 @@ def ready(url, model, key, timeout):
             time.sleep(1)
 
 
+# The options of vLLM that the launcher alone sets when its server reports a manifest.
+OWNED_OPTIONS = ("hf-overrides", "pooler-config", "api-key", "middleware")
 # The members of a model's configuration by which vLLM decides what `dimensions` a request may name.
 DIMENSION_OVERRIDES = ("matryoshka_dimensions", "is_matryoshka", "embedding_size")
+# What vLLM's argument parser takes for a negative number: the one kind of value it accepts that begins with a dash.
+NEGATIVE_NUMBER = re.compile(r"-\d+|-\d*\.\d+")
 
 
 def dimension_settings(document):
@@ -174,15 +178,49 @@ def dimension_settings(document):
     return declared, pooler
 
 
+def refuse_second_sources(vllm):
+    """Refuses a vLLM configuration (a JSON object) that could set an option of OWNED_OPTIONS, set any option by
+    something else than a key, or take an argument of the launcher for a value of its own.
+
+    vLLM makes arguments of the file (vllm/utils/argparse_utils.py, load_config_file): `--key` for every key, then
+    its value as one argument, or every item of a list as one argument each; nothing follows the key of a `true`.
+    Its parser reads every argument that begins with a dash as an option, whichever of the two it came from
+    (parse_args there, then argparse): the part before `=` names the option and the rest is its value; underscores
+    before the first `.` count as dashes; `--name.member` sets a member of the option `name` to the argument after
+    it, whatever that is; and any beginning of an option's name that no other option shares is that option. So four
+    things are refused. A key with `=`: it carries a value. A value that begins with a dash and is no negative
+    number: the parser would read an option in it. A key with `.` whose value is `true`: its value would be the
+    next argument, the launcher's `--middleware` after the file's last key. A key whose name, up to its first `.`
+    and with dashes for underscores, is the beginning of an owned option's name: no option of vLLM 0.32 is itself
+    such a beginning, so this refuses only what the parser would take for the owned option or refuse as ambiguous.
+    A refusal names the key up to its `=` and never a value."""
+    for key, value in vllm.items():
+        shown = repr(key.split("=", 1)[0])
+        if "=" in key:
+            raise ModelError(f"With an embedding manifest a key of the vLLM configuration carries no value after '=': key {shown}")
+        name = key.split(".", 1)[0].replace("_", "-")
+        owned = next((option for option in OWNED_OPTIONS if name and option.startswith(name)), None)
+        if owned is not None:
+            raise ModelError(f"With an embedding manifest the launcher alone sets {owned}, which a key of the vLLM configuration names: key {shown}")
+        if "." in key and value is True:
+            raise ModelError(f"With an embedding manifest a key of the vLLM configuration that names a member has a value of its own, not true: key {shown}")
+        values = value if isinstance(value, list) else [] if isinstance(value, (bool, dict)) else [value]
+        if any(len(text) > 1 and text.startswith("-") and NEGATIVE_NUMBER.fullmatch(text) is None for text in map(str, values)):
+            raise ModelError(f"With an embedding manifest no value of the vLLM configuration may read as an option: key {shown}")
+
+
 def manifest_launch(config, spec):
     """What `serve` adds for the manifest its configuration names: (arguments of vLLM, environment). None named: none.
 
+    A manifest is named by an object of `document` (the file), `middleware` (the module vLLM loads) and `hfOverrides`
+    (the members of vLLM's `--hf-overrides` the operator needs, an object that may be empty).
+
     Refused unless the manifest is one a server reports, its weights are the identity of the verified list `spec`,
-    and its model is the name the vLLM configuration serves. The configuration is read as JSON, which it must then
-    be: it may set no API key (the key of the manifest's guard and of vLLM is the credential alone), and neither
-    Matryoshka widths, an embedding size nor a pooler dimension (dimension_settings alone decides them). The
-    overrides and the pooler configuration it has are passed again with the derived members, because an option on
-    the command line replaces the configuration's whole value."""
+    and its model is the name the vLLM configuration serves. That configuration is read as JSON, which it must then
+    be, and is no second source of what the launcher sets (refuse_second_sources): `--middleware`; `--hf-overrides`,
+    the operator's members with those dimension_settings derives, which the operator's may not name; and
+    `--pooler-config`, the derived member alone. The API key is the credential's and no option at all. The
+    middleware is told the digest of the bytes that were checked here, and serves no others."""
     named = config["manifest"]
     if named is None:
         return [], {}
@@ -191,7 +229,8 @@ def manifest_launch(config, spec):
     module = importlib.util.module_from_spec(loader)
     loader.loader.exec_module(module)
     try:
-        document = module.load(named["document"]).document
+        data = module.read(named["document"])
+        document = module.reported(data).document
     except module.ManifestError as error:
         raise ModelError(f"Embedding manifest refused: {error}") from None
     if document["details"]["weights"] != identity(spec):
@@ -202,6 +241,7 @@ def manifest_launch(config, spec):
         raise ModelError("With an embedding manifest the vLLM configuration must be JSON") from None
     if not isinstance(vllm, dict):
         raise ModelError("With an embedding manifest the vLLM configuration must be a JSON object")
+    refuse_second_sources(vllm)
     # vLLM reads an option's name with underscores as the one with dashes.
     options = {name.replace("_", "-"): value for name, value in vllm.items()}
     if len(options) != len(vllm):
@@ -209,22 +249,21 @@ def manifest_launch(config, spec):
     served = options.get("served-model-name")
     if document["model"] not in (served if isinstance(served, list) else [served]):
         raise ModelError("Embedding manifest names another model than the vLLM configuration serves")
-    if "api-key" in options:
-        raise ModelError("With an embedding manifest the API key is the credential alone, not an option of the vLLM configuration")
-    overrides, pooler = options.get("hf-overrides", {}), options.get("pooler-config", {})
-    if not isinstance(overrides, dict) or not isinstance(pooler, dict):
-        raise ModelError("The vLLM configuration's overrides and pooler configuration must be JSON objects")
-    if any(name in overrides for name in DIMENSION_OVERRIDES) or "dimensions" in pooler:
-        raise ModelError("With an embedding manifest the vLLM configuration must not set Matryoshka dimensions, an embedding size or pooler dimensions")
+    operator = named["hfOverrides"]
+    if not isinstance(operator, dict):
+        raise ModelError("The overrides named with an embedding manifest must be a JSON object")
+    derived = next((name for name in DIMENSION_OVERRIDES if name in operator), None)
+    if derived is not None:
+        raise ModelError(f"The overrides named with an embedding manifest must not set what the launcher derives from it: {derived}")
     declared, cut = dimension_settings(document)
     arguments = ["--middleware", f"{middleware.stem}.{module.SERVING}"]
-    if declared:
-        arguments.extend(["--hf-overrides", json.dumps({**overrides, **declared}, sort_keys=True)])
+    if operator or declared:
+        arguments.extend(["--hf-overrides", json.dumps({**operator, **declared}, sort_keys=True)])
     if cut:
-        arguments.extend(["--pooler-config", json.dumps({**pooler, **cut}, sort_keys=True)])
+        arguments.extend(["--pooler-config", json.dumps(cut, sort_keys=True)])
     inherited = os.environ.get("PYTHONPATH")
     path = str(middleware.parent) + (os.pathsep + inherited if inherited else "")
-    return arguments, {module.MANIFEST_ENVIRONMENT: named["document"], "PYTHONPATH": path}
+    return arguments, {module.MANIFEST_ENVIRONMENT: named["document"], module.DIGEST_ENVIRONMENT: module.digest(data), "PYTHONPATH": path}
 
 
 def container_command(config, config_path, uid, gid, groups, credentials):

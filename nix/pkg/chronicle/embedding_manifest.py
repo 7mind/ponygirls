@@ -5,9 +5,8 @@ and the launcher (`model-runtime.py`) reads a manifest with it before it starts 
 
 The document is `embedding-manifest-v1`. Its members, its bounds and its id are those of the services' reader,
 `shared/retrieval-core/src/main/scala/ponygirls/retrieval/EmbeddingManifest.scala`; both pass the cases of
-`shared/retrieval-core/src/test/resources/embedding-manifest-cases.json`. This reader is the stricter one where the
-two could differ: a number is whole only when it is written without fraction or exponent, a member is named once, and
-every text is Unicode text.
+`shared/retrieval-core/src/test/resources/embedding-manifest-cases.json`. Beyond the format this reader refuses a
+document that names a member twice: what it serves is then what every reader takes it for.
 """
 import hashlib
 import hmac
@@ -37,6 +36,8 @@ WEIGHTS = re.compile("[0-9a-f]{64}")
 
 # The variable that names the manifest file a server reports.
 MANIFEST_ENVIRONMENT = "CHRONICLE_EMBEDDING_MANIFEST"
+# The variable that states the SHA-256 (digest) of that file's bytes as they were checked before the start.
+DIGEST_ENVIRONMENT = "CHRONICLE_EMBEDDING_MANIFEST_SHA256"
 # The variable vLLM takes its API key from when no `--api-key` option is given.
 KEY_ENVIRONMENT = "VLLM_API_KEY"
 # The module attribute vLLM is given as its middleware.
@@ -154,14 +155,18 @@ def reported(data):
     return manifest
 
 
-def load(path):
-    """The manifest a server reports, of the file at `path`."""
+def read(path):
+    """The bytes of the manifest file at `path`, no more than one beyond the bound (which `reported` then refuses)."""
     try:
         with open(path, "rb") as stream:
-            data = stream.read(MAX_BYTES + 1)
+            return stream.read(MAX_BYTES + 1)
     except OSError:
         raise ManifestError("the manifest file cannot be read") from None
-    return reported(data)
+
+
+def digest(data):
+    """What DIGEST_ENVIRONMENT states of a manifest file's bytes."""
+    return hashlib.sha256(data).hexdigest()
 
 
 class ManifestMiddleware:
@@ -228,15 +233,21 @@ def __getattr__(name):
     """`Serving`, the middleware class of the manifest the environment names.
 
     vLLM takes this attribute while it builds its application: after the model is loaded, before it listens. The file
-    MANIFEST_ENVIRONMENT names is read then, once; a missing variable or file and an invalid manifest end the process
-    there with one line, where a failure in the class's constructor would be taken by the server for an application
-    without start-up protocol and leave it listening. The key is the one vLLM itself takes from KEY_ENVIRONMENT.
+    MANIFEST_ENVIRONMENT names is read then, once, and must be the file that was checked before the start: its bytes
+    have the digest DIGEST_ENVIRONMENT states (the launcher states it of the bytes it validated against the weights
+    and the served model; who starts vLLM by hand states it of the file meant). A missing variable or file, bytes of
+    another digest and an invalid manifest end the process there with one line, where a failure in the class's
+    constructor would be taken by the server for an application without start-up protocol and leave it listening.
+    The key is the one vLLM itself takes from KEY_ENVIRONMENT.
     """
     if name != SERVING:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     try:
         _check(MANIFEST_ENVIRONMENT in os.environ, f"{MANIFEST_ENVIRONMENT} names no manifest file")
-        manifest = load(os.environ[MANIFEST_ENVIRONMENT])
+        _check(DIGEST_ENVIRONMENT in os.environ, f"{DIGEST_ENVIRONMENT} states no SHA-256 of the manifest file")
+        data = read(os.environ[MANIFEST_ENVIRONMENT])
+        _check(digest(data) == os.environ[DIGEST_ENVIRONMENT], "the manifest file is not the one that was checked (its SHA-256 is another)")
+        manifest = reported(data)
     except ManifestError as error:
         raise SystemExit(f"Embedding manifest refused: {error}") from None
     key = os.environ.get(KEY_ENVIRONMENT)
