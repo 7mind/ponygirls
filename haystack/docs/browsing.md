@@ -66,8 +66,10 @@ continuation cursor. After the refusal of a batch of a query that names no mode,
 and after the refusal of a continuation cursor itself (`invalid-cursor`, also
 in a reload of the loaded rows), the same batch is not offered again: **Search
 again** asks for the query from its first result (see "Search text, modes and
-the cards"). Responses from superseded searches or sort orders cannot replace
-or append to the active result set.
+the cards"). While such a failure of a reload stands, **Records changed ·
+Show**, which would repeat the reload, is not offered either. Responses from
+superseded searches or sort orders cannot replace or append to the active
+result set.
 
 ## Search text, modes and the cards
 
