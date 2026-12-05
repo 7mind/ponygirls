@@ -9,17 +9,6 @@ export const VECTOR_FORM_VERSION = 1;
  *  the tables without it. */
 export const VECTOR_TABLE_PREFIX = 'vector';
 
-/** The table that records, for a space, the file that caches its graph: the generation that names the file, the
- *  greatest vector id and the number of keys the file holds, the SHA-256 of its bytes, and what the graph was built
- *  under. Its name has the prefix of the vector tables, so it goes when they go; a row goes with its space, also
- *  where the space is deleted by code that does not know this table. */
-export const VECTOR_GRAPH_TABLE = 'vector_graph';
-export const VECTOR_GRAPH_SCHEMA = `
-  CREATE TABLE ${VECTOR_GRAPH_TABLE}(
-    space INTEGER PRIMARY KEY REFERENCES vector_space(id) ON DELETE CASCADE, generation INTEGER NOT NULL, last_id INTEGER NOT NULL,
-    keys INTEGER NOT NULL, digest TEXT NOT NULL, built TEXT NOT NULL) STRICT;
-`;
-
 // Ids are never used again (AUTOINCREMENT): a graph index built from them must not take a later vector for an
 // earlier one. `chunk_start` finds the chunk a vector names without reading every chunk of its document.
 export const VECTOR_SCHEMA = `
@@ -30,7 +19,6 @@ export const VECTOR_SCHEMA = `
     start INTEGER NOT NULL, length INTEGER NOT NULL, value BLOB NOT NULL, UNIQUE(space, key, start, length)) STRICT;
   CREATE INDEX vector_key ON vector(key);
   CREATE INDEX IF NOT EXISTS chunk_start ON chunk(document, start);
-  ${VECTOR_GRAPH_SCHEMA}
 `;
 /** The highest id a vector was ever given. SQLite forgets it when the table is dropped, so it is carried over. */
 export const SELECT_HIGHEST_VECTOR_ID = "SELECT seq FROM sqlite_sequence WHERE name = 'vector'";
@@ -40,6 +28,12 @@ export const SELECT_VECTOR_VERSION = 'SELECT stored_form, chunk_rule FROM vector
 
 /** A document put under a key takes away the vectors made from another text of that key. */
 export const DELETE_VECTORS_OF_OTHER_DIGESTS = 'DELETE FROM vector WHERE key = ? AND digest <> ?';
+/** The vectors that were kept for a text that the index did not hold, and are live again now that it is put again.
+ *  They are deleted and stored anew, in the order of their ids, so that each has a new id: an id is live once, and
+ *  whoever read up to an id has missed nothing below it. */
+export const SELECT_VECTORS_OF_DOCUMENT = 'SELECT space, start, length, value FROM vector WHERE key = ? AND digest = ? ORDER BY id';
+export const DELETE_VECTORS_OF_DOCUMENT = 'DELETE FROM vector WHERE key = ? AND digest = ?';
+export const INSERT_VECTOR = 'INSERT INTO vector(space, key, digest, start, length, value) VALUES(?, ?, ?, ?, ?, ?)';
 /** A document removed takes its vectors with it. */
 export const DELETE_VECTORS_OF_KEY = 'DELETE FROM vector WHERE key = ?';
 
