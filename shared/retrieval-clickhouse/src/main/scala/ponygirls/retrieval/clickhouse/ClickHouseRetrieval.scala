@@ -224,11 +224,13 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
   def indexState(view: ReadView, now: Instant): IndexState = new RetrievalViews(this, view).indexState(now, None)
   /** The index's probe for a writer loop of the models' readings: each `state` is [[indexState]] at the instant
     * `clock` gives, in one unit of `engine` that only reads, which does not wait for the writers' queue. `deadline`
-    * is the statement's own bound (`SnapshotQuery.within`): the server ends a statement that outlasts it, so a probe
-    * that its caller gave up does not keep the server working beyond `deadline`, and the probe fails
-    * `unit-too-long`. A mounting service gives the loop's own wait (`ModelReadingsWriter.ProbeDeadline`). It answers
+    * is the statement's own bound (`SnapshotQuery.within`), sent in whole milliseconds: the server
+    * ends a statement that has run that long, and the probe fails `unit-too-long`. The bound is of that statement:
+    * the unit's opening read comes before it under the engine's own bound of every statement, so a probe that its
+    * caller gave up can keep the server working for that read and then for up to `deadline`. A mounting service gives the loop's own wait (`ModelReadingsWriter.ProbeDeadline`). It answers
     * numbers or fails, never None. `config` for an index without a profile (a service without an embedding block
-    * gives `IndexProbe.none`) and for a deadline that is no whole number of milliseconds, at least one. A deadline
+    * gives `IndexProbe.none`) and for a deadline that is not at least a millisecond and whole milliseconds to the
+    * microsecond; what a deadline has below a microsecond is dropped, which never makes the bound longer. A deadline
     * beyond what `engine` lets a statement run is refused by the engine at each probe, before anything is sent. */
   def probe(engine: ClickHouseEngine, clock: IO[Instant], deadline: FiniteDuration): IndexProbe = {
     RetrievalChecks(profile.nonEmpty, "config", IndexState.NoProfile)

@@ -573,5 +573,13 @@ The coordinator's, of 2026-12-05 (`unit-V2-partB.md` of the campaign, and its me
   whole number as the browser reads it, not a "safe" one. "1 call". The return to "Embedding" is of a summary that
   shows "Performance" without the annotation model. The recorder counts a call's usage as a whole, so the average
   over `usageCalls` is exact.
+- **After the last check of "Model: Annotation"** (`evidence/V2/review-annotation-2.md`). A count of a point is null
+  exactly in a gap, and a count is at most 2^63: another answer is the shape error. Stated as limits, not corrected:
+  a call at a minute's edge can have its numbers in two minutes; sums beyond 2^53 − 1 are rounded. The host's place
+  is read before the layout is changed (found by the first dashboard that mounted the view).
+- **After the coordinator looked at the gallery.** No header and no cell of a table "Data" is cut: the columns are as
+  wide as their content and a header wraps (the mockups' one open table has equal columns). The annotation model's
+  Throughput table is headed "Calls", "Reported", "Tokens", "Per second". The audit opens every "Data" of every
+  scenario at the three widths.
 - **The author's own choices** marked "(mine; …)" stand, with two notes: an age is counted against the answer's `at`
   and changes when an answer arrives; the selected range is not in the address.

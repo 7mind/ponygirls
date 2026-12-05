@@ -64,7 +64,7 @@ final class ClickHouseIndexProbeSuite extends ServerSuite {
     })
   }
 
-  store.test("the server ends a statement of the probe that is not done at the probe's deadline, when the deadline has passed and not before, and the probe fails unit-too-long; over the wire as it is the same probe answers") { db =>
+  store.test("a timeout of the statement under the probe's bound is the probe's unit-too-long, shown on a stand-in statement: the server ends one that is not done at the bound, when the bound has passed and not before; over the wire as it is the same probe answers. How long the probe's own statement runs is not asserted") { db =>
     val index = new ClickHouseRetrieval("probed", Some(profile), CandidatePolicy.candidatesPerLeg, None)
     val Short = 300.millis
     val slow = new Outlasting(db.wire(), "0.300")
@@ -105,7 +105,7 @@ final class ClickHouseIndexProbeSuite extends ServerSuite {
     })
   }
 
-  store.test("a probe needs an index with a profile and a deadline of whole milliseconds, at least one, else config; a deadline beyond what the engine lets a statement run is refused at the probe, before its statement is sent") { db =>
+  store.test("a probe needs an index with a profile and a deadline of whole milliseconds, at least one, else config; what a deadline has below a microsecond is dropped: a millisecond and a nanosecond is taken and sent as a millisecond; a deadline beyond what the engine lets a statement run is refused at the probe, before its statement is sent") { db =>
     val index = new ClickHouseRetrieval("probed", Some(profile), CandidatePolicy.candidatesPerLeg, None)
     val wire = new RecordingWire(db.wire())
     run(over(db, index, wire).use { engine =>
@@ -114,11 +114,15 @@ final class ClickHouseIndexProbeSuite extends ServerSuite {
       assertEquals(refusal(intercept[RetrievalError](unprofiled.probe(engine, IO.pure(At), 1.second))), "config")
       for {
         unread <- engine.read(view => unprofiled.indexState(view, At)).attempt
+        before <- IO(wire.requests.size)
+        _ <- index.probe(engine, IO.pure(At), 1.milli + 1.nano).state.attempt
+        sent <- IO(wire.requests.drop(before).last.query.filter(_._1 == Bound))
         beyond <- index.probe(engine, IO.pure(At), ServerSuite.Statements.serverSeconds.seconds + 1.milli).state.attempt
       } yield {
         assertEquals(unread.left.map(refusal), Left("config"))
+        assertEquals(sent, List(Bound -> "0.001"))
         assert(beyond.left.exists(_.isInstanceOf[IllegalArgumentException]), beyond.toString)
-        assert(wire.requests.forall(request => !kinds(request).contains(Names.Source)), "no statement over the sources was sent")
+        assertEquals(wire.requests.count(request => kinds(request).contains(Names.Source)), 1, "no statement over the sources was sent but that of the millisecond and a nanosecond")
       }
     })
   }

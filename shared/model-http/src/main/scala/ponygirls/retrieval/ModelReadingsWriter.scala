@@ -12,8 +12,8 @@ trait IndexProbe {
   /** The index's state now, in whole sources; None for a service whose index has nothing to embed with. It is
     * bounded by its own store's bounds; the writer loop waits [[ModelReadingsWriter.ProbeDeadline]] for it and goes
     * on without it. The shared index's probes ([[IndexProbe.memory]], `PostgresRetrieval.probe`,
-    * `ClickHouseRetrieval.probe`) answer numbers or fail, and their stores end the probe's one statement at the
-    * deadline they are made with. */
+    * `ClickHouseRetrieval.probe`) answer numbers or fail, and the two SQL stores end the probe's one statement
+    * when it has run for the deadline the probe is made with. */
   def state: IO[Option[IndexState]]
 }
 object IndexProbe {
@@ -22,7 +22,8 @@ object IndexProbe {
     def state: IO[Option[IndexState]] = IO.pure(None)
   }
   /** The probe of the in-memory index: each `state` is [[MemoryRetrieval.indexState]] at the instant `clock` gives,
-    * one unit of work that only reads. Nothing bounds it: the index answers at once. `config` for an index without a
+    * one unit of work that only reads: one pass over the index's rows under their monitor, which nothing bounds
+    * and nothing interrupts, so `state` ends when the pass has. `config` for an index without a
     * profile, which has no state to tell: a service without an embedding block gives [[none]]. The probes of the
     * other stores of the shared index are `probe` of their classes (`PostgresRetrieval`, `ClickHouseRetrieval`),
     * which state the same numbers. */
