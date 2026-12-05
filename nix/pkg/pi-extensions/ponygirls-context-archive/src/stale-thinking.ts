@@ -5,8 +5,6 @@ const ANTHROPIC_API = "anthropic-messages";
 const THINKING = "thinking";
 const TEXT = "text";
 const TOOL_CALL = "toolCall";
-const DROP_REPORT = "anthropic_input_transformations";
-const THINKING_DROPPED = "thinking_dropped";
 /** A message of one of these roles continues a turn; a message of any other role begins one. */
 const TURN_ROLES: ReadonlySet<unknown> = new Set(["assistant", "toolResult", "system"]);
 
@@ -52,13 +50,6 @@ function isSentBesides(item: unknown): boolean {
 function isPlainData(value: object): boolean {
   return Object.getPrototypeOf(value) === Object.prototype && Reflect.ownKeys(value).length === Object.keys(value).length;
 }
-/** Whether the API said with this answer that it dropped a thinking block of the request. */
-function reportsDrop(answer: Answer): boolean {
-  const diagnostics: unknown = answer.diagnostics;
-  return Array.isArray(diagnostics) && diagnostics.some((diagnostic: unknown) => record(diagnostic) && diagnostic.type === DROP_REPORT &&
-    record(diagnostic.details) && Array.isArray(diagnostic.details.transformations) &&
-    diagnostic.details.transformations.some((item: unknown) => record(item) && item.type === THINKING_DROPPED));
-}
 
 /**
  * The answers with the `wanted` timestamps, by one walk of the branch from its end. The walk ends at the entry the
@@ -72,7 +63,6 @@ function sightings(branch: SessionEntry[], wanted: ReadonlySet<number>): Map<num
   /** The targets of the edits met whose entry the walk has not reached, each with the number of answers met by then. */
   const awaited = new Map<string, number>();
   let compacted = false;
-  let reported = false;
   let firstKept: string | undefined;
   for (let index = branch.length - 1; index >= 0; index--) {
     const entry = branch[index];
@@ -90,13 +80,10 @@ function sightings(branch: SessionEntry[], wanted: ReadonlySet<number>): Map<num
         if (since < met.length) met[since].reach = met.length;
       }
       const message = entry.message;
-      if (isAnswer(message)) {
-        reported = reported || (message.api === ANTHROPIC_API && reportsDrop(message));
-        if (wanted.has(message.timestamp)) {
-          const sighting = { stale: compacted || reported, reach: 0 };
-          found.set(message.timestamp, found.has(message.timestamp) ? null : sighting);
-          met.push(sighting);
-        }
+      if (isAnswer(message) && wanted.has(message.timestamp)) {
+        const sighting = { stale: compacted, reach: 0 };
+        found.set(message.timestamp, found.has(message.timestamp) ? null : sighting);
+        met.push(sighting);
       }
     }
     if (entry.id === firstKept) break;
@@ -112,11 +99,12 @@ function sightings(branch: SessionEntry[], wanted: ReadonlySet<number>): Map<num
 }
 
 /**
- * The request without the thinking blocks of its stale answers (owner decision Q419). An answer is stale when its
- * entry carries the API's report of a dropped thinking block, or when after its entry the walked part of the branch
- * holds an answer with such a report, a compaction, or a context edit of a message entry of that part that stands
- * before the answer. The walked part begins at the entry the latest compaction keeps first. The rule goes by what
- * the branch holds, not by the API's own check: a block written before a report may be one the API still accepts.
+ * The request without the thinking blocks of its stale answers (owner decision Q419). An answer is stale when after
+ * its entry the walked part of the branch holds a compaction, or a context edit of a message entry of that part that
+ * stands before the answer. The walked part begins at the entry the latest compaction keeps first. The API's reports
+ * (`anthropic_input_transformations`) are not read: its check of a block does not depend on the thinking blocks
+ * before it, and while a block it drops costs nothing to leave out, one it still accepts makes the provider rewrite
+ * its prompt cache from that block on.
  *
  * Only an `anthropic-messages` answer of a finished turn is stripped, never the last answer, and only of its thinking
  * items that are redacted or signed. An answer that would keep neither a tool call nor text is not touched: unless an
