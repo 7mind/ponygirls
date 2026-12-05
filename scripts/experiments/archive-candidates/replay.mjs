@@ -9,6 +9,8 @@
  *   PI_SDK_ROOT=... node replay.mjs sim ARCHIVE_TS SESSION.jsonl TRACE.json CALIBRATION.json OUT.json [POLICIES|all] [SCALES]
  *   node replay.mjs report SIM_DIR VERIFY_DIR CALIBRATION.json TRACE_DIR
  *   node replay.mjs sensitivity GRID_DIR LABEL=DIR ...
+ * Diagnostics over one session: `follow ARCHIVE_TS SESSION TRACE CALIBRATION POLICY` (a cell's compactions beside the
+ * session's), `overflows ARCHIVE_TS SESSION TRACE CALIBRATION POLICIES` (every compaction by overflow with what Pi saw).
  * ARCHIVE_TS is ponygirls-context-archive/src/archive.ts; its planner runs unchanged, only its policy object varies.
  * Reads session files, writes numbers, entry ids and model names; never message text. No model, no network.
  */
