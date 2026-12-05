@@ -295,10 +295,10 @@ final class StagedGenerationTest extends munit.FunSuite {
     }
     archive.ingest("a",request(text+"q",Some(archive.headSnapshot("a",first.sessionId).source),1)); published()
     // One step of the search-only retirement the switch recorded, then a rebuild's switch asks for the payload.
-    var cursor=db.transaction(PassageStorage.retireStep(_,old,PassageStorage.Retirement.start))
+    var cursor=db.transaction(PassageStorage.retireStep(_,old,PassageStorage.Retirement.start)).next
     assert(cursor.nonEmpty)
     Fixtures.rebuild(db,"a"); published()
-    while(cursor.nonEmpty) cursor=db.transaction(PassageStorage.retireStep(_,old,cursor.get))
+    while(cursor.nonEmpty) cursor=db.transaction(PassageStorage.retireStep(_,old,cursor.get)).next
     db.transaction { c =>
       List("ch_chunks","ch_problem_pieces","ch_problem_passages","ch_problem_spans","ch_generation_tags","ch_search_chunks","ch_generation_retirements").foreach(table =>
         assertEquals(Sql.one(c,s"SELECT count(*) FROM $table WHERE generation=?",old)(_.getInt(1)),Some(0),table))
