@@ -106,13 +106,15 @@ import { openVectors } from '@ponygirls/pi-search';
 const vectors = openVectors(index, { id: spaceId, dimensions: 768 });
 const chunks = vectors.missing(64);                       // chunks of the index without a vector in this space
 vectors.put(chunks.map((chunk, at) => ({ chunk, vector: embedded[at] })));
-vectors.exact(queryVector, 10, { kind: 'all' });          // [{ chunk: { key, start, length }, score }, ...]
+vectors.exact(queryVector, 10, { kind: 'all' });          // [{ chunk: { key, digest, start, length }, score }, ...]
 ```
 
 **What a vector belongs to.** A vector is stored for a space, a document's key and digest, and a chunk's start and
 length. It is live while the index has a document of that key with that digest and a chunk of that start and
-length. Only live vectors are counted, ranked, read or reported. `put` reads the digest from the index at the moment
-it stores, so a vector is stored for the text the index holds then.
+length. Only live vectors are counted, ranked, read or reported. A chunk is named everywhere with its digest
+(`ChunkRef`: key, digest, start, length): `missing` gives the digest of the text to embed, and `put` stores a vector
+only while the index still holds that text under the key. A document replaced while its text was being embedded
+refuses the vector, also where the new text has a chunk at the same start and length.
 
 **When a document goes, its vectors go.** `put` of a document deletes, in its transaction, the vectors stored under
 that key for another digest, in every space; `remove` deletes those of the key. Both do so whether or not the index
@@ -128,12 +130,15 @@ floats. A platform that is not little-endian is refused.
 
 **Ids.** A stored vector has an id that is assigned once, ascending over all spaces of an index, and never used
 again. A second vector for a chunk deletes the first and gets a new id, so an id never comes to mean another vector.
+The highest id given is carried over when the vectors are removed for other versions. A transaction that is taken
+back takes its ids back with it, and they are given again; no one has seen them, because `read`, the only call that
+returns an id, is refused inside a transaction (`read-in-transaction`).
 
 **`put(vectors)`** stores one vector for each chunk named, all or none, also inside a transaction of the caller's
 that goes on after a refusal. A `VectorRefusal` with its `reason` is thrown, and nothing stored, for: more than
 1,024 vectors (`too-many-vectors`, `MAX_VECTOR_BATCH`); a vector of another length than the space's dimensions
 (`wrong-dimensions`); a component that is not finite (`not-finite`); nothing but zeros (`zero-vector`); a chunk that
-is not a chunk of the index now (`not-a-chunk`).
+is not, by key, digest, start and length, a chunk of the index now (`not-a-chunk`).
 
 **`missing(limit)`** is the first `limit` chunks of the index without a live vector in the space, by key (by code
 point), then start. **`counts(scope)`** is the chunks in scope and how many of them have one. `limit` is 1 to 1,024.
@@ -145,15 +150,15 @@ scores by key (by code point), then start. `k` is 1 to 100 (`k-out-of-range`). I
 1,024 by ascending id inside one read transaction, and keeps only the best `k` between pages.
 
 **`read(afterId, limit)`** returns up to `limit` (1 to 1,024) live stored vectors of the space with an id above
-`afterId`, ids ascending, each with its chunk. **`live(ids)`** returns those of `ids` that are the id of a live
-vector of the space; anything else in `ids` is left out.
+`afterId`, ids ascending, each with its chunk. It is refused inside a transaction (above, Ids). **`live(ids)`**
+returns those of `ids` that are the id of a live vector of the space; anything else in `ids` is left out.
 
 **Spaces.** A space is named by its id (a string under the bounds of a key) and has one number of dimensions. It is
 held from its first `put` until it is dropped. `openVectors` writes nothing; it refuses a space that the index holds
 with another number of dimensions (`space-of-other-dimensions`), and so does every later call. Spaces do not see
 each other's vectors or ids. `vectorSpaces(index)` lists the held spaces by id with the number of their live
 vectors; `dropVectorSpace(index, id)` deletes a space with its vectors, after which the id can be held with another
-number of dimensions.
+number of dimensions. An id that no space is held under, or that no space can have, deletes nothing.
 
 **Scope, transactions and connections** are those of the store: a scope is filtered inside SQLite, every call is
 one transaction or part of the caller's, and what one connection commits another reads.
