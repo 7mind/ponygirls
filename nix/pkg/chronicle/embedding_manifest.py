@@ -96,12 +96,14 @@ def space_id(model, revision, dimensions, send_dimensions, query_prefix, documen
 
 class Manifest:
     """A valid manifest: `document`, its members in the format's order (`details` absent when there are none); `id`,
-    the id of its embedding space; `body`, the document as compact JSON in UTF-8."""
+    the id of its embedding space; `body`, the document in UTF-8 as it is served: the very bytes a reported manifest
+    was read from, so that one digest names what was checked, what is read at the start and what is answered; else
+    the document as compact JSON."""
 
-    def __init__(self, document):
+    def __init__(self, document, body):
         self.document = document
         self.id = space_id(*(document[name] for name in IDENTITY_MEMBERS[1:]))
-        self.body = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.body = body
 
 
 def parse(document):
@@ -137,7 +139,7 @@ def parse(document):
                "the manifest's Matryoshka widths are invalid")
         _check(dimensions == native or dimensions in widths, "the manifest's dimensions are neither native nor a Matryoshka width")
         valid["details"] = {name: details[name] for name in DETAIL_MEMBERS}
-    return Manifest(valid)
+    return Manifest(valid, json.dumps(valid, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 def _object(pairs):
@@ -147,7 +149,8 @@ def _object(pairs):
 
 
 def reported(data):
-    """The manifest a server reports, of the bytes of its document: at most MAX_BYTES of UTF-8, valid, with details."""
+    """The manifest a server reports, of the bytes of its document: at most MAX_BYTES of UTF-8, valid, with details.
+    Its body is `data`."""
     _check(len(data) <= MAX_BYTES, "the manifest is larger than its bound")
     try:
         document = json.loads(data.decode("utf-8"), object_pairs_hook=_object)
@@ -158,7 +161,7 @@ def reported(data):
     manifest = parse(document)
     _check("details" in manifest.document, "the manifest has no details: a server states them")
     _check(len(manifest.body) <= MAX_BYTES, "the manifest is larger than its bound")
-    return manifest
+    return Manifest(manifest.document, data)
 
 
 def read(path):
@@ -178,9 +181,9 @@ def digest(data):
 class ManifestMiddleware:
     """ASGI middleware of a server that reports `manifest`.
 
-    A GET of MANIFEST_PATH is answered with the document, and no other method is served there. Every answer of status
-    200 to a POST of EMBEDDINGS_PATH gets the header SPACE_HEADER with the manifest's id; no other answer does, and
-    no body is read or changed.
+    A GET of MANIFEST_PATH is answered with the manifest's body, and no other method is served there. Every answer of
+    status 200 to a POST of EMBEDDINGS_PATH gets the header SPACE_HEADER with the manifest's id; no other answer
+    does, and no body is read or changed.
 
     vLLM puts the middleware of its `--middleware` option outside its own, its authentication among them, so a request
     this class answers never reaches vLLM's check. The manifest is therefore guarded here, by vLLM's rule: with a

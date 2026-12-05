@@ -53,6 +53,7 @@ let
     };
   };
   annotation = evaluated.systemd.services.chronicle-model-annotation;
+  embedding = evaluated.systemd.services.chronicle-model-embedding;
   weights = evaluated.systemd.services.chronicle-model-annotation-weights;
   native = invalid { smind.services.chronicle.models.annotation.backend = "native"; };
   badImage = invalid { smind.services.chronicle.models.annotation.image = "vllm/vllm-openai:latest"; };
@@ -94,6 +95,9 @@ assert builtins.elem "chronicle-model-embedding.service" evaluated.systemd.servi
 assert builtins.elem "chronicle-model-annotation-weights.service" annotation.requires;
 assert builtins.elem "chronicle.service" annotation.before;
 assert annotation.serviceConfig.ExecStartPost != "";
+# `ready` is given the configuration the unit starts with: for the embedding role the one that names the manifest, of
+# which `ready` then requires that the started server serves it and stamps a probe's answer.
+assert lib.all (unit: lib.hasSuffix " ready ${lib.last (lib.splitString " " unit.serviceConfig.ExecStart)}" unit.serviceConfig.ExecStartPost) [ annotation embedding ];
 assert annotation.serviceConfig.Restart == "on-failure";
 assert annotation.serviceConfig.User == "root";
 assert annotation.serviceConfig.RuntimeDirectoryMode == "0700";
@@ -135,7 +139,7 @@ assert !(builtins.elem 47331 evaluated.networking.firewall.allowedTCPPorts);
 assert evaluated.smind.services.chronicle.models.annotation.image == "docker.io/vllm/vllm-openai@sha256:082ca6f035279109041ffd3fe0695cb568b29bc580b35c4f297a66a08b216c1b";
 assert disabled.smind.services.chronicle.models.annotation.package == null;
 pkgs.runCommandLocal "chronicle-models-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-  python ${./chronicle-model-runtime.py} ${../pkg/chronicle/model-runtime.py} ${lib.last (lib.splitString " " annotation.serviceConfig.ExecStart)} ${lib.last (lib.splitString " " evaluated.systemd.services.chronicle-model-embedding.serviceConfig.ExecStart)} ${manifestId}
+  python ${./chronicle-model-runtime.py} ${../pkg/chronicle/model-runtime.py} ${lib.last (lib.splitString " " annotation.serviceConfig.ExecStart)} ${lib.last (lib.splitString " " embedding.serviceConfig.ExecStart)} ${manifestId}
   CHRONICLE_EMBEDDING_MANIFEST_MODULE=${../pkg/chronicle/embedding_manifest.py} EMBEDDING_MANIFEST_CASES=${../../shared/retrieval-core/src/test/resources/embedding-manifest-cases.json} python ${./test_embedding_manifest.py} -v
   touch "$out"
 ''

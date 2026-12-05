@@ -321,23 +321,29 @@ class ManifestLaunchTests(unittest.TestCase):
         as_options = [{"allowed-origins": ["[]", "--api-key", "smuggled-key"]}, {"enforce-eager": "--api-key=smuggled-key"}, {"host": "--api-key=smuggled-key"},
                       {"enforce-eager": "--pooler_config.dimensions=128"}, {"trust-remote-code": "-api-key=smuggled-key"}, {"allowed-methods": ["-tp", 2]},
                       {"max-model-len": "-1e3"},
-                      # vLLM would take this one for a value (it holds a space and begins no option of vLLM's); the
-                      # launcher does not know vLLM's options, and takes no value with a dash in front but a number.
-                      {"chat-template": "- smuggled text"}]
+                      # vLLM's parser takes a dash and a `.` for a member of an option and gives it the next argument:
+                      # after the file's last value that is the launcher's --middleware, and the server starts without it.
+                      {"ignore-patterns": [-0.5]}, {"ignore-patterns": ["-.5"]}, {"seed": -0.5}, {"ignore-patterns": [1, "-1.0"]},
+                      # vLLM would take these two for values (a lone dash; a text with a space that begins no option of
+                      # vLLM's); the launcher does not know vLLM's options and takes no dash in front but a whole number's.
+                      {"ignore-patterns": ["-"]}, {"chat-template": "- smuggled text"}]
         for configuration in as_options:
             with self.subTest(configuration):
                 (key,) = configuration
                 self.refused(f"no value of the vLLM configuration may read as an option: key {re.escape(repr(key))}$", self.document(), {**self.served, **configuration})
         self.refused("may read as an option: key 'served-model-name'$", self.document(), {"served-model-name": ["served-model", "--hf-overrides.matryoshka_dimensions=[128]"]})
+        self.refused("may read as an option: key 'served-model-name'$", self.document(), {"served-model-name": ["served-model", "-0.5"]})
         # The last key's `true` would have vLLM take the launcher's --middleware for the member's value and start without it.
         for configuration in ({"served-model-name": ["served-model"], "default-chat-template-kwargs.enable_thinking": True}, {**self.served, "compilation_config.mode": True}):
             with self.subTest(configuration):
                 self.refused(f"has a value of its own, not true: key {re.escape(repr(list(configuration)[-1]))}$", self.document(), configuration)
-        allowed = {"host": "127.0.0.1", "port": 47332, "runner": "pooling", "dtype": "bfloat16", "max-model-len": -1, "gpu_memory_utilization": 0.1, "seed": "-7",
-                   "enforce-eager": True, "trust-remote-code": False, "allowed-origins": ["-", "-0.5", "https://example.org"], "compilation-config.mode": "none",
-                   "default-chat-template-kwargs.enable_thinking": False, "default-chat-template-kwargs.names": [True],
-                   "compilation_config": {"cudagraph_mode": "--none"}, "api-server-count": 1, "model-impl": "vllm", "hf-token": None, "chat-template": "name - of a template"}
-        self.assertEqual(self.started(self.document(), {**self.served, **allowed})["args"][-2:], ["--middleware", "embedding_manifest.Serving"])
+        # A file that vLLM 0.32's own parser takes whole and after which the launcher's --middleware is still an option
+        # (run by hand, debug/…-u2-owned-options-probe.py; no check has vLLM). The values with a dash are whole numbers.
+        allowed = {"served-model-name": ["served-model", "-7"], "host": "127.0.0.1", "port": 47332, "runner": "pooling", "dtype": "bfloat16", "max-model-len": -1,
+                   "gpu_memory_utilization": 0.1, "seed": "-7", "enforce-eager": True, "trust-remote-code": False, "allowed-origins": "[\"https://example.org\"]",
+                   "compilation-config.mode": "none", "default-chat-template-kwargs.enable_thinking": False, "default-chat-template-kwargs.names": [True],
+                   "api-server-count": 1, "model-impl": "vllm", "chat-template": "name - of a template"}
+        self.assertEqual(self.started(self.document(), allowed)["args"][-2:], ["--middleware", "embedding_manifest.Serving"])
 
     def test_the_launchers_configuration_names_the_manifest_or_none_and_its_overrides_are_not_what_it_derives(self):
         for name in runtime.DIMENSION_OVERRIDES:
@@ -475,9 +481,168 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(arguments, ["--middleware", "embedding_manifest.Serving"])
         self.assertEqual(environment["CHRONICLE_EMBEDDING_MANIFEST"], named["document"])
         self.assertEqual(environment["CHRONICLE_EMBEDDING_MANIFEST_SHA256"], runtime.digest(Path(named["document"])))
+        # `ready` is given this same file: it finds there the server to ask and the manifest to require of it.
+        module, checked = runtime.checked_manifest(emitted_embedding_config, emitted_embedding_config["weights"])
+        self.assertEqual((checked.id, checked.body), (emitted_manifest_id, Path(named["document"]).read_bytes()))
+        self.assertEqual((emitted_embedding_config["url"], emitted_embedding_config["model"]), ("http://127.0.0.1:47332", document["model"]))
+        self.assertGreater(emitted_embedding_config["readyTimeout"], 0)
         command = runtime.container_command(emitted_embedding_config, "/store/runtime.json", 12345, 12346, [44, 303], "/run/model/credentials")
         for path in (named["document"], named["middleware"]):
             self.assertIn(f"{path}:{path}:ro", command)
+
+
+class ServedManifestReadinessTests(unittest.TestCase):
+    """The operation `ready` against a stub of the server it started: what it asks, and what it takes for not ready."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.spec = {"repository": "test/public", "revision": "a" * 40, "files": {}}
+        (self.root / "credentials").mkdir()
+        (self.root / "credentials" / "api-key").write_text("local-key")
+        self.manifest = self.root / "manifest.json"
+        self.write(dimensions=4, sendDimensions=False)
+        # What the stub serves: the manifest path's bytes (None: no such path), and the answer to an embedding request.
+        self.served = self.manifest.read_bytes()
+        self.status = 200
+        self.stamps = [self.id]
+        self.vectors = [[0.5, 0.5, 0.5, 0.5]]
+        self.requests = []
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self, status, body, headers):
+                self.send_response(status)
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                test.requests.append(("GET", self.path, None))
+                if self.headers.get("Authorization") != "Bearer local-key":
+                    self.answer(401, b'{"error":"Unauthorized"}', [])
+                elif self.path == "/health":
+                    self.answer(200, b"{}", [])
+                elif self.path == "/v1/models":
+                    self.answer(200, b'{"data":[{"id":"served-model"}]}', [])
+                elif self.path == "/v1/embeddings/manifest" and test.served is not None:
+                    self.answer(200, test.served, [("Content-Type", "application/json")])
+                else:
+                    self.answer(404, b'{"detail":"answer-marker"}', [])
+
+            def do_POST(self):
+                test.requests.append(("POST", self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                if self.headers.get("Authorization") != "Bearer local-key":
+                    self.answer(401, b'{"error":"Unauthorized"}', [])
+                else:
+                    data = [{"index": index, "object": "embedding", "embedding": vector} for index, vector in enumerate(test.vectors)]
+                    body = test.vectors if isinstance(test.vectors, bytes) else json.dumps({"object": "list", "data": data, "model": "answer-marker"}).encode()
+                    self.answer(test.status, body, [("Content-Type", "application/json"), *(("X-Embedding-Space", stamp) for stamp in test.stamps)])
+
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_port}"
+
+    def write(self, **space):
+        native = 8
+        details = {"name": "Synthetic model", "weights": runtime.identity(self.spec), "runtime": "stub", "dtype": "bfloat16", "pooling": "mean",
+                   "maxInputTokens": 8192, "nativeDimensions": native, "matryoshka": [native, 4]}
+        document = {"format": "embedding-manifest-v1", "model": "served-model", "revision": "revision-of-the-readiness-test", **space,
+                    "queryPrefix": "query prefix of the readiness test: ", "documentPrefix": "document prefix of the readiness test: ", "normalization": "cosine", "details": details}
+        self.manifest.write_text(json.dumps(document, indent=1))
+        descriptor = ["embedding-space-v2", "served-model", "revision-of-the-readiness-test", space["dimensions"], space["sendDimensions"],
+                      "query prefix of the readiness test: ", "document prefix of the readiness test: ", "cosine"]
+        self.id = hashlib.sha256(json.dumps(descriptor, separators=(",", ":")).encode()).hexdigest()
+        return document
+
+    def ready(self, named):
+        configuration = self.root / "runtime.json"
+        configuration.write_text(json.dumps({"weights": self.spec, "root": str(self.root / "weights"), "url": self.url, "model": "served-model", "readyTimeout": 5, "manifest": named}))
+        self.requests.clear()
+        return subprocess.run([sys.executable, runtime.__file__, "ready", str(configuration)], env=dict(os.environ, CREDENTIALS_DIRECTORY=str(self.root / "credentials")),
+                              capture_output=True, text=True)
+
+    def with_manifest(self):
+        return self.ready({"document": str(self.manifest), "middleware": str(middleware_path), "hfOverrides": {}})
+
+    def not_ready(self, fault):
+        result = self.with_manifest()
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(result.stderr, f"Chronicle model runtime failed: Model readiness failed: {fault}\n")
+        for text in ("answer-marker", "revision-of-the-readiness-test", "prefix of the readiness test", "local-key"):
+            self.assertNotIn(text, result.stderr)
+
+    def test_ready_asks_the_manifest_and_one_embedding_as_a_service_asks_them(self):
+        probe = {"model": "served-model", "input": ["document prefix of the readiness test: " + runtime.PROBE_TEXT], "encoding_format": "float"}
+        result = self.with_manifest()
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(self.requests, [("GET", "/health", None), ("GET", "/v1/models", None), ("GET", "/v1/embeddings/manifest", None), ("POST", "/v1/embeddings", probe)])
+        # A manifest whose dimensions are sent: the probe names them, as the services' client does.
+        self.write(dimensions=4, sendDimensions=True)
+        self.served, self.stamps = self.manifest.read_bytes(), [self.id]
+        self.assertEqual(self.with_manifest().returncode, 0)
+        self.assertEqual(self.requests[-1], ("POST", "/v1/embeddings", {**probe, "dimensions": 4}))
+
+    def test_without_a_manifest_ready_asks_neither(self):
+        self.served, self.stamps, self.vectors = None, [], []
+        result = self.ready(None)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(self.requests, [("GET", "/health", None), ("GET", "/v1/models", None)])
+
+    def test_a_server_without_the_middleware_or_with_another_manifest_is_not_ready(self):
+        self.served = None
+        self.not_ready("the server does not serve the embedding manifest (its manifest path does not answer 200)")
+        self.assertEqual([path for _, path, _ in self.requests], ["/health", "/v1/models", "/v1/embeddings/manifest"])
+        for other in (json.dumps(json.loads(self.manifest.read_text())).encode(), self.manifest.read_bytes() + b"\n", b"{}", b""):
+            with self.subTest(other[:20]):
+                self.served = other
+                self.not_ready("the server serves another embedding manifest than the one that was checked")
+
+    def test_a_probe_answer_without_the_manifests_id_as_its_one_stamp_is_not_ready(self):
+        for stamps in ([], ["0" * 64], [self.id.upper()], [self.id, self.id], [self.id, "0" * 64]):
+            with self.subTest(stamps):
+                self.stamps = stamps
+                self.not_ready("the probe embedding's answer does not carry the manifest's id as its one stamp")
+        self.stamps, self.status = [self.id], 400
+        self.not_ready("the probe embedding is not answered 200")
+        self.status = 201
+        self.not_ready("the probe embedding is not answered 200")
+
+    def test_a_probe_vector_of_another_width_or_norm_or_with_a_number_that_is_not_finite_is_not_ready(self):
+        half = [0.5, 0.5, 0.5, 0.5]
+        for vectors in ([half + [0.0]], [half[:3]], [[0.25] * 8], [half, half], [], [half[0]], b"answer-marker", b'{"data":{"embedding":[0.5,0.5,0.5,0.5]}}', b'[[0.5,0.5,0.5,0.5]]'):
+            with self.subTest(vectors):
+                self.vectors = vectors
+                self.not_ready("the probe embedding's answer is not one vector of the manifest's dimensions")
+        for vectors in ([[0.5, 0.5, 0.5, float("nan")]], [[0.5, 0.5, 0.5, float("inf")]], [[0.5, 0.5, 0.5, "0.5"]], [[0.5, 0.5, 0.5, None]], [[0.5, 0.5, 0.5, True]]):
+            with self.subTest(vectors):
+                self.vectors = vectors
+                self.not_ready("the probe's vector holds a component that is no finite number")
+        self.assertEqual(runtime.NORM_TOLERANCE, 1e-3)
+        for vectors in ([[1.0, 1.0, 1.0, 1.0]], [[0.0, 0.0, 0.0, 0.0]], [[1e200, 0.0, 0.0, 0.0]], [[10 ** 400, 0, 0, 0]], [[value * (1 + 2 * runtime.NORM_TOLERANCE) for value in half]],
+                        [[value * (1 - 2 * runtime.NORM_TOLERANCE) for value in half]]):
+            with self.subTest(vectors):
+                self.vectors = vectors
+                self.not_ready("the probe's vector is not of norm 1")
+        for vectors in ([[value * (1 + runtime.NORM_TOLERANCE / 2) for value in half]], [[1, 0, 0, 0]], [[0.0, -1.0, 0.0, 0.0]]):
+            with self.subTest(vectors):
+                self.vectors = vectors
+                self.assertEqual(self.with_manifest().returncode, 0)
+
+    def test_a_manifest_file_that_is_no_longer_valid_fails_before_the_server_is_asked(self):
+        self.manifest.write_text(self.manifest.read_text()[:-1])
+        result = self.with_manifest()
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", "Chronicle model runtime failed: Embedding manifest refused: the manifest is no JSON\n"))
+        self.assertEqual(self.requests, [])
 
 
 class ReadinessTests(unittest.TestCase):

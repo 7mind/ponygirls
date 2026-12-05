@@ -95,7 +95,11 @@ class DocumentTests(unittest.TestCase):
 
     def test_a_reported_manifest_has_details_and_is_bounded_json_in_utf8(self):
         document = TODAY["document"]
-        self.assertEqual(manifests.reported(json.dumps(document, indent=2).encode()).id, TODAY["id"])
+        written = json.dumps(dict(reversed(document.items())), indent=2).encode() + b"\n"
+        manifest = manifests.reported(written)
+        # The body of a reported manifest is the bytes it was read from, not a rewriting of them.
+        self.assertEqual((manifest.id, manifest.body), (TODAY["id"], written))
+        self.assertEqual(list(manifest.document), [*manifests.IDENTITY_MEMBERS, "details"])
 
         def refused(data, fault):
             with self.assertRaisesRegex(manifests.ManifestError, fault):
@@ -273,12 +277,16 @@ class StartTests(unittest.TestCase):
         self.assertTrue(isinstance(serving, type))
         inner = Application(*answer_of(200, b"{}"))
         middleware = serving(inner)
-        self.assertEqual(json.loads(exchange(middleware, "GET", manifests.MANIFEST_PATH, bearer(KEY))[1]["body"]), TODAY["document"])
+        checked = self.file.read_bytes()
+        sent = exchange(middleware, "GET", manifests.MANIFEST_PATH, bearer(KEY))
+        # What is answered is the file's bytes, those of the stated digest.
+        self.assertEqual((sent[1]["body"], dict(sent[0]["headers"])[b"content-length"]), (checked, str(len(checked)).encode()))
+        self.assertEqual(manifests.digest(sent[1]["body"]), self.checked()[manifests.DIGEST_ENVIRONMENT])
         self.assertEqual(exchange(middleware, "GET", manifests.MANIFEST_PATH)[0]["status"], 401)
         self.assertEqual(stamps(exchange(middleware, "POST", manifests.EMBEDDINGS_PATH)), [TODAY["id"].encode()])
         # The file is read at the start only: a later change of it changes nothing of a running server.
         self.file.write_text("{}")
-        self.assertEqual(json.loads(exchange(middleware, "GET", manifests.MANIFEST_PATH, bearer(KEY))[1]["body"]), TODAY["document"])
+        self.assertEqual(exchange(middleware, "GET", manifests.MANIFEST_PATH, bearer(KEY))[1]["body"], checked)
 
     def test_without_vllms_key_the_manifest_is_open(self):
         for environment in ({}, {manifests.KEY_ENVIRONMENT: ""}):
