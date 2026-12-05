@@ -1,6 +1,8 @@
 // One run against a live embedding service, outside the flake check:
 //   node live-check.mjs <operation URL> <manifest URL> <path of the credential file>
-// It prints what the service reports and how its answers compare with it. It never prints the credential.
+// It prints how the service's answers compare with what it reports. It never prints the credential, and no text
+// that the service chose (a model's name, a revision, a prefix, a stamp): a service can put into those what it
+// was sent, the credential included. Of them it prints the id, which is a hash, and their lengths.
 import { embeddingService, manifestId, nodeEmbeddingDependencies, SPACE_HEADER } from './src/index.ts';
 
 const ARGUMENTS = 3;
@@ -19,8 +21,8 @@ if (process.argv.length !== 2 + ARGUMENTS || operationUrl === undefined || manif
   process.exit(2);
 }
 
-// The stamps of the answers as the service sent them: the client compares each with the bound manifest's id and
-// gives no vector of an answer under another one.
+// The stamps of the answers as the service sent them, for the comparison only: the client compares each with the
+// bound manifest's id itself and gives no vector of an answer under another one.
 const stamps = [];
 const node = nodeEmbeddingDependencies();
 const dependencies = {
@@ -46,19 +48,14 @@ try {
   const id = manifestId(manifest);
   const { space, details } = manifest;
   console.log(`manifest id: ${id}`);
-  console.log(`model: ${JSON.stringify(space.model)}`);
-  console.log(`revision: ${JSON.stringify(space.revision)}`);
   console.log(`dimensions: ${space.dimensions} (sent with a request: ${space.sendDimensions})`);
-  console.log(`query prefix: ${JSON.stringify(space.queryPrefix)}`);
-  console.log(`document prefix: ${JSON.stringify(space.documentPrefix)}`);
-  console.log(`normalization: ${JSON.stringify(space.normalization)}`);
-  console.log(`details: ${JSON.stringify(details)}`);
+  console.log(`UTF-16 units of the model, the revision, the query prefix and the document prefix: ${[space.model, space.revision, space.queryPrefix, space.documentPrefix].map((text) => text.length).join(', ')}`);
+  console.log(details === null ? 'details: none' : `details: native dimensions ${details.nativeDimensions}, Matryoshka widths ${JSON.stringify(details.matryoshka)}, input tokens ${details.maxInputTokens}`);
 
   const embedder = service.bound(manifest);
   const [answering, unrelated] = await embedder.documents([ANSWERING, UNRELATED], never);
   const query = await embedder.query(QUERY, never);
-  console.log(`stamps of the answers: ${JSON.stringify(stamps)}`);
-  console.log(`every stamp equals the id computed from the manifest: ${stamps.length > 0 && stamps.every((stamp) => stamp === id)}`);
+  console.log(`answers: ${stamps.length}; the stamp of every one equals the id computed from the manifest: ${stamps.length > 0 && stamps.every((stamp) => stamp === id)}`);
   console.log(`vector lengths: ${[answering, unrelated, query].map((vector) => vector.length).join(', ')}`);
   console.log(`vector norms: ${[answering, unrelated, query].map((vector) => norm(vector).toFixed(6)).join(', ')}`);
   const [near, far] = [cosine(query, answering), cosine(query, unrelated)];

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  embeddingService, manifestDocument, manifestId, MANIFEST_DEADLINE_MS, MAX_BATCH, MAX_DEADLINE_MS, MAX_MANIFEST_BYTES, MAX_MANIFEST_NAME_UNITS,
+  embeddingService, EmbeddingError, manifestDocument, manifestId, MANIFEST_DEADLINE_MS, MAX_BATCH, MAX_DEADLINE_MS, MAX_MANIFEST_BYTES, MAX_MANIFEST_NAME_UNITS,
   type EmbeddingConfiguration, type EmbeddingDependencies, type EmbeddingFailure, type EmbeddingManifest, type HttpAnswer,
 } from '../src/index.ts';
 import {
@@ -106,7 +106,8 @@ test('an answer to the question for the manifest that is no valid reported manif
   assert.deepEqual(await asked(200, Uint8Array.of(0x7b, 0xff, 0x7d)), { kind: 'manifest', fault: 'not-json' });
   assert.deepEqual(await asked(200, document.replace('"dimensions":4', '"dimensions":4.0')), { kind: 'manifest', fault: 'not-a-whole-number' });
   assert.deepEqual(await asked(200, document + ' '.repeat(MAX_MANIFEST_BYTES + 1 - document.length)), { kind: 'response-bound', maxBytes: MAX_MANIFEST_BYTES });
-  assert.deepEqual(await asked(200, document + ' '.repeat(MAX_MANIFEST_BYTES - document.length)).catch(() => 'accepted'), 'accepted');
+  const atTheBound = scripted(() => new Response(document + ' '.repeat(MAX_MANIFEST_BYTES - document.length), { status: 200 }));
+  assert.deepEqual(await embeddingService(reportedConfiguration(NO_CHANGE), atTheBound.dependencies).current(NEVER_ABORTED), REPORTED);
   // Only a status of 200 to 299 is an answer to the question, whatever the body holds.
   for (const status of [301, 302, 400, 401, 404, 500, 503]) assert.deepEqual(await asked(status, document), { kind: 'status', status }, String(status));
   for (const status of [204, 304]) assert.deepEqual(await asked(status, null), status === 204 ? { kind: 'manifest', fault: 'not-json' } : { kind: 'status', status }, String(status));
@@ -256,16 +257,31 @@ test('an answer of another count of vectors than the request has texts is refuse
 
 test('an answer whose vectors are not numbered 0 to their count is refused', async () => {
   const [one, two] = [vectorOf(1, DIMENSIONS), vectorOf(2, DIMENSIONS)];
-  const numbered = (...indices: unknown[]): string => JSON.stringify({ data: indices.map((index, place) => ({ index, embedding: place === 0 ? one : two })) });
+  /** An answer of two entries whose indices are written as given. */
+  const numbered = (...indices: string[]): string => `{"data":[${indices.map((index, place) => `{"index":${index},"embedding":${JSON.stringify(place === 0 ? one : two)}}`).join(',')}]}`;
   const failure = (body: string): Promise<EmbeddingFailure> => failureOf(reportedEmbedder(NO_CHANGE, answering(200, body)).embedder.documents(['a 1', 'a 2'], NEVER_ABORTED));
-  assert.deepEqual(await failure(numbered(0, 0)), { kind: 'output', fault: 'indices' });
-  assert.deepEqual(await failure(numbered(1, 2)), { kind: 'output', fault: 'indices' });
-  assert.deepEqual(await failure(numbered(-1, 0)), { kind: 'output', fault: 'indices' });
-  assert.deepEqual(await failure(numbered(0, 0.5)), { kind: 'output', fault: 'index' });
-  assert.deepEqual(await failure(numbered(0, null)), { kind: 'output', fault: 'index' });
+  for (const indices of [['0', '0'], ['1', '2'], ['-1', '0'], ['1', '1.0']]) assert.deepEqual(await failure(numbered(...indices)), { kind: 'output', fault: 'indices' }, indices.join(' '));
+  for (const index of ['0.5', 'null', '"1"', 'true', '[1]', '4294967297', '1e10']) assert.deepEqual(await failure(numbered('0', index)), { kind: 'output', fault: 'index' }, index);
   assert.deepEqual(await failure(JSON.stringify({ data: [{ index: 0, embedding: one }, { embedding: two }] })), { kind: 'output', fault: 'index' });
-  const { embedder } = reportedEmbedder(NO_CHANGE, answering(200, numbered(1, 0)));
+  const { embedder } = reportedEmbedder(NO_CHANGE, answering(200, numbered('1', '0')));
   assert.deepEqual((await embedder.documents(['a 1', 'a 2'], NEVER_ABORTED)).map((vector) => [...vector]), [float32(two), float32(one)]);
+});
+
+test('an index is a whole number as the answer writes it: one that only a 64-bit float takes for a whole number is refused', async () => {
+  const [one, two] = [vectorOf(1, DIMENSIONS), vectorOf(2, DIMENSIONS)];
+  const numbered = (first: string, second: string): string => `{"data":[{"index":${first},"embedding":${JSON.stringify(one)}},{"index":${second},"embedding":${JSON.stringify(two)}}]}`;
+  const outcome = (body: string): Promise<Float32Array[]> => reportedEmbedder(NO_CHANGE, answering(200, body)).embedder.documents(['a 1', 'a 2'], NEVER_ABORTED);
+  // Each of these is 0 or 1 as a 64-bit float, and no whole number.
+  for (const index of ['1e-400', '0.00000000000000000000000001', '0.99999999999999999999', '1.00000000000000000001', '1.0e-999999999999999999999']) {
+    assert.deepEqual(await failureOf(outcome(numbered('0', index))), { kind: 'output', fault: 'index' }, index);
+    assert.deepEqual(await failureOf(outcome(numbered(index, '1'))), { kind: 'output', fault: 'index' }, index);
+  }
+  assert.deepEqual(await queryFailure(200, '{"data":[{"index":1e-400,"embedding":[1,0,0,0]}]}'), { kind: 'output', fault: 'index' });
+  // A whole number may be written with a fraction or an exponent.
+  for (const [zero, unit] of [['0.0', '1.0'], ['0e0', '1e0'], ['0.000', '10e-1'], ['0E+5', '0.1e1'], ['0e-400', '100E-2'], ['0', '0.0001e+4']] as const) {
+    assert.deepEqual((await outcome(numbered(zero, unit))).map((vector) => [...vector]), [float32(one), float32(two)], `${zero} ${unit}`);
+    assert.deepEqual((await outcome(numbered(unit, zero))).map((vector) => [...vector]), [float32(two), float32(one)], `${unit} ${zero}`);
+  }
 });
 
 test('a vector of another length than the dimensions of the manifest is refused', async () => {
@@ -413,18 +429,122 @@ test('a transport that fails is a failed request, and nothing of what it threw i
   assert.deepEqual(await failureOf(broken.embedder.query('text 1', NEVER_ABORTED)), { kind: 'transport' });
 });
 
+test('a failure that a dependency throws is not passed on, whatever its class: one made as an EmbeddingError with the request in it is a new transport failure', async () => {
+  const leaking = (request: SentRequest): EmbeddingError => Object.assign(new EmbeddingError({ kind: 'status', status: 200 }), { cause: [...request.headers], authorization: request.headers.get('authorization') });
+  const whileFetching = reportedEmbedder(NO_CHANGE, (request) => { throw leaking(request); });
+  assert.deepEqual(await failureOf(whileFetching.embedder.query('text 1', NEVER_ABORTED)), { kind: 'transport' });
+  const whileReadingHeaders = reportedEmbedder(NO_CHANGE, (request) => ({ status: 200, headers: { get: () => { throw leaking(request); } }, body: null }));
+  assert.deepEqual(await failureOf(whileReadingHeaders.embedder.query('text 1', NEVER_ABORTED)), { kind: 'transport' });
+  const whileReadingTheBody = reportedEmbedder(NO_CHANGE, (request) => ({
+    status: 200,
+    headers: new Headers([['X-Embedding-Space', STAMP]]),
+    body: new ReadableStream<Uint8Array>({ pull: (controller) => { controller.error(leaking(request)); } }),
+  }));
+  assert.deepEqual(await failureOf(whileReadingTheBody.embedder.documents(['text 1'], NEVER_ABORTED)), { kind: 'transport' });
+  const { dependencies, sent } = scripted(embedding(STAMP));
+  const whileReadingTheCredential: EmbeddingDependencies = { ...dependencies, readCredentialFile: async () => { throw Object.assign(new EmbeddingError({ kind: 'transport' }), { cause: CREDENTIAL }); } };
+  const service = embeddingService(reportedConfiguration(NO_CHANGE), whileReadingTheCredential);
+  assert.deepEqual(await failureOf(service.current(NEVER_ABORTED)), { kind: 'credential', fault: 'unavailable' });
+  assert.deepEqual(await failureOf(service.bound(REPORTED).query('text 1', NEVER_ABORTED)), { kind: 'credential', fault: 'unavailable' });
+  assert.equal(sent.length, 0);
+});
+
+test('a binding is of the manifest as it was when it was bound: a later change of the object it was given changes no request and no check', async () => {
+  for (const configuration of [reportedConfiguration(NO_CHANGE), declaredConfiguration(NO_CHANGE)]) {
+    const { dependencies, sent } = scripted(embedding(STAMP));
+    const space = { ...REPORTED.space };
+    assert.ok(REPORTED.details !== null);
+    const details = { ...REPORTED.details, matryoshka: [8, 4] };
+    const embedder = embeddingService(configuration, dependencies).bound({ space, details });
+    // Each of these is a valid space by itself, of another id.
+    space.queryPrefix = 'document: ';
+    space.documentPrefix = 'query: ';
+    space.model = 'synthetic/other';
+    space.dimensions = 8;
+    space.sendDimensions = true;
+    details.matryoshka.push(2);
+    assert.deepEqual([...await embedder.query('text 1', NEVER_ABORTED)], float32(vectorOf(1, DIMENSIONS)));
+    assert.equal((await embedder.documents(['text 2'], NEVER_ABORTED)).length, 1);
+    assert.deepEqual(sent.map((request) => request.body), [
+      JSON.stringify({ model: 'synthetic/model', input: ['query: text 1'], encoding_format: 'float' }),
+      JSON.stringify({ model: 'synthetic/model', input: ['document: text 2'], encoding_format: 'float' }),
+    ]);
+    assert.deepEqual(embedder.manifest, REPORTED);
+    assert.equal(manifestId(embedder.manifest), STAMP);
+  }
+});
+
+test('the manifest of a declared service and the manifest of a binding cannot be changed by who holds them', async () => {
+  const { dependencies } = scripted(embedding(null));
+  const service = embeddingService(declaredConfiguration(NO_CHANGE), dependencies);
+  const given = await service.current(NEVER_ABORTED);
+  const held = service.bound(REPORTED).manifest;
+  for (const manifest of [given, held]) {
+    const space: { revision: string } = manifest.space;
+    assert.throws(() => { space.revision = 'r2'; }, TypeError);
+    assert.ok(Object.isFrozen(manifest) && Object.isFrozen(manifest.space) && (manifest.details === null || (Object.isFrozen(manifest.details) && Object.isFrozen(manifest.details.matryoshka))));
+  }
+  assert.deepEqual(await service.current(NEVER_ABORTED), DECLARED);
+  assert.deepEqual(thrownBy(() => service.bound(OTHER)), { kind: 'manifest', fault: 'not-the-declared' });
+});
+
+test('a call whose signal is aborted when it is made ends as cancelled before anything else: no input is examined and no dependency is called', async () => {
+  const called: string[] = [];
+  const untouched: EmbeddingDependencies = {
+    fetch: async () => { called.push('fetch'); return answer(200, '', null); },
+    readCredentialFile: async () => { called.push('readCredentialFile'); return new Uint8Array(0); },
+    timer: { now: () => { called.push('now'); return 0; }, schedule: () => { called.push('schedule'); return () => undefined; } },
+  };
+  const aborted = AbortSignal.abort();
+  for (const configuration of [reportedConfiguration(NO_CHANGE), declaredConfiguration(NO_CHANGE)]) {
+    const service = embeddingService(configuration, untouched);
+    const embedder = service.bound(REPORTED);
+    assert.deepEqual(await failureOf(service.current(aborted)), { kind: 'cancelled' });
+    assert.deepEqual(await failureOf(embedder.query('text 1', aborted)), { kind: 'cancelled' });
+    assert.deepEqual(await failureOf(embedder.query('\ud800', aborted)), { kind: 'cancelled' });
+    assert.deepEqual(await failureOf(embedder.documents(['text 1'], aborted)), { kind: 'cancelled' });
+    assert.deepEqual(await failureOf(embedder.documents([], aborted)), { kind: 'cancelled' });
+  }
+  assert.deepEqual(called, []);
+});
+
+test('an answer that arrives in time and whose processing crosses the deadline is late: the clock is asked before an outcome is given', async () => {
+  /** An answer whose body is given whole, after which `milliseconds` pass in which no timer can run. */
+  const crossing = (timer: ManualTimer, milliseconds: number, status: number): Answering => (request) => {
+    const body = new TextEncoder().encode(embeddingBody(inputsOf(request).map((text, index) => ({ index, embedding: vectorOf(numberAtEnd(text), DIMENSIONS) }))));
+    async function* received(): AsyncGenerator<Uint8Array> {
+      yield body;
+      timer.block(milliseconds);
+    }
+    return { status, headers: new Headers([['X-Embedding-Space', STAMP]]), body: received() };
+  };
+  const outcome = (milliseconds: number, status: number): Promise<Float32Array> => {
+    const timer = new ManualTimer();
+    const { dependencies } = scripted(crossing(timer, milliseconds, status));
+    return embeddingService(reportedConfiguration({ deadlineMs: 250 }), { ...dependencies, timer }).bound(REPORTED).query('text 1', NEVER_ABORTED);
+  };
+  assert.deepEqual([...await outcome(249, 200)], float32(vectorOf(1, DIMENSIONS)));
+  assert.deepEqual(await failureOf(outcome(250, 200)), { kind: 'deadline', deadlineMs: 250 });
+  assert.deepEqual(await failureOf(outcome(100000, 200)), { kind: 'deadline', deadlineMs: 250 });
+  const manifestTimer = new ManualTimer();
+  const asked = scripted(() => {
+    manifestTimer.block(MANIFEST_DEADLINE_MS);
+    return answer(200, manifestDocument(REPORTED), null);
+  });
+  assert.deepEqual(await failureOf(embeddingService(reportedConfiguration(NO_CHANGE), { ...asked.dependencies, timer: manifestTimer }).current(NEVER_ABORTED)), { kind: 'deadline', deadlineMs: MANIFEST_DEADLINE_MS });
+});
+
 /** The `Authorization` that reaches the service when the credential file holds `content`, or the failure. */
 async function authorizationOf(content: Uint8Array | string): Promise<string | null | EmbeddingFailure> {
   const { dependencies, sent } = scripted(embedding(STAMP));
   const reading: EmbeddingDependencies = { ...dependencies, readCredentialFile: async () => (typeof content === 'string' ? new TextEncoder().encode(content) : content) };
   const embedder = embeddingService(reportedConfiguration(NO_CHANGE), reading).bound(REPORTED);
-  try {
-    await embedder.query('text 1', NEVER_ABORTED);
-  } catch {
-    assert.equal(sent.length, 0);
-    return failureOf(embedder.query('text 1', NEVER_ABORTED));
-  }
-  return sent[0]?.headers.get('authorization') ?? null;
+  const call = embedder.query('text 1', NEVER_ABORTED);
+  const failed = await call.then(() => false, () => true);
+  if (!failed) return sent[0]?.headers.get('authorization') ?? null;
+  assert.equal(sent.length, 0);
+  // The failure that is read is the one of the call that was made.
+  return failureOf(call);
 }
 
 test('the credential is the text of its file without the white space at its end; an empty one sends no Authorization', async () => {

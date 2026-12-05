@@ -84,7 +84,7 @@ export function scripted(answering: Answering): { readonly dependencies: Embeddi
       assert.equal(path, CREDENTIAL_FILE);
       return new TextEncoder().encode(`${CREDENTIAL}\n`);
     },
-    timer: { schedule: () => () => undefined },
+    timer: { now: () => 0, schedule: () => () => undefined },
   };
   return { dependencies, sent };
 }
@@ -96,7 +96,7 @@ export function answer(status: number, body: string, stamp: string | null): Http
 
 /** A unit vector of `dimensions` places that names `number`: no two numbers give the same one. */
 export function vectorOf(number: number, dimensions: number): number[] {
-  const raw = Array.from({ length: dimensions }, (_unused, place) => 1 + ((number + 1) * (place + 3)) % 7);
+  const raw = Array.from({ length: dimensions }, (_unused, place) => (place === 0 ? number + 1 : 1));
   const norm = Math.hypot(...raw);
   return raw.map((value) => value / norm);
 }
@@ -127,12 +127,21 @@ interface Scheduled { readonly at: number; readonly action: () => void; cancelle
 
 /** A clock that moves only when a test moves it. */
 export class ManualTimer implements DeadlineTimer {
-  private now = 0;
+  private time = 0;
   private readonly pending: Scheduled[] = [];
   readonly delays: number[] = [];
 
+  now(): number {
+    return this.time;
+  }
+
+  /** Time that passes while nothing else can run: the clock moves, and no action runs before `advance` is called. */
+  block(milliseconds: number): void {
+    this.time += milliseconds;
+  }
+
   schedule(delayMs: number, action: () => void): () => void {
-    const scheduled: Scheduled = { at: this.now + delayMs, action, cancelled: false };
+    const scheduled: Scheduled = { at: this.time + delayMs, action, cancelled: false };
     this.delays.push(delayMs);
     this.pending.push(scheduled);
     return () => { scheduled.cancelled = true; };
@@ -144,10 +153,10 @@ export class ManualTimer implements DeadlineTimer {
   }
 
   advance(milliseconds: number): void {
-    this.now += milliseconds;
+    this.time += milliseconds;
     for (const scheduled of this.pending.splice(0)) {
       if (scheduled.cancelled) continue;
-      if (scheduled.at <= this.now) scheduled.action();
+      if (scheduled.at <= this.time) scheduled.action();
       else this.pending.push(scheduled);
     }
   }

@@ -2,9 +2,11 @@
 // wire, where reading stops, and how the credential file is read.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http';
+import { createServer as createHttpServer } from 'node:http';
+import type { IncomingHttpHeaders, IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import test from 'node:test';
@@ -146,6 +148,77 @@ test('over HTTP: an answer larger than its bound is refused, and reading stops: 
     assert.equal(await closed(), true);
     assert.ok(written > 100000);
   });
+});
+
+/** A gzip stream of `content` whose header holds a comment of `commentBytes` bytes, which a decoder takes in
+ *  without giving anything out. */
+function gzipWithComment(content: Buffer, commentBytes: number): Buffer {
+  const header = Buffer.from([0x1f, 0x8b, 0x08, 0x10, 0, 0, 0, 0, 0, 0xff]);
+  const comment = Buffer.concat([Buffer.alloc(commentBytes, 'c'), Buffer.from([0])]);
+  const trailer = Buffer.alloc(8);
+  trailer.writeUInt32LE(crc32(content), 0);
+  trailer.writeUInt32LE(content.byteLength, 4);
+  return Buffer.concat([header, comment, deflateRawSync(content), trailer]);
+}
+
+test('over HTTP: the bound of an answer is that of the bytes received: a compressed body beyond it is refused though its content is within it, and no compressed body is decoded', async () => {
+  const content: Buffer = Buffer.from(embeddingBody([{ index: 0, embedding: [0, 1, 0, 0] }]), 'utf8');
+  let body = content;
+  let encoding: string | null = null;
+  await withService({ maxResponseBytes: 128 }, holding(CREDENTIAL), (_request, response) => {
+    response.writeHead(200, { 'Content-Type': 'application/json', 'X-Embedding-Space': STAMP, ...(encoding === null ? {} : { 'Content-Encoding': encoding }) });
+    response.end(body);
+  }, async ({ embedder, received }) => {
+    assert.ok(content.byteLength < 128);
+    assert.deepEqual([...await embedder.query('text 1', NEVER_ABORTED)], [0, 1, 0, 0]);
+    encoding = 'gzip';
+    body = gzipWithComment(content, 4096);
+    assert.deepEqual(await failureOf(embedder.query('text 1', NEVER_ABORTED)), { kind: 'response-bound', maxBytes: 128 });
+    // Within the bound the compressed bytes are the body, and they are no JSON, as for the reference.
+    body = gzipWithComment(content, 0);
+    assert.ok(body.byteLength <= 128);
+    assert.deepEqual(await failureOf(embedder.query('text 1', NEVER_ABORTED)), { kind: 'not-json' });
+    // The client asks for no compression.
+    assert.deepEqual(received.map((request) => request.headers['accept-encoding']), [undefined, undefined, undefined]);
+  });
+});
+
+/** Ports that the `fetch` of a browser, and of Node, refuses to reach. */
+const PORTS_REFUSED_BY_FETCH = [6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080];
+
+/** Whether the server listens on the port now; false for a port that is in use. */
+function listening(server: Server, port: number): Promise<boolean> {
+  return new Promise<boolean>((resolve, reject) => {
+    server.once('error', (error: NodeJS.ErrnoException) => { if (error.code === 'EADDRINUSE') resolve(false); else reject(error); });
+    server.listen(port, '127.0.0.1', () => resolve(true));
+  });
+}
+
+test('over HTTP: a service on a port that fetch refuses is reached as any other', async () => {
+  const server = createHttpServer((request, response) => {
+    void bodyOf(request).then((text) => {
+      if (request.method === 'GET') response.end(manifestDocument(REPORTED));
+      else embedded(response, { method: 'POST', path: String(request.url), headers: request.headers, body: text }, [STAMP]);
+    });
+  });
+  let port: number | null = null;
+  for (const candidate of PORTS_REFUSED_BY_FETCH) {
+    if (port === null && await listening(server, candidate)) port = candidate;
+  }
+  assert.ok(port !== null, 'every port that fetch refuses is in use on this host');
+  try {
+    await withDirectory(async (directory) => {
+      const origin = `http://127.0.0.1:${port}`;
+      const configuration = reportedConfiguration({ operationUrl: `${origin}${OPERATION_PATH}`, manifestUrl: `${origin}${MANIFEST_PATH}`, credentialFile: fileOf(directory, 'api-key', CREDENTIAL) });
+      const service = embeddingService(configuration, nodeEmbeddingDependencies());
+      const manifest = await service.current(NEVER_ABORTED);
+      assert.deepEqual(manifest, REPORTED);
+      assert.deepEqual([...await service.bound(manifest).query('text 3', NEVER_ABORTED)], float32(vectorOf(3, DIMENSIONS)));
+    });
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => { server.close(() => resolve()); });
+  }
 });
 
 test('over HTTP: a service that does not answer, and one that does not end its answer, within the deadline ends the call as late, and the request is closed', async () => {
