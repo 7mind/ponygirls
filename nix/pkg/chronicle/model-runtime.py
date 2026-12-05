@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import hashlib
+import http.client
 import importlib.util
 import json
 import math
@@ -166,7 +167,9 @@ NEGATIVE_WHOLE_NUMBER = re.compile(r"-\d+")
 # The text `ready` embeds to see what the server it started gives, and how far that vector's norm may be from 1.
 PROBE_TEXT = "readiness probe of the embedding server"
 NORM_TOLERANCE = 1e-3
-# How long `ready` waits for the answer to its probe, and the most bytes it reads of one.
+# How long `ready` waits in one blocking socket operation of a request it makes of a server with a manifest (the
+# connection, the answer's head, each read of its body: not the request as a whole), and the most bytes it reads of
+# one answer.
 PROBE_SECONDS = 60
 PROBE_ANSWER_BYTES = 1048576
 
@@ -182,8 +185,11 @@ def dimension_settings(document):
     and took the hidden size, 512, for the size of vectors that have 768, and vLLM 0.34 declares the widths 128, 256,
     512 and 768 by itself and answers a request for any of them. A manifest of fewer dimensions than the native ones
     also sets the pooler's `dimensions`, which vLLM gives every request that names none: every answer is cut to them
-    and normalised. For a manifest of the native dimensions a request that names none is answered as by a server
-    with nothing declared. That the started server keeps to this is `ready`'s to see (confirm_served)."""
+    and normalised. Measured for EmbeddingGemma 2 under vLLM 0.32 and 0.34, with a manifest of the native dimensions
+    and 303 texts: the vectors of requests that name no `dimensions` differ between a server with this declaration
+    and one with none by no more than between two starts of one server
+    (docs/drafts/20261205-0030-embedding-models/u2-model-server-vllm-0.34.0.md, section 4). The declaration is what
+    makes a server refuse other widths; `ready` then asks the started server, by sample (confirm_served)."""
     dimensions, native = document["dimensions"], document["details"]["nativeDimensions"]
     declared = {"matryoshka_dimensions": [dimensions], "embedding_size": native}
     pooler = {"dimensions": dimensions} if dimensions < native else {}
@@ -300,27 +306,35 @@ def manifest_launch(config, spec):
     return arguments, {module.MANIFEST_ENVIRONMENT: named["document"], module.DIGEST_ENVIRONMENT: module.digest(manifest.body), "PYTHONPATH": path}
 
 
-def confirm_served(url, key, module, manifest):
+def confirm_served(url, key, module, manifest, wait=PROBE_SECONDS):
     """What `ready` requires, beyond health and name, of a server that was started with `manifest`: that it is the
     server the manifest describes, whatever vLLM made of its configuration and whatever its version does by default.
     Else ModelError, with a text that says which requirement failed and nothing of an answer but, for the last
-    requirement, a number of components.
+    requirements, a number of components.
 
     The manifest path, asked with the key, answers 200 with the bytes that were validated (by their digest, the one
     the middleware was told). One text, embedded as a service embeds (the document prefix, `dimensions` in the
     request exactly when the manifest sends them), is answered 200 with the manifest's id as its one stamp and one
-    vector of the manifest's dimensions, of finite numbers and of norm 1 within NORM_TOLERANCE. And the same text,
-    asked for with the `dimensions` of other_width, is not answered 200 with a vector of another number of components
-    than the manifest's dimensions. So a server without the middleware, one that gives another width than the
-    manifest states, one whose vectors are not normalised, and one that gives another width to a request that asks
-    for it are not ready.
+    vector of the manifest's dimensions, of finite numbers and of norm 1 within NORM_TOLERANCE. Then the same text is
+    asked for in the ways a service does not ask: without `dimensions` where the manifest sends them (for a manifest
+    that sends none the probe was that request), and with the `dimensions` of other_width. Neither may be answered
+    200 with a vector of another number of components than the manifest's dimensions. So a server without the
+    middleware, one that gives another width than the manifest states, one whose vectors are not normalised, and one
+    that gives another width to a request that leaves the dimensions out or asks for another are not ready.
 
-    The last request fails on that one answer alone. A refusal passes: any answer that is not 200, which is what
-    vLLM gives under the launcher's declaration (dimension_settings). So do an answer 200 with vectors of the
-    manifest's dimensions (the server took no notice of the parameter), an answer 200 that holds no vector, and no
-    answer within PROBE_SECONDS: none of them is a vector of another width, and what else a server must do the
-    requests before this one have required. It is bounded as they are, by PROBE_SECONDS for each wait and by
-    PROBE_ANSWER_BYTES."""
+    Each of the two last requests is judged so (keeps_width). Not ready: an answer 200 that holds a vector of another
+    width; no answer (none within the bound of a wait, a connection that ends without one); a redirect, which `ready`
+    follows for no request. Passing: an answer of any other status, which is what vLLM gives under the launcher's
+    declaration (dimension_settings); an answer 200 whose vectors all have the manifest's dimensions (the server
+    took no notice of the parameter); an answer 200 that holds no vector, of which the probe before has required
+    that the server answers with vectors. A manifest of one dimension with no other Matryoshka width is asked for
+    its own width, which shows nothing.
+
+    These requests are a check by sample of the server that was started: one other width, and the request without
+    `dimensions`. They do not show that every other width is refused; the launcher's declaration is what makes vLLM
+    refuse them. `wait` (PROBE_SECONDS) bounds each blocking socket operation of a request, not the request, and an
+    answer is read to PROBE_ANSWER_BYTES at most. `ready` has no deadline of its own for these requests: what bounds
+    the whole is its caller's (the unit's start timeout)."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoReadinessRedirect())
     document = manifest.document
 
@@ -329,7 +343,7 @@ def confirm_served(url, key, module, manifest):
         if key:
             request.add_header("Authorization", "Bearer " + key)
         try:
-            with opener.open(request, timeout=PROBE_SECONDS) as response:
+            with opener.open(request, timeout=wait) as response:
                 return (response.headers, response.read(limit)) if response.status == 200 else None
         except (urllib.error.URLError, TimeoutError) as error:
             if isinstance(error, urllib.error.HTTPError):
@@ -368,19 +382,40 @@ def confirm_served(url, key, module, manifest):
         norm = math.inf
     if not abs(norm - 1) <= NORM_TOLERANCE:
         raise ModelError("Model readiness failed: the probe's vector is not of norm 1")
-    asked = other_width(document)
-    request = urllib.request.Request(url + module.EMBEDDINGS_PATH, data=json.dumps({**probe, "dimensions": asked}).encode(), headers={"Content-Type": "application/json"})
-    found = answered(request, PROBE_ANSWER_BYTES)
-    try:
-        entries = None if found is None else json.loads(found[1])["data"]
-    except (ValueError, KeyError, TypeError, RecursionError):
-        entries = None
-    vectors = [entry.get("embedding") for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
-    came = next((len(vector) for vector in vectors if isinstance(vector, list) and len(vector) != document["dimensions"]), None)
-    if came is not None:
-        raise ModelError(f"Model readiness failed: the server answered a request for {asked} dimensions with a vector of {came} components, "
-                         f"under a manifest of {document['dimensions']} dimensions")
 
+    def keeps_width(named, asked):
+        """Asks for the probe text with `named` as its `dimensions` (None: without them); `asked` says which request
+        this is in a failure's text. ModelError unless the answer is one that passes (confirm_served)."""
+        body = {name: value for name, value in probe.items() if name != "dimensions"}
+        if named is not None:
+            body["dimensions"] = named
+        request = urllib.request.Request(url + module.EMBEDDINGS_PATH, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        if key:
+            request.add_header("Authorization", "Bearer " + key)
+        try:
+            with opener.open(request, timeout=wait) as response:
+                status, answer_body = response.status, response.read(PROBE_ANSWER_BYTES)
+        except urllib.error.HTTPError as error:
+            error.close()
+            if 300 <= error.code < 400:
+                raise ModelError("Loopback model readiness endpoint unexpectedly redirected") from None
+            return
+        except (OSError, http.client.HTTPException):
+            raise ModelError(f"Model readiness failed: the server did not answer {asked} within the probe's bound") from None
+        try:
+            entries = json.loads(answer_body)["data"] if status == 200 else None
+        except (ValueError, KeyError, TypeError, RecursionError):
+            entries = None
+        vectors = [entry.get("embedding") for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+        came = next((len(vector) for vector in vectors if isinstance(vector, list) and len(vector) != document["dimensions"]), None)
+        if came is not None:
+            raise ModelError(f"Model readiness failed: the server answered {asked} with a vector of {came} components, "
+                             f"under a manifest of {document['dimensions']} dimensions")
+
+    if document["sendDimensions"]:
+        keeps_width(None, "a request without dimensions")
+    other = other_width(document)
+    keeps_width(other, f"a request for {other} dimensions")
 
 def container_command(config, config_path, uid, gid, groups, credentials):
     directory = str(Path(config["root"]) / identity(config["weights"]))
