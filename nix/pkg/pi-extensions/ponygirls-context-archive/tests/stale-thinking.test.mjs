@@ -348,6 +348,22 @@ test("only what pi sends as a thinking block is taken: a redacted item, or one w
   assert.deepEqual(strippedIn(s.manager), { thoughts: ["unsigned", "with a blank signature", "with a signature that is no string", "redacted, in a word", "the only thinking item of its answer"], copies: [3] });
 });
 
+test("an answer that is not plain data is not touched: a copy by its enumerable own properties might not hold all of it", () => {
+  const NOT_PLAIN = ["with an own property that is not enumerable", "with an own property keyed by a symbol", "with another prototype", "with no prototype"];
+  const s = session();
+  s.user("first"); s.answer(call("one")); const target = s.result("one");
+  for (const label of NOT_PLAIN) { s.answer(thinking(`plain, beside the one ${label}`), text("done")); s.answer(thinking(label), text("done")); }
+  s.user("second"); s.answer(text("last"));
+  s.edit(target);
+  // What another handler may have made of pi's copies.
+  const messages = requestOf(s.manager);
+  Object.defineProperty(messages[4], "provider", { value: messages[4].provider, enumerable: false });
+  messages[6][Symbol("of another handler")] = true;
+  messages[8] = Object.assign(Object.create({ inherited: true }), messages[8]);
+  messages[10] = Object.assign(Object.create(null), messages[10]);
+  assert.deepEqual(stripped(s.manager.getBranch(), messages), { thoughts: NOT_PLAIN, copies: [3, 5, 7, 9] });
+});
+
 /** A deterministic sequence of pseudo-random numbers in [0, 1). */
 function sequence(seed) {
   let value = seed >>> 0;

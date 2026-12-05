@@ -44,6 +44,13 @@ function isSentThinking(item: unknown): boolean {
 function isSentBesides(item: unknown): boolean {
   return record(item) && (item.type === TOOL_CALL || (item.type === TEXT && notBlank(item.text)));
 }
+/**
+ * Whether the object is plain data, as pi's own messages are: its prototype is `Object.prototype`, and it has no own
+ * property that is not enumerable or is keyed by a symbol.
+ */
+function isPlainData(value: object): boolean {
+  return Object.getPrototypeOf(value) === Object.prototype && Reflect.ownKeys(value).length === Object.keys(value).length;
+}
 /** Whether the API said with this answer that it dropped a thinking block of the request. */
 function reportsDrop(answer: Answer): boolean {
   const diagnostics: unknown = answer.diagnostics;
@@ -116,16 +123,18 @@ function sightings(branch: SessionEntry[], wanted: ReadonlySet<number>): Map<num
  *
  * Nothing given is written to: a message of the request may be the session's own, frozen, or in the list twice. The
  * result is `messages` itself when nothing is stripped. Otherwise it is another array, with a copy of the answer
- * without those blocks at each stripped position and the very object of `messages` at every other.
+ * without those blocks at each stripped position and the very object of `messages` at every other. A stripped
+ * answer is copied by its enumerable own properties, read once. An answer that another handler has made something
+ * other than plain data is not touched: such a copy might not hold all of it.
  */
 export function stripStaleThinking(branch: SessionEntry[], messages: AgentMessage[]): AgentMessage[] {
   const turnStart = messages.findLastIndex((message) => !(record(message) && TURN_ROLES.has(message.role)));
   const lastAnswer = messages.findLastIndex(isAnswer);
-  /** The answers concerned that stand in a finished turn, have a block to lose and keep something to send, each at its position. */
+  /** The answers concerned that are plain data, stand in a finished turn, have a block to lose and keep something to send, each at its position. */
   const candidates: { index: number; answer: Answer }[] = [];
   for (let index = 0; index < turnStart; index++) {
     const answer = messages[index];
-    if (index !== lastAnswer && isAnswer(answer) && answer.api === ANTHROPIC_API && typeof answer.timestamp === "number" &&
+    if (index !== lastAnswer && isAnswer(answer) && isPlainData(answer) && answer.api === ANTHROPIC_API && typeof answer.timestamp === "number" &&
         Array.isArray(answer.content) && answer.content.some(isSentThinking) && answer.content.some(isSentBesides)) candidates.push({ index, answer });
   }
   if (candidates.length === 0) return messages;
