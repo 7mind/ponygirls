@@ -46,8 +46,8 @@ import java.time.temporal.ChronoUnit
   * is in another key space of PostgreSQL and never meets a ledger's, whatever its number. Ledgers of different tables
   * or namespaces have different texts and so do not wait for each other, unless their texts hash to the same 32
   * bits: then an adoption of one waits for an adoption of the other to end, as it waits for one of its own
-  * namespace, and like every wait for a lock it ends by the transaction's lock timeout where one is set; the rows of
-  * the two stay apart. The lock is by
+  * namespace, and like every wait for a lock it can fail by the transaction's lock timeout if it lasts longer; the
+  * rows of the two stay apart. The lock is by
   * the table's name: tables of one name in two schemas of one database share their ledgers' locks the same way.
   *
   * '''What decides an identity is checked at every read.''' A row's document, id and source are what `adopt` writes
