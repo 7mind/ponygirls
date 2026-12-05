@@ -94,6 +94,12 @@ On demand, not part of full verification; run them when you change what they gua
   [`scripts/test-ann-budget.sh`](scripts/test-ann-budget.sh), whose header has the invocation; run it when the semantic
   legs, their budgets or their second pass change;
 - the CUDA embedding runtime: [`docs/cuda-validation.md`](docs/cuda-validation.md) (`scripts/test-cuda.sh`);
+- two embedding runtimes on 303 public texts (each started twice through the launcher; the vectors between the starts
+  and between the runtimes, and the ten nearest for the queries of the changed runtime against the documents of the
+  one before), with a verdict on whether the upgrade is within what the benchmark of the services' own search
+  measured: [`scripts/compare-embedding-runtimes.py`](scripts/compare-embedding-runtimes.py), whose header has the
+  invocation; run it on a GPU when the pin of the embedding runtime (`nix/pkg/chronicle/embedding-runtime.nix`,
+  `embedding-wheels.json`) changes;
 - the relevance workflow's controlled real-server and live-provider legs: [`eval/relevance/README.md`](eval/relevance/README.md).
 
 ### Controlled search relevance experiments
