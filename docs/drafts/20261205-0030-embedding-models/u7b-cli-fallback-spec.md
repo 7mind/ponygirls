@@ -65,9 +65,10 @@ separately; the guard's contract makes each call one refusal, and nothing shared
 
 *What the type reaches* **[R]**. It passes `OpenAIEmbedder` unchanged, whose `map`s act on a success only
 (`S/Models.scala:169`, `:175-178`), and reaches `Application.query`. The archive search erases it, as it erases every
-failure of a query embedding (`S/Application.scala:121`): intended, U7b.R4. A job in flight keeps its stored code and
-is logged with another exception class, `chronicle.EmbeddingHeld` for `chronicle.DomainError`, in `window failed` and
-`job failed` (`S/Models.scala:296-298`, `:664-672`, `:944`) **[I]**. A request dispatched before the hold began can be
+failure of a query embedding (`S/Application.scala:121`): intended, U7b.R4. A job in flight keeps its stored code; an
+attempt that the guard refused before its request is logged with another exception class, `chronicle.EmbeddingHeld`
+for `chronicle.DomainError`, in `window failed` and `job failed` (`S/Models.scala:296-298`, `:664-672`, `:944`)
+**[I]**, and an attempt refused for its stamp is logged as today. A request dispatched before the hold began can be
 answered during it and fail by its stamp (`EmbeddingService.scala:112-113`): it is a refused stamp (U7b.R3), which is
 what was observed of that request.
 
@@ -78,7 +79,7 @@ what was observed of that request.
 | U7b.R1 | 1 | A failure of `guard.before`, at either place `ModelHttp.postGuarded` asks it, leaves `postGuarded` as `EmbeddingHeld`, a subclass of `DomainError` with the guard's code and detail; a failure of `guard.answer` leaves as today, a `DomainError` that is no `EmbeddingHeld`. |
 | U7b.R2 | 1 | `Application.query` answers `EmbeddingHeld` as the code `embedding-held` with the text `Application.embeddingHeld`, unchanged. |
 | U7b.R3 | 1 | `Application.query` answers every other `model-identity` of the query's embedding as `unavailable` with `Application.embeddingStampRefused`: "semantic and hybrid search failed: an answer of the embedding service does not carry the stamp of the model the index was built with; word search is not affected". |
-| U7b.R4 | 1 | No other answer changes: a job's error stays `model-identity` (its log line names the class `EmbeddingHeld`), archive search answers every failed query embedding as today, every other failure of a query embedding keeps its code, and no file under `shared/`, `haystack/`, `manure/` or `blabber/` changes. |
+| U7b.R4 | 1 | No other answer changes: a job's error stays `model-identity` (the log line of an attempt refused before its request names the class `EmbeddingHeld`), archive search answers every failed query embedding as today, every other failure of a query embedding keeps its code, and no file under `shared/`, `haystack/`, `manure/` or `blabber/` changes. |
 | U7b.R5 | 2 | The refusal of pending sessions (U7.R22 **[S]**) has the code `embedding-change` in the place of `unavailable`, its detail unchanged, in the search and in the archive search; the refusal for `unknown` (U7.R19) keeps `unavailable`. |
 | U7b.R6 | 1, 2 | The server answers no other mode than the one asked; no member and no version of `chronicle.api` changes (`models/chronicle.baboon`, `models/lock.json`, the generated codecs and `cli/src/schema-data.ts` are untouched). |
 | U7b.R7 | 1; 2 adds its code | A search without `--mode` whose failure has the remote code `embedding-held` (part 2: or `embedding-change`) writes one notice to standard error, runs once more as lexical under a `--timeout-ms` budget of its own, and ends as that run ends, with `mode: lexical`; the notice is written before that run, in the human and the `--json` form. |
@@ -102,7 +103,7 @@ what was observed of that request.
 
 | Reader **[R]** | Today, for a hold | Afterwards |
 |---|---|---|
-| The dashboard's search view: it sends `ArchiveSearch` (`web/src/Search.tsx:164-167`) and shows the failure's message through `sentence()` (`:34`, `:185`), no code; `web/src` sends no `Search` (by grep) | "Query embedding unavailable." (`S/Application.scala:121`) | the same in part 1. Part 2: the text of U7.R22, as with U7 alone. 15.2 cites `Search.tsx:58-64`, which is the read of a result's source text |
+| The dashboard's search view: it sends `ArchiveSearch` (`web/src/Search.tsx:164-167`) and shows the failure's message through `sentence()` (`:34`, `:185`), no code; `web/src` sends no `Search` (by grep) | "query embedding unavailable." (`S/Application.scala:121`) | the same in part 1. Part 2: the text of U7.R22, as with U7 alone. 15.2 cites `Search.tsx:58-64`, which is the read of a result's source text |
 | The dashboard's transport (`web/src/transport/baboon.ts:30-32`: three codes stop it) and the socket (`S/Http.scala:448-458`: `unavailable` closes only before `Hello`) | the failure is sent | the same |
 | The MCP tool's text (`S/McpText.scala:86-90`) and JSON | `failure.code` `unavailable` | `embedding-held`; part 2: `embedding-change`. The instructions (`S/Mcp.scala:232`) stay true |
 | The dashboard's MCP tester (`S/McpTestRuns.scala:257-262`; `web/src/McpTester.tsx:52`) | a tool call that fails `unavailable` ends the run `mcp-tool-failed`, "one-shot test failed; no automatic retry was performed" | unchanged: neither code is in its set, so both end the run `mcp-tool-failed` |
