@@ -285,7 +285,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * Fails with [[CollectionNotPermitted]] as said above; `store-unavailable` when a statement of the pass had no
     * answer or the server refused it (with the server's exception code: 497 when a privilege was withdrawn while the
     * pass ran), `store-layout` as [[ClickHouseFailure.Kind.Layout]] says, `store-fault` as
-    * every unit; and with what its floor's unit failed with, but for a slot that another writer took, after which the
+    * every unit; and with what its floor's unit failed with, but for `conflict-with-writer`, after which the
     * unit is made again ([[CollectionLimits.floorAttempts]] times in all) and the pass then goes on at the floor that
     * is recorded. A pass over staged tables writes at every pass, so its unit fails as a writing unit does:
     * `store-unavailable` once for the first such pass after a restart of the server, by an engine whose writer
