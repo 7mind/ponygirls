@@ -44,9 +44,8 @@ object ClickHouseFailure {
       *
       * Its tables: `control`, `incarnation` or a staged table declared to the engine is not the table the engine's own
       * statement makes ([[TableCheck]]): its definition differs, or is longer than the engine allows the answer that
-      * holds it. Told by `createTables`; by the first unit of an engine whose `createTables` was not called, before
-      * any unit runs; by [[ClickHouseEngine.laidOut]], for an `incarnation` that is there without `control`; and by
-      * a collection pass, for a staged table it would delete from, before it records a floor.
+      * holds it. Told by `createTables`; by a unit, before it runs; by [[ClickHouseEngine.laidOut]], for an
+      * `incarnation` that is there without `control`; and by a collection pass, before it records a floor.
       *
       * Its collection: the layout its floor row names is not the engine's ([[Floor.Layout]]), or the row is longer
       * than this layout writes one, or the horizon recorded there is shorter than twice the engine's unit duration,
@@ -83,10 +82,9 @@ object ClickHouseFailure {
     *  - `ConflictWithWriter` when another commit follows the head the unit read (5.2 step 4, 5.4): the server's
     *    check of the head refused the unit's block, or another commit holds the slot the unit needed. Run again,
     *    it reads the new head;
-    *  - `UnitTooLong` when the unit outlived the bound from its opening read: refused here before its block was sent,
-    *    by the server's `not_stale` constraint (after a commit in doubt: once the slot is decided against it), or by
-    *    the deadline every snapshot read carries; and when a check of the recorded floor refused a read of the unit
-    *    ([[ReadView]]);
+    *  - `UnitTooLong` when the unit is refused as too old to go on, by time or by a recorded floor above its head:
+    *    here before its block was sent, by the server's `not_stale` constraint (after a commit in doubt: once the
+    *    slot is decided against it), or at a read, as [[ReadView]] says;
     *  - `UnitTooLarge` when the unit's block would exceed the rows or the bytes one block may have (5.2 step 3), or
     *    the JSON form of one of its rows the bound of a row ([[UnitLimits.rowJson]]): refused before it was sent, and
     *    for a row already at a read beside which the unit's own rows would travel. Large data belongs in a staged
