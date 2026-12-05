@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import grp
@@ -152,6 +153,80 @@ def ready(url, model, key, timeout):
             time.sleep(1)
 
 
+# The members of a model's configuration by which vLLM decides what `dimensions` a request may name.
+DIMENSION_OVERRIDES = ("matryoshka_dimensions", "is_matryoshka", "embedding_size")
+
+
+def dimension_settings(document):
+    """What vLLM must be told so that it gives vectors of a manifest's dimensions and of no others: (members of
+    `--hf-overrides`, members of `--pooler-config`).
+
+    vLLM refuses a `dimensions` request, and its pooler cuts nothing, unless the model's configuration declares
+    Matryoshka widths; declared, it accepts exactly the declared ones that are within the size it takes the model's
+    vectors to have. So a manifest whose dimensions are sent with a request, or are fewer than the native ones,
+    declares its one width, and the native dimensions as that size: left to itself vLLM takes the hidden size, which
+    for EmbeddingGemma 2 is 512 where its vectors have 768. A manifest of fewer dimensions also sets the pooler's
+    `dimensions`, which vLLM gives every request that names none: every answer is cut to them and normalised. A
+    manifest of the native dimensions that sends none needs nothing, and the server stays as it is without one."""
+    dimensions, native = document["dimensions"], document["details"]["nativeDimensions"]
+    declared = {"matryoshka_dimensions": [dimensions], "embedding_size": native} if document["sendDimensions"] or dimensions < native else {}
+    pooler = {"dimensions": dimensions} if dimensions < native else {}
+    return declared, pooler
+
+
+def manifest_launch(config, spec):
+    """What `serve` adds for the manifest its configuration names: (arguments of vLLM, environment). None named: none.
+
+    Refused unless the manifest is one a server reports, its weights are the identity of the verified list `spec`,
+    and its model is the name the vLLM configuration serves. The configuration is read as JSON, which it must then
+    be: it may set no API key (the key of the manifest's guard and of vLLM is the credential alone), and neither
+    Matryoshka widths, an embedding size nor a pooler dimension (dimension_settings alone decides them). The
+    overrides and the pooler configuration it has are passed again with the derived members, because an option on
+    the command line replaces the configuration's whole value."""
+    named = config["manifest"]
+    if named is None:
+        return [], {}
+    middleware = Path(named["middleware"])
+    loader = importlib.util.spec_from_file_location(middleware.stem, middleware)
+    module = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(module)
+    try:
+        document = module.load(named["document"]).document
+    except module.ManifestError as error:
+        raise ModelError(f"Embedding manifest refused: {error}") from None
+    if document["details"]["weights"] != identity(spec):
+        raise ModelError("Embedding manifest names other weights than the verified ones")
+    try:
+        vllm = json.loads(Path(config["vllmConfig"]).read_text())
+    except ValueError:
+        raise ModelError("With an embedding manifest the vLLM configuration must be JSON") from None
+    if not isinstance(vllm, dict):
+        raise ModelError("With an embedding manifest the vLLM configuration must be a JSON object")
+    # vLLM reads an option's name with underscores as the one with dashes.
+    options = {name.replace("_", "-"): value for name, value in vllm.items()}
+    if len(options) != len(vllm):
+        raise ModelError("The vLLM configuration names an option twice")
+    served = options.get("served-model-name")
+    if document["model"] not in (served if isinstance(served, list) else [served]):
+        raise ModelError("Embedding manifest names another model than the vLLM configuration serves")
+    if "api-key" in options:
+        raise ModelError("With an embedding manifest the API key is the credential alone, not an option of the vLLM configuration")
+    overrides, pooler = options.get("hf-overrides", {}), options.get("pooler-config", {})
+    if not isinstance(overrides, dict) or not isinstance(pooler, dict):
+        raise ModelError("The vLLM configuration's overrides and pooler configuration must be JSON objects")
+    if any(name in overrides for name in DIMENSION_OVERRIDES) or "dimensions" in pooler:
+        raise ModelError("With an embedding manifest the vLLM configuration must not set Matryoshka dimensions, an embedding size or pooler dimensions")
+    declared, cut = dimension_settings(document)
+    arguments = ["--middleware", f"{middleware.stem}.{module.SERVING}"]
+    if declared:
+        arguments.extend(["--hf-overrides", json.dumps({**overrides, **declared}, sort_keys=True)])
+    if cut:
+        arguments.extend(["--pooler-config", json.dumps({**pooler, **cut}, sort_keys=True)])
+    inherited = os.environ.get("PYTHONPATH")
+    path = str(middleware.parent) + (os.pathsep + inherited if inherited else "")
+    return arguments, {module.MANIFEST_ENVIRONMENT: named["document"], "PYTHONPATH": path}
+
+
 def container_command(config, config_path, uid, gid, groups, credentials):
     directory = str(Path(config["root"]) / identity(config["weights"]))
     command = [config["podman"], "run", "--rm", "--replace", "--name", config["unit"],
@@ -166,6 +241,8 @@ def container_command(config, config_path, uid, gid, groups, credentials):
     mounts = [(directory, directory, "ro"), (config["cache"], config["cache"], "rw"),
               (config["helper"], config["helper"], "ro"), (config_path, config_path, "ro"),
               (config["vllmConfig"], config["vllmConfig"], "ro"), (credentials, credentials, "ro")]
+    if config["manifest"] is not None:
+        mounts.extend((path, path, "ro") for path in (config["manifest"]["document"], config["manifest"]["middleware"]))
     for source, target, mode in mounts:
         command.extend(["--volume", f"{source}:{target}:{mode}"])
     for name, value in config["environment"].items():
@@ -221,11 +298,13 @@ def main():
         launch_container(config, args.config)
     elif args.operation == "serve":
         verify(directory, spec)
+        arguments, environment = manifest_launch(config, spec)
         key = credential("api-key")
         os.environ.pop("VLLM_API_KEY", None)
         if key:
             os.environ["VLLM_API_KEY"] = key
-        os.execvp(config["executable"], [config["executable"], "serve", str(directory), "--config", config["vllmConfig"]])
+        os.environ.update(environment)
+        os.execvp(config["executable"], [config["executable"], "serve", str(directory), "--config", config["vllmConfig"], *arguments])
     else:
         ready(config["url"], config["model"], credential("api-key"), config["readyTimeout"])
 
