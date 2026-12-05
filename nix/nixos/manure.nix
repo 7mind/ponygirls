@@ -36,6 +36,7 @@ let
   cfg = config.smind.services.manure;
   accounts = import ../lib/service-account-options.nix { inherit lib; };
   indexingPolicy = import ../lib/service-indexing-options.nix { inherit lib; };
+  embeddingIdentity = import ../lib/embedding-identity.nix { inherit lib; };
 
   # Credential names are sanitized derivations of user/token ids (no
   # secrets in the store; systemd loads the digest files listed here).
@@ -94,7 +95,7 @@ let
     port = cfg.port;
     data_dir = cfg.dataDir;
     migration_receipt_dir = cfg.migrationReceiptDirectory;
-    embedding = if cfg.embedding == null then null else cfg.embedding // { credentialFile = "/run/credentials/manure.service/embedding-key"; };
+    embedding = if cfg.embedding == null then null else embeddingIdentity.render cfg.embedding // { credentialFile = "/run/credentials/manure.service/embedding-key"; };
     api_origin = cfg.apiOrigin;
     content_mode = cfg.contentMode;
     loopback_dev = cfg.loopbackDev;
@@ -455,6 +456,10 @@ in
       {
         assertion = cfg.rootBindingMode == "strict" || cfg.migrationReceiptDirectory == null;
         message = "smind.services.manure: migrationReceiptDirectory requires strict rootBindingMode.";
+      }
+      {
+        assertion = embeddingIdentity.holds cfg.embedding;
+        message = "smind.services.manure: embedding ${embeddingIdentity.rule}";
       }
       {
         assertion = cfg.users != { };
