@@ -33,15 +33,15 @@ function lockContention(cause: unknown): boolean {
   const code = cause.errcode & SQLITE_PRIMARY_CODE_MASK;
   return code === SQLITE_BUSY || code === SQLITE_LOCKED;
 }
+/** The lock has another holder: nothing is wrong with the lock itself. */
+export class LockHeld extends Error {}
 function acquireLock(directory: string, key: string, timeout: number, context: string): () => void {
   const db = new DatabaseSync(privatePath(join(directory, `session-${digest(key)}.lock.sqlite`)));
   try { db.exec(`PRAGMA busy_timeout=${timeout}; BEGIN EXCLUSIVE;`); }
   catch (cause) {
     db.close();
-    const message = lockContention(cause)
-      ? timeout === SESSION_LOCK_TIMEOUT_MS ? `${context} is already owned by another process` : `${context} lock timed out after ${timeout}ms`
-      : `${context} lock acquisition failed`;
-    throw new Error(message, { cause });
+    if (!lockContention(cause)) throw new Error(`${context} lock acquisition failed`, { cause });
+    throw new LockHeld(timeout === SESSION_LOCK_TIMEOUT_MS ? `${context} is already owned by another process` : `${context} lock timed out after ${timeout}ms`, { cause });
   }
   let held = true;
   return () => { if (held) { held = false; db.exec('ROLLBACK'); db.close(); } };
