@@ -207,13 +207,23 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     * Who reads: every signed-in user of the dashboard, and nobody else. The plane's own `authorized` admits whatever
     * it is given, because it is given only what [[modelsRoute]] admitted. */
   private val modelsPlane=models.map(_.plane(ponygirls.retrieval.ModelsPlaneSettings(authorized=_=>IO.unit,respond=json,refused=modelsRefused,report=line=>IO.println("haystack: "+line))))
-  /** A request under `/api/models/` as every handler of Haystack that waits takes its caller (`authed`): the
-    * admission first (the version, the host, no query, one credential, the rate limit), and before delivery the
-    * caller is checked again, so one revoked while the readings were read is `unauthorized` whatever was read. Between
-    * the two only a browser session passes: a bearer token is refused before the plane is asked, having read nothing
-    * of the readings, as the live socket serves a session only. */
+  /** A request under `/api/models/`, taken as every handler of Haystack that waits takes its caller, from the same
+    * parts: the admission first (`admitted`: the version, the host, no query, one credential, the rate limit); then
+    * only a browser session passes (a bearer token is refused before the plane is asked, having read nothing of the
+    * readings, as the live socket serves a session only); then the plane's answer, a wait, followed by its check
+    * (`afterWait`): a caller revoked while the readings were read is `unauthorized`, whatever was read and also where
+    * the read failed. What the view asked for is delivered with the session renewed. A refusal of the plane (it
+    * answers one, it does not fail) is answered as a failure that follows a wait is: with the label of its log row
+    * and without a renewal.
+    *
+    * It is not `authed`, which reads a JSON body before its handler: this is the one handler of a GET that waits,
+    * and it reads no body. */
   private val modelsRoute:PartialFunction[Request[IO],IO[Response[IO]]]=modelsPlane.fold(PartialFunction.empty[Request[IO],IO[Response[IO]]]) { plane=>
-    { case r if plane.routes.isDefinedAt(r)=>handled(authed(r) { a=>if(a.cookie) plane.routes(r) else IO.raiseError(Fault("unauthorized","browser session required")) }) }
+    { case r if plane.routes.isDefinedAt(r)=>handled(admitted(r,mutate=false).flatMap { resolved=>
+      if(!resolved.cookie) IO.raiseError(Fault("unauthorized","browser session required"))
+      else afterWait(r,resolved,mutate=false,mcp=false)(IO.defer(plane.routes(r)))(failure)((answer,current)=>
+        IO(if(answer.status.isSuccess) delivered(answer,current) else labelled(answer,current)))
+    }) }
   }
   def routes(ws:WebSocketBuilder2[IO]):HttpRoutes[IO]={
     val core=HttpRoutes.of[IO](accountPlane.routes.orElse(modelsRoute).orElse {

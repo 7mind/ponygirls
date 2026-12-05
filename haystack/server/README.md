@@ -278,11 +278,12 @@ The dashboard's page "Models" (the shared module `shared/models-web`) reads `GET
 `shared/model-http/README.md` states the answer member by member). Neither is an operation of the generated
 contract. Haystack gives the plane its own admission, its own refusals and what it measured.
 
-- **Who reads.** Every signed-in user of the dashboard, and nobody else. The route is `authed`, as every handler
-  that waits: the version, the host, no query, one credential and the rate limit first, then the read, then the
-  caller checked again, so one revoked while the readings were read is `unauthorized` whatever was read. Between the
-  two only a browser session passes: a bearer token is refused `unauthorized` (401) before anything of the readings
-  is read, as the live socket serves a session only. Another path or method under `/api/models/` is `not-found`, a
+- **Who reads.** Every signed-in user of the dashboard, and nobody else. The route takes its caller as every
+  handler that waits does: the version, the host, no query, one credential and the rate limit first, then the read,
+  then the caller checked again, so one revoked while the readings were read is `unauthorized`, whatever was read
+  and also where the read failed. An answer renews the session as every request of the dashboard does; a refusal
+  does not. Between the two checks only a browser session passes: a bearer token is refused `unauthorized` (401)
+  before anything of the readings is read, as the live socket serves a session only. The routes read no body. Another path or method under `/api/models/` is `not-found`, a
   query string `bad-envelope`, a store that failed or an answer that failed otherwise `unavailable` (503). The
   figures are of the whole server: no account, address, credential or text of a request is in a series, a stored
   value, a line of the loop or of the plane, or an answer. The access log's row of such a request is the row of

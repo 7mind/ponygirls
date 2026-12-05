@@ -101,8 +101,9 @@ Browser cookies authenticate only durable sessions, never configured/issued API 
 
 `GET /api/models/v1` and `GET /api/models/v1/history/<range>` (`1h`, `24h`, `7d`, `30d`) answer the dashboard's page
 "Models" to a browser session; a bearer token is refused `unauthorized`. They are shared code behind Haystack's
-admission and no operation of the generated contract: the CLI and the MCP tools do not use them. A server on
-ClickHouse does not have them (`not-found`). See the server's README, "The Models view".
+admission and no operation of the generated contract: the CLI and the MCP tools do not use them. Their handler
+waits, so its answer or its refusal follows one more check of the session, as above; they read no body. A server
+on ClickHouse does not have them (`not-found`). See the server's README, "The Models view".
 
 ## Search, metadata and content retrieval
 
