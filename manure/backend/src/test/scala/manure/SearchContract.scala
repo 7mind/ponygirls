@@ -20,7 +20,7 @@ import scala.concurrent.duration.*
 abstract class SearchContract(leg: StoreLeg) extends FunSuite:
   private def run(body: BackendFixture => IO[Unit]): Unit = leg.resource.use(body).unsafeRunSync()
   /** `config` with an embedding model: its space names the index's profile; its endpoint is never called. */
-  private def modelled(config: Config): Config = config.copy(embedding=Some(EmbeddingSettings(
+  private def modelled(config: Config): Config = config.copy(embedding=Some(BackendFixture.declared(
     EmbeddingEndpoint("http://127.0.0.1:1/embeddings","controlled-metadata","immutable-v1",3,false,"","","cosine","/nonexistent-unused",5.seconds,1024,1,1024,4096),1,1,1,30,1.second)))
   private val embedding=new EmbeddingClient:
     def documents(values: List[String]): IO[List[List[Double]]] = IO.pure(values.map(_ => List(1.0,0.0,0.0)))

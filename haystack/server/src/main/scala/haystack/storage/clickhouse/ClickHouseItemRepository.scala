@@ -216,7 +216,10 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * state. No later page asks again: an import begins only on a store that holds nothing, so a store in which the
     * first page found an item beside a layout that is not an import's will never be in the middle of one, and a
     * first page that found no item is the last. A start pays one statement for it (a row by its key), whatever the
-    * store holds; a first page that is decided again reads the row again, as it reads everything again.
+    * store holds; a first page that is decided again reads the row again, as it reads everything again. The same
+    * read refuses, as `migrate` does, a store that was left for the one it was filled from and a row of a layout
+    * that is not this binary's (another build laid the store out after `migrate` had found it this one's): the unit
+    * that opens the index is the one that makes sure the store is a server's to write.
     *
     * '''What a failure leaves.''' A unit is whole or absent, and each item is with its projection in the unit that
     * read it. A start that ends at any point, by this process or by the store, leaves the pages whose units
@@ -232,16 +235,26 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     * back is the items of its unit that had something to do, up to
     * [[ClickHouseItemRepository.ProjectionItems]] less one, anywhere in its page: they stay unprojected at every
     * start until the fault is gone. */
-  def initializeProjection(): IO[Unit] = projection.fold(IO.unit) { shared =>
+  def initializeProjection(): IO[Unit] = openProjection(_ => ()).flatten
+  /** `initializeProjection` in two parts. The effect is the first page, decided again as every page is: `opened` is
+    * given the view of its unit, once in each unit that decides it, after the layout's row was read and the store
+    * found a server's to project. What it puts is in the unit's block with the page's projections, and what it
+    * throws fails the unit, which then writes nothing. The answer is the pages after the first. */
+  def openProjection(opened: WriteView => Unit): IO[IO[Unit]] = projection.fold(IO.pure(IO.unit)) { shared =>
     /** One unit: the page of at most `rows` items after `after`. Where the next page begins and how many items it
       * may hold; none when no item follows. */
     def page(after: String, rows: Int): IO[Option[(String, Int)]] = engine.write { view =>
-      // A store in the middle of an import is not a server's to project: its first unit says so.
-      // Nor is a store that was left for the store it was filled from: the one read of the layout's row says both.
-      if (after.isEmpty) view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
-        case Some(HaystackKinds.ImportingLayout) => throw Fault("config", StoreImport.UnfinishedText)
-        case Some(body) if HaystackKinds.retiredLayout(body) => throw ClickHouseStorage.left(view)
-        case _ => ()
+      // A store in the middle of an import is not a server's to project: its first unit says so. Nor is a store that
+      // was left for the store it was filled from, or one of another layout: the one read of the layout's row says all.
+      if (after.isEmpty) {
+        view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
+          case Some(HaystackKinds.ImportingLayout) => throw Fault("config", StoreImport.UnfinishedText)
+          case Some(body) if HaystackKinds.retiredLayout(body) => throw ClickHouseStorage.left(view)
+          // Any other row than this binary's: another build laid the store out since `migrate` found it this one's.
+          case Some(body) if body != HaystackKinds.LayoutVersion.toString => throw Fault("config", ClickHouseStorage.UnknownLayout)
+          case _ => ()
+        }
+        opened(view)
       }
       val read = ItemRow.page(view, after, rows, pageBytes)
       val index = shared.index.on(view)
@@ -267,8 +280,9 @@ final class ClickHouseItemRepository(engine: ClickHouseEngine, projection: Optio
     def decided(after: String, rows: Int, refused: Int): IO[Option[(String, Int)]] = page(after, rows).recoverWith {
       case failure if refused < ConflictRepeats && StorageFailure.classOf(failure).contains(StorageFailureClass.ConflictWithWriter) => decided(after, (rows / 2).max(1), refused + 1)
     }
-    def loop(after: String, rows: Int): IO[Unit] = decided(after, rows, 0).flatMap(_.fold(IO.unit)(loop(_, _)))
-    loop("", ProjectionItems)
+    def loop(after: String, rows: Int): IO[Unit] = decided(after, rows, 0).flatMap(following)
+    def following(next: Option[(String, Int)]): IO[Unit] = next.fold(IO.unit)(loop(_, _))
+    decided("", ProjectionItems, 0).map(following)
   }
 }
 object ClickHouseItemRepository {

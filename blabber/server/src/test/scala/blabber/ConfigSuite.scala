@@ -179,10 +179,15 @@ final class ConfigSuite extends munit.FunSuite {
     "dimensions":8,"sendDimensions":false,"documentPrefix":"passage: ","queryPrefix":"query: ","normalization":"cosine","credentialFile":"$credentialFile",
     "deadlineMs":30000,"maxResponseBytes":1048576,"maxBatch":16,"maxInputBytes":16384,"maxRequestBytes":1048576}""").fold(throw _, identity)
   private def withEmbedding(credentialFile: String)(edit: Json => Json): Json = change(List("retrieval", "embedding"), Some(edit(endpoint(credentialFile))))
+  /** The endpoint of a configuration whose embedding identity is declared. */
+  private def declared(config: Config): ponygirls.retrieval.EmbeddingEndpoint = config.retrieval.embedding match {
+    case Some(EmbeddingConfig.Declared(endpoint)) => endpoint
+    case other => fail("the configuration declares no embedding identity: " + other)
+  }
 
   test("retrieval: an embedding endpoint is the shared description, refused by member; a chunk with its prefix and a batch must fit it") {
     val loaded = Config.load(write(withEmbedding("/run/credentials/embedder")(identity)))
-    assertEquals(loaded.retrieval.embedding.map(e => (e.model, e.revision, e.dimensions, e.documentPrefix, e.maxBatch, e.deadline)),
+    assertEquals(Some(declared(loaded)).map(e => (e.model, e.revision, e.dimensions, e.documentPrefix, e.maxBatch, e.deadline)),
       Some(("embedder", "r1", 8, "passage: ", 16, 30.seconds)))
     def refusedWith(edit: Json => Json): String = refused(withEmbedding("/run/credentials/embedder")(edit))
     assertEquals(refusedWith(_.mapObject(_.remove("model"))), "invalid configuration: retrieval.embedding.model")
@@ -208,6 +213,78 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(Config.load(write(change(List("indexing"), Some(indexing)))).indexing, IndexingPolicy(defaultEnabled = false, allowOptIn = true, allowOptOut = false))
   }
 
+  /** The same endpoint as one whose service reports its identity: how the operation is reached and bounded, and where
+    * the manifest is published; no member of the identity. */
+  private def reporting(credentialFile: String): Json =
+    endpoint(credentialFile).mapObject(_.filterKeys(member => !Config.EmbeddingIdentityMembers.contains(member)).add("manifestUrl", Json.fromString("http://127.0.0.1:9/identity/manifest")))
+  private def withReporting(edit: Json => Json): Json = change(List("retrieval", "embedding"), Some(edit(reporting("/run/credentials/embedder"))))
+
+  test("retrieval: an embedding endpoint states the identity of what it serves or names where its service reports it; a block with both, and a block with neither, is refused with a text that names the members of both kinds and no value") {
+    val kinds = "invalid configuration: retrieval.embedding: either manifestUrl (the service reports its identity) or model, revision, dimensions, sendDimensions, " +
+      "documentPrefix, queryPrefix, normalization (the configuration declares it)"
+    assertEquals(Config.load(write(withReporting(identity))).retrieval.embedding, Some(EmbeddingConfig.Reported(
+      ponygirls.retrieval.EmbeddingTransport("http://127.0.0.1:9/v1/embeddings", "/run/credentials/embedder", 30.seconds, 1048576, 16, 16384, 1048576),
+      "http://127.0.0.1:9/identity/manifest")))
+    assertEquals(Some(declared(Config.load(write(withEmbedding("/run/credentials/embedder")(identity))))).map(_.space),
+      Some(ponygirls.retrieval.EmbeddingSpace("embedder", "r1", 8, sendDimensions = false, "query: ", "passage: ", "cosine")))
+    // The seven members of the identity are those of the embedding space.
+    assertEquals(Config.EmbeddingIdentityMembers, Vector("model", "revision", "dimensions", "sendDimensions", "documentPrefix", "queryPrefix", "normalization"))
+    // Both kinds: the manifest's address beside every member of the identity, and beside each one alone.
+    val stated = endpoint("/run/credentials/embedder").asObject.getOrElse(fail("the endpoint's members"))
+    assertEquals(refused(withEmbedding("/run/credentials/embedder")(_.mapObject(_.add("manifestUrl", Json.fromString("http://127.0.0.1:9/identity/manifest"))))), kinds)
+    Config.EmbeddingIdentityMembers.foreach { member =>
+      assertEquals(refused(withReporting(_.mapObject(_.add(member, stated(member).getOrElse(fail(member)))))), kinds, member)
+    }
+    // Neither kind: how the operation is reached, and nothing of an identity.
+    assertEquals(refused(withReporting(_.mapObject(_.remove("manifestUrl")))), kinds)
+    assertEquals(refused(change(List("retrieval", "embedding"), Some(Json.obj()))), kinds)
+    // A declared identity states every member of it; a reported one has its own closed set of members.
+    assertEquals(refused(withEmbedding("/run/credentials/embedder")(_.mapObject(_.remove("normalization")))), "invalid configuration: retrieval.embedding.normalization")
+    assertEquals(refused(withReporting(_.mapObject(_.remove("operationUrl")))), "invalid configuration: retrieval.embedding.operationUrl")
+    assertEquals(refused(withReporting(_.mapObject(_.add("extra", Json.True)))), "invalid configuration: retrieval.embedding.(unknown member)")
+  }
+
+  test("retrieval: a reported identity is refused by member where the configuration is read for how its operation is reached and bounded and for its manifest URL, which is of the operation's scheme, host and port; what depends on the manifest's prefixes and dimensions is not asked there") {
+    def at(member: String, value: Json): String = refused(withReporting(_.mapObject(_.add(member, value))))
+    assertEquals(at("operationUrl", Json.fromString("ftp://127.0.0.1/embeddings")), "invalid configuration: retrieval.embedding")
+    assertEquals(at("maxBatch", Json.fromInt(1025)), "invalid configuration: retrieval.embedding")
+    assertEquals(at("credentialFile", Json.fromString("relative/credential")), "invalid configuration: retrieval.embedding.credentialFile")
+    assertEquals(at("deadlineMs", Json.fromInt(0)), "invalid configuration: retrieval.embedding.deadlineMs")
+    assertEquals(at("maxBatch", Json.fromInt(3)), "invalid configuration: retrieval.batchSize")
+    val manifestUrl = "invalid configuration: retrieval.embedding.manifestUrl"
+    assertEquals(at("manifestUrl", Json.fromInt(9)), manifestUrl)
+    assertEquals(at("manifestUrl", Json.fromString("identity/manifest")), manifestUrl)
+    assertEquals(at("manifestUrl", Json.fromString("ftp://127.0.0.1:9/identity/manifest")), manifestUrl)
+    assertEquals(at("manifestUrl", Json.fromString("https://127.0.0.1:9/identity/manifest")), manifestUrl)
+    assertEquals(at("manifestUrl", Json.fromString("http://127.0.0.2:9/identity/manifest")), manifestUrl)
+    assertEquals(at("manifestUrl", Json.fromString("http://127.0.0.1:10/identity/manifest")), manifestUrl)
+    assertEquals(at("manifestUrl", Json.fromString("http://127.0.0.1/identity/manifest")), manifestUrl)
+    // A URL without a port has its scheme's.
+    def urls(operation: String, manifest: String): Json = withReporting(_.mapObject(_.add("operationUrl", Json.fromString(operation)).add("manifestUrl", Json.fromString(manifest))))
+    assertEquals(Config.load(write(urls("http://embedder.example/v1/embeddings", "http://embedder.example:80/identity/manifest"))).retrieval.embedding.nonEmpty, true)
+    assertEquals(Config.load(write(urls("https://embedder.example:443/v1/embeddings", "https://embedder.example/identity/manifest"))).retrieval.embedding.nonEmpty, true)
+    assertEquals(refused(urls("http://embedder.example/v1/embeddings", "http://embedder.example:443/identity/manifest")), manifestUrl)
+    // An input bound that no chunk with a document prefix fits: a declared identity, whose prefix the configuration
+    // states, is refused here; a reported one is held against its manifest at start (`IndexStartContract`).
+    assertEquals(refused(withEmbedding("/run/credentials/embedder")(_.mapObject(_.add("maxInputBytes", Json.fromInt(8192))))), "invalid configuration: retrieval.maxChunkBytes")
+    assertEquals(Config.load(write(withReporting(_.mapObject(_.add("maxInputBytes", Json.fromInt(8192)))))).retrieval.embedding.nonEmpty, true)
+  }
+
+  test("retrieval: a declared identity is within the bounds of a manifest, as the identity a service reports is: model and revision of at most 512 characters, prefixes of at most 1 024, no character of U+007F to U+009F") {
+    def declaring(member: String, value: String): Json = withEmbedding("/run/credentials/embedder")(_.mapObject(_.add(member, Json.fromString(value))))
+    val outside = "invalid configuration: retrieval.embedding"
+    Vector("model" -> 512, "revision" -> 512, "documentPrefix" -> 1024, "queryPrefix" -> 1024).foreach { (member, most) =>
+      assertEquals(Config.load(write(declaring(member, "m" * most))).retrieval.embedding.nonEmpty, true, member)
+      assertEquals(refused(declaring(member, "m" * (most + 1))), outside, member)
+      assertEquals(refused(declaring(member, "m\u007f")), outside, member)
+      assertEquals(refused(declaring(member, "m\u009f")), outside, member)
+    }
+  }
+
+  test("a serving process asks an embedding service that reports its identity with production's timing: its binding asks again every 30 s, and one request for the manifest has 10 s") {
+    assertEquals(ManifestTiming.Production, ManifestTiming(watchInterval = 30.seconds, deadline = 10.seconds))
+  }
+
   test("U13-06: every body the limits admit must fit the library's bound on a source's chunks; the boundary is accepted, one byte more refused") {
     def sized(bodyBytes: Int, maxChunkBytes: Int): Json =
       change(List("limits", "bodyBytes"), Some(Json.fromInt(bodyBytes))).hcursor.downField("retrieval").downField("maxChunkBytes").set(Json.fromInt(maxChunkBytes)).top.get
@@ -229,7 +306,7 @@ final class ConfigSuite extends munit.FunSuite {
       .add("maxRequestBytes", Json.fromInt(maxRequestBytes)))).hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(chunk))
       .add("batchSize", Json.fromInt(1)))).top.get
     val accepted = Config.load(write(configured(budget)))
-    val endpoint = accepted.retrieval.embedding.get
+    val endpoint = declared(accepted)
     assertEquals(Config.EmbeddingSizes.worstDocumentRequest(endpoint, chunk, 1), budget.toLong)
     assertEquals(refused(configured(budget - 1)), "invalid configuration: retrieval.embedding.maxRequestBytes")
     // The shared client sends that batch within the budget and refuses one byte more of it.
@@ -251,17 +328,17 @@ final class ConfigSuite extends munit.FunSuite {
 
   test("F8: a response bound below the smallest decodable answer and a query budget that cannot carry the largest query are refused") {
     def at(edit: Json => Json): Json = withEmbedding("/run/credentials/embedder")(edit)
-    val endpoint = Config.load(write(at(identity))).retrieval.embedding.get
+    val endpoint = declared(Config.load(write(at(identity))))
     // batchSize 4, 8 dimensions: {"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]},...]}
     val answer = """{"data":[""" + (0 until 4).map(i => s"""{"index":$i,"embedding":[1,0,0,0,0,0,0,0]}""").mkString(",") + "]}"
     assertEquals(Config.EmbeddingSizes.smallestAnswer(endpoint, 4), answer.length.toLong)
-    assertEquals(Config.load(write(at(_.mapObject(_.add("maxResponseBytes", Json.fromInt(answer.length)))))).retrieval.embedding.map(_.maxResponseBytes), Some(answer.length))
+    assertEquals(Some(declared(Config.load(write(at(_.mapObject(_.add("maxResponseBytes", Json.fromInt(answer.length))))))).maxResponseBytes), Some(answer.length))
     assertEquals(refused(at(_.mapObject(_.add("maxResponseBytes", Json.fromInt(answer.length - 1))))), "invalid configuration: retrieval.embedding.maxResponseBytes")
     assertEquals(refused(at(_.mapObject(_.add("maxResponseBytes", Json.fromInt(1))))), "invalid configuration: retrieval.embedding.maxResponseBytes")
     // The largest query: 2048 UTF-16 units of three UTF-8 bytes after the prefix "query: " (7 bytes).
     def narrow(maxInputBytes: Int): Json = at(_.mapObject(_.add("maxInputBytes", Json.fromInt(maxInputBytes)).add("documentPrefix", Json.fromString(""))))
       .hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(4096)))).top.get
-    assertEquals(Config.load(write(narrow(6144 + 7))).retrieval.embedding.map(_.maxInputBytes), Some(6151))
+    assertEquals(Some(declared(Config.load(write(narrow(6144 + 7)))).maxInputBytes), Some(6151))
     assertEquals(refused(narrow(6144 + 6)), "invalid configuration: retrieval.embedding.maxInputBytes")
     assertEquals(refused(at(_.mapObject(_.add("queryPrefix", Json.fromString("q" * 16384))))), "invalid configuration: retrieval.embedding.maxInputBytes")
     // Every query unit escaped as six bytes in a request: 2048 * 6 = 12288 bytes beyond the envelope and the prefix.
@@ -274,7 +351,7 @@ final class ConfigSuite extends munit.FunSuite {
       .add("maxRequestBytes", Json.fromInt(1048576)).add("maxResponseBytes", Json.fromInt(Int.MaxValue))))
       .hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(256 * 1024)).add("batchSize", Json.fromInt(1024)))).top.get
     assertEquals(refused(huge), "invalid configuration: retrieval.embedding.maxRequestBytes")
-    val endpoint = Config.load(write(withEmbedding("/run/credentials/embedder")(identity))).retrieval.embedding.get
+    val endpoint = declared(Config.load(write(withEmbedding("/run/credentials/embedder")(identity))))
     // 1024 chunks of 262144 bytes, six bytes each, with the document prefix and commas: beyond 1.5 GiB, as a number.
     assertEquals(Config.EmbeddingSizes.worstDocumentRequest(endpoint, 256 * 1024, 1024),
       Config.EmbeddingSizes.worstDocumentRequest(endpoint, 0, 1024) + 1024L * 6 * 256 * 1024)
