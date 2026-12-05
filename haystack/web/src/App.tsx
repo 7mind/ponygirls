@@ -2,11 +2,11 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import { api, AuthError, type Principal } from "./api";
 import { Login } from "./Login";
 import { Browse } from "./Browse";
-import { DEFAULT_SORT, isLegacyHash, PRESETS, SEARCH_VIEW, viewHash, type View as RouteView } from "./browse-state";
+import { DEFAULT_SORT, PRESETS, SEARCH_VIEW } from "./browse-state";
 import { RecordPage } from "./Record";
 import { LiveProvider, useLiveUpdates } from "./Live";
 import { Masthead, SignedOutMasthead, type Identity, type NavState } from "./Masthead";
-import { adoptItem, closeEdit, isAccountHash, isModelsHash, leaveItem, originOf, parseRoute, pushEdit, pushItem, type Origin, type Route } from "./router";
+import { adoptItem, closeEdit, isModelsHash, leaveItem, originOf, parseRoute, pushEdit, pushItem, readAddress, type ModelsView, type Origin, type Route } from "./router";
 
 type ListRoute = Extract<Route, { name: "list" }>;
 type SearchRoute = Extract<Route, { name: "search" }>;
@@ -28,8 +28,6 @@ const INBOX_COUNT_LIMIT = 100;
 const ACCOUNT_PROFILE_PATH = "/api/account/v1/profile";
 const MODELS_PATH = "/api/models/v1";
 const NO_SUCH_OPERATION = 404;
-/** Whether the server has a Models view; `null` until it has answered. */
-type ModelsView = boolean | null;
 
 function routeKey(route: Route): string {
   if (route.name === "item") return `item:${route.key}:${route.edit}:${route.origin}`;
@@ -37,22 +35,22 @@ function routeKey(route: Route): string {
   return route.name === "search" ? `search:${route.hash}:${route.earlierText}` : `list:${route.hash}`;
 }
 
-/** Reads the current non-account route; legacy URL filters are rewritten to their canonical expression. */
-function currentRoute(): Route {
-  const route = parseRoute(location.hash, history.state);
-  if (route.name === "item") return route;
-  const shown: RouteView = route.name === "search" ? SEARCH_VIEW : { presentation: "list", preset: route.preset };
-  if (route.state.migrationError !== null || !isLegacyHash(route.hash, shown)) return route;
-  const hash = viewHash(route.state, shown);
-  history.replaceState(history.state, "", hash);
-  return { ...route, hash };
+/**
+ * The route of the page's address as the workspace reads it (router.ts, `readAddress`); a link with the legacy URL
+ * filters is rewritten to its canonical expression. Null for a fragment of another module, the account pages' or the
+ * Models view's: nothing of it is read, and the address stays as it is.
+ */
+function currentRoute(modelsView: ModelsView): Route | null {
+  const read = readAddress(location.hash, history.state, modelsView);
+  if (read === null) return null;
+  if (read.rewritten !== null) history.replaceState(history.state, "", read.rewritten);
+  return read.route;
 }
 
 const FIRST_LIST_ID = 0;
-function initialView(): View {
-  // A first load on an account fragment shows the account page above the default list. So does one on a models
-  // fragment, without a word here: the router reads it as any unknown fragment, which is the default list.
-  const route = isAccountHash(location.hash) ? parseRoute("", null) : currentRoute();
+function initialView(modelsView: ModelsView): View {
+  // A first load on a fragment of another module shows that module's page above the default list.
+  const route = currentRoute(modelsView) ?? parseRoute("", null);
   if (route.name === "list") return { route, lists: [{ id: FIRST_LIST_ID, route, position: null }], shown: FIRST_LIST_ID, search: null };
   return { route, lists: [], shown: null, search: route.name === "search" ? { route, position: null } : null };
 }
@@ -228,7 +226,7 @@ function useInboxCount(onAuthLost: () => void): NavState["inbox"] {
 }
 
 function Workspace({ identity, modelsView, notice, onAuthLost }: { identity: Identity; modelsView: ModelsView; notice: string; onAuthLost: () => void }) {
-  const [view, setView] = useState<View>(initialView);
+  const [view, setView] = useState<View>(() => initialView(modelsView));
   const current = useRef(view);
   current.current = view;
   const scroll = useRef<ScrollAction>(null);
@@ -258,16 +256,15 @@ function Workspace({ identity, modelsView, notice, onAuthLost }: { identity: Ide
     document.addEventListener("models:route", onRoute);
     return () => document.removeEventListener("models:route", onRoute);
   }, []);
-  const models = useRef(false);
-  models.current = modelsView === true;
+  const models = useRef(modelsView);
+  models.current = modelsView;
 
   const sync = useCallback(() => {
-    if (isAccountHash(location.hash)) return;
-    // A models fragment is the Models module's on a server that has the view; on any other it is read as every
-    // unknown fragment is.
-    if (models.current && isModelsHash(location.hash)) return;
+    // A fragment of the account pages or of the Models view is not the workspace's: the view stays as it is under it.
+    const read = currentRoute(models.current);
+    if (read === null) return;
     const previous = current.current;
-    let route = currentRoute();
+    let route = read;
     if (route.name === "item" && !route.known) {
       const origin = previous.route.name === "item" ? previous.route.origin : previous.route.hash;
       adoptItem(origin);
@@ -287,6 +284,9 @@ function Workspace({ identity, modelsView, notice, onAuthLost }: { identity: Ide
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, [sync]);
+  // The server has answered that it has no Models view: a models fragment the page stands on, left alone until then,
+  // is read now, as every unknown fragment is. No other address is read again.
+  useEffect(() => { if (modelsView === false && isModelsHash(location.hash)) sync(); }, [modelsView, sync]);
 
   // Lists are full-bleed on the surface; document-like record and edit pages sit on the canvas (spec §2.2 Layout).
   const onCanvas = view.route.name === "item";
