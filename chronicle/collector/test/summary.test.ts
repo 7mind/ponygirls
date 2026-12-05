@@ -168,7 +168,7 @@ test('Summary text gives the daemon, the control, the path, the non-zero counter
   assert.equal(formatCollectorSummary({ ...quiet, queue: { pending: 1, stopped: 0, conflicts: 0, held: 0 } }).split('\n')[4], 'Queue: 1 entry · Pending: 1');
 });
 
-test('Summary reports the controls, and for its path the dynamic exclusion that --unexclude would name and whether exclusions.projects cover it', async () => {
+test('Summary reports the controls, and for its path the dynamic exclusion that covers it now and whether exclusions.projects cover it', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'chronicle-summary-path-')));
   try {
     const state = join(dir, 'state'), config = join(dir, 'config.json'), work = join(dir, 'work'), project = join(work, 'project'), link = join(dir, 'link'), configured = join(dir, 'configured'), stored = join(dir, 'stored');
@@ -193,8 +193,9 @@ test('Summary reports the controls, and for its path the dynamic exclusion that 
     // A symlink to the excluded directory is an alias of it.
     assert.deepEqual((await summaryOf(config, dir, link)).path, { path: link, excludedBy: project, excludedByConfiguration: false });
     assert.deepEqual((await summaryOf(config, dir, work)).path, { path: work, excludedBy: null, excludedByConfiguration: false });
-    // A parent: --unexclude of the path names the same remaining exclusion.
+    // A parent beside the path's own exclusion: the first covering entry is reported; --unexclude of the path leaves the parent and names it.
     await answer(config, dir, '--exclude', work);
+    assert.deepEqual((await summaryOf(config, dir, project)).path, { ...free, excludedBy: work });
     assert.equal(await answer(config, dir, '--unexclude', project), `Still excluded: ${project} is under ${work}.\n`);
     assert.deepEqual((await summaryOf(config, dir, project)).path, { ...free, excludedBy: work });
     assert.equal(await answer(config, dir, '--unexclude', work), `No longer excluded: ${work}.\n`);
