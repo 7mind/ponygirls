@@ -4,7 +4,7 @@ import test from "node:test";
 import { PONY_ENTER, checkPonySummary, operatorDisplay, type Fact } from "@ponygirls/pi-ui";
 import type { ControlsAnswer } from "../src/collector.ts";
 import {
-  ENTRY_ACTIONS, chronicleDetails, chronicleFacts, chronicleOverview, chronicleState, chronicleText, coverage, projectNotice, storedCoverage, uploadsNotice,
+  ENTRY_ACTIONS, chronicleDetails, chronicleFacts, chronicleOverview, chronicleState, chronicleText, coverage, projectNotice, uploadsNotice,
   type Notice, type ProjectControl,
 } from "../src/presentation.ts";
 import type { Reading } from "../src/readings.ts";
@@ -135,9 +135,6 @@ test("what excludes a directory: itself or an alias of it, a directory above it,
   assert.deepEqual(coverage({ path, excludedBy: "/", excludedByConfiguration: false }), { kind: "above", directory: "/" });
   assert.deepEqual(coverage({ path, excludedBy: "/home/u/work/example", excludedByConfiguration: false }), { kind: "project", exclusion: "/home/u/work/example" }, "a name that only begins alike is not above");
   assert.deepEqual(coverage({ path, excludedBy: null, excludedByConfiguration: true }), { kind: "configuration" });
-  assert.deepEqual(storedCoverage([], path), { kind: "collected" });
-  assert.deepEqual(storedCoverage(["/home/u/other", "/home/u/work"], path), { kind: "above", directory: "/home/u/work" });
-  assert.deepEqual(storedCoverage(["/home/u/work", path], path), { kind: "project", exclusion: path });
 });
 
 test("every summary the row can give passes the overview's own check, with at most four facts in one group", () => {
@@ -237,9 +234,6 @@ test("a control is answered with one sentence in the words of the extension's co
     ["~/work/example-project is still excluded from Chronicle by the collector's configuration.", "warning"]);
   assert.deepEqual(project("include", done(false, [PROJECT]), reading({}, { exclusions: [PROJECT] }, [])),
     ["~/work/example-project is still excluded from Chronicle: the exclusion ~/work/example-project remains.", "warning"]);
-  // No summary could be read after the inclusion: the stored exclusions the control answered with decide.
-  assert.deepEqual(project("include", done(false, ["/home/u/work"]), unread), ["~/work/example-project is still excluded from Chronicle: ~/work is excluded and covers it.", "warning"]);
-  assert.deepEqual(project("include", done(false, ["/srv/shared"]), unread), ["Chronicle collects ~/work/example-project again.", "info"]);
 
   assert.deepEqual(said(uploadsNotice("pause", failed)), ["Chronicle uploads were not paused: spool-busy.", "error"]);
   assert.deepEqual(said(uploadsNotice("resume", absent)), ["Chronicle uploads were not resumed: the collector is not installed.", "error"]);
@@ -267,4 +261,25 @@ test("a path that holds anything but printable ASCII is shown as the kit's escap
   ];
   for (const text of texts) assert.doesNotMatch(text, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/, JSON.stringify(text));
   assert.equal(projectNotice("include", done, shown, project, HOME).text, `${escapedProject} is still excluded from Chronicle: ${escapedAbove} is excluded and covers it.`);
+});
+
+test("a notice claims no more than the collector answered: what else excludes the project, and a state that could not be read", () => {
+  const done = (exclusions: string[]): ControlsAnswer => ({ kind: "controls", controls: { paused: false, exclusions } });
+  const unread: Reading = { kind: "failed", reason: "spool-busy", at: NOW };
+  const notice = (control: ProjectControl, answer: ControlsAnswer, after: Reading): [string, string] => {
+    const { text, level } = projectNotice(control, answer, after, PROJECT, HOME);
+    return [text, level];
+  };
+  // The configuration excludes the project: including it again would not collect it.
+  assert.deepEqual(notice("exclude", done([PROJECT]), reading({}, { exclusions: [PROJECT] }, ["/home/u"])),
+    ["Chronicle no longer collects ~/work/example-project. The collector's configuration excludes it as well, and no command lifts that.", "info"]);
+  assert.deepEqual(notice("exclude", done(["/home/u/work", PROJECT]), reading({}, { exclusions: ["/home/u/work", PROJECT] }, [])),
+    ["Chronicle no longer collects ~/work/example-project. ~/work is excluded as well and covers it; /chronicle include does not lift that.", "info"]);
+  assert.deepEqual(notice("exclude", done([PROJECT]), unread),
+    ["The exclusion of ~/work/example-project is stored. The collector's state could not be read afterwards: spool-busy.", "warning"]);
+  // The exclusion is removed, and nothing was read that says the project is collected.
+  assert.deepEqual(notice("include", done([]), unread),
+    ["The exclusion of ~/work/example-project is removed. The collector's state could not be read afterwards: spool-busy.", "warning"]);
+  assert.deepEqual(notice("include", done(["/home/u/work"]), { kind: "absent", at: NOW }),
+    ["The exclusion of ~/work/example-project is removed. The collector's state could not be read afterwards: the collector is not installed.", "warning"]);
 });

@@ -73,16 +73,6 @@ export function coverage(path: PathCoverage): Coverage {
   return above(path.excludedBy, path.path) ? { kind: "above", directory: path.excludedBy } : { kind: "project", exclusion: path.excludedBy };
 }
 
-/**
- * How the stored exclusions alone treat `project`: what is known of an inclusion when no summary could be read
- * after it.
- */
-export function storedCoverage(exclusions: readonly string[], project: string): Coverage {
-  if (exclusions.includes(project)) return { kind: "project", exclusion: project };
-  const directory = exclusions.find((exclusion) => above(exclusion, project));
-  return directory === undefined ? { kind: "collected" } : { kind: "above", directory };
-}
-
 function lastScan(summary: CollectorSummary, now: number): string | null {
   return summary.lastRun === null ? null : `last scan ${formatAgo(summary.lastRun.at, now)}`;
 }
@@ -333,6 +323,18 @@ function why(unanswered: Unanswered): string {
   return unanswered.kind === "absent" ? "the collector is not installed" : printed(unanswered.reason);
 }
 
+/** Why a reading holds no summary, as the end of a sentence. */
+function unread(reading: Exclude<Reading, { kind: "summary" }>): string {
+  switch (reading.kind) {
+    case "none": return "no answer yet";
+    case "absent":
+    case "unconfigured": return "the collector is not installed";
+    case "disabled": return "the collector is disabled";
+    case "uninitialized": return "no collector state is visible here";
+    case "failed": return printed(reading.reason);
+  }
+}
+
 /** What a pause or a resume did, in the words of the extension's own commands. */
 export function uploadsNotice(control: UploadsControl, answer: ControlsAnswer): Notice {
   if (answer.kind !== "controls") return { text: `Chronicle uploads were not ${control === "pause" ? "paused" : "resumed"}: ${why(answer)}.`, level: "error" };
@@ -342,16 +344,29 @@ export function uploadsNotice(control: UploadsControl, answer: ControlsAnswer): 
 }
 
 /**
- * What excluding or including `project` did. `after` is the reading taken after it: an inclusion says from it
- * whether the project is collected again, and what still excludes it when it is not.
+ * What excluding or including `project` did. `after` is the reading taken after it, and the notice claims no
+ * more than the two say: what else excludes the project, so that the other command would not change it, comes
+ * from the reading, and without a summary in it the notice says what the control answered and that the state
+ * could not be read.
  */
 export function projectNotice(control: ProjectControl, answer: ControlsAnswer, after: Reading, project: string, home: string): Notice {
   const name = shownPath(project, home);
   if (answer.kind !== "controls") {
     return { text: `${name} was not ${control === "exclude" ? "excluded from Chronicle" : "included in Chronicle again"}: ${why(answer)}.`, level: "error" };
   }
-  if (control === "exclude") return { text: `Chronicle no longer collects ${name}. /${COMMAND} include collects it again.`, level: "info" };
-  const covered = after.kind === "summary" ? coverage(after.summary.path) : storedCoverage(answer.controls.exclusions, project);
+  if (after.kind !== "summary") {
+    return { text: `The exclusion of ${name} is ${control === "exclude" ? "stored" : "removed"}. The collector's state could not be read afterwards: ${unread(after)}.`, level: "warning" };
+  }
+  const covered = coverage(after.summary.path);
+  if (control === "exclude") {
+    const excluded = `Chronicle no longer collects ${name}.`;
+    switch (covered.kind) {
+      case "configuration": return { text: `${excluded} The collector's configuration excludes it as well, and no command lifts that.`, level: "info" };
+      case "above": return { text: `${excluded} ${shownPath(covered.directory, home)} is excluded as well and covers it; /${COMMAND} include does not lift that.`, level: "info" };
+      case "project":
+      case "collected": return { text: `${excluded} /${COMMAND} include collects it again.`, level: "info" };
+    }
+  }
   switch (covered.kind) {
     case "collected": return { text: `Chronicle collects ${name} again.`, level: "info" };
     case "above": return { text: `${name} is still excluded from Chronicle: ${shownPath(covered.directory, home)} is excluded and covers it.`, level: "warning" };
