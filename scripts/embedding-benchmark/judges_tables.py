@@ -12,7 +12,8 @@
       with quadratic weights;
     - for the pairs that the top list of exactly one arm holds (and of the arms of exactly one model), by that arm
       (model): how many they are and each judge's mean grade of them, over the pairs every judge graded; a judge
-      that grades what only one arm found lower than the other judges do shows here.
+      that grades what only one arm found lower than the other judges do shows here. Given for the whole pool and
+      for each group of slices.
 
 A judge is named by the key of its store (student_judge.py); its grades and its metrics are read from its view, the
 pool and the rankings from the run the views are of. Refused when the views' runs are not of one run directory, or
@@ -196,18 +197,20 @@ def main():
                 print("| J%d, J%d | %s | %d | %s | %s | %s | %s |" % (one + 1, other + 1, label, figures["pairs"], number(figures["same_grade"], "%.3f"), number(figures["same_side"], "%.3f"),
                                                                  number(figures["kappa_linear"], "%.3f"), number(figures["kappa_quadratic"], "%.3f")))
 
-    by_arm, by_model = sole_holders(holders)
     heading = " | ".join("J%d mean grade" % (index + 1) for index in range(len(judges)))
-    for title, table, order in (("Pairs that the top list of exactly one arm holds, by that arm", by_arm, [arm for arm in results_tables.ARM_ORDER if arm in by_arm]),
-                                ("Pairs that only the arms of one model hold, by that model", by_model, sorted(by_model))):
-        print("\n**%s: each judge's mean grade**\n" % title)
-        print("| Holder | Pairs | Graded by every judge | %s |" % heading)
-        print("|---|---:|---:|" + "---:|" * len(judges))
-        rows = [(name, table[name]) for name in order] + [("held by more than one", [pair for pair in holders if pair not in {only for pairs in table.values() for only in pairs}]),
-                                                          ("every pair of the pool", list(holders))]
-        for name, pairs in rows:
-            graded, means = mean_grades(pairs, grades)
-            print("| %s | %d | %d | %s |" % (name, len(pairs), graded, " | ".join(number(mean, "%.3f") for mean in means)))
+    for label, _ in groups:
+        of_group = set(pairs_of[label])
+        by_arm, by_model = sole_holders({pair: arms for pair, arms in holders.items() if pair in of_group})
+        for title, table, order in (("Pairs that the top list of exactly one arm holds, by that arm", by_arm, [arm for arm in results_tables.ARM_ORDER if arm in by_arm]),
+                                    ("Pairs that only the arms of one model hold, by that model", by_model, sorted(by_model))):
+            print("\n**%s; pairs of %s: each judge's mean grade**\n" % (title, label))
+            print("| Holder | Pairs | Graded by every judge | %s |" % heading)
+            print("|---|---:|---:|" + "---:|" * len(judges))
+            sole = {pair for pairs in table.values() for pair in pairs}
+            rows = [(name, table[name]) for name in order] + [("held by more than one", sorted(of_group - sole)), ("every pair", sorted(of_group))]
+            for name, pairs in rows:
+                graded, means = mean_grades(pairs, grades)
+                print("| %s | %d | %d | %s |" % (name, len(pairs), graded, " | ".join(number(mean, "%.3f") for mean in means)))
 
 
 if __name__ == "__main__":
