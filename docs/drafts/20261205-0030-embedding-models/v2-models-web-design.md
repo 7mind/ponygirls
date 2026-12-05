@@ -383,8 +383,8 @@ mockups were kept out, `shared/ui-web/README.md:31-32`.)
   two consecutive blocks of the view**, 53 over the six pages (63 with the seventh), read from the mockups' pages by the measure that reads
   the module's; and in every scenario at every width the mockups' three distances (12 px in a part, 32 px above a
   part's head, 24 or 48 px under the page head).
-- **Different on purpose**, each named in the script with the items it changes (built: eight entries, 24 items over
-  the seven pages): the five scale tops of 4.3; "HTTP error" (O4); on the seventh page the tokens "per call on
+- **Different on purpose**, each named in the script with the items it changes (built: nine entries, 29 items over
+  the seven pages; the ninth is "per completed call on average" for "per call on average"): the five scale tops of 4.3; "HTTP error" (O4); on the seventh page the tokens "per call on
   average" (8,945 for the page's 8,853: over the calls that reported them, not over all calls); the hold's Identity row, "another
   model since <time>" (A1), which is two lines there; no "In use since" on the Annotation card (A4); no number in
   flight with Calls "All", which makes Chronicle's tiles a line lower; "in the hour from <time> UTC" on the 7-day page
@@ -566,5 +566,12 @@ The coordinator's, of 2026-12-05 (`unit-V2-partB.md` of the campaign, and its me
 - **After the reviewer's check** (`evidence/V2/review-2.md`; settled by sentences, section 5). A refused background
   reading of the rate ends until the view is opened again. A refresh due while the view has no box is skipped; "at
   once on return" is of a return that the browser reports.
+- **After the review of "Model: Annotation"** (`evidence/V2/review-annotation-1.md`). Token figures are decided by the
+  token members, never by the completed calls. An average names its divisor: "per completed call on average" on every
+  page, "per reporting call on average" where fewer calls reported than completed, with the chart's legend saying so
+  and its "Data" showing the calls that reported (the column is always there for the annotation model). A count is a
+  whole number as the browser reads it, not a "safe" one. "1 call". The return to "Embedding" is of a summary that
+  shows "Performance" without the annotation model. The recorder counts a call's usage as a whole, so the average
+  over `usageCalls` is exact.
 - **The author's own choices** marked "(mine; …)" stand, with two notes: an age is counted against the answer's `at`
   and changes when an answer arrives; the selected range is not in the address.

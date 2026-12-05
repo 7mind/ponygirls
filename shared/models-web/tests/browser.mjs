@@ -142,22 +142,23 @@ const setVisibility = (page, state) => page.evaluate(value => {
 try {
   // ---- The mockups' pages -------------------------------------------------------------------------------------------
   // What the mockups' audit measured of each page (dev/mock/export.mjs names the pages; README, "The comparison").
-  // A tile is 101 px high with a note of one line and 118 px with one of two. The mockups' tiles are 118 px where the
-  // last note has the number in flight; Chronicle's pages select "All", whose note has none (export.mjs,
-  // "in-flight-of-all"), so their tiles are a line lower than the mockups'.
+  // A tile is 101 px high with notes of one line and 118 px where a note has two. The mockups' tiles are 118 px (the
+  // last note has the number in flight); the module's are too, where the note of Texts or Tokens names its divisor
+  // ("per completed call on average", export.mjs) and so has two lines. A range without calls has short notes.
   // A fact is one line (28 px) but for the two prompts, which are two by design, and for the hold's "Identity", whose
   // text in version 1 ("another model since <time>", export.mjs, "hold-identity") is longer than the mockups' and wraps.
-  const FACT_ROW_PX = 28, TWO_LINES_PX = 45, PROMPTS_PX = 51, LEGEND_PX = 20, TILE_PX = 118, SHORT_TILE_PX = 101, CARD = '568×331';
+  const FACT_ROW_PX = 28, TWO_LINES_PX = 45, PROMPTS_PX = 51, LEGEND_PX = 20, TILE_PX = 118, SHORT_TILE_PX = 101, TALL_TILE_PX = 136, CARD = '568×331';
   const LAYOUT = {
-    'chronicle-models': { cards: [568, 568], tiles: [SHORT_TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] },
-    'chronicle-models-change': { cards: [568, 568], tiles: [SHORT_TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] },
+    'chronicle-models': { cards: [568, 568], tiles: [TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] },
+    'chronicle-models-change': { cards: [568, 568], tiles: [TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] },
     'haystack-models': { cards: [1152], tiles: [TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] },
     'haystack-models-held': { cards: [1152], tiles: [SHORT_TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: ['Identity'] },
     // The first chart's "Data" is open: its card is as high as its rows, and the mockups draw fewer of them.
     'manure-models': { cards: [1152], tiles: [TILE_PX], charts: [null, CARD, CARD, CARD], twoLines: [] },
     'blabber-models-empty': { cards: [1152], tiles: [], charts: [], twoLines: [] },
-    // The note of the tile "Tokens" has two lines, as on the mockups' page.
-    'chronicle-models-annotation': { cards: [568, 568], tiles: [TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] }
+    // The note of the tile "Tokens" has three lines where the mockups' has two: it names its divisor ("input and output ·
+    // 8,945 per completed call on average"), so this row of tiles is a line higher than drawn.
+    'chronicle-models-annotation': { cards: [568, 568], tiles: [TALL_TILE_PX], charts: [CARD, CARD, CARD, CARD], twoLines: [] }
   };
   for (const name of MOCK_PAGES) {
     await run(`the mockups' page ${name}: its texts, kinds and geometry, and the layout the mockups' audit measured`, async ({ page, open }) => {
@@ -610,7 +611,8 @@ try {
 
   // ---- The controls ---------------------------------------------------------------------------------------------------------
   await run('a range switch by the keyboard: one request for the new range, the former aborted, the pressed state, the announced line, the focus kept', async ({ page, open }) => {
-    await open('haystack-models', AS_OPENED);
+    // The page's clock stands from before the view opens: no refresh adds a request to the lists this case reads.
+    await openHeld(page, open, 'haystack-models');
     await view(page).locator(`${PERFORMANCE} [role="status"]`).waitFor();
     const span = view(page).locator('[data-models-span]');
     assert.deepEqual([await span.getAttribute('aria-live'), await span.textContent(), await pressed(page, 'Range')], ['polite', '', ['24 h']]);
@@ -663,29 +665,38 @@ try {
     await page.clock.install({ time: START });
     await open('chronicle-models-annotation', AS_OPENED);
     await drawn(page);
-    const embeddingTiles = await tiles(page), embeddingCharts = await chartFacts(page), requests = await asked(page);
+    const embeddingTiles = await tiles(page), embeddingCharts = await chartFacts(page);
     assert.deepEqual([await pressed(page, 'Model'), await choicesOf(page, 'Calls'), embeddingTiles[1].slice(0, 2), embeddingCharts.throughput.unit], [['Embedding'], ['All', 'Documents', 'Queries'], ['Texts', '408,786'], 'texts per second']);
+    // A choice asks nothing: the requests are counted before and after it in one turn of the page, in which no timer runs.
+    assert.deepEqual(await page.evaluate(() => {
+      const count = () => window.__modelsFake.calls.length, choice = label => [...document.querySelectorAll('[role="group"] button')].find(node => node.textContent === label);
+      const before = count();
+      choice('Annotation').click(); choice('MCP test').click(); choice('Embedding').click();
+      return count() - before;
+    }), 0);
     // By the keyboard; the focus stays on the pressed choice.
     await button(group(page, 'Model'), 'Annotation').focus();
     await page.keyboard.press('Enter');
     assert.deepEqual([await pressed(page, 'Model'), await choicesOf(page, 'Calls'), await pressed(page, 'Calls')], [['Annotation'], ['All', 'Annotation', 'MCP test'], ['All']]);
     assert.deepEqual(await page.evaluate(() => [document.activeElement.textContent, document.activeElement.getAttribute('aria-pressed')]), ['Annotation', 'true']);
-    assert.deepEqual(await tiles(page), [['Calls', '15,368', 'annotation and MCP test'], ['Tokens', '136.1 M', 'input and output · 8,945 per call on average'], ['Median', '3,402 ms', 'per call, over the range'],
+    assert.deepEqual(await tiles(page), [['Calls', '15,368', 'annotation and MCP test'], ['Tokens', '136.1 M', 'input and output · 8,945 per completed call on average'], ['Median', '3,402 ms', 'per call, over the range'],
       ['95th percentile', '8,940 ms', 'per call, over the range'], ['Failed', '1.03 %', '158 of 15,368 calls'], ['Busiest minute', '21 calls', 'Dec 4 14:22 UTC']]);
     const annotationCharts = await chartFacts(page);
     assert.deepEqual([annotationCharts.throughput.unit, annotationCharts.throughput.legend, annotationCharts.throughput.label], ['tokens per second', ['Input and output tokens'], 'Throughput in tokens per second, input and output together. The same figures are in the table Data below.']);
     for (const chart of ['latency', 'throughput', 'failures']) assert.notEqual(annotationCharts[chart].drawing, embeddingCharts[chart].drawing, `${chart} is of the annotation calls`);
     assert.deepEqual(annotationCharts.backlog, embeddingCharts.backlog, 'what waits to be embedded is the index\'s: not narrowed');
-    assert.deepEqual(await asked(page), requests, 'a choice asks nothing');
     // The second purpose.
     await button(group(page, 'Calls'), 'MCP test').click();
     const mcpTiles = await tiles(page);
-    assert.deepEqual([await pressed(page, 'Calls'), mcpTiles[0], mcpTiles[1], mcpTiles[5]], [['MCP test'], ['Calls', '883', 'MCP test'], ['Tokens', '8.2 M', 'input and output · 9,245 per call on average'], ['Busiest minute', '1 calls', 'Dec 4 14:22 UTC · at most 1 in flight']]);
-    // A refresh of the history keeps the choice.
-    const made24 = await made(page, 'history/24h');
+    assert.deepEqual([await pressed(page, 'Calls'), mcpTiles[0], mcpTiles[1], mcpTiles[5]], [['MCP test'], ['Calls', '883', 'MCP test'], ['Tokens', '8.2 M', 'input and output · 9,245 per completed call on average'], ['Busiest minute', '1 call', 'Dec 4 14:22 UTC · at most 1 in flight']]);
+    // A refresh that brings another history keeps the choice and shows the new figures of the chosen entry.
+    const later = mock('chronicle-models-annotation').history['24h'], test = later.calls.find(entry => entry.role === 'annotation' && entry.purpose === 'mcp-test');
+    test.range.completed += 100; test.range.usageCalls += 100; test.range.inputTokens += 2_000_000; test.completed[287] += 100; test.usageCalls[287] += 100; test.inputTokens[287] += 2_000_000;
+    await answer(page, 'history/24h', { answer: later });
     await page.clock.runFor(HISTORY_REFRESH_MS['24h']);
-    await page.waitForFunction(count => window.__modelsFake.calls.filter(call => call.resource === 'history/24h' && call.answered).length === count + 1, made24);
-    assert.deepEqual([await pressed(page, 'Model'), await pressed(page, 'Calls'), await tiles(page)], [['Annotation'], ['MCP test'], mcpTiles]);
+    await page.waitForFunction(() => document.querySelector('.models-tiles .tile-value').textContent === '983');
+    assert.deepEqual([await pressed(page, 'Model'), await pressed(page, 'Calls'), (await tiles(page)).slice(0, 2)], [['Annotation'], ['MCP test'], [['Calls', '983', 'MCP test'], ['Tokens', '10.2 M', 'input and output · 10,339 per completed call on average']]]);
+    await answer(page, 'history/24h', { answer: mock('chronicle-models-annotation').history['24h'] });
     // Another range keeps it too. That range's answer has no annotation call: the role's range is one without calls.
     await answer(page, 'history/7d', { answer: examples['history/7d'] });
     await button(group(page, 'Range'), '7 d').click();
@@ -706,7 +717,7 @@ try {
     assert.deepEqual([all.completed, all.cancelled, all.inputTokens, all.outputTokens, all.usageCalls], [2874, 32, 3_618_222, 401_022, 2874], 'the example');
     await button(group(page, 'Model'), 'Annotation').click();
     // 2,874 completed, 32 cancelled and 22 failed calls; 4,019,244 tokens of 2,874 reports.
-    assert.deepEqual(await tiles(page), [['Calls', '2,928', 'annotation and MCP test'], ['Tokens', '4.0 M', 'input and output · 1,398 per call on average'], ['Median', '1,297 ms', 'per call, over the range'],
+    assert.deepEqual(await tiles(page), [['Calls', '2,928', 'annotation and MCP test'], ['Tokens', '4.0 M', 'input and output · 1,398 per completed call on average'], ['Median', '1,297 ms', 'per call, over the range'],
       ['95th percentile', '1,927 ms', 'per call, over the range'], ['Failed', '0.75 %', '22 of 2,928 calls'], ['Busiest minute', '4 calls', 'Dec 5 13:31 UTC']]);
     const largest = await chartFacts(page);
     assert.deepEqual([largest.throughput.unit, largest.latency.empty, largest.throughput.empty, largest.failures.empty, largest.failures.legend], ['tokens per second', null, null, null, ['Timeout', 'Transport', 'HTTP error', 'Invalid output', 'Busy', 'Other']]);
@@ -941,14 +952,13 @@ try {
     await open(ROUTED, AS_DRAWN);
     await drawn(page);
     await watchRenders(page);
-    const before = await asked(page);
+    // The requests are counted around the toggling in one turn of the page: its observers run in it, no timer does.
     const toggled = await page.evaluate(async () => {
-      const filler = [...document.querySelectorAll('.host-filler > div')], menu = document.querySelector('.menu');
+      const filler = [...document.querySelectorAll('.host-filler > div')], menu = document.querySelector('.menu'), before = window.__modelsFake.calls.length;
       for (let turn = 0; turn < 50; turn++) { for (const node of filler) node.hidden = !node.hidden; menu.hidden = !menu.hidden; await Promise.resolve(); }
-      return filler.length;
+      return [filler.length > 0, window.__modelsFake.calls.length - before, window.__renders];
     });
-    assert.ok(toggled > 0);
-    assert.deepEqual([await asked(page), await page.evaluate(() => window.__renders), (await hostState(page)).models], [before, 0, true]);
+    assert.deepEqual([toggled, (await hostState(page)).models], [[true, 0, 0], true]);
   });
   await run('signed out there is no outlet: nothing is asked or shown; when the host adds it, the view opens', async ({ page, open }) => {
     await page.clock.install({ time: START });
