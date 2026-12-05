@@ -10,7 +10,7 @@ import ponygirls.auth.{ImperativePolicy, IndexingPolicy}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import ponygirls.clickhouse.{ClickHouseWait, Endpoint}
 import ponygirls.losslessjson.LosslessJson
-import ponygirls.retrieval.{EmbeddingCodec, EmbeddingEndpoint, RetrievalError}
+import ponygirls.retrieval.{EmbeddingCodec, EmbeddingEndpoint, EmbeddingManifest, EmbeddingTransport, HttpEmbeddingService, RetrievalError}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
@@ -18,10 +18,21 @@ final case class RetentionConfig(defaultDays: Int, sweepInterval: FiniteDuration
 /** `othersDirect`: whether an administrator on a browser session may ask to read direct messages between other
   * accounts (`othersDirect` of a history request). */
 final case class AdministratorsConfig(othersDirect: Boolean)
+/** The embedding endpoint of a server (`retrieval.embedding`), by who states the identity of what it serves. The two
+  * kinds have the same members for how the operation is reached and bounded; one never stands in for the other. */
+enum EmbeddingConfig {
+  /** The configuration declares the identity: `endpoint` reaches the operation and states its embedding space (the
+    * members `model`, `revision`, `dimensions`, `sendDimensions`, `documentPrefix`, `queryPrefix`, `normalization`).
+    * Nothing is asked of the endpoint and no answer is checked for a stamp. */
+  case Declared(endpoint: EmbeddingEndpoint)
+  /** The service reports the identity: `transport` reaches the operation, and `manifestUrl`, of the operation's
+    * scheme, host and port, is where the service publishes its manifest. The embedding space is the manifest's. */
+  case Reported(transport: EmbeddingTransport, manifestUrl: String)
+}
 /** The search index and its embedding worker. `embedding`: the endpoint, or none (lexical search only, nothing leaves the
   * machine). `maxConcurrent`, `maxQueued`: the endpoint client's admission; `batchSize`: chunks per request of the worker;
   * `leaseSeconds`, `pollInterval`: the worker's claim lease and its wait when idle or after a failure. */
-final case class RetrievalConfig(policy: ProjectionPolicy, embedding: Option[EmbeddingEndpoint], maxConcurrent: Int, maxQueued: Int, batchSize: Int,
+final case class RetrievalConfig(policy: ProjectionPolicy, embedding: Option[EmbeddingConfig], maxConcurrent: Int, maxQueued: Int, batchSize: Int,
   leaseSeconds: Int, pollInterval: FiniteDuration)
 /** The section `database`: a PostgreSQL database, how long a start waits for it and the process's pool. */
 final case class PostgresqlConfig(database: JdbcConfig, startWait: FiniteDuration, pool: JdbcPoolSizing)
@@ -59,8 +70,10 @@ final case class Config(
 /** Every member is required and no other member is accepted. The optional ones: those the shared database runtime
   * defines (`database.limits.startWaitMs`, `requestConnections`, `backgroundConnections`); `storage`, without which
   * the store is PostgreSQL; the section of the store that is not selected (`clickhouse` beside PostgreSQL, `database`
-  * beside ClickHouse), validated when it is present; and in `clickhouse`, `passwordFile` and `startWaitMs`. Credential
-  * files are named by absolute paths. A failure names the member, never a value. */
+  * beside ClickHouse), validated when it is present; and in `clickhouse`, `passwordFile` and `startWaitMs`. An object
+  * `retrieval.embedding` has the members of one of its two kinds ([[EmbeddingConfig]]): those that state the identity,
+  * or `manifestUrl`, never both and never neither. Credential files are named by absolute paths. A failure names the
+  * member, never a value. */
 object Config {
   /** The values of the key `storage`; without the key a server keeps its state in PostgreSQL. */
   val Postgresql = "postgresql"
@@ -82,6 +95,16 @@ object Config {
   val MaxBatchSize = 1024
   val MinLeaseSeconds = 3
   val MaxLeaseSeconds = 86400
+  /** The members of `retrieval.embedding` that state the identity of what the endpoint serves, the members of its
+    * embedding space: a declared identity has them all, a reported one none of them. */
+  val EmbeddingIdentityMembers: Vector[String] = Vector("model", "revision", "dimensions", "sendDimensions", "documentPrefix", "queryPrefix", "normalization")
+  /** The one member of a reported identity: where the service publishes its manifest. */
+  val ManifestUrlMember = "manifestUrl"
+  /** The members that say how the embedding operation is reached and bounded, whoever states the identity. */
+  private val EmbeddingTransportMembers = Set("operationUrl", "credentialFile", "deadlineMs", "maxResponseBytes", "maxBatch", "maxInputBytes", "maxRequestBytes")
+  /** What refuses a `retrieval.embedding` that states both kinds of identity, or neither: the members, never a value. */
+  val EmbeddingKinds: String = s"retrieval.embedding: either $ManifestUrlMember (the service reports its identity) or " +
+    s"${EmbeddingIdentityMembers.mkString(", ")} (the configuration declares it)"
   /** The bounds of `authReloadMs`, those of Haystack's configuration. */
   val MinAuthReloadMs = 100
   val MaxAuthReloadMs = 60000
@@ -102,6 +125,8 @@ object Config {
     /** A member that is a string or null. */
     def optionalString(key: String): Option[String] = get[Option[String]](key)
     def strings(key: String): Vector[String] = get[Vector[String]](key)
+    /** The names of the members of the member `key`, an object. */
+    def names(key: String): Set[String] = cursor.downField(key).keys.fold(fail(path + key))(_.toSet)
     /** Whether the member is null; a member that is neither null nor an object is refused by its name. */
     def nullable(key: String): Boolean = cursor.downField(key).focus match {
       case Some(value) if value.isNull => true
@@ -163,6 +188,20 @@ object Config {
       val items = (0 until inputs).iterator.map(i => utf8(s"""{"index":$i,"embedding":[]}""") + vector).sum
       utf8("""{"data":[]}""") + items + (inputs - 1).max(0)
     }
+  }
+
+  /** What the settings ask of the identity an endpoint works under, its prefixes and its dimensions, each refused by
+    * the member that is too small: every chunk with the document prefix fits one input and every batch one request
+    * (otherwise it is retried for ever); every legal query fits one input and one request, and the smallest decodable
+    * answer of a full batch fits the response bound (F8). A declared identity is asked where the configuration is read
+    * ([[load]]); a reported one at start, once the manifest the server goes on with is known (`IndexStart`), by the
+    * same rule and with the same failure. */
+  def fits(endpoint: EmbeddingEndpoint, policy: ProjectionPolicy, batchSize: Int): Unit = {
+    if (policy.maxChunkBytes + endpoint.documentPrefix.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > endpoint.maxInputBytes) fail("retrieval.maxChunkBytes")
+    if (EmbeddingSizes.worstDocumentRequest(endpoint, policy.maxChunkBytes, batchSize) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
+    if (EmbeddingSizes.worstQueryInput(endpoint, SearchService.MaxQueryUnits) > endpoint.maxInputBytes) fail("retrieval.embedding.maxInputBytes")
+    if (EmbeddingSizes.worstQueryRequest(endpoint, SearchService.MaxQueryUnits) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
+    if (EmbeddingSizes.smallestAnswer(endpoint, batchSize) > endpoint.maxResponseBytes) fail("retrieval.embedding.maxResponseBytes")
   }
 
   /** Read at start and again by every reload: the file after its symbolic links (an operator's managed link is followed
@@ -262,23 +301,37 @@ object Config {
     if (MessageProjection.maxChunks(limits.bodyBytes, policy.maxChunkBytes) > MessageProjection.MaxSourceChunks) fail("retrieval.maxChunkBytes")
     val batchSize = q.int("batchSize", 1, MaxBatchSize)
     val embedding = Option.unless(q.nullable("embedding")) {
-      val e = q.section("embedding", Set("operationUrl", "model", "revision", "dimensions", "sendDimensions", "documentPrefix", "queryPrefix", "normalization",
-        "credentialFile", "deadlineMs", "maxResponseBytes", "maxBatch", "maxInputBytes", "maxRequestBytes"), Set.empty)
-      val endpoint = EmbeddingEndpoint(e.string("operationUrl"), e.string("model"), e.string("revision"), e.int("dimensions", 1, Int.MaxValue),
-        e.boolean("sendDimensions"), e.string("documentPrefix"), e.string("queryPrefix"), e.string("normalization"), e.absolutePath("credentialFile"),
-        e.millis("deadlineMs", 1, 24 * hour), e.int("maxResponseBytes", 1, Int.MaxValue), e.int("maxBatch", 1, Int.MaxValue), e.int("maxInputBytes", 1, Int.MaxValue),
-        e.int("maxRequestBytes", 1, Int.MaxValue))
-      try endpoint.validate() catch { case _: RetrievalError => fail("retrieval.embedding") }
-      // Every chunk with its prefix must fit one input, and every batch one request: otherwise it is retried for ever.
-      if (batchSize > endpoint.maxBatch) fail("retrieval.batchSize")
-      if (policy.maxChunkBytes + endpoint.documentPrefix.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > endpoint.maxInputBytes) fail("retrieval.maxChunkBytes")
-      if (EmbeddingSizes.worstDocumentRequest(endpoint, policy.maxChunkBytes, batchSize) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
-      // F8: every legal query fits one input and one request, and the smallest decodable answer of a full batch fits the
-      // response bound.
-      if (EmbeddingSizes.worstQueryInput(endpoint, SearchService.MaxQueryUnits) > endpoint.maxInputBytes) fail("retrieval.embedding.maxInputBytes")
-      if (EmbeddingSizes.worstQueryRequest(endpoint, SearchService.MaxQueryUnits) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
-      if (EmbeddingSizes.smallestAnswer(endpoint, batchSize) > endpoint.maxResponseBytes) fail("retrieval.embedding.maxResponseBytes")
-      endpoint
+      // The kind is read first: it decides which members are required. A block that names where a manifest is
+      // published states nothing of the identity itself, and a block that does not states all of it.
+      val stated = q.names("embedding")
+      val reported = stated(ManifestUrlMember)
+      if (reported == stated.exists(EmbeddingIdentityMembers.contains)) fail(EmbeddingKinds)
+      val e = q.section("embedding", EmbeddingTransportMembers ++ (if (reported) Set(ManifestUrlMember) else EmbeddingIdentityMembers), Set.empty)
+      if (reported) {
+        val transport = EmbeddingTransport(e.string("operationUrl"), e.absolutePath("credentialFile"), e.millis("deadlineMs", 1, 24 * hour),
+          e.int("maxResponseBytes", 1, Int.MaxValue), e.int("maxBatch", 1, Int.MaxValue), e.int("maxInputBytes", 1, Int.MaxValue), e.int("maxRequestBytes", 1, Int.MaxValue))
+        try transport.validate() catch { case _: RetrievalError => fail("retrieval.embedding") }
+        // What the shared service refuses of a reported configuration, refused here and not first at the start: with
+        // the transport within its bounds, a manifest URL that is no full HTTP URL or is not of the operation's
+        // origin (the credential of the operation is sent to it).
+        val manifestUrl = e.string(ManifestUrlMember)
+        try HttpEmbeddingService.check(transport, manifestUrl) catch { case _: RetrievalError => fail("retrieval.embedding." + ManifestUrlMember) }
+        if (batchSize > transport.maxBatch) fail("retrieval.batchSize")
+        // What depends on the prefixes and the dimensions is asked at start, of the manifest the server goes on with.
+        EmbeddingConfig.Reported(transport, manifestUrl)
+      } else {
+        val endpoint = EmbeddingEndpoint(e.string("operationUrl"), e.string("model"), e.string("revision"), e.int("dimensions", 1, Int.MaxValue),
+          e.boolean("sendDimensions"), e.string("documentPrefix"), e.string("queryPrefix"), e.string("normalization"), e.absolutePath("credentialFile"),
+          e.millis("deadlineMs", 1, 24 * hour), e.int("maxResponseBytes", 1, Int.MaxValue), e.int("maxBatch", 1, Int.MaxValue), e.int("maxInputBytes", 1, Int.MaxValue),
+          e.int("maxRequestBytes", 1, Int.MaxValue))
+        try endpoint.validate() catch { case _: RetrievalError => fail("retrieval.embedding") }
+        if (batchSize > endpoint.maxBatch) fail("retrieval.batchSize")
+        fits(endpoint, policy, batchSize)
+        // A declared identity is within the bounds of a manifest, as a reported one is: it is adopted as one. Asked
+        // after the sizes, which name the member that is too small for a prefix.
+        try EmbeddingManifest(endpoint.space, None).validate() catch { case _: RetrievalError => fail("retrieval.embedding") }
+        EmbeddingConfig.Declared(endpoint)
+      }
     }
     val retrieval = RetrievalConfig(policy, embedding, q.int("maxConcurrent", 1, MaxEmbeddingConcurrent), q.int("maxQueued", 0, MaxEmbeddingQueued), batchSize,
       q.int("leaseSeconds", MinLeaseSeconds, MaxLeaseSeconds), q.millis("pollIntervalMs", 1, hour))
