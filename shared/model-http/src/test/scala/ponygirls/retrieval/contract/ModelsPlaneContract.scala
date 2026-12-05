@@ -69,7 +69,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     assertEquals(ModelsPlane.Refusals,List("not-found","invalid","unavailable","internal"))
   }
   test("MP: every request is the service's to admit first: one it refuses fails as the service failed it, and neither the ledger nor the readings were read") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     val refusal=new IllegalStateException("controlled refusal of the service")
     f.refusing.set(Some(refusal))
     List(Summary,history(HistoryRange.Hour),"/api/models/v1/unknown",Summary+"?x=1").foreach(path => assert(intercept[IllegalStateException](f.get(plane,path)) eq refusal,path))
@@ -79,7 +79,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     assertEquals((f.authorizations.get,f.asked.get.size,f.reads.get),(5,1,Vector(ModelsPlane.ReadDeadline)))
   }
   test("MP: only the two resources are answered: any other path or method under /api/models/ is not-found, a query string is invalid, nothing was read for either, and every response says no-store once") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     val unknown=List("/api/models/","/api/models/v1/","/api/models/v2","/api/models/v1/history","/api/models/v1/history/","/api/models/v1/history/2h","/api/models/v1/history/1h/","/api/models/v1/history/1H","/api/models/v1x")
     unknown.foreach { path =>
       val answer=f.get(plane,path)
@@ -95,7 +95,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     List(Summary,history(HistoryRange.Hour)).foreach(path => assertEquals(f.get(plane,path).header("Cache-Control"),List("no-store"),path))
   }
   test("MP: a store that fails is unavailable, and no line is told; anything else that fails an answer is internal, with one fixed line and nothing of the failure in the body") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z"))
     val marked="MARKED-PRIVATE-TEXT"
     f.failing.set(Some(StorageFailure(StorageFailureClass.OutcomeUnknown,Some(new java.sql.SQLException(marked)))))
@@ -111,12 +111,12 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     }
     assertEquals(f.lines.get,Vector.fill(2)("models plane: an answer failed"))
     // A binding whose state cannot be told fails the answer the same way.
-    val broken=f.plane(Some(ModelsBinding(narrow33,Reported,IO.raiseError(new IllegalArgumentException(marked)),IO.pure(false))),None)
+    val broken=f.plane(Some(ModelsBinding(narrow33,Reported,narrowAdoption,IO.raiseError(new IllegalArgumentException(marked)),IO.pure(false))),None)
     assertEquals(f.get(broken,Summary).status,Status.InternalServerError)
     assert(!f.lines.get.exists(_.contains(marked)))
   }
   test("MP: a stored row that the port did not write fails the answer that reads it as internal, with the line of a stored row; an answer that does not read it is given") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     f.process(writer).minute(minute-1,Some(IndexState(10,9,1,0)))
     assert(f.backend.plant(f.namespace,otherWriter,minute-200,PlantedRow.NegativeNumber))
     assertEquals(f.get(plane,history(HistoryRange.Day)).status,Status.InternalServerError)
@@ -138,14 +138,20 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
       Json.obj("model" -> Json.fromString("deepseek-ai/DeepSeek-V4.1-Flash-1017"),"revision" -> Json.fromString("2026-10-17"),"policy" -> Json.fromString("strict-json-schema:responseTokens32768")))
     assertEquals((f.asked.get,f.reads.get),(Vector.empty[Int],Vector.empty[FiniteDuration]))
   }
+  test("MP: a binding states the adoption it is bound under: a key that no ledger gives, and a key of another manifest than the bound one, are refused where the plane is made, as a configuration") {
+    val f=fixture()
+    List(AdoptionKey(narrow33.id,at("2026-12-04T22:00:00.0000001Z")),AdoptionKey("no-id",at("2026-12-04T22:00:00Z")),AdoptionKey(wide33.id,at("2026-12-04T22:00:00Z")))
+      .foreach(key => assertEquals(intercept[RetrievalError](f.plane(f.bound(narrow33,Reported,key,verified),None)).code,"config",key.toString))
+    assertEquals((f.asked.get,f.reads.get),(Vector.empty[Int],Vector.empty[FiniteDuration]))
+  }
   test("MP: the identity's four states are states of an answer of status 200: declared, verified with its time, unverified with its beginning, and the hold with its beginning and the manifest the service reports, beside the bound one") {
     val f=fixture()
-    f.adopt(wide32,Reported,at("2026-11-26T10:05:00Z"))
-    def identity(state: IdentityState): Json = member(f.ok(f.plane(f.bound(wide32,Reported,state),None),Summary),"embedding","identity")
+    val adopted=AdoptionKey.of(f.adopt(wide32,Reported,at("2026-11-26T10:05:00Z")))
+    def identity(state: IdentityState): Json = member(f.ok(f.plane(f.bound(wide32,Reported,adopted,state),None),Summary),"embedding","identity")
     assertEquals(identity(IdentityState.Declared),Json.obj("state" -> Json.fromString("declared")))
     assertEquals(identity(verified),Json.obj("state" -> Json.fromString("verified"),"at" -> Json.fromString("2026-12-05T14:02:18Z")))
     assertEquals(identity(IdentityState.Unverified(at("2026-12-05T13:40:00Z"))),Json.obj("state" -> Json.fromString("unverified"),"since" -> Json.fromString("2026-12-05T13:40:00Z")))
-    val held=f.ok(f.plane(f.bound(wide32,Reported,IdentityState.Changed(narrow33,at("2026-12-05T11:48:00Z"))),None),Summary)
+    val held=f.ok(f.plane(f.bound(wide32,Reported,adopted,IdentityState.Changed(narrow33,at("2026-12-05T11:48:00Z"))),None),Summary)
     assertEquals(members(member(held,"embedding","identity")),List("state","since","reported"))
     assertEquals((text(member(held,"embedding","identity","state")),text(member(held,"embedding","identity","since"))),("changed","2026-12-05T11:48:00Z"))
     assertEquals((text(member(held,"embedding","identity","reported","id")),text(member(held,"embedding","manifest","id")),text(member(held,"embedding","adopted","id"))),(narrow33.id,wide32.id,wide32.id))
@@ -153,14 +159,14 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
   }
   test("MP: a manifest is given with its id, its model, revision, dimensions and normalization, its two prefixes as it states them, and its details or null; a source is reported or declared") {
     val f=fixture()
-    val reported=f.ok(f.plane(f.bound(narrow33,Reported,verified),None),Summary)
+    val reported=f.ok(f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None),Summary)
     assertEquals(member(reported,"embedding","manifest"),Json.obj(
       "id" -> Json.fromString(narrow33.id),"model" -> Json.fromString("google/embeddinggemma-2"),"revision" -> Json.fromString("914f7f89a1b2c3d4e5f60718293a4b5c6d7e8f90:vllm-0.33.0:bf16:text-only:8192:mean"),
       "dimensions" -> Json.fromInt(256),"normalization" -> Json.fromString("cosine"),"queryPrefix" -> Json.fromString("task: search result | query: "),"documentPrefix" -> Json.fromString("title: none | text: "),
       "details" -> Json.obj("name" -> Json.fromString("EmbeddingGemma 2"),"weights" -> Json.fromString("5c0e21ab"*8),"runtime" -> Json.fromString("vLLM 0.33.0"),"dtype" -> Json.fromString("bfloat16"),
         "pooling" -> Json.fromString("mean"),"maxInputTokens" -> Json.fromInt(8192),"nativeDimensions" -> Json.fromInt(768),"matryoshka" -> Json.arr(Json.fromInt(512),Json.fromInt(256),Json.fromInt(128)))))
     assertEquals(member(reported,"embedding","source"),Json.fromString("reported"))
-    val stated=f.ok(f.plane(f.bound(declared,Declared,IdentityState.Declared),None),Summary)
+    val stated=f.ok(f.plane(f.bound(declared,Declared,AdoptionKey(declared.id,at("2026-11-20T08:30:00Z")),IdentityState.Declared),None),Summary)
     assertEquals((member(stated,"embedding","manifest","details"),member(stated,"embedding","source")),(Json.Null,Json.fromString("declared")))
     assertEquals(members(member(stated,"embedding")),List("manifest","source","identity","adopted","earlier"))
     assertEquals((member(stated,"embedding","adopted"),member(stated,"embedding","earlier"),member(stated,"index")),(Json.Null,Json.arr(),Json.Null))
@@ -173,8 +179,8 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     manifest.validate()
     assertEquals(EmbeddingManifest.parse(manifest.json.noSpaces),manifest)
     val f=fixture()
-    f.adopt(manifest,Reported,at("2026-11-01T00:00:00Z")); f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z"))
-    val answer=f.get(f.plane(f.bound(manifest,Reported,IdentityState.Changed(manifest,at("2026-12-05T11:48:00Z"))),None),Summary)
+    val adopted=AdoptionKey.of(f.adopt(manifest,Reported,at("2026-11-01T00:00:00Z"))); f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z"))
+    val answer=f.get(f.plane(f.bound(manifest,Reported,adopted,IdentityState.Changed(manifest,at("2026-12-05T11:48:00Z"))),None),Summary)
     assertEquals(answer.status,Status.Ok)
     // The body is JSON as it was sent, with no raw control character in it.
     assert(answer.body.forall(_>=' '),"a raw control character in the body")
@@ -198,8 +204,8 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
       readings.recordIndex(AdoptionKey.of(current),minute-1,IndexState(5900,100,5800,0))
     }
     val beside=fixture(); beside.unit(_.recordIndex(AdoptionKey.of(other),minute-1,IndexState(1,1,0,0)))
-    // This process is still bound to the manifest it started with.
-    val embedding=member(f.ok(f.plane(f.bound(wide32,Reported,verified),None),Summary),"embedding")
+    // This process is still bound to the manifest it started with, under the adoption it started under.
+    val embedding=member(f.ok(f.plane(f.bound(wide32,Reported,AdoptionKey.of(again),verified),None),Summary),"embedding")
     assertEquals(member(embedding,"adopted"),Json.obj("id" -> Json.fromString(narrow33.id),"source" -> Json.fromString("reported"),"at" -> Json.fromString("2026-12-04T22:00:00Z")))
     assertEquals(text(member(embedding,"manifest","id")),wide32.id)
     val earlier=elements(member(embedding,"earlier"))
@@ -215,7 +221,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     def earlierOf(adoptions: Int): Json = {
       val f=fixture()
       (1 to adoptions).foreach(n => f.adopt(if(n%2==0) wide32 else wide33,Reported,at("2026-01-01T00:00:00Z").plusSeconds(n*3600L)))
-      member(f.ok(f.plane(f.bound(wide33,Reported,verified),None),Summary),"embedding")
+      member(f.ok(f.plane(f.bound(wide33,Reported,AdoptionKey(wide33.id,at("2026-01-01T01:00:00Z")),verified),None),Summary),"embedding")
     }
     val (within,beyond)=(earlierOf(21),earlierOf(22))
     assertEquals((elements(member(within,"earlier")).size,members(within).contains("earlierTruncated")),(20,false))
@@ -225,35 +231,60 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     val f=fixture(); val same=at("2026-11-01T09:00:00Z")
     f.adopt(wide32,Reported,same); f.adopt(wide33,Reported,same); f.adopt(wide32,Reported,same); f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z"))
     f.unit(_.recordIndex(AdoptionKey(wide32.id,same),minute-9,IndexState(7,6,1,0)))
-    assertEquals(elements(member(f.ok(f.plane(f.bound(narrow33,Reported,verified),None),Summary),"embedding","earlier")).map(e => e.hcursor.downField("embedded").focus),
+    assertEquals(elements(member(f.ok(f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None),Summary),"embedding","earlier")).map(e => e.hcursor.downField("embedded").focus),
       List(Some(number(6)),None,Some(number(6))))
   }
   test("MP: rebuilding is present and true while the service says so and absent otherwise; the plane derives nothing for it") {
     val f=fixture()
     f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z")); f.process(writer).minute(minute-1,Some(IndexState(5812443,1801857,4010583,3)))
-    def embedding(rebuilding: Boolean): Json = member(f.ok(f.plane(Some(ModelsBinding(narrow33,Reported,IO.pure(verified),IO.pure(rebuilding))),None),Summary),"embedding")
+    def embedding(rebuilding: Boolean): Json = member(f.ok(f.plane(Some(ModelsBinding(narrow33,Reported,narrowAdoption,IO.pure(verified),IO.pure(rebuilding))),None),Summary),"embedding")
     assertEquals(members(embedding(true)),List("manifest","source","identity","rebuilding","adopted","earlier"))
     assertEquals(member(embedding(true),"rebuilding"),Json.True)
     // A large backlog right after an adoption is not the plane's to read as a rebuild.
     assertEquals(members(embedding(false)),List("manifest","source","identity","adopted","earlier"))
   }
-  test("MP: the index is the last stored reading among the last sixty minutes, with its minute: a later minute without one does not hide it, an older one is not given, and of two processes' readings of a minute the first writer's by its id") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+  test("MP: the index is the last reading under the bound adoption where its minute is among the last sixty of the answer's time, with its minute: a later minute without one does not hide it, an older one is not given, nor one of a later minute than the answer's, and of two processes' readings of a minute the one written first") {
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z"))
-    f.process(writer).minute(minute-60,Some(IndexState(100,90,8,2)))
+    f.process(writer).minuteUnder(narrowAdoption,minute-60,IndexState(100,90,8,2))
     assertEquals(member(f.ok(plane,Summary),"index"),Json.Null)
-    f.process(writer).minute(minute-59,Some(IndexState(101,91,8,2)))
+    f.process(writer).minuteUnder(narrowAdoption,minute-59,IndexState(101,91,8,2))
     assertEquals(member(f.ok(plane,Summary),"index"),Json.obj("minute" -> Json.fromString("2026-12-05T13:03:00Z"),"sources" -> number(101),"embedded" -> number(91),"pending" -> number(8),"failed" -> number(2)))
-    f.process(otherWriter).minute(minute-3,Some(IndexState(200,150,40,10))); f.process(writer).minute(minute-3,Some(IndexState(201,151,40,10)))
+    f.process(otherWriter).minuteUnder(narrowAdoption,minute-3,IndexState(200,150,40,10)); f.process(writer).minuteUnder(narrowAdoption,minute-3,IndexState(201,151,40,10))
     f.process(writer).minute(minute-2,None); f.process(writer).minute(minute-1,None)
-    // "exampleWriterA…" is before "exampleWriterB…": its reading is the minute's.
-    assertEquals(member(f.ok(plane,Summary),"index"),Json.obj("minute" -> Json.fromString("2026-12-05T13:59:00Z"),"sources" -> number(201),"embedded" -> number(151),"pending" -> number(40),"failed" -> number(10)))
+    // Of two readings of one minute under one adoption the readings keep the one written first, whatever the writers' ids.
+    val last=Json.obj("minute" -> Json.fromString("2026-12-05T13:59:00Z"),"sources" -> number(200),"embedded" -> number(150),"pending" -> number(40),"failed" -> number(10))
+    assertEquals(member(f.ok(plane,Summary),"index"),last)
     assertEquals(members(f.ok(plane,Summary)),List("version","at","embedding","index"))
+    // A minute of the index's series that was not kept under the adoption (a process without one) is no reading of this member.
+    f.process(otherWriter).minute(minute-1,Some(IndexState(300,1,299,0)))
+    assertEquals(member(f.ok(plane,Summary),"index"),last)
+    // The window is of the answer's time: in the reading's own minute it is given, a minute before that it is not.
+    f.now.set(at("2026-12-05T13:59:00Z"))
+    assertEquals(member(f.ok(plane,Summary),"index"),last)
+    f.now.set(at("2026-12-05T13:58:59Z"))
+    assertEquals(member(f.ok(plane,Summary),"index"),Json.Null)
+  }
+  test("MP: the index is the reading under the adoption the answering process is bound under: right after a start that adopted another manifest it is none, whatever the earlier process read under the earlier one, then this process's own; a process still bound under the earlier adoption answers that adoption's") {
+    val f=fixture()
+    val earlier=f.adopt(wide33,Reported,at("2026-11-26T10:05:00Z")); val later=f.adopt(narrow33,Reported,at("2026-12-05T14:01:10Z"))
+    def read(index: IndexState,at: String): Json = Json.obj("minute" -> Json.fromString(at),"sources" -> number(index.sources),"embedded" -> number(index.embedded),"pending" -> number(index.pending),"failed" -> number(index.failed))
+    // The last minute of the process that the start replaced: everything embedded, under the earlier model.
+    val (whole,begun)=(IndexState(421,421,0,0),IndexState(421,0,421,0))
+    f.process(otherWriter).minuteUnder(AdoptionKey.of(earlier),minute-2,whole)
+    val started=f.plane(f.bound(narrow33,Reported,AdoptionKey.of(later),verified),None)
+    assertEquals(member(f.ok(started,Summary),"index"),Json.Null)
+    f.process(writer).minuteUnder(AdoptionKey.of(later),minute-1,begun)
+    assertEquals(member(f.ok(started,Summary),"index"),read(begun,"2026-12-05T14:01:00Z"))
+    // The ledger's last adoption is the later one: a process that holds its binding answers what was read under its own.
+    val held=f.ok(f.plane(f.bound(wide33,Reported,AdoptionKey.of(earlier),verified),None),Summary)
+    assertEquals((text(member(held,"embedding","adopted","id")),member(held,"index")),(narrow33.id,read(whole,"2026-12-05T14:00:00Z")))
+    assertEquals(elements(member(held,"embedding","earlier")).map(e => (text(member(e,"manifest","id")),member(e,"embedded"),text(member(e,"at")))),List((wide33.id,number(421),"2026-12-05T14:00:00Z")))
   }
 
   // ── The history ──
   test("MP: a range begins and ends at whole multiples of its step, its end is excluded, and its last point is the step that holds the answer's time, whatever that time is; it has the points of its range") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     List("2026-12-05T14:02:30Z","2026-12-05T14:00:00Z","2026-12-05T13:59:59.999Z","2026-12-05T23:59:59Z","2026-12-06T00:00:00Z").foreach { time =>
       f.now.set(at(time))
       HistoryRange.values.foreach { range =>
@@ -274,7 +305,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     assertEquals((text(member(month,"from")),text(member(month,"until"))),("2026-11-05T16:00:00Z","2026-12-05T16:00:00Z"))
   }
   test("MP: the ranges of an hour and of a day read the stored minutes, those of a week and of a month the settled hours only: a minute that is not settled is in the first two and in neither of the others, and the last point may be partly recorded") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     val process=f.process(writer)
     // Two minutes of the step that holds now (14:00 to 14:05 for a day), and three of the hour before.
     List(minute-2,minute-1,minute-40,minute-39,minute-38).foreach { at => process.embedded(EmbeddingPurpose.Document,Duration.Zero,20.millis,completed(1)); process.minute(at,None) }
@@ -290,7 +321,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     assertEquals(longs(member(entry(f.ok(plane,history(HistoryRange.Week)),"embedding","documents"),"completed")).takeRight(2),List(Some(3L),None))
   }
   test("MP: a number of a point is what was recorded, 0 where the point was recorded and nothing was counted, and null in a gap; the range's member is the sum, and an entry has the members of its role") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     val process=f.process(writer)
     // 13:57: two calls of documents, one of them failed. 13:58: recorded, no call. 13:59: not recorded. 14:00: two of queries, and an annotation call.
     process.embedded(EmbeddingPurpose.Document,1.millis,30.millis,completed(4)); process.embedded(EmbeddingPurpose.Document,Duration.Zero,2.seconds,EmbeddingCallEnd.Failed(Some("model-timeout")))
@@ -326,7 +357,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     assertEquals(List("sources","embedded","pending","pendingMax","failed").map(name => last(member(answer,"index",name))),List(read(100,100),read(90,95),read(8,3),read(8,3),read(2,2)))
   }
   test("MP: a percentile is the nearest rank in the counts, placed linearly inside its bucket, in microseconds; the purposes together are added before a percentile is taken, a point without an observation has null, and the range's is of all its points added") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     val process=f.process(writer)
     // 13:58: a hundred calls of documents that ran for 2 ms (within the bound of 2.512 ms and above that of 1.995 ms).
     (1 to 100).foreach(_ => process.embedded(EmbeddingPurpose.Document,Duration.Zero,2.millis,completed(1)))
@@ -358,11 +389,11 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     val idle=fixture(); val recorded=idle.process(writer)
     recorded.recorder.embedding.call(EmbeddingPurpose.Document).flatMap(_.ended(EmbeddingCallEnd.Failed(Some("model-busy")))).unsafeRunSync()
     recorded.minute(minute-1,None)
-    assertEquals(member(entry(idle.ok(idle.plane(idle.bound(narrow33,Reported,verified),None),history(HistoryRange.Hour)),"embedding","documents"),"range","total"),
+    assertEquals(member(entry(idle.ok(idle.plane(idle.bound(narrow33,Reported,narrowAdoption,verified),None),history(HistoryRange.Hour)),"embedding","documents"),"range","total"),
       Json.obj("count" -> number(0),"p50" -> Json.Null,"p95" -> Json.Null,"p99" -> Json.Null))
   }
   test("MP: the busiest minute of a purpose is its own, and that of the purposes together is the minute with the most calls of both, which is neither the greater of the two nor their sum; of several such minutes the latest; none where no call ended") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     val process=f.process(writer)
     def calls(at: Long,documents: Int,queries: Int): Unit = {
       (1 to documents).foreach(_ => process.embedded(EmbeddingPurpose.Document,Duration.Zero,5.millis,completed(1)))
@@ -392,10 +423,10 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     val quiet=fixture(); val waiting=quiet.process(writer)
     waiting.recorder.embedding.call(EmbeddingPurpose.Query).flatMap(call => call.queued *> call.started).unsafeRunSync()
     waiting.minute(minute-1,None)
-    assertEquals(member(entry(quiet.ok(quiet.plane(quiet.bound(narrow33,Reported,verified),None),history(HistoryRange.Hour)),"embedding","queries"),"range","busiest"),Json.Null)
+    assertEquals(member(entry(quiet.ok(quiet.plane(quiet.bound(narrow33,Reported,narrowAdoption,verified),None),history(HistoryRange.Hour)),"embedding","queries"),"range","busiest"),Json.Null)
   }
   test("MP: a stored reading of no ended call is no busiest minute: with a zero alone, a zero of the purposes together and a purpose without the series, every entry's busiest is null in every range; beside a minute in which a call ended, the zero is not the one given") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     val ended=Series.call(ModelPair.Documents,CallMeasure.EndedMax).get
     def stored(at: Long,documents: Option[Long]): Unit = f.unit(_.record(writer,at,List(Reading.of(Series.RecorderMinute,60),Reading.of(Series.call(ModelPair.Documents,CallMeasure.Completed).get,0),
       Reading.of(Series.call(ModelPair.Queries,CallMeasure.Completed).get,0),Reading.of(Series.ended(ModelRole.Embedding),0))++documents.map(Reading.of(ended,_))))
@@ -414,7 +445,7 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     assertEquals((busiest(HistoryRange.Hour,"all"),busiest(HistoryRange.Day,"all"),busiest(HistoryRange.Hour,"queries")),(Json.Null,Json.Null,Json.Null))
   }
   test("MP: the marks are the adoptions inside the range that replaced another, the oldest first: the ledger's first adoption is none, one outside the range is none, and of more adoptions than the plane asks for the oldest it was given is none") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),None)
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),None)
     def marks(range: HistoryRange): List[(String,String)] = elements(member(f.ok(plane,history(range)),"marks")).map(mark => text(member(mark,"at")) -> text(member(mark,"id")))
     assertEquals(marks(HistoryRange.Month),Nil)
     // The first adoption, inside every long range, replaced nothing.
@@ -433,14 +464,14 @@ abstract class ModelsPlaneContract extends munit.FunSuite {
     // A ledger that holds more than the plane asks for: the oldest adoption it was given may be the first, and is no mark.
     val long=fixture(); val began=at("2026-12-05T13:10:00Z")
     (0 until 30).foreach(n => long.adopt(if(n%2==0) wide32 else wide33,Reported,began.plusSeconds(n*60L)))
-    val marked=elements(member(long.ok(long.plane(long.bound(wide33,Reported,verified),None),history(HistoryRange.Hour)),"marks")).map(mark => text(member(mark,"at")))
+    val marked=elements(member(long.ok(long.plane(long.bound(wide33,Reported,AdoptionKey(wide33.id,began.plusSeconds(29*60L)),verified),None),history(HistoryRange.Hour)),"marks")).map(mark => text(member(mark,"at")))
     assertEquals(marked,(9 until 30).toList.map(n => began.plusSeconds(n*60L).toString))
     // A service without an embedding block has no ledger to read: no mark, and the ledger is not asked.
     val none=fixture(); none.adopt(wide32,Reported,at("2026-12-01T10:00:00Z")); none.adopt(wide33,Reported,at("2026-12-05T13:30:00Z"))
     assertEquals((member(none.ok(none.plane(None,None),history(HistoryRange.Hour)),"marks"),none.asked.get),(Json.arr(),Vector.empty[Int]))
   }
   test("MP: nothing of a request, of a failure or of a recording process is in an answer: a writer's id, a namespace and a refused code's text are in no body") {
-    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,verified),Some(annotator))
+    val f=fixture(); val plane=f.plane(f.bound(narrow33,Reported,narrowAdoption,verified),Some(annotator))
     f.adopt(wide32,Reported,at("2026-10-01T09:00:00Z")); f.adopt(narrow33,Reported,at("2026-12-04T22:00:00Z"))
     val process=f.process(writer)
     process.embedded(EmbeddingPurpose.Document,Duration.Zero,5.millis,EmbeddingCallEnd.Failed(Some("controlled-private-code")))
