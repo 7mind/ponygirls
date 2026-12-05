@@ -7,7 +7,11 @@ The store holds grades of one prompt only: a store with grades of another prompt
 one export of the corpora (judge/exports.json, written with the first grade): a grade is found again by the key of
 its piece, which for a Haystack chunk holds nothing of the content, so a run made of another export is refused.
 
-Needs vLLM and one GPU (never GPU 0 of this host). Everything written is private.
+The judge model is loaded by its loading options (--options, a file: local_llm), which the record of the run holds
+beside the model's identity. What the judge is asked and how its answer is read are no options: the prompt, the
+sampling and the parsing of benchmark_eval, the same for every judge.
+
+Needs vLLM and the GPUs the options ask for (never GPU 0 of this host). Everything written is private.
 """
 
 import argparse
@@ -28,7 +32,9 @@ def main():
     parser.add_argument("--run", required=True)
     parser.add_argument("--slices", required=True)
     parser.add_argument("--model-dir", required=True)
+    parser.add_argument("--options", required=True, help="the file of the judge model's loading options")
     arguments = parser.parse_args()
+    options = local_llm.read_options(arguments.options)
     data = store.require_data_dir(arguments.data_dir)
     run = os.path.join(data, "runs", arguments.run)
     os.makedirs(os.path.join(data, "judge"), mode=0o700, exist_ok=True)
@@ -52,9 +58,9 @@ def main():
                 todo.append(pair)
     started = time.monotonic()
     record = {"run": arguments.run, "slices": arguments.slices, "prompt": prompt, "sampling": benchmark_eval.JUDGE_SAMPLING,
-              "model": local_llm.identity(arguments.model_dir), "pairs_already_graded": len(graded), "pairs_sent": len(todo), "answers_without_grade": 0}
+              "model": local_llm.identity(arguments.model_dir), "options": options, "pairs_already_graded": len(graded), "pairs_sent": len(todo), "answers_without_grade": 0}
     if todo:
-        model = local_llm.LocalModel(arguments.model_dir)
+        model = local_llm.LocalModel(arguments.model_dir, options)
         record["vllm"] = model.version
         record["load_seconds"] = round(time.monotonic() - started, 1)
         started = time.monotonic()
@@ -69,6 +75,8 @@ def main():
                 grades.flush()
                 os.fsync(grades.fileno())
                 print("graded %d of %d" % (start + len(batch), len(todo)), flush=True)
+    else:
+        grades.close()
     record["grade_seconds"] = round(time.monotonic() - started, 1)
     store.append_line(os.path.join(data, "judge", "runs.jsonl"), record)
     print(json.dumps(record))

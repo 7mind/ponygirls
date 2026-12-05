@@ -1,0 +1,14 @@
+{
+ "gpus": 1,
+ "gpu_memory_share": 0.92,
+ "tokenizer_mode": null,
+ "config_format": null,
+ "load_format": null,
+ "limit_mm_per_prompt": {
+  "image": 0,
+  "video": 0
+ },
+ "chat_template_arguments": {
+  "enable_thinking": false
+ }
+}
