@@ -582,6 +582,7 @@
             mkdir -p node_modules/@ponygirls node_modules/@earendil-works
             ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/chronicle-api node_modules/@ponygirls/chronicle-api
             ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-search} node_modules/@ponygirls/pi-search
             ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
             ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
             for package in pi-ai pi-agent-core pi-tui; do
