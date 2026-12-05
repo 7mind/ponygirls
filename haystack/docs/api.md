@@ -196,7 +196,7 @@ delivery. `FindRequest`:
   with `kind` `Words` or `Meaning` and `marks` as half-open UTF-16 ranges of
   `excerpt`; otherwise `description` is absent and `evidence` empty.
 - `cursor`: present exactly when records follow the page; `query.md` §7.6 says
-  what it binds and its two limits.
+  what it binds.
 - `mode`: the mode that answered, absent for a query without search text.
   `defaulted`: the query has search text and no directive, so the server chose
   the mode. `fallbackReason`: present when a defaulted answer is lexical because
@@ -242,7 +242,7 @@ by its words and as the nearest):
 
 `POST /api/v1/find-analyze` takes `QueryRequest` (`caret` is not used) and
 answers `AnalyzeResult`: the diagnostics of the unified language for the query,
-`valid` when there is none. It is authenticated as every route is, reads no
+`valid` when there is none. It is authenticated, reads no
 item and no index, calls no model, and does not report the bounds of a semantic
 or hybrid query. `query/analyze` and `complete` do not know the directive.
 
