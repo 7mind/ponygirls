@@ -1,8 +1,8 @@
 // The masthead's navigation at 390 px over the real API, where it is a strip that scrolls sideways: the current entry stands
-// inside the part of the strip that shows after a load and after every navigation, the strip is the only thing that is
-// scrolled for it, and the reader's own scrolling of the strip is left alone until the next navigation. A window that
-// becomes that narrow brings the entry into view as well. At 360 px, where the strip is narrower than an entry, the entry
-// shows from its start.
+// inside the part of the strip that shows after a load, when another entry becomes current and when the strip's own box
+// changes its size (the window becomes that narrow), and the strip is the only thing that is scrolled for it. Nothing else
+// moves the strip: a navigation that keeps the entry current leaves it where the reader scrolled it, and the reader's own
+// scrolling sets nothing off. At 360 px, where the strip is narrower than an entry, the entry shows from its start.
 // Runnable alone: `node masthead-nav.mjs < payload.json` (payload from test_browser_masthead_nav.py).
 // Credentials arrive over stdin and never appear in the output.
 import assert from "node:assert/strict";
@@ -44,6 +44,19 @@ function measure(element) {
   return { shows: [left, left + element.clientWidth], entry: [rect.left, rect.right], uncovered: topmost !== null && entry.contains(topmost), windowWidth: innerWidth, scrolledBy: element.scrollLeft };
 }
 const currentIs = (page, label) => page.waitForFunction((text) => document.querySelector('nav[aria-label="Main navigation"] [aria-current="page"]')?.textContent === text, label);
+/** The reader scrolls the strip to its end; fails unless that leaves the current entry cut. Returns the strip's offset there. */
+async function scrollStripToEnd(page) {
+  const end = await strip(page).evaluate((element) => { element.scrollLeft = element.scrollWidth; return element.scrollLeft; });
+  const { shows, entry } = await strip(page).evaluate(measure);
+  assert.ok(entry[0] < shows[0] - EDGE_TOLERANCE_PX, `at its end the strip cuts the current entry: ${JSON.stringify({ end, shows, entry })}`);
+  return end;
+}
+/** Two frames on, fails unless the entry with the text `label` is still the current one and the strip is still scrolled by `offset` pixels, where the reader put it. */
+async function assertStripStays(page, label, offset, when) {
+  await frames(page);
+  const { current, scrolledBy } = await strip(page).evaluate((element) => ({ current: element.querySelector('[aria-current="page"]')?.textContent ?? null, scrolledBy: element.scrollLeft }));
+  assert.ok(current === label && scrolledBy === offset, `${when}: the reader had put the strip at ${offset} px with ${label} current; it is at ${scrolledBy} px with ${current} current`);
+}
 /** Waits until the entry with the text `label` is the current one, then fails unless it stands whole in the part of the strip that shows, in the window, with nothing over it. */
 async function assertCurrentInView(page, label, when) {
   await currentIs(page, label);
@@ -81,7 +94,7 @@ for (const [address, label] of Object.entries(ENTRIES)) {
   });
 }
 
-await check("at 390 px the current entry is in view after every navigation, also one that keeps it current, only the strip is scrolled for it, and the reader's scrolling of the strip stays", PHONE, async (page) => {
+await check("at 390 px when another entry becomes current it is brought into view, only the strip is scrolled for it, and the reader's scrolling of the strip stays", PHONE, async (page) => {
   await signIn(page, FIRST);
   await assertCurrentInView(page, ENTRIES[FIRST], "after signing in");
   // By address, and by Back and Forward: between the first entry and the last, which do not fit the strip together.
@@ -104,7 +117,7 @@ await check("at 390 px the current entry is in view after every navigation, also
   await page.mouse.click((edge.from + edge.to) / 2, edge.y);
   await assertCurrentInView(page, edge.label, `after a click on the edge of ${edge.label}`);
 
-  // The strip is the reader's to scroll: nothing brings it back until the next navigation.
+  // The strip is the reader's to scroll: the scrolling itself sets nothing off.
   await goTo(page, FIRST);
   await assertCurrentInView(page, ENTRIES[FIRST], `after the address changed to ${FIRST}`);
   const end = await strip(page).evaluate((element) => { element.scrollLeft = element.scrollWidth; return element.scrollLeft; });
@@ -125,15 +138,17 @@ await check("at 390 px the current entry is in view after every navigation, also
   await page.goBack();
   await assertCurrentInView(page, ENTRIES[FIRST], "after leaving the account page");
   assert.deepEqual(await documentScroll(page), left, "the document is where the reader left the catalogue: only the strip was scrolled");
+});
 
-  // A navigation that keeps the entry current, an expression applied by address in the catalogue: the entry is in view
-  // again where the reader had scrolled the strip away.
-  await strip(page).evaluate((element) => { element.scrollLeft = element.scrollWidth; });
-  const away = await strip(page).evaluate(measure);
-  assert.ok(away.entry[0] < away.shows[0] - EDGE_TOLERANCE_PX, `at its end the strip cuts the current entry: ${JSON.stringify(away)}`);
+await check("at 390 px a navigation that keeps the entry current leaves the strip where the reader scrolled it", PHONE, async (page) => {
+  await signIn(page, FIRST);
+  await assertCurrentInView(page, ENTRIES[FIRST], "after signing in");
+  await listed(page);
+  // An expression applied by address in the catalogue: Artifacts stays the current entry and is marked again, and the strip is the reader's.
+  const end = await scrollStripToEnd(page);
   await goTo(page, `${FIRST}?query=tag%3A${TAG}`);
   await page.waitForFunction((tag) => document.querySelector("#filter-text").value.includes(tag), TAG);
-  await assertCurrentInView(page, ENTRIES[FIRST], "after an expression was applied by address in the catalogue");
+  await assertStripStays(page, ENTRIES[FIRST], end, "after an expression was applied by address in the catalogue");
 });
 
 await check("a phone turned upright, whose window becomes 390 px wide and makes the strip scroll, brings the current entry into view", PHONE_TURNED, async (page) => {

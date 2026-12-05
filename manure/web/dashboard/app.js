@@ -122,6 +122,8 @@ function expressionInput(input, list, change, compositionChange) {
   var listError = false;
   var observer = null;
   var view = null;
+  // The navigation entry marked last (null: none, as before the first marking and on an account page).
+  var markedNav = null;
   // Where the catalogue was left (rows stay cached): restored on return, keyed by the applied query.
   var listPlace = null;
   var detailFromList = false;
@@ -306,7 +308,9 @@ function expressionInput(input, list, change, compositionChange) {
       if (link.dataset.nav === current) { link.setAttribute("aria-current", "page"); }
       else { link.removeAttribute("aria-current"); }
     });
-    showCurrentNav();
+    // The strip follows the current entry, not the address: a marking that keeps the entry (an expression applied, an
+    // artifact opened from its list) leaves the strip where the reader scrolled it.
+    if (current !== markedNav) { markedNav = current; showCurrentNav(); }
   }
   // The navigation is a strip that scrolls sideways where it does not fit (components.css): scrolls the strip, and only the
   // strip, as far as it takes for its current entry to stand inside the part that shows (scrollIntoView scrolls the

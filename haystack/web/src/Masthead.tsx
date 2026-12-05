@@ -78,8 +78,7 @@ function UserMenu({ identity }: { identity: Identity }) {
   </div>;
 }
 
-/** `route` is the key of the route shown: it changes with every navigation, also one that keeps `active`. */
-export interface NavState { active: Origin | null; inbox: { count: number; more: boolean } | null; route: string }
+export interface NavState { active: Origin | null; inbox: { count: number; more: boolean } | null }
 /** Browse, then ranked Search next to it, then the other presets. */
 const NAV_ORDER: readonly Origin[] = ["browse", "search", "inbox", "upstream", "skills", "archive"];
 
@@ -97,8 +96,9 @@ function showCurrentEntry(strip: HTMLElement): void {
 export function Masthead({ identity, nav }: { identity: Identity; nav: NavState }) {
   const strip = useRef<HTMLElement>(null);
   // Where the navigation does not fit it is a strip that scrolls sideways (components.css). Its current entry is brought into view
-  // after every navigation and when the count beside Inbox moves the entries behind it; what the reader scrolls in between stays.
-  useLayoutEffect(() => showCurrentEntry(strip.current!), [nav.route, nav.active, nav.inbox?.count, nav.inbox?.more]);
+  // when the strip is rendered, when another entry becomes current and when the count beside Inbox moves the entries behind it.
+  // The address is not followed: a navigation that keeps the entry current leaves the strip where the reader scrolled it.
+  useLayoutEffect(() => showCurrentEntry(strip.current!), [nav.active, nav.inbox?.count, nav.inbox?.more]);
   // Also when the strip's own box changes: a window that becomes narrow (a phone turned) makes the strip scroll without a navigation.
   useLayoutEffect(() => {
     const shown = strip.current!, resized = new ResizeObserver(() => showCurrentEntry(shown));
