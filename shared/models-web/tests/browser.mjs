@@ -105,6 +105,14 @@ const hold = (page, resource) => page.evaluate(name => { window.__modelsFake.hol
 // The charts are drawn for the width they have: a unit of a chart is a pixel.
 const drawn = page => page.waitForFunction(() => { const charts = [...document.querySelectorAll('svg.chart')]; return charts.length === 4 && charts.every(chart => chart.viewBox.baseVal.width > 0 && Math.abs(chart.viewBox.baseVal.width - chart.getBoundingClientRect().width) < 0.01); });
 const audit = page => page.evaluate(auditView);
+// With every "Data" open the whole audit is made of the two pages whose tables have the most columns (failures of
+// every kind: nine; the annotation model's throughput: five); of every other scenario, the measure of its tables.
+const ALL_COLUMNS = 'state-largest', FIVE_COLUMNS = 'chronicle-models-annotation';
+// Opens or closes the table "Data" of every chart of the view, and waits until the tables are there or gone.
+const setData = async (page, open) => {
+  await page.evaluate(([selector, value]) => { for (const details of document.querySelectorAll(`${selector} details.chart-data`)) details.open = value; }, [OUTLET, open]);
+  await page.waitForFunction(([selector, value]) => [...document.querySelectorAll(`${selector} details.chart-data`)].every(details => (details.querySelector('table') !== null) === value), [OUTLET, open]);
+};
 
 // ---- The page's clock ----------------------------------------------------------------------------------------------
 // A routed scenario with the clock held before the view opens: the first read of each resource is made at a known time
@@ -1082,9 +1090,10 @@ try {
   const UNDER_PAGE_HEAD = { routed: drawnDistance('haystack-models', 'page head', 'head of In use'), embedded: drawnDistance('chronicle-models', 'page head', 'head of In use') };
   assert.ok(IN_A_PART > 0 && BETWEEN_PARTS > IN_A_PART, 'the mockups\' distances were read');
   for (const name of [...SCENARIOS.keys()].filter(key => SCENARIOS.get(key).outlet)) {
-    await run(`scenario ${name}: nothing below 12 px, cut off, overlapping or outside its box, and no sideways scrolling, at 1440, 1024 and 390 px, light and dark`, async ({ page, open }) => {
+    await run(`scenario ${name}: nothing below 12 px, cut off, overlapping or outside its box, and no sideways scrolling, at 1440, 1024 and 390 px, light and dark; and with every "Data" open, no header and no cell of a table is wider than its box`, async ({ page, open }) => {
       await open(name, AS_DRAWN);
       const charts = await view(page).locator('svg.chart').count();
+      const cutInData = [];
       for (const size of [WIDE, MIDDLE, PHONE]) {
         await page.setViewportSize(size);
         if (charts > 0) await drawn(page);
@@ -1100,7 +1109,12 @@ try {
         assert.deepEqual(distances.map(entry => `${entry[0]} → ${entry[1]}: ${entry[2]}`),
           distances.map(entry => `${entry[0]} → ${entry[1]}: ${entry[0] === 'page head' ? UNDER_PAGE_HEAD[mode] : entry[1].startsWith('head of ') ? BETWEEN_PARTS : IN_A_PART}`), `${name} at ${size.width} px: the distances between the view's blocks`);
         await assertNoInlineStyle(page, `${name} at ${size.width} px`);
+        // The tables "Data" are there only while their disclosures are open: the audit above does not see them.
+        await setData(page, true);
+        cutInData.push(...(await page.evaluate(auditView, name === ALL_COLUMNS || name === FIVE_COLUMNS ? undefined : 'tables')).findings.map(finding => `${size.width} px: ${finding}`));
+        await setData(page, false);
       }
+      assert.deepEqual(cutInData, [], `${name}, with every "Data" open`);
     });
   }
   await run('narrow: charts in one column, tiles three and then two a row, tables stacked under their captions', async ({ page, open }) => {

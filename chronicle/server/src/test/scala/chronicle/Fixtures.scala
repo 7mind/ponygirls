@@ -85,6 +85,17 @@ object Fixtures {
   }
   /** A start's initialize of `config` on a runtime of its own, closed afterwards. */
   def initialize(config: Config): Unit = scala.util.Using.resource(new Database(config,IndexProfileCatalog.current(config)))(_.initialize())
+  /** Two archives on one search path: `run` receives the name of a new schema and a database of `config` whose
+    * connections have that schema first on their path and `public`, where the archive of `config` is, behind it (a
+    * production URL has no parameters; a role's search path gives the same there). Nothing has started it: a start
+    * makes its relations in the new schema. The schema is dropped afterwards, with what `run` made in it. */
+  def ownSchema(config: Config,profiles: IndexProfileCatalog)(run: (String,Database) => Unit): Unit = {
+    val schema="own_"+UUID.randomUUID().toString.replace("-","")
+    def owner(sql: String): Unit = scala.util.Using.resource(DriverManager.getConnection(config.jdbcUrl,config.databaseUser,databasePassword))(c => scala.util.Using.resource(c.createStatement())(_.execute(sql)))
+    owner(s"CREATE SCHEMA $schema")
+    try scala.util.Using.resource(database(config.copy(jdbcUrl=config.jdbcUrl+(if(config.jdbcUrl.contains("?")) "&" else "?")+"currentSchema="+schema+",public"),profiles))(run(schema,_))
+    finally owner(s"DROP SCHEMA $schema CASCADE")
+  }
   // PBKDF2 at the production iteration count costs ~150 ms: once per JVM, not once per config().
   private lazy val syntheticPasswordHash = Password.hash("synthetic".toCharArray)
   def config(): Config = {

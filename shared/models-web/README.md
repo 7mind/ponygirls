@@ -126,7 +126,7 @@ each row (`dev/scenarios.js`); the seven pages of the confirmed mockups are scen
 | A gap (`covered` 0 before the last recorded point) | Lines and areas break; a band over the gap's points in all four charts, the legend's note "not recorded", and the rows of "Data" read "not recorded". Points after the last recorded one read "not yet recorded" and have no band |
 | Nothing recorded in the range | Tiles "–"; all four charts read "Nothing was recorded in this range." |
 | A model change inside the range (`marks`) | A dashed line through every chart, named "model changed" |
-| 503, or a read that fails (no answer in 15 s, another status, no JSON, another shape: a member missing, a failure name outside the eleven, a history that is not of its range's step and number of points, a busiest minute of no call or of another unit than its range's) | An alert with "Retry" where the resource is shown: "The history is unavailable right now." / "The history could not be read." in "Performance"; for the summary above the parts, which stay with "What is shown was read at <time>." or are absent when there was no answer yet. The resource is asked again at its interval |
+| 503, or a read that fails (no answer in 15 s, another status, no JSON, another shape: a member missing, a failure name outside the eleven, a history that is not of its range's step and number of points, a count that is null in a recorded point or a number in a gap, a count beyond 2^63, a busiest minute of no call or of another unit than its range's) | An alert with "Retry" where the resource is shown: "The history is unavailable right now." / "The history could not be read." in "Performance"; for the summary above the parts, which stay with "What is shown was read at <time>." or are absent when there was no answer yet. The resource is asked again at its interval |
 | An answer of another `version` | "This page does not know version N of the server's answer. Reload the page." with "Reload" in place of that resource's parts; its automatic refresh ends |
 | 401, 403 | The notice of "Signed out" above, with "Retry"; the automatic refresh of that resource ends |
 
@@ -147,7 +147,8 @@ model; a service without one has no such control. "Embedding" is chosen at first
 - **An average names what it divides by.** "per completed call on average" where every completed call reported (as
   for texts, on every page); "per reporting call on average" where fewer reported than completed. Then Throughput's
   legend reads "Input and output tokens of the calls that reported their tokens". The "Data" of Throughput always
-  has the column "Calls that reported" beside "Calls".
+  has the column "Reported" (the calls that reported their tokens) beside "Calls"; its headers are "Calls",
+  "Reported", "Tokens" and "Per second".
 - **Token figures are decided by what was counted of tokens, never by the count of completed calls** (a call that
   ends while the server's recorder is drained can have its numbers in two minutes). The tile shows the sum wherever
   tokens were reported; "–", "no call reported its tokens" where calls completed and nothing was reported; "–", "no
@@ -188,7 +189,7 @@ No page of the confirmed mockups draws these; they are this unit's proposals for
 - With "Annotation": "Annotation" or "MCP test" pressed in "Calls" (the page draws All); a range without annotation
   calls; a sum of tokens below a million; calls that reported no tokens ("per reporting call on average", the
   legend's "of the calls that reported their tokens", "no call reported its tokens", a point without a value, "No
-  call reported its tokens in this range."); the column "Calls that reported" of Throughput's "Data".
+  call reported its tokens in this range."); the column "Reported" of Throughput's "Data".
 - "–", "no completed calls" in the tile of texts or tokens for a range whose calls all failed.
 - An annotation model beside "Not configured" (no embedding service): its card, and no "Performance".
 - The 30-day range (labels at every fifth day); a busiest minute known by its hour; "not known".
@@ -198,6 +199,19 @@ No page of the confirmed mockups draws these; they are this unit's proposals for
   checkpoint wrap instead of cutting them. A value label wider than the margin of a chart runs into the card's
   padding.
 - Where a mark's name stands: right of its line, left of it in the last quarter, and not at all over another's.
+
+### Known limits
+
+- **A minute's edge.** A call that ends in the instant in which the service closes a minute can have its numbers in
+  two neighbouring minutes: the recorder adds a call's numbers one after another, without a lock on a model call's
+  path. A range's sums are exact but for the calls at its two edges; a point's average or rate, of texts as of
+  tokens, can be off by those calls.
+- **Large sums.** A sum beyond 2^53 − 1, and what is computed from it (an average, a rate), is rounded to what a
+  browser's number holds.
+- **The rate of a model change** is read beside the chosen range; refused once, that reading ends until the view is
+  opened again ("Refresh and cost").
+- **A refresh due while the view has no box** is skipped; "at once on return" is of a return the browser reports
+  ("Host contract").
 
 ## Charts
 
@@ -216,9 +230,12 @@ the view works under `style-src 'self'`.
 - **The value scale** has three intervals; its step is the smallest of 1, 1.2, 1.5, 2, 3, 4, 5, 7 times a power of ten
   that reaches the largest value, whole for counts. **Time labels** stand at round times of the UTC clock and are
   thinned where they would be closer than 64 px.
-- **"Data"** under each chart is its numbers as a table, newest first, built while it is open.
-- **A count** is a whole number of zero or more as the browser reads it; one above 2^53 − 1 is shown as the nearest
-  number a browser holds.
+- **"Data"** under each chart is its numbers as a table, newest first, built while it is open. A table has a column
+  for each series of its chart (nine where calls failed in every way), in a card of half the page: its columns are as
+  wide as their content, a header wraps to a second line where the card is too narrow for one, and no header and no
+  cell is cut by an ellipsis.
+- **A count** is a whole number from zero to 2^63 as the browser reads it; one above 2^53 − 1 is shown as the nearest
+  number a browser holds. A count of a point is null exactly where the point was not recorded.
 
 ## Refresh and cost
 
@@ -282,6 +299,9 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
   - "in the hour from Dec 2 10:00 UTC" for a minute of a 7-day range (1);
   - five of the sixteen value scales, whose tops follow the rule and are lower than the mockups' written ones;
   - the open "Data" has all 168 rows where the mockups draw 8 (the first 8 are compared).
+- Not measured by the comparison, and different: the columns of an open "Data" are as wide as their content, where
+  the mockups' one open table (Manure's Latency) has five equal columns. With equal columns the tables of other pages
+  cut their headers and, with eight columns, their times.
 
 ## Verification
 
@@ -294,6 +314,11 @@ nix build .#checks.x86_64-linux.models-web-browser
 The check `models-web-browser` runs the three and is a member of the verification targets of all four services.
 `tests/browser.mjs` holds and moves the page's clock; no case waits for an interval. It prints, and does not assert,
 the time the largest example answer takes to draw.
+
+`tests/audit.js` measures the built view for what a reader would see wrong (type below 12 px, a text cut off or over
+another, a box outside its card, content wider than its box). `browser.mjs` runs it for every scenario at 1440, 1024
+and 390 px, and once more at each width with every "Data" open: a table "Data" is in the page only while its
+disclosure is open, so an audit of the view as it opens does not see it.
 
 `tests/e2e/view.mjs` exports `modelsViewFlow`: open the view as the dashboard opens it, see the configured model,
 switch the range, pass through an account page and back (routed), leave, and see no further request. Each dashboard's
