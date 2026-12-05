@@ -86,6 +86,7 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
     haystack.query.Search.completeChoices(fragment,observed,ids)
   }
   def allCurrent(): IO[Vector[StoredItem]] = database.transaction(c => rows(c, s"SELECT $columns FROM items")(stored))
+  def find(input: haystack.query.FindInput): IO[haystack.query.FindPage] = IO.raiseError(Fault("unavailable", "find is not built on this store"))
 
   def initializeProjection():IO[Unit]=projection.fold(IO.unit) { shared=>
     def batch(after:Option[ItemKey]):IO[Vector[ItemKey]]=database.transaction { c=>
