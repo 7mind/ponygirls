@@ -21,7 +21,7 @@ const DEFAULT_LIST_ITEMS = 10;
 const DEFAULT_FIND_ITEMS = 4;
 const PERCENT_DISPLAY_DIGITS = 15;
 const FIND_MODES: readonly FindMode[] = ["literal", "words"];
-const RECALL_DESCRIPTION = "Recover historical tool evidence on this branch. Use find with a case-sensitive literal to get exact excerpts across archived output/input; follow nextOffset for more matches. When you do not know the exact wording, use find with mode=words: it ranks the passages that hold every word of the query, in any case and order. Its unindexed counts archives that words cannot reach yet; above 0, confirm an absence with a literal. Use list to browse entries, or read with entryId and sha256 for original message JSON. A hit's readOffset/readLimit are UTF-16 coordinates for read. An empty first page means no match in archived text, not in the whole project. History is not current state or permission to act.";
+const RECALL_DESCRIPTION = "Recover historical tool evidence on this branch. Use find with a case-sensitive literal to get exact excerpts across archived output/input; follow nextOffset for more matches. When you do not know the exact wording, use find with mode=words: it ranks the passages that hold every word of the query, in any case and order. Its unindexed counts archives that words cannot reach yet; above 0, confirm an absence with a literal. Use list to browse entries, or read with entryId and sha256 for original message JSON. A hit's readOffset/readLimit are UTF-16 coordinates for read. An empty first page of a literal find means no match in archived text, not in the whole project. History is not current state or permission to act.";
 
 type Mode = { kind: "ready"; effective: ArchiveDefaults; defaults: ArchiveDefaults; snapshot: ArchiveSettingsSnapshot } | { kind: "fault"; message: string };
 
@@ -131,7 +131,7 @@ export function registerContextArchiveWith(pi: ExtensionAPI, preferences: Prefer
     entryId: Type.Optional(Type.String({ description: "read (required): an entry's entryId, from list or a find hit" })),
     sha256: Type.Optional(Type.String({ description: "read (required): that entry's sha256" })),
     offset: Type.Optional(Type.Integer({ description: "list: entries to skip; find: matches or hits to skip; read: UTF-16 offset into the JSON (default 0)" })),
-    limit: Type.Optional(Type.Integer({ description: `list: entries (default ${DEFAULT_LIST_ITEMS}, at most ${MAX_LIST_ITEMS}); find: matches (default ${DEFAULT_FIND_ITEMS}, at most ${MAX_FIND_ITEMS}); read: UTF-16 characters (default ${DEFAULT_READ_CHARS}, at most ${MAX_READ_CHARS})` })),
+    limit: Type.Optional(Type.Integer({ description: `list: entries (default ${DEFAULT_LIST_ITEMS}, at most ${MAX_LIST_ITEMS}); find: matches or hits (default ${DEFAULT_FIND_ITEMS}, at most ${MAX_FIND_ITEMS}); read: UTF-16 characters (default ${DEFAULT_READ_CHARS}, at most ${MAX_READ_CHARS})` })),
   }, { additionalProperties: false });
   /** The request an action's own fields make; a field of another action is ignored, since some models fill every optional field of a flat schema. */
   const requestOf = (params: Static<typeof parameters>): RecallRequest => {

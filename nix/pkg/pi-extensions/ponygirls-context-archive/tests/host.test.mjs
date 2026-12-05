@@ -441,17 +441,27 @@ test("real Pi: the search index appears beside the session file, and after a rel
   await f.session.reload();
   const call = (id, args) => ({ type: "toolCall", name: RECALL_TOOL, id, arguments: args });
   // The new extension instance learns what the directory holds at its first boundary, which ends the first turn.
-  f.replies.push([call("early", { action: "find", mode: "words", query: "old observation" })],
-    [call("words", { action: "find", mode: "words", query: "old observation" }), call("literal", { action: "find", query: "OLD_OBSERVATION" }),
-      call("absent", { action: "find", query: "ABSENT_RECORD" }), call("refused", { action: "find", mode: "words", query: "=?=" })],
+  f.replies.push([call("early", { action: "find", mode: "words", query: "old observation" })], "Looked once.");
+  await f.session.prompt("Look for the old observation by its words");
+  // What tells a literal find through the index from one that reads every archive: an original that cannot hold the
+  // literal is not read, so a change made to it in place is not met. The archived command is changed here, for the
+  // length of the next prompt; a find that reads every archive refuses at this point, whatever it looks for.
+  const literal = { action: "find", query: "OLD_OBSERVATION" };
+  const archivedCall = f.manager.getEntry(f.ids.input).message.content[0].arguments, command = archivedCall.command;
+  archivedCall.command += " # changed in place after it was indexed";
+  assert.throws(() => recallArchive(f.manager.getBranch(), { ...literal, offset: 0, limit: 4 }), /Context archive original missing, changed, or duplicated/);
+  f.replies.push([call("words", { action: "find", mode: "words", query: "old observation" }), call("literal", literal),
+    call("absent", { action: "find", query: "ABSENT_RECORD" }), call("refused", { action: "find", mode: "words", query: "=?=" })],
     "Consulted the archive.");
   await f.session.prompt("Find the old observation by its words and by its text");
+  archivedCall.command = command;
   const answer = (id) => f.manager.getBranch().find((e) => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === id).message;
   const reply = (id) => { const message = answer(id); assert.equal(message.isError, false, message.content[0].text); return JSON.parse(message.content[0].text); };
   assert.deepEqual([reply("early").hits, reply("early").unindexed], [[], 2], "before that boundary the answer says that nothing is indexed");
   const ranked = reply("words"), found = reply("literal");
   assert.deepEqual([ranked.total, ranked.unindexed, ranked.nextOffset], [1, 0, null]);
   assert.equal(ranked.hits[0].entryId, f.ids.output); assert.match(ranked.hits[0].excerpt, /^OLD_OBSERVATION=17\n/);
+  // Answered, not refused: the index named the archived result alone, and the changed command was not read.
   assert.equal(found.matches.length, 1); assert.equal(found.matches[0].entryId, f.ids.output);
   assert.deepEqual(reply("absent").matches, []);
   assert.equal(answer("refused").isError, true);
