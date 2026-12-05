@@ -298,8 +298,16 @@ active profile (never published, published only for an older version, or only
 under another profile/space). Such a source's current head is not ranked, but an
 older publication of it under the active profile is still searchable (its pinned
 older version is returned) until the new head's publication replaces it. Lexical
-reads current text and reports 0. Rebuild/profile
-changes cannot mix vector spaces. `pending` was added to the sole `1.0.0` model in
+reads current text and reports 0. The active profile is that of the embedding
+manifest the server adopted at its start: the one its embedding service reports,
+or the one its configuration declares (`backend/README.md`). After a start that
+adopted another manifest every source is embedded again by the indexing worker,
+without an operator step, and counts as `pending` until then; hits of two vector
+spaces are never mixed, and a hit of the earlier profile is never returned. While
+a running server's embedding service reports another manifest than the adopted
+one, Semantic and Hybrid requests fail `search-unavailable` with `query embedding
+failed` until the service reports the adopted one again or the server is
+restarted; Lexical answers throughout. `pending` was added to the sole `1.0.0` model in
 place: an older strict client rejects the new field and must be upgraded.
 
 ## Build and rollout
